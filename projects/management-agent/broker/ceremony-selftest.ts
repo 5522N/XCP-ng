@@ -1,0 +1,298 @@
+// ceremony-selftest.ts: checks for the broker's approval page and its tokenless /ceremony/ routes (roadmap 3.2, Task 3).
+//
+// Called from broker.ts --selftest through its check(). Everything here is scratch: a passkey store in a temporary folder
+// (software P-256 keys, never the live passkeys.json), a plan store in the same folder with FAKE VMs and no scripts, a fake
+// audit trail, and a tiny HTTP server on a random loopback port that answers ceremony paths with ceremony.ts and every other
+// path with 401 (as broker.ts does without the token). Requests go through node:http with explicit Host, Origin and
+// Sec-Fetch-Site headers (fetch would set its own), and path-traversal probes through a raw socket (clients normalise "..").
+// Nothing reaches the host, the Keychain, a real authenticator or the live broker on :8471.
+import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AUDIT_VERIFY_EVERY_MS, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES } from "./ceremony.ts";
+import { createPlans, planDigest } from "./plans.ts";
+import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID } from "./webauthn.ts";
+
+type Check = (name: string, ok: boolean, detail?: string) => void;
+/** The broker's VerbError shape (broker.ts cannot be imported: importing it starts the broker). Same class name on purpose:
+ *  ceremony.ts recognises the plan store's refusals by it. */
+class VerbError extends Error {
+	status: number;
+	constructor(status: number, message: string) { super(message); this.status = status; }
+}
+const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
+type Soft = { privateKey: KeyObject; spki: Buffer; credId: Buffer };
+const softKey = (): Soft => { const kp = generateKeyPairSync("ec", { namedCurve: "P-256" }); return { privateKey: kp.privateKey, spki: kp.publicKey.export({ type: "spki", format: "der" }) as Buffer, credId: randomBytes(16) }; };
+const authData = (flags: number, credId?: Buffer) => Buffer.concat([H(RP_ID), Buffer.from([flags]), Buffer.alloc(4),
+	...(credId ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
+const cdj = (type: string, challenge: string, origin: string) => Buffer.from(JSON.stringify({ type, challenge, origin }));
+/** What the page sends for navigator.credentials.get(), signed by a software key at `origin`. */
+export const softAssertion = (k: Soft, challenge: string, origin: string) => {
+	const ad = authData(0x05), c = cdj("webauthn.get", challenge, origin);
+	return { id: k.credId.toString("base64url"), clientDataJSON: c.toString("base64url"), authenticatorData: ad.toString("base64url"),
+		signature: sign("sha256", Buffer.concat([ad, H(c)]), k.privateKey).toString("base64url") };
+};
+/** What the page sends for navigator.credentials.create() (flattened, as passkeys.js does). */
+export const softRegistration = (k: Soft, challenge: string, origin: string, existing?: unknown) => ({
+	id: k.credId.toString("base64url"), publicKey: k.spki.toString("base64url"), publicKeyAlgorithm: -7, label: "selftest",
+	clientDataJSON: cdj("webauthn.create", challenge, origin).toString("base64url"), authenticatorData: authData(0x45, k.credId).toString("base64url"),
+	...(existing ? { existing_assertion: existing } : {}) });
+export { softKey };
+
+/** One HTTP exchange with explicit headers; `host` is sent as the Host header whatever the port connected to. */
+export function rawHttp(port: number, method: string, path: string, headers: Record<string, string>, body?: unknown): Promise<{ status: number; headers: Record<string, any>; text: string }> {
+	return new Promise((resolve, reject) => {
+		const data = body === undefined ? undefined : JSON.stringify(body);
+		const r = request({ host: "127.0.0.1", port, method, path, headers: { ...headers, ...(data !== undefined ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) } : {}) }, setHost: false }, (res) => {
+			let t = ""; res.setEncoding("utf8"); res.on("data", (c) => { t += c; }); res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, text: t }));
+		});
+		r.on("error", reject);
+		if (data !== undefined) r.write(data);
+		r.end();
+	});
+}
+/** A raw request line (no client normalisation), Host as given. Resolves with the whole answer text. */
+export function rawSocket(port: number, line: string, host: string): Promise<string> {
+	return new Promise((resolve) => {
+		const s = connect({ host: "127.0.0.1", port });
+		let buf = ""; s.on("data", (c) => { buf += c; }); s.on("close", () => resolve(buf)); s.on("error", () => resolve(buf));
+		s.write(`${line}\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+	});
+}
+/** True when every security header of CEREMONY_HEADERS is on the answer with its exact value. */
+export const headersOk = (h: Record<string, any>) => Object.entries(CEREMONY_HEADERS).every(([k, v]) => h[k] === v);
+const json = (t: string) => { try { return JSON.parse(t); } catch { return undefined; } };
+
+export async function ceremonySelftest(check: Check) {
+	const dir = mkdtempSync(join(tmpdir(), "vmh000-ceremony-selftest-"));
+	let t = Date.now();
+	const now = () => t;
+	const wa = createWebAuthn(join(dir, "passkeys.json"), { now });
+	const fakeVms = [
+		{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: [], distro: "rocky" },
+		{ name: "lab-2", uuid: "u-lab2", power_state: "Running", ip: "192.0.2.21", tags: [], distro: "rocky" },
+	];
+	const logs: string[] = [];
+	const pp = createPlans({
+		stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
+		vms: async () => fakeVms, vmByName: async (n: string) => { const v = fakeVms.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
+		xoPost: async () => "ok", invalidate: () => {},
+		lockAcquire: () => ({ ok: true }), lockRelease: () => true, lockSetPid: () => true, lockHeld: () => null,
+		// The broker's own wiring (broker.ts planDeps): the console's origin unless the caller names one (the broker page does).
+		verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_CONSOLE) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
+		approvalOptions: (purpose: string, origin: string = ORIGIN_CONSOLE) => wa.assertionOptions(purpose, origin),
+		logmd: async (x: string) => { logs.push(x); }, note: () => {}, scrub: (x: string) => x, VerbError, pollMs: 0, quietOff: true,
+		sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
+	} as any);
+	let verifies = 0, listThrows = false;
+	const auditHead = { seq: 7, hash: "ab".repeat(32) };
+	const cer = createCeremony({
+		plans: () => (listThrows ? { ...pp, list: () => { throw new Error("planted fault"); } } : pp) as any,
+		wa: () => wa as any,
+		audit: () => ({ status: () => ({ head: auditHead, count: 8, off: null }), verify: () => { verifies++; return { ok: true, head: auditHead, counts: {}, anchors: 0 }; } }),
+		respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
+		readBody: (req: IncomingMessage) => new Promise((resolve, reject) => { let s = ""; req.on("data", (c) => { s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
+		logmd: async (x: string) => { logs.push(x); }, now,
+	});
+	const server = createServer((req, res) => {
+		const url = new URL(req.url ?? "/", "http://broker");
+		if (isCeremonyPath(url.pathname)) { void cer.handle(req, res, url); return; }
+		res.writeHead(401, { "content-type": "application/json" }); res.end('{"error":"missing or wrong bearer token"}');
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+	const port = (server.address() as any).port;
+	const page = { host: CEREMONY_HOST };
+	const writer = { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" };
+	const GET = (p: string, h: Record<string, string> = page) => rawHttp(port, "GET", p, h);
+	const POST = (p: string, body: unknown = {}, h: Record<string, string> = writer) => rawHttp(port, "POST", p, h, body);
+	try {
+		check("ceremony T3: the tokenless surface answers at Host localhost:8471 and its WebAuthn origin is http://localhost:8471",
+			CEREMONY_HOST === "localhost:8471" && ORIGIN_BROKER === "http://localhost:8471");
+		check("ceremony T3: isCeremonyPath covers /approve, /approve/…, /ceremony/… and nothing like them",
+			["/approve", "/approve/", "/approve/p-abcdefghij", "/ceremony/plans"].every(isCeremonyPath) && !["/approvex", "/v1/plans", "/", "/approve-x", "/ceremonyx"].some(isCeremonyPath));
+
+		// ---- Host: exactly localhost:8471 --------------------------------------------------------------------------------
+		const hosts = await Promise.all([`127.0.0.1:${port}`, "localhost", "localhost:8470", "localhost:8471.evil.example", "LOCALHOST:8471", "evil.example"].map((h) => GET("/approve/", { host: h })));
+		check("ceremony T3: any Host other than exactly localhost:8471 is refused (403), with the security headers",
+			hosts.every((r) => r.status === 403 && headersOk(r.headers) && !r.text.includes("<html")), hosts.map((r) => r.status).join(","));
+
+		// ---- static files: the fixed list, exact -------------------------------------------------------------------------
+		const statics = await Promise.all(Object.keys(STATIC_FILES).map(async (p) => ({ p, r: await GET(p) })));
+		check("ceremony T3: every file of the fixed static list is served (200, its own type, the security headers)",
+			statics.every(({ p, r }) => r.status === 200 && r.headers["content-type"] === STATIC_FILES[p].type && headersOk(r.headers)), statics.filter(({ r }) => r.status !== 200).map(({ p, r }) => `${p} ${r.status}`).join(", "));
+		check("ceremony T3: the static list is exactly the page, its scripts, styles, icon and the two fonts (11 paths)",
+			Object.keys(STATIC_FILES).sort().join() === ["/approve", "/approve/", "/approve/passkeys", "/approve/approve.js", "/approve/passkeys.js", "/approve/common.js", "/approve/approve.css", "/approve/tokens.css", "/approve/favicon.svg", "/approve/fonts/InstrumentSans-var.ttf", "/approve/fonts/JetBrainsMono-var.ttf"].sort().join());
+		const planPage = await GET("/approve/p-abcdefghij"), idx = await GET("/approve/");
+		check("ceremony T3: /approve/<plan id> serves the page itself (index.html)", planPage.status === 200 && planPage.text === idx.text && /<html/i.test(idx.text));
+		const misses = await Promise.all(["/approve/index.html", "/approve/fonts/", "/approve/fonts", "/approve/approve-web/approve.js", "/approve/approve.js/", "/approve/..%2fceremony.ts", "/approve/%2e%2e/ceremony.ts",
+			"/approve/p-ABCDEFGHIJ", "/approve/p-abc", "/approve/passkeys/", "/approve/OFL-InstrumentSans.txt", "/approve/tokens.css%00", "/approve/tokens.css;.ts", "/approve//etc/hosts"].map(async (p) => ({ p, r: await GET(p) })));
+		check("ceremony T3: anything not on the list is 404 with the headers: no directory listing, no other file, no encoded traversal",
+			misses.every(({ p, r }) => (r.status === 404 || (p.includes("%2e") && r.status === 401)) && (r.status === 401 || headersOk(r.headers)) && !r.text.includes("import ")),
+			misses.map(({ p, r }) => `${p} ${r.status}`).join(", "));
+		const trav = await Promise.all(["GET /approve/../ceremony.ts HTTP/1.1", "GET /approve/../../broker/ceremony.ts HTTP/1.1", "GET /approve/fonts/../../ceremony.ts HTTP/1.1", "GET /ceremony/../approve/../ceremony.ts HTTP/1.1"].map((l) => rawSocket(port, l, CEREMONY_HOST)));
+		check("ceremony T3: a raw '..' target never reaches a file (normalised out of the ceremony paths: 401 or 404, no source text)",
+			trav.every((x) => /^HTTP\/1\.1 (401|404) /.test(x) && !x.includes("createCeremony") && !x.includes("import ")), trav.map((x) => x.split("\r\n")[0]).join(" | "));
+		const html = [readFileSync(STATIC_FILES["/approve/"].file, "utf8"), readFileSync(STATIC_FILES["/approve/passkeys"].file, "utf8")];
+		check("ceremony T3: the pages hold no inline script, no inline style, no event-handler attributes (the CSP would refuse them)",
+			html.every((h) => !/<script(?![^>]*\bsrc=)[^>]*>/i.test(h) && !/\sstyle\s*=/i.test(h) && !/\son[a-z]+\s*=/i.test(h) && !/<style/i.test(h)));
+		const allText = Object.values(STATIC_FILES).filter((f) => !f.file.endsWith(".ttf")).map((f) => readFileSync(f.file, "utf8")).join("\n");
+		check("ceremony T3: the static files load nothing from elsewhere (no http(s):// URL but the broker's own origin, no CDN) and hold no IPv4 address",
+			!/https?:\/\/(?!localhost:8471\b|www\.w3\.org\/2000\/svg)/.test(allText) && !/\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/.test(allText));
+		check("ceremony T3: the page scripts render broker text with textContent only (no innerHTML, outerHTML, insertAdjacentHTML or document.write)",
+			!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(allText));
+
+		// ---- methods, unknown routes, headers on every kind of answer -----------------------------------------------------
+		const put = await rawHttp(port, "PUT", "/ceremony/plans", page), del = await rawHttp(port, "DELETE", "/approve/", page);
+		const nope = await GET("/ceremony/nope"), getPost = await GET("/ceremony/passkeys/test-options"), postGet = await POST("/ceremony/plans");
+		check("ceremony T3: other methods are 405; an unknown ceremony, a GET on a POST route and a POST on a GET route are 404; all with the headers",
+			put.status === 405 && del.status === 405 && nope.status === 404 && getPost.status === 404 && postGet.status === 404 && [put, del, nope, getPost, postGet].every((r) => headersOk(r.headers)),
+			[put, del, nope, getPost, postGet].map((r) => r.status).join(","));
+
+		// ---- passkeys: trust on first use, then an extra one only with an existing assertion --------------------------------
+		const k1 = softKey(), k2 = softKey(), k3 = softKey();
+		const pk0 = json((await GET("/ceremony/passkeys")).text);
+		check("ceremony T3: GET /ceremony/passkeys with none registered lists none (and the broker's origin and RP ID)", pk0?.credentials?.length === 0 && pk0.origin === ORIGIN_BROKER && pk0.rp_id === "localhost");
+		const ro1 = json((await POST("/ceremony/passkeys/register-options")).text);
+		check("ceremony T3: first registration options need no existing passkey", ro1?.existing_assertion_required === false && typeof ro1?.publicKey?.challenge === "string");
+		const reg1 = await POST("/ceremony/passkeys/register", softRegistration(k1, ro1.publicKey.challenge, ORIGIN_BROKER));
+		check("ceremony T3: the first passkey registers at the broker origin (trust on first use), logged to LOG.md", reg1.status === 200 && json(reg1.text)?.registered === 1 && logs.some((l) => /^Passkey registered\*\* \(broker approval page/.test(l)), reg1.text.slice(0, 200));
+		const ro2 = json((await POST("/ceremony/passkeys/register-options")).text);
+		const reg2bare = await POST("/ceremony/passkeys/register", softRegistration(k2, ro2.publicKey.challenge, ORIGIN_BROKER));
+		check("ceremony T3: an extra passkey WITHOUT an assertion from a registered one is refused (400), nothing stored", reg2bare.status === 400 && wa.count() === 1, reg2bare.text.slice(0, 160));
+		const ro3 = json((await POST("/ceremony/passkeys/register-options")).text);
+		const reg2wrong = await POST("/ceremony/passkeys/register", softRegistration(k2, ro3.publicKey.challenge, ORIGIN_BROKER, softAssertion(k3, ro3.existing.publicKey.challenge, ORIGIN_BROKER)));
+		check("ceremony T3: an extra passkey 'vouched for' by an unregistered key is refused", reg2wrong.status === 400 && wa.count() === 1, reg2wrong.text.slice(0, 160));
+		const ro4 = json((await POST("/ceremony/passkeys/register-options")).text);
+		const reg2 = await POST("/ceremony/passkeys/register", softRegistration(k2, ro4.publicKey.challenge, ORIGIN_BROKER, softAssertion(k1, ro4.existing.publicKey.challenge, ORIGIN_BROKER)));
+		check("ceremony T3: an extra passkey with an assertion from the registered one is accepted", reg2.status === 200 && wa.count() === 2, reg2.text.slice(0, 160));
+		const to = json((await POST("/ceremony/passkeys/test-options")).text);
+		const tst = await POST("/ceremony/passkeys/test", softAssertion(k2, to.publicKey.challenge, ORIGIN_BROKER));
+		const to2 = json((await POST("/ceremony/passkeys/test-options")).text);
+		const tstC = await POST("/ceremony/passkeys/test", softAssertion(k2, to2.publicKey.challenge, ORIGIN_CONSOLE));
+		check("ceremony T3: the Touch ID test verifies at the broker origin; the same signed at the console origin is refused", tst.status === 200 && json(tst.text)?.ok === true && tstC.status === 400, `${tst.status} ${tstC.status}`);
+
+		// ---- writes refused without Origin / Sec-Fetch-Site (and they change nothing) ---------------------------------------
+		const a = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "before ceremony test" }, key: "t3-a" });
+		const b = await pp.create({ verb: "snapshot_create", args: { vm: "lab-2", name: "other plan" }, key: "t3-b" });
+		const live0 = wa.liveChallenges();
+		const bad = await Promise.all([
+			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, "sec-fetch-site": "same-origin" }),
+			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: ORIGIN_CONSOLE, "sec-fetch-site": "same-origin" }),
+			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: "null", "sec-fetch-site": "same-origin" }),
+			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: ORIGIN_BROKER }),
+			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-site" }),
+			POST(`/ceremony/plans/${a.id}/deny`, {}, { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "cross-site" }),
+			POST(`/ceremony/plans/${a.id}/deny`, {}, { host: `127.0.0.1:${port}`, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" }),
+			POST("/ceremony/passkeys/register-options", {}, { host: CEREMONY_HOST, origin: ORIGIN_CONSOLE, "sec-fetch-site": "same-origin" }),
+		]);
+		check("ceremony T3: a POST without Origin http://localhost:8471, without Sec-Fetch-Site same-origin or at another Host is refused (403, headers)",
+			bad.every((r) => r.status === 403 && headersOk(r.headers)), bad.map((r) => r.status).join(","));
+		check("ceremony T3: the refused writes changed nothing (plan still pending, no challenge issued)", pp.get(a.id).status === "pending" && wa.liveChallenges() === live0, `${pp.get(a.id).status}, ${wa.liveChallenges()} vs ${live0}`);
+
+		// ---- reading: the list and one plan, from the broker's own record with the FULL digest ------------------------------
+		const lst = json((await GET("/ceremony/plans")).text);
+		const one = json((await GET(`/ceremony/plans/${a.id}`)).text);
+		const digA = planDigest(pp.get(a.id) as any);
+		check("ceremony T3: GET /ceremony/plans lists the waiting plans with the full digest, no token needed",
+			lst?.plans?.length === 2 && lst.plans.some((p: any) => p.id === a.id && p.digest === digA) && /^[0-9a-f]{64}$/.test(digA));
+		check("ceremony T3: GET /ceremony/plans/<id> is the canonical view: verb, summary, every resolved argument, full digest, expiry, status",
+			one?.plan?.id === a.id && one.plan.verb === "snapshot_create" && one.plan.summary === a.summary && JSON.stringify(one.plan.resolved) === JSON.stringify(a.resolved)
+			&& one.plan.digest === digA && one.plan.expires === a.expires && one.plan.status === "pending" && one.plan.decision === null, JSON.stringify(one).slice(0, 300));
+		check("ceremony T3: an unknown plan is 404 (headers on), a malformed id is 404", (await GET("/ceremony/plans/p-zzzzzzzzzzzz")).status === 404 && (await GET("/ceremony/plans/p-x")).status === 404);
+
+		// ---- approve at :8471 with a software assertion ----------------------------------------------------------------------
+		const oa = json((await POST(`/ceremony/plans/${a.id}/options`)).text);
+		check("ceremony T3: options carry the plan's current digest and a challenge for approve:<id>:<digest> (and no plan record)",
+			oa?.digest === digA && typeof oa?.publicKey?.challenge === "string" && oa.plan === undefined);
+		const assertA = softAssertion(k1, oa.publicKey.challenge, ORIGIN_BROKER);
+		const apA = await POST(`/ceremony/plans/${a.id}/approve`, { assertion: assertA });
+		const apJ = json(apA.text);
+		const fileA = JSON.parse(readFileSync(join(dir, "plans", `${a.id}.json`), "utf8"));
+		const kept = fileA.decision?.assertion;
+		check("ceremony T3: a software assertion at :8471 approves the plan; the answer is the broker's view of it (approved, by passkey)",
+			apA.status === 200 && apJ?.plan?.status === "approved" && apJ.plan.decision?.via === "passkey" && pp.get(a.id).status === "approved", apA.text.slice(0, 200));
+		check("ceremony T3: the plan record keeps the raw assertion, its purpose, nonce and the BROKER origin (the audit chain's evidence)",
+			kept?.origin === ORIGIN_BROKER && kept.purpose === `approve:${a.id}:${digA}` && kept.authenticatorData === assertA.authenticatorData && kept.clientDataJSON === assertA.clientDataJSON
+			&& kept.signature === assertA.signature && kept.credential === k1.credId.toString("base64url") && /^[A-Za-z0-9_-]{43}$/.test(kept.nonce), JSON.stringify(kept ?? null).slice(0, 200));
+		check("ceremony T3: no reply carries the kept assertion", !apA.text.includes(assertA.signature) && !(await GET(`/ceremony/plans/${a.id}`)).text.includes(assertA.signature) && !(await GET("/ceremony/plans")).text.includes(assertA.signature));
+		const again = await POST(`/ceremony/plans/${a.id}/approve`, { assertion: assertA });
+		check("ceremony T3: approving the approved plan again is 409", again.status === 409, String(again.status));
+		const ob = json((await POST(`/ceremony/plans/${b.id}/options`)).text);
+		const onB = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: assertA });
+		check("ceremony T3: the same assertion on another plan is refused (400), that plan stays pending", onB.status === 400 && pp.get(b.id).status === "pending", onB.text.slice(0, 160));
+		const crossSigned = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: softAssertion(k1, oa.publicKey.challenge, ORIGIN_BROKER) });
+		check("ceremony T3: an assertion over another plan's challenge is refused", crossSigned.status === 400 && pp.get(b.id).status === "pending");
+		// Content change between options and Touch ID: the challenge was for the old digest.
+		const fileB = join(dir, "plans", `${b.id}.json`);
+		const jb = JSON.parse(readFileSync(fileB, "utf8")); jb.summary = `${jb.summary} (changed)`; writeFileSync(fileB, JSON.stringify(jb));
+		const changed = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: softAssertion(k1, ob.publicKey.challenge, ORIGIN_BROKER) });
+		check("ceremony T3: after a content change the assertion for the old content is refused, the plan stays pending",
+			changed.status === 400 && pp.get(b.id).status === "pending" && json((await GET(`/ceremony/plans/${b.id}`)).text)?.plan?.digest !== ob.digest, changed.text.slice(0, 160));
+		// Origins: an assertion made at the console origin on the broker route, and console options used on the broker route.
+		const ob2 = json((await POST(`/ceremony/plans/${b.id}/options`)).text);
+		const atConsole = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: softAssertion(k1, ob2.publicKey.challenge, ORIGIN_CONSOLE) });
+		const oc = pp.approveOptions(b.id) as any;
+		const consoleOpts = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: softAssertion(k1, oc.publicKey.challenge, ORIGIN_BROKER) });
+		check("ceremony T3: an assertion signed at the console origin, or over a challenge issued to the console, is refused on the broker page",
+			atConsole.status === 400 && consoleOpts.status === 400 && pp.get(b.id).status === "pending", `${atConsole.status} ${consoleOpts.status}`);
+		const noAssert = await POST(`/ceremony/plans/${b.id}/approve`, {});
+		check("ceremony T3: approve without an assertion is refused, nothing changes", noAssert.status === 400 && pp.get(b.id).status === "pending", String(noAssert.status));
+
+		// ---- stage 1: the console path still works (default origin, the same approve function) ------------------------------
+		const oc2 = pp.approveOptions(b.id) as any;
+		const viaConsole = await pp.approve(b.id, softAssertion(k2, oc2.publicKey.challenge, ORIGIN_CONSOLE));
+		const fb = JSON.parse(readFileSync(fileB, "utf8"));
+		check("ceremony T3: stage 1: the console's approve path still approves (console origin kept on the record)",
+			viaConsole.status === "approved" && fb.decision?.assertion?.origin === ORIGIN_CONSOLE, `${viaConsole.status} ${fb.decision?.assertion?.origin}`);
+
+		// ---- deny -----------------------------------------------------------------------------------------------------------
+		const c = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "to deny" }, key: "t3-c" });
+		const dn = await POST(`/ceremony/plans/${c.id}/deny`);
+		check("ceremony T3: deny on the page needs no passkey and sticks (denied, LOG.md line); options for it are then 409",
+			dn.status === 200 && json(dn.text)?.plan?.status === "denied" && pp.get(c.id).status === "denied" && logs.some((l) => l.includes(c.id) && /Plan denied/.test(l))
+			&& (await POST(`/ceremony/plans/${c.id}/options`)).status === 409, dn.text.slice(0, 160));
+		const wd = await POST(`/ceremony/plans/${a.id}/deny`);
+		check("ceremony T3: deny on an approved plan that has not started withdraws the approval", wd.status === 200 && pp.get(a.id).status === "denied" && /withdrawn/.test(String(pp.get(a.id).decision?.reason)));
+
+		// ---- rate limit on the options routes (per route, not per plan), and the 429 headers --------------------------------
+		const d = await pp.create({ verb: "snapshot_create", args: { vm: "lab-2", name: "rate" }, key: "t3-d" });
+		t += 61_000; // a fresh minute for every route
+		const burst: number[] = [];
+		for (let i = 0; i < OPTIONS_PER_MINUTE + 1; i++) burst.push((await POST(`/ceremony/plans/${d.id}/options`)).status);
+		const r429 = await POST(`/ceremony/plans/${d.id}/options`);
+		const other = await POST("/ceremony/passkeys/test-options");
+		check(`ceremony T3: plan options are limited to ${OPTIONS_PER_MINUTE} a minute (the next is 429 with the headers); another options route is counted apart`,
+			burst.slice(0, OPTIONS_PER_MINUTE).every((s) => s === 200) && burst[OPTIONS_PER_MINUTE] === 429 && r429.status === 429 && headersOk(r429.headers) && other.status === 200, burst.join(","));
+		t += 61_000;
+		check("ceremony T3: a minute later options are issued again", (await POST(`/ceremony/plans/${d.id}/options`)).status === 200);
+		const lim = (() => { let x = 0; const l = createLimiter(2, 1000, () => x); const r = [l("k"), l("k"), l("k"), l("j")]; x = 1001; r.push(l("k")); return r.join(); })();
+		check("ceremony T3: the limiter is a sliding window per key", lim === "true,true,false,true,true", lim);
+		let regBurst = 0;
+		for (let i = 0; i < OPTIONS_PER_MINUTE + 1; i++) if ((await POST("/ceremony/passkeys/register-options")).status === 429) regBurst++;
+		check("ceremony T3: registration options are rate-limited too", regBurst === 1, String(regBurst));
+
+		// ---- the audit footer: head seq + 16 hex, verify cached for 10 minutes ----------------------------------------------
+		t += AUDIT_VERIFY_EVERY_MS + 1;
+		const v0 = verifies;
+		const f1 = json((await GET("/ceremony/plans")).text)?.audit;
+		await GET("/ceremony/passkeys"); await GET(`/ceremony/plans/${d.id}`);
+		check("ceremony T3: the footer shows the chain head (seq and first 16 hex), the count and the last verify result",
+			f1?.available === true && f1.head?.seq === 7 && f1.head?.hash16 === "ab".repeat(8) && f1.count === 8 && f1.verify?.ok === true && typeof f1.verify?.at === "string", JSON.stringify(f1));
+		check("ceremony T3: the full verify runs at most once per 10 minutes, not on every page load", verifies === v0 + 1, `${verifies - v0} verifies for 3 loads`);
+		t += AUDIT_VERIFY_EVERY_MS + 1; await GET("/ceremony/plans");
+		check("ceremony T3: after 10 minutes the verify runs again", verifies === v0 + 2, String(verifies - v0));
+
+		// ---- a fault is a 500 with the headers, not a crash ------------------------------------------------------------------
+		listThrows = true;
+		const boom = await GET("/ceremony/plans");
+		listThrows = false;
+		check("ceremony T3: a fault inside a route is a 500 'internal error' with the headers (no stack in the answer)",
+			boom.status === 500 && headersOk(boom.headers) && json(boom.text)?.error === "internal error" && !boom.text.includes("planted"), boom.text.slice(0, 120));
+	} finally {
+		await new Promise<void>((r) => server.close(() => r()));
+		rmSync(dir, { recursive: true, force: true });
+	}
+}

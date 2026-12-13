@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- index.html: the broker's approval page (roadmap 3.2, Task 3). Served by the BROKER at http://localhost:8471/approve/ (the
+     waiting plans) and /approve/<plan id> (one plan), without a token. The plan shown comes from the broker's own record;
+     approving runs Touch ID here, at this origin, and the broker checks the signature itself. Behaviour: approve.js. No inline
+     script or style (the page's Content-Security-Policy allows only files from this origin). -->
+<html lang="en-GB" data-theme="dark">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vmh000 broker · approve</title>
+<link rel="icon" type="image/svg+xml" href="/approve/favicon.svg">
+<link rel="stylesheet" href="/approve/tokens.css">
+<link rel="stylesheet" href="/approve/approve.css">
+<script type="module" src="/approve/approve.js"></script>
+</head>
+<body>
+<header class="bar">
+  <a class="wordmark" href="/approve/">vmh000<span class="dot">.</span>broker</a>
+  <span class="label muted">| approvals</span>
+  <span class="spacer"></span>
+  <a class="label" href="/approve/passkeys">[P] passkeys</a>
+  <button class="btn" id="theme" type="button">[T] theme</button>
+</header>
+<main class="page stack" id="view" aria-live="polite">
+  <p class="label muted">loading…</p>
+</main>
+<footer class="foot" id="audit"></footer>
+</body>
+</html>

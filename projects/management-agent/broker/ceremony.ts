@@ -1,0 +1,249 @@
+// ceremony.ts: the broker's own approval page and its tokenless /ceremony/ routes (roadmap 3.2, Task 3, stage 1).
+//
+// Why: the owner's Touch ID approves what the BROKER shows from its own plan record, never what the agent container draws
+// (design docs/superpowers/specs/2026-12-13-approval-ceremony-design.md, Rulings B-D). This module serves:
+//   - a FIXED list of static files (approve-web/: the page, its script and style, the Intersect tokens, an icon, and the two
+//     font files the console already vendors in agent/web/fonts) at /approve/…, plus the page itself at /approve/<plan id>
+//     and /approve/passkeys. No directory listing and no path is ever joined from the request: a path not in the list is 404.
+//   - JSON under /ceremony/: GET plans, GET plans/<id>, POST plans/<id>/options|approve|deny, GET passkeys,
+//     POST passkeys/register-options|register|test-options|test.
+//
+// Rules (global constraints, binding):
+//   - Routed BEFORE the bearer-token check (broker.ts startServer). No token: the container can reach Mac loopback through
+//     Docker Desktop's proxy, so NOTHING here changes state without a verified user-verified assertion from a registered
+//     passkey at the broker's origin, except deny (harmless; possible with the token already) and the FIRST passkey's
+//     registration (trust on first use, as on the console today).
+//   - `Host` must be exactly localhost:8471 (DNS rebinding); every POST needs `Origin: http://localhost:8471` and
+//     `Sec-Fetch-Site: same-origin`. Every answer (errors included) carries CEREMONY_HEADERS.
+//   - The options routes are rate-limited (20 a minute per route, not per plan) and the challenge map is capped (webauthn.ts),
+//     so a loopback caller cannot churn challenges.
+//   - Replies go through the broker's `respond` (its JSON send: scrubbed like every other reply). The page renders every
+//     string with textContent.
+//
+// This module imports no broker state: broker.ts passes everything in (createCeremony's deps), so the self-test and the dev
+// page check can run it against scratch stores. Importing it has no side effects.
+import { readFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
+
+/** The one Host the tokenless surface answers (from ORIGIN_BROKER: "localhost:8471"). */
+export const CEREMONY_HOST = new URL(ORIGIN_BROKER).host;
+/** Headers on EVERY tokenless answer (static files, JSON, refusals). The CSP allows only same-origin scripts, styles, fonts
+ *  and images: no inline script or style, no framing, no <base>, no form posts. */
+export const CEREMONY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+	"content-security-policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+	"x-frame-options": "DENY",
+	"cache-control": "no-store",
+	"referrer-policy": "no-referrer",
+	"x-content-type-options": "nosniff",
+});
+/** Options routes: at most this many per route per minute (roadmap 3.2 Task 3, controller ruling). */
+export const OPTIONS_PER_MINUTE = 20;
+/** The audit footer's verify result is recomputed at most this often (a full verify reads the whole chain). */
+export const AUDIT_VERIFY_EVERY_MS = 10 * 60_000;
+
+/** True for every path this module owns (and so answers WITHOUT the bearer token). */
+export const isCeremonyPath = (p: string) => p === "/approve" || p.startsWith("/approve/") || p === "/ceremony" || p.startsWith("/ceremony/");
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WEB = join(HERE, "approve-web");
+// The console's vendored fonts (OFL; copied from the intersect-design skill). Served from the agent's folder by a fixed
+// mapping rather than copied a second time (380 KB of binaries); the container has no bind mount of this folder.
+const FONTS = join(HERE, "..", "agent", "web", "fonts");
+const T = { html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", svg: "image/svg+xml", ttf: "font/ttf" };
+/** The complete list of static files: request path -> file and type. Nothing else is ever read for a request. */
+export const STATIC_FILES: Readonly<Record<string, { file: string; type: string }>> = Object.freeze({
+	"/approve": { file: join(WEB, "index.html"), type: T.html },
+	"/approve/": { file: join(WEB, "index.html"), type: T.html },
+	"/approve/passkeys": { file: join(WEB, "passkeys.html"), type: T.html },
+	"/approve/approve.js": { file: join(WEB, "approve.js"), type: T.js },
+	"/approve/passkeys.js": { file: join(WEB, "passkeys.js"), type: T.js },
+	"/approve/common.js": { file: join(WEB, "common.js"), type: T.js },
+	"/approve/approve.css": { file: join(WEB, "approve.css"), type: T.css },
+	"/approve/tokens.css": { file: join(WEB, "tokens.css"), type: T.css },
+	"/approve/favicon.svg": { file: join(WEB, "favicon.svg"), type: T.svg },
+	"/approve/fonts/InstrumentSans-var.ttf": { file: join(FONTS, "InstrumentSans-var.ttf"), type: T.ttf },
+	"/approve/fonts/JetBrainsMono-var.ttf": { file: join(FONTS, "JetBrainsMono-var.ttf"), type: T.ttf },
+});
+const PLAN = "(p-[a-z0-9]{10,40})";
+/** /approve/<plan id> serves the page (index.html); the page reads the id from its own address. */
+const PLAN_PAGE = new RegExp(`^/approve/${PLAN}$`);
+
+/** The plan store calls this module needs (plans.ts createPlans' result has them all). Views come back without the kept
+ *  assertion (plans.ts withoutAssertion). */
+export type CeremonyPlans = {
+	list: (status?: string) => any[];
+	get: (id: string) => any;
+	approveOptions: (id: string, origin?: string) => any;
+	approve: (id: string, assertion: any, origin?: string) => Promise<any>;
+	deny: (id: string, reason: unknown, opts?: { pendingOnly?: boolean }) => Promise<any>;
+};
+/** The passkey store calls (webauthn.ts createWebAuthn's result). */
+export type CeremonyWebAuthn = {
+	registrationOptions: (origin: string) => any;
+	register: (r: any, origin: string) => { label: string; fingerprint: string; created: string; alg: number };
+	assertionOptions: (purpose: string, origin: string) => any;
+	verifyAssertion: (a: any, purpose: string, origin: string) => { credential: { label: string; fingerprint: string } };
+	list: () => unknown[];
+	count: () => number;
+};
+/** The audit trail as the footer reads it: the head and count kept in memory (cheap), and a full verify (costly: cached). */
+export type CeremonyAudit = { status: () => { head: { seq: number; hash: string } | null; count: number; off?: string | null }; verify: () => any };
+export type CeremonyDeps = {
+	plans: () => CeremonyPlans;
+	wa: () => CeremonyWebAuthn;
+	/** Null when the broker has no audit trail (no key yet, or the self-test before it builds one). */
+	audit: () => CeremonyAudit | null;
+	/** The broker's JSON answer (broker.ts send: scrubbed). The security headers are already set on `res` when it is called. */
+	respond: (res: ServerResponse, status: number, body: unknown) => void;
+	readBody: (req: IncomingMessage) => Promise<any>;
+	logmd: (text: string) => Promise<unknown>;
+	/** Log a fault this module answered with 500 (broker.ts: scrubbed to its log). */
+	warn?: (text: string) => void;
+	/** Only the self-test and the dev page check change these: the Host and origin the surface accepts. Production passes
+	 *  nothing: CEREMONY_HOST and ORIGIN_BROKER. */
+	host?: string;
+	origin?: string;
+	now?: () => number;
+};
+
+/** An answer with a status (403, 404, 405, 409, 429…); `status` decides the HTTP status. */
+class CeremonyError extends Error {
+	status: number;
+	constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+/** A per-route minute limiter (sliding window of the last 60 s). Exported for the self-test. */
+export function createLimiter(limit: number, windowMs: number, now: () => number) {
+	const hits = new Map<string, number[]>();
+	return (key: string): boolean => {
+		const t = now();
+		const kept = (hits.get(key) ?? []).filter((x) => t - x < windowMs);
+		if (kept.length >= limit) { hits.set(key, kept); return false; }
+		kept.push(t); hits.set(key, kept);
+		return true;
+	};
+}
+
+/** The page's view of one plan: the broker's own record (id, verb, resolved arguments, summary), the FULL digest the owner's
+ *  Touch ID is bound to, the times, the owner-day hints the plan store computes (quiet hours `starts`, `held`), and its
+ *  decision without the kept assertion. */
+function card(p: any) {
+	const dc = p?.decision && typeof p.decision === "object"
+		? { kind: p.decision.kind, at: p.decision.at, ...(p.decision.by ? { by: p.decision.by } : {}), ...(p.decision.via ? { via: p.decision.via } : {}), ...(p.decision.reason ? { reason: p.decision.reason } : {}) }
+		: null;
+	return { id: p.id, verb: p.verb, summary: p.summary, resolved: p.resolved ?? {}, digest: p.digest, status: p.status, created: p.created, expires: p.expires,
+		console_plan: String(p.key ?? "").startsWith("console-"),
+		...(typeof p.starts === "string" ? { starts: p.starts } : {}), ...(typeof p.held === "string" ? { held: p.held } : {}), decision: dc };
+}
+
+export function createCeremony(d: CeremonyDeps) {
+	const host = d.host ?? CEREMONY_HOST;
+	const origin = d.origin ?? ORIGIN_BROKER;
+	const now = d.now ?? Date.now;
+	const allow = createLimiter(OPTIONS_PER_MINUTE, 60_000, now);
+	const limited = (key: string) => { if (!allow(key)) throw new CeremonyError(429, "too many requests for this ceremony: wait a minute and try again"); };
+	let verified: { at: number; result: any } | null = null;
+
+	/** The footer: the chain head (seq + first 16 hex), the count, and the last verify result (at most every 10 min). */
+	function footer() {
+		const a = d.audit();
+		if (!a) return { available: false, note: "no audit trail in this broker yet" };
+		const s = a.status();
+		if (!verified || now() - verified.at >= AUDIT_VERIFY_EVERY_MS) {
+			let r: any;
+			try { r = a.verify(); } catch (e: any) { r = { ok: false, why: `verify failed: ${String(e?.message ?? e).slice(0, 120)}` }; }
+			verified = { at: now(), result: r ?? { ok: false, why: "no verify result" } };
+		}
+		const v = verified.result;
+		return { available: true, head: s.head ? { seq: s.head.seq, hash16: String(s.head.hash).slice(0, 16) } : null, count: s.count,
+			...(s.off ? { note: String(s.off).slice(0, 200) } : {}),
+			verify: { ok: v?.ok === true, ...(v?.ok === true ? {} : { seq: v?.seq ?? null, why: String(v?.why ?? "unknown").slice(0, 200) }), at: new Date(verified.at).toISOString() } };
+	}
+
+	type Get = (m: RegExpMatchArray) => unknown | Promise<unknown>;
+	type Post = (b: any, m: RegExpMatchArray) => unknown | Promise<unknown>;
+	const GETS: [RegExp, Get][] = [
+		[/^\/ceremony\/plans$/, () => ({ origin, rp_id: RP_ID, plans: d.plans().list("pending").map(card), audit: footer() })],
+		[new RegExp(`^/ceremony/plans/${PLAN}$`), (m) => ({ origin, rp_id: RP_ID, plan: card(d.plans().get(m[1])), audit: footer() })],
+		[/^\/ceremony\/passkeys$/, () => ({ origin, rp_id: RP_ID, credentials: d.wa().list(), audit: footer() })],
+	];
+	const POSTS: [RegExp, Post][] = [
+		// Options for the plan's content as the broker holds it NOW (purpose approve:<id>:<digest>); the page compares the digest
+		// with the one it shows before it asks for Touch ID. Only the digest and the WebAuthn options go back (not the record).
+		[new RegExp(`^/ceremony/plans/${PLAN}/options$`), (_b, m) => {
+			limited("plan-options");
+			const o = d.plans().approveOptions(m[1], origin);
+			return { digest: o.digest, nonce: o.nonce, publicKey: o.publicKey };
+		}],
+		// The same approve function the console's route uses (plans.ts approve: digest re-computed from the file, assertion
+		// verified at THIS origin, kept on the plan), then the plan as the broker now holds it.
+		[new RegExp(`^/ceremony/plans/${PLAN}/approve$`), async (b, m) => {
+			await d.plans().approve(m[1], b?.assertion, origin);
+			return { plan: card(d.plans().get(m[1])) };
+		}],
+		// Deny (pending) or withdraw (approved, not started): needs nothing, as on the console. The reason is fixed text.
+		[new RegExp(`^/ceremony/plans/${PLAN}/deny$`), async (_b, m) => {
+			await d.plans().deny(m[1], "denied on the broker approval page");
+			return { plan: card(d.plans().get(m[1])) };
+		}],
+		[/^\/ceremony\/passkeys\/register-options$/, () => { limited("register-options"); return d.wa().registrationOptions(origin); }],
+		// The first passkey is trust on first use; any later one needs an assertion from a registered one (webauthn.ts register).
+		[/^\/ceremony\/passkeys\/register$/, async (b) => {
+			const wa = d.wa();
+			const c = wa.register(b, origin);
+			await d.logmd(`Passkey registered** (broker approval page, roadmap 3.2): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${wa.count()} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
+			return { ok: true, fingerprint: c.fingerprint, label: c.label, created: c.created, registered: wa.count() };
+		}],
+		[/^\/ceremony\/passkeys\/test-options$/, () => { limited("test-options"); return d.wa().assertionOptions("assert-test", origin); }],
+		[/^\/ceremony\/passkeys\/test$/, (b) => { const c = d.wa().verifyAssertion(b, "assert-test", origin).credential; return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
+	];
+
+	/** Answer one request on a ceremony path (isCeremonyPath). Returns the HTTP status sent. Never throws: every fault is
+	 *  answered here, with the security headers. */
+	async function handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
+		for (const [k, v] of Object.entries(CEREMONY_HEADERS)) res.setHeader(k, v);
+		const answer = (status: number, body: unknown) => { d.respond(res, status, body); return status; };
+		try {
+			// DNS rebinding: only the exact Host the page is served under (a name that resolves to loopback is not enough).
+			if (req.headers.host !== host) throw new CeremonyError(403, `refused: this page answers only at ${host}`);
+			const path = url.pathname;
+			if (req.method === "POST") {
+				// A write is accepted only from the broker's own page: the browser sets both headers, a page elsewhere cannot.
+				if (req.headers.origin !== origin) throw new CeremonyError(403, `refused: a write must come from ${origin}`);
+				if (req.headers["sec-fetch-site"] !== "same-origin") throw new CeremonyError(403, "refused: a write must come from the page itself (Sec-Fetch-Site: same-origin)");
+				for (const [re, route] of POSTS) {
+					const m = path.match(re);
+					if (m) return answer(200, await route(await d.readBody(req), m));
+				}
+				throw new CeremonyError(404, "no such ceremony");
+			}
+			if (req.method !== "GET") throw new CeremonyError(405, "only GET and POST here");
+			const file = STATIC_FILES[path] ?? (PLAN_PAGE.test(path) ? STATIC_FILES["/approve/"] : undefined);
+			if (file) {
+				let data: Buffer;
+				try { data = readFileSync(file.file); } catch { throw new CeremonyError(404, "not found"); }
+				res.writeHead(200, { "content-type": file.type, "content-length": String(data.length) });
+				res.end(data);
+				return 200;
+			}
+			for (const [re, route] of GETS) {
+				const m = path.match(re);
+				if (m) return answer(200, await route(m));
+			}
+			throw new CeremonyError(404, "not found");
+		} catch (e: any) {
+			// The plan store's refusals are the broker's VerbError (not importable here: broker.ts starts the broker on import),
+			// known by its class name and numeric status; anything else is a fault (500, logged).
+			const verbError = e?.constructor?.name === "VerbError" && Number.isInteger(e?.status) && e.status >= 400 && e.status < 600;
+			const status = e instanceof CeremonyError || e instanceof WebAuthnError || verbError ? e.status : 500;
+			if (res.headersSent) { res.destroy(); return status; }
+			if (e?.close === true) { res.setHeader("connection", "close"); res.once("finish", () => req.destroy()); }
+			if (status === 500) d.warn?.(`ceremony: ${String(e?.stack ?? e).slice(0, 400)}`);
+			return answer(status, { error: status === 500 ? "internal error" : String(e?.message ?? e) });
+		}
+	}
+	return { handle, footer };
+}

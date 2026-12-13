@@ -1,0 +1,112 @@
+/* approve.css: the broker's approval page and passkey page (roadmap 3.2, Task 3), in the Intersect house style.
+   Built on tokens.css (vendored from the console); only the component rules this page needs, written after the console's
+   intersect/bundle.css and app.css (same class names: .btn, .tag, .callout, .meta-row, .section-label, .label, .wordmark).
+   The page's CSP allows only same-origin styles: no inline style anywhere, so every look is a class here. No shadows on
+   chrome; one accent (lime) for the content digest block and the one accent button per view. */
+
+@font-face { font-family: "Instrument Sans"; src: url("/approve/fonts/InstrumentSans-var.ttf") format("truetype"); font-weight: 400 700; font-stretch: 75% 100%; font-style: normal; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("/approve/fonts/JetBrainsMono-var.ttf") format("truetype"); font-weight: 300 800; font-style: normal; font-display: swap; }
+
+:root {
+  color-scheme: light;
+  --rule: 1px solid var(--hairline);
+  --label-size: 12px; --label-tr: 0.06em;
+  --dur-1: 120ms; --dur-2: 200ms; --ease: cubic-bezier(.2, 0, 0, 1);
+  /* Status words in readable contrast (the console's app.css rule): status colours mixed towards ink on light. */
+  --success-text: color-mix(in oklab, var(--success) 75%, var(--ink));
+  --warning-text: color-mix(in oklab, var(--warning) 70%, var(--ink));
+  --error-text: color-mix(in oklab, var(--error) 75%, var(--ink));
+}
+[data-theme="dark"] { color-scheme: dark; --success-text: var(--success); --warning-text: var(--warning); --error-text: var(--error); }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--canvas); color: var(--ink); }
+body { font-family: var(--font-sans); font-size: 16px; line-height: 1.5; font-variant-numeric: tabular-nums lining-nums; -webkit-font-smoothing: antialiased; }
+a { color: inherit; text-underline-offset: 3px; }
+a:hover { color: var(--accent-text); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+::selection { background: var(--accent); color: var(--on-accent); }
+
+/* ---- frame: top bar, one article column, footer --------------------------------------------------------------- */
+.bar { display: flex; align-items: center; gap: var(--sp-4); height: var(--nav-h); padding: 0 var(--gutter); border-bottom: var(--rule); }
+.bar .spacer { flex: 1; }
+.wordmark { font-family: var(--font-mono); font-size: 14px; font-weight: 500; letter-spacing: 0; text-decoration: none; white-space: nowrap; }
+.wordmark .dot { color: var(--accent-text); }
+[data-theme="dark"] .wordmark .dot { color: var(--accent); }
+.page { max-width: calc(var(--measure) + 2 * var(--gutter)); margin: 0 auto; padding: var(--sp-7) var(--gutter) var(--sp-8); }
+/* Two classes, so it outranks the single-class "margin: 0" of .display, .lede and the lists below. */
+.page.stack > * + * { margin-top: var(--sp-5); }
+.page.stack > .display + .lede { margin-top: var(--sp-3); }
+.foot { max-width: calc(var(--measure) + 2 * var(--gutter)); margin: 0 auto; padding: var(--sp-5) var(--gutter) var(--sp-7); border-top: var(--rule); display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); color: var(--muted); }
+
+/* ---- type ------------------------------------------------------------------------------------------------------ */
+.label { font-family: var(--font-mono); font-size: var(--label-size); line-height: 1.2; letter-spacing: var(--label-tr); text-transform: uppercase; font-weight: 500; }
+.muted { color: var(--muted); }
+/* Identifiers keep their case (plan ids, hex): the owner compares them with other screens and LOG.md. */
+.label.nocase { text-transform: none; letter-spacing: 0.02em; }
+.display { font-size: 44px; line-height: 1.0; letter-spacing: -0.04em; font-weight: 400; margin: 0; overflow-wrap: anywhere; }
+.lede { font-size: 18px; line-height: 1.4; letter-spacing: -0.008em; color: var(--ink-2); margin: 0; overflow-wrap: anywhere; }
+.body-sm { font-size: 14px; line-height: 1.5; color: var(--ink-2); margin: 0; }
+.mono { font-family: var(--font-mono); }
+.section-label { display: flex; align-items: center; gap: var(--sp-3); color: var(--muted); font-family: var(--font-mono); font-size: var(--label-size); letter-spacing: var(--label-tr); text-transform: uppercase; font-weight: 500; line-height: 1.2; }
+.section-label::before { content: "|"; }
+.section-label::after { content: ""; flex: 1; border-top: var(--rule); }
+
+/* ---- the content digest: the owner compares its first 8 hex with the console card ------------------------------ */
+.digest { border: var(--rule); border-radius: var(--r-md); overflow: hidden; }
+.digest .head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-4); padding: var(--sp-4) var(--sp-5); background: var(--accent); color: var(--on-accent); }
+.digest .head .label { color: var(--on-accent); }
+.digest .short { font-family: var(--font-mono); font-size: 48px; line-height: 1; letter-spacing: 0.02em; font-weight: 500; }
+.digest .full { padding: var(--sp-3) var(--sp-5); font-family: var(--font-mono); font-size: 14px; line-height: 1.55; color: var(--ink); background: var(--surface); overflow-wrap: anywhere; word-spacing: 0.4em; }
+
+/* ---- labelled rows ----------------------------------------------------------------------------------------------- */
+dl.rows { margin: 0; border-top: var(--rule); }
+.meta-row { display: grid; grid-template-columns: minmax(120px, 1fr) 2.4fr; gap: var(--sp-3); padding: var(--sp-2) 0; border-bottom: var(--rule); align-items: baseline; }
+.meta-row dt { font-family: var(--font-mono); font-size: var(--label-size); letter-spacing: var(--label-tr); text-transform: uppercase; color: var(--muted); font-weight: 500; overflow-wrap: anywhere; }
+.meta-row dd { margin: 0; font-family: var(--font-mono); font-size: 13px; color: var(--ink); overflow-wrap: anywhere; white-space: pre-wrap; }
+
+/* ---- controls ---------------------------------------------------------------------------------------------------- */
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.btn { display: inline-flex; align-items: center; gap: var(--sp-2); height: var(--control-h); padding: 0 var(--sp-4); border: var(--rule); border-radius: var(--r-sm); background: var(--chip); color: var(--ink); font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.02em; text-transform: uppercase; font-weight: 500; cursor: pointer; text-decoration: none; transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease); }
+.btn:hover { border-color: var(--ink); color: var(--ink); }
+.btn:active { background: var(--surface-strong); }
+.btn.accent { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.btn.accent:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--on-accent); }
+.btn.accent:active { background: var(--accent-press); }
+.btn.danger { border-color: var(--error); color: var(--error-text); }
+.btn[disabled] { opacity: 0.45; pointer-events: none; }
+.field { display: grid; gap: var(--sp-2); }
+.field label { font-family: var(--font-mono); font-size: var(--label-size); letter-spacing: var(--label-tr); text-transform: uppercase; color: var(--muted); }
+.input { height: var(--control-h); padding: 0 var(--sp-3); border: var(--rule); border-radius: var(--r-sm); background: var(--surface); color: var(--ink); font-family: var(--font-mono); font-size: 13px; width: 100%; max-width: 360px; }
+.input:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.tag { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: var(--rule); border-radius: var(--r-xs); font-family: var(--font-mono); font-size: var(--label-size); letter-spacing: var(--label-tr); text-transform: uppercase; font-weight: 500; white-space: nowrap; }
+.tag.ok { border-color: var(--success); color: var(--success-text); }
+.tag.bad { border-color: var(--error); color: var(--error-text); }
+.tag.warn { border-color: var(--warning); color: var(--warning-text); }
+.tag.live::before { content: ""; width: 6px; height: 6px; border-radius: var(--r-full); background: var(--live); }
+
+/* ---- callouts (the broker's answers) ----------------------------------------------------------------------------- */
+.callout { display: grid; grid-template-columns: auto 1fr; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border: var(--rule); border-radius: var(--r-md); background: var(--surface); font-size: 14px; overflow-wrap: anywhere; }
+.callout > .label { color: var(--muted); padding-top: 3px; }
+.callout.ok > .label { color: var(--success-text); } .callout.warn > .label { color: var(--warning-text); }
+.callout.error > .label { color: var(--error-text); } .callout.note > .label { color: var(--muted); }
+.callout.ok { border-color: var(--success); } .callout.error { border-color: var(--error); } .callout.warn { border-color: var(--warning); }
+
+/* ---- the list of waiting plans ----------------------------------------------------------------------------------- */
+.plans { list-style: none; margin: 0; padding: 0; border-top: var(--rule); }
+.plans li { border-bottom: var(--rule); }
+.plans a { display: grid; grid-template-columns: 1fr auto; gap: var(--sp-2) var(--sp-4); padding: var(--sp-4) 0; text-decoration: none; }
+.plans a:hover .what { color: var(--accent-text); }
+[data-theme="dark"] .plans a:hover .what { color: var(--accent); }
+.plans .what { font-size: 20px; line-height: 1.2; letter-spacing: -0.015em; }
+.plans .summary { grid-column: 1 / -1; color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere; }
+.plans .hex { font-family: var(--font-mono); font-size: 20px; letter-spacing: 0.02em; text-align: right; }
+.plans .meta { grid-column: 1 / -1; color: var(--muted); }
+.empty { color: var(--muted); padding: var(--sp-5) 0; border-top: var(--rule); border-bottom: var(--rule); }
+
+@media (max-width: 640px) {
+  .display { font-size: 32px; }
+  .digest .short { font-size: 36px; }
+  .meta-row { grid-template-columns: 1fr; gap: var(--sp-1); }
+}
+@media (prefers-reduced-motion: reduce) { .btn { transition: none; } }

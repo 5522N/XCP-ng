@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- passkeys.html: register and test the passkeys that approve agent actions, on the BROKER's page (roadmap 3.2, Task 3).
+     Served at http://localhost:8471/approve/passkeys without a token. The first passkey is trust on first use; any later one
+     needs a signature from a registered passkey first (the broker checks both). Behaviour: passkeys.js. -->
+<html lang="en-GB" data-theme="dark">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vmh000 broker · passkeys</title>
+<link rel="icon" type="image/svg+xml" href="/approve/favicon.svg">
+<link rel="stylesheet" href="/approve/tokens.css">
+<link rel="stylesheet" href="/approve/approve.css">
+<script type="module" src="/approve/passkeys.js"></script>
+</head>
+<body>
+<header class="bar">
+  <a class="wordmark" href="/approve/">vmh000<span class="dot">.</span>broker</a>
+  <span class="label muted">| passkeys</span>
+  <span class="spacer"></span>
+  <a class="label" href="/approve/">[A] approvals</a>
+  <button class="btn" id="theme" type="button">[T] theme</button>
+</header>
+<main class="page stack">
+  <p class="label muted">| passkeys</p>
+  <h1 class="display">Approve with Touch ID.</h1>
+  <p class="lede">Nothing the agent proposes runs until you approve it on this page with a passkey and Touch ID. The broker on the Mac shows each plan from its own record and checks every signature itself, so neither the agent nor anything holding its tokens can approve for you.</p>
+  <div id="tofu" hidden></div>
+  <div class="section-label">registered</div>
+  <div id="list"><span class="label muted">loading…</span></div>
+  <div class="field"><label for="label">label for a new passkey</label><input class="input" id="label" value="owner · mac touch id" maxlength="40"></div>
+  <div class="row">
+    <button class="btn accent" id="register" type="button">register a passkey</button>
+    <button class="btn" id="test" type="button" disabled>test touch id</button>
+  </div>
+  <div id="result" aria-live="polite"></div>
+</main>
+<footer class="foot" id="audit"></footer>
+</body>
+</html>

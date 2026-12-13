@@ -13,7 +13,8 @@
 //   - Challenges are DERIVABLE (roadmap 3.2, Ruling A): challenge = base64url(SHA-256(purpose + "\n" + nonce)) with a random
 //     32-byte nonce. The purpose names what is signed (register, register-extra, assert-test, approve:<planId>:<digest>), so
 //     a kept assertion plus its purpose and nonce PROVES what the authenticator signed: verifyStoredAssertion() re-checks it
-//     later with no server state. The server keeps nonce -> {purpose, origin, expires} (single use, 2 minutes). Replay
+//     later with no server state. The server keeps challenge -> {nonce, purpose, origin, expires} (single use, 2 minutes,
+//     at most MAX_CHALLENGES live: roadmap 3.2 Task 3). Replay
 //     protection comes from these, NOT from the signature counter (passkeys often report 0).
 //   - Every ceremony requires user presence AND user verification (flags UP and UV: Touch ID / PIN).
 //   - Registration is trust-on-first-use: the first credential needs nothing more; every later one needs
@@ -37,7 +38,16 @@ export type RawAssertion = { authenticatorData: string; clientDataJSON: string; 
 /** What a verified assertion proves: which credential signed which purpose, with the nonce and raw fields to re-check it. */
 export type VerifiedAssertion = { credential: Credential; purpose: string; nonce: string; raw: RawAssertion };
 type Store = { credentials: Credential[] };
-export class WebAuthnError extends Error {}
+/** A refused ceremony. `status` is the HTTP status the broker answers with: 400 (anything wrong with the request) unless
+ *  stated, 429 when the challenge map is full (roadmap 3.2 Task 3: a loopback caller cannot grow it without bound). */
+export class WebAuthnError extends Error {
+	status: number;
+	constructor(message: string, status = 400) { super(message); this.status = status; }
+}
+/** Roadmap 3.2 Task 3: the most live (unexpired, unused) challenges the broker holds at once. The tokenless options routes are
+ *  rate-limited to 20 a minute each (ceremony.ts); three such routes at 2-minute life, registration issuing two, stay under
+ *  160, so the owner never meets the cap in normal use. A full map refuses new options with 429 after sweeping. */
+export const MAX_CHALLENGES = 256;
 
 const b64u = (b: Buffer | Uint8Array) => Buffer.from(b).toString("base64url");
 const fromB64u = (s: unknown, what: string) => {
@@ -102,15 +112,25 @@ export function verifyStoredAssertion(raw: RawAssertion, credential: Credential,
 	try {
 		if (!raw || typeof raw !== "object" || !credential || typeof credential.spki !== "string") return false;
 		if (typeof purpose !== "string" || typeof nonce !== "string" || typeof origin !== "string") return false;
+		// Roadmap 3.2 Task 3 (Task 1 review): only a nonce of the shape the broker issues (32 bytes, base64url, 43 characters)
+		// and a purpose of one line. A purpose holding "\n" could be split differently from the challenge rule's own "\n"
+		// (purpose "a\nb" with nonce "c" and purpose "a" with nonce "b\nc" hash the same text): refused outright.
+		if (!/^[A-Za-z0-9_-]{43}$/.test(nonce) || purpose.includes("\n")) return false;
 		checkAssertion(raw, credential, challengeFor(purpose, nonce), origin);
 		return true;
 	} catch { return false; }
 }
 
-export function createWebAuthn(storeFile: string) {
-	// nonce -> what it was issued for. Single use: an entry is removed when an assertion names its challenge, whatever the
-	// outcome, and expired entries are swept whenever a new one is issued.
-	const challenges = new Map<string, { purpose: string; origin: string; expires: number }>();
+/** `opts` (roadmap 3.2 Task 3): `now` the clock for challenge expiry (default Date.now; the self-test injects one), and
+ *  `maxChallenges` the cap on live challenges (default MAX_CHALLENGES; the self-test makes it small). */
+export function createWebAuthn(storeFile: string, opts: { now?: () => number; maxChallenges?: number } = {}) {
+	const now = opts.now ?? Date.now;
+	const cap = opts.maxChallenges ?? MAX_CHALLENGES;
+	// derived challenge -> what it was issued for (roadmap 3.2 Task 3: keyed by the challenge clientDataJSON names, so a
+	// lookup is one map read, not a hash per entry). Single use: an entry is removed when an assertion names its challenge,
+	// whatever the outcome; expired entries are swept whenever one is issued AND whenever one is verified.
+	const challenges = new Map<string, { nonce: string; purpose: string; origin: string; expires: number }>();
+	const sweep = () => { const t = now(); for (const [c, v] of challenges) if (v.expires < t) challenges.delete(c); };
 	// The store is the trust anchor (E034). A damaged one is a clear, logged refusal, NEVER an empty store: an empty
 	// store would mean trust on first use, so anyone could register the "first" passkey. Only a missing file is empty.
 	const load = (): Store => {
@@ -136,22 +156,24 @@ export function createWebAuthn(storeFile: string) {
 
 	/** A new single-use nonce for one purpose at one origin; returns the nonce and its derived challenge. */
 	function issue(purpose: string, origin: string): { nonce: string; challenge: string } {
-		for (const [n, v] of challenges) if (v.expires < Date.now()) challenges.delete(n);
+		sweep();
+		if (challenges.size >= cap) throw new WebAuthnError("too many ceremonies started at once: wait a minute and try again", 429);
 		const nonce = b64u(randomBytes(32));
-		challenges.set(nonce, { purpose, origin, expires: Date.now() + CHALLENGE_TTL_MS });
-		return { nonce, challenge: challengeFor(purpose, nonce) };
+		const challenge = challengeFor(purpose, nonce);
+		challenges.set(challenge, { nonce, purpose, origin, expires: now() + CHALLENGE_TTL_MS });
+		return { nonce, challenge };
 	}
-	/** Find and consume the nonce whose derived challenge clientDataJSON names; it must exist, be unexpired, have been
-	 *  issued at this origin and for this purpose. The map is small (2-minute entries), so a scan is cheap. */
+	/** Find and consume the entry for the challenge clientDataJSON names; it must exist, be unexpired, have been issued at this
+	 *  origin and for this purpose. Returns its nonce. The lookup itself sweeps every expired entry. */
 	function consume(challenge: string, purpose: string, origin: string): string {
-		let found: string | undefined;
-		for (const [n, v] of challenges) if (challengeFor(v.purpose, n) === challenge) { found = n; break; }
-		const entry = found === undefined ? undefined : challenges.get(found);
-		if (found !== undefined) challenges.delete(found); // single use, whatever the outcome
-		if (!entry || found === undefined || entry.expires < Date.now()) throw new WebAuthnError("unknown, used or expired challenge");
+		const entry = challenges.get(challenge);
+		challenges.delete(challenge); // single use, whatever the outcome
+		const expired = !!entry && entry.expires < now();
+		sweep();
+		if (!entry || expired) throw new WebAuthnError("unknown, used or expired challenge");
 		if (entry.origin !== origin) throw new WebAuthnError("challenge was issued for another origin");
 		if (entry.purpose !== purpose) throw new WebAuthnError("challenge was issued for something else");
-		return found;
+		return entry.nonce;
 	}
 	const fingerprint = (spki: Buffer) => sha256(spki).toString("hex").slice(0, 16).replace(/(.{4})(?=.)/g, "$1:");
 
@@ -245,5 +267,7 @@ export function createWebAuthn(storeFile: string) {
 	// Roadmap 3.2 (Task 2): the full credentials (ids and PUBLIC keys only) for the audit verifier, from THIS store (the
 	// self-test's scratch store in the self-test, never the live one there).
 	const credentials = (): Credential[] => load().credentials.map((c) => ({ ...c }));
-	return { registrationOptions, register, assertionOptions, verifyAssertion, list, credentials, count: () => load().credentials.length };
+	return { registrationOptions, register, assertionOptions, verifyAssertion, list, credentials, count: () => load().credentials.length,
+		/** Roadmap 3.2 Task 3: how many challenges are live (issued, unused; expired ones count until the next sweep). */
+		liveChallenges: () => challenges.size };
 }

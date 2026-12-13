@@ -33,8 +33,11 @@ import { fileURLToPath } from "node:url";
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 13;
-import { createWebAuthn, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
-import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
+import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
+// Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts), and their checks.
+import { CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
+import { ceremonySelftest, headersOk, rawHttp, softAssertion, softKey, softRegistration } from "./ceremony-selftest.ts";
+import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, planDigest, QUOTA, RESERVED_OWNERS } from "./plans.ts";
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
 import { restoresSelftest } from "./restores-selftest.ts";
 import { biosSelftest } from "./bios-selftest.ts";
@@ -1368,8 +1371,10 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, undefined, undefined, undefined, undefined, opts),
 	lockRelease: (h: string) => lockRelease(h),
 	// Task 7 fix round 2 (I-A): the result is passed on: true only when OUR record was re-pointed (plans.ts relies on it).
-	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => ({ ...wa.verifyAssertion(a, purpose, ORIGIN_CONSOLE), origin: ORIGIN_CONSOLE }),
-	approvalOptions: (purpose: string) => wa.assertionOptions(purpose, ORIGIN_CONSOLE), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
+	// Roadmap 3.2 Task 3: the ceremony's origin is the caller's (the broker page passes ORIGIN_BROKER); the console's token routes
+	// pass none and stay at ORIGIN_CONSOLE (stage 1). The origin really used is returned and kept on the plan.
+	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_CONSOLE) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
+	approvalOptions: (purpose: string, origin: string = ORIGIN_CONSOLE) => wa.assertionOptions(purpose, origin), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans
 	// are held until 09:00. QUIET_HOURS_OFF=1 (exactly) in the broker LaunchAgent's environment switches the hold off (owner only).
 	quietOff: quietHoursOff(process.env),
@@ -2318,6 +2323,20 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
 export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores", "/v1/bios", "/v1/audit"];
+// Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts). Routed in startServer
+// BEFORE the bearer-token check; Host, Origin and Sec-Fetch-Site rules, the fixed static list and the rate limit live there.
+// Everything is read through these closures at request time (`wa`, `plans` and `audit` are replaced in the self-test).
+const ceremony = createCeremony({
+	plans: () => P() as any,
+	wa: () => wa,
+	// The footer: the head and count from memory; the full verify (key.pub, the passkey store, LOG.md's anchors) at most once
+	// per 10 minutes (ceremony.ts caches it).
+	audit: () => (audit ? { status: () => audit!.status(), verify: () => (audit!.view(1, { credentials: passkeyCredentials() }) as any).verify } : null),
+	respond: (res: ServerResponse, status: number, body: unknown) => send(res, status, body),
+	readBody: (req: IncomingMessage) => readBody(req),
+	logmd: (t: string) => logmd(t),
+	warn: (t: string) => console.error(scrub(t)),
+});
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -2384,6 +2403,9 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 		let status = 200;
 		try {
 			try { url = new URL(req.url ?? "/", "http://broker"); } catch { status = 400; return send(res, 400, { error: "bad request target" }); }
+			// Roadmap 3.2 Task 3: the approval page (/approve/…) and its JSON (/ceremony/…) need no token: the owner's Touch ID at
+			// the broker's own origin is what approves (ceremony.ts holds every rule). It answers every fault itself.
+			if (isCeremonyPath(url.pathname)) { status = await ceremony.handle(req, res, url); return; }
 			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
 			if (req.method === "POST") {
 				for (const [re, route] of POST_ROUTES) {
@@ -2409,7 +2431,8 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			}
 			status = 404; send(res, 404, { error: `no verb ${url.pathname}` });
 		} catch (e: any) {
-			status = e instanceof VerbError ? e.status : e instanceof WebAuthnError ? 400 : 500;
+			// A WebAuthnError carries its status (400; 429 when the challenge map is full, roadmap 3.2 Task 3).
+			status = e instanceof VerbError ? e.status : e instanceof WebAuthnError ? e.status : 500;
 			// A response whose headers are already out cannot carry an error body: send() would throw
 			// ERR_HTTP_HEADERS_SENT inside this catch. End that one connection instead (F02).
 			if (res.headersSent) res.destroy();
@@ -2801,6 +2824,62 @@ async function selftest(): Promise<number> {
 		let aj: any; try { aj = JSON.parse(a.text); } catch {}
 		check("route /v1/audit: head, count, records and a verify result (scratch trail with its genesis record)",
 			a.status === 200 && aj?.key === true && aj?.appending === true && aj?.count === 1 && aj?.head?.seq === 0 && aj?.records?.[0]?.outcome === "genesis" && aj?.verify?.ok === true, a.text.slice(0, 300));
+	}
+	{
+		// Roadmap 3.2 Task 3: the tokenless surface through the REAL server (routed before the bearer token; JSON through send(),
+		// so through the reply scrubber), on the route store (scratch plans folder) and the scratch passkey store `wa` (empty
+		// here: the first passkey is trust on first use). Requests carry an explicit Host (node:http, not fetch).
+		const H8471 = { host: CEREMONY_HOST };
+		const W8471 = { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" };
+		const pg = await rawHttp(port, "GET", "/approve/", H8471);
+		check("ceremony route: the broker serves the approval page without a token, with the security headers",
+			pg.status === 200 && /<html/i.test(pg.text) && headersOk(pg.headers), `${pg.status} ${JSON.stringify(pg.headers).slice(0, 200)}`);
+		const wrongHost = await rawHttp(port, "GET", "/ceremony/plans", { host: `127.0.0.1:${port}` });
+		check("ceremony route: the real server refuses another Host (403, headers on)", wrongHost.status === 403 && headersOk(wrongHost.headers), String(wrongHost.status));
+		const v1Get = await Promise.all(ROUTE_PATHS.map((p) => rawHttp(port, "GET", p, W8471)));
+		const v1Post = await Promise.all(["/v1/plans", "/v1/plans/p-abcdefghij12/approve", "/v1/plans/p-abcdefghij12/approve-options", "/v1/plans/p-abcdefghij12/deny", "/v1/webauthn/register-options", "/v1/webauthn/register"]
+			.map((p) => rawHttp(port, "POST", p, W8471, {})));
+		check("ceremony route: every /v1/ route still needs the bearer token, even with the ceremony's Host, Origin and Sec-Fetch-Site",
+			[...v1Get, ...v1Post].every((r) => r.status === 401), [...v1Get, ...v1Post].filter((r) => r.status !== 401).map((r) => r.status).join(",") || "all 401");
+		// A software passkey, registered on the page (trust on first use on the scratch store).
+		const kr = softKey();
+		const ro = JSON.parse((await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {})).text);
+		const rg = await rawHttp(port, "POST", "/ceremony/passkeys/register", W8471, softRegistration(kr, ro?.publicKey?.challenge, ORIGIN_BROKER));
+		check("ceremony route: the first passkey registers through the real server (scratch store)", rg.status === 200 && wa.count() === 1, rg.text.slice(0, 200));
+		// Hand-written pending plans in the route store's folder (no proposal: create() would read the VM list).
+		const plansDir = join(dir, "state", "plans");
+		mkdirSync(plansDir, { recursive: true });
+		const mk = (id: string, vm: string) => {
+			const p = { id, key: `t3-${id}`, verb: "snapshot_create", args: { vm, name: "route test" }, resolved: { vm, uuid: `u-${id}`, snapshot: "route test" },
+				summary: `Snapshot ${vm} as "route test"`, created: new Date().toISOString(), expires: new Date(Date.now() + 30 * 60_000).toISOString(), status: "pending" };
+			writeFileSync(join(plansDir, `${id}.json`), JSON.stringify(p));
+			return p;
+		};
+		const pa = mk("p-t3routeplana", "lab-t3a"), pb = mk("p-t3routeplanb", "lab-t3b"), pc = mk("p-t3routeplanc", "lab-t3c");
+		const lst = JSON.parse((await rawHttp(port, "GET", "/ceremony/plans", H8471)).text);
+		check("ceremony route: GET /ceremony/plans through send() lists the waiting plans with their full digest, and the audit footer",
+			lst?.plans?.some((p: any) => p.id === pa.id && p.digest === planDigest(pa as any)) && lst?.audit?.available === true && typeof lst?.audit?.head?.hash16 === "string" && lst.audit.head.hash16.length === 16,
+			JSON.stringify(lst).slice(0, 300));
+		const op = JSON.parse((await rawHttp(port, "POST", `/ceremony/plans/${pa.id}/options`, W8471, {})).text);
+		const asr = softAssertion(kr, op?.publicKey?.challenge, ORIGIN_BROKER);
+		const ap = await rawHttp(port, "POST", `/ceremony/plans/${pa.id}/approve`, W8471, { assertion: asr });
+		const onDisk = JSON.parse(readFileSync(join(plansDir, `${pa.id}.json`), "utf8"));
+		check("ceremony route: a software assertion at :8471 approves through the real server; the plan file keeps the raw assertion and the broker origin",
+			ap.status === 200 && JSON.parse(ap.text)?.plan?.status === "approved" && onDisk.decision?.assertion?.origin === ORIGIN_BROKER
+			&& onDisk.decision.assertion.signature === asr.signature && onDisk.decision.assertion.purpose === `approve:${pa.id}:${planDigest(pa as any)}`, ap.text.slice(0, 200));
+		const tokView = await get(`/v1/plans/${pa.id}`);
+		check("ceremony route: neither the page's JSON nor /v1/plans/<id> carries the kept assertion", !ap.text.includes(asr.signature) && tokView.status === 200 && !tokView.text.includes(asr.signature));
+		const reuse = await rawHttp(port, "POST", `/ceremony/plans/${pb.id}/approve`, W8471, { assertion: asr });
+		check("ceremony route: the same assertion on another plan is refused (400)", reuse.status === 400 && headersOk(reuse.headers), reuse.text.slice(0, 160));
+		// Stage 1: the console path (bearer token, console origin) still approves through the same server.
+		const tpost = async (p: string, body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, text: await r.text() }; };
+		const co = JSON.parse((await tpost(`/v1/plans/${pb.id}/approve-options`, {})).text);
+		const ca = await tpost(`/v1/plans/${pb.id}/approve`, { assertion: softAssertion(kr, co?.publicKey?.challenge, ORIGIN_CONSOLE) });
+		const pbDisk = JSON.parse(readFileSync(join(plansDir, `${pb.id}.json`), "utf8"));
+		check("ceremony route: stage 1: the console's token route still approves (console origin on the record)",
+			ca.status === 200 && pbDisk.status === "approved" && pbDisk.decision?.assertion?.origin === ORIGIN_CONSOLE, ca.text.slice(0, 200));
+		const dn = await rawHttp(port, "POST", `/ceremony/plans/${pc.id}/deny`, W8471, {});
+		check("ceremony route: deny on the page through the real server", dn.status === 200 && JSON.parse(readFileSync(join(plansDir, `${pc.id}.json`), "utf8")).status === "denied", dn.text.slice(0, 160));
 	}
 	{
 		// Task 4 review I2 (ruling M): GET /v1/restores/<uuid>/screenshot end to end on the scratch ledger: 404 JSON with none, the
@@ -3449,6 +3528,8 @@ async function selftest(): Promise<number> {
 		check("passkey: unknown challenge refused", tryIt(() => scratch.verifyAssertion(assertion({ challenge: randomBytes(32).toString("base64url") }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
 		// Roadmap 3.2 Task 1 (webauthn-selftest.ts): derivable challenges, per-route origins, the pure stored-assertion check.
 		webauthnSelftest(check);
+		// Roadmap 3.2 Task 3 (ceremony-selftest.ts): the approval page and the /ceremony/ routes on their own scratch server.
+		await ceremonySelftest(check);
 		// Roadmap 3.2 Task 2 (audit-selftest.ts): the audit chain, its verifier, late replay, anchors and the plans.ts hook.
 		await auditSelftest(check);
 

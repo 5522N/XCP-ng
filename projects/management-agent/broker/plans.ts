@@ -160,8 +160,10 @@ type Deps = {
 	lockSetPid: (holder: string, pid: number) => boolean;
 	/** Verify the owner's assertion for `purpose` (throws on anything wrong). Returns the verified assertion (credential,
 	 *  purpose, nonce, raw fields: roadmap 3.2) and the origin its ceremony ran at, which approve() keeps on the plan. */
-	verifyApproval: (assertion: any, purpose: string) => VerifiedAssertion & { origin: string };
-	approvalOptions: (purpose: string) => unknown;
+	//  Roadmap 3.2 Task 3: `origin` names the ceremony's page (the broker's approval page passes ORIGIN_BROKER); without it the
+	//  dependency uses the console's origin, as every caller did before (stage 1; stage 2 removes the console path).
+	verifyApproval: (assertion: any, purpose: string, origin?: string) => VerifiedAssertion & { origin: string };
+	approvalOptions: (purpose: string, origin?: string) => unknown;
 	logmd: (text: string) => Promise<void>; scrub: (s: string) => string;
 	VerbError: new (status: number, message: string) => Error;
 	/** Sandbox VMs (tag `sandbox`) with owner, vCPUs, memory and disk, for the quotas (PHASE7.md S4). */
@@ -1388,20 +1390,24 @@ export function createPlans(d: Deps) {
 	}
 
 	/** W0.3: the challenge is issued for this plan's CONTENT as it stands now (purpose approve:<id>:<digest>), and the reply
-	 *  carries the digest, so the console can check it is the content its card shows before asking for Touch ID. */
-	function approveOptions(id: string) {
+	 *  carries the digest, so the console can check it is the content its card shows before asking for Touch ID.
+	 *  Roadmap 3.2 Task 3: `origin` is the ceremony's page (undefined: the console, as before; the broker page passes its own);
+	 *  the challenge is accepted only at the origin it was issued for (webauthn.ts). */
+	function approveOptions(id: string, origin?: string) {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
 		const digest = planDigest(p);
-		return { plan: p, digest, ...(d.approvalOptions(`approve:${p.id}:${digest}`) as object) };
+		return { plan: p, digest, ...(d.approvalOptions(`approve:${p.id}:${digest}`, origin) as object) };
 	}
 	/** The digest is recomputed from the plan file read NOW (never taken from the request): a plan edited after
-	 *  approve-options no longer matches the challenge's purpose, and the assertion is refused. */
-	async function approve(id: string, assertion: any): Promise<Plan> {
+	 *  approve-options no longer matches the challenge's purpose, and the assertion is refused.
+	 *  Roadmap 3.2 Task 3: the ONE approve path for both pages; `origin` as in approveOptions (the assertion must come from the
+	 *  page its challenge was issued for), and keepAssertion stores the origin the verification really used. */
+	async function approve(id: string, assertion: any, origin?: string): Promise<Plan> {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
 		const digest = planDigest(p);
-		const v = d.verifyApproval(assertion, `approve:${p.id}:${digest}`); // throws on anything wrong
+		const v = d.verifyApproval(assertion, `approve:${p.id}:${digest}`, origin); // throws on anything wrong
 		const c = v.credential;
 		// Roadmap 3.2 (Task 2): the verified assertion is kept on the plan, so its audit record proves the owner signed this digest.
 		markApproved(p, `${c.label} (${c.fingerprint})`, "passkey"); keepAssertion(p, v, v.origin); save(p);
@@ -2966,7 +2972,7 @@ export function createPlans(d: Deps) {
 	// Roadmap 3.2 (Task 2): approve, deny and execute return the plan itself, so the kept assertion is taken off on the way out
 	// (view() does the same for every read).
 	return { create, createInternal, createRotation, approveOptions,
-		approve: async (id: string, assertion: any) => withoutAssertion(await approve(id, assertion)),
+		approve: async (id: string, assertion: any, origin?: string) => withoutAssertion(await approve(id, assertion, origin)),
 		deny: async (id: string, reason: unknown, opts: { pendingOnly?: boolean } = {}) => withoutAssertion(await deny(id, reason, opts)),
 		execute: async (id: string) => withoutAssertion(await execute(id)), stop, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
 		// Roadmap 2.2: GET /v1/bios (biosView).

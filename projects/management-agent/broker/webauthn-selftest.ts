@@ -150,6 +150,41 @@ export function webauthnSelftest(check: Check) {
 		check("webauthn 3.2: verifyStoredAssertion returns false (never throws) for malformed input",
 			junk.every((j) => outcome(() => { if (verifyStoredAssertion(j as any, cred, purpose, nonce, ORIGIN_BROKER) !== false) throw new Error("not false"); }) === "ok")
 			&& outcome(() => { if (verifyStoredAssertion(raw, null as any, purpose, nonce, ORIGIN_BROKER) !== false) throw new Error("not false"); }) === "ok");
+
+		// Roadmap 3.2 Task 3 (folded from Task 1's review): the challenge map is keyed by the derived challenge, capped, swept on
+		// issue AND on verify, with an injectable clock; verifyStoredAssertion refuses a malformed nonce or a purpose with a newline.
+		{
+			let t = 1_000_000;
+			const wc = createWebAuthn(join(dir, "passkeys-cap.json"), { now: () => t, maxChallenges: 4 });
+			const kc = softKey();
+			wc.register(regBody(kc, wc.registrationOptions(ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER);
+			check("webauthn 3.2 T3: the live challenge count is visible (liveChallenges) and a used challenge is gone", wc.liveChallenges() === 0, String(wc.liveChallenges()));
+			const opts4 = [0, 1, 2, 3].map(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
+			let capErr: any;
+			try { wc.assertionOptions("assert-test", ORIGIN_BROKER); } catch (e) { capErr = e; }
+			check("webauthn 3.2 T3: a full challenge map refuses new options with a WebAuthnError of status 429",
+				capErr instanceof WebAuthnError && (capErr as any).status === 429 && wc.liveChallenges() === 4, `${capErr?.message} status ${(capErr as any)?.status}`);
+			const live = outcome(() => wc.verifyAssertion(assertWith(kc, opts4[0].publicKey.challenge, ORIGIN_BROKER), "assert-test", ORIGIN_BROKER));
+			check("webauthn 3.2 T3: a challenge from the full map still verifies (and frees its slot)", live === "ok" && wc.liveChallenges() === 3, live);
+			t += 121_000; // past the 2-minute life of the other three
+			const late = outcome(() => wc.verifyAssertion(assertWith(kc, opts4[1].publicKey.challenge, ORIGIN_BROKER), "assert-test", ORIGIN_BROKER));
+			check("webauthn 3.2 T3: an expired challenge is refused (injected clock) and the verify sweeps every expired entry",
+				late.startsWith("refused") && wc.liveChallenges() === 0, `${late}; ${wc.liveChallenges()} live`);
+			[0, 1, 2, 3].forEach(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
+			t += 121_000;
+			const after = outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
+			check("webauthn 3.2 T3: once the entries have expired, new options are issued again (swept on issue)", after === "ok" && wc.liveChallenges() === 1, after);
+			const n = randomBytes(32).toString("base64url"), pu = "assert-test";
+			const sa = assertWith(kc, challengeFor(pu, n), ORIGIN_BROKER), cr = wc.credentials()[0];
+			check("webauthn 3.2 T3: verifyStoredAssertion accepts a well-formed nonce (control)", verifyStoredAssertion(sa, cr, pu, n, ORIGIN_BROKER) === true);
+			const shortN = n.slice(0, 42), longN = `${n}A`, badN = `${n.slice(0, 42)}+`;
+			const sShort = assertWith(kc, challengeFor(pu, shortN), ORIGIN_BROKER), sLong = assertWith(kc, challengeFor(pu, longN), ORIGIN_BROKER), sBad = assertWith(kc, challengeFor(pu, badN), ORIGIN_BROKER);
+			check("webauthn 3.2 T3: verifyStoredAssertion refuses a nonce that is not 43 base64url characters (even with a valid signature over its challenge)",
+				!verifyStoredAssertion(sShort, cr, pu, shortN, ORIGIN_BROKER) && !verifyStoredAssertion(sLong, cr, pu, longN, ORIGIN_BROKER) && !verifyStoredAssertion(sBad, cr, pu, badN, ORIGIN_BROKER));
+			const nlP = "approve:p-abcdefghij:00\nextra", sNl = assertWith(kc, challengeFor(nlP, n), ORIGIN_BROKER);
+			check("webauthn 3.2 T3: verifyStoredAssertion refuses a purpose containing a newline (even with a valid signature over its challenge)",
+				!verifyStoredAssertion(sNl, cr, nlP, n, ORIGIN_BROKER));
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
