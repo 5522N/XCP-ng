@@ -182,7 +182,7 @@ export function mockStats(name) {
 }
 
 const PLANS = [
-	{ id: "p-7f31", verb: "vm_clean_reboot", status: "pending", summary: "Reboot db-01 to finish the kernel update (running kernel is older than the installed one).", created: iso(0.2), finished: null, vm: "db-01" },
+	{ id: "p-7f31aa00bb", verb: "vm_clean_reboot", status: "pending", summary: "Reboot db-01 to finish the kernel update (running kernel is older than the installed one).", created: iso(0.2), finished: null, vm: "db-01" },
 	{ id: "p-7e02", verb: "patch_vm", status: "done", summary: "Patch web-02 (dnf upgrade, 9 packages).", created: iso(26), finished: iso(25.8), vm: "web-02" },
 	{ id: "p-7d88", verb: "snapshot_create", status: "done", summary: "Snapshot db-01 before the schema change.", created: iso(50), finished: iso(49.9), vm: "db-01" },
 	{ id: "p-7c10", verb: "vm_contain", status: "done", summary: "EMERGENCY STOP sbx-alpha-03: probing the backend network.", created: iso(3.1), finished: iso(3.1), vm: "sbx-alpha-03" },
@@ -261,7 +261,7 @@ export const MOCK_REPORTS = {
 	},
 };
 const LOG = [
-	{ day: iso(0).slice(0, 10), text: "**" + new Date(NOW - 0.2 * 3600_000).toTimeString().slice(0, 5) + " Reboot requested for db-01** (agent): plan p-7f31 waits for the owner's Touch ID." },
+	{ day: iso(0).slice(0, 10), text: "**" + new Date(NOW - 0.2 * 3600_000).toTimeString().slice(0, 5) + " Reboot requested for db-01** (agent): plan p-7f31aa00bb waits for the owner's Touch ID." },
 	{ day: iso(3).slice(0, 10), text: "**" + new Date(NOW - 3.1 * 3600_000).toTimeString().slice(0, 5) + " Guard contained sbx-alpha-03** (broker): port probing on the backend network; paused, memory kept." },
 	{ day: iso(26).slice(0, 10), text: "**10:12 Patched web-02** (agent): 9 packages, no reboot needed. `dnf` reported 0 failures." },
 	{ day: iso(50).slice(0, 10), text: "**09:40 Snapshot of db-01** (agent): `pre-schema-change`, kept 14 days." },
@@ -366,7 +366,7 @@ export const MOCK_TRANSCRIPT = [
 	{ id: 3, role: "toolResult", tool: "vm_inventory", text: JSON.stringify({ summary: MOCK_INVENTORY.summary }) },
 	{ id: 4, role: "assistant", text: "From the inventory collected 1 h ago:\n\n| VM | security | reboot |\n|---|---|---|\n| web-02 | 3 | no |\n| mail-01 | 5 | no |\n| win-app-01 | 2 | no |\n| db-02 | 1 | no |\n| db-01 | 0 | **yes** (kernel behind) |\n| win-dc-01 | 0 | **yes** |\n\n**mail-01** also failed this month's patch run (`dnf` conflict on postfix). I can ask to reboot **db-01**: that needs your Touch ID." },
 	{ id: 5, role: "user", text: "Yes, reboot db-01." },
-	{ id: 6, role: "assistant", text: "Plan p-7f31 is waiting for your approval above.", tool_calls: [{ name: "vm_clean_reboot", arguments: { name: "db-01" } }] },
+	{ id: 6, role: "assistant", text: "Plan p-7f31aa00bb is waiting for your approval above.", tool_calls: [{ name: "vm_clean_reboot", arguments: { name: "db-01" } }] },
 	// A compaction summary as pi-durable stores it (kind pi.compaction, role user, the summary wrapped in a fixed prefix
 	// and <summary> tags). The console shows it as a markdown block, not as the owner's own message. The <img> line checks
 	// that markdown is rendered from escaped text only (it must appear as text, never as an element).
@@ -584,7 +584,7 @@ export function mockAudit(variant = "ok") {
 	const records = [
 		auditRec(41, 0.5, { plan: "p-mockaud0041", verb: "vm_clean_reboot", via: "passkey", passkey: "Zm9vYmFy", origin: "http://localhost:8471", summary: "Reboot db-01 to finish the kernel update.", final_line: "REBOOT_OK db-01 new boot id" }),
 		auditRec(40, 2, { plan: "p-mockaud0040", verb: "vm_exec", outcome: "denied", exit: null, via: "passkey", refused: true, passkey: "Zm9vYmFy", origin: "http://localhost:8470", summary: "Run a command in dev-01 <b>planted</b>." }),
-		auditRec(39, 3, { plan: "p-mockaud0039", verb: "sandbox_create", via: "policy", rule: "sandbox-quota: within the owner's quota", summary: "Create sbx-alpha-04 (profile dev)." }),
+		auditRec(39, 3, { plan: "p-mockaud0039", verb: "sandbox_create", via: "policy", rule_id: "sandbox-quota", rule: "within the owner's quota", summary: "Create sbx-alpha-04 (profile dev)." }),
 		auditRec(38, 5, { plan: "p-mockaud0038", verb: "snapshot_create", late: true, via: "passkey", passkey: "Zm9vYmFy", origin: "http://localhost:8470", summary: "Snapshot web-01 before patching." }),
 		auditRec(37, 9, { plan: "p-mockaud0037", verb: "patch_vm", outcome: "failed", exit: 1, via: "unproven", summary: "Patch dev-01 (dnf upgrade).", final_line: "PATCH_FAILED dev-01 (exit 1)" }),
 		auditRec(36, 20, { plan: "p-mockaud0036", verb: "vm_start", outcome: "expired", exit: null, summary: "Start legacy-app-01." }),

@@ -19,11 +19,13 @@
 // reason) is flattened to one line and cut. A record's final_line can carry guest text (the broker scrubbed and cut it): the
 // console and the CLI show it as text, the MCP view gives its LENGTH only.
 //
-// Two facts the light view does not carry (broker audit.ts view() keeps only via, origin, passkey_id, rule, by):
-//   * refused: an approval kept on a plan the broker refused at run time. The verifier allows `refused` ONLY on a denied
-//     record, and approvalOf() gives a plain denial `via: "none"`, so a DENIED record whose approval is passkey or policy is
-//     exactly a refused one: it is inferred here (an explicit `refused: true`, should a later broker send it, is read too).
-//   * the policy rule's id: only its text (`rule`) is shown.
+// Two facts an older light view does not carry (broker audit.ts view() kept only via, origin, passkey_id, rule, by); a newer
+// broker sends them on the record's `approval` (or, in this module's own rows, on the row), and those are preferred:
+//   * refused: an approval kept on a plan the broker refused at run time. When the broker sends a boolean `refused`, it is
+//     used as given. Only when it is ABSENT is it inferred: the verifier allows `refused` only on a denied record, and
+//     approvalOf() gives a plain denial `via: "none"`, so a DENIED record whose approval is passkey or policy is a refused one.
+//   * rule_id: the policy path's id (sandbox-quota, window, containment, restore-rotation, autopilot), kept when it has that
+//     shape; without it only the rule's text is shown.
 
 /** The broker's words when it has no audit view to give (an answer of another shape): neutral, for every reader. */
 export const UNAVAILABLE = "the broker could not give the audit trail now";
@@ -40,8 +42,9 @@ export type AuditVia = "passkey" | "policy" | "none" | "unproven" | "unknown";
 export type AuditRow = {
 	seq: number; at: string | null; plan: string | null; verb: string | null; outcome: string; exit: number | null;
 	finished_at: string | null; late: boolean; via: AuditVia; refused: boolean;
-	/** policy: the broker's rule text (cut); passkey: the credential id's first 8 characters; origin: the ceremony's origin. */
-	rule: string | null; passkey: string | null; origin: string | null;
+	/** policy: the broker's rule text (cut) and its rule id (when the broker sent one); passkey: the credential id's first 8
+	 *  characters; origin: the ceremony's origin. */
+	rule: string | null; rule_id: string | null; passkey: string | null; origin: string | null;
 	/** The first 8 hex of the plan's content digest (what the owner's Touch ID was bound to), or null. */
 	digest: string | null;
 	summary: string; final_line: string;
@@ -85,6 +88,8 @@ const HEX_RE = /^[0-9a-f]{8,64}$/;
 const PASSKEY_RE = /^([A-Za-z0-9_-]{1,8})…?$/;
 /** The only origins a passkey approval can carry (broker audit.ts AUDIT_ORIGINS). */
 const ORIGINS = new Set(["http://localhost:8470", "http://localhost:8471"]);
+/** A policy rule id (broker audit.ts POLICY_RULES keys: lower-case words joined by hyphens). */
+const RULE_ID_RE = /^[a-z][a-z-]{0,30}$/;
 const VIAS = new Set<AuditVia>(["passkey", "policy", "none", "unproven"]);
 
 const headOf = (x: unknown): { seq: number; hash: string } | null => {
@@ -113,8 +118,11 @@ function rowOf(r: unknown): AuditRow | null {
 	const rawVia = a ? a.via : r.via;
 	const via: AuditVia = VIAS.has(rawVia) ? rawVia : "unknown";
 	const outcome = pick(r.outcome, OUTCOME_RE) ?? "unknown";
-	// See the header: a denied record with a passkey or policy approval is a refused one.
-	const refused = (via === "passkey" || via === "policy") && (a?.refused === true || r.refused === true || outcome === "denied");
+	// See the header: the broker's own `refused` when it sent a boolean; else inferred (a denied record with a passkey or policy
+	// approval is a refused one).
+	const sent = a && typeof a.refused === "boolean" ? a.refused : typeof r.refused === "boolean" ? r.refused : undefined;
+	const refused = (via === "passkey" || via === "policy") && (sent !== undefined ? sent : outcome === "denied");
+	const ruleId = via === "policy" ? pick(a ? a.rule_id : r.rule_id, RULE_ID_RE) : null;
 	const pk = a ? a.passkey_id : r.passkey;
 	const m = typeof pk === "string" ? PASSKEY_RE.exec(pk) : null;
 	const origin = a ? a.origin : r.origin;
@@ -123,6 +131,7 @@ function rowOf(r: unknown): AuditRow | null {
 		exit: typeof r.exit === "number" && Number.isInteger(r.exit) && r.exit >= -1 && r.exit <= 255 ? r.exit : null,
 		finished_at: iso(r.finished_at), late: r.late === true, via, refused,
 		rule: via === "policy" ? (clean(a ? a.rule : r.rule, 120) || null) : null,
+		rule_id: ruleId,
 		passkey: via === "passkey" && m ? m[1] : null,
 		origin: via === "passkey" && typeof origin === "string" && ORIGINS.has(origin) ? origin : null,
 		digest: (pick(r.digest, HEX_RE) ?? "").slice(0, 8) || null,
@@ -148,10 +157,12 @@ export function auditFacts(raw: unknown): AuditFacts {
 	};
 }
 
-/** How a record was approved, in words (every surface uses these). */
+/** How a record was approved, in words (every surface uses these). web/audit.js howOf is a COPY of this function (the
+ *  console's modules are served as plain browser JS and cannot import src/): change both together; ui-test.mjs checks that
+ *  the Audit tab's words equal howText over the mock-up's records. */
 export function howText(r: AuditRow): string {
 	const base = r.via === "passkey" ? `passkey${r.passkey ? ` ${r.passkey}` : ""}`
-		: r.via === "policy" ? `policy${r.rule ? ` (${r.rule})` : ""}`
+		: r.via === "policy" ? `policy${r.rule_id ? ` ${r.rule_id}` : ""}${r.rule ? ` (${r.rule})` : ""}`
 		: r.via === "unproven" ? "unproven (approved before the trail began)"
 		: r.via === "none" ? "none" : "unknown";
 	return r.refused ? `refused at run time after ${base}` : base;
@@ -180,7 +191,7 @@ export function auditMcpView(f: AuditFacts) {
 		key: f.key, appending: f.appending, note: f.note, notes: f.notes, head: f.head, count: f.count, torn: f.torn,
 		verify: f.verify,
 		records: f.records.map((r) => ({ seq: r.seq, at: r.at, plan: r.plan, verb: r.verb, outcome: r.outcome, exit: r.exit, finished_at: r.finished_at,
-			late: r.late, approved: howWord(r), ...(r.rule ? { rule: r.rule } : {}), ...(r.passkey ? { passkey: r.passkey } : {}), digest: r.digest,
+			late: r.late, approved: howWord(r), ...(r.rule ? { rule: r.rule } : {}), ...(r.rule_id ? { rule_id: r.rule_id } : {}), ...(r.passkey ? { passkey: r.passkey } : {}), digest: r.digest,
 			summary: r.summary.slice(0, 120), final_line_chars: r.final_line.length })),
 		approve_at: BROKER_APPROVE,
 	};

@@ -95,6 +95,8 @@ async function decide(p, kind, card) {
 }
 
 function planCard(p) {
+	// W0.3 / roadmap 3.2: the first 8 hex of the content digest, once (the digest row and the broker link both show it), or null.
+	const d8 = /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : null;
 	// Nested values (sandbox_create's quota_after object, over_quota array) are shown as JSON: String() would print
 	// "[object Object]" and hide the quota figures (E082). Plain values and null print as before.
 	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, v !== null && typeof v === "object" ? JSON.stringify(v) : String(v)]),
@@ -102,10 +104,9 @@ function planCard(p) {
 		// Quiet hours: when a host card would start if approved now (the broker's text: "at 09:00 …" at night).
 		...(typeof p.starts === "string" ? [["starts", p.starts]] : []),
 		// W0.3: the first 8 hex of the content digest the owner's Touch ID will be bound to (textContent, like every row).
-		["digest", /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : "unknown (cannot be approved)"]];
+		["digest", d8 ?? "unknown (cannot be approved)"]];
 	// Roadmap 3.2: the link to the broker window, only for a plan id of the broker's shape (it becomes part of a URL) and with
 	// the digest's first 8 hex to compare on that page; without a usable digest the card says so instead of a figure.
-	const d8 = /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : null;
 	const brokerLink = PLAN_ID_RE.test(String(p.id)) ? h("div", { class: "broker-link" },
 		h("a", { class: "broker-approve", href: `${BROKER_APPROVE}${p.id}`, target: "_blank", rel: "noopener noreferrer", text: "Approve in the broker window (recommended) →" }),
 		h("span", { class: "muted", text: d8 ? `check it shows ${d8}` : "no digest to compare" })) : null;

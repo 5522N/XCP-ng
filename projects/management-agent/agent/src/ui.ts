@@ -252,8 +252,9 @@ export function mergeActivity(body: any, items: unknown, vm: string): any {
 
 type Deps = {
 	harness: any; context: any; broker: BrokerConfig; log: (m: string) => void;
-	/** Roadmap 3.2 (approval-watch.ts): told when this relay woke a plan's task, so the watcher does not wake it again. */
-	approvalWoken?: (planId: string) => void;
+	/** Roadmap 3.2 (approval-watch.ts claim): called BEFORE this relay signals a plan's task; false = the watcher already
+	 *  signalled it, so this relay does not (exactly one path signals a plan). Absent: the relay always signals. */
+	claimWake?: (planId: string) => boolean;
 	conversationByName: (name: string, create: boolean) => Promise<any>;
 	simplify: (e: any) => any; textOf: (c: any) => string;
 	/** Task 4b: the Incidents block for /api/watch (incidents-wire.ts incidentsView: counts, duties, VM names from scope;
@@ -515,8 +516,8 @@ export function createUi(d: Deps) {
 					}
 					return true;
 				}
-				const woke = taskId === undefined ? "no task" : await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
-				if (taskId !== undefined) d.approvalWoken?.(id);
+				const woke = taskId === undefined ? "no task" : !(d.claimWake?.(id) ?? true) ? "already signalled by the approval watch"
+					: await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
 				d.log(`ui: plan ${id} ${plan.status}; wake: ${typeof woke === "string" ? woke : JSON.stringify(woke)}`);
 				json(res, 200, { plan, wake: typeof woke === "string" ? woke : (woke as any)?.kind ?? woke });
 			} catch (e: any) {

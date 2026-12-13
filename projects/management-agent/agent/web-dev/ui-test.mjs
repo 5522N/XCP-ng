@@ -199,10 +199,10 @@ check("W0.3: the approval card shows 'digest' with the first 8 hex of the plan's
 // Roadmap 3.2 (stage 1): the card links to the broker's approval page (new tab, no opener, no referrer) with the digest's first
 // 8 hex to compare there, and the console's own approve button is still there until stage 2.
 check("3.2: the approval card links 'Approve in the broker window (recommended)' to http://localhost:8471/approve/<plan id>, target _blank, rel noopener noreferrer",
-	(await ev(`(() => { const c = document.querySelector('#approvals .plan[data-plan="p-7f31"]'); const a = c?.querySelector("a.broker-approve"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/p-7f31" && a.target === "_blank" && a.rel === "noopener noreferrer" && a.textContent.startsWith("Approve in the broker window (recommended)") && /5e0d2c7a/.test(c.querySelector(".broker-link").textContent); })()`)) === true,
+	(await ev(`(() => { const c = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); const a = c?.querySelector("a.broker-approve"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/p-7f31aa00bb" && a.target === "_blank" && a.rel === "noopener noreferrer" && a.textContent.startsWith("Approve in the broker window (recommended)") && /5e0d2c7a/.test(c.querySelector(".broker-link").textContent); })()`)) === true,
 	await ev(`document.querySelector("#approvals .plan .broker-link")?.outerHTML ?? "no link"`));
 check("3.2: the console's approve button is still on the card (stage 1), and deny too",
-	(await ev(`(() => { const b = [...document.querySelectorAll('#approvals .plan[data-plan="p-7f31"] button')].map((x) => x.textContent); return b.includes("approve with touch id") && b.includes("deny"); })()`)) === true);
+	(await ev(`(() => { const b = [...document.querySelectorAll('#approvals .plan[data-plan="p-7f31aa00bb"] button')].map((x) => x.textContent); return b.includes("approve with touch id") && b.includes("deny"); })()`)) === true);
 await ev(`window.__mock.digestDrift(true)`);
 await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(400);
 const driftText = await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`);
@@ -594,9 +594,18 @@ check("audit: the broker's check verifies, with every count, and refused, unprov
 	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count.au-flag")].map((c) => c.dataset.k).join()`)) === "refused,unproven,gap", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
 check("audit: one row per record, newest first, with outcome and how it was approved (passkey, refused, policy with its rule, unproven, none, gap, genesis)",
 	(await ev(`[...document.querySelectorAll("#audit tr.au-row")].map((r) => r.dataset.seq).join()`)) === "41,40,39,38,37,36,35,0"
-	&& (await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`)) === "passkey Zm9vYmFy|refused at run time · after passkey Zm9vYmFy|policy · sandbox-quota: within the owner's quota|passkey Zm9vYmFy|unproven · approved before the trail began|none|none|none"
+	&& (await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`)) === "passkey Zm9vYmFy|refused at run time after passkey Zm9vYmFy|policy sandbox-quota (within the owner's quota)|passkey Zm9vYmFy|unproven (approved before the trail began)|none|none|none"
 	&& /^denied/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="40"] .status').textContent`)) && /late/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="38"] .status').textContent`))
 	&& /genesis/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="0"]').textContent`)), await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`));
+// Review M6: audit.js howOf is a copy of src/audit-view.ts howText; the tab's words must equal howText over the same records
+// (read through auditFacts, as ui.ts consoleAudit hands them to the console).
+{
+	const { howText: ht, auditFacts: af } = await import("../src/audit-view.ts");
+	const { mockAudit: ma } = await import("./fixtures.js");
+	const want = af(ma("ok")).records.map(ht).join("|");
+	const got = await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`);
+	check("audit: the tab's 'approved' words equal src/audit-view.ts howText over the fixture records (howOf is its copy)", got === want, `${got} vs ${want}`);
+}
 check("audit: everything is text (a <b> in a summary stays text), and the tab has no button (read only)",
 	(await ev(`document.querySelectorAll("#audit b, #audit script, #audit img, #audit button, #audit form").length`)) === 0 && /<b>planted<\/b>/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="40"]').textContent`)));
 await ev(`(window.__mock.auditVariant.v = "fail", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
@@ -871,7 +880,7 @@ if (process.env.UI_SHOT_DIR) {
 		const r = await send("Page.captureScreenshot", { format: "png" });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `audit-${theme}.png`), Buffer.from(r.result.data, "base64"));
 		await go(`file://${MOCK}#theme=${theme}&tab=fleet`, 2600);
-		const bx = await ev(`(() => { const e = document.querySelector('#approvals .plan[data-plan="p-7f31"]'); e.scrollIntoView({ block: "start" }); const r = e.getBoundingClientRect(); return { x: r.x, y: Math.max(0, r.y), w: r.width, h: Math.min(r.height, innerHeight - Math.max(0, r.y)) }; })()`);
+		const bx = await ev(`(() => { const e = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); e.scrollIntoView({ block: "start" }); const r = e.getBoundingClientRect(); return { x: r.x, y: Math.max(0, r.y), w: r.width, h: Math.min(r.height, innerHeight - Math.max(0, r.y)) }; })()`);
 		const c = await send("Page.captureScreenshot", { format: "png", clip: { x: bx.x, y: bx.y, width: bx.w, height: bx.h, scale: 1 } });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `approval-card-${theme}.png`), Buffer.from(c.result.data, "base64"));
 	}

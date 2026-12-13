@@ -147,8 +147,8 @@ export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table,
  *  approval made there is recorded in the signed audit trail). The console only LINKS to them; it never sends anything there. */
 export const BROKER_APPROVE = "http://localhost:8471/approve/";
 export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
-/** A plan id safe to put in the broker page's URL path: "p-" and lower-case letters or digits only (the broker's own ids
- *  have 10 to 40; the dev mock-up's placeholders are shorter). Anything else gets no link. */
-export const PLAN_ID_RE = /^p-[a-z0-9]{1,40}$/;
+/** A plan id as the broker makes them ("p-" and 10 to 40 lower-case letters or digits; the console's own approve routes use
+ *  the same pattern), safe to put in the broker page's URL path. Anything else gets no link. */
+export const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
 export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {}, openReport() {} };

@@ -482,7 +482,7 @@ const approvalWatch = createApprovalWatch({ plans: () => brokerGet({ url: BROKER
 	wake: (task, outcome) => harness.signal(task, Approval, DECISION_KEY, { outcome }, context), log });
 setInterval(() => { approvalWatch.tick().catch(() => {}); }, APPROVAL_POLL_MS).unref();
 const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow(), digests,
-	approvalWoken: (id) => approvalWatch.markWoken(id) });
+	claimWake: (id) => approvalWatch.claim(id) });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {

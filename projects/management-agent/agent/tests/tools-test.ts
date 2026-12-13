@@ -1471,6 +1471,15 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("audit-view: a malformed record keeps only what has its shape (no plan, verb, outcome, exit, origin or digest; via unknown)",
 		rb2.plan === null && rb2.verb === null && rb2.outcome === "unknown" && rb2.exit === null && rb2.finished_at === null && rb2.late === false && rb2.via === "unknown" && rb2.origin === null && rb2.digest === null, JSON.stringify(rb2));
 	check("audit-view: free text is one line with no control character", !/[\u0000-\u001f]/.test(JSON.stringify(f).replace(/\\u00[0-9a-f]{2}/g, "")) && !/[\u0000-\u001f]/.test(r7.summary) && !/[\u0000-\u001f]/.test(f.notes[0]), JSON.stringify(r7.summary));
+	// Fix round 1 (M3): the broker's own refused and rule_id win when present; the inference is only the fallback.
+	const fb = auditFacts({ ...raw, records: [
+		{ seq: 3, at: "2026-12-13T10:00:00.000Z", plan: "p-aaaaaaaaaa10", verb: "vm_exec", outcome: "denied", approval: { via: "passkey", passkey_id: "AbCd…", refused: false }, hash: H64 },
+		{ seq: 2, at: "2026-12-13T09:00:00.000Z", plan: "p-aaaaaaaaaa11", verb: "sandbox_create", outcome: "denied", approval: { via: "policy", rule: "policy: q", rule_id: "sandbox-quota", refused: true }, hash: H64 },
+		{ seq: 1, at: "2026-12-13T08:00:00.000Z", plan: "p-aaaaaaaaaa12", verb: "vm_start", outcome: "done", approval: { via: "policy", rule: "x", rule_id: "Not A Rule!" }, hash: H64 }] });
+	check("audit-view (M3): the broker's refused:false on a denied passkey record wins over the inference; refused:true and a rule_id of the right shape are kept; a malformed rule_id is dropped",
+		fb.records[0].refused === false && howWord(fb.records[0]) === "passkey" && fb.records[1].refused === true && fb.records[1].rule_id === "sandbox-quota"
+		&& howText(fb.records[1]) === "refused at run time after policy sandbox-quota (policy: q)" && fb.records[2].rule_id === null
+		&& JSON.stringify(auditFacts(auditConsoleView(fb))) === JSON.stringify(fb) && auditMcpView(fb).records[1].rule_id === "sandbox-quota", JSON.stringify(fb.records));
 	const fj = JSON.stringify(f);
 	check("audit-view: no assertion blob survives the reading (authenticatorData, clientDataJSON, signature, credential)", !/AUTH-BLOB|CDJ-BLOB|SIG-BLOB|authenticatorData|clientDataJSON|"signature"|"credential"/.test(fj), fj.slice(0, 300));
 	check("audit-view: auditFacts is a fixed point (the CLI reads the console's view again)", JSON.stringify(auditFacts(auditConsoleView(f))) === JSON.stringify(f));
@@ -1552,13 +1561,25 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("approval watch: a plan approved outside the console wakes its task ONCE, with outcome approved", n1 === 1 && n2 === 0 && n3 === 0 && JSON.stringify(wakes) === JSON.stringify([[42, "approved"]]), JSON.stringify(wakes));
 	// The console relay woke it already: no second wake.
 	list = [P("p-watch000002", "pending", { key: "agent-task-7" })]; t += IDLE_SCAN_MS; await w.tick();
-	w.markWoken("p-watch000002");
+	check("approval watch: the first claim wins, a second is refused (exactly one path signals)", w.claim("p-watch000002") === true && w.claim("p-watch000002") === false);
 	list = [P("p-watch000002", "approved", { key: "agent-task-7", decision: { at: new Date(t).toISOString() } })]; t += 5_000; await w.tick();
 	check("approval watch: a plan the console relay already woke is not woken again", wakes.length === 1, JSON.stringify(wakes));
 	// Approved between two scans (never seen pending): a recent approval still wakes once; an old one does not.
 	list = [P("p-watch000003", "approved", { key: "agent-task-8", decision: { at: new Date(t - 30_000).toISOString() } }), P("p-watch000004", "approved", { key: "agent-task-9", decision: { at: new Date(t - 3 * 3600_000).toISOString() } })];
 	t += IDLE_SCAN_MS; await w.tick(); t += IDLE_SCAN_MS; await w.tick();
 	check("approval watch: an approval never seen pending wakes once if recent; an old one is left alone", JSON.stringify(wakes.slice(1)) === JSON.stringify([[8, "approved"]]), JSON.stringify(wakes));
+	// Fix round 1 (I1): a quick denial or expiry never seen pending wakes once too (recent only).
+	list = [P("p-watch000006", "denied", { key: "agent-task-11", decision: { kind: "denied", at: new Date(t - 20_000).toISOString() } }),
+		P("p-watch000007", "expired", { key: "agent-task-12", expires: new Date(t - 10_000).toISOString() }),
+		P("p-watch000008", "denied", { key: "agent-task-13", decision: { kind: "denied", at: new Date(t - 3 * 3600_000).toISOString() } })];
+	const before = wakes.length; t += IDLE_SCAN_MS; await w.tick(); t += IDLE_SCAN_MS; await w.tick();
+	check("approval watch (I1): a recent denial and a recent expiry never seen pending each wake once with outcome denied; an old denial does not",
+		JSON.stringify(wakes.slice(before)) === JSON.stringify([[11, "denied"], [12, "denied"]]), JSON.stringify(wakes.slice(before)));
+	// M2: the log names the signal result's kind.
+	const logs: string[] = [];
+	const wl = createApprovalWatch({ plans: async () => [P("p-watch000009", "approved", { key: "agent-task-14", decision: { at: new Date(t).toISOString() } })], wake: async () => ({ kind: "duplicate" }), log: (l) => logs.push(l), now: () => t });
+	await wl.tick();
+	check("approval watch (M2): the log line carries the signal result's kind", /task 14 signal: duplicate$/.test(logs[0] ?? ""), logs.join(" | "));
 	// A denial on the broker page wakes with outcome denied.
 	list = [P("p-watch000005", "pending", { key: "agent-task-10" })]; t += IDLE_SCAN_MS; await w.tick();
 	list = [P("p-watch000005", "denied", { key: "agent-task-10" })]; t += 5_000; await w.tick();
@@ -1572,7 +1593,7 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const mainW = rfW(new URL("../src/main.ts", import.meta.url), "utf8"), uiW = rfW(new URL("../src/ui.ts", import.meta.url), "utf8");
 	check("main.ts runs the watcher with the console's signal, and the console relay tells it what it woke",
 		/createApprovalWatch\(\{ plans: \(\) => brokerGet\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, "plans"\),\s*wake: \(task, outcome\) => harness\.signal\(task, Approval, DECISION_KEY, \{ outcome \}, context\)/.test(mainW)
-		&& /setInterval\(\(\) => \{ approvalWatch\.tick\(\)/.test(mainW) && /approvalWoken: \(id\) => approvalWatch\.markWoken\(id\)/.test(mainW) && /d\.approvalWoken\?\.\(id\)/.test(uiW));
+		&& /setInterval\(\(\) => \{ approvalWatch\.tick\(\)/.test(mainW) && /claimWake: \(id\) => approvalWatch\.claim\(id\)/.test(mainW) && /!\(d\.claimWake\?\.\(id\) \?\? true\) \? "already signalled by the approval watch"\s*: await harness\.signal\(/.test(uiW));
 }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");

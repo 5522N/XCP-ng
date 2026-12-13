@@ -16,13 +16,14 @@
 
 import { $, h, view, fmtDate, BROKER_APPROVE } from "./core.js";
 
-/** The words for how a record was approved (audit-view.ts howText, in the console's own lower-case style). */
+/** The words for how a record was approved: a COPY of src/audit-view.ts howText (this module is plain browser JS and cannot
+ *  import src/). Change both together; ui-test.mjs checks that this tab's words equal howText over the mock-up's records. */
 function howOf(r) {
 	const base = r.via === "passkey" ? `passkey${r.passkey ? ` ${r.passkey}` : ""}`
-		: r.via === "policy" ? `policy${r.rule ? ` · ${r.rule}` : ""}`
-		: r.via === "unproven" ? "unproven · approved before the trail began"
+		: r.via === "policy" ? `policy${r.rule_id ? ` ${r.rule_id}` : ""}${r.rule ? ` (${r.rule})` : ""}`
+		: r.via === "unproven" ? "unproven (approved before the trail began)"
 		: r.via === "none" ? "none" : "unknown";
-	return r.refused ? `refused at run time · after ${base}` : base;
+	return r.refused ? `refused at run time after ${base}` : base;
 }
 /** A status tag's tone for a record's outcome. */
 const toneOf = (o) => (o === "done" ? "ok" : o === "failed" || o === "interrupted" ? "fail" : o === "denied" || o === "expired" || o === "gap" ? "warn" : "info");

@@ -4,10 +4,14 @@
 // no such signal, so the call would sleep until its plan expired and the approval would lapse. This watcher closes that gap.
 //
 // How: every few seconds while any agent plan (key "agent-task-<n>") is pending, and once a minute otherwise, it reads the
-// broker's plan list. A plan it saw pending that is now decided (any other status), or an agent plan found already approved
-// that it never saw pending (approved between two scans), wakes its task ONCE with the same signal and value the console
-// sends. The signal only wakes the call: writes.ts / sandbox.ts ask the broker what was decided and never trust the value, so
-// a wake the console already sent (it calls markWoken) or a wake for a call that has moved on is harmless.
+// broker's plan list. A plan it saw pending that is now decided (any other status), or an agent plan found already decided
+// (approved, denied or expired, within RECENT_MS) that it never saw pending (decided between two scans), wakes its task ONCE
+// with the same signal and value the console sends. The signal only wakes the call: writes.ts / sandbox.ts ask the broker
+// what was decided and never trust the value, and pi-durable answers a duplicate or a closed task safely.
+//
+// Exactly one path signals a plan (review M1/M2): the console relay (ui.ts) and this watcher both call claim(id) BEFORE
+// harness.signal, and only the caller that gets `true` signals. The signal's result kind (woken, duplicate, closed,
+// not_found…) is logged as given.
 //
 // Pure apart from its injected dependencies (no timers of its own: main.ts calls tick() every POLL_MS); importing it starts
 // nothing. Read only towards the broker: it never approves, denies or executes anything.
@@ -38,8 +42,13 @@ export function createApprovalWatch(d: WatchDeps) {
 	let lastScan = -Infinity;
 	const remember = (id: string) => { woken.add(id); if (woken.size > MEMORY_MAX) woken.delete(woken.values().next().value as string); };
 
-	/** The console's relay woke this plan's task itself: do not wake it again. */
-	function markWoken(id: string) { pending.delete(id); remember(id); }
+	/** Claim the right to signal this plan's task: true for the FIRST caller (the console relay or this watcher), false for
+	 *  every later one. Called before harness.signal, so exactly one path signals a plan. */
+	function claim(id: string): boolean {
+		if (woken.has(id)) return false;
+		pending.delete(id); remember(id);
+		return true;
+	}
 
 	/** One poll. Returns how many tasks it woke (for tests and the log). Never throws. */
 	async function tick(): Promise<number> {
@@ -55,19 +64,24 @@ export function createApprovalWatch(d: WatchDeps) {
 			const task = taskIdOfKey((p as any).key);
 			if (task === undefined || !/^p-[a-z0-9]{6,40}$/.test(id) || woken.has(id)) continue;
 			if (status === "pending") { pending.add(id); continue; }
-			const decidedAt = Date.parse(String((p as any).decision?.at ?? ""));
+			// When it was decided: the decision's time, else (an expiry has no decision) the plan's final stamp or its expiry.
+			const decidedAt = [(p as any).decision?.at, (p as any).final_at, (p as any).lapsed, (p as any).expires].map((x) => Date.parse(String(x ?? ""))).find(Number.isFinite);
 			const seen = pending.has(id);
-			// Not seen pending: wake only a recent approval (a denial needs no run, and the call's own expiry ends it).
-			if (!seen && !(status === "approved" && Number.isFinite(decidedAt) && t - decidedAt < RECENT_MS)) continue;
-			pending.delete(id); remember(id);
+			// Fix round 1 (I1): not seen pending, wake a RECENT decision of any of the three kinds: a quick approval, and a quick
+			// denial or an expiry too (the parked call must learn it so it ends now, not at its own timeout).
+			const decided = status === "approved" || status === "denied" || status === "expired";
+			if (!seen && !(decided && decidedAt !== undefined && t - decidedAt < RECENT_MS)) continue;
+			if (!claim(id)) continue;
 			const outcome = status === "denied" || status === "expired" ? "denied" : "approved";
-			try { await d.wake(task, outcome); n++; d.log?.(`approval watch: plan ${id} ${status} outside the console; task ${task} woken`); }
-			catch (e: any) { d.log?.(`approval watch: plan ${id} ${status}; waking task ${task} failed (${String(e?.message ?? e).slice(0, 120)})`); }
+			try {
+				const res: any = await d.wake(task, outcome); n++;
+				d.log?.(`approval watch: plan ${id} ${status} outside the console; task ${task} signal: ${typeof res?.kind === "string" ? res.kind : "sent"}`);
+			} catch (e: any) { d.log?.(`approval watch: plan ${id} ${status}; waking task ${task} failed (${String(e?.message ?? e).slice(0, 120)})`); }
 		}
 		// A pending plan that left the list (pruned) is forgotten: its call ends at its own expiry.
 		const listed = new Set((Array.isArray(list) ? list : []).map((p: any) => String(p?.id ?? "")));
 		for (const id of [...pending]) if (!listed.has(id)) pending.delete(id);
 		return n;
 	}
-	return { tick, markWoken, waiting: () => pending.size };
+	return { tick, claim, waiting: () => pending.size };
 }
