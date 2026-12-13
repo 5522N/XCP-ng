@@ -445,11 +445,11 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
  * triage before that, quiets nothing and changes no threshold.
  * The source conversation is decided by code (`nameOf`, from the calling conversation's id), never by the model; only the
  * per-incident triage conversations (and the old shared "triage" one) may draft: a draft from any other conversation would
- * carry a false `by: "triage"`. Without `nameOf` (tests that build the tools alone) every draft is refused.
+ * carry a false `by: "triage"`; the old shared "triage" conversation is refused too (fix round 1: it takes typed messages). Without `nameOf` (tests that build the tools alone) every draft is refused.
  * replay "unsafe": a draft POST is not idempotent, so after a crash mid-call the harness does not send it again.
  * Broker refusals become fixed short texts (memory-view.ts draftRefusal): 409 limits, 503 writes off.
  */
-export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversationId: unknown) => Promise<string | undefined> } = {}) {
+export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversationId: unknown) => Promise<string | undefined>; submissionOf?: (conversation: string) => number | undefined } = {}) {
 	const reply = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: scrubShapes(t) }], ...(isError ? { isError: true } : {}) });
 	const tools = [
 		defineTool({
@@ -462,7 +462,10 @@ export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversat
 			}),
 			execute: async (a: any, api: any) => {
 				const conv = opts.nameOf ? await opts.nameOf(api?.conversationId) : undefined;
-				const b = draftBody(a ?? {}, conv);
+				// Fix round 1: the investigation's submission id when code knows it (main.ts reads the open triage record).
+				let sub: number | undefined;
+				try { sub = conv && opts.submissionOf ? opts.submissionOf(conv) : undefined; } catch { sub = undefined; }
+				const b = draftBody(a ?? {}, conv, sub);
 				if ("error" in b) return reply(`not drafted: ${b.error}`, true);
 				try {
 					const r: any = await brokerPost(cfg, "memory/drafts", b.body, api?.signal);

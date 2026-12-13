@@ -235,7 +235,7 @@ log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (aske
 registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m), ownerOfConversation));
 // Roadmap 3.3: memory_draft (a DRAFT entry for the owner's Touch ID on the broker's page; skills.ts createMemoryTools). The
 // source conversation is the CALLING conversation's own name, looked up by code (nameOfConversation), never the model's word.
-registry.install(createMemoryTools({ url: BROKER_URL, token: BROKER_TOKEN }, { nameOf: nameOfConversation }));
+registry.install(createMemoryTools({ url: BROKER_URL, token: BROKER_TOKEN }, { nameOf: nameOfConversation, submissionOf: submissionOfConversation }));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
 // Wave 1.3 (task 3b): a per-incident triage conversation ("incident-*") gets at most 8 turns. It starts with the context
 // block (lock, plans, LOG, hardware, previous verdict), so it needs fewer reads than the old shared "triage" conversation.
@@ -316,6 +316,18 @@ async function nameOfConversation(id: unknown): Promise<string | undefined> {
 	if (n === Number(root.id)) return "ops";
 	const map = await namesMap();
 	return Object.keys(map).find((k) => Object.hasOwn(map, k) && Number(map[k]) === n);
+}
+/** Roadmap 3.3, fix round 1: the submission id of the investigation open in this conversation (either lane's open record in
+ *  the triage state file), for memory_draft's source; undefined when none is open or the file cannot be read. */
+function submissionOfConversation(name: string): number | undefined {
+	// Read only, as archiveSweep does: the full state reader may rewrite the file, which is the triage tick's job alone.
+	let st: any;
+	try { st = JSON.parse(readFileSync(TRIAGE_STATE, "utf8")); } catch { return undefined; }
+	for (const lane of ["urgent", "ordinary"] as Lane[]) {
+		const o = st && typeof st === "object" ? st[laneField(lane)] : undefined;
+		if (o && typeof o === "object" && o.conv === name && Number.isSafeInteger(o.id) && o.id > 0) return o.id;
+	}
+	return undefined;
 }
 // ---- archiving conversations (archive.ts; owner's request 2026-12-04) ----------------------------------------------
 // An archived conversation is only hidden from the console's list: its name, id and transcript stay. The map lives in

@@ -321,6 +321,7 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 		const r = byId.get(id);
 		if (r) await applyCause(r, lines, deps, now);
 		// Roadmap 3.3: the answer's memory citations ride with it (ids and fixed words only; shown as links to the Memory tab).
+		// The latest answer wins: a later answer with no citation replaces earlier ones with [] (an empty array is set too).
 		const cited = deps.cited?.get(id);
 		deps.cited?.delete(id);
 		if (r && cited) insightOf(r).memoryCited = citationsOf(cited);

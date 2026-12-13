@@ -80,6 +80,12 @@ const memSection = (t: string) => { const a = t.indexOf(HEAD), b = t.indexOf("==
 	check("context: asks /v1/memory?match= with duty, the ledger's NORMALISED text, the fingerprint (\"\" when none) and the subject",
 		!!sent && sent.length === 2 && sent[0].duty === "hardware" && sent[0].text === normaliseAlert(alerts[0].text) && sent[0].text.includes("<time>") && sent[0].fingerprint === FP_A && sent[0].subject === "host"
 		&& sent[1].fingerprint === "" && sent[1].subject === "guest-a", J(sent));
+	// Fix round 1: ten alerts of 300 non-ASCII code points (ninefold when percent-encoded) stay under 8 KiB, dropped from the end.
+	const wide = Array.from({ length: 10 }, (_, i) => ({ duty: "logs", text: "\u00e9".repeat(300), fingerprint: "", subject: `vm-${i}` }));
+	const wv = MV.memoryMatchVerb(wide), wl = JSON.parse(decodeURIComponent(wv.slice("memory?match=".length)));
+	const one = MV.memoryMatchVerb([{ duty: "logs", text: "\u{1F600}".repeat(300), fingerprint: "" }]);
+	check("match query: capped at 8 KiB by dropping alerts from the end (the first kept; a lone huge one is cut)",
+		wv.length <= MV.MATCH_QUERY_MAX && wl.length >= 1 && wl.length < 10 && wl[0].subject === "vm-0" && one.length <= MV.MATCH_QUERY_MAX && JSON.parse(decodeURIComponent(one.slice(13))).length === 1, `${wv.length} ${wl.length} ${one.length}`);
 	const t1 = await triageContext(cfg, alerts, null, getter({ memory: new Error("broker down") }));
 	const t2 = await triageContext(cfg, alerts, null, getter({ memory: { nope: true } }));
 	check("context: a failed or malformed memory read reads 'unavailable' (never 'none matching')", memSection(t1) === "unavailable" && memSection(t2) === "unavailable");
@@ -117,6 +123,9 @@ const memSection = (t: string) => { const a = t.indexOf(HEAD), b = t.indexOf("==
 	check("prompt: the citation rule is in the triage instructions, exactly, and equals memory-view.ts CITATION_RULE",
 		ins.includes(MV.CITATION_RULE) && MV.CITATION_RULE === `When a CONFIRMED MEMORY entry explains the alert, say "matches memory m<id>". If the facts contradict an entry, say "contradicts memory m<id>" and why. Never treat memory as proof that nothing is wrong.`);
 	check("prompt: memory_search is in the read-tool list", /sandbox_list, memory_search\)/.test(ins));
+	check("prompt (fix round 1, I2): the draft line is there exactly, and the read-only line says 'on the host' (no contradiction)",
+		ins.includes("When you found a clear cause that no CONFIRMED MEMORY entry covers, you may call memory_draft once with the match, cause, fix and the plan ids that fixed it; the owner confirms or dismisses it. A draft changes nothing.")
+		&& ins.includes("You cannot change anything on the host here;") && !ins.includes("You cannot change anything here"));
 	const txt = "SUMMARY: expected\nEVIDENCE: matches memory m12 (the flash)\nCAUSE: contradicts memory m3 because the slot is hot; also Matches Memory M12 again; matches memory m0; matches memory m1234567";
 	check("citedIds: ids after the two fixed phrases only, unique, in order", J(MV.citedIds(txt)) === J(["m12", "m3"]) && J(MV.citations(txt)) === J([{ id: "m12", how: "matches" }, { id: "m3", how: "contradicts" }]), J(MV.citations(txt)));
 	check("citedIds: no phrase, no id (a bare m7 or 'memory m7' is not a citation)", MV.citedIds("m7 and memory m7 and the m7 entry").length === 0 && MV.citedIds(undefined).length === 0);
@@ -167,8 +176,18 @@ try {
 	];
 	const refused = await Promise.all(bad.map((b) => draft.execute(b, { conversationId: 5 })));
 	check("memory_draft: limits checked before sending (title 100 one line, cause/fix 1,000, match shape, pattern of 3+ literal characters, plan ids, refs only of the broker's shapes, at most 10)", refused.every((x) => x.isError === true && /^not drafted: /.test(textOf(x))) && calls.length === 0, refused.map(textOf).join(" | "));
-	const body = MV.draftBody({ ...args, match: { ...args.match, duty: "Hardware" }, cause: "line one\r\nline\u202e two\u0007" }, "triage");
-	check("draftBody: the old shared triage conversation may draft; controls and bidi in cause become spaces, line breaks kept; the duty is lower-cased", "body" in body && body.body.cause === "line one\nline two" && body.body.source.conversation === "triage" && body.body.match.duty === "hardware", J(body));
+	const body = MV.draftBody({ ...args, match: { ...args.match, duty: "Hardware" }, cause: "line one\r\nline\u202e two\u0007 tag\u{E0041}\u{E0042}s \uFE0Fok" }, "incident-logs-host-2", 77);
+	check("draftBody: controls, bidi, tag characters and variation selectors in cause become spaces (the broker's categories), line breaks kept; the duty is lower-cased; the submission id is sent",
+		"body" in body && body.body.cause === "line one\nline two tag s ok" && body.body.match.duty === "hardware" && J(body.body.source) === J({ conversation: "incident-logs-host-2", submission: 77, by: "triage" }), J(body));
+	// Fix round 1, I1: the old shared "triage" conversation takes typed messages: it may NOT draft.
+	check("draftBody: the shared 'triage' conversation, ops and a near-miss name are refused (only incident-* may draft)",
+		["triage", "ops", "incident-", "xincident-a-1", "incident-A-1"].every((c) => "error" in MV.draftBody(args, c)) && !("submission" in ((MV.draftBody(args, "incident-a-1", 0) as any).body.source)));
+	calls.length = 0; reply = { status: 201, body: { id: "d4" } };
+	const withSub = (createMemoryTools({ url: "http://broker.invalid", token: "t" }, { nameOf: conv, submissionOf: (n: string) => (n === "incident-hardware-host-3" ? 4242 : undefined) }) as any).tools[0];
+	await withSub.execute(args, { conversationId: 5 });
+	const trg = await (createMemoryTools({ url: "http://broker.invalid", token: "t" }, { nameOf: async () => "triage" }) as any).tools[0].execute(args, { conversationId: 9 });
+	check("memory_draft: sends the open investigation's submission id; the shared triage conversation is refused with no broker call",
+		calls.length === 1 && calls[0].body.source.submission === 4242 && trg.isError === true && /automatic investigation only/.test(textOf(trg)), J(calls.map((c) => c.body?.source)));
 } finally { globalThis.fetch = realFetch; }
 
 // ---- MCP agent_memory: facts only -------------------------------------------------------------------------------------------
@@ -191,6 +210,13 @@ try {
 	check("mcp agent_memory: without a memory source it says so", !!off.error || off.result?.isError === true, J(off).slice(0, 200));
 	const bad = MV.memoryMcpView(MV.memoryFacts("nope"));
 	check("mcp agent_memory: a malformed answer is a fixed message", J(bad) === J({ error: MV.UNAVAILABLE }));
+	// Fix round 1: agent_entries shows memory_draft's call arguments as lengths (model text written from guest data).
+	const ent = createMcp({ log: () => {}, ask: async () => ({}), submission: async () => ({}), status: async () => ({}), approvals: async () => ({}), watch: async () => ({}), activity: async () => ({}),
+		entries: async () => ({ conversation: "incident-a-1", entries: [{ id: 3, kind: "pi.assistant", role: "assistant", text: "", tool_calls: [{ name: "memory_draft", arguments: { title: "PLANTEDTITLE", cause: "PLANTEDCAUSE", match: { duty: "logs" }, plans: ["p-abcdef1234"] } }, { name: "vm_get", arguments: { name: "lab-a" } }] }] }) } as any);
+	const et = String((await rpc(ent, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "agent_entries", arguments: { conversation: "incident-a-1" } } }))?.result?.content?.[0]?.text ?? "");
+	const ec = JSON.parse(et || "{}").entries?.[0]?.tool_calls ?? [];
+	check("mcp agent_entries: memory_draft arguments are lengths only; other tools' arguments unchanged",
+		!et.includes("PLANTED") && ec[0]?.arguments?.arguments_withheld === true && ec[0]?.arguments?.title_chars === 12 && ec[0]?.arguments?.plans_chars === 1 && ec[1]?.arguments?.name === "lab-a", et.slice(0, 300));
 }
 
 // ---- console view and the CLI --------------------------------------------------------------------------------------------
@@ -253,7 +279,8 @@ try {
 // ---- main.ts wiring (main.ts cannot be imported: it starts the agent; its source is read instead) --------------------------
 {
 	const src = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
-	check("main.ts: memory_draft is installed with the code-side conversation name (nameOfConversation)", /registry\.install\(createMemoryTools\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, \{ nameOf: nameOfConversation \}\)\)/.test(src));
+	check("main.ts: memory_draft is installed with the code-side conversation name and submission lookup", /registry\.install\(createMemoryTools\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, \{ nameOf: nameOfConversation, submissionOf: submissionOfConversation \}\)\)/.test(src));
+	check("main.ts: the submission lookup reads the triage state file without rewriting it", /function submissionOfConversation[\s\S]{0,600}JSON\.parse\(readFileSync\(TRIAGE_STATE, "utf8"\)\)/.test(src) && !/function submissionOfConversation[^}]{0,600}triageState\(\)/.test(src));
 	check("main.ts: the triage context gets each batch item's fingerprint and scope", /const ctxAlerts = batch\.map\(\(i\) => \(\{[^\n]*fp: i\.fp[^\n]*scope: i\.scope/.test(src));
 	check("main.ts: MCP agent_memory reads GET /v1/memory; a report's answer's citations go to reports-wire (cited)",
 		/memory: \(\) => brokerGet\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, "memory"\)/.test(src) && /answers: reportAnswers, cited: reportCited/.test(src) && /reportCited\.set\(reportId, citations\(/.test(src));

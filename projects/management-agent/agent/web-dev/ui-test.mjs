@@ -102,7 +102,11 @@ await ev(`(document.querySelector("#fleet-scroll").scrollTop = 120, true)`);
 await ev(`document.querySelectorAll("#fleet-body tr.vrow").forEach((r) => { r.__keep = 1; }), true`);
 const before = await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="patch"]').textContent`);
 await ev(`window.__mock.setPending("web-02", 99)`);
-await ev(`document.dispatchEvent(new Event("visibilitychange")), true`); await wait(1500);
+await ev(`document.dispatchEvent(new Event("visibilitychange")), true`);
+// Task 4 fix round 1: wait for the refresh itself (the changed figure on show), at most 5 s, instead of a fixed 1.5 s that a
+// loaded machine could outrun; then a short settle so a second paint (if any) would be seen by the check below.
+for (let t0 = Date.now(); Date.now() - t0 < 5000;) { if ((await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="patch"]')?.textContent ?? ""`)).startsWith("99")) break; await wait(100); }
+await wait(300);
 const after = await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="patch"]').textContent`);
 check("refresh applies the changed figure", after.startsWith("99") && !before.startsWith("99"), `${before} → ${after}`);
 check("only the changed row was rebuilt", (await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].filter((r) => !r.__keep).map((r) => r.dataset.vm).join(",")`)) === "web-02");

@@ -207,10 +207,28 @@ function userText(text: string, conv: string): { text: string } | { text_withhel
 	if (cut !== null) return { text: cut };
 	return conv.startsWith("incident-") ? { text_withheld: true, text_chars: text.length } : { text };
 }
+/** Roadmap 3.3, fix round 1: tools whose call ARGUMENTS are model-written text that must not reach an MCP client as text.
+ *  memory_draft's title, cause and fix are written by the triage model from guest data before any owner confirmation: each
+ *  argument is replaced by its length (strings) or its item count (arrays); other values become their type. */
+const ARGS_AS_LENGTHS = new Set(["memory_draft"]);
+function argsLengths(a: unknown): Record<string, unknown> {
+	if (!a || typeof a !== "object" || Array.isArray(a)) return { arguments_withheld: true };
+	const out: Record<string, unknown> = { arguments_withheld: true };
+	for (const [k, v] of Object.entries(a as Record<string, unknown>).slice(0, 20)) {
+		const key = /^[a-z_]{1,30}$/.test(k) ? k : "other";
+		out[`${key}_chars`] = typeof v === "string" ? v.length : Array.isArray(v) ? v.length : JSON.stringify(v ?? null).length;
+	}
+	return out;
+}
+function callsView(e: any) {
+	if (!Array.isArray(e?.tool_calls)) return e;
+	return { ...e, tool_calls: e.tool_calls.map((c: any) => (c && ARGS_AS_LENGTHS.has(c.name) ? { name: c.name, arguments: argsLengths(c.arguments) } : c)) };
+}
 function entriesView(out: any, conv = "") {
 	// entriesOf (main.ts) always returns { conversation, entries: [...] }; anything else is refused rather than passed on.
 	if (!out || typeof out !== "object" || !Array.isArray(out.entries)) throw new Error("unexpected transcript shape");
-	return { ...out, entries: out.entries.map((e: any) => {
+	return { ...out, entries: out.entries.map((e0: any) => {
+		const e = callsView(e0);
 		if (!e || typeof e !== "object" || e.text === undefined) return e;
 		if (Object.hasOwn(TEXT_KINDS, e.kind) && TEXT_KINDS[e.kind] === e.role) {
 			if (e.role !== "user") return e;

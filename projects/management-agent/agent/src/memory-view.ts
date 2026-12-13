@@ -59,9 +59,14 @@ export type MemoryFacts = {
 };
 
 const isObj = (x: unknown): x is Record<string, any> => !!x && typeof x === "object" && !Array.isArray(x);
-/** Everything that could start a new line, reorder or hide text: C0/C1 controls, DEL, U+2028/9, the bidi controls and marks,
- *  the zero-width characters and the BOM (the same set as cli.ts LINE_UNSAFE). Replaced by a space, runs folded. */
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+/g;
+/** Everything that could start a new line, reorder or hide text, by Unicode CATEGORY as broker/memory.ts STRIP_RE does (fix
+ *  round 1: the same set, so nothing the broker would strip passes here either): controls (Cc: C0, C1, DEL, and line feed),
+ *  format characters (Cf: bidi controls, zero-width characters, the BOM, the tag characters U+E0000-E007F), private use (Co),
+ *  unassigned (Cn), the line and paragraph separators, the variation selectors, the combining grapheme joiner and the Hangul
+ *  fillers. Replaced by a space, runs folded. (The broker removes them before storage; this is defence in depth.) */
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u034F\u115F\u1160\u3164\uFFA0]+/gu;
+/** One character of that set (no `+`): multi-line fields replace each by a space except line feed. */
+const UNSAFE_ONE = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u034F\u115F\u1160\u3164\uFFA0]/gu;
 /** Cut by code points (never a lone surrogate). */
 const cutPoints = (t: string, n: number): string => (t.length <= n ? t : Array.from(t).slice(0, n).join(""));
 /** One flat line of text, at most `n` code points. Non-strings give "". */
@@ -161,13 +166,22 @@ export type MatchAlert = { duty: string; text: string; fingerprint: string; subj
  *  header limit. */
 export const MATCH_ALERTS_MAX = 10, MATCH_TEXT_MAX = 300;
 
-/** The broker verb for the triage context's read: `memory?match=<encoded JSON>` (Task 2 route). */
+/** The longest encoded match query (fix round 1): well under Node's 16 KiB header limit even with the rest of the request. */
+export const MATCH_QUERY_MAX = 8 * 1024;
+/** The broker verb for the triage context's read: `memory?match=<encoded JSON>` (Task 2 route). Percent-encoding can grow a
+ *  non-ASCII text ninefold, so alerts are dropped from the END until the verb is under MATCH_QUERY_MAX; the first alert
+ *  (the batch's key) is always kept, its text cut further if it alone is too long. */
 export function memoryMatchVerb(alerts: readonly MatchAlert[]): string {
 	const list = alerts.slice(0, MATCH_ALERTS_MAX).map((a) => ({
 		duty: flat(a.duty, 40), text: flat(a.text, MATCH_TEXT_MAX), fingerprint: FP_RE.test(a.fingerprint) ? a.fingerprint : "",
 		...(a.subject ? { subject: flat(a.subject, SUBJECT_MAX) } : {}),
 	}));
-	return `memory?match=${encodeURIComponent(JSON.stringify(list))}`;
+	const verb = (l: typeof list) => `memory?match=${encodeURIComponent(JSON.stringify(l))}`;
+	let n = list.length;
+	while (n > 1 && verb(list.slice(0, n)).length > MATCH_QUERY_MAX) n--;
+	const kept = list.slice(0, n);
+	while (kept.length && verb(kept).length > MATCH_QUERY_MAX && kept[0].text) kept[0] = { ...kept[0], text: cutPoints(kept[0].text, Math.floor(Array.from(kept[0].text).length / 2)) };
+	return verb(kept);
 }
 
 /** memory_search's query (Task 2 route): at least one of text (1-200 characters, flattened), duty, fingerprint (16 hex). */
@@ -195,15 +209,17 @@ export function memorySearchVerb(a: { text?: unknown; duty?: unknown; fingerprin
 export type DraftBody = {
 	match: { fingerprints?: string[]; duty?: string; pattern?: string; subject?: string };
 	title: string; cause: string; fix: string; plans: string[]; refs: string[];
-	source: { conversation: string; by: "triage" };
+	source: { conversation: string; submission?: number; by: "triage" };
 };
-/** The conversations that may draft: the per-incident triage conversations and the old shared "triage" one. */
-export const DRAFT_CONV_RE = /^(?:incident-[a-z0-9-]{1,32}|triage)$/;
+/** The conversations that may draft: the per-incident triage conversations ONLY (fix round 1, I1). The old shared "triage"
+ *  conversation is not one: it gets no automatic work and takes typed messages (console, CLI, MCP agent_ask), so a draft from
+ *  it would carry a false `by: "triage"`. */
+export const DRAFT_CONV_RE = /^incident-[a-z0-9-]{1,32}$/;
 /** Text the model wrote, checked against the broker's limits BEFORE it is sent (the broker checks again and scrubs). Line
  *  breaks in cause and fix are kept as plain text by the broker; here only controls other than LF are refused by flattening. */
 const field = (v: unknown, max: number, name: string, oneLine: boolean): string | { error: string } => {
 	if (typeof v !== "string" || !v.trim()) return { error: `${name} is required` };
-	const t = (oneLine ? flat(v, max + 1) : v.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+/g, " ").replace(/ {2,}/g, " ").trim());
+	const t = (oneLine ? flat(v, max + 1) : v.replace(/\r\n?/g, "\n").replace(UNSAFE_ONE, (c) => (c === "\n" ? c : " ")).replace(/ {2,}/g, " ").replace(/ *\n */g, "\n").trim());
 	if (Array.from(t).length > max) return { error: `${name} is longer than ${max} characters` };
 	return t;
 };
@@ -214,7 +230,7 @@ const field = (v: unknown, max: number, name: string, oneLine: boolean): string 
  * not 16 lower hex, a pattern without a duty, a title over 100 characters or with a line break, a cause or fix over 1,000, a
  * plan id that is not one, a ref with a URL. The broker refuses the same and more (plan ids must exist, the 409 limits).
  */
-export function draftBody(a: any, conversation: string | undefined): { body: DraftBody } | { error: string } {
+export function draftBody(a: any, conversation: string | undefined, submission?: number): { body: DraftBody } | { error: string } {
 	if (!conversation || !DRAFT_CONV_RE.test(conversation)) return { error: "memory_draft is for the automatic investigation only: this conversation cannot file drafts" };
 	const m = isObj(a?.match) ? a.match : {};
 	const fps = m.fingerprints === undefined ? [] : Array.isArray(m.fingerprints) ? m.fingerprints : null;
@@ -243,7 +259,8 @@ export function draftBody(a: any, conversation: string | undefined): { body: Dra
 	if (refs.some((r: string) => !REF_SHAPES.some((re) => re.test(r)))) return { error: "each ref must be a LOG date-time (YYYY-MM-DD HH:MM), a commit hash (7-40 hex), a plan id or an entry id (m<n>); no URLs" };
 	return { body: {
 		match: { ...(fps.length ? { fingerprints: fps } : {}), ...(duty !== undefined ? { duty } : {}), ...(pattern !== undefined ? { pattern } : {}), ...(subject !== undefined ? { subject } : {}) },
-		title, cause, fix, plans, refs, source: { conversation, by: "triage" },
+		// The investigation's submission id when code knows it (main.ts: the open triage record of this conversation).
+		title, cause, fix, plans, refs, source: { conversation, ...(Number.isSafeInteger(submission) && submission! > 0 ? { submission } : {}), by: "triage" },
 	} };
 }
 
