@@ -31,7 +31,7 @@ import { pushText } from "./hardware.ts";
 import { plansInWindow } from "./history-window.ts";
 import { inQuietHours, nextQuietEnd, QUIET_FROM, QUIET_HOLD_MAX_MS, QUIET_TO, quietReason } from "./quiet-hours.ts";
 import { COPY_PREFIX, createRestoreLedger, importedUuid, parseRestoreEnd, proofFromLog, RESTORE_CLEANUP_SCRIPT, RESTORE_TEST_SCRIPT, restoreRefusal, ROTATION_KEY_PREFIX, SOURCE_NAME_RE, UUID_RE as RESTORE_UUID_RE, type LedgerEntry, type RestoreFacts } from "./restores.ts";
-import { isRestoreCopy, isSandbox, lockVmNameOk } from "./vmtags.ts";
+import { isRestoreCopy, isSandbox, lockVmNameOk, RESTORE_SOURCE_NAME_RULE } from "./vmtags.ts";
 import { cleanReason, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, maintenanceRefusal, maintenanceSummary, readCycleState, resumeDecision, type CycleState, type MaintHw } from "./maintenance.ts";
 
 // "resuming" (roadmap 2.1, Task 7): a host_maintenance or host_firmware plan whose job died with the Mac (no exit code) and
@@ -185,6 +185,11 @@ type Deps = {
 	/** Roadmap 2.7 (Task 2 final): the copy's other-config "restore-test-plan" stamp (the plan id whose run isolated it), read
 	 *  fresh; null when the copy has none; throws when it cannot be read. Without it restore_cleanup is refused (fail closed). */
 	restoreCopyStamp?: (copyUuid: string) => Promise<string | null>;
+	/** Fix round 1 (review I1): drop only the VM-list entry of the broker's XO cache (broker.ts: cache.delete("vms")), for the
+	 *  restore copy scan; without it the scan falls back to invalidate() (the whole cache). */
+	invalidateVms?: () => void;
+	/** Fix round 1: RESTORE_OFF=1 in the broker's environment: both restore verbs refuse ("restores off"). */
+	restoresOff?: boolean;
 };
 /** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()).
  *  host_reachable (roadmap 2.1, ruling 14): hardware.ts hostReachable(): true only when the last tick's probes are fresh,
@@ -375,6 +380,8 @@ export const SNAP_XO_VM = "it is a snapshot of the Xen Orchestra VM: ask the own
 /** How many times the snapshot list is read again after the DELETE before the plan is failed as "still there". */
 const SNAP_GONE_READS = 5;
 /** Roadmap 2.7: why restore_cleanup refuses a copy with no restore-test-plan stamp, and the owner's two ways out. */
+/** Roadmap 2.7 (fix round 1): the refusal of both restore verbs while RESTORE_OFF=1. */
+export const RESTORES_OFF_TEXT = "restores off (RESTORE_OFF=1 in the broker's environment): no restore test or cleanup runs";
 export const STAMP_MISSING_TEXT = "the copy carries no other-config restore-test-plan stamp (its run died before isolation), so the dom0 destroy guard cannot accept it. Two ways out: re-run the isolation with that run's plan id (host/restore-dom0.sh isolate <copy uuid> <source uuid> <plan id>, under the ops lock), then propose restore_cleanup again; or remove the copy by hand, with the owner's OK, after a look";
 // Seam review (2026-12-03): sandbox_exec too. A command approved before the sandbox was contained is denied at execute,
 // as creation refuses it on a contained sandbox.
@@ -1022,10 +1029,11 @@ export function createPlans(d: Deps) {
 				// the owner's Touch ID per run; only the rotation's own plan (createRotation) may be approved by policy, and only with
 				// RESTORE_POLICY=auto. Args exactly { vm }; the name must be one the job accepts. Never the XO VM (by name in vmOf
 				// and by SITE_XO_UUID), a sandbox, a restore-test copy, or a contained VM. Gates: restoreGate (also inside the lock).
+				if (d.restoresOff) throw new d.VerbError(503, RESTORES_OFF_TEXT);
 				const extra = a && typeof a === "object" && !Array.isArray(a) ? Object.keys(a).filter((k) => k !== "vm") : ["(not an object)"];
 				const name = a?.vm;
 				if (extra.length || typeof name !== "string" || !name) throw bad("restore_test takes { vm } only: the name of a long-lived VM");
-				if (!SOURCE_NAME_RE.test(name)) throw bad("vm: the restore job takes names of 1-64 letters, digits, spaces, dots, dashes or underscores");
+				if (!SOURCE_NAME_RE.test(name)) throw bad(`vm: ${RESTORE_SOURCE_NAME_RULE}`);
 				if (!d.restoreFacts) throw new d.VerbError(501, "restore tests are not enabled in this broker");
 				const vm = await vmOf(name);
 				const tags: unknown[] = vm.tags ?? [];
@@ -1044,6 +1052,7 @@ export function createPlans(d: Deps) {
 				// RECORDED (the ledger's copy_uuid): its source comes from that record, never from the caller. A paused or contained
 				// copy is allowed (Ruling D: the guard may have paused an unowned copy filling the SR) and the card says so. The job
 				// (restore-cleanup.sh) runs the same R2 guard on dom0 before it destroys anything.
+				if (d.restoresOff) throw new d.VerbError(503, RESTORES_OFF_TEXT);
 				const extra = a && typeof a === "object" && !Array.isArray(a) ? Object.keys(a).filter((k) => k !== "uuid") : ["(not an object)"];
 				const cu = String(a?.uuid ?? "").trim().toLowerCase();
 				if (extra.length || !RESTORE_UUID_RE.test(cu)) throw bad("restore_cleanup takes { uuid } only: the uuid of the restore-test copy (GET /v1/restores lists leftovers)");
@@ -1053,6 +1062,8 @@ export function createPlans(d: Deps) {
 				const v = (Array.isArray(list) ? list : []).find((x) => x && String(x.uuid).toLowerCase() === cu);
 				if (!v) throw new d.VerbError(404, `no VM with uuid ${cu}`);
 				if (!isRestoreCopy(v.tags) || typeof v.name !== "string" || !v.name.startsWith(COPY_PREFIX)) throw new d.VerbError(409, `restore_cleanup refused: ${cu} is not a restore-test copy (tag restore-test and the name prefix "${COPY_PREFIX}")`);
+				// Review minor 4: the dom0 guard destroys only a halted (or paused) copy; a running one would fail after Touch ID.
+				if (v.power_state === "Running") throw new d.VerbError(409, "restore_cleanup refused: the copy is Running: shut it down cleanly first (it has no network), then propose the cleanup again");
 				const rec = createRestoreLedger(d.stateDir).copyRecord(cu);
 				if (!rec) throw new d.VerbError(409, "restore_cleanup refused: no restore run recorded this copy (R2 lets only a recorded copy be destroyed this way): remove it by hand after a look");
 				const busy = all().find((x) => x.verb === "restore_test" && x.status === "executing" && x.copy?.uuid === cu);
@@ -1501,6 +1512,7 @@ export function createPlans(d: Deps) {
 		let p = p0;
 		const r = p.resolved as any;
 		const test = p.verb === "restore_test";
+		if (d.restoresOff) throw new d.VerbError(503, RESTORES_OFF_TEXT); // the plan stays approved; nothing taken
 		const viaPasskey = p.decision?.via === "passkey" && !approvedByPolicy(p);
 		const rotationPolicy = test && p.decision?.via === "policy" && typeof r.rotation === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.rotation);
 		if (rotationPolicy && d.restorePolicy?.() !== "auto") {
@@ -1594,14 +1606,16 @@ export function createPlans(d: Deps) {
 			}
 			if (final || p.copy.locked || (p.copy.tries ?? 0) >= COPY_NAME_TRIES) return;
 			p.copy.tries = (p.copy.tries ?? 0) + 1;
-			d.invalidate();
+			// Review I1: drop only the VM-list entry (every other cached XO read stays), not the whole broker cache.
+			if (d.invalidateVms) d.invalidateVms(); else d.invalidate();
 			let list: any[] = [];
 			try { list = await d.vms(); } catch { list = []; }
 			const v = (Array.isArray(list) ? list : []).find((x) => x && String(x.uuid).toLowerCase() === p.copy!.uuid);
 			if (v && isRestoreCopy(v.tags) && typeof v.name === "string" && v.name.startsWith(COPY_PREFIX) && lockVmNameOk(v.name) && String(v.uuid) !== String(r.uuid)) {
 				p.copy.name = v.name;
 				p.copy.locked = d.lockAddVms ? d.lockAddVms(holder(p), [v.name]) : false;
-				note(p.copy.locked ? `plan ${p.id}: the copy ${p.copy.uuid} ("${v.name}") is named in the operation lock` : `plan ${p.id}: the copy ${p.copy.uuid} could NOT be named in the operation lock (the guard sees it as unowned)`);
+				if (p.copy.locked) note(`plan ${p.id}: the copy ${p.copy.uuid} ("${v.name}") is named in the operation lock`);
+				else noteOnce(`copylock:${p.id}`, `plan ${p.id}: the copy ${p.copy.uuid} could NOT be named in the operation lock (the guard sees it as unowned)`);
 			} else if (p.copy.tries >= COPY_NAME_TRIES) noteOnce(`copyname:${p.id}`, `plan ${p.id}: the copy ${p.copy.uuid} did not appear in XO's list as a restore-test copy; not named in the lock`);
 			save(p);
 		} catch (e) { noteOnce(`copyscan:${p.id}`, `plan ${p.id}: the copy could not be looked for: ${clip(e)}`); }

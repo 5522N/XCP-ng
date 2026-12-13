@@ -954,6 +954,8 @@ async function logSweep() {
 }
 async function vmDetail(name: string) {
 	const vm = await vmByName(name);
+	// Roadmap 2.7 (review minor 5): a restore-test copy is not a guest anywhere: 404, as for a name that is not there.
+	if (isRestoreCopy(vm.tags)) throw new VerbError(404, `no VM called ${name} (restore-test copies are listed by GET /v1/restores)`);
 	const snaps = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
 	return { ...vm, snapshots: (snaps as any[]).filter((s) => s.$snapshot_of === vm.uuid)
 		.map((s) => ({ name: s.name_label, uuid: s.uuid, taken: new Date(s.snapshot_time * 1000).toISOString() }))
@@ -1382,7 +1384,12 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	lockHeld: () => { const l = lockStatus(); return !l.held ? null : l.patch_run ? "the monthly patch run is in progress" : `held by ${l.info?.holder ?? "unknown"} for ${String(l.info?.op ?? "?").slice(0, 80)}`; },
 	// Roadmap 2.7 (restore proof): R1's switch (RESTORE_POLICY=auto exactly, read at each decision), the gate's backup and
 	// storage facts, and Ruling E's lock naming of the copy.
-	restorePolicy: () => restorePolicy(process.env), restoreFacts, lockAddVms: (h: string, v: string[]) => lockAddVms(h, v), restoreCopyStamp });
+	restorePolicy: () => restorePolicy(process.env), restoreFacts, lockAddVms: (h: string, v: string[]) => lockAddVms(h, v), restoreCopyStamp,
+	// Fix round 1: the copy scan drops only the VM list's cache entry; RESTORE_OFF=1 (exactly) refuses both restore verbs.
+	invalidateVms: () => { cache.delete("vms"); }, restoresOff: restoresOff() });
+/** Roadmap 2.7 (fix round 1): RESTORE_OFF=1 (exactly) in the broker LaunchAgent's environment: no rotation, both restore
+ *  verbs refuse, GET /v1/restores still serves the ledger (with off: true). */
+const restoresOff = () => process.env.RESTORE_OFF === "1";
 /** Roadmap 2.7 (Task 2 final): a restore copy's other-config "restore-test-plan" stamp, read fresh from XO (its VM field
  *  "other", XO's name for other_config). null when the copy has none. Set, not tested live: the field name is XO's REST view
  *  of other_config as the broker reads it nowhere else. Throws when XO cannot be read or does not list the VM. */
@@ -2153,7 +2160,7 @@ const ROUTES: [RegExp, Route][] = [
 	// /v1/restores lists copies that were left behind.
 	[/^\/v1\/vms$/, async () => (await vms()).filter((v) => !isRestoreCopy(v.tags))],
 	// Roadmap 2.7: the restore proofs (policy, next test, per-VM proof, leftover copies). Read-only: the ledger, the plans, XO's VM list.
-	[/^\/v1\/restores$/, () => (restores ? restores.view() : { error: "restores unavailable" })],
+	[/^\/v1\/restores$/, async () => (restores ? { ...(await restores.view()), off: restoresOff() } : { error: "restores unavailable" })],
 	[new RegExp(`^/v1/vms/${VM_NAME}$`), (_q, m) => vmDetail(vmNameParam(m[1]))],
 	[/^\/v1\/host$/, () => host()],
 	[/^\/v1\/srs$/, () => srs()],
@@ -3974,7 +3981,7 @@ if (process.argv.includes("--selftest")) {
 	// Roadmap 2.7: the restore rotation (Wednesday 11:00 local, retried daily to Sunday after a skip; R6). Every minute: the
 	// rotation's tick, then a start of its own policy-approved plan left approved by a busy lock (RESTORE_POLICY=auto only).
 	restores = createRestores(restoresDeps(STATE_DIR));
-	setInterval(() => { void restores?.tick().then(() => restores?.startApproved()).catch(() => {}); }, 60_000).unref();
+	if (!restoresOff()) setInterval(() => { void restores?.tick().then(() => restores?.startApproved()).catch(() => {}); }, 60_000).unref();
 	windows = createDelegations(STATE_DIR);
 	{ const n = windows.endAll("the broker restarted"); if (n) await logmd(`Windows ended** ${n} delegated window(s) closed: the broker restarted (no window survives a restart).`); }
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }

@@ -10,8 +10,8 @@ import {
 	backupListFacts, chooseNext, createRestoreLedger, createRestores, importedUuid, inBackupWindow, longLivedVms, nextSlot, parseProof, parseRestoreEnd,
 	restorePolicy, restoreRefusal, ROTATION_KEY_PREFIX, slotState, weekKey, type GateInput, type RestoreFacts,
 } from "./restores.ts";
-import { lockVmNameOk } from "./vmtags.ts";
-import { status, world } from "./plans-selftest.ts";
+import { lockVmNameOk, RESTORE_SOURCE_NAME_RE, restoreCopyName } from "./vmtags.ts";
+import { status, VerbError, world } from "./plans-selftest.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const J = JSON.stringify;
@@ -51,6 +51,7 @@ function stubJob(dir: string): string {
 		`  failed) print -r -- 'PROOF ${proof}'; print -r -- "RESTORE_FAILED boot no guest metrics within 600 s; copy ${COPY} kept, halted"; exit 1 ;;`,
 		`  term) print -r -- "STEP stopped terminated: copy ${COPY} kept, halted"; exit 143 ;;`,
 		'  dry) print -r -- "RESTORE_DRYRUN $1 newest point x: nothing was changed"; exit 0 ;;',
+		'  die) kill -9 $PPID; exit 0 ;;',
 		'esac',
 		'exit 3',
 	].join("\n");
@@ -166,6 +167,17 @@ export async function restoresSelftest(check: Check): Promise<void> {
 		check("restores: lock VM names accept F18's plain names and the copy's real name (spaces only inside it); nothing odd",
 			lockVmNameOk("guest-a") && !lockVmNameOk("guest w 01") && lockVmNameOk(COPY_NAME) && lockVmNameOk("[restore test] guest w 01 (20261216T110500Z)") && !lockVmNameOk("[restore test] guest a") && !lockVmNameOk(" lead")
 			&& !lockVmNameOk("../x") && !lockVmNameOk("a\nb") && !lockVmNameOk("x".repeat(70)) && !lockVmNameOk(7) && !lockVmNameOk("guest a "));
+		{
+			// Fix round 1 (review I1): one name rule. Every source name the broker accepts gives a copy name the lock can carry,
+			// and the awkward names the job takes but the copy shape cannot (leading dot or space, a double space, 64 characters)
+			// are refused at resolve.
+			const good = ["guest-a", "guest w 01", "a", "A.b_c-d", "x".repeat(63), "g 1 2 3"];
+			const awkward = [".guest", " guest", "guest ", "a  b", "x".repeat(64), "-x", "_x", "a\tb", "[x]"];
+			const goodOk = good.every((n) => RESTORE_SOURCE_NAME_RE.test(n) && lockVmNameOk(restoreCopyName(n, "20261216T110500Z")));
+			const awkwardOut = awkward.every((n) => !RESTORE_SOURCE_NAME_RE.test(n));
+			check("restores: one name rule: every accepted source name gives a lockable copy name; awkward names are refused",
+				goodOk && awkwardOut, J({ bad: good.filter((n) => !lockVmNameOk(restoreCopyName(n, "20261216T110500Z"))), slipped: awkward.filter((n) => RESTORE_SOURCE_NAME_RE.test(n)) }));
+		}
 		check("restores: RESTORE_POLICY is auto only when exactly 'auto'",
 			restorePolicy({ RESTORE_POLICY: "auto" }) === "auto" && restorePolicy({}) === "owner" && restorePolicy({ RESTORE_POLICY: "AUTO" }) === "owner" && restorePolicy({ RESTORE_POLICY: "auto " }) === "owner");
 
@@ -192,11 +204,17 @@ export async function restoresSelftest(check: Check): Promise<void> {
 		let facts: RestoreFacts | Error = { ...FACTS };
 		const sent: string[] = [];
 		const stamps: Record<string, string> = {};
+		let vmDrops = 0;
 		const mk = (name: string, extra: Record<string, unknown> = {}) => {
 			const x = world(root, name, { deps: {
 				now: () => WED_11, xoUuid: XO_U, restorePolicy: () => policy, restoreCopyStamp: async (u: string) => stamps[u] ?? null,
 				restoreFacts: async () => { if (facts instanceof Error) throw facts; return facts; },
 				backupRunning: async () => false,
+				// XO's list read live (no world() cache), so the scan's targeted drop (invalidateVms) is all it needs; the
+				// broker-wide invalidate() stays counted in w.invalidations.
+				vms: async () => structuredClone(x.w.src),
+				vmByName: async (n: string) => { const v = x.w.src.find((y: any) => y.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return structuredClone(v); },
+				invalidateVms: () => { vmDrops++; },
 				lockAddVms: (h: string, v: string[]) => { const l = x.w.lock; if (l?.holder !== h) return false; l.opts = { ...(l.opts ?? {}), vms: [...(l.opts?.vms ?? []), ...v] }; return true; },
 				push: async (_p: number, _t: string, text: string) => { sent.push(text); },
 				...extra,
@@ -212,7 +230,7 @@ export async function restoresSelftest(check: Check): Promise<void> {
 		const go = (x: ReturnType<typeof mk>) => writeFileSync(join(x.w.dir, "r3-go"), "");
 		{
 			const x = mk("rv-resolve");
-			// world() caches XO's list at its first read: every VM these checks need is listed before it.
+			// Every VM these checks need is listed up front.
 			x.w.src.push({ name: "sbx-r", uuid: "5a0c0de0-0000-4000-8000-00000000d004", power_state: "Running", ip: null, tags: ["sandbox", "owner:alpha"] },
 				{ name: "[restore test] guest z (20261216T110500Z)", uuid: COPY, power_state: "Halted", ip: null, tags: ["restore-test"] },
 				{ name: "held", uuid: "5a0c0de0-0000-4000-8000-00000000d005", power_state: "Paused", ip: null, tags: ["contained"] },
@@ -227,7 +245,10 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			const res = await Promise.all([st({ vm: "xo" }), st({ vm: "sbx-r" }), st({ vm: "[restore test] guest z (20261216T110500Z)" }), st({ vm: "held" }), st({ vm: "odd*name" }), st({ vm: "guest a", extra: 1 }), st({}), st({ vm: "nobody" })]);
 			check("restore_test: refused for xo, a sandbox, a copy (its name is no source name), a contained VM, a name the job cannot take, extra arguments, no VM, an unknown VM",
 				J(res) === J(["403", "403", "400", "409", "400", "400", "400", "404"]), J(res));
-			check("restore_test: the XO VM is refused by uuid too (SITE_XO_UUID)", await st({ vm: "xo-2" }) === "409" || await st({ vm: "xo-2" }) === "403");
+			const xo2 = await st({ vm: "xo-2" });
+			check("restore_test: the XO VM is refused by uuid too (SITE_XO_UUID)", xo2 === "403", xo2);
+			const awk = await x.pp.create({ verb: "restore_test", args: { vm: "a  b" }, key: "rt-awk" }).catch((e) => e);
+			check("restore_test: a source name outside the shared rule is refused at resolve with the reason (400)", awk?.status === 400 && /single spaces/.test(String(awk?.message)), String(awk?.message));
 			facts = { ...FACTS, points: 0 };
 			const noB = await status(() => x.pp.create({ verb: "restore_test", args: { vm: "guest b" }, key: "rt-nob" }));
 			facts = new Error("XO did not answer");
@@ -255,10 +276,13 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			check("restore_test: the job starts under the lock: holder exactly broker-plan:<id>, the source named, the script's parent = the lock's pid (Task 2's live guard)",
 				e.status === "executing" && x.w.lock?.holder === `broker-plan:${p.id}` && J(x.w.lock?.opts?.vms) === J(["guest a"]) && ppid === x.w.lock?.pid && ppid !== process.pid, `${e.status} ${J(x.w.lock)} ppid ${ppid}`);
 			check("restore_test: the job's arguments are <source name> <source uuid> <plan id>", readFileSync(join(x.w.dir, "r3-args"), "utf8").trim() === `guest a|${SRC}|${p.id}`);
+			const inv0 = x.w.invalidations, drops0 = vmDrops;
 			await x.pp.poll(); // STEP imported seen, the copy not yet in XO's list: nothing added yet
 			const before = J(x.w.lock?.opts?.vms);
 			x.w.src.push({ name: COPY_NAME, uuid: COPY, power_state: "Halted", ip: null, tags: ["restore-test", "no-auto-patch", "maintenance"] });
 			await x.pp.poll();
+			check("restore_test: the copy scan drops only the VM-list cache entry, never the whole broker cache (review I1)",
+				x.w.invalidations === inv0 && vmDrops > drops0, `invalidate ${inv0}->${x.w.invalidations}, vm drops ${drops0}->${vmDrops}`);
 			check("restore_test: once the copy is in XO's list its REAL name joins the lock (Ruling E)", before === J(["guest a"]) && J(x.w.lock?.opts?.vms) === J(["guest a", COPY_NAME]), `${before} -> ${J(x.w.lock?.opts?.vms)}`);
 			go(x);
 			const done = await x.waitJob(p.id);
@@ -285,10 +309,7 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			let clock = WED_11;
 			const x = mk("rv-inlock", { now: () => clock });
 			mode(x, "ok"); go(x);
-			const p = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock" });
-			await x.pp.approve(p.id, x.signFor(p.id));
-			clock = new Date(2026, 11, 17, 1, 0).getTime() - 30 * 60_000 + 30 * 60_000; // Thursday 01:00
-			// the approval is from Wednesday 11:00: re-approve at the new time so it has not lapsed
+			clock = new Date(2026, 11, 17, 1, 0).getTime(); // Thursday 01:00
 			const q = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock-2" }).catch((e) => e);
 			check("restore_test: the backup window refuses a proposal (409 with the window named)", q?.status === 409 && /00:30-02:30/.test(String(q?.message)), String(q?.message));
 			clock = WED_11;
@@ -300,7 +321,44 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			const after = x.pp.get(p2.id);
 			check("restore_test: storage that no longer fits at execute: refused inside the lock, denied, lock released, no job",
 				r === "409" && after.status === "denied" && /refused at run time/.test(String(after.decision?.reason)) && !x.w.lock && !existsSync(join(x.w.dir, "r3-ppid")), `${r} ${after.status} ${after.decision?.reason}`);
-			void p;
+			// The backup window reached between approval (00:20) and execute (00:31): refused inside the lock.
+			clock = new Date(2026, 11, 17, 0, 20).getTime();
+			const p3 = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock-4" });
+			await x.pp.approve(p3.id, x.signFor(p3.id));
+			clock = new Date(2026, 11, 17, 0, 31).getTime();
+			const r3 = await status(() => x.pp.execute(p3.id));
+			const a3 = x.pp.get(p3.id);
+			check("restore_test: the backup window reached at execute: refused inside the lock, denied, lock released, no job",
+				r3 === "409" && a3.status === "denied" && /00:30-02:30/.test(String(a3.decision?.reason)) && !x.w.lock && !existsSync(join(x.w.dir, "r3-ppid")), `${r3} ${a3.status} ${a3.decision?.reason}`);
+			// A lock held by someone else at execute: 423, the plan stays approved, nothing starts.
+			clock = WED_11;
+			const p4 = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock-5" });
+			await x.pp.approve(p4.id, x.signFor(p4.id));
+			x.w.lock = { holder: "claude-code:1", pid: process.pid };
+			const r4 = await status(() => x.pp.execute(p4.id));
+			check("restore_test: a lock held by another at execute: 423, the plan stays approved, no job", r4 === "423" && x.pp.get(p4.id).status === "approved" && !existsSync(join(x.w.dir, "r3-ppid")), `${r4} ${x.pp.get(p4.id).status}`);
+			x.w.lock = undefined;
+		}
+		{
+			// A job whose wrapper dies with no exit code (the Mac restarted): interrupted, the lock released, the ledger keeps the copy.
+			const x = mk("rv-die");
+			mode(x, "die"); go(x);
+			const p = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-die" });
+			await x.pp.approve(p.id, x.signFor(p.id));
+			await x.pp.execute(p.id);
+			for (let i = 0; i < 100 && existsSync(join(x.w.dir, "r3-ppid")) === false; i++) await sleep(50);
+			let r = x.pp.get(p.id);
+			for (let i = 0; i < 100 && r.status === "executing"; i++) { await sleep(50); await x.pp.poll(); r = x.pp.get(p.id); }
+			const L = createRestoreLedger(x.w.dir).read(SRC);
+			check("restore_test: a job that died with no exit code settles interrupted, lock released, ledger interrupted with the copy",
+				r.status === "interrupted" && !x.w.lock && L.length === 1 && L[0].outcome === "interrupted" && L[0].copy_uuid === COPY, `${r.status} ${J(L)}`);
+		}
+		{
+			// RESTORE_OFF=1: both verbs refuse with "restores off"; the rotation proposes nothing.
+			const x = mk("rv-off", { restoresOff: true });
+			const a = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "off-1" }).catch((e) => e);
+			const b = await x.pp.create({ verb: "restore_cleanup", args: { uuid: COPY }, key: "off-2" }).catch((e) => e);
+			check("RESTORE_OFF=1: restore_test and restore_cleanup refuse with 'restores off' (503)", a?.status === 503 && b?.status === 503 && /restores off/.test(String(a?.message)) && /restores off/.test(String(b?.message)), `${a?.message} | ${b?.message}`);
 		}
 		{
 			// Policy: the rotation's own plan is approved by policy only with RESTORE_POLICY=auto; switched off before it runs, it goes back to the owner.
@@ -330,6 +388,7 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			const L = createRestoreLedger(x.w.dir);
 			x.w.src.push({ name: COPY_NAME, uuid: COPY, power_state: "Paused", ip: null, tags: ["restore-test", "contained", "maintenance"] },
 				{ name: "[restore test] guest b (20261216T110500Z)", uuid: "c0b1e5c0-0000-4000-8000-0000000000c7", power_state: "Halted", ip: null, tags: ["restore-test"] });
+			x.w.src.push({ name: "[restore test] guest a (20261216T120000Z)", uuid: "c0b1e5c0-0000-4000-8000-0000000000c8", power_state: "Running", ip: null, tags: ["restore-test"] });
 			const un = await status(() => x.pp.create({ verb: "restore_cleanup", args: { uuid: "c0b1e5c0-0000-4000-8000-0000000000c7" }, key: "rc-un" }));
 			check("restore_cleanup: a copy the ledger never recorded is refused (R2: recorded uuid)", un === "409", un);
 			L.append(SRC, { v: 1, at: "2026-12-16T11:30:00.000Z", plan: "p-ledger0000003", source: "guest a", source_uuid: SRC, outcome: "failed", step: "shutdown", reason: "x", copy_uuid: COPY, copy_name: COPY_NAME, approval: "owner", rotation: null, proof: null });
@@ -343,6 +402,10 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			const wrong = await status(() => x.pp.create({ verb: "restore_cleanup", args: { uuid: COPY }, key: "rc-ws" }));
 			check("restore_cleanup: a stamp naming another plan than the run that recorded the copy is refused", wrong === "409", wrong);
 			stamps[COPY] = "p-ledger0000003";
+			L.append(SRC, { v: 1, at: "2026-12-16T12:30:00.000Z", plan: "p-ledger0000004", source: "guest a", source_uuid: SRC, outcome: "failed", step: "shutdown", reason: "x", copy_uuid: "c0b1e5c0-0000-4000-8000-0000000000c8", copy_name: null, approval: "owner", rotation: null, proof: null });
+			stamps["c0b1e5c0-0000-4000-8000-0000000000c8"] = "p-ledger0000004";
+			const run = await x.pp.create({ verb: "restore_cleanup", args: { uuid: "c0b1e5c0-0000-4000-8000-0000000000c8" }, key: "rc-run" }).catch((e) => e);
+			check("restore_cleanup: a Running copy is refused at proposal (shut it down cleanly first)", run?.status === 409 && /shut it down cleanly/.test(String(run?.message)), String(run?.message));
 			const p = await x.pp.create({ verb: "restore_cleanup", args: { uuid: COPY }, key: "rc-1" });
 			const r = p.resolved as any;
 			check("restore_cleanup: an owner card on the SOURCE (activity log), copy uuid and name recorded, paused and CONTAINED said on the card",
@@ -378,6 +441,12 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			check("rotation: nothing on a Tuesday", rotPlans().length === 0);
 			clock = new Date(2026, 11, 16, 10, 59).getTime(); await R.tick();
 			check("rotation: nothing before 11:00 on Wednesday", rotPlans().length === 0);
+			x.w.lock = { holder: "claude-code:7", pid: process.pid };
+			clock = new Date(2026, 11, 13, 11, 0).getTime() - 7 * 86400_000 + 3 * 86400_000; // the Wednesday before (9 December)
+			await R.tick();
+			const vHeld = await R.view();
+			x.w.lock = undefined;
+			check("rotation: a held lock at the slot is that day's skip, with the lock named (no card)", rotPlans().length === 0 && /operation lock/.test(String(vHeld.next.reason)), J(vHeld.next));
 			facts = { ...FACTS, sr: { size: 1000 * GiB, used: 990 * GiB } };
 			clock = WED_11; await R.tick();
 			const v1 = await R.view();
