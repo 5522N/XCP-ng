@@ -628,7 +628,7 @@ export function mockMemory(variant = "ok") {
 			// Roadmap 3.3 Task 5: the computed figures (ui.ts consoleMemory, from memory-insight.ts): a fix that may not hold and a
 			// contradiction in one report.
 			insight: { verdict: "may-not-hold", before14d: 9, since: 3, fixed_at: day(200), words: "fix check (computed from the kept reports): fired 3 times since the fix (2026-12-01), 9 in the 14 days before the fix (2026-12-01): the fix may not hold",
-				obsolete: false, contradicted_in: ["rep-mock-0007"], cited_in: 2 } },
+				obsolete: false, contradicted_in: ["rep-mock-0007"], cited_in: 2, supersede_filed: true } },
 	];
 	return { entries, drafts_open: 2, error: false, approve_at: "http://localhost:8471/approve/memory", insight_at: day(0.2) };
 }

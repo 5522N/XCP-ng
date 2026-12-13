@@ -14,7 +14,7 @@ import { biosFacts, biosMcpView } from "./bios-view.ts";
 // Roadmap 3.3 (incident memory): memory_search (a read tool, here) and memory_draft (a draft for the owner, createMemoryTools).
 import { draftBody, draftRefusal, MEMORY_SECTION, memoryFacts, memoryLine, memorySearchVerb } from "./memory-view.ts";
 // Task 5 (ambition 3): a model draft is checked against its investigation before it is sent.
-import { groundDraft, readPlanFacts, type InsightAlert } from "./memory-insight.ts";
+import { evidenceFor, groundDraft, matchViewOf, readPlanFacts, type InsightAlert } from "./memory-insight.ts";
 import type { Scheduler } from "./scheduler.ts";
 import type { OwnerOf } from "./writes.ts";
 
@@ -480,8 +480,11 @@ export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversat
 				const plans = alerts && b.body.plans.length ? await readPlanFacts(b.body.plans, (v) => brokerGet(cfg, v, api?.signal)) : new Map();
 				const g = groundDraft(b.body, alerts ? { alerts, plans } : undefined);
 				if (!g.ok) return reply(`not drafted: ${g.why}; nothing was stored`, true);
+				// Fix round 1 (ambition 3): the evidence the owner's page shows: this investigation's alert lines the match fits and
+				// the plan ids (code-chosen; the model's arguments never add to it). Entry drafts only: no kind or target here.
+				const body = { ...b.body, evidence: evidenceFor(matchViewOf(b.body.match), alerts!, b.body.plans) };
 				try {
-					const r: any = await brokerPost(cfg, "memory/drafts", b.body, api?.signal);
+					const r: any = await brokerPost(cfg, "memory/drafts", body, api?.signal);
 					const id = typeof r?.id === "string" && /^d[1-9]\d{0,5}$/.test(r.id) ? r.id : typeof r?.id === "number" && Number.isSafeInteger(r.id) ? `d${r.id}` : "(no id given)";
 					return reply(`drafted ${id}: it waits for the owner on the broker's page and is not memory until confirmed; nothing else changed`);
 				} catch (e: any) {

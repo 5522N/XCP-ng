@@ -140,14 +140,14 @@ export function memoryLine(e: MemoryEntryView): string {
 }
 
 /** The computed figure shown after an entry (Task 5: memory-insight.ts fixHoldWords), by entry id; "" or undefined = none. */
-export type EntryExtra = (id: string) => string | undefined;
+export type EntryExtra = (id: string, entry?: MemoryEntryView) => string | undefined;
 /** The first `max` entries as context lines (task 4 brief interface: memoryLines(entries, max)). Task 5: `extra` appends an
  *  entry's computed fix-check words to ITS OWN line (" | fix check ..."), flattened and cut, so the figure and its entry are
  *  kept or dropped together and can never be read as another entry's. */
 export function memoryLines(entries: readonly MemoryEntryView[], max = MEMORY_CONTEXT_MAX, extra?: EntryExtra): string[] {
 	return entries.slice(0, Math.max(0, max)).map((e) => {
 		let w = "";
-		try { w = extra ? flat(extra(e.id), 300) : ""; } catch { w = ""; }
+		try { w = extra ? flat(extra(e.id, e), 300) : ""; } catch { w = ""; }
 		return w ? `${memoryLine(e)} | ${w}` : memoryLine(e);
 	});
 }
@@ -218,7 +218,17 @@ export type DraftBody = {
 	match: { fingerprints?: string[]; duty?: string; pattern?: string; subject?: string };
 	title: string; cause: string; fix: string; plans: string[]; refs: string[];
 	source: { conversation: string; submission?: number; by: "triage" };
+	/** Task 5 fix round 1 (broker contract): a CODE-raised supersede of a current entry (a contradiction, a fix that may not
+	 *  hold). The model's own memory_draft never sets these: it files new-entry drafts only. */
+	kind?: "supersede"; target?: string; reason?: string;
+	/** Task 5 fix round 1 (ambition 3): what backs the draft, shown on the owner's page as text: the investigation's alert
+	 *  lines the match fitted (at most EVIDENCE_ALERTS_MAX, each EVIDENCE_LINE_MAX) and the plan ids. */
+	evidence?: { alerts: string[]; plans: string[] };
 };
+/** The broker's limits on a draft's evidence and a supersede's reason (Task 5 fix round 1 contract). */
+export const EVIDENCE_ALERTS_MAX = 5, EVIDENCE_LINE_MAX = 200, DRAFT_REASON_MAX = 500;
+/** The citation check's fixed reasons (memory-insight.ts checkCitationList writes them, reports-view.ts accepts only these). */
+export const CHECK_REASONS = { unreadable: "the memory could not be read to check it", notCurrent: "not a current entry", noFit: "its match does not fit this incident's alerts" } as const;
 /** The conversations that may draft: the per-incident triage conversations ONLY (fix round 1, I1). The old shared "triage"
  *  conversation is not one: it gets no automatic work and takes typed messages (console, CLI, MCP agent_ask), so a draft from
  *  it would carry a false `by: "triage"`. */

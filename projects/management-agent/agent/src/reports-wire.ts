@@ -66,7 +66,7 @@ import { reportStep, seriousFromBroker, type Report, type ReportsState, type Ste
 import { laneOf, TRIAGE_BATCH, type Lane } from "./triage-open.ts";
 // Roadmap 3.3: stored memory citations are re-checked to their fixed shape (pure module).
 import { memoryFacts, type Citation, type DraftBody, type MemoryEntryView } from "./memory-view.ts";
-import { contradictionDraft, draftRouteBody } from "./memory-insight.ts";
+import { CONTRA_KEY_MS, contradictionDraft, contradictionKey, fileDraft, memoryDraftKeys, reportAlerts, type DraftKeys, type FileCtx, type InsightAlert } from "./memory-insight.ts";
 
 export type ReportsMode = "off" | "observe" | "on";
 
@@ -229,6 +229,10 @@ export type ReportsDeps = {
 	/** Roadmap 3.3 Task 5 (ambition 4): file a draft for the owner (POST /v1/memory/drafts). Absent: no contradiction draft is
 	 *  filed (the check still runs). A draft is not memory: nothing else changes. Throws with `status` on a refusal. */
 	memoryDraft?: (body: DraftBody) => Promise<unknown>;
+	/** Fix round 1: the contradictions waiting to be filed (main.ts keeps the map in memory). Absent: none is filed. */
+	contraPending?: Map<string, PendingContradiction>;
+	/** Fix round 1: the filed-draft keys shared with the insight tick (main.ts: memory-insight.ts draftKeysAt). Absent: in memory. */
+	draftKeys?: DraftKeys;
 	/** a Mac-only notice (ruling D) */
 	notifyMac: (title: string) => void;
 	log: (m: string) => void;
@@ -335,6 +339,8 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 		deps.cited?.delete(id); deps.citedSource?.delete(id);
 		if (r && cited) await applyCitations(r, cited, src, deps);
 	}
+	// Fix round 1: the contradictions waiting to be filed (this tick's and earlier ones the broker had no room for).
+	await fileContradictions(state, deps, now);
 
 	// 4. Reports closed now: facts, cause re-checked, memory, next step, spoken line.
 	for (const r of closedNow) await closeInsight(r, state, deps, now);
@@ -375,14 +381,17 @@ type Insight = { memory?: unknown; next?: unknown; spoken?: string; causeDropped
 	memoryCheck?: { removed: number; reasons: string[]; uncited: string[]; checked: boolean }; memoryDrafted?: string[] };
 const insightOf = (r: Wired): Insight => (isObj(r.insight) ? r.insight as Insight : (r.insight = {}) as Insight);
 
-/** At most this many contradiction drafts are kept as filed on one report (each entry once). */
-const DRAFTED_MAX = 10;
+/** At most this many contradiction drafts are kept as filed on one report, and waiting to be filed at once. */
+const DRAFTED_MAX = 10, CONTRA_PENDING_MAX = 20;
+/** A contradiction waiting to be filed as a supersede draft (fix round 1, I2): kept in memory only (main.ts owns the map),
+ *  retried each tick while the broker has no room (20 open) or cannot be reached; lost at a restart. */
+export type PendingContradiction = { report: string; entry: string; reason: string; source: { conversation: string; submission?: number }; alerts: InsightAlert[] };
 /**
  * Roadmap 3.3 Task 5: a report answer's citations, checked against the CURRENT memory (one GET /v1/memory; unreadable: every
  * citation removed as unverifiable) and this report's alerts (reports-insight.ts memoryCitationInsight). The passed ones are
- * stored as insight.memoryCited, the counts as insight.memoryCheck. For each passed CONTRADICTION a supersede draft is filed
- * for the owner (ambition 4; once per entry per report, a 409 counts as filed: an open draft already covers it). Nothing else
- * changes: no push, no alert, no ledger change. Triage's reason goes only into the draft, never onto the report.
+ * stored as insight.memoryCited, the counts as insight.memoryCheck. Each passed CONTRADICTION waits in deps.contraPending
+ * for fileContradictions (same tick). Nothing else changes: no push, no alert, no ledger change. Triage's reason goes only
+ * into the draft (and the in-memory queue), never onto the report.
  */
 async function applyCitations(r: Wired, cited: Citation[], src: { conversation: string; submission?: number } | undefined, deps: ReportsDeps) {
 	let current: MemoryEntryView[] | null = null;
@@ -392,18 +401,38 @@ async function applyCitations(r: Wired, cited: Citation[], src: { conversation: 
 	ins.memoryCited = out.memoryCited;
 	ins.memoryCheck = out.memoryCheck;
 	if (out.memoryCheck.removed) deps.log(`reports: ${r.id}: ${out.memoryCheck.removed} memory citation(s) removed by the check (${out.memoryCheck.reasons.join("; ")})`);
-	if (!deps.memoryDraft) return;
+	if (!deps.memoryDraft || !deps.contraPending) return;
 	for (const c of out.contradictions) {
-		const done = Array.isArray(ins.memoryDrafted) ? ins.memoryDrafted : [];
-		if (done.includes(c.entry.id) || done.length >= DRAFTED_MAX) continue;
-		const body = draftRouteBody(contradictionDraft(c.entry, c.reason, src ?? { conversation: "incident-report" }));
-		try {
-			await deps.memoryDraft(body);
-			ins.memoryDrafted = [...done, c.entry.id];
-			deps.log(`reports: ${r.id}: a supersede draft for ${c.entry.id} (contradicted) waits for the owner`);
-		} catch (e: any) {
-			if (e?.status === 409) ins.memoryDrafted = [...done, c.entry.id];
-			deps.log(`reports: ${r.id}: the contradiction draft for ${c.entry.id} was not filed (${e?.status === 409 ? "an open draft already covers it, or 20 are open" : `HTTP ${Number(e?.status) || "error"}`})`);
+		// One per ENTRY (fix round 1, I2): a newer contradiction of the same entry replaces a waiting one; the key decides later.
+		if (!deps.contraPending.has(c.entry.id) && deps.contraPending.size >= CONTRA_PENDING_MAX) continue;
+		deps.contraPending.set(c.entry.id, { report: r.id, entry: c.entry.id, reason: c.reason, source: src ?? { conversation: "incident-report" }, alerts: reportAlerts(r) });
+	}
+}
+
+/**
+ * Fix round 1 (I1, I2): file the waiting contradictions as SUPERSEDE drafts (memory-insight.ts contradictionDraft: kind,
+ * target, reason at the top level; the report's fitting alert lines as evidence), once per entry while a draft may be open
+ * (key contra:<entry>, 14 days; fileDraft's rules: a 409 "already open" counts as done, "20 open" or any other failure stays
+ * waiting for a later tick). An entry no longer current is dropped. The report records the entry in insight.memoryDrafted
+ * only when the broker accepted the draft or already held one (the console says "a supersede draft waits" from it).
+ */
+async function fileContradictions(state: ReportsState, deps: ReportsDeps, now: number) {
+	const pending = deps.contraPending;
+	if (!pending?.size || !deps.memoryDraft) return;
+	let f;
+	try { f = memoryFacts(await deps.get("/v1/memory")); } catch { return; }
+	if (f.error) return;
+	const ctx: FileCtx = { keys: deps.draftKeys ?? memoryDraftKeys(), post: deps.memoryDraft, log: deps.log, now, open: { count: f.drafts_open } };
+	for (const [id, p] of [...pending]) {
+		const entry = f.entries.find((e) => e.id === id);
+		if (!entry) { pending.delete(id); continue; }
+		const res = await fileDraft(contradictionDraft(entry, p.reason, p.source, p.alerts), contradictionKey(id), ctx, CONTRA_KEY_MS);
+		if (res === "full" || res === "failed") { deps.log(`reports: the supersede draft for ${id} (contradicted) waits: ${res === "full" ? "20 drafts are open" : "the broker could not take it now"}`); if (res === "full") break; continue; }
+		pending.delete(id);
+		if (res === "filed" || res === "covered") {
+			const r = (state.reports as Wired[]).find((x) => x.id === p.report);
+			if (r) { const ins = insightOf(r); const done = Array.isArray(ins.memoryDrafted) ? ins.memoryDrafted : []; if (!done.includes(id) && done.length < DRAFTED_MAX) ins.memoryDrafted = [...done, id]; }
+			deps.log(`reports: ${p.report}: ${res === "filed" ? "a supersede draft" : "an open draft already"} for ${id} (contradicted) waits for the owner`);
 		}
 	}
 }

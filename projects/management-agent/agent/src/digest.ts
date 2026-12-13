@@ -594,11 +594,11 @@ function memorySection(m: unknown): Section {
 	const x = m as MemoryDigest;
 	const lines = [
 		`Memory: ${memCount(x.added, "added")}; ${Array.isArray(x.retracted) ? memCount(x.retracted, "retracted") : "retracted unknown"}.`,
-		`Cited by incident reports: ${memCount(x.cited, "matched")}, ${memCount(x.contradicted, "contradicted")}; ${isNum(x.uncited) ? x.uncited : 0} given in context but not cited; ${isNum(x.removed) ? x.removed : 0} citations removed by the check.`,
+		`Cited by incident reports: ${memCount(x.cited, "matched")}, ${memCount(x.contradicted, "contradicted")}; an estimated ${isNum(x.uncited) ? x.uncited : 0} given in context but not cited; ${isNum(x.removed) ? x.removed : 0} citations removed by the check.`,
 		`Drafts waiting for your Touch ID: ${isNum(x.drafts_open) ? x.drafts_open : "unknown"}.`,
 	];
 	if (Array.isArray(x.may_not_hold) && x.may_not_hold.length) lines.push(`Fixes that may not hold (computed from the kept reports): ${memCount(x.may_not_hold, "entry", "entries")}.`);
-	if (Array.isArray(x.obsolete) && x.obsolete.length) lines.push(`Possibly obsolete (no match in the kept history for 180 days; never retracted by itself): ${memCount(x.obsolete, "entry", "entries")}.`);
+	if (Array.isArray(x.obsolete) && x.obsolete.length) lines.push(`Possibly obsolete (at least 180 days old, every plan older, no match in the kept history: reports 90 days, ledger 30 days; never retracted by itself): ${memCount(x.obsolete, "entry", "entries")}.`);
 	return { lines };
 }
 

@@ -667,6 +667,7 @@ for (const theme of ["dark", "light"]) {
 		(await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m2"] .mem-flag')].map((e) => e.textContent).join("|")`)) === "fix may not hold|contradicted in 1 report"
 		&& (await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m2"] dt')].map((e) => e.textContent).join()`)) === "cause,fix,plans,refs,match,fix check,contradicted"
 		&& /fired 3 times since the fix/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m2"]').textContent`))
+		&& /a supersede draft waits on the broker page/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m2"]').textContent`))
 		&& (await ev(`document.querySelectorAll('#memory .mem-entry[data-id="m3"] .mem-flag').length`)) === 0
 		&& /computed by the agent from its kept incident reports/.test(await ev(`document.querySelector("#mem-computed")?.textContent ?? ""`)));
 	check(`memory (${theme}): everything is text (a <b> in a cause stays text), and the tab has no button or form (read only)`,

@@ -29,7 +29,7 @@
 // words) are passed on. Every reply also goes through scrubJson in ui.ts and mcp.ts.
 import type { Report, ReportsState } from "./reports.ts";
 // Roadmap 3.3 (incident memory): the memory entries a report's triage answer cited, re-checked to ids and two fixed words.
-import { citationsOf } from "./memory-view.ts";
+import { CHECK_REASONS, citationsOf } from "./memory-view.ts";
 
 // One mode type everywhere: Task 5's (a type-only import: nothing of the wiring loads here).
 import type { ReportsMode } from "./reports-wire.ts";
@@ -159,10 +159,10 @@ export function reportDetailView(snap: ReportsSnapshot, id: string) {
 
 /** The stored citation check read back: counts, entry ids and the check's own fixed reasons (memory-insight.ts words, matched
  *  against that fixed list, so no other text passes); null when absent or of another shape. */
-const CHECK_REASONS = ["the memory could not be read to check it", "not a current entry", "its match does not fit this incident's alerts"];
+const CHECK_REASON_WORDS: readonly string[] = Object.values(CHECK_REASONS);
 function memoryCheckOf(x: unknown): { removed: number; reasons: string[]; uncited: string[]; checked: boolean } | null {
 	if (!isObj(x) || !Number.isSafeInteger(x.removed) || (x.removed as number) < 0) return null;
-	return { removed: Math.min(x.removed as number, 100), reasons: arr(x.reasons).filter((w) => typeof w === "string" && CHECK_REASONS.includes(w)).slice(0, 5) as string[],
+	return { removed: Math.min(x.removed as number, 100), reasons: arr(x.reasons).filter((w) => typeof w === "string" && CHECK_REASON_WORDS.includes(w)).slice(0, 5) as string[],
 		uncited: arr(x.uncited).filter((i) => typeof i === "string" && /^m[1-9]\d{0,5}$/.test(i)).slice(0, 10) as string[], checked: x.checked === true };
 }
 

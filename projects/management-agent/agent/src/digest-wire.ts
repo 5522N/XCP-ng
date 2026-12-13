@@ -37,7 +37,7 @@ import { biosFacts, UNAVAILABLE as BIOS_UNAVAILABLE } from "./bios-view.ts";
 import { auditDigestFacts, auditFacts, UNAVAILABLE as AUDIT_UNAVAILABLE } from "./audit-view.ts";
 // Roadmap 3.3 Task 5: the incident memory's digest facts (ids and counts only).
 import { memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE } from "./memory-view.ts";
-import { entryInsights, idsToProbe, memoryDigestFacts, PLAN_READS_ALL_MAX, readPlanFacts, retractsOf } from "./memory-insight.ts";
+import { entryInsights, idsToProbe, memoryDigestFacts, PLAN_READS_ALL_MAX, readPlanFacts, retractsOf, type PlanFact } from "./memory-insight.ts";
 /** At most this many ?history reads for one digest's retract count (the store is small; past it the count is unknown). */
 const MEMORY_PROBES_MAX = 40;
 
@@ -72,6 +72,11 @@ export type DigestDeps = {
 	mode?: DigestMode;
 	/** The model summary's limit (default MODEL_LIMIT_MS); the tests shorten it. */
 	modelLimitMs?: number;
+	/** Roadmap 3.3 Task 5 fix round 1 (minor 4): when the incident reports started (main.ts: the reports side file's since), the
+	 *  fix checks' coverage floor, the same as the insight tick's. Absent: the oldest report kept. */
+	reportsSince?(): number | undefined;
+	/** Roadmap 3.3 Task 5 fix round 1 (minor 5): final plan records already read (shared with the insight tick). */
+	planCache?: Map<string, PlanFact>;
 	/** Task 6b, ambition 5: the owner's open and done decisions. createDigests supplies it from decisions.json; a direct
 	 *  readSources caller without it gets the section's "could not read" line. */
 	decisions?(): Maybe<Decision[]>;
@@ -469,8 +474,10 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		try { const r = await deps.reports(); reportList = Array.isArray(r) ? r : null; } catch { reportList = null; }
 		let ledger: unknown = null;
 		try { ledger = await deps.ledger(); } catch { ledger = null; }
-		const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), get, PLAN_READS_ALL_MAX);
-		const insights = entryInsights(f.entries, { ledger, reports: reportList, plans, now: to });
+		const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), get, PLAN_READS_ALL_MAX, deps.planCache);
+		let coveredFrom: number | undefined;
+		try { coveredFrom = deps.reportsSince?.(); } catch { coveredFrom = undefined; }
+		const insights = entryInsights(f.entries, { ledger, reports: reportList, plans, now: to, ...(Number.isFinite(coveredFrom) ? { coveredFrom } : {}) });
 		return memoryDigestFacts({ current: f.entries, drafts_open: f.drafts_open, retracts, reports: reportList, insights }, from, to);
 	});
 	const restores = await restoresP;

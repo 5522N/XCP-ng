@@ -217,7 +217,7 @@ export function consoleMemory(body: unknown, insight?: MemoryInsightSnapshot | n
 	const by = insight && isObjU(insight.byId) ? insight.byId : null;
 	const entries = byNewest(f.entries).map((e) => {
 		const x = by && Object.hasOwn(by, e.id) ? by[e.id] : null;
-		return x ? { ...e, insight: { verdict: x.hold.verdict, before14d: x.hold.before14d, since: x.hold.since, fixed_at: x.hold.fixed_at, words: fixHoldWords(x.hold), obsolete: x.obsolete, contradicted_in: x.contradicted_in, cited_in: x.cited_in } } : e;
+		return x ? { ...e, insight: { verdict: x.hold.verdict, before14d: x.hold.before14d, since: x.hold.since, fixed_at: x.hold.fixed_at, words: fixHoldWords(x.hold), obsolete: x.obsolete, contradicted_in: x.contradicted_in, cited_in: x.cited_in, supersede_filed: x.supersede_filed === true } } : e;
 	});
 	return { ...f, entries, approve_at: MEMORY_APPROVE, ...(by && Number.isFinite(insight!.at) ? { insight_at: new Date(insight!.at).toISOString() } : {}) };
 }
