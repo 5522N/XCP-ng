@@ -1,0 +1,226 @@
+// memory-selftest.ts: checks for memory.ts (roadmap 3.3 incident memory, Task 1): the hash chain, supersede and retract
+// views, validation and text cleaning, globMatch, matching order and cap, drafts (limits, expiry, status moves), and the
+// fail-closed reads of a hand-edited or torn file. Offline: a scratch folder under the OS temp folder, removed at the end,
+// a fixed clock and a stub scrubber; nothing reads the live state folder. Called from broker.ts --selftest with the
+// self-test's check(); also runnable alone: `node memory-selftest.ts` (exit 1 on any FAIL).
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { contentHash, createMemory, globMatch, MemoryError, ZERO_HASH, type MemoryContent } from "./memory.ts";
+
+type Check = (name: string, ok: boolean, detail?: string) => void;
+const J = JSON.stringify;
+const DAY = 24 * 3600_000;
+
+/** What `fn` throws: the MemoryError status, "ok" when it returns, or "other:<message>". */
+function thrown(fn: () => unknown): string {
+	try { fn(); return "ok"; } catch (e) { return e instanceof MemoryError ? String(e.status) : `other:${(e as Error)?.message}`; }
+}
+
+export async function memorySelftest(check: Check): Promise<void> {
+	const dir = mkdtempSync(join(tmpdir(), "t1-memory-selftest-"));
+	try {
+		let clock = Date.parse("2026-12-13T12:00:00Z");
+		const plans = new Set(["p-abcdefghij12", "p-mxlqga0tf878a18d72"]);
+		// Stub scrubber: the broker's real one removes Keychain values and secret-looking strings; this one removes one marker.
+		const deps = { now: () => new Date(clock), scrub: (t: string) => t.replace(/SECRETVALUE/g, "<redacted>"), planExists: (id: string) => plans.has(id) };
+		const store = createMemory(join(dir, "memory"), deps);
+		const content = (n: number, extra: Partial<MemoryContent> = {}): MemoryContent => ({
+			match: { duty: "hardware", pattern: `sensor ${n} reads high` }, title: `Lesson ${n}`, cause: `Cause ${n}`, fix: `Fix ${n}`, plans: [], refs: [], ...extra,
+		});
+		const cc = { author: "claude-code" as const };
+
+		// ---- chain: ids, prev links, modes ---------------------------------------------------------------------------
+		const m1 = store.append("entry", content(1), cc);
+		const m2 = store.append("entry", content(2), cc);
+		const m3 = store.append("entry", content(3), cc);
+		check("memory: three entries get ids m1, m2, m3", J([m1.id, m2.id, m3.id]) === J(["m1", "m2", "m3"]));
+		check("memory: m1.prev is 64 zeros and each later prev is the previous hash",
+			m1.prev === ZERO_HASH && m2.prev === m1.hash && m3.prev === m2.hash && /^[0-9a-f]{64}$/.test(m3.hash));
+		const fmode = statSync(store.entriesFile).mode & 0o777, dmode = statSync(join(dir, "memory")).mode & 0o777;
+		check("memory: entries file mode 600, folder mode 700", fmode === 0o600 && dmode === 0o700, `${fmode.toString(8)} ${dmode.toString(8)}`);
+		check("memory: verifyFile on a good file is ok with count 3", J(store.verifyFile()) === J({ ok: true, count: 3 }), J(store.verifyFile()));
+
+		// ---- supersede and retract -----------------------------------------------------------------------------------
+		const m4 = store.append("supersede", content(22), { ...cc, target: "m2", reason: "better wording" });
+		check("memory: supersede m2 -> current() is m1, m3, m4 with m4.target m2",
+			J(store.current().map((e) => e.id)) === J(["m1", "m3", "m4"]) && m4.target === "m2" && m4.kind === "supersede");
+		check("memory: superseding m2 again (no longer current) is refused 409", thrown(() => store.append("supersede", content(9), { ...cc, target: "m2" })) === "409");
+		check("memory: a target that never existed is refused 404", thrown(() => store.append("retract", null, { ...cc, target: "m99", reason: "x" })) === "404");
+		check("memory: a retract without a reason is refused 400", thrown(() => store.append("retract", null, { ...cc, target: "m1" })) === "400");
+		const m5 = store.append("retract", null, { ...cc, target: "m1", reason: "wrong cause" });
+		check("memory: retract m1 -> gone from current()", J(store.current().map((e) => e.id)) === J(["m3", "m4"]));
+		check("memory: retract m1 -> still in history(m1), with the retract line repeating its content",
+			J(store.history("m1").map((e) => e.id)) === J(["m1", "m5"]) && m5.title === "Lesson 1" && m5.reason === "wrong cause");
+		check("memory: history of any chain member is the whole chain; unknown id is empty",
+			J(store.history("m4").map((e) => e.id)) === J(["m2", "m4"]) && J(store.history("m2").map((e) => e.id)) === J(["m2", "m4"]) && store.history("m42").length === 0);
+		check("memory: an owner entry without draft and assertion is refused 400", thrown(() => store.append("entry", content(6), { author: "owner" })) === "400");
+		check("memory: a Claude Code entry with an assertion is refused 400", thrown(() => store.append("entry", content(6), { ...cc, assertion: {} })) === "400");
+		const m6 = store.append("entry", content(6), { author: "owner", draft: "d1", assertion: { raw: "x", purpose: "memory:d1:abc" } });
+		check("memory: an owner entry keeps its draft id and assertion", m6.author === "owner" && m6.draft === "d1" && J(m6.assertion) === J({ raw: "x", purpose: "memory:d1:abc" }));
+
+		// ---- validation ----------------------------------------------------------------------------------------------
+		const why = (c: unknown) => { const v = store.validate(c); return v.ok ? "ok" : v.why; };
+		check("validate: a good content passes", why(content(1)) === "ok");
+		check("validate: refuses a 101-character title (100 passes)", why(content(1, { title: "t".repeat(101) })) !== "ok" && why(content(1, { title: "t".repeat(100) })) === "ok");
+		check("validate: refuses a 1,001-character cause (1,000 passes)", why(content(1, { cause: "c".repeat(1001) })) !== "ok" && why(content(1, { cause: "c".repeat(1000) })) === "ok");
+		check("validate: refuses a 1,001-character fix", why(content(1, { fix: "f".repeat(1001) })) !== "ok");
+		check("validate: refuses a title on two lines", why(content(1, { title: "one\ntwo" })) !== "ok");
+		check("validate: refuses an empty title and an empty cause", why(content(1, { title: "  " })) !== "ok" && why(content(1, { cause: "" })) !== "ok");
+		for (const fp of ["ABCDEF0123456789", "abcdef012345678", "abcdef01234567890", "abcdef012345678g"]) {
+			check(`validate: refuses fingerprint ${fp}`, why(content(1, { match: { fingerprints: [fp] } })) !== "ok");
+		}
+		check("validate: a 16 lower-hex fingerprint alone is a match", why(content(1, { match: { fingerprints: ["0123456789abcdef"] } })) === "ok");
+		check("validate: refuses a pattern-only match without duty", why(content(1, { match: { pattern: "sensor reads high" } })) !== "ok");
+		check("validate: refuses a duty-only match and an empty match", why(content(1, { match: { duty: "hardware" } })) !== "ok" && why(content(1, { match: {} })) !== "ok");
+		check("validate: refuses a pattern of only * or too few letters", why(content(1, { match: { duty: "logs", pattern: "***" } })) !== "ok" && why(content(1, { match: { duty: "logs", pattern: "a*b" } })) !== "ok");
+		check("validate: refuses a plan id planExists denies, and a malformed one",
+			why(content(1, { plans: ["p-zzzzzzzzzz99"] })) !== "ok" && why(content(1, { plans: ["../etc"] })) !== "ok" && why(content(1, { plans: ["p-abcdefghij12"] })) === "ok");
+		for (const r of ["http://example.com/x", "see https://example.org", "ftp://x/y", "www.example.com", "javascript:alert(1)"]) {
+			check(`validate: refuses ref ${r}`, why(content(1, { refs: [r] })) !== "ok");
+		}
+		check("validate: a LOG.md time and a commit hash are fine refs", why(content(1, { refs: ["LOG.md 2026-12-10 22:15", "commit 640e2ed"] })) === "ok");
+		check("validate: refuses 11 refs and 21 plans", why(content(1, { refs: Array(11).fill("r") })) !== "ok" && why(content(1, { plans: Array(21).fill("p-abcdefghij12") })) !== "ok");
+		const dirty = store.validate(content(1, {
+			title: "Head\u202Eline\u0007 <b>bold</b>", cause: "line one\r\nline\u200B two\u2066 SECRETVALUE", fix: "<script>x</script>", refs: ["ref\u202E one"],
+			match: { duty: "logs", pattern: "fan\u202E speed high", subject: "guest\u0007-a1" },
+		}));
+		const dc = dirty.ok ? dirty.content : null;
+		check("validate: bidi and control characters removed, <b> kept as text",
+			!!dc && dc.title === "Headline <b>bold</b>" && dc.cause === "line one\nline two <redacted>" && dc.fix === "<script>x</script>"
+			&& dc.refs[0] === "ref one" && dc.match.pattern === "fan speed high" && dc.match.subject === "guest-a1", J(dc));
+		const stored = store.append("entry", dc!, cc);
+		const raw = readFileSync(store.entriesFile, "utf8");
+		check("memory: the stored line has no bidi or control characters and the scrubbed value",
+			!/[\u202E\u0007\u200B\u2066]/.test(raw) && !raw.includes("SECRETVALUE") && stored.title === "Headline <b>bold</b>");
+		const again = store.validate(dc);
+		check("validate: idempotent (validating its own output gives the same content hash)",
+			again.ok && contentHash([again.content]) === contentHash([dc!]));
+		check("validate: unknown keys are dropped, never stored",
+			(() => { const v = store.validate({ ...content(1), evil: 1, match: { duty: "hardware", pattern: "sensor reads", extra: 2 } }); return v.ok && J(Object.keys(v.content)) === J(["match", "title", "cause", "fix", "plans", "refs"]) && J(Object.keys(v.content.match)) === J(["duty", "pattern"]); })());
+		check("contentHash: depends on order and content", contentHash([content(1), content(2)]) !== contentHash([content(2), content(1)]) && /^[0-9a-f]{64}$/.test(contentHash([])));
+
+		// ---- globMatch ----------------------------------------------------------------------------------------------
+		check("globMatch: ctrl*hot matches CTRL temp HOT", globMatch("ctrl*hot", "CTRL temp HOT"));
+		check("globMatch: a*b does not match ba", !globMatch("a*b", "ba"));
+		check("globMatch: a pattern without * is a case-insensitive substring", globMatch("Temp", "ctrl TEMP hot") && !globMatch("tempo", "ctrl temp"));
+		check("globMatch: regex characters are literal", globMatch("a.c(", "xa.c(y") && !globMatch("a.c", "abc"));
+		const long = "ab".repeat(5000);
+		const pat = Array(51).fill("q").join("*");
+		const t0 = performance.now();
+		const r = globMatch(pat, long);
+		const ms = performance.now() - t0;
+		check("globMatch: 10,000 characters against 50 *s returns in < 50 ms", !r && ms < 50, `${ms.toFixed(2)} ms`);
+
+		// ---- matching -------------------------------------------------------------------------------------------------
+		{
+			const ms2 = createMemory(join(dir, "match"), deps);
+			const fp = "0123456789abcdef";
+			const pA = ms2.append("entry", content(1, { match: { duty: "hardware", pattern: "controller*hot" } }), cc);
+			const fA = ms2.append("entry", content(2, { match: { fingerprints: [fp] } }), cc);
+			const sA = ms2.append("entry", content(3, { match: { duty: "hardware", pattern: "controller*hot", subject: "host" } }), cc);
+			const other = ms2.append("entry", content(4, { match: { duty: "logs", pattern: "controller*hot" } }), cc);
+			const alerts = [{ duty: "hardware", text: "Controller temperature hot", fingerprint: fp, subject: "host" }];
+			const got = ms2.matching(alerts).map((e) => e.id);
+			check("matching: fingerprint match first, then subject-specific, then general; other duty left out",
+				J(got) === J([fA.id, sA.id, pA.id]) && !got.includes(other.id), J(got));
+			check("matching: an entry with a subject does not fit an alert of another subject",
+				J(ms2.matching([{ duty: "hardware", text: "controller hot", fingerprint: "ffffffffffffffff", subject: "guest-a1" }]).map((e) => e.id)) === J([pA.id]));
+			for (let i = 0; i < 8; i++) ms2.append("entry", content(10 + i, { match: { duty: "hardware", pattern: "controller*hot" } }), cc);
+			const capped = ms2.matching(alerts, 50);
+			check("matching: capped at 5 even when asked for more; fingerprint match still first", capped.length === 5 && capped[0].id === fA.id, J(capped.map((e) => e.id)));
+			check("matching: max 2 gives 2", ms2.matching(alerts, 2).length === 2);
+			ms2.append("retract", null, { ...cc, target: fA.id, reason: "obsolete" });
+			check("matching: a retracted entry never matches", !ms2.matching(alerts).some((e) => e.id === fA.id));
+			check("search: text, duty and fingerprint filters, current entries only",
+				ms2.search({ text: "LESSON 3" }).map((e) => e.id).join() === sA.id && ms2.search({ duty: "logs" }).map((e) => e.id).join() === other.id
+				&& ms2.search({ fingerprint: fp }).length === 0 && ms2.search({}).length === ms2.current().length);
+		}
+
+		// ---- drafts ---------------------------------------------------------------------------------------------------
+		{
+			const ds = createMemory(join(dir, "drafts"), deps);
+			const src = { conversation: "triage", submission: 7, by: "triage" as const };
+			const fpc = (i: number) => ({ match: { fingerprints: [i.toString(16).padStart(16, "0")] } });
+			const d1 = ds.addDraft(content(1, fpc(1)), src);
+			check("drafts: first draft is d1, open, expiring 14 days later", d1.id === "d1" && d1.status === "open" && Date.parse(d1.expires) - Date.parse(d1.at) === 14 * DAY);
+			check("drafts: a second open draft for the same fingerprint is refused 409", thrown(() => ds.addDraft(content(2, fpc(1)), src)) === "409");
+			for (let i = 2; i <= 20; i++) ds.addDraft(content(i, fpc(i)), src);
+			check("drafts: 20 open", ds.openDrafts().length === 20);
+			check("drafts: a 21st open draft is refused 409", thrown(() => ds.addDraft(content(21, fpc(21)), src)) === "409");
+			check("drafts: bad content is refused 400 and a bad source too",
+				thrown(() => ds.addDraft(content(1, { title: "" }), src)) === "400" && thrown(() => ds.addDraft(content(22), { conversation: "x", by: "agent" as any })) === "400");
+			ds.setDraft("d2", "dismissed");
+			check("drafts: dismissing one frees a place", ds.addDraft(content(21, fpc(21)), src).id === "d21");
+			check("drafts: setDraft on a non-open draft is 409, an unknown one 404",
+				thrown(() => ds.setDraft("d2", "confirmed")) === "409" && thrown(() => ds.setDraft("d99", "dismissed")) === "404");
+			clock += 14 * DAY + 1000;
+			check("drafts: a draft older than 14 days reads expired", ds.getDraft("d1")?.status === "expired" && ds.openDrafts().length === 0);
+			check("drafts: an expired draft cannot be confirmed (409)", thrown(() => ds.setDraft("d1", "confirmed")) === "409");
+			const d22 = ds.addDraft(content(1, fpc(1)), src);
+			check("drafts: ids keep counting from the highest ever used", d22.id === "d22");
+			check("drafts: open drafts never appear in the entries' current view", ds.current().length === 0);
+			const target = ds.append("entry", content(30), cc);
+			const rd = ds.addDraft(null, { conversation: "cc", by: "claude-code" }, { kind: "retract", target: target.id, reason: "no longer true" });
+			check("drafts: a retract draft names a current entry and repeats its content", rd.kind === "retract" && rd.target === target.id && rd.title === "Lesson 30");
+			check("drafts: a supersede draft for an unknown entry is refused 404", thrown(() => ds.addDraft(content(31), src, { kind: "supersede", target: "m77" })) === "404");
+			check("drafts: drafts file mode 600", (statSync(ds.draftsFile).mode & 0o777) === 0o600);
+		}
+
+		// ---- a failed write is cut back ------------------------------------------------------------------------------
+		{
+			const fdir = join(dir, "failwrite");
+			const ok = createMemory(fdir, deps);
+			ok.append("entry", content(1), cc);
+			const before = readFileSync(ok.entriesFile).length;
+			const bad = createMemory(fdir, deps, { write: (_fd, b) => Math.floor(b.length / 2) });
+			check("append: a short write throws", thrown(() => bad.append("entry", content(2), cc)) !== "ok");
+			check("append: the file is cut back to its size before the write and still verifies",
+				readFileSync(ok.entriesFile).length === before && ok.verifyFile().ok && ok.current().length === 1);
+		}
+
+		// ---- fail closed: hand-edited middle line ---------------------------------------------------------------------
+		{
+			const edir = join(dir, "edited");
+			const es = createMemory(edir, deps);
+			for (let i = 1; i <= 3; i++) es.append("entry", content(i), cc);
+			const text = readFileSync(es.entriesFile, "utf8");
+			writeFileSync(es.entriesFile, text.replace('"title":"Lesson 2"', '"title":"Lesson two"'));
+			const v = es.verifyFile();
+			check("fail closed: a hand-edited middle line makes verifyFile not ok (names line 2, count 1)", !v.ok && /line 2/.test(v.why ?? "") && v.count === 1, J(v));
+			check("fail closed: append on it throws and writes nothing", thrown(() => es.append("entry", content(4), cc)) === "500" && readFileSync(es.entriesFile, "utf8").split("\n").length === 4);
+			check("fail closed: current, history, matching and search throw 500",
+				thrown(() => es.current()) === "500" && thrown(() => es.history("m1")) === "500" && thrown(() => es.matching([])) === "500" && thrown(() => es.search({})) === "500");
+			writeFileSync(es.entriesFile, text);
+			const lines = text.trimEnd().split("\n");
+			writeFileSync(es.entriesFile, `${[lines[0], lines[2]].join("\n")}\n`);
+			check("fail closed: a removed line breaks the id order / hash link", !es.verifyFile().ok);
+		}
+
+		// ---- fail closed: torn last line ------------------------------------------------------------------------------
+		{
+			const tdir = join(dir, "torn");
+			const ts = createMemory(tdir, deps);
+			ts.append("entry", content(1), cc);
+			ts.append("entry", content(2), cc);
+			appendFileSync(ts.entriesFile, '{"id":"m3","kind":"ent');
+			const v = ts.verifyFile();
+			check("torn: a cut-short last line is reported (not dropped): verifyFile not ok, count 2", !v.ok && /cut short/.test(v.why ?? "") && v.count === 2, J(v));
+			check("torn: reads throw 500 and append refuses", thrown(() => ts.current()) === "500" && thrown(() => ts.append("entry", content(3), cc)) === "500");
+			check("torn: the torn tail is left in place for the owner", readFileSync(ts.entriesFile, "utf8").endsWith('"kind":"ent'));
+			appendFileSync(ts.draftsFile, "{not json\n");
+			check("torn: a broken drafts file fails closed (500)", thrown(() => ts.openDrafts()) === "500");
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// Standalone: `node memory-selftest.ts` prints PASS/FAIL per check and exits 1 on any failure.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	let fails = 0;
+	await memorySelftest((name, ok, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `: ${detail}` : ""}`); if (!ok) fails++; });
+	console.log(fails === 0 ? "MEMORY SELFTEST PASS" : `MEMORY SELFTEST FAIL (${fails})`);
+	process.exit(fails === 0 ? 0 : 1);
+}

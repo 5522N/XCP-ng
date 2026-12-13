@@ -41,6 +41,7 @@ import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, planDigest, QUOTA, RESERVED
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
 import { restoresSelftest } from "./restores-selftest.ts";
 import { biosSelftest } from "./bios-selftest.ts";
+import { memorySelftest } from "./memory-selftest.ts";
 import { biosMetricsFrom } from "./bios.ts";
 import { biosPlansSelftest } from "./bios-plans-selftest.ts";
 import { isRestoreCopy, lockVmNameOk } from "./vmtags.ts";
@@ -4377,6 +4378,9 @@ async function selftest(): Promise<number> {
 		await biosSelftest(check);
 		// Roadmap 2.2 (Task 4): the host_bios verb through plans.ts with stub jobs (bios-plans-selftest.ts).
 		await biosPlansSelftest(check);
+		// Roadmap 3.3 (Task 1): the incident memory store (memory-selftest.ts: hash chain, supersede/retract, validation and
+		// cleaning, matching, drafts, fail-closed reads; a scratch folder, a fixed clock and a stub scrubber).
+		await memorySelftest(check);
 		// Task 7: the owner's Stop (console and CLI through the agent; never MCP) is a POST route of its own.
 		check("route: the broker's POST route table matches /v1/plans/p-…/stop",
 			POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abcdefghij12/stop")) && !POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abc/stop")));
