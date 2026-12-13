@@ -37,6 +37,21 @@ export type RestoreVm = {
 	last_ok_at: string | null; age_days: number | null; rpo_s: number | null; rto_s: number | null;
 	last_run: { at: string; outcome: Outcome; step: string | null; plan: string | null } | null;
 	/** oldest first, at most 12 (as the broker sends them) */ runs: RestoreRun[];
+	/** Ruling P (final review I4): the newest rotation slot this VM was refused at (newer than its last run), as a fixed code;
+	 *  the broker's reason text never crosses. null when none. */
+	skip: RestoreSkip | null;
+};
+/** Ruling P: why a VM's slot was skipped (broker restores.ts SKIP_CODES); the rotation moved to the next VM that week. */
+export type SkipCode = "denied" | "expired" | "backup-window" | "lock" | "host-cycle" | "backup-running" | "restore-busy" | "kept-copy" | "contained"
+	| "no-backup" | "storage" | "facts" | "name" | "not-found" | "all-refused" | "other";
+export type RestoreSkip = { at: string; week: string | null; code: SkipCode; plan: string | null };
+/** Ruling P: each skip code in fixed words (the only text a skip carries to the duty, the digest and MCP). */
+export const SKIP_TEXT: Record<SkipCode, string> = {
+	denied: "its card was denied", expired: "its card was not answered in time", "backup-window": "the nightly backup window", lock: "the operation lock was held",
+	"host-cycle": "a host cycle was running or queued", "backup-running": "an XO backup was running or its state unreadable", "restore-busy": "another restore was running",
+	"kept-copy": "a restore copy of it is still kept", contained: "it is contained", "no-backup": "XO lists no backup of it", storage: "not enough storage (R7)",
+	facts: "its backup or storage figures could not be read", name: "its name is not one a restore test accepts", "not-found": "it was not found as approved",
+	"all-refused": "every VM was refused this week", other: "another refusal",
 };
 export type RestoreLeftover = { uuid: string; source: string | null; since: string | null; power_state: string | null; contained: boolean; recorded: boolean };
 /** next.state: card = a rotation plan is in hand (plan_status pending, approved or executing); scheduled = the next slot;
@@ -59,6 +74,11 @@ const STEP_RE = /^[a-z]{1,20}$/;
 /** The broker's source-name shape (restores.ts SOURCE_NAME_RE), first character not a space. */
 const NAME_RE = /^[A-Za-z0-9._-][A-Za-z0-9 ._-]{0,63}$/;
 const outcomeOf = (x: unknown): Outcome | null => (x === "ok" || x === "failed" || x === "interrupted" ? x : null);
+const skipOf = (x: unknown): RestoreSkip | null => {
+	if (!isObj(x)) return null;
+	const at = iso(x.at), code = typeof x.code === "string" && Object.hasOwn(SKIP_TEXT, x.code) ? (x.code as SkipCode) : null;
+	return at && code ? { at, week: pick(x.week, /^\d{4}-\d{2}-\d{2}$/), code, plan: pick(x.plan, PLAN_RE) } : null;
+};
 /** A VM's label: its name when safe (trailing spaces trimmed), else its uuid. */
 export const vmLabel = (name: unknown, uuid: string): string => { const n = typeof name === "string" ? name.trim() : ""; return NAME_RE.test(n) ? n : uuid; };
 
@@ -115,7 +135,7 @@ export function restoresFacts(raw: unknown): RestoresFacts {
 		const lr = isObj(v.last_run) ? v.last_run : null;
 		const lrAt = lr ? iso(lr.at) : null, lrOut = lr ? outcomeOf(lr.outcome) : null;
 		vms.push({ vm: vmLabel(v.vm, uuid), uuid, last_ok_at: iso(v.last_ok_at), age_days: num(v.age_days), rpo_s: num(v.rpo_s), rto_s: num(v.rto_s),
-			last_run: lrAt && lrOut ? { at: lrAt, outcome: lrOut, step: pick(lr!.step, STEP_RE), plan: pick(lr!.plan, PLAN_RE) } : null, runs });
+			last_run: lrAt && lrOut ? { at: lrAt, outcome: lrOut, step: pick(lr!.step, STEP_RE), plan: pick(lr!.plan, PLAN_RE) } : null, runs, skip: skipOf(v.skip) });
 	}
 	const leftovers: RestoreLeftover[] = [];
 	for (const l of Array.isArray(raw.leftovers) ? raw.leftovers : []) {
@@ -173,7 +193,20 @@ export function restoreProblems(f: RestoresFacts, now: number, opts: { graceFrom
 	for (const l of f.leftovers)
 		out.push({ key: `leftover:${l.uuid}`, vm: l.source ?? "host", text: `restore proof: a restore copy was left behind (${l.uuid}${l.source ? `, of ${l.source}` : ""}${l.power_state ? `, ${l.power_state.toLowerCase()}` : ""}${l.contained ? ", contained" : ""}); ${l.recorded
 			? "it is never removed automatically: ask the agent for restore_cleanup of its uuid (your Touch ID approves it)"
-			: "no restore run recorded it, so restore_cleanup refuses it: remove it by hand after a look"}` });
+			: "no restore run recorded it, so it may still have network interfaces and restore_cleanup refuses it: remove it by hand after a look"}` });
+	return out;
+}
+
+/** Ruling P (final review I4): the VMs whose rotation slot was skipped within `withinDays` of `now` (newest skip newer than
+ *  their last run), each as one finding "skip:<uuid>:<week>" in fixed words (the duty reports them as info, the digest lists
+ *  them). The broker moves the rotation to the next VM for the rest of that week and tries this VM again the next week. */
+export function skipFindings(f: RestoresFacts, now: number, withinDays = 7): RestoreProblem[] {
+	const out: RestoreProblem[] = [];
+	for (const v of f.vms) {
+		const s = v.skip;
+		if (!s || now - Date.parse(s.at) > withinDays * 86400_000) continue;
+		out.push({ key: `skip:${v.uuid}:${s.week ?? s.at.slice(0, 10)}`, vm: v.vm, text: `restore proof: ${v.vm}'s restore test was skipped at its slot (${day(s.at)}: ${SKIP_TEXT[s.code]}); the rotation moved on to the next VM and tries ${v.vm} again next week` });
+	}
 	return out;
 }
 

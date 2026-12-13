@@ -851,7 +851,8 @@ export function createGuard(d: GuardDeps) {
 			const ruleHits = () => [...gwRules(events, inv, t, c.thresholds, gwAddr, ctx()), ...hostRules(samples, c.thresholds, busy.vms)].filter((h) => {
 				if (held(h.vm)) return false;                                                                 // test hold
 				// A restore-test copy has no network (no G1/G2/G5 from it can be real) and its CPU is the restore job's own
-				// boot check (R5): only G3 is kept for it, as an alert (decide()). Its storage growth while the lock names it
+				// boot check (R5): only G3 is kept for it, and decide() gives it the others scope (Ruling D: an unowned copy that
+				// fills the storage is paused like any other VM; restore_cleanup copes with it paused). Its growth while the lock names it
 				// is attributed to that operation by the busy rules below, as for a VM being built.
 				if (h.rule !== "G3" && restoreCopy(h.uuid)) return false;
 				if (h.rule !== "G1" && h.rule !== "G5" && h.uuid && exempt(h.uuid, h.vm)) return false;       // legitimately busy

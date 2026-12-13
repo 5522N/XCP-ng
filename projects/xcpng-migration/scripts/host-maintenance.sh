@@ -29,7 +29,8 @@
 #      broker's "resume <plan id>", below);
 #   2b. poweroff only (final review I3): the iLO must read PowerState On with the monitor account before anything
 #      changes, else MAINT_FAILED poweroff prepare (nothing changed): the power-off wait depends on that read;
-#   3. cycle_record_guests: the running guests from XO (refuse if any VM is Paused or Suspended, or the XO VM,
+#   3. cycle_record_guests: the running guests from XO (refuse if any VM is Paused or Suspended, restore-test copies
+#      excepted: they are never guests, and a running one is paused by the cycle; or the XO VM,
 #      SITE_XO_UUID, is not running) and dom0's boot id;
 #   4. cycle_autopilot_off; then the state file's "recorded" line (guests, boot id, the autopilot's prior state) and a
 #      run line (this script's pid and start time: the broker's proof that a cycle is still alive);
@@ -828,7 +829,7 @@ if (( DRY )); then
   say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
   say "DRY would refuse if a state file for this plan already exists"
   [[ $mode == poweroff ]] && say "DRY would read the iLO PowerState (read-only monitor account) and refuse (prepare) unless it reads On"
-  say "DRY would record the running guests from XO and dom0's boot id; refuse if any VM is Paused or Suspended, or the XO VM (SITE_XO_UUID) is not running"
+  say "DRY would record the running guests from XO and dom0's boot id; refuse if any VM is Paused or Suspended (restore-test copies are left out; a running one would be paused), or the XO VM (SITE_XO_UUID) is not running"
   say "DRY would switch the autopilot off (if on) and write the state file (mode 600)"
   say "DRY would clean-shut every running guest through XO (the agent gateway last but one, each within ${T_HALT} s), the XO VM last from dom0; any that does not halt: the guests are started again and nothing else is done"
   say "DRY would check that dom0 runs no VM but the control domain"

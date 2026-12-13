@@ -29,7 +29,7 @@ import type { Report } from "./reports.ts";
 import { clean, dayOf, decisionsSection, fmt, handledSection, handledWithoutYou, isNum, isObj, isResolved, lineText, runwaySection, startHere, str, trendsOf, unusualSection, when,
 	type Decision, type Line, type TrendsData, type TrendsSource, type Unusual } from "./digest-extra.ts";
 import { basicLineProblem, DUTIES_DISTINCT, DUTIES_ORDINARY, DUTY_WORDS, dutyMatchers, num, token } from "./reports-insight.ts";
-import type { RestoresFacts } from "./restores-view.ts";
+import { SKIP_TEXT, type RestoresFacts } from "./restores-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types
 
@@ -384,7 +384,7 @@ function comingUpOf(src: DigestSources, to: number): { section: Section; due: nu
 			if (bits.length) { lines.push(`${clean(v.vm, 63)}: ${bits.join(", ")}.`); due++; }
 		}
 	});
-	lines.push(...restoreComingUp(src.restores));
+	lines.push(...restoreComingUp(src.restores, to));
 	if (!lines.length) lines.push(`Nothing due in the next ${COMING_DAYS} days.`);
 	return { section: { lines: capLines(lines, "items") }, due };
 }
@@ -394,7 +394,7 @@ function comingUpOf(src: DigestSources, to: number): { section: Section; due: nu
  * always within the week) and never a start-here item (digest-extra.ts startHere). A card waiting for Touch ID adds nothing here
  * (it is in "waiting"). The ONE line for an unreadable source is written here, so no other section repeats it.
  */
-function restoreComingUp(r: unknown): string[] {
+function restoreComingUp(r: unknown, to: number): string[] {
 	if (r === undefined) return [];
 	if (isObj(r) && str(r.unreadable)) return [`Could not read the restore tests: ${clean(r.unreadable) || "no reason given"}.`];
 	if (!isObj(r) || !isObj(r.next)) return ["Could not read the restore tests: the answer was malformed."];
@@ -402,8 +402,11 @@ function restoreComingUp(r: unknown): string[] {
 	if ((r as RestoresFacts).off === true || (r as RestoresFacts).next.state === "off") return ["Restore tests are switched off (RESTORE_OFF)."];
 	const n = (r as RestoresFacts).next, vm = clean(n.vm, 64) || "a VM";
 	if (n.state === "card") return n.plan_status === "pending" ? [] : [`Restore test of ${vm} is ${n.plan_status === "executing" ? "running now" : "approved and starting"} (plan ${clean(n.plan, 44)}).`];
-	if (n.state === "none" || !n.vm) return ["Next restore test: none can be proven now."];
-	return [`Next restore test: ${vm}, ${when(ms(n.due_at))}${n.state === "skipped" ? " (today's slot was skipped)" : ""}.`];
+	// Ruling P (final review I4): a VM refused at its rotation slot in the last 7 days, with its reason in fixed words.
+	const skips = Array.isArray((r as RestoresFacts).vms) ? (r as RestoresFacts).vms.filter((v) => isObj(v) && isObj(v.skip) && SKIP_TEXT[v.skip.code] && to - ms(v.skip.at) <= 7 * DAY)
+		.map((v) => `Restore test of ${clean(v.vm, 64)} skipped ${when(ms(v.skip!.at))}: ${SKIP_TEXT[v.skip!.code]}; it is tried again next week.`) : [];
+	if (n.state === "none" || !n.vm) return ["Next restore test: none can be proven now.", ...skips];
+	return [`Next restore test: ${vm}, ${when(ms(n.due_at))}${n.state === "skipped" ? " (today's slot was skipped)" : ""}.`, ...skips];
 }
 
 // ------------------------------------------------------------------------------------------------ spoken line

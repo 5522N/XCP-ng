@@ -2,7 +2,7 @@
 // the broker's GET /v1/restores, the duty's findings, the unusual-RTO rule, the whole-host estimate, the policy count and the
 // MCP allow-list. Pure: no broker, no clock (times are passed in). Fixture names only (lab-a ...), no site values.
 // Run: node projects/management-agent/agent/tests/restores-test.ts   (PASS/FAIL per check; exit 1 on a failure)
-import { median, policyProofs, restoreProblems, restoresFacts, restoresMcpView, rtoDepartures, wholeHostEstimate, PROOF_MAX_AGE_DAYS } from "../src/restores-view.ts";
+import { median, policyProofs, restoreProblems, restoresFacts, restoresMcpView, rtoDepartures, skipFindings, wholeHostEstimate, PROOF_MAX_AGE_DAYS } from "../src/restores-view.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -41,6 +41,18 @@ const card = restoresFacts(raw({ next: { vm: "lab-c", due_at: ago(0), reason: "p
 check("facts: a card in hand reads as state card, plan id and pending", card.next.state === "card" && card.next.plan === "p-abcdefghij" && card.next.plan_status === "pending");
 const ex = restoresFacts(raw({ next: { vm: "lab-c", due_at: ago(0), reason: "plan p-abcdefghij is executing" } }));
 check("facts: a running card reads as executing", ex.next.state === "card" && ex.next.plan_status === "executing");
+// Ruling P (final review I4): a VM's skipped slot, read as a fixed code; the broker's reason never crosses; an unknown code is dropped
+const skRaw = raw();
+(skRaw.vms[2] as any).skip = { at: ago(1), week: "2026-12-14", code: "no-backup", plan: "p-abcdefghij", reason: GUEST };
+(skRaw.vms[0] as any).skip = { at: ago(1), week: "2026-12-14", code: GUEST, plan: null };
+const skf = restoresFacts(skRaw);
+check("facts: a skip is { at, week, code, plan } with a known code only, no reason text", skf.vms[2].skip?.code === "no-backup" && skf.vms[2].skip?.week === "2026-12-14" && skf.vms[2].skip?.plan === "p-abcdefghij"
+	&& skf.vms[0].skip === null && skf.vms[1].skip === null && !JSON.stringify(skf).includes("IGNORE"), JSON.stringify(skf.vms.map((v) => v.skip)));
+const skF = skipFindings(skf, NOW);
+check("skips: one finding per recent skip, keyed by VM and week, in fixed words", skF.length === 1 && skF[0].key === `skip:${U(3)}:2026-12-14` && /XO lists no backup/.test(skF[0].text) && /lab-c/.test(skF[0].text), JSON.stringify(skF));
+check("skips: a skip older than 7 days is not reported", skipFindings(skf, NOW + 8 * DAY).length === 0);
+check("skips: a skip is no problem of its own (no alert key)", !restoreProblems(skf, NOW).some((p) => p.key.startsWith("skip:")));
+check("leftover: an unrecorded copy may still have network interfaces (final review I1)", /may still have network interfaces/.test(restoreProblems(restoresFacts(raw({ leftovers: [{ uuid: U(8), source: null, recorded: false }] })), NOW).find((x) => x.key === `leftover:${U(8)}`)?.text ?? ""));
 const sk = restoresFacts(raw({ next: { vm: "lab-c", due_at: ago(-1), reason: `skipped today (storage: ${GUEST}); tries again 2026-12-17 11:00 local` } }));
 check("facts: a skipped slot reads as skipped, without its reason", sk.next.state === "skipped" && !JSON.stringify(sk).includes("IGNORE"));
 const none = restoresFacts(raw({ next: { vm: null, due_at: ago(-1), reason: "no long-lived VM can be proven now" } }));

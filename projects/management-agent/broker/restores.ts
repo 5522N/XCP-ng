@@ -11,18 +11,21 @@
 //      local, retried daily to Sunday after a skip) it proposes ONE restore_test plan per week for the VM whose proof is oldest,
 //      through plans.createRotation (an owner card; policy-approved only with RESTORE_POLICY=auto, R1). view() is GET
 //      /v1/restores. Neither ever reads XO's backups (no xo-backup.sh): only the VM list, the plans and the ledger.
+//      Ruling P (final review I4): a VM refused at its slot, for ANY reason (a gate at proposal, a refusal at run time, the
+//      owner's denial, a card left unanswered until it expired), gets a ledger line with outcome "skipped" and a fixed reason
+//      code (skipCode); for the rest of that rotation week chooseNext passes it over, so the next day's slot goes to the next
+//      VM, and the same VM is first in line again the next week. Skips are not attempts (the 13-day rule ignores them) and
+//      never count as runs: view() keeps them out of runs, last_run and the proof, and shows the newest as `skip`.
 //
 // Imports nothing from broker.ts (importing that starts a broker) and nothing from plans.ts (plans.ts imports this file).
 import { appendFileSync, closeSync, constants as fsc, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isRestoreCopy, isSandbox, RESTORE_COPY_NAME_RE, RESTORE_SOURCE_NAME_RE } from "./vmtags.ts";
 
-/** The job scripts (in projects/xcpng-migration/scripts). restore-cleanup.sh is the CONTRACT this task defines for a later
- *  task (args <copy uuid> <source uuid> <stamp plan id> <cleanup plan id>, the stamp being the copy's other-config
- *  restore-test-plan that host/restore-dom0.sh guard/uninstall take as their third argument; the same live guard as
- *  restore-test.sh: lock holder broker-plan:<cleanup plan id>, lock pid = its parent; last line `RESTORE_CLEANED <copy uuid>`
- *  exit 0, or `RESTORE_FAILED cleanup <reason>` exit 1). It does not exist yet: an approved cleanup fails (the wrapper
- *  cannot run it) until it does. */
+/** The job scripts (in projects/xcpng-migration/scripts). restore-cleanup.sh (Ruling G) takes <copy uuid> <source uuid>
+ *  <stamp plan id> <cleanup plan id>, the stamp being the copy's other-config restore-test-plan that host/restore-dom0.sh
+ *  guard/uninstall take as their third argument; the same live guard as restore-test.sh (lock holder broker-plan:<cleanup
+ *  plan id>, lock pid = its parent); last line `RESTORE_CLEANED <copy uuid>` exit 0, or `RESTORE_FAILED cleanup <reason>` exit 1. */
 export const RESTORE_TEST_SCRIPT = "restore-test.sh";
 export const RESTORE_CLEANUP_SCRIPT = "restore-cleanup.sh";
 /** The copy's name prefix (R2) and the tag XO's import and the job put on it (R3, vmtags.ts). */
@@ -40,14 +43,17 @@ export const PROOF_MAX_AGE_DAYS = 35;
 export const SLOT_HOUR = 11;
 /** Starvation rule (Task 3 ruling): a VM attempted (any outcome) in the last 13 days waits while another VM is eligible. */
 export const RECENT_ATTEMPT_MS = 13 * 86400_000;
-/** The nightly XO backup window (R6/constraints): no restore starts 00:30-02:30 local. */
-export const BACKUP_FROM_MIN = 30, BACKUP_TO_MIN = 150;
+/** The nightly XO backup window (R6/constraints; Ruling O widened it): no restore starts 00:00-03:00 local. The VM backup
+ *  starts at 01:00 and a restore's import alone took about 8 minutes by hand, so an hour's margin on each side. */
+export const BACKUP_FROM_MIN = 0, BACKUP_TO_MIN = 180;
+/** The window as people read it (refusal texts, the console). */
+export const BACKUP_WINDOW_TEXT = "00:00-03:00 local";
 
 /** R1: the policy switch, from the broker's environment. Only the exact text "auto" switches it on. */
 export function restorePolicy(env: Record<string, string | undefined>): "auto" | "owner" {
 	return env.RESTORE_POLICY === "auto" ? "auto" : "owner";
 }
-/** Is local time inside 00:30-02:30 (start inside, end outside)? */
+/** Is local time inside the backup window, 00:00-03:00 (start inside, end outside)? */
 export function inBackupWindow(d: Date): boolean {
 	const m = d.getHours() * 60 + d.getMinutes();
 	return m >= BACKUP_FROM_MIN && m < BACKUP_TO_MIN;
@@ -98,11 +104,13 @@ export function longLivedVms(vms: VmLike[], keepNames: string[], xoUuid: string)
 }
 /** Which VM the rotation proves next: the one whose newest OK proof is oldest (never proven first), ties by name. A VM attempted
  *  in the last RECENT_ATTEMPT_MS waits while any other is eligible (so one VM that keeps failing does not take every week; the
- *  duty alerts on its failure); `blocked` VMs (a kept copy, contained) are never chosen. null when nothing can be chosen. */
-export function chooseNext(cands: { name: string; uuid: string }[], runsOf: (uuid: string) => { at: string; outcome: string }[], now: number, blocked: Set<string>):
+ *  duty alerts on its failure); `blocked` VMs (a kept copy, contained) are never chosen. Ruling P: a VM with a "skipped" ledger
+ *  line of rotation week `week` is passed over for the rest of that week; skipped lines are never attempts. null when nothing
+ *  can be chosen. */
+export function chooseNext(cands: { name: string; uuid: string }[], runsOf: (uuid: string) => { at: string; outcome: string; rotation?: string | null }[], now: number, blocked: Set<string>, week?: string):
 	{ vm: string; uuid: string; reason: string } | null {
-	const rows = cands.filter((c) => !blocked.has(c.uuid)).map((c) => {
-		const runs = runsOf(c.uuid) ?? [];
+	const rows = cands.filter((c) => !blocked.has(c.uuid)).filter((c) => !week || !(runsOf(c.uuid) ?? []).some((r) => r.outcome === "skipped" && r.rotation === week)).map((c) => {
+		const runs = (runsOf(c.uuid) ?? []).filter((r) => r.outcome !== "skipped");
 		const okAt = Math.max(-Infinity, ...runs.filter((r) => r.outcome === "ok").map((r) => Date.parse(r.at)).filter(Number.isFinite));
 		const lastAt = Math.max(-Infinity, ...runs.map((r) => Date.parse(r.at)).filter(Number.isFinite));
 		return { c, okAt, recent: now - lastAt < RECENT_ATTEMPT_MS };
@@ -135,7 +143,7 @@ export function restoreRefusal(g: GateInput): string | null {
 	if (isRestoreCopy(tags)) return "it is a restore-test copy itself";
 	if (isSandbox(tags)) return "it is a sandbox: sandboxes are disposable and not backed up for restore proofs";
 	if (tags.includes("contained")) return "it is CONTAINED (emergency stop): the owner releases it first";
-	if (inBackupWindow(g.now)) return "the nightly backup window (00:30-02:30 local): no restore starts then";
+	if (inBackupWindow(g.now)) return `the nightly backup window (${BACKUP_WINDOW_TEXT}): no restore starts then`;
 	if (g.lockHeld) return /patch run/.test(g.lockHeld) ? `the monthly patch run is in progress (${oneLine(g.lockHeld, 120)})` : `the operation lock is held (${oneLine(g.lockHeld, 120)})`;
 	if (g.hostBusy) return `a host cycle is running or queued (${oneLine(g.hostBusy, 120)})`;
 	if (g.backupRunning === null) return "the XO backup state could not be read (a restore never starts beside a backup)";
@@ -159,7 +167,8 @@ export function restoreRefusal(g: GateInput): string | null {
 /** The PROOF line's fields as the ledger keeps them: numbers finite and >= 0 or null, checks true/false/null, strings of a
  *  fixed shape or null. The job never prints guest text, but the line is still read as data and bounded (AGENTS.md rule 4). */
 export type Proof = {
-	source: string | null; source_uuid: string | null; copy_uuid: string | null; copy_name: string | null; restore_point: string | null;
+	/** restore_point: XO's backup id (fromBackup); restore_point_at: that point's time, ISO-8601 (final review M2) */
+	source: string | null; source_uuid: string | null; copy_uuid: string | null; copy_name: string | null; restore_point: string | null; restore_point_at: string | null;
 	restore_point_age_s: number | null; import_s: number | null; boot_s: number | null; shutdown_s: number | null;
 	checks: { vifs_zero: boolean | null; start_time_new: boolean | null; guest_metrics: boolean | null; cpu_advancing: boolean | null; clean_shutdown: boolean | null };
 	screenshot: string | null; chain: { points: number | null; newest_age_s: number | null; gaps_7d: number | null }; throughput_gib_min: number | null;
@@ -178,7 +187,8 @@ export function parseProof(json: string): Proof | null {
 	const c = o.checks && typeof o.checks === "object" ? o.checks : {}, ch = o.chain && typeof o.chain === "object" ? o.chain : {};
 	return {
 		source: str(o.source, SOURCE_NAME_RE), source_uuid: str(o.source_uuid, UUID_RE), copy_uuid: str(o.copy_uuid, UUID_RE), copy_name: str(o.copy_name, COPY_NAME_RE),
-		restore_point: str(o.restore_point, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/),
+		// Final review M2: restore-test.sh sends XO's backup id (its own shape check: [A-Za-z0-9._:/=+-]{1,255}) and the time.
+		restore_point: str(o.restore_point, /^[A-Za-z0-9._:/=+-]{1,255}$/), restore_point_at: str(o.restore_point_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/),
 		restore_point_age_s: num(o.restore_point_age_s), import_s: num(o.import_s), boot_s: num(o.boot_s), shutdown_s: num(o.shutdown_s),
 		checks: { vifs_zero: bool(c.vifs_zero), start_time_new: bool(c.start_time_new), guest_metrics: bool(c.guest_metrics), cpu_advancing: bool(c.cpu_advancing), clean_shutdown: bool(c.clean_shutdown) },
 		screenshot: str(o.screenshot, /^[0-9a-f-]{36}-p-[a-z0-9]{10,40}\.png$/),
@@ -209,12 +219,35 @@ export function proofFromLog(text: string): Proof | null {
 }
 
 /** One run in the ledger. `proof` is the parsed PROOF (null when the job never printed one: a failure before the backup list
- *  was read, an interruption). rotation: the week (weekKey) when the rotation proposed it, else null. */
+ *  was read, an interruption). rotation: the week (weekKey) when the rotation proposed it, else null. Ruling P: outcome
+ *  "skipped" is a rotation slot refused for this VM (no run); `skip` is then its fixed reason code (skipCode), `plan` the
+ *  refused plan's id or, for a refusal at proposal (no plan), "skip-<week>" (one per VM and week). */
 export type LedgerEntry = {
-	v: 1; at: string; plan: string; source: string; source_uuid: string; outcome: "ok" | "failed" | "interrupted";
+	v: 1; at: string; plan: string; source: string; source_uuid: string; outcome: "ok" | "failed" | "interrupted" | "skipped";
 	step: string | null; reason: string | null; copy_uuid: string | null; copy_name: string | null; approval: "owner" | "policy"; rotation: string | null;
-	proof: Proof | null;
+	proof: Proof | null; skip?: SkipCode;
 };
+/** Ruling P: the fixed reason codes of a skipped slot (the agent maps each to a fixed sentence; no free text crosses). */
+export const SKIP_CODES = ["denied", "expired", "backup-window", "lock", "host-cycle", "backup-running", "restore-busy", "kept-copy", "contained",
+	"no-backup", "storage", "facts", "name", "not-found", "all-refused", "other"] as const;
+export type SkipCode = (typeof SKIP_CODES)[number];
+/** The code for a refusal text (restoreRefusal's sentences, plans.ts's run-time and verb refusals). */
+export function skipCode(reason: string): SkipCode {
+	const t = String(reason ?? "");
+	if (/backup window/.test(t)) return "backup-window";
+	if (/operation lock|patch run/.test(t)) return "lock";
+	if (/host cycle/.test(t)) return "host-cycle";
+	if (/XO backup (job is running|state)/.test(t)) return "backup-running";
+	if (/another restore plan/.test(t)) return "restore-busy";
+	if (/copy of this VM is still kept/.test(t)) return "kept-copy";
+	if (/CONTAINED/.test(t)) return "contained";
+	if (/no backup \(restore point\)/.test(t)) return "no-backup";
+	if (/^storage:|storage: /.test(t)) return "storage";
+	if (/facts could not be read|SR's size/.test(t)) return "facts";
+	if (/^vm: |name|no longer the VM/.test(t)) return /no longer the VM|not found|no VM/.test(t) ? "not-found" : "name";
+	if (/not found|no VM named|unknown VM/i.test(t)) return "not-found";
+	return "other";
+}
 const LEDGER_READ_MAX = 1024 * 1024;
 /** The ledger folder STATE_DIR/restores (700), one file per source uuid (600). Appends are one write each, flushed; reads take
  *  at most the last MiB, skip torn lines, and keep the LAST line per plan (a settle repeated after a crash appends again). */
@@ -303,8 +336,10 @@ export type RestoresDeps = {
 	plans: { restorePlans: () => PlanView[]; createRotation: (vm: string, week: string, n: number) => Promise<PlanView>; execute: (id: string) => Promise<PlanView> };
 	note?: (line: string) => void;
 };
-/** A rotation plan denied at run time (a gate refusal inside the lock) does not use the week; the owner's own denial does. */
+/** A rotation plan denied at run time (a gate refusal inside the lock). */
 const refusedAtRunTime = (p: PlanView) => /^refused at run time/.test(String(p.decision?.reason ?? ""));
+/** Ruling P: the skip code of a rotation plan that ended without running (denied by the owner or refused, or expired). */
+const planSkipCode = (p: PlanView): SkipCode => p.status === "expired" ? "expired" : refusedAtRunTime(p) ? skipCode(String(p.decision?.reason ?? "").replace(/^refused at run time: /, "")) : "denied";
 /** The rotation and the read model behind GET /v1/restores. tick() never throws (a failure is a skip with its reason). */
 export function createRestores(d: RestoresDeps) {
 	const now = () => (d.now ? d.now() : Date.now());
@@ -325,9 +360,27 @@ export function createRestores(d: RestoresDeps) {
 		writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 }); renameSync(tmp, stateFile);
 	};
 	const rotationPlans = (week: string) => d.plans.restorePlans().filter((p) => p.verb === "restore_test" && p.resolved?.rotation === week);
-	/** The week is used once a plan of it is in hand or has run (pending, approved, executing, done, failed, interrupted), or the
-	 *  owner denied it. Expired cards and run-time refusals do not use it (tried again the next day). */
-	const weekUsed = (week: string) => rotationPlans(week).some((p) => ["pending", "approved", "executing", "resuming", "done", "failed", "interrupted"].includes(p.status) || (p.status === "denied" && !refusedAtRunTime(p)));
+	/** The week is used once a plan of it is in hand or has run (pending, approved, executing, done, failed, interrupted). Ruling P:
+	 *  a denied (by the owner or at run time) or expired card does not use it: its VM is skipped for the week (syncSkips) and the
+	 *  next day's slot goes to the next VM. */
+	const weekUsed = (week: string) => rotationPlans(week).some((p) => ["pending", "approved", "executing", "resuming", "done", "failed", "interrupted"].includes(p.status));
+	/** Ruling P: one ledger line per skip (append only when that plan id has none yet). */
+	function recordSkip(uuid: string, vm: string, week: string, plan: string, code: SkipCode, reason: string, at: string) {
+		if (!UUID_RE.test(uuid)) return;
+		if (ledger.read(uuid).some((e) => e.plan === plan)) return;
+		ledger.append(uuid, { v: 1, at, plan, source: vm, source_uuid: uuid, outcome: "skipped", step: null, reason: oneLine(reason, 300), copy_uuid: null, copy_name: null,
+			approval: "owner", rotation: week, proof: null, skip: code });
+		note(`rotation: ${vm} skipped for the week of ${week} (${code}); the next VM gets the next slot`);
+	}
+	/** Ruling P: every rotation card of `week` that was denied (owner, or refused at run time) or expired becomes a skip of its VM. */
+	function syncSkips(week: string, nowIso: string) {
+		for (const p of rotationPlans(week)) {
+			if (p.status !== "denied" && p.status !== "expired") continue;
+			const r = p.resolved as any;
+			if (typeof r?.uuid !== "string") continue;
+			recordSkip(r.uuid, String(r.vm ?? ""), week, p.id, planSkipCode(p), String(p.decision?.reason ?? p.status), nowIso);
+		}
+	}
 	/** Copies being worked on by a running restore plan (not leftovers). */
 	const busyCopies = () => new Set(d.plans.restorePlans().filter((p) => p.status === "executing").map((p) => String(p.copy?.uuid ?? (p.resolved as any)?.copy_uuid ?? "")).filter(Boolean));
 	const leftoversOf = (vms: any[]) => vms.filter((v) => v && isRestoreCopy(v.tags) && typeof v.uuid === "string" && !busyCopies().has(v.uuid));
@@ -361,16 +414,29 @@ export function createRestores(d: RestoresDeps) {
 				for (const u of left) seen[u] = st.seen[u] ?? t.toISOString();
 				st = { ...st, seen };
 			}
+			// Ruling P: denied or expired cards of this week become skips of their VM (whenever they happen).
+			try { syncSkips(sl.week, t.toISOString()); } catch (e) { note(`rotation: skips could not be recorded: ${oneLine((e as Error)?.message ?? e, 200)}`); }
 			if (!sl.inSlot || st.days[sl.today] || weekUsed(sl.week)) { if (JSON.stringify(st) !== JSON.stringify(s0)) writeState(st); return; }
 			const record = (e: { plan?: string; vm?: string; skipped?: string }) => { st.days[sl.today] = { at: t.toISOString(), ...e }; writeState(st); };
 			let c: Awaited<ReturnType<typeof candidates>>;
 			try { c = await candidates(); } catch (e) { record({ skipped: `the VM list could not be read: ${oneLine((e as Error)?.message ?? e, 150)}` }); return; }
-			const pick = chooseNext(c.cands, (u) => ledger.read(u), now(), blockedOf(c.vms, c.cands));
-			if (!pick) { record({ skipped: "no long-lived VM can be proven now (none listed, or each has a kept copy or is contained)" }); return; }
+			const pick = chooseNext(c.cands, (u) => ledger.read(u), now(), blockedOf(c.vms, c.cands), sl.week);
+			if (!pick) {
+				const anyCand = c.cands.some((x) => !blockedOf(c.vms, c.cands).has(x.uuid));
+				record({ skipped: anyCand ? "every long-lived VM was refused at its slot this week; the rotation tries again next week" : "no long-lived VM can be proven now (none listed, or each has a kept copy or is contained)" });
+				return;
+			}
 			const n = rotationPlans(sl.week).length + 1;
 			let p: PlanView;
 			try { p = await d.plans.createRotation(pick.vm, sl.week, n); }
-			catch (e) { record({ vm: pick.vm, skipped: oneLine((e as Error)?.message ?? e, 300) }); note(`rotation skipped today (${pick.vm}): ${(e as Error)?.message ?? e}`); return; }
+			catch (e) {
+				const why = oneLine((e as Error)?.message ?? e, 300);
+				record({ vm: pick.vm, skipped: why });
+				// Ruling P: refused at proposal: this VM is skipped for the week, so tomorrow's slot goes to the next VM.
+				try { recordSkip(pick.uuid, pick.vm, sl.week, `skip-${sl.week}`, skipCode(why.replace(/^restore_test refused: /, "")), why, t.toISOString()); } catch { /* the day's skip still stands */ }
+				note(`rotation skipped today (${pick.vm}): ${(e as Error)?.message ?? e}`);
+				return;
+			}
 			record({ plan: p.id, vm: pick.vm });
 			note(`rotation proposed plan ${p.id} for ${pick.vm} (${pick.reason}; ${p.status})`);
 			if (p.status === "approved") {
@@ -395,11 +461,16 @@ export function createRestores(d: RestoresDeps) {
 		const st = readState();
 		const sl = slotState(td);
 		const rows = cands.map((c) => {
-			const runs = ledger.read(c.uuid);
+			const all = ledger.read(c.uuid);
+			// Ruling P: skipped slots are not runs: kept out of runs, last_run and the proof; the newest is shown as `skip`.
+			const runs = all.filter((r) => r.outcome !== "skipped");
+			const lastSkip = all.filter((r) => r.outcome === "skipped").at(-1) ?? null;
 			const oks = runs.filter((r) => r.outcome === "ok");
 			const lastOk = oks.at(-1) ?? null, last = runs.at(-1) ?? null;
 			return {
 				vm: c.name, uuid: c.uuid, last_ok_at: lastOk?.at ?? null,
+				// Ruling P: the newest skipped slot, when it is newer than the last run: its time, rotation week and fixed code.
+				skip: lastSkip && (!last || lastSkip.at > last.at) ? { at: lastSkip.at, week: lastSkip.rotation, code: SKIP_CODES.includes(lastSkip.skip as SkipCode) ? lastSkip.skip : "other", plan: /^p-[a-z0-9]{10,40}$/.test(lastSkip.plan) ? lastSkip.plan : null } : null,
 				last_run: last ? { at: last.at, outcome: last.outcome, ...(last.step ? { step: last.step } : {}), plan: last.plan, ...(last.reason ? { reason: last.reason } : {}) } : null,
 				rpo_s: lastOk?.proof?.restore_point_age_s ?? null, rto_s: rtoOf(lastOk?.proof ?? null),
 				age_days: lastOk ? Math.floor((t - Date.parse(lastOk.at)) / 86400_000) : null,
@@ -416,7 +487,7 @@ export function createRestores(d: RestoresDeps) {
 		});
 		// next: a card in hand, else the VM chooseNext would pick and when the rotation next tries.
 		const open = rotationPlans(sl.week).find((p) => ["pending", "approved", "executing"].includes(p.status));
-		const pick = chooseNext(cands, (u) => ledger.read(u), t, blockedOf(vms, cands));
+		const pick = chooseNext(cands, (u) => ledger.read(u), t, blockedOf(vms, cands), sl.week);
 		// Task 4 review M1: the state as structured fields (state card | skipped | scheduled | none, the plan id and its status);
 		// `reason` stays as the sentence for display. Readers decide by the fields, never by the sentence.
 		let next: { vm: string | null; due_at: string | null; reason: string; state: "card" | "skipped" | "scheduled" | "none"; plan: string | null; plan_status: string | null };
@@ -425,7 +496,9 @@ export function createRestores(d: RestoresDeps) {
 			next = { vm, due_at: new Date(t).toISOString(), reason: open.status === "pending" ? `plan ${open.id} waits for the owner's Touch ID` : `plan ${open.id} is ${open.status}`,
 				state: "card", plan: open.id, plan_status: open.status };
 		} else {
-			const used = weekUsed(sl.week);
+			// Ruling P: when every candidate was refused at its slot this week, the next try is next week's slot.
+			const blk = blockedOf(vms, cands);
+			const used = weekUsed(sl.week) || (!pick && cands.some((c) => !blk.has(c.uuid)));
 			const today = st.week === sl.week ? st.days[sl.today] : undefined;
 			const due = nextSlot(td, used, !!today);
 			const skip = today?.skipped ? `skipped today (${today.skipped}); tries again ${due.toISOString().slice(0, 10)} ${String(SLOT_HOUR).padStart(2, "0")}:00 local` : null;

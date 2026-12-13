@@ -29,6 +29,7 @@ import type { createIlo } from "./ilo.ts";
 import type { Marker, MetricsQuery, MetricsResult, Sample } from "./metrics.ts";
 import { biosThermal, createSeen, hwSamples, seenChange } from "./metrics-wire.ts";
 import { TREND_WINDOW_MS, trendFindings, type TrendState } from "./trend-rules.ts";
+import { isRestoreCopy } from "./vmtags.ts";
 
 /** One VM as the monitor sees it (from the broker's XO list). ip is the guest-reported address (null when none). */
 export type HwVm = { uuid: string; name: string; ip: string | null; running: boolean; tags: string[] };
@@ -467,7 +468,9 @@ export function createHardware(d: HardwareDeps) {
 		const before = { lastResetAt: S.st.lastResetAt, a2: S.st.a2, a2x: S.a2x };
 		const t = now();
 		S.st.lastResetAt = iso(t);
-		S.st.a2 = { phase: "nmi-sent", at: iso(t), running: S.known.filter((v) => v.running).map((v) => v.uuid) };
+		// Roadmap 2.7 final review I5 / M1 (Ruling O): a restore-test copy is never a guest of the hung-host recovery: it is not
+		// recorded here, so A2 never starts it again (it has no network, and nothing would supervise it after the start).
+		S.st.a2 = { phase: "nmi-sent", at: iso(t), running: S.known.filter((v) => v.running && !isRestoreCopy(v.tags)).map((v) => v.uuid) };
 		S.a2x = { started: [], failed: [], pausedSince: null };
 		// Review Focus 4: on disk BEFORE the NMI, so a broker restarted from here on never resets twice within 24 h.
 		if (!save()) {
@@ -591,7 +594,9 @@ export function createHardware(d: HardwareDeps) {
 		const running = new Set(vmsNow.filter((v) => v.running).map((v) => v.uuid));
 		const exists = new Set(vmsNow.map((v) => v.uuid));
 		const keep = new Set(d.keepNames?.() ?? []);
-		const todo = cur.running.filter((u) => exists.has(u) && !running.has(u) && !S.a2x.started.includes(u) && !S.a2x.failed.includes(u));
+		// Ruling O: a VM tagged restore-test NOW is never started (an A2 record written before this rule may still list one).
+		const copies = new Set(vmsNow.filter((v) => isRestoreCopy(v.tags)).map((v) => v.uuid));
+		const todo = cur.running.filter((u) => exists.has(u) && !copies.has(u) && !running.has(u) && !S.a2x.started.includes(u) && !S.a2x.failed.includes(u));
 		todo.sort((a, b) => Number(keep.has(nameOf(b))) - Number(keep.has(nameOf(a))));
 		const finish = (why: string, clean = false) => {
 			S.st.a2 = { ...cur, phase: "done" }; S.a2x.pausedSince = null; save();

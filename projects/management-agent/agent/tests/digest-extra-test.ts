@@ -346,6 +346,12 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	check("restores: a running restore test says so in coming up", texts(cardX.sections.coming_up).includes("Restore test of vm-gamma is running now (plan p-rrrr1111)."), j(texts(cardX.sections.coming_up)));
 	const sk = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: "vm-gamma", due_at: "2026-12-13T11:00:00.000Z", state: "skipped", plan: null, plan_status: null } }) as any }));
 	check("restores: a skipped slot says so, without the broker's reason", texts(sk.sections.coming_up).includes("Next restore test: vm-gamma, 13 Dec 11:00 (today's slot was skipped)."), j(texts(sk.sections.coming_up)));
+	// Ruling P (final review I4): a VM refused at its slot in the last 7 days: one coming-up line with the fixed reason words.
+	const skRF: any = RF(); skRF.vms[1] = { ...skRF.vms[1], skip: { at: "2026-12-11T11:00:00.000Z", week: "2026-12-07", code: "no-backup", plan: null } };
+	skRF.vms[2] = { ...skRF.vms[2], skip: { at: "2026-12-01T11:00:00.000Z", week: "2026-11-30", code: "storage", plan: null } };
+	const skd = texts(buildDigest("daily", FROM, TO, sources({ restores: skRF })).sections.coming_up);
+	check("P: a skipped VM is named in coming up with its reason in fixed words; a skip over 7 days old is not",
+		skd.some((l: string) => /^Restore test of vm-beta skipped .*: XO lists no backup of it; it is tried again next week\.$/.test(l)) && !skd.some((l: string) => /vm-gamma skipped/.test(l)), j(skd));
 	const nn = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: null, due_at: null, state: "none", plan: null, plan_status: null } }) as any }));
 	check("restores: no VM to prove is a filler line (no marker)", texts(nn.sections.coming_up).includes("Next restore test: none can be proven now.") && isFiller("Next restore test: none can be proven now."), j(texts(nn.sections.coming_up)));
 	// Fix round 1, ruling L: restore tests switched off in the broker: a fixed line, never a next test that will not run.

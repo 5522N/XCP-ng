@@ -29,6 +29,7 @@ command cp -f $here/../host/fw-dom0.sh $X/host/
 
 XO=00000000-0000-4000-8000-000000000008 AGW=00000000-0000-4000-8000-000000000001
 GA=00000000-0000-4000-8000-000000000002 GW=00000000-0000-4000-8000-000000000003 GB=00000000-0000-4000-8000-000000000004
+CP=00000000-0000-4000-8000-00000000c0c0
 # The fixture site.conf of firmware-apply-stubtest.sh, as it is.
 print -r -- "SITE_HOST_NAME=host-01
 SITE_DOM0=192.0.2.7
@@ -63,8 +64,10 @@ case $r in
     print -n "["; sep="" i=20
     while read -r u nm; do
       st=$(<$S/pw/$u); i=$((i+1))
-      if [[ -e $S/paused-$u ]]; then ps=Paused ip=""; elif [[ $st == running ]]; then ps=Running ip=192.0.2.$i; else ps=Halted ip=""; fi
-      print -n "$sep{\"uuid\":\"$u\",\"name_label\":\"$nm\",\"power_state\":\"$ps\",\"mainIpAddress\":\"$ip\"}"; sep=,
+      if [[ -e $S/paused-$u || $st == paused ]]; then ps=Paused ip=""; elif [[ $st == running ]]; then ps=Running ip=192.0.2.$i; else ps=Halted ip=""; fi
+      # tags-<uuid>: the VM's tags as a JSON list (restore-test copies, final review I5); none = no tags field
+      tg=""; [[ -e $S/tags-$u ]] && tg=",\"tags\":$(<$S/tags-$u)"
+      print -n "$sep{\"uuid\":\"$u\",\"name_label\":\"$nm\",\"power_state\":\"$ps\",\"mainIpAddress\":\"$ip\"$tg}"; sep=,
     done < $S/vms
     print "]" ;;
   vms/*/actions/clean_shutdown*)
@@ -124,6 +127,7 @@ case $cmd in
   "xe vm-param-get uuid="*) u=${${cmd#xe vm-param-get uuid=}%% *}; cat $S/pw/$u ;;
   "xe vm-shutdown uuid="*) u=${cmd#xe vm-shutdown uuid=}; [[ -e $S/stuck-$u ]] || print halted > $S/pw/$u ;;
   "xe vm-start uuid="*) u=${cmd#xe vm-start uuid=}; print running > $S/pw/$u ;;
+  "xe vm-pause uuid="*) u=${cmd#xe vm-pause uuid=}; [[ -e $S/nopause-$u ]] || print paused > $S/pw/$u ;;
   "xe vm-list power-state=running"*)
     l=""; [[ -e $S/ghost ]] && l="99999999-9999-4999-8999-999999999999,"
     for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;
@@ -306,6 +310,12 @@ $XO xo" > $S/vms
   local u; for u in $GA $AGW $GB $GW $XO; do print running > $S/pw/$u; done
   local f; for f in "$@"; do touch $S/$f; done
   [[ -e $S/allhalted ]] && for u in $GA $AGW $GB $GW $XO; do print halted > $S/pw/$u; done   # flag: every VM halted
+  # flags copy-run / copy-paused (final review I5): a restore-test copy, running or paused, listed by XO with its tag
+  if [[ -e $S/copy-run || -e $S/copy-paused ]]; then
+    print -r -- "$CP [restore test] guest-a (20261213T110000Z)" >> $S/vms
+    print -r -- '["keep-me","restore-test","no-auto-patch","maintenance"]' > $S/tags-$CP
+    [[ -e $S/copy-run ]] && print running > $S/pw/$CP || print paused > $S/pw/$CP
+  fi
   for u in $GA $AGW $GB $GW $XO; do [[ -e $S/halted-$u ]] && print halted > $S/pw/$u; done     # flag: one VM halted
   : > $S/calls
   print '{"enabled": true}' > $t/home/.local/share/vmh000-xcpng/autopilot.json
@@ -423,6 +433,23 @@ run_d record paused-$GB
 run_d record-noxo
 [[ $(v RC) == 1 && $(v CODE) == xo && $(v DETAIL) == "SITE_XO_UUID is not set in site.conf: the XO VM cannot be told apart" ]] &&
   ok "record: SITE_XO_UUID unset → 1, CODE xo" || bad "record noxo: ${out//$'\n'/ | }"
+
+# ---------------- restore-test copies are never guests (roadmap 2.7 final review I5, Ruling O) ----------------
+run_d record copy-run
+[[ $(v RC) == 0 && $(v RUN) == "$GA,$AGW,$GB,$GW,$XO" && $out == *"restore-test copies left out of the cycle: 1"*"1 running, paused by the cycle"* ]] &&
+  ok "record: a running restore-test copy is not recorded as a guest, and the cycle says so" || bad "record copy-run: ${out//$'\n'/ | }"
+run_d record copy-paused
+[[ $(v RC) == 0 && $(v RUN) == "$GA,$AGW,$GB,$GW,$XO" ]] && ok "record: a PAUSED restore-test copy does not refuse the cycle (guests-state is for guests)" || bad "record copy-paused: ${out//$'\n'/ | }"
+run_d down copy-run
+p=$(first_line_no "xe vm-pause uuid=$CP") a=$(first_line_no "vms/$GA/actions/clean_shutdown")
+[[ $(v RC) == 0 && $(v DOWN) != *$CP* ]] && (( p > 0 && p < a )) && ! has "vms/$CP/actions/clean_shutdown" && ! has "xe vm-shutdown uuid=$CP" &&
+  [[ $out == *"restore-test copy $CP paused by the cycle"* ]] &&
+  ok "guests_down: the running copy is paused first (never shut down, not in DOWN)" || bad "down copy-run: rc $(v RC) p=$p a=$a ${out//$'\n'/ | }"
+run_d down copy-run nopause-$CP
+[[ $(v RC) == 1 && $(v CODE) == guest-halt && $(v DETAIL) == *"restore-test copy"*"could not be paused"* ]] && ! has "actions/clean_shutdown" && ! has "xe vm-shutdown" &&
+  ok "guests_down: a copy that will not pause backs out before any guest goes down" || bad "down nopause: ${out//$'\n'/ | }"
+run_d down copy-paused
+[[ $(v RC) == 0 ]] && ! has "xe vm-pause" && ! has "vms/$CP/" && ok "guests_down: an already paused copy is left alone" || bad "down copy-paused: ${out//$'\n'/ | }"
 
 # ---------------- guests down ----------------
 run_d down

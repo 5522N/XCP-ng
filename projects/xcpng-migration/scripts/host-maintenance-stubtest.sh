@@ -53,6 +53,7 @@ inj '# T_POLL in 5 s pieces' i abort-off || { print -r -- "FAIL  injection abort
 
 XO=00000000-0000-4000-8000-000000000008 AGW=00000000-0000-4000-8000-000000000001
 GA=00000000-0000-4000-8000-000000000002 GW=00000000-0000-4000-8000-000000000003 GB=00000000-0000-4000-8000-000000000004
+CP=00000000-0000-4000-8000-00000000c0c0
 PLAN=p-stubmaint0001 GPLAN=p-stubguests001
 SF=$H/.local/share/vmh000-xcpng/maintenance/$PLAN.json
 # The fixture site.conf of firmware-apply-stubtest.sh, as it is.
@@ -122,8 +123,10 @@ case $r in
     print -n "["; sep="" i=20
     while read -r u nm; do
       st=$(<$S/pw/$u); i=$((i+1))
-      if [[ -e $S/paused-$u ]]; then ps=Paused ip=""; elif [[ $st == running ]]; then ps=Running ip=192.0.2.$i; else ps=Halted ip=""; fi
-      print -n "$sep{\"uuid\":\"$u\",\"name_label\":\"$nm\",\"power_state\":\"$ps\",\"mainIpAddress\":\"$ip\"}"; sep=,
+      if [[ -e $S/paused-$u || $st == paused ]]; then ps=Paused ip=""; elif [[ $st == running ]]; then ps=Running ip=192.0.2.$i; else ps=Halted ip=""; fi
+      # tags-<uuid>: the VM's tags as a JSON list (a restore-test copy, final review I5)
+      tg=""; [[ -e $S/tags-$u ]] && tg=",\"tags\":$(<$S/tags-$u)"
+      print -n "$sep{\"uuid\":\"$u\",\"name_label\":\"$nm\",\"power_state\":\"$ps\",\"mainIpAddress\":\"$ip\"$tg}"; sep=,
     done < $S/vms
     print "]" ;;
   vms/*/actions/clean_shutdown*)
@@ -224,6 +227,7 @@ case $cmd in
   "xe vm-param-get uuid="*) u=${${cmd#xe vm-param-get uuid=}%% *}; cat $S/pw/$u ;;
   "xe vm-shutdown uuid="*) u=${cmd#xe vm-shutdown uuid=}; [[ -e $S/stuck-$u ]] || print halted > $S/pw/$u ;;
   "xe vm-start uuid="*) u=${cmd#xe vm-start uuid=}; print running > $S/pw/$u ;;
+  "xe vm-pause uuid="*) u=${cmd#xe vm-pause uuid=}; print paused > $S/pw/$u ;;
   "xe vm-list power-state=running"*)
     l=""; [[ -e $S/ghost ]] && l="99999999-9999-4999-8999-999999999999,"
     for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;
@@ -270,6 +274,11 @@ $XO xo" > $S/vms
   : > $S/calls
   local f; for f in "$@"; do [[ $f == *=* ]] && print -r -- ${f#*=} > $S/${f%%=*} || touch $S/$f; done
   [[ -e $S/all-halted ]] && for u in $GA $AGW $GB $GW $XO; do print halted > $S/pw/$u; done
+  # restore-copy (final review I5): a running restore-test copy, listed by XO with its tag
+  if [[ -e $S/restore-copy ]]; then
+    print -r -- "$CP [restore test] guest-a (20261213T110000Z)" >> $S/vms
+    print -r -- '["restore-test","no-auto-patch","maintenance"]' > $S/tags-$CP; print running > $S/pw/$CP
+  fi
   local apf=$H/.local/share/vmh000-xcpng/autopilot.json
   # ap-keep: the switch file exactly as the previous run left it (content and time: the real ordering, R11)
   if [[ ! -e $S/ap-keep ]]; then
@@ -334,6 +343,14 @@ grep -q "| host-01 | Host maintenance reboot: " $X/CHANGES.md && grep -q "approv
   ok "M1 CHANGES.md row 'Host maintenance reboot'" || bad "M1 no CHANGES.md row"
 (( $(starts_of $AGW) == 1 && $(first_line_no "xe vm-start uuid=$AGW") < $(first_line_no "xe vm-start uuid=$GA") )) && ok "M1 gateway started before the other guests" || bad "M1 start order wrong"
 print -r -- "$out" | grep -vE '^(PUSH!? |MAINT_)' | grep -qvE '^[0-9]{2}:[0-9]{2}:[0-9]{2} ' && bad "M1 a line is neither a say line, a PUSH nor the last line" || ok "M1 every other output line is a timed say line"
+
+# ---------------- MC reboot with a running restore-test copy (roadmap 2.7 final review I5, Ruling O) ----------------
+run_scn mc reboot restore-copy
+[[ $rc == 0 && $last == "MAINT_OK reboot" ]] && ok "MC: a running restore copy does not stop the cycle: MAINT_OK reboot" || bad "MC: rc $rc last '$last'"
+has "xe vm-pause uuid=$CP" && (( $(first_line_no "xe vm-pause uuid=$CP") < $(first_line_no "vms/$GA/actions/clean_shutdown") )) && ! has "vms/$CP/actions/clean_shutdown" &&
+  ! has "xe vm-shutdown uuid=$CP" && (( $(starts_of $CP) == 0 )) && ok "MC: the copy is paused first, never shut down or started" || bad "MC: copy calls: $(print -r -- "$calls" | grep $CP | tr '\n' '|')"
+print -r -- "$out" | grep -q "restore-test copies left out of the cycle: 1" && ! jq -e --arg u $CP '.. | strings | select(. == $u)' $SF >/dev/null 2>&1 &&
+  ok "MC: the cycle says it left the copy out, and the state file never records it" || bad "MC: no left-out line or copy in the state file"
 
 # ---------------- M2 poweroff: the owner presses the button after three Off reads ----------------
 run_scn m2 poweroff off-reads=3

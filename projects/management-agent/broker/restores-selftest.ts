@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	backupListFacts, chooseNext, readRestoreScreenshot, SCREENSHOT_MAX, createRestoreLedger, createRestores, importedUuid, inBackupWindow, longLivedVms, nextSlot, parseProof, parseRestoreEnd,
+	backupListFacts, chooseNext, readRestoreScreenshot, skipCode, SCREENSHOT_MAX, createRestoreLedger, createRestores, importedUuid, inBackupWindow, longLivedVms, nextSlot, parseProof, parseRestoreEnd,
 	restorePolicy, restoreRefusal, ROTATION_KEY_PREFIX, slotState, weekKey, type GateInput, type RestoreFacts,
 } from "./restores.ts";
 import { lockVmNameOk, RESTORE_SOURCE_NAME_RE, restoreCopyName } from "./vmtags.ts";
@@ -21,7 +21,7 @@ const SRC = "5a0c0de0-0000-4000-8000-00000000a001", SRC_B = "5a0c0de0-0000-4000-
 const COPY = "c0b1e5c0-0000-4000-8000-0000000000c1", XO_U = "0a1b2c3d-0000-4000-8000-0000000000f0", GW_U = "0a1b2c3d-0000-4000-8000-0000000000e1";
 const COPY_NAME = "[restore test] guest a (20261216T110500Z)";
 const WED_11 = new Date(2026, 11, 16, 11, 0, 0).getTime(); // a Wednesday, 11:00 local
-const PROOF = { source: "guest a", source_uuid: SRC, copy_uuid: COPY, copy_name: COPY_NAME, restore_point: "2026-12-16T01:05:00.000Z", restore_point_age_s: 36000,
+const PROOF = { source: "guest a", source_uuid: SRC, copy_uuid: COPY, copy_name: COPY_NAME, restore_point: "20261216T010500Z/bk-0", restore_point_at: "2026-12-16T01:05:00.000Z", restore_point_age_s: 36000,
 	import_s: 420, boot_s: 65, shutdown_s: 12, checks: { vifs_zero: true, start_time_new: true, guest_metrics: true, cpu_advancing: true, clean_shutdown: true },
 	screenshot: `${SRC}-p-stub000000001.png`, chain: { points: 7, newest_age_s: 36000, gaps_7d: 0 }, throughput_gib_min: 3.5 };
 const FACTS: RestoreFacts = { points: 7, newest_size: 10 * GiB, disk_bytes: 20 * GiB, sr: { size: 1000 * GiB, used: 300 * GiB } };
@@ -65,8 +65,9 @@ export async function restoresSelftest(check: Check): Promise<void> {
 		// ---- pure: the clock rules (R6 slot, the backup window) ----
 		const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m, 0);
 		check("restores: 16 December 2026 is a Wednesday (the fixtures' anchor)", new Date(WED_11).getDay() === 3);
-		check("restores: backup window 00:30-02:30 local (start inside, end outside)",
-			!inBackupWindow(at(16, 0, 29)) && inBackupWindow(at(16, 0, 30)) && inBackupWindow(at(16, 2, 29)) && !inBackupWindow(at(16, 2, 30)) && !inBackupWindow(at(16, 11)));
+		// Ruling O (final review M7): the window widened to 00:00-03:00 local.
+		check("restores: backup window 00:00-03:00 local (start inside, end outside)",
+			!inBackupWindow(at(15, 23, 59)) && inBackupWindow(at(16, 0, 0)) && inBackupWindow(at(16, 0, 30)) && inBackupWindow(at(16, 2, 59)) && !inBackupWindow(at(16, 3, 0)) && !inBackupWindow(at(16, 11)));
 		check("restores: the slot is Wednesday to Sunday from 11:00 local",
 			!slotState(at(15, 11)).inSlot && !slotState(at(16, 10, 59)).inSlot && slotState(at(16, 11)).inSlot && slotState(at(20, 23, 59)).inSlot && !slotState(at(21, 11)).inSlot);
 		check("restores: one week runs Monday to Sunday (Wednesday and Sunday share it, the next Monday does not)",
@@ -110,13 +111,26 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			check("restores: a blocked VM (a kept copy, contained) is skipped", pick(runs, new Set([SRC]))?.vm === "guest b");
 			check("restores: tie on proof age goes by name", chooseNext([{ name: "zz", uuid: SRC_B }, { name: "aa", uuid: SRC }], () => [], now, new Set())?.vm === "aa");
 			check("restores: no candidate, no choice", chooseNext([], () => [], now, new Set()) === null);
+			// Ruling P (final review I4): a VM skipped in THIS rotation week is passed over; a skip of an earlier week is not an
+			// attempt (the same VM is first in line again); with every VM skipped this week, nothing is chosen.
+			const wk = "2026-12-14", prev = "2026-12-07";
+			const skippedA = { ...runs, [SRC]: [...runs[SRC], { at: iso(1 * day), outcome: "skipped", rotation: wk }] };
+			check("restores: a VM skipped this week is passed over for the next VM", chooseNext(cands, (u) => (skippedA as any)[u] ?? [], now, new Set(), wk)?.vm === "guest b", J(chooseNext(cands, (u) => (skippedA as any)[u] ?? [], now, new Set(), wk)));
+			const skippedLast = { ...runs, [SRC]: [...runs[SRC], { at: iso(8 * day), outcome: "skipped", rotation: prev }] };
+			check("restores: a skip of last week is no attempt: the same VM is first again", chooseNext(cands, (u) => (skippedLast as any)[u] ?? [], now, new Set(), wk)?.vm === "guest a");
+			const allSkipped = Object.fromEntries(cands.map((c) => [c.uuid, [{ at: iso(day), outcome: "skipped", rotation: wk }]]));
+			check("restores: every VM skipped this week: no choice", chooseNext(cands, (u) => (allSkipped as any)[u] ?? [], now, new Set(), wk) === null);
+			check("restores: skipCode maps the gate's sentences to fixed codes",
+				skipCode("XO lists no backup (restore point) for this VM") === "no-backup" && skipCode("storage: the SR has 10 GiB free, a restore test needs 3x 20 GiB = 60 GiB (R7)") === "storage"
+				&& skipCode("the nightly backup window (00:00-03:00 local): no restore starts then") === "backup-window" && skipCode("the operation lock is held (x)") === "lock"
+				&& skipCode("an XO backup job is running") === "backup-running" && skipCode("something new") === "other");
 		}
 		// ---- pure: the gates (refusals with reasons the digest can show) ----
 		{
 			const g = (f: (x: GateInput) => void) => { const x = gateOk(); f(x); return restoreRefusal(x); };
 			check("restores gate: a clean input passes", restoreRefusal(gateOk()) === null, String(restoreRefusal(gateOk())));
 			const cases: [string, (x: GateInput) => void, RegExp][] = [
-				["the backup window", (x) => { x.now = at(16, 1, 0); }, /00:30-02:30/],
+				["the backup window", (x) => { x.now = at(16, 1, 0); }, /00:00-03:00/],
 				["the patch run (through the lock text)", (x) => { x.lockHeld = "the monthly patch run is in progress"; }, /patch run/],
 				["a held lock", (x) => { x.lockHeld = "held by claude-code:1 for x"; }, /operation lock/],
 				["a host cycle", (x) => { x.hostBusy = "p-abc0000001 host_maintenance executing"; }, /host cycle/],
@@ -311,7 +325,7 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			mode(x, "ok"); go(x);
 			clock = new Date(2026, 11, 17, 1, 0).getTime(); // Thursday 01:00
 			const q = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock-2" }).catch((e) => e);
-			check("restore_test: the backup window refuses a proposal (409 with the window named)", q?.status === 409 && /00:30-02:30/.test(String(q?.message)), String(q?.message));
+			check("restore_test: the backup window refuses a proposal (409 with the window named)", q?.status === 409 && /00:00-03:00/.test(String(q?.message)), String(q?.message));
 			clock = WED_11;
 			const p2 = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock-3" });
 			await x.pp.approve(p2.id, x.signFor(p2.id));
@@ -321,15 +335,15 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			const after = x.pp.get(p2.id);
 			check("restore_test: storage that no longer fits at execute: refused inside the lock, denied, lock released, no job",
 				r === "409" && after.status === "denied" && /refused at run time/.test(String(after.decision?.reason)) && !x.w.lock && !existsSync(join(x.w.dir, "r3-ppid")), `${r} ${after.status} ${after.decision?.reason}`);
-			// The backup window reached between approval (00:20) and execute (00:31): refused inside the lock.
-			clock = new Date(2026, 11, 17, 0, 20).getTime();
+			// The backup window reached between approval (23:50) and execute (00:01): refused inside the lock.
+			clock = new Date(2026, 11, 16, 23, 50).getTime();
 			const p3 = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock-4" });
 			await x.pp.approve(p3.id, x.signFor(p3.id));
-			clock = new Date(2026, 11, 17, 0, 31).getTime();
+			clock = new Date(2026, 11, 17, 0, 1).getTime();
 			const r3 = await status(() => x.pp.execute(p3.id));
 			const a3 = x.pp.get(p3.id);
 			check("restore_test: the backup window reached at execute: refused inside the lock, denied, lock released, no job",
-				r3 === "409" && a3.status === "denied" && /00:30-02:30/.test(String(a3.decision?.reason)) && !x.w.lock && !existsSync(join(x.w.dir, "r3-ppid")), `${r3} ${a3.status} ${a3.decision?.reason}`);
+				r3 === "409" && a3.status === "denied" && /00:00-03:00/.test(String(a3.decision?.reason)) && !x.w.lock && !existsSync(join(x.w.dir, "r3-ppid")), `${r3} ${a3.status} ${a3.decision?.reason}`);
 			// A lock held by someone else at execute: 423, the plan stays approved, nothing starts.
 			clock = WED_11;
 			const p4 = await x.pp.create({ verb: "restore_test", args: { vm: "guest a" }, key: "rt-inlock-5" });
@@ -458,25 +472,37 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			check("rotation: one try per day (a fixed problem waits for tomorrow's 11:00)", rotPlans().length === 0);
 			clock = new Date(2026, 11, 17, 11, 0).getTime(); await R.tick();
 			const rp = rotPlans();
-			check("rotation: Thursday's retry proposes ONE owner card for the never-proven VM, push sent", rp.length === 1 && (rp[0].resolved as any).vm === "guest a" && rp[0].status === "pending", J(rp.map((p: any) => [p.resolved.vm, p.status])));
+			// Ruling P: Wednesday's storage refusal skipped guest a for this week, so Thursday's slot goes to the next VM.
+			check("rotation: Thursday's retry proposes ONE owner card for the NEXT VM (guest a was skipped this week), push sent", rp.length === 1 && (rp[0].resolved as any).vm === "guest b" && rp[0].status === "pending", J(rp.map((p: any) => [p.resolved.vm, p.status])));
+			const skA = createRestoreLedger(x.w.dir).read(SRC).filter((e) => e.outcome === "skipped" && e.rotation === "2026-12-14");
+			check("rotation: the refusal at proposal is a ledger skip of guest a for the week, code storage", skA.length === 1 && skA[0].skip === "storage" && skA[0].rotation === "2026-12-14" && skA[0].plan === "skip-2026-12-14", J(skA));
+			const vSk = await R.view();
+			const vSkA = vSk.vms.find((v: any) => v.uuid === SRC);
+			check("rotation view: the skipped VM shows skip {code storage}, and the skip is not a run", vSkA?.skip?.code === "storage" && vSkA?.last_run === null && vSkA?.runs.length === 0, J(vSkA));
 			clock += 86400_000; await R.tick();
 			check("rotation: a card in hand: no second card the next day", rotPlans().length === 1);
 			const v2 = await R.view();
-			check("rotation view: next names the card waiting for Touch ID", /Touch ID/.test(String(v2.next.reason)) && v2.next.vm === "guest a", J(v2.next));
+			check("rotation view: next names the card waiting for Touch ID", /Touch ID/.test(String(v2.next.reason)) && v2.next.vm === "guest b", J(v2.next));
 			// Task 4 review M1: the next test's state as structured fields (the sentence stays for display).
 			check("rotation view: next carries state card, the plan id and its status as fields", v2.next.state === "card" && v2.next.plan === rp[0].id && v2.next.plan_status === "pending", J(v2.next));
 			await x.pp.deny(rp[0].id, "not this week");
 			clock += 86400_000; await R.tick();
-			check("rotation: a card the owner denied is the week's answer (no new card until next Wednesday)", rotPlans().length === 1);
+			const skB = createRestoreLedger(x.w.dir).read(SRC_B).filter((e) => e.outcome === "skipped");
+			check("rotation: the owner's denial is a ledger skip of guest b for the week (code denied, the plan's id)", skB.length === 1 && skB[0].skip === "denied" && skB[0].plan === rp[0].id, J(skB));
+			const v2b = await R.view();
+			check("rotation: every VM refused this week: no new card, the day's skip says so (tries next week)",
+				rotPlans().length === 1 && v2b.next.state === "skipped" && /every long-lived VM was refused/.test(String(v2b.next.reason)) && v2b.next.due_at === new Date(2026, 11, 23, 11, 0).toISOString(), J(v2b.next));
 			clock = new Date(2026, 11, 23, 11, 0).getTime(); policy = "auto"; await R.tick();
 			const rp2 = rotPlans().filter((p: any) => p.resolved.rotation !== rp[0].resolved.rotation);
 			check("rotation: next week under RESTORE_POLICY=auto the plan is approved by policy and started by the broker", rp2.length === 1 && ["executing", "done"].includes(rp2[0].status), J(rp2.map((p: any) => p.status)));
 			const fin = await x.waitJob(rp2[0].id);
+			// The job's ledger line is stamped with the wall clock and the rotation's skips with this test's clock: read runs only.
+			const runsOnly = (u: string) => createRestoreLedger(x.w.dir).read(u).filter((e) => e.outcome !== "skipped");
 			policy = "owner";
 			const v3 = await R.view();
 			const ga = v3.vms.find((v: any) => v.vm === "guest a");
 			check("rotation: the policy run settles done and lands in the ledger with approval policy and its rotation week",
-				fin.status === "done" && createRestoreLedger(x.w.dir).read(SRC).at(-1)?.approval === "policy" && createRestoreLedger(x.w.dir).read(SRC).at(-1)?.rotation === rp2[0].resolved.rotation, fin.status);
+				fin.status === "done" && runsOnly(SRC).at(-1)?.approval === "policy" && runsOnly(SRC).at(-1)?.rotation === rp2[0].resolved.rotation, fin.status);
 			check("/v1/restores view: policy, next {vm, due_at, reason}, vms [{vm, uuid, last_ok_at, last_run, rpo_s, rto_s, age_days}], leftovers",
 				v3.policy === "owner" && typeof v3.next.due_at === "string" && ga && ga.uuid === SRC && typeof ga.last_ok_at === "string" && ga.last_run?.outcome === "ok"
 				&& ga.last_run?.plan === rp2[0].id && ga.rpo_s === 36000 && ga.rto_s === 485 && Number.isInteger(ga.age_days) && Array.isArray(v3.leftovers) && v3.vms.length === 2

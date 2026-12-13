@@ -23,7 +23,7 @@ import { clefAsk, ollamaJudge, runSweep, withClefShadow, type ShadowRecord } fro
 import { speedStep } from "./speed.ts";
 import type { Scheduler } from "./scheduler.ts";
 import { Ledger, ledgerItemsOrPlain, type LedgerDoc, type LedgerFeedItem } from "./ledger.ts";
-import { chainFindings, localTime, proofState, restoreProblems, restoresFacts, UNAVAILABLE as RESTORES_UNAVAILABLE } from "./restores-view.ts";
+import { chainFindings, localTime, proofState, restoreProblems, restoresFacts, skipFindings, UNAVAILABLE as RESTORES_UNAVAILABLE } from "./restores-view.ts";
 
 /** fp and repeat (roadmap 0.5, ledger.ts): fp = the recurring-alert fingerprint of a ledgered alert; repeat = a repeat
  *  that triage leaves alone (it stays an alert in the feed). Items from before the ledger have neither.
@@ -309,6 +309,10 @@ export const DUTIES: Record<string, Duty> = {
 			if (f.off) for (const k of Object.keys(was)) if (k.startsWith("proof:") && !Object.hasOwn(cur, k)) cur[k] = was[k];
 			const wasChain = dict<{ vm: string; text: string }>(prev?.chain), curChain = dict<{ vm: string; text: string }>(null);
 			for (const c of chainFindings(f)) curChain[c.key] = { vm: c.vm, text: c.text };
+			// Ruling P (final review I4): a VM refused at its rotation slot, in fixed words (info: the rotation moved on; a VM that
+			// stays unproven still raises its own proof alert). Each skip is said once (its key holds the rotation week).
+			const wasSkips = dict<{ vm: string; text: string }>(prev?.skips), curSkips = dict<{ vm: string; text: string }>(null);
+			for (const k of skipFindings(f, now)) curSkips[k.key] = { vm: k.vm, text: k.text };
 			const strip = (t: unknown) => String(t ?? "").replace(/^restore proof: /, "");
 			const events: Event[] = [
 				...(f.off && prev?.off !== true ? [{ level: "info" as const, text: "restore proof: restore tests are switched off (RESTORE_OFF): no stale or missing proof alerts until they are back on; failed runs and leftover copies still alert" }] : []),
@@ -318,6 +322,7 @@ export const DUTIES: Record<string, Duty> = {
 					clears: { subject: k, scope: String(was[k]?.vm ?? "host") } })),
 				...Object.keys(curChain).filter((k) => !Object.hasOwn(wasChain, k)).map((k) => ({ level: "info" as const, text: curChain[k].text, scope: curChain[k].vm })),
 				...Object.keys(wasChain).filter((k) => !Object.hasOwn(curChain, k)).map((k) => ({ level: "info" as const, text: `restore proof: resolved: ${strip(wasChain[k]?.text ?? k)}`, scope: String(wasChain[k]?.vm ?? "host") })),
+				...Object.keys(curSkips).filter((k) => !Object.hasOwn(wasSkips, k)).map((k) => ({ level: "info" as const, text: curSkips[k].text, scope: curSkips[k].vm })),
 			];
 			const proven = f.vms.filter((v) => proofState(v.last_ok_at, f.max_age_days, now) === "ok").length;
 			const none = f.vms.filter((v) => !v.last_ok_at).length;
@@ -325,8 +330,8 @@ export const DUTIES: Record<string, Duty> = {
 			const nx = n.state === "off" ? "restore tests switched off (RESTORE_OFF)" : n.state === "card" ? `next: ${n.vm ?? "?"} (plan ${n.plan ?? "?"} ${n.plan_status ?? ""})`
 				: n.vm ? `next: ${n.vm} ${localTime(n.due_at)}${n.state === "skipped" ? " (today's slot skipped)" : ""}` : "next: none can be proven now";
 			return { ok: Object.keys(cur).length === 0,
-				summary: `${proven}/${f.vms.length} long-lived VM${f.vms.length === 1 ? "" : "s"} proven within ${f.max_age_days} days${none ? `; no proof yet: ${none}` : ""}${f.leftovers.length ? `; ${f.leftovers.length} leftover cop${f.leftovers.length === 1 ? "y" : "ies"}` : ""}${Object.keys(curChain).length ? `; backup chain findings: ${Object.keys(curChain).length}` : ""}; ${nx}; approval ${f.policy === "auto" ? "by policy" : "by the owner"}`,
-				state: { first, off: f.off, problems: cur, chain: curChain }, events };
+				summary: `${proven}/${f.vms.length} long-lived VM${f.vms.length === 1 ? "" : "s"} proven within ${f.max_age_days} days${none ? `; no proof yet: ${none}` : ""}${f.leftovers.length ? `; ${f.leftovers.length} leftover cop${f.leftovers.length === 1 ? "y" : "ies"}` : ""}${Object.keys(curChain).length ? `; backup chain findings: ${Object.keys(curChain).length}` : ""}${Object.keys(curSkips).length ? `; skipped at the slot this week: ${Object.values(curSkips).map((x) => x.vm).join(", ")}` : ""}; ${nx}; approval ${f.policy === "auto" ? "by policy" : "by the owner"}`,
+				state: { first, off: f.off, problems: cur, chain: curChain, skips: curSkips }, events };
 		},
 	},
 	storage: {

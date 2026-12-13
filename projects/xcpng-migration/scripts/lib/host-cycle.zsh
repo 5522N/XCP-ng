@@ -28,6 +28,11 @@ typeset -g CYCLE_STATE=""                  # the state file of this cycle ("" = 
 typeset -g cs_last="" cs_job="" cs_mode="" cs_plan="" cs_final=0 cs_reached_down=0 cs_host_off_epoch=""
 typeset -g cs_fw_key="" cs_fw_component="" cs_fw_version="" cs_pkg_name="" cs_up_dir=""
 typeset -g CYCLE_HEALTH_OUT=""             # cycle_health_wait's private output file while it runs ("" = none)
+# Roadmap 2.7 final review I5 (Ruling O): restore-test copies (tag restore-test) are never guests of a cycle. copy_run: the
+# copies that were Running when the guests were recorded (cycle_guests_down pauses them first, instead of a shutdown);
+# copy_left: how many copies were left out in all (any state). Not part of the state file (its shape is unchanged).
+typeset -ga copy_run
+typeset -g copy_left=0
 
 # ----- output -----
 # say <text…>: one progress line with the time, control characters replaced.
@@ -270,20 +275,33 @@ cycle_tmp_cleanup() {
 cycle_fail() { CYCLE_CODE=$1 CYCLE_DETAIL=$2; return $3; }
 
 # cycle_record_guests: the running guests from XO (refusing if any VM is Paused or Suspended: phase 13 R6) and dom0's boot id.
-#   reads SITE_XO_UUID, T_CALL; sets run_uuids (recorded order) vname xo_uuid agw_uuid boot0 (all reset first)
+#   Restore-test copies (XO tag restore-test; roadmap 2.7 final review I5, Ruling O) are NEVER guests: never recorded, never
+#   shut down, started or waited for, and a Paused or Suspended copy does not refuse the cycle. A Running copy goes into
+#   copy_run (cycle_guests_down pauses it: it has no network and is disposable, and a clean shutdown that hangs would back
+#   the whole cycle out). A paused domain does not keep the host from rebooting (probably: XAPI's host-reboot checks for
+#   RUNNING VMs; set, not tested live); the reboot ends its domain and the copy comes back halted (auto_poweron removed).
+#   reads SITE_XO_UUID, T_CALL; sets run_uuids (recorded order) vname xo_uuid agw_uuid boot0 copy_run copy_left (all reset first)
 #   returns 0, or 1 with CYCLE_CODE/CYCLE_DETAIL: xo (SITE_XO_UUID unset; no VM list; the XO VM not running),
 #   guests-state (a VM is Paused or Suspended), prepare (no boot id from dom0). Changes nothing either way.
 cycle_record_guests() {
-  run_uuids=() vname=() xo_uuid="" agw_uuid="" boot0=""
+  run_uuids=() vname=() xo_uuid="" agw_uuid="" boot0="" copy_run=() copy_left=0
   # 3. what runs now, and the checks that need no change
   [[ ${SITE_XO_UUID-} =~ $UUID_RE ]] || { cycle_fail xo "SITE_XO_UUID is not set in site.conf: the XO VM cannot be told apart" 1; return; }
   xo_uuid=$SITE_XO_UUID
-  local o l u st n
-  o=$(xo 'vms?fields=uuid,name_label,power_state')
+  local o l u st n cp r
+  o=$(xo 'vms?fields=uuid,name_label,power_state,tags')
   [[ $o == \[* ]] || { cycle_fail xo "XO did not answer with the VM list" 1; return; }
-  for l in ${(f)"$(print -r -- "$o" | jq -r '.[] | [.uuid, .power_state, .name_label] | @tsv' 2>/dev/null)"}; do
-    u=${(L)${l%%$'\t'*}} st=${${l#*$'\t'}%%$'\t'*} n=${l#*$'\t'*$'\t'}
+  # Each line: uuid, power state, copy (1 = tagged restore-test), name (last: it may hold anything but a tab).
+  for l in ${(f)"$(print -r -- "$o" | jq -r '.[] | [.uuid, .power_state, (if ((.tags // []) | index("restore-test")) != null then "1" else "0" end), .name_label] | @tsv' 2>/dev/null)"}; do
+    u=${(L)${l%%$'\t'*}} r=${l#*$'\t'}
+    st=${r%%$'\t'*} r=${r#*$'\t'}
+    cp=${r%%$'\t'*} n=${r#*$'\t'}
     [[ $u =~ $UUID_RE ]] || continue
+    if [[ $cp == 1 ]]; then
+      copy_left=$(( copy_left + 1 ))
+      [[ $st == Running ]] && copy_run+=$u
+      continue
+    fi
     [[ $st == (Paused|Suspended) ]] && { cycle_fail guests-state "a VM is $st (${n//[[:cntrl:]]/ }): a host reboot with it is not a clean path" 1; return; }
     [[ $st == Running ]] || continue
     run_uuids+=$u
@@ -292,6 +310,7 @@ cycle_record_guests() {
   done
   (( ${run_uuids[(Ie)$xo_uuid]} )) || { cycle_fail xo "the XO VM (SITE_XO_UUID) is not in XO's running list" 1; return; }
   say "running guests recorded: ${#run_uuids} (XO VM included)"
+  (( copy_left )) && say "restore-test copies left out of the cycle: $copy_left (never shut down, started or waited for; ${#copy_run} running, paused by the cycle instead of shut down)"
   o=$(fwd $T_CALL bootid 2>/dev/null | grep -m1 '^BOOTID ')
   boot0=${o#BOOTID }
   [[ $boot0 =~ '^[0-9a-f-]{36}$' ]] || { cycle_fail prepare "dom0 did not give its boot id" 1; return; }
@@ -308,6 +327,14 @@ cycle_record_guests() {
 #   CODE/DETAIL are set BEFORE the back-out, so they name the cause even if the back-out says more.
 cycle_guests_down() {
   local u st t0
+  # Final review I5 (Ruling O): a RUNNING restore-test copy is paused first (xe vm-pause from dom0; it is no guest of this
+  # cycle). A copy that will not pause backs the cycle out before any guest goes down (CODE guest-halt).
+  for u in $copy_run; do
+    dom0 $T_CALL "xe vm-pause uuid=$u" >/dev/null 2>&1
+    st=$(power_state $u)
+    [[ $st == (paused|halted) ]] || { cycle_fail guest-halt "a restore-test copy ($u) could not be paused (state '${st:-unknown}'); no guest went down" 1; cycle_bring_back; return 1; }
+    say "restore-test copy $u paused by the cycle (not shut down; never started again by it)"
+  done
   # 5. guests down (the gateway last but one, XO last from dom0)
   local -a order=()
   for u in $run_uuids; do [[ $u == $xo_uuid || $u == $agw_uuid ]] || order+=$u; done

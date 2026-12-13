@@ -148,13 +148,20 @@ The broker proves that each long-lived VM's newest XO backup restores and boots,
   plan may be approved by policy, and only while the broker's environment has `RESTORE_POLICY=auto` (exactly; owner only).
 - `restore_cleanup { uuid }` (owner's Touch ID only) destroys a copy a failed run kept: only a copy the ledger recorded and that
   carries the `restore-test-plan` stamp of that run; it runs `scripts/restore-cleanup.sh <copy uuid> <source uuid> <stamp plan
-  id> <plan id>` (contract defined by the broker; the script is a later task).
+  id> <plan id>` (the same live guard; it unpauses a paused copy only with zero VIFs, shuts it down cleanly, never by force).
 - Gates (at proposal and again inside the lock): never the XO VM (`SITE_XO_UUID` must be set), a sandbox, a copy or a contained
-  VM; not 00:30-02:30 local (nightly backup), during the patch run, a held lock, a host cycle, an XO backup, another restore, or
+  VM, nor one with a passed-through device (PCI, VUSB, vGPU); not 00:00-03:00 local (nightly backup), during the patch run, a held lock, a host cycle, an XO backup, another restore, or
   while a copy of the same VM is kept; the VM must have a restore point; storage: free space at least 3x the larger of the
   newest point's size and the VM's disk use, and the import must not take the SR past 80 %.
 - The rotation proposes one plan a week, Wednesday 11:00 local (retried daily to Sunday after a skip), for the long-lived VM
-  (`remediation.json` keep_running minus the XO VM and `infra`, plus VMs tagged `restore-rotation`) whose proof is oldest.
+  (`remediation.json` keep_running minus the XO VM and `infra`, plus VMs tagged `restore-rotation`) whose proof is oldest. A VM
+  refused at its slot for any reason (a gate, the owner's denial, a card left to expire) gets a `skipped` ledger line with a fixed
+  reason code; the next day's slot goes to the next VM, and the skipped VM is first in line again the next week.
+- An import that ends without naming its copy (failed, timed out, stopped) may still leave one: `restore-test.sh` lists this
+  source's copies before the import and again after, and isolates (and names, `STEP imported`) a new one, or says NOT isolated.
+- Restore-test copies are never guests: host cycles (`lib/host-cycle.zsh`) leave them out (a running copy is paused, not shut
+  down, and never started again; a paused one does not refuse the cycle) and the hardware monitor's hung-host recovery (A2)
+  never records or starts one.
 - The ledger is `~/.local/share/vmh000-xcpng/restores/<source uuid>.jsonl`; `GET /v1/restores` serves it with the next test and
   any leftover copies. A copy (tag `restore-test`) is never listed as a guest (`/v1/vms`, availability).
 - The broker never signals a restore job; exit 143 with no final line settles `interrupted`.

@@ -730,6 +730,20 @@ async function hardwareLoopSelftest(check: Check) {
 			check("loop A2 (pass): health passes -> the recorded VMs are started one at a time, keep-running first, XO not started again",
 				e.starts[0] === "u-keep" && e.starts.length === 4 && !e.starts.includes("u-xo") && s.a2?.phase === "done", JSON.stringify({ starts: e.starts, a2: s.a2 }));
 		}
+		// ---- roadmap 2.7 final review I5 / M1 (Ruling O): a restore-test copy is never recorded or started by A2 ----
+		{
+			const e = newEnv({ hung: "act" });
+			e.vms.push({ uuid: "u-copy", name: "[restore test] keep-a (20261213T110000Z)", ip: null, running: true, tags: ["restore-test", "no-auto-patch", "maintenance"] } as Vm);
+			const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			silentHost(e); await step(e, h, 31 + 10);
+			const disk = e.resets[0]?.disk;
+			check("loop A2 (restore copy): the running copy is not in the NMI's record", !!disk && !(disk?.st?.a2?.running ?? []).includes("u-copy") && (disk?.st?.a2?.running ?? []).includes("u-keep"), JSON.stringify(disk?.st?.a2));
+			for (const v of e.vms) v.running = v.uuid === "u-xo";
+			e.probes = { dom0: true, xapi: true, xo: true, keep: false, router: true, ilo: true };
+			await step(e, h, 12);
+			check("loop A2 (restore copy): the staged starts never start the copy", e.starts.length === 4 && !e.starts.includes("u-copy"), JSON.stringify(e.starts));
+		}
 		// ---- A2 in observe ----
 		{
 			const e = newEnv({ hung: "observe" }); const h = mk(e);
