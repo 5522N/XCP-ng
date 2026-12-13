@@ -37,7 +37,7 @@ import { biosFacts, UNAVAILABLE as BIOS_UNAVAILABLE } from "./bios-view.ts";
 import { auditDigestFacts, auditFacts, UNAVAILABLE as AUDIT_UNAVAILABLE } from "./audit-view.ts";
 // Roadmap 3.3 Task 5: the incident memory's digest facts (ids and counts only).
 import { memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE } from "./memory-view.ts";
-import { entryInsights, idsToProbe, memoryDigestFacts, readPlanFacts, retractsOf } from "./memory-insight.ts";
+import { entryInsights, idsToProbe, memoryDigestFacts, PLAN_READS_ALL_MAX, readPlanFacts, retractsOf } from "./memory-insight.ts";
 /** At most this many ?history reads for one digest's retract count (the store is small; past it the count is unknown). */
 const MEMORY_PROBES_MAX = 40;
 
@@ -469,7 +469,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		try { const r = await deps.reports(); reportList = Array.isArray(r) ? r : null; } catch { reportList = null; }
 		let ledger: unknown = null;
 		try { ledger = await deps.ledger(); } catch { ledger = null; }
-		const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), get);
+		const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), get, PLAN_READS_ALL_MAX);
 		const insights = entryInsights(f.entries, { ledger, reports: reportList, plans, now: to });
 		return memoryDigestFacts({ current: f.entries, drafts_open: f.drafts_open, retracts, reports: reportList, insights }, from, to);
 	});

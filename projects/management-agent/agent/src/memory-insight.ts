@@ -44,8 +44,10 @@ export const OBSOLETE_MS = 180 * DAY;
 /** The reports' retention (reports.ts KEEP_REPORTS_MS, repeated: reports.ts imports nothing heavy, but this keeps the rule
  *  readable here). A window reaching further back than this is not covered by the kept reports. */
 export const REPORTS_KEPT_MS = 90 * DAY;
-/** At most this many plan records are read for one computation (an entry holds at most 20 plan ids). */
+/** At most this many plan records are read for one draft (an entry holds at most 20 plan ids). */
 export const PLAN_READS_MAX = 40;
+/** At most this many for a computation over every entry (the insight tick, the digest); ids past it read "could not be read". */
+export const PLAN_READS_ALL_MAX = 400;
 /** Plan statuses that are final (broker/plans.ts PlanStatus): "exists and is final" for a grounded draft. */
 export const FINAL_STATUSES: ReadonlySet<string> = new Set(["done", "failed", "denied", "expired", "interrupted"]);
 /** The conversation named as the source of a code-raised "fix may not hold" draft (no investigation wrote it; the broker
@@ -120,6 +122,16 @@ export function contextIdsFor(current: readonly MemoryEntryView[], alerts: reado
 
 // ------------------------------------------------------------------------------------------------ sightings
 
+/** ledger.ts ledgerFeedItems' extra item after a doubled rate: "recurring alert <fp>: rate doubled to ...". */
+const RATE_DOUBLED_RE = /^recurring alert [0-9a-f]{16}: rate doubled to /;
+/** When the kept reports start: the oldest report's opening (epoch ms), or null with no report at all. A store that holds
+ *  nothing before a time cannot show that nothing fired before it (reports were switched on 2026-12-12). */
+export function reportsFloor(reports: unknown): number | null {
+	let lo = Infinity;
+	for (const r of Array.isArray(reports) ? reports as Report[] : []) if (r && typeof r.opened === "number" && Number.isFinite(r.opened)) lo = Math.min(lo, r.opened);
+	return Number.isFinite(lo) ? lo : null;
+}
+
 /** One alert sighting from the kept history, with its time. */
 export type Sighting = InsightAlert & { at: number };
 
@@ -134,6 +146,9 @@ export function sightingsOf(reports: unknown): Sighting[] | null {
 	for (const r of reports as Report[]) {
 		for (const i of Array.isArray(r?.items) ? r.items : []) {
 			if (!isObj(i) || i.level !== "alert") continue;
+			// The ledger's extra "rate doubled" item (ledger.ts ledgerFeedItems) repeats an alert that is already an item of its
+			// own (same time, same fingerprint, the original text after the prefix): counting it would count one sighting twice.
+			if (str(i.text) && RATE_DOUBLED_RE.test(i.text)) continue;
 			const at = str(i.at) ? Date.parse(i.at) : NaN;
 			if (!Number.isFinite(at)) continue;
 			const a = alertOf(i);
@@ -180,8 +195,8 @@ export function planFactOf(raw: unknown): PlanFact | null {
  * Read the plan records behind a set of plan ids (at most PLAN_READS_MAX, one GET /v1/plans/<id> each) through an injected
  * getter (a broker GET by verb). A 404 records null (no such plan); any other failure leaves the id out (unreadable).
  */
-export async function readPlanFacts(ids: Iterable<string>, get: (verb: string) => Promise<unknown>): Promise<Map<string, PlanFact | null>> {
-	const want = [...new Set([...ids].filter((p) => /^p-[a-z0-9]{10,40}$/.test(p)))].slice(0, PLAN_READS_MAX);
+export async function readPlanFacts(ids: Iterable<string>, get: (verb: string) => Promise<unknown>, max = PLAN_READS_MAX): Promise<Map<string, PlanFact | null>> {
+	const want = [...new Set([...ids].filter((p) => /^p-[a-z0-9]{10,40}$/.test(p)))].slice(0, max);
 	const out = new Map<string, PlanFact | null>();
 	await Promise.all(want.map(async (id) => {
 		try {
@@ -214,7 +229,7 @@ export type FixHold = {
  * The ledger adds a lower bound: a matching ledger entry last seen after the fix makes `since` at least 1.
  * `plans`: the entry's plan records (readPlanFacts); absent = unreadable.
  */
-export function fixHold(entry: MemoryEntryView, ledger: LedgerDoc | unknown, reports: unknown, now: number, plans?: PlanFacts): FixHold {
+export function fixHold(entry: MemoryEntryView, ledger: LedgerDoc | unknown, reports: unknown, now: number, plans?: PlanFacts, coveredFrom?: number | null): FixHold {
 	const unknown = (why: string): FixHold => ({ before14d: 0, since: 0, verdict: "unknown", fixed_at: null, why });
 	if (!entry.plans.length) return { before14d: 0, since: 0, verdict: "no-fix-plans", fixed_at: null };
 	if (!plans) return unknown("the plan records could not be read");
@@ -238,9 +253,14 @@ export function fixHold(entry: MemoryEntryView, ledger: LedgerDoc | unknown, rep
 	}
 	if (since === 0 && ledgerFits(m, ledger).some((l) => l.last_seen > fixAt && l.last_seen <= now)) since = 1;
 	const fixed_at = new Date(fixAt).toISOString();
-	const partial = now - (fixAt - FIX_BEFORE_MS) > REPORTS_KEPT_MS ? { before_partial: true as const } : {};
+	// Coverage: the kept reports reach back to the later of their retention limit and their real start (the caller's
+	// `coveredFrom`, else the oldest report kept; no report at all = nothing covered). A before-window reaching past it is a
+	// floor; a fix before it, with nothing seen since, proves nothing ("unknown", never "holding").
+	const start = coveredFrom === undefined ? reportsFloor(reports) : coveredFrom;
+	const floor = Math.max(now - REPORTS_KEPT_MS, start ?? now);
+	const partial = fixAt - FIX_BEFORE_MS < floor ? { before_partial: true as const } : {};
 	if (since >= 1) return { before14d, since, verdict: "may-not-hold", fixed_at, ...partial };
-	if (now - fixAt > REPORTS_KEPT_MS) return { before14d, since, verdict: "unknown", fixed_at, why: "the fix is older than the kept incident reports", ...partial };
+	if (fixAt < floor) return { before14d, since, verdict: "unknown", fixed_at, why: "the kept incident reports do not reach back to the fix", ...partial };
 	return { before14d, since, verdict: "holding", fixed_at, ...partial };
 }
 
@@ -352,7 +372,7 @@ export function groundDraft(draft: Pick<DraftBody, "match" | "plans"> | null | u
 		fingerprints: Array.isArray(m.fingerprints) ? m.fingerprints.filter((f) => str(f) && FP_RE.test(f)) : [],
 		duty: str(m.duty) ? m.duty.toLowerCase() : null, pattern: str(m.pattern) && m.pattern ? m.pattern : null, subject: str(m.subject) && m.subject ? m.subject : null,
 	};
-	if (!fitsAny(view, investigation.alerts)) return { ok: false, why: "its match fits none of this investigation's alerts" };
+	if (!fitsAny(view, investigation.alerts)) return { ok: false, why: "its match fits none of this investigation's alerts (patterns are matched against the alert text with numbers, times and addresses folded: write * for them, or give the alert's fingerprint)" };
 	return { ok: true };
 }
 
@@ -420,10 +440,10 @@ const REPORT_ID_RE = /^[a-z0-9][a-z0-9-]{0,60}$/i;
  * Every current entry's computed figures at once: the fix check, whether it is possibly obsolete, the reports whose triage
  * answer CONTRADICTED it (checked citations only: insight.memoryCited stores only those that passed) and how many cited it.
  */
-export function entryInsights(current: readonly MemoryEntryView[], src: { ledger: unknown; reports: unknown; plans?: PlanFacts; now: number }): Record<string, EntryInsight> {
+export function entryInsights(current: readonly MemoryEntryView[], src: { ledger: unknown; reports: unknown; plans?: PlanFacts; now: number; coveredFrom?: number | null }): Record<string, EntryInsight> {
 	const obs = new Set(obsolete(current, src.ledger, src.now, { reports: src.reports, plans: src.plans }));
 	const out: Record<string, EntryInsight> = {};
-	for (const e of current) out[e.id] = { hold: fixHold(e, src.ledger, src.reports, src.now, src.plans), obsolete: obs.has(e.id), contradicted_in: [], cited_in: 0 };
+	for (const e of current) out[e.id] = { hold: fixHold(e, src.ledger, src.reports, src.now, src.plans, src.coveredFrom), obsolete: obs.has(e.id), contradicted_in: [], cited_in: 0 };
 	for (const r of Array.isArray(src.reports) ? src.reports as Report[] : []) {
 		for (const c of citationsOf(isObj(r?.insight) ? (r.insight as any).memoryCited : undefined)) {
 			const x = out[c.id];

@@ -40,7 +40,7 @@ import { createMemoryTools, createSkills, INSTRUCTIONS } from "./skills.ts";
 // Roadmap 3.3 (incident memory): the citations of a report's triage answer (pure module).
 import { citations, memoryFacts, type Citation } from "./memory-view.ts";
 // Roadmap 3.3 Task 5: the memory's computed figures (fix checks, obsolete list, contradiction flags) and grounded drafts.
-import { alertOf, draftRouteBody, entryInsights, fixHoldDraft, fixHoldKey, fixHoldWords, readPlanFacts, type InsightAlert } from "./memory-insight.ts";
+import { alertOf, draftRouteBody, entryInsights, fixHoldDraft, fixHoldKey, fixHoldWords, PLAN_READS_ALL_MAX, readPlanFacts, type InsightAlert } from "./memory-insight.ts";
 import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
 import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, TRIAGE_CONTEXT_MAX, triageContext, unavailableContext } from "./triage-context.ts";
 import { checkOpen, LATE_LINE, laneField, mergeOnDisk, nextBatch, parseOpen, stampOpen, type Lane, type OpenRecord, type TriageCursor } from "./triage-open.ts";
@@ -1189,9 +1189,10 @@ async function memoryInsightTick() {
 	const ledger = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
 	let reports: unknown = null;
 	try { reports = loadReports(REPORTS_STATE, () => undefined).reports; } catch { reports = null; }
-	const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), (v) => brokerGet(cfg, v));
+	const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), (v) => brokerGet(cfg, v), PLAN_READS_ALL_MAX);
 	const now = Date.now();
-	const byId = entryInsights(f.entries, { ledger, reports, plans, now });
+	// Coverage starts when reports were switched on (the side file's since), or later at the oldest report kept.
+	const byId = entryInsights(f.entries, { ledger, reports, plans, now, ...(reportsSide ? { coveredFrom: reportsSide.since } : {}) });
 	memoryInsightNow = { at: now, byId };
 	const done = suggestedKeys();
 	for (const e of f.entries) {
@@ -1199,12 +1200,17 @@ async function memoryInsightTick() {
 		if (!h || h.verdict !== "may-not-hold") continue;
 		const key = fixHoldKey(e, h);
 		if (done.includes(key)) continue;
+		// 20 drafts open: the broker would refuse it (409) without it being covered: try again later, not marked.
+		if (f.drafts_open !== null && f.drafts_open >= 20) break;
 		try {
 			await brokerPost(cfg, "memory/drafts", draftRouteBody(fixHoldDraft(e, h)));
 			log(`memory: ${e.id}'s fix may not hold (computed: ${h.since} since the fix); a draft waits for the owner`);
 		} catch (err: any) {
-			// 409: an open draft already covers it (or 20 are open): counted as suggested. Anything else: tried again next time.
-			if (err?.status !== 409) { log(`memory: the fix-check draft for ${e.id} was not filed (HTTP ${Number(err?.status) || "error"}); tried again later`); continue; }
+			// 409: an open draft already covers it: counted as suggested. 400/422: the broker refuses its content (it would refuse
+			// it every time): logged once and marked. Anything else (503, unreachable): tried again next time.
+			const st = Number(err?.status);
+			if (st === 400 || st === 422) log(`memory: the fix-check draft for ${e.id} was refused by the broker (HTTP ${st}); not tried again`);
+			else if (st !== 409) { log(`memory: the fix-check draft for ${e.id} was not filed (HTTP ${st || "error"}); tried again later`); continue; }
 		}
 		done.push(key);
 		saveSuggested(done);

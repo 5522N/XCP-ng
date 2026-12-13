@@ -14,7 +14,11 @@
 Object.assign(process.env, { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" });
 const MI = await import("../src/memory-insight.ts");
 const MV = await import("../src/memory-view.ts");
-const { globMatch } = await import("../../broker/memory.ts");
+const { globMatch, createMemory } = await import("../../broker/memory.ts");
+const { ledgerFeedItems, newLedger } = await import("../src/ledger.ts");
+const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+const { tmpdir } = await import("node:os");
+const { join } = await import("node:path");
 const { createMemoryTools } = await import("../src/skills.ts");
 const { triageContext } = await import("../src/triage-context.ts");
 const { reportsTick } = await import("../src/reports-wire.ts");
@@ -58,14 +62,15 @@ const report = (times: number[], o: { text?: string; fp?: string; duty?: string;
 const FIX = Date.parse("2026-12-01T12:00:00Z");
 const plansDone = new Map([["p-fixplan0001", { status: "done", finished: FIX }]]);
 const fixed = view({ plans: ["p-fixplan0001"] });
-const before9 = Array.from({ length: 9 }, (_, i) => FIX - (i + 1) * DAY + 3600_000); // 9 sightings in the 14 days before
+const before9 = Array.from({ length: 9 }, (_, i) => FIX - (9 - i) * DAY + 3600_000); // 9 sightings in the 14 days before, oldest first (a report opens at its first item)
 const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 {
 	const now = Date.parse("2026-12-13T12:00:00Z");
 	const h = MI.fixHold(fixed, { byId: {} }, [report([...older, ...before9])], now, plansDone);
 	check("fixHold: a fix plan finished 2026-12-01, 9 matches in the 14 days before, 0 since: holding", h.verdict === "holding" && h.before14d === 9 && h.since === 0 && h.fixed_at === "2026-12-01T12:00:00.000Z", J(h));
 	const since3 = [FIX + DAY, FIX + 2 * DAY, FIX + 3 * DAY];
-	const h3 = MI.fixHold(fixed, { byId: {} }, [report(before9), report(since3)], now, plansDone);
+	// coveredFrom: reports were on since 30 days before the fix (else the oldest report kept marks the before-window partial).
+	const h3 = MI.fixHold(fixed, { byId: {} }, [report(before9), report(since3)], now, plansDone, FIX - 30 * DAY);
 	check("fixHold: 3 matches since the fix: may-not-hold", h3.verdict === "may-not-hold" && h3.since === 3 && h3.before14d === 9, J(h3));
 	check("fixHoldWords: fixed words, labelled computed, with the date", MI.fixHoldWords(h) === "fix check (computed from the kept reports): 9 in the 14 days before the fix (2026-12-01), 0 since"
 		&& MI.fixHoldWords(h3) === "fix check (computed from the kept reports): fired 3 times since the fix (2026-12-01), 9 in the 14 days before the fix (2026-12-01): the fix may not hold", MI.fixHoldWords(h3));
@@ -87,7 +92,26 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 	check("fixHold: no plan ids is no-fix-plans; an unreadable or unknown plan, no done plan, unreadable reports or no plan records are unknown (never holding)",
 		no.verdict === "no-fix-plans" && [unread, gone, failed, noRep, noPlans].every((x) => x.verdict === "unknown" && !!x.why), J([unread.why, gone.why, failed.why, noRep.why, noPlans.why]));
 	const old = MI.fixHold(fixed, { byId: {} }, [], FIX + 100 * DAY, plansDone);
-	check("fixHold: a fix older than the kept reports with nothing since is unknown (a quiet stretch nobody kept proves nothing)", old.verdict === "unknown" && /older than the kept/.test(old.why ?? "") && old.before_partial === true, J(old));
+	check("fixHold: a fix older than the kept reports with nothing since is unknown (a quiet stretch nobody kept proves nothing)", old.verdict === "unknown" && /do not reach back to the fix/.test(old.why ?? "") && old.before_partial === true, J(old));
+	// Review fix 1: the store's REAL start (reports switched on 2026-12-12), not the 90-day retention, bounds what is covered.
+	const empty = MI.fixHold(fixed, { byId: {} }, [], now, plansDone);
+	check("fixHold: no report kept at all and a done fix plan: unknown, never 'holding'", empty.verdict === "unknown" && empty.since === 0, J(empty));
+	const lateStart = MI.fixHold(fixed, { byId: {} }, [report([Date.parse("2026-12-12T12:00:00Z")], { text: "something else" })], now, plansDone);
+	check("fixHold: reports that start after the fix (oldest kept report 2026-12-12) with nothing since: unknown", lateStart.verdict === "unknown" && lateStart.before_partial === true, J(lateStart));
+	const onSince = MI.fixHold(fixed, { byId: {} }, [report([Date.parse("2026-12-12T12:00:00Z")], { text: "something else" })], now, plansDone, FIX - 20 * DAY);
+	const offSince = MI.fixHold(fixed, { byId: {} }, [report(before9)], now, plansDone, Date.parse("2026-12-12T00:00:00Z"));
+	check("fixHold: coveredFrom (the reports' switch-on time) before the fix gives holding; after the fix gives unknown with the before-window partial",
+		onSince.verdict === "holding" && !onSince.before_partial && offSince.verdict === "unknown" && offSince.before_partial === true, J([onSince, offSince]));
+	// Review fix 2: sightings built from the ledger's REAL feed items: repeats carry the original text (a pattern-only entry
+	// fits them), and the extra "rate doubled" item is not counted a second time.
+	const doc = newLedger(), patOnly = view({ plans: ["p-fixplan0001"], match: { duty: "hardware", pattern: "controller * hot" } });
+	const feed: any[] = [];
+	const t0 = FIX + DAY;
+	for (let k = 0; k < 4; k++) feed.push(...ledgerFeedItems(doc, "hardware", [{ level: "alert", text: `controller ${70 + k} C hot` }], t0 + k * 60_000, new Date(t0 + k * 60_000).toISOString()));
+	const doubled = feed.filter((i) => /^recurring alert /.test(i.text)).length, repeats = feed.filter((i) => i.repeat === true).length;
+	const real = MI.fixHold(patOnly, doc, [{ ...report([]), opened: FIX - 20 * DAY, items: feed }], now, plansDone);
+	check("fixHold over real ledgerFeedItems: 4 sightings (3 marked repeat, at least one 'rate doubled' extra item) count 4 since, not more",
+		repeats === 3 && doubled >= 1 && real.since === 4 && real.verdict === "may-not-hold", J({ repeats, doubled, real, texts: feed.map((i) => i.text) }));
 	const ledger = { byId: { [FP_A]: { id: FP_A, duty: "hardware", scope: "host", pattern: "controller <n> C hot", last_seen: new Date(FIX + DAY).toISOString(), first_seen: new Date(FIX - DAY).toISOString(), count: 2, hours: {}, base_rate: 1, state: "open", triaged: 1 } } };
 	const viaLedger = MI.fixHold(fixed, ledger, [report(before9)], now, plansDone);
 	check("fixHold: a matching ledger entry seen after the fix (no kept report item) makes since at least 1: may-not-hold", viaLedger.verdict === "may-not-hold" && viaLedger.since === 1, J(viaLedger));
@@ -136,6 +160,11 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 	const missing = MI.groundDraft(d, { alerts, plans: new Map([["p-fixplan0001", null]]) }), unread = MI.groundDraft(d, { alerts, plans: new Map() });
 	const nofit = MI.groundDraft({ match: { duty: "logs", pattern: "nothing like it" }, plans: [] }, { alerts, plans: new Map() });
 	const noinv = MI.groundDraft(d, undefined);
+	// Review: the model sees "controller 71 C hot"; matching runs on the folded text, so a pattern with the number is refused,
+	// with the hint to write * for it.
+	const num = MI.groundDraft({ match: { duty: "hardware", pattern: "controller 71 C" }, plans: [] }, { alerts, plans: new Map() });
+	check("groundDraft: a pattern with a literal number is refused with the * hint; the same pattern with * passes",
+		!num.ok && /write \* for them/.test(num.why ?? "") && MI.groundDraft({ match: { duty: "hardware", pattern: "controller * C" }, plans: [] }, { alerts, plans: new Map() }).ok, J(num));
 	check("groundDraft: a plan that does not exist, one that cannot be read, a match that fits no alert, and an unknown investigation are refused",
 		/does not exist/.test(missing.why ?? "") && /could not be read/.test(unread.why ?? "") && /fits none/.test(nofit.why ?? "") && /not known/.test(noinv.why ?? ""), J([missing, unread, nofit, noinv]));
 
@@ -168,6 +197,17 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 		&& J(d.match) === J({ fingerprints: [FP_A], duty: "hardware", pattern: "controller * hot" }) && J(d.plans) === J(["p-fixplan0001"]) && d.source.submission === 17 && d.source.by === "triage", J(d));
 	const body = MI.draftRouteBody(d);
 	check("draftRouteBody: the route's body (source: conversation, submission, by only)", J(body.source) === J({ conversation: "incident-hardware-host-4", submission: 17, by: "triage" }));
+	// Review: both code-raised bodies pass the broker's OWN store (broker/memory.ts createMemory.addDraft, a scratch folder).
+	const dir = mkdtempSync(join(tmpdir(), "t5-memory-insight-"));
+	try {
+		const store = createMemory(dir, { now: () => new Date("2026-12-13T12:00:00Z"), scrub: (t: string) => t, planExists: (id: string) => id === "p-fixplan0001" });
+		const h3 = MI.fixHold(view({ id: "m12", plans: ["p-fixplan0001"] }), { byId: {} }, [report([FIX - DAY, FIX + DAY])], Date.parse("2026-12-13T12:00:00Z"), plansDone);
+		const fb = MI.draftRouteBody(MI.fixHoldDraft(e, h3));
+		const a = store.addDraft({ match: body.match, title: body.title, cause: body.cause, fix: body.fix, plans: body.plans, refs: body.refs } as any, body.source as any);
+		const b = store.addDraft({ match: { duty: "hardware", pattern: "controller * hot" }, title: fb.title, cause: fb.cause, fix: fb.fix, plans: fb.plans, refs: fb.refs } as any, fb.source as any);
+		check("broker store: the contradiction and fix-check draft bodies are accepted as drafts (d1, d2) with their text intact",
+			a.id === "d1" && b.id === "d2" && a.refs[0] === "m12" && b.title.startsWith("Fix may not hold:") && readFileSync(join(dir, "drafts.jsonl"), "utf8").split("\n").filter(Boolean).length === 2, J([a.title, b.title]));
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 
 	// Through the reports tick: a checked contradiction files ONE draft; a removed citation is counted; the reason stays off the report.
 	const T0 = Date.parse("2026-12-11T19:18:00Z"), MIN = 60_000;
@@ -247,6 +287,22 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 	check("retractsOf / idsToProbe: retract records from history answers; the ids not current up to the highest known",
 		J(MI.retractsOf([{ history: [{ id: "m2", kind: "entry", at: "2026-12-01T00:00:00Z" }, { id: "m3", kind: "retract", target: "m2", at: "2026-12-12T10:00:00Z" }] }, { history: [] }, null])) === J([{ id: "m3", at: "2026-12-12T10:00:00.000Z" }])
 		&& J(MI.idsToProbe(planted, 0)) === J(["m1", "m2", "m3", "m4", "m5", "m6", "m8"]) && MI.idsToProbe(planted, 0, 3) === null);
+}
+
+// ---- main.ts wiring (main.ts cannot be imported: it starts the agent; its source is read instead) --------------------------
+{
+	const src = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	const at = (re: RegExp) => src.search(re);
+	check("main.ts: the investigation's alerts are kept for memory_draft's grounding (bounded) and passed as alertsOf",
+		/investigationAlerts\.set\(name, ctxAlerts\.map\(alertOf\)\)/.test(src) && /INVESTIGATIONS_KEPT/.test(src) && /alertsOf: \(c\) => investigationAlerts\.get\(c\)/.test(src));
+	check("main.ts: the reports tick gets citedSource and memoryDraft (POST memory/drafts); reportAnswer gets the incident conversation",
+		/cited: reportCited, citedSource: reportCitedSource,/.test(src) && /memoryDraft: \(body\) => brokerPost\(cfg, "memory\/drafts", body\)/.test(src) && /reportAnswer\(rep, id, r, rec\.conv\)/.test(src));
+	check("main.ts: the insight tick reads plans with the all-entries cap, uses the reports' switch-on time, skips at 20 open drafts, marks 400/422 final",
+		/PLAN_READS_ALL_MAX\)/.test(src) && /coveredFrom: reportsSide\.since/.test(src) && /f\.drafts_open >= 20\) break/.test(src) && /st === 400 \|\| st === 422/.test(src));
+	check("main.ts: the new module-level state is declared before the first timer or server that can use it, with no top-level await in between",
+		at(/^const investigationAlerts/m) < at(/^registry\.install\(createMemoryTools/m) && at(/^let memoryInsightNow/m) < at(/^setTimeout\(\(\) => \{ memoryInsightTick/m)
+		&& at(/^let memoryInsightNow/m) < at(/^createServer\(/m) && at(/^const reportCitedSource/m) < at(/^createServer\(/m)
+		&& !/^await /m.test(src.slice(at(/^const ui = createUi/m), at(/^createServer\(/m))));
 }
 
 // ---- digest-wire: the memory source read from stub broker routes -----------------------------------------------------------
