@@ -24,7 +24,7 @@ import { createActivity } from "./activity.ts";
 import { createXoUpdates, FETCH_MAX_BYTES, xoUpdatesSelftest } from "./xoupdates.ts";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
-import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -71,8 +71,8 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
-import { activityPlanIds, anchorText, createAudit, entryContent, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
-import { contentHash, createMemory, MemoryError, MATCH_ALERTS_MAX, type MemoryEntry, type MemoryKind, type MemoryStore } from "./memory.ts";
+import { activityPlanIds, anchorText, buildMemoryRecord, createAudit, entryContent, ZERO_HASH, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
+import { contentHash, createMemory, MemoryError, MATCH_ALERTS_MAX, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
 import { deriveSealKey } from "./policyseal.ts";
 import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
@@ -2275,9 +2275,11 @@ export function entryView(e: MemoryEntry): Omit<MemoryEntry, "prev" | "hash" | "
 	const { prev: _p, hash: _h, assertion: _a, ...rest } = e;
 	return rest;
 }
-/** GET /v1/memory. */
+/** GET /v1/memory. Fix round 1 (I2.3): only entries an audit memory record covers are served (memoryServeCovered), so an
+ *  entry whose record failed, or that a crash left between the two fsyncs, never reaches a reader. */
 function memoryRead(q: URLSearchParams) {
 	const m = MEM();
+	memoryServeCovered();
 	return memoryCall(() => {
 		// ?history=<id>: the whole chain the entry belongs to (entry, supersedes, retract), oldest first, for the console's
 		// Memory tab; an unknown id gives an empty list.
@@ -2302,48 +2304,99 @@ function memoryRead(q: URLSearchParams) {
 		return { current: list.map(entryView), drafts_open: m.openDrafts().length };
 	});
 }
-/** 503 unless the audit trail can record a memory write NOW (checked BEFORE anything is written). */
-function memoryWritable(): void {
+/** Fixed texts of the push sent when memory entries were cut back (fix round 1, I2): no entry text, only a count. */
+export const MEMORY_CUT_PUSH_TITLE = "Memory entries cut back";
+const memoryCutPushText = (n: number) => `${n} incident memory entr${n === 1 ? "y" : "ies"} had no audit record and ${n === 1 ? "was" : "were"} removed. See LOG.md.`;
+/** Limit the store's reads to the entries the audit trail covers (null from the audit: the chain cannot be read, so none). */
+function memoryServeCovered(): number | null {
+	const covered = audit ? audit.memoryCovered() : 0;
+	memory?.serveUpTo(covered ?? 0);
+	return covered;
+}
+/**
+ * Fix round 1 (I2.3): at broker start and before every memory write, cut off entries that no audit memory record covers (a
+ * crash between the entries' fsync and the record's fsync, or a cut that failed earlier), with one LOG.md line and one
+ * fixed-text push naming the count. Those entries were never acknowledged to their caller and the audit chain never held
+ * them, so cutting them loses no proof. Returns why memory writes must be refused now (the chain or the entries file cannot
+ * be read, the file holds FEWER entries than the trail names, or the cut failed), or null. Reads stay limited to covered
+ * entries either way (memoryServeCovered). Exported for the self-test.
+ */
+export async function memoryRepair(when: string): Promise<string | null> {
+	if (!memory) return "the incident memory is not available";
+	const covered = memoryServeCovered();
+	if (covered === null) return "the audit chain cannot be read, so it is not known which memory entries it covers";
+	const v = memory.verifyFile();
+	if (!v.ok) return `the memory file does not verify (${scrub(String(v.why)).slice(0, 160)})`;
+	if (v.count < covered) return `entries.jsonl holds ${v.count} entries but the audit trail names ${covered}: the owner must look`;
+	if (v.count === covered) return null;
+	let cut = 0;
+	try { cut = memory.truncateTo(covered); }
+	catch (e: any) { return `entries without an audit record could not be cut back (${scrub(String(e?.message ?? e)).slice(0, 160)})`; }
+	const ids = `m${covered + 1}${cut > 1 ? `-m${covered + cut}` : ""}`;
+	console.error(`${new Date().toISOString()} memory: ${ids} had no audit record and ${cut === 1 ? "was" : "were"} cut back (${when})`);
+	await logmd(`Memory entries cut back** (broker, ${when}): ${ids} had no audit record (a write that failed or a crash between the two writes); they were never acknowledged or served, and were removed from entries.jsonl.`).catch(() => false);
+	void Promise.resolve(pushSender().send(0, MEMORY_CUT_PUSH_TITLE, memoryCutPushText(cut))).catch(() => {});
+	return null;
+}
+/** 503 unless the audit trail can record a memory write NOW and the entries file holds only covered entries (checked BEFORE
+ *  anything is written; the repair cuts an uncovered tail first). */
+async function memoryWritable(): Promise<void> {
 	const why = audit ? audit.memoryBlocked() : "no audit key";
 	if (why) throw new VerbError(503, `memory writes are refused: the audit trail cannot record them (${scrub(why).slice(0, 200)})`);
+	const r = await memoryRepair("before a write");
+	if (r) throw new VerbError(503, `memory writes are refused: ${r}`);
 }
-/** The six content fields of a request body (the store keeps only known keys and validates them). */
-const contentOf = (b: any) => (b && typeof b === "object" && !Array.isArray(b) ? { match: b.match, title: b.title, cause: b.cause, fix: b.fix, plans: b.plans, refs: b.refs } : b);
+/** The six content fields of a request body (audit.ts entryContent: one helper; the store validates them). */
+const contentOf = (b: any) => (b && typeof b === "object" && !Array.isArray(b) ? entryContent(b) : b);
+/** One entry of a memory write (memory.ts prepare). */
+export type MemoryWriteItem = { kind: MemoryKind; content: MemoryContent | null; meta: MemoryMeta };
 /**
- * THE memory write path (Claude Code's admin writes here; Task 3's owner confirmations reuse it): refuse unless the audit trail
- * can record (503) and the entries file verifies (500); run `write`, which appends the entries; then ONE audit memory record for
- * all of them. If that record fails, the entries stay written WITHOUT their record: the answer is a 500 naming them, the
- * broker log and LOG.md say so, and the audit verify flags them until the owner looks. Nothing ever signs them later (a
- * catch-up at start would also sign an append made without the broker). `rec` for an owner batch carries the draft ids, the
- * verified assertion and the content hash the owner signed (Task 3 checks it equals the entries' content hash before writing).
+ * THE memory write path (Claude Code's admin writes here; Task 3's owner confirmations reuse it). Fix round 1 (I2):
+ *  1. refuse (503) unless the audit trail can record and the file holds only covered entries (memoryWritable, which cuts an
+ *     uncovered tail first);
+ *  2. PREPARE the lines (memory.ts prepare: ids and hashes the store will assign; nothing written) and build the audit record
+ *     from them (buildMemoryRecord): its content hash is ALWAYS the prepared entries' own (contentHash of their contents in
+ *     order); for an owner batch `rec.content_hash` (what the owner's Touch ID signed) must equal it, and the record (draft ids,
+ *     origin, purpose) must build: anything wrong is refused with nothing written;
+ *  3. append the prepared lines, then ONE audit memory record;
+ *  4. if that record fails, cut entries.jsonl back to its size before step 3 (memory.ts truncateTo), answer 500, one LOG.md
+ *     line and one fixed-text push. The cut entries were never acknowledged or served. If even the cut fails, the uncovered
+ *     tail is never served (reads are limited to covered entries) and the next write or start cuts it.
+ * Owner batches: one item per draft, in draft-id order, with meta { author: "owner", draft, assertion }.
  */
-export async function memoryWrite(write: (m: MemoryStore) => MemoryEntry[],
+export async function memoryWrite(items: MemoryWriteItem[],
 	rec: { author: "claude-code" } | { author: "owner"; drafts: string[]; assertion: PasskeyApproval; content_hash: string }): Promise<MemoryEntry[]> {
-	memoryWritable();
+	await memoryWritable();
 	const m = MEM();
-	const written = memoryCall(() => {
-		const v = m.verifyFile();
-		if (!v.ok) throw new MemoryError(500, `memory file is broken: ${v.why}`);
-		return write(m);
-	});
-	if (!written.length) return written;
+	const lines = memoryCall(() => m.prepare(items));
+	if (!lines.length) return lines;
+	const ch = contentHash(lines.map((e) => entryContent(e)));
+	if (rec.author === "owner" && rec.content_hash !== ch) throw new VerbError(409, "the confirmed content hash does not match the entries to be written; nothing was written");
 	const input: MemoryAuditInput = rec.author === "owner"
-		? { ids: written.map((e) => e.id), entry_hashes: written.map((e) => e.hash), content_hash: rec.content_hash, author: "owner", drafts: rec.drafts, assertion: rec.assertion }
-		: { ids: written.map((e) => e.id), entry_hashes: written.map((e) => e.hash), content_hash: contentHash(written.map((e) => entryContent(e))), author: "claude-code" };
+		? { ids: lines.map((e) => e.id), entry_hashes: lines.map((e) => e.hash), content_hash: ch, author: "owner", drafts: rec.drafts, assertion: rec.assertion }
+		: { ids: lines.map((e) => e.id), entry_hashes: lines.map((e) => e.hash), content_hash: ch, author: "claude-code" };
+	try { buildMemoryRecord(input, ZERO_HASH, 0, new Date()); }
+	catch (e: any) { throw new VerbError(400, `the audit record for this write would not verify (${String(e?.message ?? e).slice(0, 160)}); nothing was written`); }
+	const before = m.verifyFile().count;
+	memoryCall(() => m.appendPrepared(lines));
 	try { audit!.recordMemory(input); }
 	catch (e: any) {
-		const ids = written.map((x) => x.id).join(", ");
+		const ids = lines.map((x) => x.id).join(", ");
 		const why = scrub(String(e?.message ?? e)).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").slice(0, 200);
-		console.error(`${new Date().toISOString()} memory: ${ids} written WITHOUT an audit record (${why})`);
-		await logmd(`Memory written without its audit record** (broker): ${ids} by ${rec.author}; the audit verify will flag ${written.length === 1 ? "it" : "them"} until the owner looks (${why}).`).catch(() => false);
-		throw new VerbError(500, `${ids} ${written.length === 1 ? "was" : "were"} written, but the audit record failed (${why}); the audit verify will flag ${written.length === 1 ? "it" : "them"}`);
+		let cut = "cut back";
+		try { m.truncateTo(before); } catch (c: any) { cut = `NOT cut back (${scrub(String(c?.message ?? c)).slice(0, 120)}; they are not served, and the next write or start cuts them)`; }
+		console.error(`${new Date().toISOString()} memory: the audit record for ${ids} failed (${why}); the entries were ${cut}`);
+		await logmd(`Memory write failed** (broker): the audit record for ${ids} by ${rec.author} could not be written (${why}); the entries were ${cut}.`).catch(() => false);
+		void Promise.resolve(pushSender().send(0, MEMORY_CUT_PUSH_TITLE, memoryCutPushText(lines.length))).catch(() => {});
+		throw new VerbError(500, `the audit record could not be written (${why}); nothing was kept`);
 	}
-	return written;
+	memoryServeCovered(); // the new entries are covered now: reads may serve them
+	return lines;
 }
 /** POST /v1/memory/drafts (agent token) and POST /v1/admin/memory/draft (admin token): one draft, 201 { id }. The source's
  *  `by` is decided HERE from the route, never by the body: triage on the agent's route, claude-code on the admin route. */
-function memoryDraftWrite(b: any, by: "triage" | "claude-code"): { id: string } {
-	memoryWritable();
+async function memoryDraftWrite(b: any, by: "triage" | "claude-code"): Promise<{ id: string }> {
+	await memoryWritable();
 	const m = MEM();
 	const src = b && typeof b === "object" && b.source && typeof b.source === "object" ? b.source : {};
 	const conversation = typeof src.conversation === "string" ? src.conversation : by === "claude-code" ? "claude-code" : src.conversation;
@@ -2363,9 +2416,10 @@ function memoryDraftWrite(b: any, by: "triage" | "claude-code"): { id: string } 
  *  MemoryContent & { target, reason? }; retract = { target, reason }. */
 async function memoryAdminWrite(verb: "add" | "supersede" | "retract", b: any): Promise<{ id: string }> {
 	if (!b || typeof b !== "object" || Array.isArray(b)) throw new VerbError(400, "the body must be a JSON object");
-	const [e] = await memoryWrite((m) => [verb === "add" ? m.append("entry", contentOf(b), { author: "claude-code" })
-		: verb === "supersede" ? m.append("supersede", contentOf(b), { author: "claude-code", target: b.target, ...(b.reason !== undefined ? { reason: b.reason } : {}) })
-		: m.append("retract", null, { author: "claude-code", target: b.target, reason: b.reason })], { author: "claude-code" });
+	const item: MemoryWriteItem = verb === "add" ? { kind: "entry", content: contentOf(b), meta: { author: "claude-code" } }
+		: verb === "supersede" ? { kind: "supersede", content: contentOf(b), meta: { author: "claude-code", target: b.target, ...(b.reason !== undefined ? { reason: b.reason } : {}) } }
+		: { kind: "retract", content: null, meta: { author: "claude-code", target: b.target, reason: b.reason } };
+	const [e] = await memoryWrite([item], { author: "claude-code" });
 	return { id: e.id };
 }
 /** Who may use an admin route, in this order (Review Focus 3): an Origin header 403 (a browser, whatever the token); no
@@ -2375,7 +2429,9 @@ export function adminAuth(req: IncomingMessage, agentToken: Buffer, admin: Buffe
 	if (req.headers.origin !== undefined) return { status: 403, error: "admin routes are refused to browsers (the request carried an Origin header)" };
 	const raw = String(req.headers.authorization ?? "");
 	if (!raw) return { status: 401, error: "missing bearer token" };
-	const got = Buffer.from(raw.replace(/^Bearer /, ""));
+	// Fix round 1: the `Bearer ` prefix is required (a bare token is refused, not accepted).
+	if (!raw.startsWith("Bearer ")) return { status: 401, error: "the Authorization header must be a Bearer token" };
+	const got = Buffer.from(raw.slice(7));
 	if (got.length === agentToken.length && timingSafeEqual(got, agentToken)) return { status: 403, error: "this token cannot use the admin routes (Mac-only admin token required)" };
 	if (!admin) return { status: 503, error: adminTokenNote };
 	if (got.length === admin.length && timingSafeEqual(got, admin)) return null;
@@ -2389,7 +2445,7 @@ async function adminHandle(req: IncomingMessage, res: ServerResponse, url: URL, 
 	if (!m) { send(res, 404, { error: `no admin verb ${url.pathname}` }); return 404; }
 	if (req.method !== "POST") { send(res, 405, { error: "admin verbs are POST only" }); return 405; }
 	const body = await readBody(req);
-	const out = m[1] === "draft" ? memoryDraftWrite(body, "claude-code") : await memoryAdminWrite(m[1] as "add" | "supersede" | "retract", body);
+	const out = m[1] === "draft" ? await memoryDraftWrite(body, "claude-code") : await memoryAdminWrite(m[1] as "add" | "supersede" | "retract", body);
 	send(res, 201, out);
 	return 201;
 }
@@ -2659,7 +2715,7 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			// Roadmap 3.2 stage 2: the console's approve and passkey routes are gone; say where approving moved (410).
 			if (GONE_ROUTES.some((re) => re.test(url!.pathname))) { status = 410; return send(res, 410, { error: CONSOLE_APPROVE_GONE }); }
 			// Roadmap 3.3: the agent's memory draft answers 201 (POST_ROUTES always answer 200).
-			if (req.method === "POST" && url.pathname === "/v1/memory/drafts") { const out = memoryDraftWrite(await readBody(req), "triage"); status = 201; return send(res, 201, out); }
+			if (req.method === "POST" && url.pathname === "/v1/memory/drafts") { const out = await memoryDraftWrite(await readBody(req), "triage"); status = 201; return send(res, 201, out); }
 			if (req.method === "POST") {
 				for (const [re, route] of POST_ROUTES) {
 					const m = url.pathname.match(re);
@@ -2866,12 +2922,67 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 		const v = await get("/v1/audit?verify=1");
 		let vj: any; try { vj = JSON.parse(v.text); } catch { vj = null; }
 		writeFileSync(entriesFile, original);
-		check("memory route: a torn entries.jsonl answers GET /v1/memory 500 with a clear text, refuses admin writes (500) and drafts (500); the broker still answers; the audit verify flags the file",
-			r.status === 500 && /incident memory cannot be read or written: memory file is broken/.test(String(JSON.parse(r.text)?.error)) && w.status === 500 && d.status === 500 && ping.status === 200
+		check("memory route: a torn entries.jsonl answers GET /v1/memory 500 with a clear text, refuses admin writes and drafts (503: the file cannot be read, fix round 1); the broker still answers; the audit verify flags the file",
+			r.status === 500 && /incident memory cannot be read or written: memory file is broken/.test(String(JSON.parse(r.text)?.error)) && w.status === 503 && /does not verify/.test(String(w.json?.error)) && d.status === 503 && ping.status === 200
 				&& vj?.verify?.ok === false && vj?.verify?.kind === "integrity" && /entries.jsonl/.test(String(vj?.verify?.why)),
 			`${r.status} ${r.text.slice(0, 160)} ${w.status} ${d.status} ${ping.status} ${JSON.stringify(vj?.verify).slice(0, 160)}`);
 		const back = await get("/v1/memory");
 		check("memory route: with the file restored the memory reads again", back.status === 200 && ids(back) === "m4", back.text.slice(0, 120));
+	}
+	// ---- fix round 1 (I2): a failed audit record cuts the entries back; an uncovered tail is cut at start; a bad hash is refused ----
+	{
+		const savedMem = memory, savedAudit = audit, savedPush = pushSenderOne;
+		const pushes: string[] = [];
+		pushSenderOne = { send: async (_p: number, title: string) => { pushes.push(title); return "sent"; }, flush: async () => {} } as any;
+		const d2 = join(dir, "state-fr1");
+		mkdirSync(join(d2, "audit"), { recursive: true }); mkdirSync(join(d2, "plans"), { recursive: true });
+		const k2 = generateKeyPairSync("ed25519").privateKey;
+		writeFileSync(join(d2, "audit", "key.pub"), publicPem(k2));
+		let failNext = false;
+		// The appendIo seam: a short write of the audit record (appendRecord cuts the chain back intact and throws).
+		const io = { write: (fd: number, b: Buffer) => { if (failNext) { failNext = false; return 0; } return writeSync(fd, b); } };
+		const a2 = createAudit({ file: join(d2, "audit", "chain.jsonl"), pubFile: join(d2, "audit", "key.pub"), key: k2, planDir: join(d2, "plans"),
+			scrub: (t: string) => scrub(t), logmd: async () => true, logText: () => "", warn: () => {}, memory: auditMemoryView, verifyCacheMs: 0, appendIo: io });
+		memory = memoryStoreAt(join(d2, "memory"), join(d2, "plans"));
+		const m2 = memory;
+		audit = a2; a2.start();
+		const ef2 = join(d2, "memory", "entries.jsonl");
+		const verify2 = () => (a2.view(1, { credentials: [], retiredError: null }) as any).verify;
+		try {
+			const r1 = await req("POST", "/v1/admin/memory/add", c(21), A);
+			const size1 = statSync(ef2).size;
+			failNext = true;
+			const r2 = await req("POST", "/v1/admin/memory/add", c(22), A);
+			const g = await get("/v1/memory");
+			check("fix round 1 (I2): an audit record that fails after the entry was appended cuts entries.jsonl back (same size), answers 500, pushes once with fixed text and serves nothing new",
+				r1.status === 201 && r1.json?.id === "m1" && r2.status === 500 && /nothing was kept/.test(String(r2.json?.error)) && statSync(ef2).size === size1 && m2.verifyFile().count === 1
+					&& ids(g) === "m1" && pushes.filter((t) => t === MEMORY_CUT_PUSH_TITLE).length === 1, `${r1.status} ${r2.status} ${r2.text.slice(0, 160)} ${statSync(ef2).size}/${size1} ${ids(g)} ${pushes.join("|")}`);
+			const r3 = await req("POST", "/v1/admin/memory/add", c(23), A);
+			const v3 = verify2();
+			check("fix round 1 (I2): the next write gets the next id (m2) and the audit verify stays intact (memory file checked)",
+				r3.status === 201 && r3.json?.id === "m2" && v3?.ok === true && v3?.memory_file === "checked" && v3?.counts?.claude_code === 2, `${r3.status} ${r3.text.slice(0, 80)} ${JSON.stringify(v3).slice(0, 200)}`);
+			// A crash between the two fsyncs: an entry on disk that no record covers. Reads never serve it; the start repair cuts it.
+			m2.append("entry", c(24) as any, { author: "claude-code" });
+			const g2 = await get("/v1/memory");
+			const vBad = verify2();
+			const pushesBefore = pushes.length;
+			const rep1 = await memoryRepair("selftest start");
+			const v4 = verify2();
+			check("fix round 1 (I2.3): an uncovered tail is never served, is flagged by the verify, is cut back by the start repair (one push), and the verify is intact again",
+				ids(g2) === "m1,m2" && vBad?.ok === false && /no audit memory record covers/.test(String(vBad?.why)) && rep1 === null && m2.verifyFile().count === 2
+					&& pushes.length === pushesBefore + 1 && pushes[pushes.length - 1] === MEMORY_CUT_PUSH_TITLE && v4?.ok === true, `${ids(g2)} ${rep1} ${m2.verifyFile().count} ${JSON.stringify(v4).slice(0, 160)}`);
+			// Owner batches: a content hash that is not the entries' own, or a record that would not build, is refused before any write.
+			const fake = { credential: "c", purpose: "p", nonce: "n", authenticatorData: "a", clientDataJSON: "j", signature: "s" };
+			const sizeB = statSync(ef2).size;
+			let e409 = 0, e400 = 0;
+			try { await memoryWrite([{ kind: "entry", content: c(25) as any, meta: { author: "owner", draft: "d1", assertion: fake } }], { author: "owner", drafts: ["d1"], assertion: { via: "passkey", origin: ORIGIN_BROKER, ...fake } as any, content_hash: "0".repeat(64) }); }
+			catch (e: any) { e409 = e?.status ?? -1; }
+			const good = contentHash([(m2.validate(c(25)) as any).content]);
+			try { await memoryWrite([{ kind: "entry", content: c(25) as any, meta: { author: "owner", draft: "d1", assertion: fake } }], { author: "owner", drafts: ["d1"], assertion: { via: "passkey", origin: ORIGIN_BROKER, ...fake } as any, content_hash: good }); }
+			catch (e: any) { e400 = e?.status ?? -1; }
+			check("fix round 1 (I2.1): an owner batch whose content hash is not the entries' own is refused (409), one whose record would not build (purpose) is refused (400); nothing is written either time",
+				e409 === 409 && e400 === 400 && statSync(ef2).size === sizeB && verify2()?.ok === true, `${e409} ${e400} ${statSync(ef2).size}/${sizeB}`);
+		} finally { memory = savedMem; audit = savedAudit; pushSenderOne = savedPush; }
 	}
 	// ---- controller ruling 4: the admin token's NAME is nowhere the container is built from, nor in the jobs' environment ----
 	{
@@ -4901,6 +5012,8 @@ if (process.argv.includes("--selftest")) {
 			scrub: (t: string) => scrub(t), logmd, logText: () => { try { return readFileSync(join(PROJECT, "LOG.md"), "utf8"); } catch { return ""; } },
 			referenced: (since: string) => activityPlanIds(STATE_DIR, since), memory: auditMemoryView });
 		audit.start();
+		// Roadmap 3.3 fix round 1 (I2.3): entries a crash left without their audit record are cut back now (LOG.md line, push).
+		{ const r = await memoryRepair("broker start"); if (r) console.error(`${new Date().toISOString()} memory: ${r}; memory writes are refused until it is fixed`); }
 		// Approval follow-up 2 (P1): the policy seal key from the same audit key. Without one, policy approvals are made and run
 		// unsealed (only those this start made: plans.ts sealRefusal); said once here, in LOG.md and the broker log.
 		if (key) { try { policySealKey = deriveSealKey(key); } catch (e: any) { policySealKey = null; console.error(`${new Date().toISOString()} policy seal: no seal key (${String(e?.message ?? e).slice(0, 80)})`); } }

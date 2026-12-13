@@ -287,25 +287,25 @@ export function buildMemoryRecord(e: MemoryAuditInput, prev: string, seq: number
 /** The entries file as the audit verifier reads it (the memory store's own reader, wired in broker.ts): every line in file order
  *  with its id, hash and content, or `why` when the file does not verify (a broken or torn file is an integrity failure). */
 export type MemoryFileView = { entries: { id: string; hash: string; content: MemoryContent }[]; why: string | null };
-/** The MemoryFileView of a memory store, read ONLY through the store's own reader (memory.ts verifyFile and history, which
- *  re-read and re-verify the file on every call): verifyFile says whether the whole file verifies and how many lines it holds;
- *  history(m<i>) gives each line's chain, from which every line (retracted chains included) is taken once, in id order.
- *  Quadratic in the number of lines, which stays small (a curated memory, dozens of entries); the verify is cached. */
-export function memoryFileViewOf(store: { verifyFile(): { ok: boolean; why?: string; count: number }; history(id: string): Record<string, any>[] }): MemoryFileView {
+/** The MemoryFileView of a memory store, read ONLY through the store's own reader: verifyFile says whether the whole file
+ *  verifies; allEntries gives every verified line in file order, IGNORING the store's read limit (serveUpTo), because the
+ *  verifier must see entries no audit record covers. */
+export function memoryFileViewOf(store: { verifyFile(): { ok: boolean; why?: string; count: number }; allEntries(): Record<string, any>[] }): MemoryFileView {
 	const v = store.verifyFile();
 	if (!v.ok) return { entries: [], why: v.why ?? "the memory file does not verify" };
-	const byId = new Map<string, { id: string; hash: string; content: MemoryContent }>();
-	for (let i = 1; i <= v.count; i++) {
-		if (byId.has(`m${i}`)) continue;
-		for (const e of store.history(`m${i}`)) byId.set(String(e.id), { id: String(e.id), hash: String(e.hash), content: entryContent(e) });
+	try {
+		return { entries: store.allEntries().map((e) => ({ id: String(e.id), hash: String(e.hash), content: entryContent(e) })), why: null };
+	} catch (e: any) { return { entries: [], why: oneLine(e?.message ?? e, 200) || "the memory file cannot be read" }; }
+}
+/** The highest entry number any memory record of `records` names (0 when none): every entry up to it is covered by the trail. */
+export function memoryCoveredOf(records: readonly AuditRecord[]): number {
+	let high = 0;
+	for (const r of records) {
+		if (r?.outcome !== "memory") continue;
+		const ids = (r.resolved as any)?.ids;
+		if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string" && MEMORY_ID_RE.test(id)) high = Math.max(high, idNumber(id));
 	}
-	const entries: MemoryFileView["entries"] = [];
-	for (let i = 1; i <= v.count; i++) {
-		const e = byId.get(`m${i}`);
-		if (!e) return { entries: [], why: `the store's reader did not return m${i}` };
-		entries.push(e);
-	}
-	return { entries, why: null };
+	return high;
 }
 
 /** SHA-256 hex of the canonical JSON of a record without hash and sig. */
@@ -773,6 +773,9 @@ export function createAudit(d: AuditDeps) {
 	const warn = d.warn ?? ((l: string) => console.error(`${new Date().toISOString()} audit: ${l}`));
 	let head: { seq: number; hash: string } | null = null;
 	let count = 0;
+	/** Roadmap 3.3 fix round 1: the highest memory entry number the chain's records cover (null: unknown, the chain is torn
+	 *  or unread). Kept by readState and append. */
+	let memCovered: number | null = null;
 	const covered = new Set<string>();
 	// Why nothing is appended (no key, a key that does not match key.pub, a damaged chain), or null while appending works.
 	let off: string | null = d.key ? null : (d.keyNote ?? "no audit key");
@@ -785,6 +788,8 @@ export function createAudit(d: AuditDeps) {
 	function readState() {
 		const c = readChain(d.file);
 		count = c.records.length;
+		// Roadmap 3.3 fix round 1 (I2): how far the trail covers the memory file (null while the chain has a torn line).
+		memCovered = c.torn ? null : memoryCoveredOf(c.records);
 		const last = c.records[c.records.length - 1];
 		head = last ? { seq: last.seq, hash: last.hash } : null;
 		covered.clear();
@@ -809,11 +814,14 @@ export function createAudit(d: AuditDeps) {
 			const msg = `an append failed (${oneLine(e?.message ?? e, 120)})`;
 			let intact = false;
 			try { const c = readChain(d.file); intact = !c.torn && c.records.length === count && (count === 0 || c.records[count - 1].hash === head?.hash); } catch { intact = false; }
-			if (intact) notes.push(`${msg}; the chain was cut back intact, and the plan is recorded by the late replay at the next start`);
+			// Fix round 1 of 3.3 (I2.4): a memory record is never replayed; its entries are cut back by the broker instead.
+			if (intact) notes.push(u.outcome === "memory" ? `${msg}; the chain was cut back intact, and the memory entries it was for were cut back from entries.jsonl`
+				: `${msg}; the chain was cut back intact, and the plan is recorded by the late replay at the next start`);
 			else { off = `${msg} and the chain is not intact after it: nothing more is appended until the owner repairs it`; warn(off); }
 			throw e;
 		}
 		head = { seq: s.seq, hash: s.hash }; count++;
+		if (s.outcome === "memory") memCovered = Math.max(memCovered ?? 0, memoryCoveredOf([s]));
 		if (typeof s.plan === "string") covered.add(s.plan);
 		// The first append after a start writes the day's anchor if none was written today.
 		if (!anchoredSinceStart && lastAnchorDay !== localDay(now())) anchor("first record since the broker started");
@@ -963,6 +971,12 @@ export function createAudit(d: AuditDeps) {
 		append(buildMemoryRecord(e, head?.hash ?? ZERO_HASH, head ? head.seq + 1 : 0, now()));
 		return { seq: head!.seq, hash: head!.hash };
 	}
-	return { start, onPlanFinal, tick, view, covers, memoryBlocked, recordMemory, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
+	/** Roadmap 3.3 fix round 1 (I2.3): the highest memory entry number the trail covers; null when the chain cannot be read
+	 *  (the broker then serves no memory entry and refuses memory writes). */
+	const memoryCovered = (): number | null => {
+		if (!started) { try { readState(); } catch { return null; } }
+		return memCovered;
+	};
+	return { start, onPlanFinal, tick, view, covers, memoryBlocked, recordMemory, memoryCovered, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
 }
 export type Audit = ReturnType<typeof createAudit>;

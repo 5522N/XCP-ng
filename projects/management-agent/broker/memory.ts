@@ -32,7 +32,7 @@
 // import-safe for the agent-side tools and self-tests). The append mirrors audit.ts appendRecord: one write, fsync, and a
 // failed or short write is cut back to the size before it.
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson } from "./canonical.ts";
 
@@ -51,6 +51,8 @@ export type DraftStatus = "open" | "confirmed" | "dismissed" | "expired";
 export type MemoryDraft = MemoryContent & {
 	id: string; kind: MemoryKind; target?: string; reason?: string; at: string; expires: string; source: DraftSource; status: DraftStatus;
 };
+/** Who writes an entry and how it was confirmed (append / prepare). */
+export type MemoryMeta = { author: MemoryAuthor; target?: string; reason?: string; draft?: string; assertion?: object };
 export type MemoryAlert = { duty: string; text: string; fingerprint: string; subject?: string };
 export type MemoryDeps = { now(): Date; scrub(t: string): string; planExists(id: string): boolean };
 export type Validated = { ok: true; content: MemoryContent } | { ok: false; why: string };
@@ -357,11 +359,12 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		return [...head.values()].filter((e): e is MemoryEntry => !!e).sort((a, b) => idNum(a.id) - idNum(b.id));
 	};
 
-	/** Append one entry. kind entry needs content; supersede needs content and a target that is a CURRENT entry; retract needs
-	 *  a current target and a reason, and repeats the target's content. An owner entry carries the draft id and the passkey
-	 *  assertion it was confirmed with; a Claude Code entry carries neither. Throws a MemoryError on bad input or a broken
-	 *  file (nothing is written then). */
-	const append = (kind: MemoryKind, content: MemoryContent | null, meta: { author: MemoryAuthor; target?: string; reason?: string; draft?: string; assertion?: object }): MemoryEntry => {
+	/** Build (never write) the line that appending one entry after `entries` would write. kind entry needs content; supersede
+	 *  needs content and a target that is a CURRENT entry; retract needs a current target and a reason, and repeats the target's
+	 *  content. An owner entry carries the draft id and the passkey assertion it was confirmed with; a Claude Code entry carries
+	 *  neither. Throws a MemoryError on bad input. Task 2 fix round 1 (I2): split out of append() so the broker can build and
+	 *  check a write's audit record BEFORE anything is written (prepare / appendPrepared). */
+	const build = (entries: MemoryEntry[], kind: MemoryKind, content: MemoryContent | null, meta: MemoryMeta): MemoryEntry => {
 		if (kind !== "entry" && kind !== "supersede" && kind !== "retract") throw new MemoryError(400, "kind must be entry, supersede or retract");
 		if (meta?.author !== "owner" && meta?.author !== "claude-code") throw new MemoryError(400, "author must be owner or claude-code");
 		if (meta.author === "owner") {
@@ -370,7 +373,6 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			if (aw) throw new MemoryError(400, `an owner entry needs the passkey assertion it was confirmed with: ${aw}`);
 		}
 		if (meta.author === "claude-code" && (meta.assertion !== undefined || meta.draft !== undefined)) throw new MemoryError(400, "a Claude Code entry carries no draft or assertion");
-		const entries = entriesOrThrow();
 		const current = currentOf(entries);
 		let body: MemoryContent;
 		let target: string | undefined, reason: string | undefined;
@@ -399,17 +401,89 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			...(meta.assertion !== undefined ? { assertion: JSON.parse(JSON.stringify(meta.assertion)) } : {}),
 			prev,
 		};
-		const full: MemoryEntry = { ...e, hash: entryHash(e) };
-		ensureDir(dir);
-		appendLine(entriesFile, full, io);
-		return full;
+		return { ...e, hash: entryHash(e) };
 	};
 
-	const current = (): MemoryEntry[] => currentOf(entriesOrThrow());
+	/** The lines a batch of appends WOULD write, in order, each built on the ones before it (a later item may supersede an
+	 *  earlier one). Nothing is written. Throws a MemoryError (400/404/409 bad input; 500 a broken file). */
+	const prepare = (items: { kind: MemoryKind; content: MemoryContent | null; meta: MemoryMeta }[]): MemoryEntry[] => {
+		let es = entriesOrThrow();
+		const out: MemoryEntry[] = [];
+		for (const it of items) { const e = build(es, it.kind, it.content, it.meta); es = [...es, e]; out.push(e); }
+		return out;
+	};
+	/** The entries file's size in bytes (0 when it does not exist yet). */
+	const entriesSize = (): number => { try { return statSync(entriesFile).size; } catch { return 0; } };
+	/** Write lines made by prepare(): refused (409, nothing written) unless they still follow the file's last line exactly
+	 *  (ids, prev links, hashes). Lines are written one by one; if any write fails, the file is cut back to its size before
+	 *  this call and the error is thrown. Returns that size (the caller may cut back to it again: truncateTo). */
+	const appendPrepared = (lines: MemoryEntry[]): { before: number } => {
+		const es = entriesOrThrow();
+		let prev = es.length ? es[es.length - 1].hash : ZERO_HASH;
+		for (let i = 0; i < lines.length; i++) {
+			const l = lines[i];
+			if (l.id !== `m${es.length + 1 + i}` || l.prev !== prev || entryHash(l) !== l.hash) throw new MemoryError(409, "the memory changed since the write was prepared; nothing was written");
+			prev = l.hash;
+		}
+		ensureDir(dir);
+		const before = entriesSize();
+		try { for (const l of lines) appendLine(entriesFile, l, io); }
+		catch (e) { truncateBytes(before); throw e; }
+		return { before };
+	};
+	/** Append one entry (prepare + appendPrepared). Throws a MemoryError on bad input or a broken file (nothing written then). */
+	const append = (kind: MemoryKind, content: MemoryContent | null, meta: MemoryMeta): MemoryEntry => {
+		const [e] = prepare([{ kind, content, meta }]);
+		appendPrepared([e]);
+		return e;
+	};
+	/** Cut the entries file back to `size` bytes (never grows it), fsync'd, mode 600 kept. */
+	const truncateBytes = (size: number): void => {
+		const fd = openSync(entriesFile, "r+");
+		try { if (fstatSync(fd).size > size) { ftruncateSync(fd, size); fsyncSync(fd); } } finally { closeSync(fd); }
+		chmodSync(entriesFile, 0o600);
+	};
+	/**
+	 * Task 2 fix round 1 (I2): keep only the first `count` entry lines of entries.jsonl (the entries an audit memory record
+	 * covers) and cut off the rest, fsync'd, by the same rule as audit.ts appendRecord for the chain. Used for (a) a write whose
+	 * audit record failed after its entries were appended and (b) at broker start or before a write, entries a crash left
+	 * between the two fsyncs. The cut lines were never acknowledged to their caller and the audit chain never held them, so
+	 * cutting them loses no proof. Throws a MemoryError 500 when the file does not hold at least `count` good lines, or the
+	 * result does not verify. Returns how many lines were cut.
+	 */
+	const truncateTo = (count: number): number => {
+		if (!Number.isSafeInteger(count) || count < 0) throw new MemoryError(400, "count must be a whole number");
+		if (!existsSync(entriesFile)) { if (count === 0) return 0; throw new MemoryError(500, "memory file is broken: entries.jsonl does not exist"); }
+		const buf = readFileSync(entriesFile);
+		let pos = 0, n = 0;
+		while (n < count) {
+			const nl = buf.indexOf(0x0a, pos);
+			if (nl < 0) throw new MemoryError(500, `memory file is broken: it holds fewer than ${count} whole lines`);
+			pos = nl + 1; n++;
+		}
+		let total = 0;
+		for (let i = pos; i < buf.length; i++) if (buf[i] === 0x0a) total++;
+		if (pos < buf.length && buf[buf.length - 1] !== 0x0a) total++;
+		if (pos === buf.length) return 0;
+		truncateBytes(pos);
+		const v = load();
+		if (v.why || v.entries.length !== count) throw new MemoryError(500, `memory file is broken after the cut: ${v.why ?? `${v.entries.length} entries`}`);
+		return total;
+	};
+	/** Task 2 fix round 1 (I2): the reads (current, history, matching, search, and a draft's target) see only the first `n`
+	 *  entries, those an audit memory record covers; null lifts the limit. Writes always build on the whole file. */
+	let readLimit: number | null = null;
+	const serveUpTo = (n: number | null): void => { readLimit = n === null ? null : Math.max(0, Math.floor(n)); };
+	/** The verified entries as reads see them (limited by serveUpTo). */
+	const readEntries = (): MemoryEntry[] => { const es = entriesOrThrow(); return readLimit === null ? es : es.slice(0, readLimit); };
+	/** Every verified line of the file, ignoring serveUpTo (the audit verifier's reader: it must see uncovered lines). */
+	const allEntries = (): MemoryEntry[] => entriesOrThrow();
+
+	const current = (): MemoryEntry[] => currentOf(readEntries());
 
 	/** Every line of the chain that `id` belongs to (any member id), oldest first; empty for an unknown id. */
 	const history = (id: string): MemoryEntry[] => {
-		const entries = entriesOrThrow();
+		const entries = readEntries();
 		const rootOf = new Map<string, string>();
 		for (const e of entries) rootOf.set(e.id, e.kind === "entry" ? e.id : rootOf.get(e.target!)!);
 		const root = rootOf.get(id);
@@ -569,5 +643,5 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		return d;
 	};
 
-	return { validate, append, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
+	return { validate, append, prepare, appendPrepared, truncateTo, entriesSize, serveUpTo, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
 }

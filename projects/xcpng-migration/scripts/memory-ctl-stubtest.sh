@@ -44,7 +44,10 @@ print -rn -- $read_tok | put BROKER_TOKEN || { echo "cannot store the stub read 
 cat > $work/stub.mjs <<'STUBEOF'
 import { createServer } from "node:http";
 import { appendFileSync, writeFileSync } from "node:fs";
-const [log, portFile, admin, read] = process.argv.slice(2);
+import { readFileSync } from "node:fs";
+// The stub tokens come from a mode-600 file, never argv (fix round 1, I1: argv is in every process listing).
+const [log, portFile, tokFile] = process.argv.slice(2);
+const [admin, read] = readFileSync(tokFile, "utf8").split("\n");
 const entry = { id: "m7", kind: "entry", author: "claude-code", at: "2026-12-13T10:00:00.000Z", match: { duty: "health", pattern: "disk nearly full" },
   title: "Stub lesson\u001b[2J with an escape", cause: "Stub cause.", fix: "Stub fix.", plans: [], refs: ["2026-12-13 10:00"] };
 const server = createServer((req, res) => {
@@ -73,7 +76,8 @@ server.listen(0, "127.0.0.1", () => writeFileSync(portFile, String(server.addres
 STUBEOF
 log=$work/requests.jsonl
 : > $log
-node $work/stub.mjs $log $work/port $admin_tok $read_tok &
+( umask 077; print -r -- "$admin_tok"$'\n'"$read_tok" > $work/tokens )
+node $work/stub.mjs $log $work/port $work/tokens &
 stub_pid=$!
 for i in {1..50}; do [[ -s $work/port ]] && break; sleep 0.1; done
 [[ -s $work/port ]] || { echo "the stub broker did not start"; exit 1; }
@@ -81,6 +85,8 @@ export BROKER_URL=http://127.0.0.1:$(<$work/port)
 [[ $BROKER_URL != *:8471 && $BROKER_URL != *:8470 ]] || { echo "REFUSED: the stub took a live port"; exit 1; }
 
 pass=0 fail=0
+# memory-ctl scratch folders that existed before this run (sorted, one per line).
+scratch_before=$(command ls -A ${TMPDIR:-/tmp} 2>/dev/null | grep '^memory-ctl\.' | sort)
 ok()  { pass=$((pass+1)); print "PASS  $1"; return 0; }
 bad() { fail=$((fail+1)); print "FAIL  $1"; [[ -n ${2:-} ]] && print -r -- "      $2"; return 0; }
 out="" rc=0
@@ -105,8 +111,15 @@ BROKER_URL=http://192.0.2.10:8471 run zsh $script add $good
 # ===== add: ADDED m7; the token only through -K - (never in a process's arguments or environment) =====
 zsh $script add $good > $work/add.out 2>&1 &
 add_pid=$!
-sleep 0.8
-procs=$(ps -axww -o command 2>/dev/null; ps -E -axww -o command 2>/dev/null)
+# Poll (at most 5 s) until the add's curl is running (the stub holds its answer 1.5 s), then capture every process's
+# arguments and environment while it runs.
+procs=""
+for i in {1..50}; do
+  if ps -axww -o command 2>/dev/null | grep -q "curl -s.*/v1/admin/memory/add"; then
+    procs=$(ps -axww -o command 2>/dev/null; ps -E -axww -o command 2>/dev/null); break
+  fi
+  sleep 0.1
+done
 wait $add_pid; rc=$?
 out=$(<$work/add.out)
 [[ $rc == 0 && $out == "ADDED m7" ]] && ok "add prints ADDED m7 (exit 0)" || bad "add" "rc=$rc out=${out[1,200]}"
@@ -163,7 +176,12 @@ run zsh $script add $good
 grep -v '^[[:space:]]*#' $script | grep -q -- 'find-generic-password.*-w' && bad "the script runs a value-printing Keychain read" || ok "no value-printing Keychain read in the script (secrets.sh only)"
 grep -Eq 'curl [^|]*-K -' $script && ! grep -v '^[[:space:]]*#' $script | grep -Eq 'curl [^|]*(Bearer|-H .Authorization)' && ok "curl gets the token from -K - only (no Authorization on its command line)" || bad "curl takes the token another way"
 grep -q 'typeset +x' $script && ok "a loaded token is taken out of the environment (typeset +x)" || bad "the token stays exported"
-[[ -z $(command ls -A ${TMPDIR:-/tmp} 2>/dev/null | grep '^memory-ctl\.') ]] && ok "no scratch folder is left behind" || bad "scratch folders left" "$(command ls -A ${TMPDIR:-/tmp} | grep '^memory-ctl\.')"
+# Only folders this run created count (fix round 1: an earlier aborted run's leftovers are not this run's fault).
+left=$(comm -13 <(print -r -- $scratch_before) <(command ls -A ${TMPDIR:-/tmp} 2>/dev/null | grep '^memory-ctl\.' | sort))
+[[ -z $left ]] && ok "no scratch folder of this run is left behind" || bad "scratch folders left" "$left"
+# Fix round 1 (I3): the script under test holds no raw zero-width, bidi-override, isolate or BOM character (Trojan Source).
+/usr/bin/python3 -I -c 'import sys; d = open(sys.argv[1], encoding="utf-8").read(); sys.exit(1 if any(0x200b <= ord(c) <= 0x200f or 0x202a <= ord(c) <= 0x202e or 0x2066 <= ord(c) <= 0x2069 or ord(c) == 0xfeff for c in d) else 0)' $script \
+  && ok "memory-ctl.sh holds no raw invisible or bidi characters" || bad "memory-ctl.sh holds raw invisible or bidi characters"
 
 print "memory-ctl-stubtest: $pass passed, $fail failed"
 (( fail == 0 ))

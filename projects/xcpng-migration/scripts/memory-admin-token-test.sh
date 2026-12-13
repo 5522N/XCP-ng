@@ -91,7 +91,8 @@ run zsh $script check
 # A stub `security` that always fails stands in for a store that fails, so this case touches no keychain at all (an earlier
 # version pointed VMH_KEYCHAIN at a missing file). `have` afterwards uses the real one on the scratch keychain.
 security delete-generic-password -s $VMH_SERVICE -a BROKER_ADMIN_TOKEN $VMH_KEYCHAIN >/dev/null 2>&1
-mkdir -p $work/failbin && print -r -- $'#!/bin/sh\nexit 1' > $work/failbin/security && chmod 755 $work/failbin/security
+# The stub answers "not found" (44) to the existence read, so `create` goes on to the store, which then fails (1).
+mkdir -p $work/failbin && print -r -- $'#!/bin/sh\ncase "$1" in find-generic-password) exit 44 ;; esac\nexit 1' > $work/failbin/security && chmod 755 $work/failbin/security
 PATH=$work/failbin:$PATH run zsh $script create
 [[ $rc == 1 && $out == FAILED:* ]] && ! have && ok "a store that fails keeps nothing (no item)" || bad "failed store" "rc=$rc out=${out[1,300]}"
 

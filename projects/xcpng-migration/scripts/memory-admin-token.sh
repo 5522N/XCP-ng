@@ -23,17 +23,30 @@ here=${0:A:h}
 source $here/secrets.sh
 item=BROKER_ADMIN_TOKEN
 
-# Does the Keychain hold the item? (find-generic-password WITHOUT -w prints only attributes; they go to /dev/null.)
-have_item() { security find-generic-password -s $VMH_SERVICE -a ${1:-$item} $VMH_KEYCHAIN >/dev/null 2>&1; }
+# item_state [NAME]: "present", "absent" or "unknown" (find-generic-password WITHOUT -w prints only attributes; they go to
+# /dev/null). Fix round 1: only exit 44 (errSecItemNotFound) means absent; any other failure (a locked keychain, a securityd
+# timeout) is "unknown", so `create` refuses instead of falling through to an update of, or a rollback delete of, an item
+# that may exist.
+item_state() {
+  security find-generic-password -s $VMH_SERVICE -a ${1:-$item} $VMH_KEYCHAIN >/dev/null 2>&1
+  case $? in 0) print present ;; 44) print absent ;; *) print unknown ;; esac
+}
+have_item() { [[ $(item_state ${1:-}) == present ]]; }
 
 do_check() {
-  have_item || { print -r -- "CHECK FAILED: $item is not in the Keychain"; return 1; }
+  case $(item_state) in
+    present) ;;
+    absent) print -r -- "CHECK FAILED: $item is not in the Keychain"; return 1 ;;
+    *) print -r -- "CHECK FAILED: the Keychain could not be read"; return 1 ;;
+  esac
   local n bad
   # Length and character set, each through a pipe (the value never lands in a variable of this script).
   n=$(secret_get $item | wc -c | tr -d ' ')
   bad=$(secret_get $item | LC_ALL=C tr -d 'A-Za-z0-9' | wc -c | tr -d ' ')
   [[ $n == 40 && $bad == 0 ]] || { print -r -- "CHECK FAILED: $item is not 40 letters and digits (make a new one: delete the item with the owner's OK, then create)"; return 1; }
-  if have_item BROKER_TOKEN; then
+  local bt=$(item_state BROKER_TOKEN)
+  [[ $bt != unknown ]] || { print -r -- "CHECK FAILED: the Keychain could not be read to compare with BROKER_TOKEN"; return 1; }
+  if [[ $bt == present ]]; then
     # The two values compared by their SHA-256 (fingerprints only, in memory).
     [[ $(secret_get $item | shasum -a 256) != $(secret_get BROKER_TOKEN | shasum -a 256) ]] || { print -r -- "CHECK FAILED: $item equals BROKER_TOKEN, which the container also holds"; return 1; }
   fi
@@ -42,7 +55,11 @@ do_check() {
 
 case ${1:-} in
   create)
-    if have_item; then print -r -- "REFUSED: $item already exists in the Keychain; nothing was changed"; exit 1; fi
+    case $(item_state) in
+      present) print -r -- "REFUSED: $item already exists in the Keychain; nothing was changed"; exit 1 ;;
+      absent) ;;
+      *) print -r -- "FAILED: the Keychain could not be read to see whether $item exists; nothing was changed"; exit 1 ;;
+    esac
     # secret_new is `tr < /dev/urandom | head -c 40`: tr always dies of SIGPIPE, so it runs with pipefail off (its status is
     # head's); this script's pipefail still covers secret_put.
     if ! ( setopt no_pipefail; secret_new ) | secret_put $item 2>/dev/null; then

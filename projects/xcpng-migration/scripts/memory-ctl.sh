@@ -86,7 +86,7 @@ say("OK");
 answer_js='
 const fs = await import("node:fs");
 const [verb, file, http, target] = process.argv.slice(1);
-const flat = (t, n) => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029​-‏‪-‮⁦-⁩﻿]+/g, " ").slice(0, n);
+const flat = (t, n) => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, " ").slice(0, n);
 let j = null; try { j = JSON.parse(fs.readFileSync(file, "utf8")); } catch { j = null; }
 if (http !== "201" || !j || typeof j.id !== "string" || !/^[md][1-9][0-9]*$/.test(j.id)) {
   console.log(`REFUSED: HTTP ${flat(http, 3)}: ${flat(j?.error ?? "no readable answer", 300)}`); process.exit(1);
@@ -99,7 +99,7 @@ console.log(verb === "add" ? `ADDED ${id}` : verb === "supersede" ? `SUPERSEDED 
 read_js='
 const fs = await import("node:fs");
 const [mode, file, http] = process.argv.slice(1);
-const flat = (t, n) => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029​-‏‪-‮⁦-⁩﻿]+/g, " ").replace(/ {2,}/g, " ").trim().slice(0, n);
+const flat = (t, n) => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, " ").replace(/ {2,}/g, " ").trim().slice(0, n);
 let j = null; try { j = JSON.parse(fs.readFileSync(file, "utf8")); } catch { j = null; }
 if (http !== "200" || !j) { console.log(`FAILED: HTTP ${flat(http, 3)}: ${flat(j?.error ?? "no readable answer", 300)}`); process.exit(1); }
 const head = (e) => `${flat(e.id, 12)}  ${flat(e.kind, 9).padEnd(9)} ${flat(e.author, 11).padEnd(11)} ${flat(e.at, 10)}  ${flat(e.title, 100)}`;
