@@ -4,7 +4,7 @@
 // scores each answer.
 //
 // Usage: node agent/eval/run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir>
-//                               [--only id,id] [--resume] [--max N]
+//                               [--only id,id] [--resume] [--max N] [--memory <entries.jsonl copy>]
 //   (normally through run.sh, which loads SITE_*, model.conf's settings and the two tokens into this process's
 //   environment only, and always adds the tracked seed cases and their labels)
 //   --cases and --labels may be given more than once: the folders' cases are merged (a case id found twice is an error,
@@ -39,6 +39,14 @@
 // `complete` over the whole loaded case set, caseSet and labelSet (12 hex digits each, over the sorted ids with their
 // case or label hashes) and the settings: the gate compares two runs only when all three match.
 //
+// --memory <copy of the broker's memory/entries.jsonl> (roadmap 3.3, Task 6): each case runs TWICE, once with its context
+// block's CONFIRMED MEMORY section reading "none matching" (variant "without") and once with the entries that were current at
+// the case's recorded time (its newest alert) and match its alerts (variant "with"; memory-asof.ts). A case whose two prompts
+// come out identical (nothing matched, or an owner case) runs once and counts in both. Lines go to <base>.memory.jsonl and the
+// summary to <base>.memory-summary.json (its own name, so the gate, which reads *.summary.json, never mistakes it for the
+// ordinary baseline) with `with_memory` and `without_memory` pass counts; a line is current only for the same memory copy
+// (memoryHash). The copy is verified (hash chain) first: a broken one stops the run (exit 65). Never the live file.
+//
 // Never competes with the owner: before each case it asks the agent's GET /api/status and waits in 30 s steps while
 // `busy` is true; while a case runs it asks again every 5 s, and when the agent becomes busy (an owner question or a
 // triage arrived) the case is aborted at once (a line with `aborted: "busy"`, never scored or counted; the run ends
@@ -67,10 +75,12 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { defaultLabel, loadCases, loadLabels, type Case, type Label } from "./cases.ts";
 import { score, type Score } from "./score.ts";
+import { loadMemoryCopy, memoryHashOf } from "./memory-asof.ts";
+import { MEMORY_NONE } from "../src/memory-view.ts";
 // The file-name rule and the settings key are the gate's own (gate.ts runs its command line only when started
 // directly: importing it has no side effects).
 import { modelFileKey, settingsKey, type RunSettings } from "./gate.ts";
-import { promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type ToolDef } from "./replay.ts";
+import { memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type ToolDef } from "./replay.ts";
 import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
@@ -136,7 +146,7 @@ export function vmNamesOf(c: Case): string[] {
 	return [...out];
 }
 
-type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number };
+type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number; memory?: string };
 function parseArgs(argv: string[]): Args {
 	const a: any = { resume: false, cases: [], labels: [] };
 	for (let i = 0; i < argv.length; i++) {
@@ -148,6 +158,7 @@ function parseArgs(argv: string[]): Args {
 		else if (k === "--out") a.out = next();
 		else if (k === "--only") a.only = new Set(next().split(",").map((s) => s.trim()).filter(Boolean));
 		else if (k === "--resume") a.resume = true;
+		else if (k === "--memory") a.memory = next();
 		else if (k === "--max") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max needs a whole number of 1 or more"); a.max = n; }
 		else throw new Error(`unknown argument ${k}`);
 	}
@@ -206,11 +217,11 @@ function readResults(file: string): any[] {
 /** What makes a result line count today: the ONE predicate both --resume and the summary use, so the two never drift.
  *  A line counts when it was scored (no `aborted`, a boolean `pass`) for this model and prompt version, against the
  *  case and label as they are now, under the settings of this run. */
-type Today = { model: string; pv: string; caseHashes: Map<string, string>; labelHashes: Map<string, string>; settings: string; scorer: string };
+type Today = { model: string; pv: string; caseHashes: Map<string, string>; labelHashes: Map<string, string>; settings: string; scorer: string; memoryHash?: string };
 function isCurrent(l: any, t: Today): boolean {
 	return !!l && typeof l.id === "string" && l.model === t.model && l.promptVersion === t.pv && l.aborted === undefined
 		&& typeof l.pass === "boolean" && l.caseHash === t.caseHashes.get(l.id) && l.labelHash === t.labelHashes.get(l.id)
-		&& settingsKey(l.settings) === t.settings && l.scorer === t.scorer;
+		&& settingsKey(l.settings) === t.settings && l.scorer === t.scorer && l.memoryHash === t.memoryHash;
 }
 
 /** The busy wait gave up: the agent stayed busy longer than the limit (a submission stuck in `placed` would otherwise
@@ -367,6 +378,13 @@ async function main(): Promise<number> {
 	let labels: Map<string, Label>, all: Case[];
 	try { labels = loadLabelSet(a.labels); all = loadCaseSet(a.cases); }
 	catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	// --memory: the entries copy, verified (a torn, edited or missing file stops the run before anything is touched).
+	let memEntries: ReturnType<typeof loadMemoryCopy> = [];
+	let memoryHash: string | undefined;
+	if (a.memory !== undefined) {
+		try { memEntries = loadMemoryCopy(a.memory); memoryHash = memoryHashOf(a.memory); }
+		catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	}
 	if (!all.length) { say(`eval: no cases in ${a.cases.join(", ")}`); return 65; }
 	const selected = a.only ? all.filter((c) => a.only!.has(c.id)) : all;
 	if (!selected.length) { say("eval: --only names no case in the cases folders"); return 65; }
@@ -376,22 +394,40 @@ async function main(): Promise<number> {
 	const pv = promptVersion();
 	const labelOf = (c: Case): Label => labels.get(c.id) ?? defaultLabel(c);
 	const today: Today = {
-		model: a.model, pv, settings: settingsKey(settings), scorer: SCORER_VERSION,
+		model: a.model, pv, settings: settingsKey(settings), scorer: SCORER_VERSION, memoryHash,
 		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
 		labelHashes: new Map(all.map((c) => [c.id, labelHash(labelOf(c))])),
 	};
 	fs.mkdirSync(a.out, { recursive: true, mode: 0o700 });
 	fs.chmodSync(a.out, 0o700);
 	const base = path.join(a.out, `${modelFileKey(a.model)}__${pv}`);
-	const resFile = `${base}.jsonl`, sumFile = `${base}.summary.json`;
+	// A memory run keeps its own files (see the header): the ordinary baseline's results and summary are never touched.
+	const resFile = a.memory !== undefined ? `${base}.memory.jsonl` : `${base}.jsonl`;
+	const sumFile = a.memory !== undefined ? `${base}.memory-summary.json` : `${base}.summary.json`;
 	fs.rmSync(sumFile, { force: true });
+	// A unit is one model run: a case (ordinary run), or one variant of a case (memory run). A memory case whose two prompts are
+	// identical is ONE unit with both variants (run once, written twice).
+	type Variant = "with" | "without";
+	type Unit = { c: Case; p: ReturnType<typeof promptFor>; variants: (Variant | undefined)[]; entries: number };
+	const unitsOf = (c: Case): Unit[] => {
+		if (a.memory === undefined) return [{ c, p: promptFor(c), variants: [undefined], entries: 0 }];
+		const lines = memoryLinesOfCase(c, memEntries);
+		const withP = promptFor(c, lines), withoutP = promptFor(c, [MEMORY_NONE]);
+		const entries = lines.filter((l) => l !== MEMORY_NONE && /^m\d+ /.test(l)).length;
+		return withP.text === withoutP.text
+			? [{ c, p: withoutP, variants: ["without", "with"], entries }]
+			: [{ c, p: withoutP, variants: ["without"], entries: 0 }, { c, p: withP, variants: ["with"], entries }];
+	};
+	const lineKey = (id: string, v: Variant | undefined) => (v ? `${id}#${v}` : id);
 	let cases: Case[];
 	let done = 0;
 	if (a.resume) {
-		// Skip only cases with a CURRENT line (same case, label and settings); stale ones run again.
-		const doneIds = new Set(readResults(resFile).filter((l) => isCurrent(l, today)).map((l) => l.id));
-		done = selected.filter((c) => doneIds.has(c.id)).length;
-		cases = selected.filter((c) => !doneIds.has(c.id));
+		// Skip only cases with a CURRENT line (same case, label and settings); stale ones run again. A memory case counts as done
+		// only when both of its variants have one.
+		const doneIds = new Set(readResults(resFile).filter((l) => isCurrent(l, today)).map((l) => lineKey(l.id, l.variant)));
+		const isDone = (c: Case) => unitsOf(c).every((u) => u.variants.every((v) => doneIds.has(lineKey(c.id, v))));
+		done = selected.filter(isDone).length;
+		cases = selected.filter((c) => !isDone(c));
 		if (a.max) cases = cases.slice(0, a.max);
 	} else {
 		// A fresh run of the cases about to run (after --only and --max): drop their lines for this model and prompt
@@ -420,38 +456,72 @@ async function main(): Promise<number> {
 
 	let infra = 0, aborted = 0;
 	const w: Watch = { agentUrl, token: apiToken, pollMs };
-	for (const c of cases) {
+	for (const u of cases.flatMap(unitsOf)) {
+		const c = u.c;
+		// (A resumed memory case runs both of its variants again unless both lines are current: see isDone above.)
 		try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
 		catch (e: any) { say(`eval: ${e.message}; no summary written`); return e instanceof BusyTooLong ? 5 : 3; }
 		const t0 = Date.now();
-		const p = promptFor(c);
+		const p = u.p;
 		const r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w);
 		const label = labelOf(c);
+		const tag = u.variants.map((v) => v ?? "").filter(Boolean).join("+");
 		const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, at: new Date().toISOString(), ms: Date.now() - t0,
 			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how, ...(p.context ? { context: p.context } : {}) };
-		if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}: not scored, model run failed: ${r.outcome.why}`); continue; }
+		// Memory runs: each line names its variant, the memory copy it was scored with, how many entries it was served, and
+		// whether the run was shared by both variants (identical prompts).
+		const memoryStamp = (v: Variant) => ({ variant: v, memoryHash, memoryEntries: v === "with" ? u.entries : 0, ...(u.variants.length > 1 ? { sharedRun: true } : {}) });
+		if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: not scored, model run failed: ${r.outcome.why}`); continue; }
 		if (r.outcome.kind === "aborted") {
 			// Left unscored: the line says why, never counts (isCurrent), and --resume runs the case again.
 			aborted += 1;
-			write600(resFile, JSON.stringify({ ...stamp, aborted: r.outcome.why }) + "\n", true);
-			say(`eval: ${c.id}: aborted, ${r.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+			for (const v of u.variants) write600(resFile, JSON.stringify({ ...stamp, ...(v ? memoryStamp(v) : {}), aborted: r.outcome.why }) + "\n", true);
+			say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: aborted, ${r.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
 			continue;
 		}
 		const answer = r.outcome.kind === "answer" ? r.outcome.answer : "";
 		// The model was shown the instructions too: what it quotes from them (the XO address) is grounded.
 		const s: Score = score(c, label, answer, [INSTRUCTIONS, ...r.seen], r.stats.calls, r.stats.unmatched, vmNames);
-		const line = { ...stamp, answer: answer.slice(0, ANSWER_LIMIT), ...s, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
-		write600(resFile, JSON.stringify(line) + "\n", true);
-		say(`eval: ${c.id}: ${s.pass ? "pass" : "FAIL"} (${s.verdictGot}, ${s.calls} calls, ${s.unmatched} unmatched, ${s.ungrounded.length} ungrounded${r.outcome.kind === "behaviour" ? `; ${r.outcome.note}` : ""})`);
+		for (const v of u.variants) {
+			const line = { ...stamp, ...(v ? memoryStamp(v) : {}), answer: answer.slice(0, ANSWER_LIMIT), ...s, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
+			write600(resFile, JSON.stringify(line) + "\n", true);
+		}
+		say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: ${s.pass ? "pass" : "FAIL"} (${s.verdictGot}, ${s.calls} calls, ${s.unmatched} unmatched, ${s.ungrounded.length} ungrounded${r.outcome.kind === "behaviour" ? `; ${r.outcome.note}` : ""})`);
 	}
 	// A summary only for a run in which every case was scored: the gate must never read a run with holes as complete.
 	if (infra || aborted) {
 		say(`eval: ${infra + aborted} case(s) not scored (${infra} model run failed, ${aborted} aborted); no summary written: rerun with --resume`);
 		return 2;
 	}
+	if (a.memory !== undefined) {
+		const ms = writeMemorySummary(today, resFile, sumFile, labels, all.map((c) => c.id), settings, memEntries.length);
+		say(`eval: memory run: with memory ${ms.with_memory}/${ms.cases} passed, without ${ms.without_memory}/${ms.cases} (${ms.memory_cases} case(s) were served memory)${ms.complete ? "" : `; incomplete: ${ms.cases} of ${ms.total} cases scored`}`);
+		return 0;
+	}
 	const sum = writeSummary(today, resFile, sumFile, labels, all.map((c) => c.id), settings);
 	say(`eval: ${sum.passed}/${sum.cases} passed (${sum.reviewedPassed}/${sum.reviewedCases} reviewed)${sum.complete ? "" : `; incomplete: ${sum.cases} of ${sum.total} cases scored`}`);
 	return 0;
+}
+
+/** The memory run's summary (roadmap 3.3): per case id the last CURRENT line of each variant. `cases` = ids with both variants
+ *  scored; `with_memory` / `without_memory` = how many of them passed in each variant (reviewed ones counted apart);
+ *  `memory_cases` = cases whose "with" prompt really carried entries. `complete` = every loaded case has both lines. Same
+ *  caseSet / labelSet / settings / scorer fields as the ordinary summary, plus memoryHash and the copy's entry count. */
+function writeMemorySummary(t: Today, resFile: string, sumFile: string, labels: Map<string, Label>, ids: string[], settings: RunSettings, memoryEntryCount: number) {
+	const want = new Set(ids);
+	const last = new Map<string, any>();
+	for (const l of readResults(resFile)) if (want.has(l?.id) && (l.variant === "with" || l.variant === "without") && isCurrent(l, t)) last.set(`${l.id}#${l.variant}`, l);
+	const both = ids.filter((id) => last.has(`${id}#with`) && last.has(`${id}#without`));
+	const passed = (v: "with" | "without", only: string[]) => only.filter((id) => last.get(`${id}#${v}`).pass === true).length;
+	const reviewed = both.filter((id) => labels.get(id)?.reviewed === true);
+	const sum = { model: t.model, promptVersion: t.pv, total: want.size, complete: both.length === want.size, cases: both.length,
+		with_memory: passed("with", both), without_memory: passed("without", both),
+		reviewedCases: reviewed.length, reviewedWith: passed("with", reviewed), reviewedWithout: passed("without", reviewed),
+		memory_cases: both.filter((id) => (last.get(`${id}#with`).memoryEntries ?? 0) > 0).length,
+		memoryHash: t.memoryHash, memoryEntryCount,
+		caseSet: setHash(t.caseHashes), labelSet: setHash(t.labelHashes), settings, scorer: t.scorer, at: new Date().toISOString() };
+	write600(sumFile, JSON.stringify(sum, null, 2) + "\n");
+	return sum;
 }
 
 /** The summary from the whole results file: the last CURRENT line per case id (isCurrent: this model, prompt version,

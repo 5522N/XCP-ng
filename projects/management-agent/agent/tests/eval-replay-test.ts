@@ -590,6 +590,65 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 }
 
 {
+	// Roadmap 3.3 Task 6: --memory runs each case twice (memory section "none matching" vs the entries current at the case's
+	// recorded time). The copy is written by the broker's own store with a fake clock: m1 (before the case, matches), m2
+	// (written AFTER the case: it must never reach the model).
+	const { createMemory } = await import("../../broker/memory.ts");
+	let clock = new Date("2026-11-30T09:00:00.000Z");
+	const mk = (name: string, steps: [string, string, string][]) => {
+		const dir = path.join(tmp, name); const st = createMemory(dir, { now: () => clock, scrub: (t) => t, planExists: () => true });
+		for (const [iso, pattern, title] of steps) { clock = new Date(iso); st.append("entry", { match: { duty: "patch", pattern }, title, cause: `${title} cause.`, fix: `${title} fix.`, plans: [], refs: [] }, { author: "claude-code" }); }
+		const copyFile = path.join(tmp, `${name}.jsonl`); fs.copyFileSync(st.entriesFile, copyFile); return copyFile;
+	};
+	const memCopy = mk("memstore-a", [["2026-11-30T09:00:00.000Z", "rebooted", "Reboot lesson"], ["2026-12-02T09:00:00.000Z", "rebooted", "Later lesson"]]);
+	const memOut = path.join(tmp, "results-mem");
+	const memRes = path.join(memOut, `${KEY}__${pv}.memory.jsonl`), memSum = path.join(memOut, `${KEY}__${pv}.memory-summary.json`);
+	// One model run makes several requests (a tool call, then the report), each carrying the same user message: distinct texts.
+	const userTexts = (from: number) => [...new Set(model.reqs.slice(from).map((q) => { const m = q.body.messages?.find((x: any) => x.role === "user"); return typeof m?.content === "string" ? m.content : (m?.content ?? []).map((pp: any) => pp.text).join(""); }))];
+	const before = model.reqs.length;
+	const r = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", memOut, "--memory", memCopy]);
+	const lines = readLines(memRes);
+	const texts = userTexts(before).filter((t) => t.includes("AUTOMATIC INVESTIGATION"));
+	const withT = texts.find((t) => t.includes("Reboot lesson")), withoutT = texts.find((t) => !t.includes("Reboot lesson"));
+	check("--memory: the case runs twice (one prompt with the matching entry, one with none matching)", r.code === 0 && texts.length === 2 && !!withT && !!withoutT && withoutT.includes(`== ${"CONFIRMED MEMORY (written by the owner or Claude Code; not guest text)"} ==\nnone matching\n`), JSON.stringify({ code: r.code, n: texts.length, err: r.err.slice(0, 300) }));
+	check("--memory: an entry written after the case (m2) never reaches the model", texts.every((t) => !t.includes("Later lesson")));
+	check("--memory: the two prompts differ in the memory section alone", !!withT && !!withoutT && withT.replace(/m1 \(claude-code[^\n]*\n/, "none matching\n") === withoutT, String(withT).slice(-600));
+	check("--memory: two result lines, variants with and without, each with the copy's hash and the served entry count",
+		lines.length === 2 && lines.map((l: any) => l.variant).sort().join() === "with,without" && lines.every((l: any) => /^[0-9a-f]{12}$/.test(l.memoryHash) && l.sharedRun === undefined)
+		&& lines.find((l: any) => l.variant === "with")?.memoryEntries === 1 && lines.find((l: any) => l.variant === "without")?.memoryEntries === 0, JSON.stringify(lines.map((l: any) => [l.variant, l.memoryEntries, l.memoryHash])));
+	const sum = fs.existsSync(memSum) ? JSON.parse(fs.readFileSync(memSum, "utf8")) : {};
+	check("--memory: the summary carries with_memory and without_memory pass counts, memory_cases and the copy's hash",
+		sum.with_memory === 1 && sum.without_memory === 1 && sum.cases === 1 && sum.total === 1 && sum.complete === true && sum.memory_cases === 1 && sum.memoryEntryCount === 2 && sum.memoryHash === lines[0]?.memoryHash, JSON.stringify(sum));
+	check("--memory: the ordinary baseline files are not touched, and no *.summary.json is made for the gate to read",
+		!fs.existsSync(path.join(memOut, `${KEY}__${pv}.jsonl`)) && !fs.existsSync(path.join(memOut, `${KEY}__${pv}.summary.json`)) && fs.readdirSync(memOut).filter((n) => n.endsWith(".summary.json")).length === 0);
+	check("--memory: result and summary files are mode 600", (fs.statSync(memRes).mode & 0o777) === 0o600 && (fs.statSync(memSum).mode & 0o777) === 0o600);
+	// --resume: both lines current -> nothing runs.
+	const b2 = model.reqs.length;
+	const r2 = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", memOut, "--memory", memCopy, "--resume"]);
+	check("--memory --resume skips a case whose two variants are both current", r2.code === 0 && model.reqs.length === b2 && readLines(memRes).length === 2, JSON.stringify({ code: r2.code, calls: model.reqs.length - b2 }));
+	// Another memory copy: the old lines are stale (memoryHash differs), so the case runs again.
+	const memCopy2 = mk("memstore-b", [["2026-11-30T09:00:00.000Z", "rebooted", "Other lesson"]]);
+	const b3 = model.reqs.length;
+	const r3 = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", memOut, "--memory", memCopy2, "--resume"]);
+	check("--memory --resume runs a case again when the memory copy is another one", r3.code === 0 && model.reqs.length > b3, JSON.stringify({ code: r3.code, calls: model.reqs.length - b3 }));
+	// Nothing matches: the two prompts are identical, so the case runs ONCE and counts in both variants.
+	const memNone = mk("memstore-c", [["2026-11-30T09:00:00.000Z", "no such words", "Unrelated lesson"]]);
+	const out3 = path.join(tmp, "results-mem-none"), b4 = model.reqs.length;
+	const r4 = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", out3, "--memory", memNone]);
+	const l4 = readLines(path.join(out3, `${KEY}__${pv}.memory.jsonl`)), s4 = JSON.parse(fs.readFileSync(path.join(out3, `${KEY}__${pv}.memory-summary.json`), "utf8"));
+	check("--memory with no matching entry: one model run, two lines (sharedRun), both counts 1, memory_cases 0",
+		r4.code === 0 && model.reqs.length - b4 >= 1 && userTexts(b4).filter((t) => t.includes("AUTOMATIC INVESTIGATION")).length === 1 && l4.length === 2 && l4.every((l: any) => l.sharedRun === true)
+		&& s4.with_memory === 1 && s4.without_memory === 1 && s4.memory_cases === 0, JSON.stringify({ code: r4.code, lines: l4.length, s4 }));
+	// A broken copy stops the run before anything is touched (exit 65).
+	const broken = path.join(tmp, "broken.jsonl"); fs.writeFileSync(broken, fs.readFileSync(memCopy, "utf8").replace("Reboot lesson", "Reboot LESSON"));
+	const out4 = path.join(tmp, "results-mem-broken"), b5 = model.reqs.length;
+	const r5 = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", out4, "--memory", broken]);
+	check("--memory with an edited copy: exit 65, one line naming the fault, no model call, no output folder", r5.code === 65 && /memory copy is broken/.test(r5.err) && model.reqs.length === b5 && !fs.existsSync(out4), JSON.stringify({ code: r5.code, err: r5.err.slice(0, 200) }));
+	const r6 = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", out4, "--memory", path.join(tmp, "missing.jsonl")]);
+	check("--memory with a missing file: exit 65", r6.code === 65 && !fs.existsSync(out4), JSON.stringify({ code: r6.code, err: r6.err.slice(0, 200) }));
+}
+
+{
 	// main.ts's busy = (await harness.inspect(context)).submissions.length > 0, checked on a real Harness (main.ts itself
 	// cannot be imported here): true while a submission is in flight, false once it has ended.
 	const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");

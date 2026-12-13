@@ -91,6 +91,22 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   hex digits over the agent's instructions and the triage prompt (with the placeholder block, so the block's headings
   count too): changing either starts a new results file.
 
+### Memory-aware replay (`--memory`, roadmap 3.3)
+
+    zsh .../eval/run.sh --cases <dir> --labels <file> --model <id> --memory <copy of memory/entries.jsonl>
+
+Each case runs twice: with the context block's `CONFIRMED MEMORY` section reading `none matching` (`variant: "without"`)
+and with the entries that were current at the case's recorded time and match its alerts (`variant: "with"`). The time is
+the newest alert in the recorded prompt, so a lesson written AFTER the incident never reaches its replay; the match is the
+broker's own (`eval/memory-asof.ts`, checked against the broker's `matching` by `tests/eval-memory-test.ts`). Limits: the
+ledger fingerprint is rebuilt from duty and text (scope `host`), so a fingerprint-only entry for one VM can be missed;
+owner cases and prompts that do not parse carry no time and get no memory (both variants are one prompt, run once and
+counted in both). The copy is verified like the live file (id order, hash chain): a torn or edited copy stops the run
+(exit 65). Copy the file first; never name the live one. Results go to `<model>__<version>.memory.jsonl` and the summary to
+`<model>__<version>.memory-summary.json` (not `*.summary.json`, so the gate never reads it as the baseline) with
+`with_memory` and `without_memory` (cases passed in each variant), `memory_cases` (cases actually served entries) and the
+copy's `memoryHash`. It measures whether memory helps or misleads; it does not replace the ordinary baseline.
+
 ### The shared model slot
 
 The agent's Ollama runs one request at a time and keeps at most two models loaded (the agent's model and the log

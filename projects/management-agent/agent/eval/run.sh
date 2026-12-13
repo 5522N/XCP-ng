@@ -3,8 +3,11 @@
 # tokens it needs, loaded from the Keychain into THIS process's environment only (and so into the node child's); they
 # are never printed, written to a file or passed as arguments.
 #
-# Usage: zsh projects/management-agent/agent/eval/run.sh --cases <dir> --labels <file> --model <id> [--out <dir>] [--only id,id] [--resume] [--max N]
+# Usage: zsh projects/management-agent/agent/eval/run.sh --cases <dir> --labels <file> --model <id> [--out <dir>] [--only id,id] [--resume] [--max N] [--memory <copy of entries.jsonl>]
 #   --out defaults to ~/.local/share/vmh000-xcpng/eval/results. --cases and --labels may be repeated.
+#   --memory: a COPY of the broker's memory/entries.jsonl (never the live file; `cp ~/.local/share/vmh000-xcpng/memory/entries.jsonl <scratch>`):
+#   every case then runs twice, memory section "none matching" vs. the entries current at its recorded time (summary
+#   `<base>.memory-summary.json` with with_memory / without_memory). It does not replace the ordinary baseline run.
 #   The tracked seed cases (agent/eval/seed) and their labels (seed/labels/labels.json) are ALWAYS added, so every
 #   run covers the same case set and the gate can compare it (run.ts refuses a case id found twice). The seed labels
 #   come first: a labels file of the caller's wins for an id.

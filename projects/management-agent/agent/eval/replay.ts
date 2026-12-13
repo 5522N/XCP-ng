@@ -23,6 +23,9 @@ import type { Case, RecordedCall } from "./cases.ts";
 import { INSTRUCTIONS } from "../src/skills.ts";
 import { triagePrompt, type TriageAlert } from "../src/triage-prompt.ts";
 import { unavailableContext } from "../src/triage-context.ts";
+import type { MemoryEntry } from "../../broker/memory.ts";
+import { memoryLinesFor, withMemorySection } from "./memory-asof.ts";
+import { MEMORY_NONE } from "../src/memory-view.ts";
 
 /** The context block a triage case is replayed with when its recording has none (recorded before Wave 1.3 task 3b, or
  *  one whose block does not parse): every section reads "unavailable (replay)", so the model is told plainly that the
@@ -123,11 +126,24 @@ function parseAlertsFirst(text: string): ParsedTriage | null {
  * every section "unavailable (replay)"). A triage prompt that does not parse, and every owner case (the owner's own
  * words: nothing to render), keep the recorded text: `how` "recorded", no `context`.
  */
-export function promptFor(c: Case): { text: string; how: "rendered" | "recorded"; context?: "recorded" | "placeholder" } {
+export function promptFor(c: Case, memoryLines?: readonly string[]): { text: string; how: "rendered" | "recorded"; context?: "recorded" | "placeholder" } {
 	if (c.kind !== "triage") return { text: c.prompt, how: "recorded" };
 	const p = parseTriagePrompt(c.prompt);
 	if (!p) return { text: c.prompt, how: "recorded" };
-	return { text: triagePrompt(p.alerts, p.more, p.context ?? REPLAY_CONTEXT), how: "rendered", context: p.context !== null ? "recorded" : "placeholder" };
+	// Roadmap 3.3 (memory-aware eval): with `memoryLines` the context block's CONFIRMED MEMORY section is set to exactly those
+	// lines, whatever the recording held there (so the two variants differ in that section alone). Without them: as before.
+	const ctx = p.context ?? REPLAY_CONTEXT;
+	return { text: triagePrompt(p.alerts, p.more, memoryLines ? withMemorySection(ctx, memoryLines) : ctx), how: "rendered", context: p.context !== null ? "recorded" : "placeholder" };
+}
+
+/**
+ * The CONFIRMED MEMORY lines a case is replayed with in its "with memory" variant: the entries current at the case's recorded
+ * time (its newest alert) that match its alerts (memory-asof.ts). A case that is not a parsed triage prompt (an owner case, an
+ * odd prompt) has no recorded time and gets the fixed "none matching" line, so both variants are then the same prompt.
+ */
+export function memoryLinesOfCase(c: Case, all: readonly MemoryEntry[]): string[] {
+	const p = c.kind === "triage" ? parseTriagePrompt(c.prompt) : null;
+	return p ? memoryLinesFor(all, p.alerts) : [MEMORY_NONE];
 }
 
 /** Drop undefined values (in objects; in arrays they become null, as JSON would send them), recursively. */

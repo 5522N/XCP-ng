@@ -8,6 +8,7 @@
 #   zsh projects/xcpng-migration/scripts/memory-ctl.sh draft <file.json|->            # a draft for the owner's Touch ID
 #   zsh projects/xcpng-migration/scripts/memory-ctl.sh list                           # the current entries, one line each
 #   zsh projects/xcpng-migration/scripts/memory-ctl.sh show <m-id>                    # one entry's whole chain
+#   zsh projects/xcpng-migration/scripts/memory-ctl.sh export                         # the current entries as lessons.md (local)
 #
 # The JSON file holds one entry's content: { "match": { "fingerprints": [..] | "duty": "..", "pattern": "..", "subject"?: ".." },
 # "title", "cause", "fix", "plans": [p-…], "refs": [..] } (a supersede may add "reason"; a draft may add "kind" supersede|retract,
@@ -19,6 +20,9 @@
 # inherits it), and reaches curl only as a config file on its standard input (-K -): never an argument (ps shows those), never
 # a file. The request body goes from a mode-600 scratch file that is removed on exit. BROKER_URL must name the loopback (the
 # admin token never leaves the Mac). Overrides for the stub test only: BROKER_URL, VMH_KEYCHAIN (secrets.sh), MEMORY_NODE.
+# export (roadmap 3.3, Task 6): reads GET /v1/memory with the ordinary token (never the admin token: it works while the admin routes
+# cannot be reached, only writes need them) and hands the answer to memory-lessons.ts, which writes ~/.local/share/vmh000-xcpng/
+# memory/lessons.md (mode 600, folder 700; MEMORY_LESSONS_FILE overrides the path for tests) and refuses any path inside the repository.
 # Every message is one line: ADDED / SUPERSEDED / RETRACTED / DRAFTED / REFUSED / FAILED (list and show print the entries).
 set -u
 setopt pipefail
@@ -166,7 +170,13 @@ case ${1:-} in
     load_token BROKER_TOKEN || exit 1
     call GET "/v1/memory?history=$2" BROKER_TOKEN || exit 1
     $node_bin --input-type=module -e $read_js show $work/answer "$http"; exit $? ;;
+  export)
+    [[ $# == 1 ]] || { print -r -- "usage: memory-ctl.sh export"; exit 2; }
+    load_token BROKER_TOKEN || exit 1
+    call GET /v1/memory BROKER_TOKEN || exit 1
+    # stderr dropped: node only warns about the module type there; every result is one line on stdout.
+    $node_bin $here/memory-lessons.ts $work/answer "$http" 2>/dev/null; exit $? ;;
   *)
-    print -r -- "usage: memory-ctl.sh add|supersede|retract|draft|list|show …"
+    print -r -- "usage: memory-ctl.sh add|supersede|retract|draft|list|show|export …"
     exit 2 ;;
 esac

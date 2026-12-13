@@ -173,6 +173,23 @@ n0=$(nreq)
 run zsh $script add $good
 [[ $rc == 1 && $out == "FAILED: BROKER_ADMIN_TOKEN is not in the Keychain"* && $(nreq) == $n0 ]] && ok "with no admin token the write fails before anything is sent" || bad "no admin token" "rc=$rc out=${out[1,200]}"
 
+# ===== export (roadmap 3.3, Task 6): a read with the ordinary token, a local file, no admin token needed =====
+# The admin token was deleted above, so every export check below also proves that export needs none of it.
+lessons=$work/lessons-out/lessons.md
+n0=$(nreq)
+MEMORY_LESSONS_FILE=$lessons run zsh $script export
+[[ $rc == 0 && $out == "EXPORTED 1 entry to $lessons" ]] && ok "export prints EXPORTED 1 entry to the target (exit 0) with the admin token missing" || bad "export" "rc=$rc out=${out[1,200]}"
+[[ $(( $(nreq) - n0 )) == 1 && $(last auth) == read && $(last method) == GET && $(last url) == /v1/memory ]] && ok "export made exactly one request: GET /v1/memory with the ordinary token" || bad "export request" "$(tail -1 $log | cut -c1-200)"
+[[ $(/usr/bin/stat -f %Lp $lessons) == 600 && $(/usr/bin/stat -f %Lp ${lessons:h}) == 700 ]] && ok "lessons.md is mode 600 in a folder of mode 700" || bad "lessons.md modes"
+lesson_text=$(cat $lessons)
+[[ $lesson_text == *"## m7 Stub lesson"*"with an escape"* && $lesson_text == *"> Stub cause."* && $lesson_text != *$'\e'* ]] && ok "lessons.md holds the entry as a ## m7 block, cause quoted, no escape character" || bad "lessons.md content" "$lesson_text"
+clean "$lesson_text" && ok "lessons.md holds no token" || bad "lessons.md holds a token"
+repo_root=${here:h:h:h}
+MEMORY_LESSONS_FILE=$repo_root/projects/xcpng-migration/t6-export-scratch/lessons.md run zsh $script export
+[[ $rc == 1 && $out == "REFUSED: the lessons file must not be inside the repository" && ! -e $repo_root/projects/xcpng-migration/t6-export-scratch ]] && ok "export refuses a target inside the repository and creates nothing there" || bad "export inside the repository" "rc=$rc out=${out[1,200]}"
+run zsh $script export extra
+[[ $rc == 2 && $out == "usage: memory-ctl.sh export" ]] && ok "export takes no argument" || bad "export usage" "rc=$rc out=${out[1,200]}"
+
 # ===== static: the token reaches curl only by -K - =====
 grep -v '^[[:space:]]*#' $script | grep -q -- 'find-generic-password.*-w' && bad "the script runs a value-printing Keychain read" || ok "no value-printing Keychain read in the script (secrets.sh only)"
 grep -Eq 'curl [^|]*-K -' $script && ! grep -v '^[[:space:]]*#' $script | grep -Eq 'curl [^|]*(Bearer|-H .Authorization)' && ok "curl gets the token from -K - only (no Authorization on its command line)" || bad "curl takes the token another way"
