@@ -14,7 +14,7 @@
 #   sr                       the SR the XO restore writes to ("Local storage", the name xo-backup.mjs uses)
 #                                                                                      -> SR <uuid> <size bytes> <used bytes>
 #   source <source>          the source VM: name, power state, tags, disks             -> NAME <name-label>, POWER <state>,
-#                            TAG <tag> (one per tag), VDI <uuid> <bytes> (one per Disk VBD), DISKBYTES <sum>
+#                            WINDOWS yes|no, TAG <tag> (one per tag), VDI <uuid> <bytes> (one per Disk VBD), DISKBYTES <sum>
 #   isolate <copy> <source>  R3 on a HALTED copy: destroy every VIF; remove the tags vmh-agent, agent-built, os:*, sbx-*,
 #                            hostkey-*; add restore-test, no-auto-patch, maintenance; set other-config:restore-test-of;
 #                            remove other-config:auto_poweron (so a host boot never starts the copy). Refuses unless the
@@ -31,16 +31,20 @@
 #   state <copy>             boot evidence from XAPI and the toolstack only, never guest text (AGENTS.md rule 4): the
 #                            guest-written values are tested for PRESENCE, their text is never printed
 #                                                                                      -> POWER, START <start-time>,
-#                            DOMID <n>, OSVER yes|no, PVDRV yes|no, CPU <seconds|?>, VIFS <n>
+#                            DOMID <n>, OSVER yes|no, PVDRV yes|no, CPU <seconds|?>, VIFS <n|?>
 #   shutdown <copy>          a CLEAN shutdown (xe vm-shutdown without force: the guest's OS is asked through ACPI or the PV
 #                            drivers). Never a hard shutdown, from any command here.       -> SHUTDOWN_SENT | ERROR …
 #   guard <copy> <source>    the R2 destroy guard alone (read-only)                    -> GUARD ok, VDI <uuid> … | ERROR …
-#   uninstall <copy> <source> the R2 guard again, then xe vm-uninstall (the copy and its disks), then every recorded disk is
-#                            looked up again                                           -> LEFTOVER <uuid>…, UNINSTALLED <n left>
+#   uninstall <copy> <source> the R2 guard again, then xe vm-uninstall; every disk the guard recorded that is still there
+#                            (vm-uninstall takes only disks whose VBD has other-config:owner) is destroyed with xe
+#                            vdi-destroy once it has NO VBD and is none of the source's; then each is looked up again
+#                                                                -> DESTROYED vdi <uuid>…, LEFTOVER vm|vdi <uuid>…, UNINSTALLED <n left>
+#   pause <copy>             xe vm-pause (a VIF appeared on the running copy)         -> PAUSED
 #
 # R2 (what may be destroyed): the copy's uuid is the one restore-test.sh recorded from XO's restoredVm line (the caller
 # passes it); the VM still carries the tag restore-test, the name prefix "[restore test] " and other-config:restore-test-of
-# = the source's uuid; it is halted, not a template, snapshot or control domain, and has no snapshots of its own; every
+# = the source's uuid; it is halted, not a template, snapshot or control domain, and has no snapshots of its own (an xe
+# error on any of these reads refuses: the guard fails closed); every
 # Disk VBD's VDI has exactly ONE VBD (this one) and is none of the source's VDIs; and it has at least one disk. CD drives
 # (ruling for R2's "every VDI"): an EMPTY CD drive has no VDI and is allowed; a CD with an ISO inserted is refused (the ISO's
 # VDI is shared by design, and vm-uninstall's handling of it is not something to find out on a live run).
@@ -65,10 +69,27 @@ csv_words() { tr ',' '\n' | sed -e 's/^ *//' -e 's/ *$//' | grep -v '^$' || true
 # tags_of <uuid>: the VM's tags, one per line (xe prints them as "a, b, c")
 tags_of() { xget "$1" tags | csv_words; }
 has_tag() { tags_of "$1" | grep -qxF -- "$2"; }
-# count_vifs <uuid>: the number of VIFs the VM has now (any device, plugged or not)
-count_vifs() { xe vif-list vm-uuid="$1" --minimal 2>/dev/null | csv_words | grep -c . || true; }
-# disk_vdis <uuid>: the VDIs behind the VM's Disk VBDs, one per line
+# count_vifs <uuid>: the number of VIFs the VM has now (any device, plugged or not). FAILS CLOSED (review fix 1): when xe
+# itself fails it prints "?", which every caller refuses (only the exact "0" lets a copy start or pass the read-back).
+count_vifs() {
+  local o
+  o=$(xe vif-list vm-uuid="$1" --minimal 2>/dev/null) || { echo "?"; return 0; }
+  echo "$o" | csv_words | grep -c . || true
+}
+# disk_vdis <uuid>: the VDIs behind the VM's Disk VBDs, one per line (for figures only: errors read as no disk)
 disk_vdis() { xe vbd-list vm-uuid="$1" type=Disk params=vdi-uuid --minimal 2>/dev/null | csv_words | grep -v '^<not in database>$' || true; }
+# disk_vdis_strict <uuid>: the same, but status 1 when xe fails (the guard must not read "no source disk" from an error)
+disk_vdis_strict() {
+  local o
+  o=$(xe vbd-list vm-uuid="$1" type=Disk params=vdi-uuid --minimal 2>/dev/null) || return 1
+  echo "$o" | csv_words | grep -v '^<not in database>$' || true
+}
+# vbd_count <vdi>: how many VBDs use the disk; "?" when xe fails (callers accept only an exact number)
+vbd_count() {
+  local o
+  o=$(xe vbd-list vdi-uuid="$1" --minimal 2>/dev/null) || { echo "?"; return 0; }
+  echo "$o" | csv_words | grep -c . || true
+}
 vdi_bytes() { local b; b=$(xe vdi-param-get uuid="$1" param-name=physical-utilisation 2>/dev/null); [[ $b =~ ^[0-9]+$ ]] && echo "$b" || echo 0; }
 # forbidden_tag <tag>: true for the inherited tags R3 removes
 forbidden_tag() { case $1 in vmh-agent|agent-built|os:*|sbx-*|hostkey-*) return 0 ;; esac; return 1; }
@@ -89,13 +110,16 @@ is_copy() {
 
 # guard_check <copy> <source>: R2 (header). Prints VDI lines for the copy's disks; on a refusal prints the reason and returns 1.
 guard_check() {
-  local c=$1 s=$2 why vbd typ vdi n src disks=0
+  local c=$1 s=$2 why vbd vbds snaps typ vdi n src disks=0
   why=$(is_copy "$c" "$s") || { echo "$why"; return 1; }
   [[ $(xget "$c" other-config restore-test-of) == "$s" ]] || { echo "other-config:restore-test-of does not name the source"; return 1; }
   [[ $(xget "$c" power-state) == halted ]] || { echo "the copy is not halted"; return 1; }
-  [[ -z $(xe vm-list snapshot-of="$c" --minimal 2>/dev/null) ]] || { echo "the copy has snapshots"; return 1; }
-  src=$(disk_vdis "$s")
-  for vbd in $(xe vbd-list vm-uuid="$c" --minimal 2>/dev/null | csv_words); do
+  # Snapshots are listed only with is-a-snapshot=true (plain vm-list hides them); an xe error refuses (fails closed).
+  snaps=$(xe vm-list is-a-snapshot=true snapshot-of="$c" --minimal 2>/dev/null) || { echo "the copy's snapshots could not be listed"; return 1; }
+  [[ -z $snaps ]] || { echo "the copy has snapshots"; return 1; }
+  src=$(disk_vdis_strict "$s") || { echo "the source's disks could not be read"; return 1; }
+  vbds=$(xe vbd-list vm-uuid="$c" --minimal 2>/dev/null) || { echo "the copy's VBDs could not be read"; return 1; }
+  for vbd in $(echo "$vbds" | csv_words); do
     typ=$(xe vbd-param-get uuid="$vbd" param-name=type 2>/dev/null)
     if [[ $typ == CD ]]; then
       [[ $(xe vbd-param-get uuid="$vbd" param-name=empty 2>/dev/null) == true ]] || { echo "a CD is inserted in the copy"; return 1; }
@@ -105,7 +129,7 @@ guard_check() {
     vdi=$(xe vbd-param-get uuid="$vbd" param-name=vdi-uuid 2>/dev/null)
     [[ $vdi =~ $UUID_RE ]] || { echo "a disk VBD without a VDI"; return 1; }
     echo "$src" | grep -qxF -- "$vdi" && { echo "a disk of the copy is one of the source's"; return 1; }
-    n=$(xe vbd-list vdi-uuid="$vdi" --minimal 2>/dev/null | csv_words | grep -c . || true)
+    n=$(vbd_count "$vdi")
     [[ $n == 1 ]] || { echo "a disk of the copy has $n VBDs (another VM uses it)"; return 1; }
     echo "VDI $vdi"
     disks=$((disks + 1))
@@ -133,6 +157,9 @@ case $cmd in
     [[ $(xe vm-list uuid="$s" --minimal 2>/dev/null) == "$s" ]] || err "no VM with the source's uuid"
     echo "NAME $(xget "$s" name-label | tr -d '\000-\037')"
     echo "POWER $(xget "$s" power-state | tr -cd 'a-z')"
+    # Windows or not, for R5's guest-metrics rule: platform:viridian (Hyper-V enlightenments) is set by Windows templates
+    # and is XAPI's own data, never the guest's. A Linux VM made from a template that sets it only gets the weaker rule.
+    [[ $(xget "$s" platform viridian) == true ]] && echo "WINDOWS yes" || echo "WINDOWS no"
     tags_of "$s" | while IFS= read -r t; do echo "TAG $t"; done
     sum=0
     for v in $(disk_vdis "$s"); do b=$(vdi_bytes "$v"); echo "VDI $v $b"; sum=$((sum + b)); done
@@ -212,9 +239,20 @@ case $cmd in
     c=${1:-}
     [[ $c =~ $UUID_RE ]] || err "malformed uuid"
     has_tag "$c" restore-test || err "refused: the VM lacks the tag restore-test"
+    n=$(xget "$c" name-label); [[ ${n:0:${#PREFIX}} == "$PREFIX" ]] || err "refused: the VM lacks the name prefix"
     # Clean only: no force=true, ever (a hard shutdown is never this script's to make).
     xe vm-shutdown uuid="$c" >/dev/null 2>&1 || err "xe vm-shutdown (clean) failed"
     echo "SHUTDOWN_SENT" ;;
+
+  pause)
+    # A VIF appeared on the RUNNING copy: freeze it at once (xe vm-pause stops its CPUs; not a hard action). It stays
+    # paused for the owner: unpaused it could use the network, and a clean shutdown would let it run for minutes.
+    c=${1:-}
+    [[ $c =~ $UUID_RE ]] || err "malformed uuid"
+    has_tag "$c" restore-test || err "refused: the VM lacks the tag restore-test"
+    n=$(xget "$c" name-label); [[ ${n:0:${#PREFIX}} == "$PREFIX" ]] || err "refused: the VM lacks the name prefix"
+    xe vm-pause uuid="$c" >/dev/null 2>&1 || err "xe vm-pause failed"
+    echo "PAUSED" ;;
 
   guard)
     c=${1:-} s=${2:-}
@@ -225,12 +263,21 @@ case $cmd in
   uninstall)
     c=${1:-} s=${2:-}
     out=$(guard_check "$c" "$s") || err "refused: $(echo "$out" | tail -1)"
+    # The disks the guard has just passed (each with exactly one VBD, this copy's, and none of the source's), recorded
+    # BEFORE the uninstall: xe vm-uninstall destroys only disks whose VBD carries other-config:owner, and XO's import
+    # probably sets none (review fix 2), so the rest are destroyed below, one by one, each re-checked first.
     vdis=$(echo "$out" | sed -n 's/^VDI //p')
     # force=true only answers xe's "are you sure" prompt; the VM is halted (checked just above), so nothing is shut down.
     xe vm-uninstall uuid="$c" force=true >/dev/null 2>&1 || err "xe vm-uninstall failed"
     left=0
     [[ -z $(xe vm-list uuid="$c" --minimal 2>/dev/null) ]] || { echo "LEFTOVER vm $c"; left=$((left + 1)); }
+    src=$(disk_vdis_strict "$s") || src="?"
     for v in $vdis; do
+      [[ -z $(xe vdi-list uuid="$v" --minimal 2>/dev/null) ]] && continue
+      # Still there: destroyed only if NO VBD uses it now and the source's disk list was read and does not hold it.
+      if [[ $left == 0 && $src != "?" && $(vbd_count "$v") == 0 ]] && ! echo "$src" | grep -qxF -- "$v"; then
+        xe vdi-destroy uuid="$v" >/dev/null 2>&1 && echo "DESTROYED vdi $v"
+      fi
       [[ -z $(xe vdi-list uuid="$v" --minimal 2>/dev/null) ]] || { echo "LEFTOVER vdi $v"; left=$((left + 1)); }
     done
     echo "UNINSTALLED $left" ;;

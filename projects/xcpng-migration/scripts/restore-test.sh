@@ -23,7 +23,8 @@
 #             restore-test, new MACs, halted; XO appends a time suffix to the name, so the copy's REAL name-label is
 #             read back from dom0 by uuid and used from then on). Its LAST JSON line gives restoredVm, fromBackup and timestamp. The uuid
 #             must be a uuid, not the source's and not XO's; otherwise nothing is touched. "STEP imported <copy-uuid>"
-#             follows at once, so a run killed later still names its copy in the log. After the import the SR must be
+#             follows at once, so a run killed later still names its copy in the log; the ISOLATION (below) runs straight
+#             after it, before any other check, so every later ending leaves an isolated copy. After the import the SR must be
 #             at most 80 % used (else the copy is kept, halted, never started). An XO import cannot be cancelled from
 #             here (that would need a change to xo-vm/xo-backup.mjs, which is deployed on the XO VM): the 80 % rule is
 #             checked before (predicted) and after (measured), not during
@@ -62,7 +63,8 @@
 # (restore_cleanup); a CHANGES.md row records it.
 # TERM, HUP or INT (the Mac shutting down, the broker gone): acted on at the next checkpoint (between steps and in every
 # wait; zsh runs the trap only once the command in hand returns, so an import in progress finishes or reaches its limit
-# first). If the copy is running it gets ONE clean shutdown request (not waited for), nothing is destroyed, a "STEP
+# first). If the copy is running it gets ONE clean shutdown request (xe waits for it, at most T_TERM), a halted copy not
+# yet isolated is isolated, a failure path that meets the signal ends the same way, nothing is destroyed, a "STEP
 # stopped" line is printed and the script exits 143 with no RESTORE_ line: the broker reports it.
 #
 # RESTORE_DRYRUN=1 (Ambition 5): every READ is made (dom0's clock, the source, XO's backup list, the SR), then the exact
@@ -87,6 +89,7 @@ T_POLL=10          # between two polls
 T_CPU=60           # the CPU-time window (R5: 60 s)
 T_SHUTDOWN=300     # clean shutdown to halted (R5: 5 min)
 T_SHOT=60          # one console capture
+T_TERM=20          # the one clean shutdown request sent on a TERM (xe vm-shutdown waits; bounded short for the Mac's shutdown)
 
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
@@ -174,9 +177,14 @@ judge_isolation() {
   return 0
 }
 
-# metrics_ok <OSVER yes|no> <PVDRV yes|no>: guest metrics present (Linux reports os-version; Windows often only the PV
-# drivers: review focus 5)
-metrics_ok() { [[ $1 == yes || $2 == yes ]]; }
+# metrics_ok <OSVER yes|no> <PVDRV yes|no> <WINDOWS yes|no>: R5's guest metrics. A Linux source needs os-version (its
+# guest agent reports it); a Windows source (XAPI's platform:viridian, read from the source) passes on os-version OR the
+# PV drivers, since Windows often reports no os-version (review focus 5).
+metrics_ok() { [[ $1 == yes ]] || [[ $3 == yes && $2 == yes ]]; }
+
+# vnc_port <plan id>: the console bridge's socket number, fixed per plan in 6100-6999 (no random clash with a bridge
+# started by hand, which uses 59xx; two runs of one plan never overlap: the plan holds the ops lock)
+vnc_port() { print -r -- $(( 6100 + $(print -rn -- "$1" | cksum | cut -d' ' -f1) % 900 )); }
 
 # Sourced (the pure test): stop here, before anything runs.
 [[ $ZSH_EVAL_CONTEXT == *:file* ]] && return 0
@@ -185,7 +193,7 @@ metrics_ok() { [[ $1 == yes || $2 == yes ]]; }
 src_name=${1-} src_uuid=${2-} plan_id=${3-}
 DRY=0; [[ ${RESTORE_DRYRUN-} == 1 ]] && DRY=1
 final_done=0 stop_req=0 proof_ready=0 shut_tried=0
-copy="" copy_uuid="" copy_name="" tmp="" rp_id="" rp_age="" import_s="" boot_s="" shutdown_s="" shot="" copy_bytes=""
+copy="" copy_uuid="" copy_name="" copy_gone=0 leftovers="" iso_tried=0 tmp="" rp_id="" rp_age="" import_s="" boot_s="" shutdown_s="" shot="" copy_bytes=""
 c_points="" c_age="" c_gaps="" c_size="" c_id=""
 typeset -A checks=(vifs_zero "" start_time_new "" guest_metrics "" cpu_advancing "" clean_shutdown "")
 name_safe=${${src_name//[^A-Za-z0-9 ._-]/?}[1,64]}
@@ -292,17 +300,26 @@ shutdown_copy() {
 # it: the copy is NEVER destroyed: a running copy gets a clean shutdown (unless one was already tried), a paused or
 # halted one is left as it is, a CHANGES.md row records it, and the final line says what became of it.
 fail() {
+  # A TERM/HUP/INT already received wins (review fix 5): a signal to the whole process group also kills the dom0 call in
+  # hand, whose empty answer would otherwise read as a failure; the broker expects exit 143 and no final line then.
+  (( stop_req )) && term_exit
   local s=$1 r=${2//[[:cntrl:]]/ } note="" st
   exec 1>&${job_out:-1} 2>&1
-  if [[ -n $copy ]]; then
+  if [[ -n $copy ]] && (( copy_gone )); then
+    # The copy VM was uninstalled but disks are left (review fix 2): name them, record them, keep them.
+    note="copy VM $copy uninstalled; disk(s) left: ${leftovers:-unknown}"
+    changes_row "$s: ${r[1,200]}; $note"
+  elif [[ -n $copy ]]; then
     st=$(copy_power)
+    # Every exit after the import leaves an ISOLATED copy (review fix 3): if the isolation was never tried, try it now.
+    if [[ $st == halted ]] && (( ! iso_tried )); then iso_tried=1; rd $T_CALL isolate $copy $src_uuid >/dev/null; fi
     if [[ $st == running ]] && (( ! shut_tried )); then
       step shutdown "clean shutdown of the copy after the failure (limit ${T_SHUTDOWN} s; never forced)"
       shutdown_copy; st=$(copy_power)
     fi
     case $st in
       halted)  note="copy $copy kept, halted" ;;
-      paused)  note="copy $copy kept, paused (it has run nothing)" ;;
+      paused)  note="copy $copy kept, paused" ;;
       running) note="copy $copy kept, still running (a clean shutdown did not complete within ${T_SHUTDOWN} s; never forced)" ;;
       *)       note="copy $copy kept, state ${st:-unknown}" ;;
     esac
@@ -316,17 +333,18 @@ fail() {
   exit 1
 }
 
-# term_exit: the TERM/HUP/INT ending (header): one clean shutdown request to a running copy, nothing destroyed, exit 143
-# with no RESTORE_ line.
+# term_exit: the TERM/HUP/INT ending (header): a halted copy not yet isolated is isolated; a running copy gets one clean
+# shutdown request (xe waits for it, bounded by T_TERM); nothing destroyed; exit 143 with no RESTORE_ line.
 term_exit() {
   final_done=1
   exec 1>&${job_out:-1} 2>&1
   local st
-  if [[ -n $copy ]]; then
+  if [[ -n $copy ]] && (( ! copy_gone )); then
     st=$(copy_power)
+    if [[ $st == halted ]] && (( ! iso_tried )); then iso_tried=1; rd $T_CALL isolate $copy $src_uuid >/dev/null; fi
     if [[ $st == running ]]; then
-      rd $T_CALL shutdown $copy >/dev/null
-      step stopped "terminated: a clean shutdown of copy $copy was requested (not waited for); the copy is kept"
+      rd $T_TERM shutdown $copy >/dev/null
+      step stopped "terminated: a clean shutdown of copy $copy was requested and waited for at most ${T_TERM} s; the copy is kept"
     else
       step stopped "terminated: copy $copy kept, ${st:-state unknown}"
     fi
@@ -337,6 +355,9 @@ term_exit() {
   exit 143
 }
 chk_stop() { (( stop_req )) && term_exit; return 0; }
+# pause_copy: a VIF on the RUNNING copy: freeze it at once (restore-dom0.sh pause; xe vm-pause, not a hard action) instead
+# of a clean shutdown that would let it run for minutes; fail() then finds it paused and leaves it so (review, minor 1).
+pause_copy() { kv "$(rd $T_CALL pause $copy)" PAUSED >/dev/null; }
 
 # The EXIT trap (top level, per the zsh rule): an ending that did not go through fail/term_exit/the OK line.
 on_exit() {
@@ -363,6 +384,7 @@ o=$(rd $T_CALL source $src_uuid)
 src_tags=(${(f)"$(print -r -- "$o" | sed -n 's/^TAG //p')"})
 (( ${src_tags[(Ie)sandbox]} || ${src_tags[(Ie)restore-test]} )) && fail source "a sandbox or a restore copy is never restore-tested"
 src_disk=$(kv "$o" DISKBYTES); [[ $src_disk =~ '^[0-9]+$' ]] || src_disk=0
+src_win=$(kv "$o" WINDOWS); [[ $src_win == yes ]] || src_win=no
 step source "${name_safe} is $(kv "$o" POWER), disks $(( src_disk / 1073741824 )) GiB"
 chk_stop
 
@@ -428,16 +450,18 @@ fb=$(print -r -- "$rl" | jq -r '.fromBackup | strings' 2>/dev/null)
 rp_ep=$(iso_epoch "$(print -r -- "$rl" | jq -r '.timestamp | strings' 2>/dev/null)")
 [[ $rp_ep =~ '^[0-9]+$' ]] && rp_age=$(( now0 - rp_ep ))
 [[ -n $rp_id && $rp_id != $c_id ]] && step warn "the restore used restore point $rp_id, not the newest listed ($c_id)"
+# ================= isolate (R3) at once, then read back =================
+# Before ANY other check or exit (review fix 3): from here on every ending leaves an isolated copy (no VIF, no inherited
+# identity tags, no auto_poweron), so even a copy kept by a failure can never come up as the live guest.
+step isolate "destroying every VIF, fixing the tags, marking the copy"
+iso_tried=1
+o=$(rd $T_CALL isolate $copy $src_uuid)
+[[ -n $(kv "$o" ISOLATED) ]] || fail isolate "$(errline "$o")"
 chk_stop
 o=$(rd $T_CALL sr)
 read sr_uuid sr_size sr_used <<< "$(kv "$o" SR)"
 [[ ${sr_size-} =~ '^[0-9]+$' && ${sr_used-} =~ '^[0-9]+$' ]] || fail storage "the SR could not be read after the import: $(errline "$o")"
 (( sr_used * 100 <= 80 * sr_size )) || fail storage "the SR is $(( sr_used * 100 / sr_size )) % used after the import (over 80 %)"
-
-# ================= isolate (R3) and read back =================
-step isolate "destroying every VIF, fixing the tags, marking the copy"
-o=$(rd $T_CALL isolate $copy $src_uuid)
-[[ -n $(kv "$o" ISOLATED) ]] || fail isolate "$(errline "$o")"
 o=$(rd $T_CALL readback $copy)
 if ! why=$(judge_isolation "$o" $src_uuid); then
   [[ $(kv "$o" VIFS) == 0 ]] && checks[vifs_zero]=true || checks[vifs_zero]=false
@@ -466,10 +490,10 @@ while :; do
   chk_stop
   o=$(rd $T_CALL state $copy)
   v=$(kv "$o" VIFS)
-  [[ $v == 0 ]] || { checks[vifs_zero]=false; fail isolate "the running copy shows ${v:-an unknown number of} VIF(s)"; }
+  [[ $v == 0 ]] || { checks[vifs_zero]=false; pause_copy; fail isolate "the running copy shows ${v:-an unknown number of} VIF(s)"; }
   p=$(kv "$o" POWER) s=$(kv "$o" START)
   [[ $p == running && -n $s && $s != $st0 && $s != 19700101T00:00:00Z ]] && checks[start_time_new]=true
-  if [[ $p == running && ${checks[start_time_new]} == true ]] && metrics_ok "$(kv "$o" OSVER)" "$(kv "$o" PVDRV)"; then booted=1; break; fi
+  if [[ $p == running && ${checks[start_time_new]} == true ]] && metrics_ok "$(kv "$o" OSVER)" "$(kv "$o" PVDRV)" $src_win; then booted=1; break; fi
   [[ $p == halted ]] && { checks[guest_metrics]=false; fail boot "the copy halted by itself during the boot"; }
   (( SECONDS - t_start >= T_METRICS )) && break
   sleep $T_POLL
@@ -489,7 +513,7 @@ d0=$(kv "$o" DOMID) s0=$(kv "$o" START) prev="" cwhy=""
 for i in 1 2 3; do
   (( i > 1 )) && { sleep $(( T_CPU / 2 )); chk_stop; }
   o=$(rd $T_CALL state $copy)
-  [[ $(kv "$o" VIFS) == 0 ]] || { checks[vifs_zero]=false; fail isolate "the running copy shows a VIF"; }
+  [[ $(kv "$o" VIFS) == 0 ]] || { checks[vifs_zero]=false; pause_copy; fail isolate "the running copy shows ${$(kv "$o" VIFS):-an unknown number of} VIF(s)"; }
   [[ $(kv "$o" POWER) == running && $(kv "$o" DOMID) == $d0 && $(kv "$o" START) == $s0 ]] || { cwhy="the domain stopped or restarted"; break; }
   c=$(kv "$o" CPU)
   [[ $c =~ '^[0-9]+(\.[0-9]+)?$' ]] || { cwhy="the domain's CPU time could not be read"; break; }
@@ -500,16 +524,18 @@ done
 checks[cpu_advancing]=true
 
 # ----- screenshot (best effort, never parsed, never a gate) -----
-VNCDO=$HOME/.local/share/vmh000-xcpng/vncvenv/bin/vncdo
+VNCDO=$HOME/.local/share/vmh000-xcpng/vncvenv/bin/vncdo VNCPY=$HOME/.local/share/vmh000-xcpng/vncvenv/bin/python
 take_shot() {
   local dir=$HOME/.local/share/vmh000-xcpng/restores png port bpid i ready=0
   mkdir -p $dir 2>/dev/null && chmod 700 $dir 2>/dev/null || return 1
   png=$dir/$src_uuid-$plan_id.png
   command rm -f -- $png
-  port=$(( 6000 + RANDOM % 50 ))
+  port=$(vnc_port $plan_id)
   # vnc-bridge.py looks the running domain up by name-label once: the copy's real name as read back from dom0.
   [[ -n $copy_name ]] || return 1
-  python3 $here/vnc-bridge.py "$copy_name" $port > $tmp/bridge.log 2>&1 &
+  # The vnc venv's interpreter (as vnc-type-secret.sh), so the bridge runs where vncdotool is installed.
+  [[ -x $VNCPY ]] || return 1
+  $VNCPY $here/vnc-bridge.py "$copy_name" $port > $tmp/bridge.log 2>&1 &
   bpid=$!
   for i in {1..100}; do
     grep -q '^bridge for' $tmp/bridge.log 2>/dev/null && { ready=1; break; }
@@ -540,12 +566,17 @@ if [[ ! $left =~ '^[0-9]+$' ]]; then
   [[ $e == refused:* ]] && fail guard "the destroy guard refused: ${e#refused: }; nothing was destroyed"
   fail uninstall "$e"
 fi
+print -r -- "$o" | sed -n 's/^DESTROYED vdi /disk destroyed after vm-uninstall: /p' | while IFS= read -r l; do step uninstall "$l"; done
 if (( left > 0 )); then
   lo=${(j:, :)${(f)"$(print -r -- "$o" | sed -n 's/^LEFTOVER //p')"}}
-  copy=""   # the VM is gone (or named in the leftovers): nothing to shut down
+  # The copy stays named in the final line (review fix 2). With the VM itself gone only disks are left: fail() records them.
+  if ! print -r -- "$o" | grep -q '^LEFTOVER vm '; then
+    copy_gone=1
+    leftovers=${(j:, :)${(f)"$(print -r -- "$o" | sed -n 's/^LEFTOVER vdi //p')"}}
+  fi
   fail uninstall "$left item(s) left after xe vm-uninstall of copy $copy_uuid: $lo"
 fi
-copy=""
+copy_gone=1
 
 # ================= the ending =================
 emit_proof

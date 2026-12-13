@@ -25,7 +25,7 @@ source $here/restore-test.sh 2>/dev/null
 SRC=00000000-0000-4000-8000-0000000000a1
 # ---- valid_args ----
 valid_args guest-a $SRC p-abcdefghij01 >/dev/null && ok "args: a normal call passes" || bad "args: normal call refused"
-valid_args "ZX0 WVM 2019" $SRC p-abcdefghij01 >/dev/null && ok "args: a name with spaces passes" || bad "args: name with spaces refused"
+valid_args "vm alpha 01" $SRC p-abcdefghij01 >/dev/null && ok "args: a name with spaces passes" || bad "args: name with spaces refused"
 for a in "'' $SRC p-abcdefghij01" "guest-a not-a-uuid p-abcdefghij01" "guest-a $SRC p-short" "guest-a $SRC P-ABCDEFGHIJ01" "guest;rm $SRC p-abcdefghij01" "guest-a ${SRC:u} p-abcdefghij01"; do
   local -a v=(${(Q)${(z)a}})
   valid_args "${v[@]}" >/dev/null && bad "args: accepted $a" || ok "args: refused $a"
@@ -76,12 +76,19 @@ for case_ in "VIFS 0/VIFS 1" "VIFS 0/VIFS ?" "POWER halted/POWER running" "NAME_
   from=${case_%%/*} to=${case_#*/}
   judge_isolation "${good/$from/$to}" $SRC >/dev/null && bad "isolation: accepted '$to'" || ok "isolation: refused '$to'"
 done
+judge_isolation "${good/VIFS 0/VIFS ?}" $SRC >/dev/null && bad "isolation: accepted VIFS ? (xe failed)" || ok "isolation: VIFS ? (xe failed) refused"
 judge_isolation "${good/VIFS 0/}" $SRC >/dev/null && bad "isolation: accepted a read-back without a VIFS line" || ok "isolation: no VIFS line refused"
 
-# ---- metrics_ok <OSVER> <PVDRV> (review focus 5) ----
-metrics_ok yes no && ok "metrics: Linux os-version present" || bad "metrics linux"
-metrics_ok no yes && ok "metrics: Windows PV drivers, no os-version" || bad "metrics windows"
-metrics_ok no no && bad "metrics: nothing accepted" || ok "metrics: nothing = not yet"
+# ---- metrics_ok <OSVER> <PVDRV> <WINDOWS> (R5; review focus 5) ----
+metrics_ok yes no no && ok "metrics: Linux os-version present" || bad "metrics linux"
+metrics_ok no yes no && bad "metrics: a Linux source passed on PV drivers alone" || ok "metrics: Linux needs os-version (PV drivers alone refused)"
+metrics_ok no yes yes && ok "metrics: Windows PV drivers, no os-version" || bad "metrics windows"
+metrics_ok yes no yes && ok "metrics: Windows with os-version" || bad "metrics windows osver"
+metrics_ok no no yes && bad "metrics: nothing accepted" || ok "metrics: nothing = not yet"
+
+# ---- vnc_port <plan id>: a fixed number per plan in 6100-6999 ----
+(( $+functions[vnc_port] )) && [[ $(vnc_port p-abcdefghij01) == $(vnc_port p-abcdefghij01) ]] && (( $(vnc_port p-abcdefghij01) >= 6100 && $(vnc_port p-abcdefghij01) <= 6999 )) &&
+  ok "vnc_port: stable and in 6100-6999" || bad "vnc_port"
 
 print -r -- "$n checks, $fails failed"
 exit $fails

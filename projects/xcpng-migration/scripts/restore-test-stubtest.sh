@@ -88,13 +88,16 @@ case $1 in
       print -r -- $c > $S/vif/00000000-0000-4000-8000-0000000f0001
       print -r -- $c > $S/vif/00000000-0000-4000-8000-0000000f0002
       [[ -e $S/flag-vif-stick ]] && touch $S/vifstick-00000000-0000-4000-8000-0000000f0002
-      print -r -- "$c Disk $RST_CVDI false" > $S/vbd/00000000-0000-4000-8000-0000000e0001
+      ow=false; [[ -e $S/flag-owner-true ]] && ow=true
+      print -r -- "$c Disk $RST_CVDI false $ow" > $S/vbd/00000000-0000-4000-8000-0000000e0001
       print 10737418240 > $S/vdi/$RST_CVDI
-      if [[ -e $S/flag-cd-iso ]]; then print -r -- "$c CD 00000000-0000-4000-8000-00000000d150 false" > $S/vbd/00000000-0000-4000-8000-0000000e0002
-      else print -r -- "$c CD - true" > $S/vbd/00000000-0000-4000-8000-0000000e0002; fi
-      [[ -e $S/flag-shared-vdi ]] && print -r -- "$RST_OTHER Disk $RST_CVDI false" > $S/vbd/00000000-0000-4000-8000-0000000e0009
+      if [[ -e $S/flag-cd-iso ]]; then print -r -- "$c CD 00000000-0000-4000-8000-00000000d150 false false" > $S/vbd/00000000-0000-4000-8000-0000000e0002
+      else print -r -- "$c CD - true false" > $S/vbd/00000000-0000-4000-8000-0000000e0002; fi
+      [[ -e $S/flag-shared-vdi ]] && print -r -- "$RST_OTHER Disk $RST_CVDI false false" > $S/vbd/00000000-0000-4000-8000-0000000e0009
       [[ -e $S/flag-over80 ]] && print -r -- "00000000-0000-4000-8000-00000000500a 1000000000000 850000000000" > $S/sr
     fi
+    [[ -e $S/flag-sr-fail-after-import ]] && print -r -- "00000000-0000-4000-8000-00000000500a x y" > $S/sr
+    [[ -e $S/flag-term-at-restore ]] && kill -TERM $(<$S/scriptpid)
     fb=bk-0; [[ -e $S/flag-other-point ]] && fb=bk-1
     print "importing..."
     print -r -- "{\"restoredVm\":\"$c\",\"fromBackup\":\"$fb\",\"timestamp\":\"$(iso $(( now - 3600 )))\"}" ;;
@@ -111,7 +114,9 @@ time.sleep(30)' > $X/scripts/vnc-bridge.py
 print -r -- '#!/bin/zsh
 print -r -- "vncdo $*" >> $RST_STATE/calls
 [[ $3 == capture ]] && print "PNG" > $4' > $H/.local/share/vmh000-xcpng/vncvenv/bin/vncdo
-chmod +x $H/.local/share/vmh000-xcpng/vncvenv/bin/vncdo
+print -r -- '#!/bin/zsh
+exec /usr/bin/python3 "$@"' > $H/.local/share/vmh000-xcpng/vncvenv/bin/python
+chmod +x $H/.local/share/vmh000-xcpng/vncvenv/bin/vncdo $H/.local/share/vmh000-xcpng/vncvenv/bin/python
 
 # ---------------- PATH shims ----------------
 # ssh: run the real restore-dom0.sh (stdin) with /bin/bash against the fake xe; anything else is a violation.
@@ -151,13 +156,15 @@ case $sub in vm-param-add|vm-param-remove|vm-param-set|vm-start|vm-unpause|vm-sh
   [[ ${a[uuid]-} == $RST_SRC ]] && viol "write to the source: $sub $*" ;;
   vif-destroy) [[ $(cat $S/vif/${a[uuid]-none} 2>/dev/null) == $RST_SRC ]] && viol "VIF of the source destroyed" ;;
 esac
-case $sub in vm-reboot|vm-destroy|vdi-destroy|vif-create|vif-plug|vm-hard-shutdown|vm-hard-reboot|vm-reset-powerstate) viol "forbidden verb $sub" ;; esac
+case $sub in vm-reboot|vm-destroy|vif-create|vif-plug|vm-hard-shutdown|vm-hard-reboot|vm-reset-powerstate) viol "forbidden verb $sub" ;; esac
 u=${a[uuid]-}
 V=$S/vm/$u
 case $sub in
   vm-list)
     if [[ -n ${a[uuid]-} ]]; then [[ -d $V ]] && print -r -- $u || print ""
-    elif [[ -n ${a[snapshot-of]-} ]]; then [[ -e $S/flag-has-snapshot && ${a[snapshot-of]} == $RST_COPY ]] && print 00000000-0000-4000-8000-0000000005aa || print ""
+    elif [[ -n ${a[snapshot-of]-} ]]; then
+      [[ -e $S/flag-snaplist-fail ]] && exit 1
+      [[ ${a[is-a-snapshot]-} == true && -e $S/flag-has-snapshot && ${a[snapshot-of]} == $RST_COPY ]] && print 00000000-0000-4000-8000-0000000005aa || print ""
     fi ;;
   vm-param-get)
     [[ -d $V ]] || { print -u2 "The uuid you supplied was invalid."; exit 1; }
@@ -172,6 +179,7 @@ case $sub in
       is-a-template|is-a-snapshot|is-control-domain) print false ;;
       os-version) [[ -s $V/osver ]] && print "name: Fake Linux; major: 9" || print "<not in database>" ;;
       PV-drivers-detected) [[ -e $V/pvdrv ]] && print true || print false ;;
+      platform) [[ ${a[param-key]-} == viridian && $u == $RST_SRC && -e $S/flag-windows ]] && print true || print false ;;
       *) print -u2 "unknown param"; exit 1 ;;
     esac ;;
   vm-param-add)
@@ -182,7 +190,7 @@ case $sub in
     else command rm -f -- $V/oc/${a[param-key]}; fi ;;
   vm-param-set)
     for k in ${(k)a}; do [[ $k == other-config:* ]] && print -r -- ${a[$k]} > $V/oc/${k#other-config:}; done ;;
-  vif-list) join $(vifs_of ${a[vm-uuid]}) ;;
+  vif-list) [[ -e $S/flag-vif-list-fail ]] && { print -u2 "xe: connection refused"; exit 1; }; join $(vifs_of ${a[vm-uuid]}) ;;
   vif-destroy) [[ -e $S/vifstick-$u ]] && exit 1; command rm -f -- $S/vif/$u ;;
   vbd-list)
     if [[ -n ${a[vdi-uuid]-} ]]; then join $(vbds_where 3 ${a[vdi-uuid]})
@@ -197,6 +205,12 @@ case $sub in
     case ${a[param-name]} in type) print $r[2] ;; vdi-uuid) [[ $r[3] == - ]] && print "<not in database>" || print -r -- $r[3] ;; empty) print $r[4] ;; esac ;;
   vdi-param-get) cat $S/vdi/$u ;;
   vdi-list) [[ -f $S/vdi/$u ]] && print -r -- $u || print "" ;;
+  vdi-destroy)
+    [[ $u == $RST_SRC_VDI ]] && viol "vdi-destroy of the source disk"
+    [[ -n $(vbds_where 3 $u) ]] && viol "vdi-destroy of a disk with a VBD"
+    [[ -e $S/flag-vdi-destroy-fail ]] && exit 1
+    command rm -f -- $S/vdi/$u ;;
+  vm-pause) [[ $(<$V/power) == running ]] || viol "pause of a VM that is not running"; print paused > $V/power ;;
   sr-list) [[ ${a[name-label]} == "Local storage" ]] && print -r -- ${$(<$S/sr)[(w)1]} ;;
   sr-param-get) local -a r=(${=$(<$S/sr)}); [[ ${a[param-name]} == physical-size ]] && print $r[2] || print $r[3] ;;
   vm-start)
@@ -210,10 +224,12 @@ case $sub in
     [[ -n $(vifs_of $u) ]] && viol "vm-unpause with a VIF"
     print running > $V/power
     if [[ ! -e $S/flag-no-metrics ]]; then
-      if [[ -e $S/flag-windows ]]; then touch $V/pvdrv; else print x > $V/osver; touch $V/pvdrv; fi
+      if [[ -e $S/flag-windows || -e $S/flag-pv-only ]]; then touch $V/pvdrv; else print x > $V/osver; touch $V/pvdrv; fi
     fi
     [[ -e $S/flag-vif-after-boot ]] && print -r -- $u > $S/vif/00000000-0000-4000-8000-0000000f0008
     [[ -e $S/flag-term-at-unpause ]] && kill -TERM $(<$S/scriptpid)
+    # the whole process group (a Mac shutdown): the script and its lim are killed; the answer of this ssh is lost (exit 1, no line)
+    [[ -e $S/flag-term-group ]] && { kill -TERM -- -$(<$S/scriptpid); exit 1; }
     : ;;
   vm-shutdown)
     (( ${flags[(I)--force]} )) || [[ -n ${a[force]-} ]] && viol "forced shutdown"
@@ -224,7 +240,7 @@ case $sub in
   vm-uninstall)
     [[ $(<$V/power) == halted ]] || viol "uninstall of a running VM"
     [[ ${a[force]-} == true ]] || exit 1
-    for f in $S/vbd/*(N); do local -a r=(${=$(<$f)}); if [[ $r[1] == $u ]]; then [[ $r[2] == Disk && ! -e $S/flag-vdi-leftover ]] && command rm -f -- $S/vdi/$r[3]; command rm -f -- $f; fi; done
+    for f in $S/vbd/*(N); do local -a r=(${=$(<$f)}); if [[ $r[1] == $u ]]; then [[ $r[2] == Disk && $r[5] == true ]] && command rm -f -- $S/vdi/$r[3]; command rm -f -- $f; fi; done
     for f in $S/vif/*(N); do [[ $(<$f) == $u ]] && command rm -f -- $f; done
     command rm -rf -- $V ;;
   *) print -u2 "fake xe: unknown $sub"; exit 1 ;;
@@ -239,7 +255,7 @@ new_host() {
   local V=$S/vm/$SRC; mkdir -p $V/oc
   print -r -- "guest-a" > $V/name; print running > $V/power; print 3 > $V/domid; print 20261201T00:00:00Z > $V/start
   print -l -- os:rhel vmh-agent hostkey-ed25519-abc sbx-ca agent-built keep-me > $V/tags
-  print -r -- "$SRC Disk $SVDI false" > $S/vbd/00000000-0000-4000-8000-0000000e00a1
+  print -r -- "$SRC Disk $SVDI false true" > $S/vbd/00000000-0000-4000-8000-0000000e00a1
   print 8589934592 > $S/vdi/$SVDI
   print -r -- $SRC > $S/vif/00000000-0000-4000-8000-0000000f00a1
   V=$S/vm/$OTHER; mkdir -p $V/oc; print -r -- other > $V/name; print running > $V/power; print -l -- os:rocky > $V/tags
@@ -250,7 +266,7 @@ new_host() {
   command rm -rf -- $H/.local/share/vmh000-xcpng/restores $H/.local/share/vmh000-xcpng/ops.lock
   return 0
 }
-ENVS=(HOME=$H PATH=$B:$PATH RST_STATE=$S RST_SRC=$SRC RST_COPY=$COPY RST_OTHER=$OTHER RST_CVDI=$CVDI)
+ENVS=(HOME=$H PATH=$B:$PATH RST_STATE=$S RST_SRC_VDI=$SVDI RST_SRC=$SRC RST_COPY=$COPY RST_OTHER=$OTHER RST_CVDI=$CVDI)
 # run_live <vm name> <source uuid> [plan for the lock]: the LIVE script under a broker-like wrapper: the lock record names
 # this wrapper's pid and the plan, and the script is the wrapper's child (backgrounded, so a fake can signal it).
 run_live() {
@@ -259,7 +275,7 @@ run_live() {
       L=~/.local/share/vmh000-xcpng/ops.lock; rm -rf $L; mkdir -p $L
       print -r -- "{\"holder\":\"broker-plan:$1\",\"op\":\"x\",\"pid\":$$,\"since\":\"2026-12-13T11:00:00Z\",\"vms\":[\"guest-a\"]}" > $L/owner.json
       shift
-      zsh "$@" 2>&1 & sp=$!; print -r -- $sp > $RST_STATE/scriptpid; wait $sp; exit $?' job $lp $X/scripts/restore-test.sh "$1" "$2" $PLAN 2>&1); rc=$?
+      perl -e '"'"'setpgrp(0, 0); exec @ARGV'"'"' zsh "$@" 2>&1 & sp=$!; print -r -- $sp > $RST_STATE/scriptpid; wait $sp; exit $?' job $lp $X/scripts/restore-test.sh "$1" "$2" $PLAN 2>&1); rc=$?
   post
 }
 # run_dry <vm name> <source uuid>: RESTORE_DRYRUN=1, no lock
@@ -274,6 +290,12 @@ line_no() { local x=$(print -r -- "$calls" | grep -nF -- "$1" | head -1); print 
 pj() { print -r -- "$proof" | jq -r "$1" 2>/dev/null; }
 copy_exists() { [[ -d $S/vm/$COPY ]]; }
 copy_power() { cat $S/vm/$COPY/power 2>/dev/null; }
+# copy_isolated: the kept copy has no VIF, no auto_poweron, restore-test-of = the source, and none of the inherited tags
+copy_isolated() {
+  local f; for f in $S/vif/*(N); do [[ $(<$f) == $COPY ]] && return 1; done
+  [[ ! -e $S/vm/$COPY/oc/auto_poweron && $(cat $S/vm/$COPY/oc/restore-test-of 2>/dev/null) == $SRC ]] || return 1
+  ! grep -qE '^(os:|vmh-agent$|agent-built$|sbx-|hostkey-)' $S/vm/$COPY/tags
+}
 # inv <label>: invariants for every scenario: no violation recorded by the fakes; never a hard or forced shutdown
 inv() {
   [[ -z $viols ]] && ok "$1: no violation (no start with a VIF, no forced shutdown, no write to the source)" || bad "$1: violations: ${viols//$'\n'/ | }"
@@ -310,6 +332,7 @@ has "xe vm-shutdown uuid=$COPY" && has "xe vm-uninstall uuid=$COPY force=true" &
 [[ -d $S/vm/$SRC && -f $S/vdi/$SVDI && $(<$S/vm/$SRC/power) == running ]] && ok "A: the source untouched (running, disk present)" || bad "A: source touched"
 [[ $(pj .copy_name) == "[restore test] guest-a (20261129T220856Z)" ]] && ok "A: PROOF names the copy by its real, suffixed name-label" || bad "A: copy_name $(pj .copy_name)"
 has "vnc-bridge [restore test] guest-a (20261129T220856Z) " && ok "A: the console bridge is opened on the copy's real (suffixed) name" || bad "A: bridge name wrong"
+(( $(line_no "xe vm-uninstall") < $(line_no "xe vdi-destroy uuid=$CVDI") )) && ok "A: the copy's unowned disk destroyed after vm-uninstall" || bad "A: no vdi-destroy of the copy's disk"
 grep -q "Restore test guest-a OK" $X/LOG.md && ok "A: LOG.md entry" || bad "A: no LOG.md entry"
 print -r -- "$out" | grep -vE '^(STEP |PROOF |RESTORE_OK |RESTORE_FAILED )' | grep -q . && bad "A: a line outside the contract: $(print -r -- "$out" | grep -vE '^(STEP |PROOF |RESTORE_)' | head -1)" || ok "A: every line is STEP, PROOF or the final line"
 print -r -- "$out" | grep -q 'name: Fake Linux' && bad "A: guest text (os-version) printed" || ok "A: no guest text printed"
@@ -341,8 +364,8 @@ inv D
 # ===== D2. a VIF appears after the boot: shut down cleanly, failed, kept =====
 new_host vif-after-boot
 run_live guest-a $SRC
-[[ $rc == 1 && $last == "RESTORE_FAILED isolate "* ]] && has "xe vm-shutdown uuid=$COPY" && [[ $(copy_power) == halted ]] && ! has vm-uninstall &&
-  ok "D2: VIF after boot -> clean shutdown, RESTORE_FAILED isolate, copy kept halted" || bad "D2: rc $rc last '$last'"
+[[ $rc == 1 && $last == "RESTORE_FAILED isolate "*paused* ]] && has "xe vm-pause uuid=$COPY" && ! has "xe vm-shutdown" && [[ $(copy_power) == paused ]] && ! has vm-uninstall &&
+  ok "D2: VIF after boot -> paused at once (no clean shutdown), RESTORE_FAILED isolate, copy kept paused" || bad "D2: rc $rc last '$last'"
 inv D2
 
 # ===== E. guest metrics never appear: clean shutdown, kept (review focus 2) =====
@@ -449,9 +472,58 @@ run_live guest-a $SRC
 [[ $rc == 0 && $last == "RESTORE_OK guest-a $COPY" && $(pj .screenshot) == null ]] && ok "O: screenshot failure does not fail the proof (screenshot null)" || bad "O: rc $rc last '$last'"
 
 # ===== P. a disk left behind after the uninstall =====
-new_host vdi-leftover
+new_host vdi-destroy-fail
 run_live guest-a $SRC
-[[ $rc == 1 && $last == "RESTORE_FAILED uninstall "* ]] && ok "P: leftover disk -> RESTORE_FAILED uninstall" || bad "P: rc $rc last '$last'"
+[[ $rc == 1 && $last == "RESTORE_FAILED uninstall "* && $last == *$COPY* && $last == *$CVDI* ]] && ok "P: leftover disk -> RESTORE_FAILED uninstall, naming the copy and the disk" || bad "P: rc $rc last '$last'"
+grep -q "$CVDI" $X/CHANGES.md && ok "P: CHANGES.md row names the leftover disk" || bad "P: no CHANGES.md row for the disk"
+inv P
+# ===== P2. disks owned by their VBD go with vm-uninstall: nothing left to destroy =====
+new_host owner-true
+run_live guest-a $SRC
+[[ $rc == 0 && $last == "RESTORE_OK guest-a $COPY" && ! -f $S/vdi/$CVDI ]] && ! has "xe vdi-destroy" && ok "P2: owned disk removed by vm-uninstall, no vdi-destroy" || bad "P2: rc $rc last '$last'"
+inv P2
+
+# ===== R. review fix round 1 =====
+# R1 a failing vif-list reads as "?", never 0: never started, kept isolated as far as it went
+new_host vif-list-fail
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED isolate "* ]] && ! has "xe vm-start" && ok "R1: vif-list failing -> RESTORE_FAILED isolate, never started" || bad "R1: rc $rc last '$last'"
+inv R1
+# R2 early exits after the import leave an ISOLATED, halted copy
+for fl step in over80 storage sr-fail-after-import storage; do
+  new_host $fl
+  run_live guest-a $SRC
+  [[ $rc == 1 && $last == "RESTORE_FAILED $step "* ]] && [[ $(copy_power) == halted ]] && copy_isolated && ! has "xe vm-start" &&
+    ok "R2 $fl: RESTORE_FAILED $step, the kept copy is isolated and halted" || bad "R2 $fl: rc $rc last '$last' isolated=$(copy_isolated && print yes || print no)"
+  inv "R2 $fl"
+done
+new_host term-at-restore
+run_live guest-a $SRC
+[[ $rc == 143 ]] && ! print -r -- "$out" | grep -qE '^RESTORE_' && copy_isolated && [[ $(copy_power) == halted ]] && ! has "xe vm-start" &&
+  ok "R2 TERM during the import: exit 143, no final line, the copy isolated and halted" || bad "R2 term-at-restore: rc $rc last '$last'"
+inv "R2 term"
+# R3 TERM to the whole process group (the in-flight ssh answer lost): still exit 143, no final line
+new_host term-group
+run_live guest-a $SRC
+[[ $rc == 143 ]] && ! print -r -- "$out" | grep -qE '^RESTORE_' && ! has vm-uninstall && copy_exists &&
+  ok "R3 TERM to the process group: exit 143, no RESTORE_ line, copy kept" || bad "R3: rc $rc last '$last'"
+inv R3
+# R4 snapshot listing fails: the guard fails closed
+new_host snaplist-fail
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED guard "* ]] && ! has "xe vm-uninstall" && ok "R4: snapshot list unreadable -> guard refuses" || bad "R4: rc $rc last '$last'"
+# R5 a Linux source needs os-version: PV drivers alone are not enough (R5)
+new_host pv-only
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED boot "* ]] && ok "R5: Linux source with PV drivers but no os-version -> RESTORE_FAILED boot" || bad "R5: rc $rc last '$last'"
+inv R5
+# R6 the screenshot bridge runs on the vnc venv's interpreter, on a socket number derived from the plan id
+new_host
+run_live guest-a $SRC
+b1=$(print -r -- "$calls" | sed -n 's/^vnc-bridge .* \([0-9]*\)$/\1/p')
+run_live guest-a $SRC
+b2=$(print -r -- "$calls" | sed -n 's/^vnc-bridge .* \([0-9]*\)$/\1/p' | tail -1)
+[[ -n $b1 && $b1 == $b2 ]] && (( b1 >= 6100 && b1 <= 6999 )) && ok "R6: bridge socket number $b1 derived from the plan id" || bad "R6: bridge numbers '$b1' '$b2'"
 
 # ===== Q. dry run: reads only, prints the planned xe steps (Ambition 5) =====
 new_host
