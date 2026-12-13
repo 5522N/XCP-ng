@@ -15,9 +15,10 @@
 #     BIOS_OK <setting> <value>                                      the value is active and the watch passed
 #     BIOS_BACKED_OUT <setting> <value> -> <previous> (<reason>)      backed out; the previous value is active again
 #     BIOS_FAILED <step> <reason>                                     anything else (reason at most 400 characters)
-#   reasons of a back-out: ctrl, slot, blind (the rule), a1 (an overheat episode, or guests going down without this job),
+#   reasons of a back-out: ctrl, slot, blind (the rule), a1 (an overheat episode, or guests going down while one is open),
+#   guests (guests going down without this job and with no A1 record open),
 #   stop (the owner's Stop), lock (the lock did not become a job lock within T_KIND), not-active (the value was not active
-#   after the boot), checks (XO or host-health failed after the experiment's reboot), late (a resumed watch could no longer
+#   after the boot, or on a resume of the watch: not active, or pending differs), checks (XO or host-health failed after the experiment's reboot), late (a resumed watch could no longer
 #   end before 21:30).
 #   TERM, HUP or INT (the Mac shutting down, the broker gone): exit 143 with NO final line; the state files stay as they are
 #   and the broker runs the same command again (resume).
@@ -64,12 +65,16 @@
 #   PATCH refused                     pending still previous (re-set if not)            BIOS_FAILED patch
 #   experiment cycle ends before the reboot (guest-halt, running-vm, never rebooted, Stop, record/autopilot refusal):
 #                                     guests started again, previous set pending again  BIOS_FAILED <code> (stopped: stopped)
-#   experiment cycle: dom0 did not come back                                          BIOS_FAILED dom0-timeout (PUSH!)
+#   experiment cycle: dom0 did not come back (or its state file is unreadable on resume): best effort, the previous value
+#                                     set pending again (said in the detail and the PUSH!)  BIOS_FAILED dom0-timeout|state
+#   an unexpected exit after the experiment's write (any phase before the back-out's write): the same best effort,
+#                                     BIOS_FAILED aborted
 #   experiment cycle: XO or host-health failed after the reboot   back-out (checks)
 #   experiment cycle: only addresses or Azure Arc failed          a WARNING line; the experiment goes on (they say
 #                                     nothing about the BIOS value; the guests run)
 #   value not active after the boot   back-out (not-active): previous pending, normally no reboot needed
-#   watch: rule, A1, Stop, lock       back-out (ctrl|slot|blind|a1|stop|lock)
+#   watch: rule, A1, guests, Stop, lock  back-out (ctrl|slot|blind|a1|guests|stop|lock); a Stop during the prove-active
+#                                     polls after the reboot also backs out (stop)
 #   watch passed                      value active                                      BIOS_OK
 #   back-out: previous active         BIOS_BACKED_OUT (addresses/Arc/health failures of its cycle are WARNING lines and a PUSH!)
 #   back-out: cycle ends before the reboot, dom0 timeout, previous not active, A1 still open after T_A1WAIT
@@ -96,7 +101,8 @@
 #
 # A1 (the hardware monitor's overheat action; Review Focus 5): an episode is open when hardware-state.json has st.a1 and
 #   a1Closed is not true (bios-lib.zsh bios_a1_state). An open one refuses the start; during the watch it, or any guest the
-#   experiment's cycle recorded found not running on dom0, ends the watch as a back-out (a1). An unreadable file refuses the
+#   experiment's cycle recorded found not running on dom0, ends the watch as a back-out (a1 when an A1 record is open, else
+#   guests). An unreadable file refuses the
 #   start, does not end the watch (one WARNING) and does not hold the back-out (the safe direction).
 #
 # Records: LOG.md lines per phase (local file, not tracked) and one CHANGES.md row at the end once a BIOS value was written.
@@ -243,7 +249,7 @@ def nat(x, hi): return isinstance(x, int) and not isinstance(x, bool) and 0 <= x
 if r["watch_started"] is not None and not nat(r["watch_started"], 10**11): die("watch_started is malformed")
 if not nat(r["backout_attempt"], 9): die("backout_attempt is malformed")
 if r["ctrl_slot"] is not None and not nat(r["ctrl_slot"], 99): die("ctrl_slot is malformed")
-if r["backout_reason"] is not None and r["backout_reason"] not in ("ctrl", "slot", "blind", "a1", "stop", "lock", "not-active", "checks", "late"): die("backout_reason is unknown")
+if r["backout_reason"] is not None and r["backout_reason"] not in ("ctrl", "slot", "blind", "a1", "guests", "stop", "lock", "not-active", "checks", "late"): die("backout_reason is unknown")
 fin = r["final"]
 if r["phase"] == "done":
     if not (isinstance(fin, str) and re.fullmatch(r"BIOS_(OK|BACKED_OUT|FAILED) [ -~]{1,600}", fin)) or r["code"] not in (0, 1): die("the recorded final line is malformed")
@@ -301,7 +307,7 @@ bios_prove_active() {
     pa_last=$(bios_get active)
     [[ $pa_last == $1 ]] && return 0
     (( $(bios_now) - t0 >= T_ACTIVE )) && return 1
-    sleep $T_ACTIVE_POLL
+    psleep $T_ACTIVE_POLL   # in T_PIECE pieces: a Stop's trap runs between them
   done
 }
 
@@ -402,21 +408,6 @@ bc_ap_restore() {
   (( ap_restore_failed )) && bc_warn+="autopilot: it could not be switched back on (autopilot-ctl.sh on); "
   return 0
 }
-# resume_ap_gate: as host-maintenance.sh: on a resume, switch the autopilot on again only if it reads off AND its switch
-# file was not changed after the cycle was recorded (a later change is the owner's).
-resume_ap_gate() {
-  (( ap_changed )) || return 0
-  local now mt
-  now=$(ap_read)
-  case $now in
-    on) ap_changed=0; say "autopilot already on: left as it is" ;;
-    off)
-      mt=$(/usr/bin/stat -f %m $AP_FILE 2>/dev/null)
-      if [[ $mt == <-> && $rec_epoch == <-> ]] && (( mt <= rec_epoch )); then :
-      else ap_changed=0; say "autopilot left off: its switch was changed after the cycle was recorded, or the times could not be read"; fi ;;
-    *) ap_changed=0; say "autopilot left as it is: its switch could not be read" ;;
-  esac
-}
 # bc_end_before <code> <detail>: a cycle that ended before its reboot, guests already back: final line (stopped or
 # failed, guests_held false), autopilot restored, bc_code/bc_detail set.
 bc_end_before() {
@@ -505,17 +496,11 @@ bc_after_boot() {
   [[ -n $bc_warn ]] && say "WARNING after the cycle: ${bc_warn%; }"
   return 0
 }
-# state_peek <file>: classify a cycle file WITHOUT loading it into this shell: "ok <job> <mode> <last> <final>" or "bad"
-state_peek() { ( cycle_state_load $1 >/dev/null 2>&1 || { print bad; exit 0; }; print -r -- "ok $cs_job $cs_mode $cs_last $cs_final" ); }
-rec_epoch_of() {
-  /usr/bin/python3 -I -c 'import calendar, json, sys, time
-try:
-    with open(sys.argv[1], encoding="utf-8") as h: at = json.loads(h.readline())["at"]
-    print(calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ")))
-except Exception: pass' $1 2>/dev/null
-}
+# state_peek, rec_epoch_of and resume_ap_gate: lib/host-cycle.zsh (shared with host-maintenance.sh).
 # bc_resume <tag>: go on with a cycle whose job died (same return codes as bc_fresh). A cycle whose final line is already
-# written is classified from the file: done -> 0; guests held -> 2; the host came back (host_back) -> 0; else -> 1.
+# written is classified from the file: done -> 0; guests held -> 2; the host rebooted (a host_rebooting or host_back step,
+# or dom0 answering with another boot id than the recorded one: the XO-failed ending writes no host_back) -> 0; else -> 1
+# (dom0 on the recorded boot id, or silent with no reboot step: the cycle ended before its reboot).
 bc_resume() {
   local f=$(cyc_file $1) pk
   local -a w
@@ -527,7 +512,12 @@ bc_resume() {
     if [[ -n $(jq -c 'select(.guests_held? == true)' $f 2>/dev/null) ]]; then
       bc_code=dom0-timeout bc_detail="the $1 cycle had ended with the guests held down (the host did not come back)"; return 2
     fi
-    has_step $f host_back && { say "the $1 cycle had ended after the host came back: going on"; return 0; }
+    local b0 bn o
+    b0=$(head -1 $f | jq -r '.boot0 // ""' 2>/dev/null)
+    o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID '); bn=${o#BOOTID }
+    if has_step $f host_rebooting || has_step $f host_back || [[ $bn =~ '^[0-9a-f-]{36}$' && -n $b0 && $bn != $b0 ]]; then
+      say "the $1 cycle had ended after the host rebooted: going on"; return 0
+    fi
     bc_code=resumed bc_detail="the $1 cycle had ended before the host went down; the host was not touched"
     return 1
   fi
@@ -553,6 +543,11 @@ bc_resume() {
 # action (host-maintenance.sh maint_resume_backout's rule): dom0 silent after guests_down = the reboot is in flight (wait
 # for it); a NEW boot id = it landed (on as after host_back); the OLD id with the host enabled = it was never sent: host
 # enabled, the guests started again (1, resumed); nothing within T_DOM0_BACK = nothing started (2).
+# Not shared with host-maintenance.sh's maint_resume_backout / maint_resume_inflight on purpose (Task 3 review item 4):
+# those end the job themselves (maint_finish with MAINT_* lines and pushes) and interleave the power-off mode's iLO reads
+# inside the same wait loop; this job has only the reboot mode and needs a return code so it can go on (watch or back-out).
+# Lifting a common core would mean restructuring maint_resume_backout's loop, a tested live path, for no behaviour gain.
+# The rules are the same (never send a power action on resume; old boot id + host enabled = never sent; new id = landed).
 bc_resume_backout() {
   local o b t0=$SECONDS en stopped
   say "the cycle stopped before its power action was proven: waiting for dom0 (at most ${T_DOM0_BACK} s)"
@@ -621,7 +616,7 @@ bios_finish() {
             push "BIOS experiment backed out ($bo_reason): $setting $previous active again$q" ;;
     *)      bios_log FAILED "${code:-aborted}: $detail"
             bios_changes "FAILED ${code:-aborted}: $detail"
-            push -e "BIOS experiment FAILED: ${code:-aborted}" ;;
+            push -e "BIOS experiment FAILED: ${code:-aborted}${pr_note:+; $pr_note}" ;;
   esac
   final_done=1
   print -r -- "$fin_line"
@@ -638,17 +633,27 @@ gate_refuse() {
 # refuse <code> <detail>: the final line only, for refusals before anything is read (arguments, dry-run switch, lock).
 refuse() { final_done=1; local d=${2//[[:cntrl:]]/ }; print -r -- "BIOS_FAILED $1 ${d[1,400]}"; exit 1; }
 
+# prev_restore: best effort, set the previous value pending again (bios_set_pending is idempotent). Prints one fragment
+# for the final detail and sets pr_note for the failed push (Task 3 review items 2 and 3).
+pr_note=""
+prev_restore() {
+  if bios_set_pending $previous; then
+    pr_note="the previous value is pending for the next reboot"
+    print -r -- "the previous value $previous was set pending again (it applies at the next reboot)"
+  else
+    pr_note="the previous value could NOT be set pending"
+    print -r -- "WARNING the previous value $previous could not be set pending ($bp_why): $value may stay or become active; set $previous back by hand"
+  fi
+}
 # revert_and_fail <code> <detail>: an experiment that ended before its reboot: the previous value is set pending again
 # (the experiment must never wait for the next unrelated reboot), then BIOS_FAILED <code>.
 revert_and_fail() {
   local code=$1 detail=$2
+  local note
   if (( patched )); then
-    if bios_set_pending $previous; then
-      detail+="; the previous value $previous is pending again (the host still runs it)"
-      step_line patched "$previous (the experiment's write undone)"
-    else
-      detail+="; WARNING the experimental value $value may still be pending and would apply at the next reboot ($bp_why): set $previous back by hand"
-    fi
+    note=$(prev_restore)
+    [[ $note == WARNING* ]] && pr_note="the previous value could NOT be set pending" || { pr_note="the previous value is pending again"; step_line patched "$previous (the experiment's write undone)"; }
+    detail+="; $note"
   fi
   bios_finish failed $code "$detail"
 }
@@ -674,7 +679,10 @@ backout_run() {
     bs_save || say "WARNING the back-out's write could not be recorded (it goes on)"
     step_line patched "$previous (back-out)"
   fi
-  # 2. never a host cycle while an overheat episode (A1) is open: the lock is still a job lock, so the monitor can act
+  # 2. never a host cycle while an overheat episode (A1) is open. Only a back-out that starts in the watch waits under a job
+  #    lock (the monitor can act, A1b included); one that starts from the experiment phase or a resume waits under the
+  #    maintenance lock, where the monitor refuses to act, so an episode cannot normally open then (one left open from
+  #    before still holds the cycle back).
   t0=$(bios_now)
   while :; do
     a1=$(bios_a1_state $A1F)
@@ -728,6 +736,8 @@ backout_run() {
 # ----- the watch (phase watch) -----
 watch_run() {
   local now at v a1 miss c s warned_a1=0
+  # A late Stop noted before the phase became watch counts as a Stop in the watch (Task 3 review item 1).
+  (( stop_late )) && { stop_watch=1; stop_late=0; }
   phase=watch watch_started=$(bios_now)
   bs_save || say "WARNING the watch could not be recorded in the state file (it goes on)"
   step_line watch-begin "$R_WATCH min; the lock becomes a job lock so the hardware monitor can act"
@@ -758,7 +768,11 @@ watch_run() {
       blind)   backout blind "no usable controller or slot reading for $R_BLIND min" ;;
     esac
     miss=$(guests_missing)
-    [[ -n $miss ]] && backout a1 "guests went down without this job: $miss"
+    if [[ -n $miss ]]; then
+      # An open A1 record makes it the monitor's overheat action; otherwise someone or something else took them down.
+      [[ $(bios_a1_state $A1F) == open ]] && backout a1 "guests went down during an overheat episode (A1): $miss"
+      backout guests "guests went down without this job: $miss"
+    fi
     (( stop_watch )) && backout stop "the owner's Stop during the watch"
     psleep $T_SAMPLE stop_watch
   done
@@ -769,16 +783,21 @@ watch_run() {
 # ----- the experiment after its cycle -----
 # exp_after_cycle <bc rc>: the outcome table's experiment rows.
 exp_after_cycle() {
+  local note
   case $1 in
     0) ;;
     1) if [[ $bc_code == stopped ]]; then revert_and_fail stopped "$bc_detail"; else revert_and_fail $bc_code "$bc_detail"; fi ;;
-    2) bios_finish failed $bc_code "$bc_detail; the experimental value $value may become active when the host comes back, with nobody watching" ;;
+    2) note=$(prev_restore); [[ $note == WARNING* ]] && pr_note="the previous value could NOT be set pending" || pr_note="the previous value is pending for the next reboot"
+       bios_finish failed $bc_code "$bc_detail; $note" ;;
     3) say "WARNING the experiment's cycle failed a check after the reboot ($bc_code: $bc_detail): backing out"
        backout checks "$bc_code after the experiment's reboot" ;;
-    *) bios_finish failed state "$bc_detail; the experimental value $value may be pending or active" ;;
+    *) note=$(prev_restore); [[ $note == WARNING* ]] && pr_note="the previous value could NOT be set pending" || pr_note="the previous value is pending for the next reboot"
+       bios_finish failed state "$bc_detail; $note" ;;
   esac
   (( stop_late )) && backout stop "the owner's Stop during the experiment's cycle (after the reboot was sent)"
   if ! bios_prove_active $value; then backout not-active "after the reboot the active value reads ${pa_last:-nothing}, not $value"; fi
+  # A Stop that came during the prove-active polls (stop_late: the cycle's phase was still "finishing") backs out too
+  (( stop_late )) && backout stop "the owner's Stop after the experiment's reboot"
   step_line active "$value"
   watch_guests=($run_uuids)
   watch_run
@@ -801,7 +820,13 @@ on_exit() {
     [[ -n $CYCLE_STATE ]] && (( ! bc_final )) && bc_final_step failed guests_held=0
     revert_and_fail aborted "the script stopped unexpectedly (exit $rc) before the reboot; the guests were started again"
   fi
-  bios_finish failed aborted "the script stopped unexpectedly (exit $rc) in phase $phase; look at the host: it may run $value with nobody watching"
+  # Anywhere else with the experiment written and no back-out write yet (after the reboot, in the watch): best effort, the
+  # previous value pending, so the next reboot does not keep $value with nobody watching (Task 3 review item 3).
+  local note="" 
+  if [[ $phase == (experiment|watch|backout) ]] && (( patched && ! bo_patched )); then
+    note=$(prev_restore); [[ $note == WARNING* ]] && pr_note="the previous value could NOT be set pending" || pr_note="the previous value is pending for the next reboot"
+  fi
+  bios_finish failed aborted "the script stopped unexpectedly (exit $rc) in phase $phase; look at the host: it may run $value with nobody watching${note:+; $note}"
 }
 job_out=1; exec {job_out}>&1
 trap on_exit EXIT
@@ -887,9 +912,10 @@ if [[ -e $JSF || -L $JSF ]]; then
   case $phase in
     experiment)
       if (( ! patched )); then
-        p=$(bios_get pending)
-        [[ $p == $value ]] && patched=1   # the write landed before it was recorded: undo it below
-        revert_and_fail resumed "the job was interrupted before the experiment's cycle began; the host was not touched"
+        # The write may or may not have landed (an unreadable pending value proves nothing): always set the previous
+        # value pending (idempotent), never the experiment's.
+        patched=1
+        revert_and_fail resumed "the job was interrupted before the experiment's write was recorded; no guest or host action was taken"
       fi
       [[ -e $(cyc_file experiment) ]] || revert_and_fail resumed "the job was interrupted before the experiment's cycle began; the host was not touched"
       bc_resume experiment; rc=$?
@@ -901,8 +927,10 @@ if [[ -e $JSF || -L $JSF ]]; then
       if bios_too_late $(bios_now) $BUDGET_S $R_WATCH; then
         backout late "a full watch plus a back-out cycle could no longer end before 21:30"
       fi
-      act=$(bios_get active)
+      act=$(bios_get active); pend=$(bios_get pending)
       [[ $act == $value ]] || backout not-active "on resume the active value reads ${act:-nothing}, not $value"
+      # A pending value other than the active one would apply at the next reboot unwatched: back out (review minor).
+      [[ $pend == $act ]] || backout not-active "on resume the pending value reads ${pend:-nothing} while $act is active"
       say "restarting the watch from zero (Ruling F: more watching, never less)"
       watch_run ;;
     backout)

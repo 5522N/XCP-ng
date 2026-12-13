@@ -40,6 +40,11 @@ sed -i '' -e 's/^T_HALT=[0-9]*/T_HALT=2/' -e 's/^T_SHUT=[0-9]*/T_SHUT=20/' -e 's
   -e 's/^T_XO=[0-9]*/T_XO=3/' -e 's/^T_HEALTH=[0-9]*/T_HEALTH=2/' -e 's/^T_ADDR=[0-9]*/T_ADDR=2/' -e 's/^T_ARC=[0-9]*/T_ARC=2/' \
   -e 's/^T_CALL=[0-9]*/T_CALL=20/' -e 's/^T_READ=[0-9]*/T_READ=20/' -e 's/^T_A1WAIT=[0-9]*/T_A1WAIT=600/' \
   -e 's/^bios_now() { print -r -- \$EPOCHSECONDS; }/bios_now() { print -r -- $(<$FWT_STATE\/clock); }/' $J
+# An unexpected exit (an error, not a signal) in the watch, injected into the COPY only behind a flag file (review item 3).
+sed -i '' -e '/^    print -r -- "READING \$at \$c \$s"$/a\
+    [[ -e $FWT_STATE/abort-watch ]] \&\& exit 3   # stubtest injection
+' $J
+(( $(grep -c 'FWT_STATE/abort-watch ]]' $J) == 1 )) || { print -r -- "FAIL  injection abort-watch"; exit 1; }
 grep -q '^bios_now() { print -r -- \$(<\$FWT_STATE/clock); }' $J && grep -q '^T_A1WAIT=600' $J && grep -q '^T_DOM0_BACK=3' $J ||
   { print -r -- "FAIL  the copy could not be prepared (clock or limits)"; exit 1; }
 
@@ -155,6 +160,7 @@ case $rel in
       print -n 200
     else
       [[ -e $S/bios-unreadable ]] && { print '{"error":{"code":"iLO.0.10.InsufficientPrivilege"}}'; exit 0; }
+      [[ -e $S/pending-unreadable-once ]] && { command rm -f $S/pending-unreadable-once; print '{"error":{"code":"iLO.0.10.InsufficientPrivilege"}}'; exit 0; }
       print -r -- "{\"ThermalConfig\":\"$(<$S/bios-pending)\"}"
     fi ;;
   Chassis/1/Thermal/)
@@ -230,7 +236,8 @@ case $cmd in
   *host-reboot*)
     print $(( boots + 1 )) > $S/boots
     [[ -e $S/no-apply ]] || command cp -f $S/bios-pending $S/bios-active
-    print running > $S/pw/$FWT_XO ;;
+    print running > $S/pw/$FWT_XO
+    [[ -e $S/dies-on-reboot ]] && touch $S/dom0-dead ;;
   *host-enable*) : ;;
   "azcmagent show"*) print "Agent Status   : Connected" ;;
   powershell*) cat > /dev/null; print "Connected" ;;
@@ -429,7 +436,7 @@ run_scn b8 usr1-at="clean_shutdown"
 [[ $rc == 1 && $last == "BIOS_FAILED stopped "* ]] && ok "B8 Stop before the reboot: BIOS_FAILED stopped" || bad "B8: rc $rc last '$last'"
 chk "B8: no reboot, no watch; the previous value pending again; the guests running" eval '(( $(count "host-reboot") == 0 && $(ocount "^READING ") == 0 )) && [[ $(PEND) == IncreasedCooling && $(cat $S/pw/$GA) == running && $(cat $S/pw/$XO) == running ]]'
 chk "B8: state done; cycle file stopped" eval '[[ $(jphase) == done && $(tail -1 $BD/$PLAN.experiment.json | jq -r .step) == stopped ]]'
-chk "B8: PUSH! FAILED: stopped" eval 'pushes | grep -qx "PUSH! BIOS experiment FAILED: stopped"'
+chk "B8: PUSH! FAILED: stopped, saying the previous value is pending again" eval 'pushes | grep -qx "PUSH! BIOS experiment FAILED: stopped; the previous value is pending again"'
 run_scn b8b usr1-at="host-health"
 common_end "B8b Stop after the reboot" "$(BO stop)" 1
 chk "B8b: the cycle finished, then the back-out (no watch)" eval '(( $(count "host-reboot") == 2 && $(ocount "^READING ") == 0 ))'
@@ -455,6 +462,9 @@ chk "B10b: no reboot; previous pending again (one PATCH, the previous); never th
 prep_b10c() { mkjs experiment 0 0 0 - -; }
 PREP=prep_b10c run_scn b10c bios-pending=OptimalCooling
 [[ $rc == 1 && $last == "BIOS_FAILED resumed "* ]] && ok "B10c resume before the write was recorded: BIOS_FAILED resumed" || bad "B10c: rc $rc last '$last'"
+PREP=prep_b10c run_scn b10d bios-pending=IncreasedCooling pending-unreadable-once
+[[ $rc == 1 && $last == "BIOS_FAILED resumed "* ]] && ok "B10d resume before the write was recorded, pending unreadable: BIOS_FAILED resumed" || bad "B10d: rc $rc last '$last'"
+chk "B10d: the previous value written anyway (idempotent), never the experiment's; the detail says so" eval '(( $(count "PATCH IncreasedCooling") == 1 && $(count "PATCH OptimalCooling") == 0 )) && [[ $last == *"was set pending again"* && $last != *"not touched"* ]]'
 chk "B10c: the landed write undone, never written again; no guest touched" eval '(( $(count "PATCH IncreasedCooling") == 1 && $(count "PATCH OptimalCooling") == 0 )) && ! has clean_shutdown && ! has "host-reboot"'
 
 # ================= B11 resume in the watch: starts from zero; B12 too late for a full window =================
@@ -493,7 +503,7 @@ run_scn b15b a1-at=2
 [[ $rc == 1 && $last == "BIOS_FAILED backout-a1 "* ]] && ok "B15b A1 never closes: BIOS_FAILED backout-a1 after the bounded wait" || bad "B15b: rc $rc last '$last'"
 chk "B15b: no second reboot; previous pending; PUSH! FAILED" eval '(( $(count "host-reboot") == 1 )) && [[ $(PEND) == IncreasedCooling ]] && pushes | grep -qx "PUSH! BIOS experiment FAILED: backout-a1"'
 run_scn b15c guest-down-at=3
-common_end "B15c a guest went down without the job" "$(BO a1)" 1
+common_end "B15c a guest went down without the job (no A1 record): reason guests" "$(BO guests)" 1
 chk "B15c: no wait (no A1 record); two reboots" eval '! print -r -- "$out" | grep -q "^STEP a1-wait" && (( $(count "host-reboot") == 2 ))'
 
 # ================= B16 PATCH refused =================
@@ -539,6 +549,38 @@ chk "B21: the state file stays in phase backout" eval '[[ $(jphase) == backout ]
 KEEP=1 run_scn b21r
 common_end "B21r resume of the back-out" "$(BO ctrl)" 1
 chk "B21r: no PATCH at all (the previous was already written), no reboot sent again" eval '! has "PATCH " && ! has "host-reboot"'
+
+# ================= B23 Stop during the prove-active polls after the reboot (review item 1) =================
+run_scn b23 usr1-at="Systems/1/Bios/" usr1-at-n=2
+common_end "B23 Stop while the value is proven active" "$(BO stop)" 1
+chk "B23: no watch; the back-out cycle ran" eval '(( $(ocount "^READING ") == 0 && $(count "host-reboot") == 2 ))'
+
+# ================= B24 dom0 did not come back after the experiment's reboot (review item 3) =================
+run_scn b24 dies-on-reboot
+[[ $rc == 1 && $last == "BIOS_FAILED dom0-timeout "* && $last == *"IncreasedCooling was set pending again"* ]] && ok "B24 dom0 gone after the reboot: BIOS_FAILED dom0-timeout, previous set pending (said)" || bad "B24: rc $rc last '$last'"
+chk "B24: PATCH previous after the reboot; PUSH! says it is pending for the next reboot" eval '(( $(first_line_no "PATCH IncreasedCooling") > $(first_line_no "host-reboot") )) && pushes | grep -qx "PUSH! BIOS experiment FAILED: dom0-timeout; the previous value is pending for the next reboot"'
+
+# ================= B25 an unexpected exit in the watch (review item 3) =================
+run_scn b25 abort-watch
+[[ $rc == 1 && $last == "BIOS_FAILED aborted "* && $last == *"IncreasedCooling was set pending again"* ]] && ok "B25 unexpected exit in the watch: BIOS_FAILED aborted, previous set pending (said)" || bad "B25: rc $rc last '$last'"
+chk "B25: PUSH! says the previous value is pending; state done" eval 'pushes | grep -qx "PUSH! BIOS experiment FAILED: aborted; the previous value is pending for the next reboot" && [[ $(jphase) == done ]]'
+
+# ================= B26 guests down while an A1 record is open: reason a1 (review minor) =================
+run_scn b26 guest-down-at=3 a1-at=3 a1-close-after=40
+common_end "B26 guests down with A1 open" "$(BO a1)" 1
+
+# ================= B27 resume of the watch with pending differing from active (review minor) =================
+PREP=prep_watch run_scn b27 boots=1 bios-active=OptimalCooling bios-pending=MaxCooling
+common_end "B27 resume of the watch, pending differs" "$(BO not-active)" 1
+chk "B27: no reading; previous written" eval '(( $(ocount "^READING ") == 0 && $(count "PATCH IncreasedCooling") == 1 ))'
+
+# ================= B28 a finalised experiment cycle after a reboot without host_back (XO failed) is not "before the host went down" =================
+prep_b28() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down host_rebooting failed; }
+PREP=prep_b28 run_scn b28 boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
+common_end "B28 resume of a cycle that ended failed after its reboot" "$OK_LINE" 0
+prep_b28b() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down failed; }
+PREP=prep_b28b run_scn b28b boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
+common_end "B28b no reboot step but dom0 on a new boot id: the host rebooted" "$OK_LINE" 0
 
 # ================= B22 the dry run (stub tree only: the real one would read the Keychain and the iLO) =================
 command rm -rf -- $ST; mkdir -p $ST $S/pw; : > $S/calls

@@ -631,3 +631,47 @@ cycle_state_load() {
   CYCLE_STATE=$f
   return 0
 }
+
+# ----- resume helpers (lifted from host-maintenance.sh in roadmap 2.2, behaviour unchanged; used by host-maintenance.sh and
+# bios-apply.sh). resume_ap_gate reads the CALLER's global rec_epoch (the cycle's recorded time, from rec_epoch_of), and
+# ap_changed / AP_FILE as cycle_autopilot_restore does.
+# resume_ap_gate: on a resume, ap_changed comes from the file (prior state on, cycle not done), not from this run. The
+# autopilot is switched on again only if it reads off now AND its switch file was not modified after the recorded line
+# was written (the first run switched it off BEFORE writing that line, so a later modification is someone else's: the
+# owner by hand, or the hardware monitor). Otherwise ap_changed=0 and one line says why. Never fails.
+resume_ap_gate() {
+  (( ap_changed )) || return 0
+  local now mt
+  now=$(ap_read)
+  case $now in
+    on) ap_changed=0; say "autopilot already on: left as it is" ;;
+    off)
+      mt=$(/usr/bin/stat -f %m $AP_FILE 2>/dev/null)
+      if [[ $mt == <-> && $rec_epoch == <-> ]] && (( mt <= rec_epoch )); then
+        :   # unchanged since the cycle switched it off: cycle_autopilot_restore switches it back on
+      elif [[ $mt == <-> && $rec_epoch == <-> ]]; then
+        ap_changed=0; say "autopilot left off: its switch was changed after the cycle was recorded (taken as the owner's choice)"
+      else
+        ap_changed=0; say "autopilot left off: the time of its switch or of the cycle's record could not be read"
+      fi ;;
+    *) ap_changed=0; say "autopilot left as it is: its switch could not be read" ;;
+  esac
+}
+
+# state_peek <file>: classify a state file WITHOUT loading it into this shell (a load sets ap_prior, ap_changed,
+# down_uuids and CYCLE_STATE, which a refusal must never act on). Prints "ok <job> <mode> <last> <final 0|1>", or
+# "bad" when cycle-state.py refuses the file. Run in a subshell: nothing it sets survives.
+state_peek() {
+  ( cycle_state_load $1 >/dev/null 2>&1 || { print bad; exit 0; }; print -r -- "ok $cs_job $cs_mode $cs_last $cs_final" )
+}
+
+# rec_epoch_of <file>: the recorded line's time (line 1's "at", UTC) in seconds since 1970; empty when it cannot be read.
+rec_epoch_of() {
+  /usr/bin/python3 -I -c 'import calendar,json,sys,time
+try:
+    with open(sys.argv[1], encoding="utf-8") as h: at = json.loads(h.readline())["at"]
+    print(calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ")))
+except Exception:
+    pass' $1 2>/dev/null
+}
+
