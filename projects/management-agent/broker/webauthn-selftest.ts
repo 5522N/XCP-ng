@@ -15,7 +15,7 @@
 //     verifyStoredAssertion still re-checks an assertion signed at the console origin in stage 1, so old audit records verify.
 //   - The challenge cap is the broker origin's alone (the console's pool of 64 went with the console's routes).
 import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as webauthnModule from "./webauthn.ts";
@@ -226,6 +226,37 @@ export function webauthnSelftest(check: Check) {
 				verifyStoredAssertion(sC, cr, pu, n, CONSOLE) === true && verifyStoredAssertion(sC, cr, pu, n, ORIGIN_BROKER) === false);
 			check("webauthn 3.2 T3: verifyStoredAssertion refuses a purpose containing a newline (even with a valid signature over its challenge)",
 				!verifyStoredAssertion(sNl, cr, nlP, n, ORIGIN_BROKER));
+		}
+		{
+			// Final review I2a: a retired passkey. A scratch store with two soft passkeys; retire() takes the second out: it lands
+			// in the retired file next to the store (public fields and retired_at only, mode 600), no live ceremony offers or
+			// accepts it any more (allowCredentials, verifyAssertion), and retiredCredentials() gives it to the verifier.
+			const wr = createWebAuthn(join(dir, "passkeys-retire.json"));
+			const ka = softKey(), kb = softKey();
+			wr.register(regBody(ka, wr.registrationOptions(ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER);
+			const ro = wr.registrationOptions(ORIGIN_BROKER) as any;
+			wr.register(regBody(kb, ro.publicKey.challenge, ORIGIN_BROKER, assertWith(ka, ro.existing.publicKey.challenge, ORIGIN_BROKER)), ORIGIN_BROKER);
+			const idB = kb.credId.toString("base64url");
+			const gone = wr.retire(idB);
+			const file = webauthnModule.retiredFileOf(join(dir, "passkeys-retire.json"));
+			const kept = JSON.parse(readFileSync(file, "utf8"));
+			const fields = Object.keys(kept.credentials[0]).sort().join(",");
+			check("webauthn I2a: retire() moves a passkey to passkeys-retired.json next to the store (public fields and retired_at only, mode 600)",
+				file.endsWith("passkeys-retire-retired.json") && wr.count() === 1 && gone.id === idB && kept.credentials.length === 1 && kept.credentials[0].id === idB
+				&& fields === "alg,created,fingerprint,id,label,retired_at,spki" && (statSync(file).mode & 0o777) === 0o600, fields);
+			const opts = wr.assertionOptions("assert-test", ORIGIN_BROKER);
+			const byB = outcome(() => wr.verifyAssertion(assertWith(kb, opts.publicKey.challenge, ORIGIN_BROKER), "assert-test", ORIGIN_BROKER));
+			check("webauthn I2a: a retired passkey is never offered (allowCredentials) nor accepted by a live ceremony",
+				!opts.publicKey.allowCredentials.some((c: any) => c.id === idB) && byB.startsWith("refused"), byB);
+			check("webauthn I2a: retiredCredentials() gives the verifier the retired public key; credentials() no longer has it",
+				wr.retiredCredentials().length === 1 && wr.retiredCredentials()[0].spki === kept.credentials[0].spki && !wr.credentials().some((c) => c.id === idB));
+			const again = outcome(() => wr.retire(idB));
+			check("webauthn I2a: retiring an id the store does not hold is refused, and the retired file keeps one entry", again.startsWith("refused") && wr.retiredCredentials().length === 1, again);
+			writeFileSync(file, "{damaged");
+			const damaged = outcome(() => wr.retiredCredentials());
+			const noRetire = outcome(() => wr.retire(ka.credId.toString("base64url")));
+			check("webauthn I2a: a damaged retired file is a refusal for the verifier and for retire() (the store keeps its passkey)",
+				damaged.startsWith("refused") && noRetire.startsWith("refused") && wr.count() === 1, `${damaged} / ${noRetire}`);
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

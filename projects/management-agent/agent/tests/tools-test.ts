@@ -603,6 +603,20 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const own = Object.keys((tool("ops", "sandbox_reset")?.parameters as any)?.properties ?? {});
 	check("p11 contract: MCP sandbox_reset sends exactly the agent tool's argument names", JSON.stringify(Object.keys(seen[1]?.args ?? {}).sort()) === JSON.stringify(own.sort()), `${Object.keys(seen[1]?.args ?? {})} vs ${own}`);
 	check("p11 MCP: sandbox_reset becomes a plan (name, owner claude-code)", seen[1]?.verb === "sandbox_reset" && seen[1]?.args.name === "sbx-mine" && seen[1]?.owner === "claude-code", JSON.stringify(seen[1]));
+	// Final review minor: a PENDING MCP plan is handed to the approval watch at once (trackStart), like the console's STOP
+	// plans; an approved one (started here already) is not. main.ts wires trackStart to approvalWatch.track (source check).
+	const tracked: string[] = [];
+	const sbx2 = createMcp({ log: () => {}, ask: async () => ({}), submission: async () => ({}), status: async () => ({}), approvals: async () => ({}),
+		watch: async () => ({}), entries: async () => ({}), activity: async () => ({}), sandboxes: async () => ({}), trackStart: (id: string) => tracked.push(id),
+		sandboxPlan: async (_o: string, _v: string, args: any) => ({ id: args.name === "sbx-big" ? "p-mcppending01" : "p-mcpapprove01", status: args.name === "sbx-big" ? "pending" : "approved", summary: "x" }),
+	} as any);
+	const call2 = async (name: string, args: unknown) => { const req = fakeReq("POST"), res = fakeRes(); const d = sbx2.handle(req, res);
+		req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })); req.emit("end"); await d; return JSON.parse(res.body); };
+	await call2("sandbox_create", { name: "sbx-big", profile: "dev" });
+	await call2("sandbox_create", { name: "sbx-small", profile: "dev" });
+	const mainSrc = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("final review minor: a pending MCP sandbox plan is tracked by the approval watch (fast start); an approved one is not; main.ts wires it",
+		tracked.join(",") === "p-mcppending01" && /trackStart: \(id\) => approvalWatch\.track\(id\)/.test(mainSrc), JSON.stringify(tracked));
 }
 // Phase 11: a plan made by a harness (sbx on the Mac, or MCP) has no agent tool waiting for it, like the console's own
 // STOP/RELEASE plans: once the owner approves it (destroy, over quota), the console must start it. Agent plans are not.
@@ -629,6 +643,18 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const ex = brokerCalls.filter((c) => c.url.endsWith("/execute")).map((c) => c.url.split("/").at(-2));
 	check("p11: approved sbx/MCP plans are started (lock held: retried next round); the agent's own plans are left to their tools",
 		r1.started === 0 && r1.waiting === 2 && r2.started === 2 && !ex.includes("p-agentaaaaaa") && ex.filter((x) => x === "p-sbxaaaaaaaaa").length === 2, JSON.stringify({ r1, r2, ex }));
+}
+// Final review minor: startHarnessPlan takes only the broker's plan id shape (p- and 10 to 40 letters or digits): a shorter id
+// is skipped without a call, the shortest real one is started.
+{
+	const { startHarnessPlan } = await import("../src/ui.ts");
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/execute") ? { status: 200, body: { status: "executing" } } : { status: 404, body: {} });
+	const short = await startHarnessPlan({ url: "http://broker.invalid", token: "t" }, { id: "p-abcdefghi", status: "approved", key: "console-contain-1" }, () => {});
+	const ten = await startHarnessPlan({ url: "http://broker.invalid", token: "t" }, { id: "p-abcdefghij", status: "approved", key: "console-contain-2" }, () => {});
+	const ex = brokerCalls.filter((c) => c.url.endsWith("/execute")).map((c) => c.url.split("/").at(-2));
+	check("final review minor: startHarnessPlan skips a plan id of 9 characters (no call) and starts one of 10",
+		short === "skipped" && ten === "started" && ex.join(",") === "p-abcdefghij", JSON.stringify({ short, ten, ex }));
 }
 // ---- Phase 12 (Task 8): hardware_status is a read-only (replay-safe) skill tool that reads /v1/hardware, the agent's
 // standing instructions mention the hardware monitor, and the triage prompt (main.ts, not importable here) names the tool.
@@ -1486,6 +1512,17 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("audit-view: the verify line names every count, including refused and unproven", verifyText(f.verify) === `verifies: head seq 7 hash ${H64.slice(0, 16)}; 8 records: passkey 2, policy 1, none 1, refused 1, unproven 1, genesis 1, gap 0, late 1; 2 anchors checked`, String(verifyText(f.verify)));
 	const bad = auditFacts({ ...raw, verify: { ok: false, seq: 4, why: `the hash does not match${ESC}` } });
 	check("audit-view: a failed verify names the seq and why, one line with no control character", /^does NOT verify at seq 4: the hash does not match/.test(String(verifyText(bad.verify))) && !/[\u0000-\u001f]/.test(String(verifyText(bad.verify))), String(verifyText(bad.verify)));
+	// Final review I2b: the broker's failure kind and its approval failures, read field by field (fixed words, at most five seqs).
+	const apf = auditFacts({ ...raw, verify: { ok: false, kind: "approval", seq: 3, why: "the approving passkey is not registered", head: { seq: 7, hash: H64 }, counts: {}, anchors: 2,
+		approval_failures: { count: 7, first: [{ seq: 3, why: "x" }, { seq: 4 }, { seq: "5" }, { seq: 6 }, { seq: 9 }, { seq: 10 }] } } });
+	check("audit-view I2b: an approval-only failure keeps kind and the failures (count, at most five numeric seqs) and says the chain itself holds",
+		(apf.verify as any)?.kind === "approval" && (apf.verify as any).approval_failures.count === 7 && (apf.verify as any).approval_failures.seqs.join(",") === "3,4,6,9"
+		&& verifyText(apf.verify) === "does NOT verify: 7 approvals cannot be proven (seq 3, 4, 6, 9, …), the first: the approving passkey is not registered; the chain itself (hashes, signatures, anchors) holds", String(verifyText(apf.verify)));
+	const itg = auditFacts({ ...raw, verify: { ok: false, kind: "integrity", seq: 5, why: "prev is not the previous record's hash", approval_failures: { count: 1, first: [{ seq: 2, why: "y" }] } } });
+	check("audit-view I2b: an integrity failure says the chain is broken there, and names the approval failures before it",
+		verifyText(itg.verify) === "does NOT verify at seq 5: prev is not the previous record's hash (the chain itself is broken there; nothing after it was checked); also 1 approval not proven before it (seq 2)", String(verifyText(itg.verify)));
+	const oddKind = auditFacts({ ...raw, verify: { ok: false, kind: "<b>x</b>", seq: 4, why: "w" } });
+	check("audit-view I2b: an unknown kind is dropped (an older or odd broker reads as before)", (oddKind.verify as any)?.kind === undefined && verifyText(oddKind.verify) === "does NOT verify at seq 4: w", String(verifyText(oddKind.verify)));
 	check("audit-view: an answer that is not an audit view (an error, a string, null) is error: true",
 		auditFacts({ error: "no plans" }).error && auditFacts("x").error && auditFacts(null).error && auditMcpView(auditFacts(null)).error === AUD_UNAV);
 	const nokey = auditFacts({ key: false, appending: false, note: "no audit key", notes: [], head: null, count: 0, torn: null, records: [] });

@@ -34,8 +34,16 @@ const whatOf = (r) => (r.plan ? `${r.plan} · ${r.verb ?? "?"}` : r.outcome === 
 function verifyBlock(v) {
 	if (!v || typeof v !== "object") return h("div", { id: "au-verify", class: "hint", text: "The broker did not verify the chain for this view." });
 	if (!v.ok) {
-		return h("div", { id: "au-verify", class: "callout error" }, h("span", { class: "label au-verdict", text: "does not verify" }),
-			h("div", { text: `${v.seq >= 0 ? `seq ${v.seq}` : "before the first record"}: ${v.why}` }));
+		// Final review I2b: which kind failed. "approval": the chain itself holds, some approvals cannot be proven (counted, the
+		// first seqs listed); "integrity": the chain is broken at that seq. A broker without `kind` is shown as before.
+		const af = v.approval_failures && typeof v.approval_failures === "object" ? v.approval_failures : null;
+		const seqs = af && Array.isArray(af.seqs) && af.seqs.length ? ` (seq ${af.seqs.join(", ")}${Number(af.count) > af.seqs.length ? ", …" : ""})` : "";
+		const verdict = v.kind === "approval" ? "approvals not proven" : v.kind === "integrity" ? "chain broken" : "does not verify";
+		const text = v.kind === "approval"
+			? `${Number(af?.count) || 1} approval${Number(af?.count) === 1 || !af ? "" : "s"} cannot be proven${seqs}; the first: ${v.why}. The chain itself (hashes, signatures, anchors) holds.`
+			: `${v.seq >= 0 ? `seq ${v.seq}` : "before the first record"}: ${v.why}${v.kind === "integrity" && af && Number(af.count) > 0 ? `. Also ${af.count} approval${Number(af.count) === 1 ? "" : "s"} not proven before it${seqs}.` : ""}`;
+		return h("div", { id: "au-verify", class: "callout error", "data-kind": v.kind ?? "" }, h("span", { class: "label au-verdict", text: verdict }),
+			h("div", { text }));
 	}
 	const c = v.counts ?? {};
 	const extra = [["refused", "refused at run time"], ["unproven", "unproven"], ["gap", "gap"]].filter(([k]) => Number(c[k]) > 0).map(([k, w]) => `${c[k]} ${w}`);

@@ -25,6 +25,12 @@
 //     broker page's (ceremony.ts), which allows the FIRST one only while the broker runs with PASSKEY_FIRST_USE=1.
 //   - The store is a JSON file (default ~/.local/share/vmh000-xcpng/passkeys.json, mode 600). Tests use a
 //     scratch file so a test key can never become the live trust anchor.
+//   - Retired passkeys (roadmap 3.2 final review I2a): a credential that leaves the store through this module (retire(), or
+//     any save that drops one) is first appended to the retired file next to it (retiredFileOf: passkeys-retired.json, mode
+//     600): id, PUBLIC key, algorithm, label, fingerprint, created and retired_at; never private material (the store holds
+//     none). Only the audit verifier reads it (retiredCredentials()), so approvals that passkey signed still verify after it
+//     is gone. A retired credential never approves again: no live ceremony (allowCredentials, verifyAssertion, register)
+//     reads that file. A hand edit of passkeys.json bypasses this (see AGENTS.md "Approvals and passkeys").
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
@@ -40,6 +46,28 @@ export type RawAssertion = { authenticatorData: string; clientDataJSON: string; 
 /** What a verified assertion proves: which credential signed which purpose, with the nonce and raw fields to re-check it. */
 export type VerifiedAssertion = { credential: Credential; purpose: string; nonce: string; raw: RawAssertion };
 type Store = { credentials: Credential[] };
+/** A credential that left the store, as kept for the audit verifier (final review I2a). */
+export type RetiredCredential = Credential & { retired_at: string };
+/** The retired-credentials file next to a store: <store name without .json>-retired.json (passkeys-retired.json). */
+export const retiredFileOf = (storeFile: string): string => `${storeFile.replace(/\.json$/, "")}-retired.json`;
+/** Read a retired file: [] when it does not exist; a damaged one throws (a verifier must not silently lose old keys). Exported
+ *  for the CLI's audit verify, which reads the files directly. Public keys only. */
+export function readRetired(file: string): RetiredCredential[] {
+	if (!existsSync(file)) return [];
+	let s: any;
+	try { s = JSON.parse(readFileSync(file, "utf8")); } catch { s = undefined; }
+	if (!s || typeof s !== "object" || !Array.isArray(s.credentials)) throw new WebAuthnError(`the retired passkey file (${file.split("/").pop()}) is unreadable or damaged`);
+	return s.credentials.filter((c: any) => c && typeof c === "object" && typeof c.id === "string" && typeof c.spki === "string");
+}
+/** Atomic write of a small JSON file, mode 600 (the store's own way: temporary file, flush, rename). */
+function writeJsonAtomic(file: string, value: unknown): void {
+	mkdirSync(dirname(file), { recursive: true });
+	const tmp = `${file}.tmp`;
+	const fd = openSync(tmp, "w", 0o600);
+	try { writeSync(fd, JSON.stringify(value, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
+	renameSync(tmp, file);
+	chmodSync(file, 0o600);
+}
 /** A refused ceremony. `status` is the HTTP status the broker answers with: 400 (anything wrong with the request) unless
  *  stated, 429 when the challenge map is full (roadmap 3.2 Task 3: a loopback caller cannot grow it without bound). */
 export class WebAuthnError extends Error {
@@ -156,8 +184,22 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	};
 	// Atomic write (E034): the new text goes to a temporary file, is flushed, and is renamed over the store, so a crash
 	// leaves the old or the new store, never half of one. The previous version is kept as .bak (mode 600).
+	const retiredFile = retiredFileOf(storeFile);
 	const save = (s: Store) => {
 		mkdirSync(dirname(storeFile), { recursive: true });
+		// Final review I2a: every credential this save drops is appended to the retired file FIRST (a crash between the two
+		// leaves it in both files, never in neither). Only the public fields are copied; an id already retired is not added again.
+		let before: Credential[] = [];
+		try { before = existsSync(storeFile) ? (JSON.parse(readFileSync(storeFile, "utf8"))?.credentials ?? []) : []; } catch { before = []; }
+		const keep = new Set(s.credentials.map((c) => c.id));
+		const leaving = (Array.isArray(before) ? before : []).filter((c) => c && typeof c.id === "string" && !keep.has(c.id));
+		if (leaving.length) {
+			const old = readRetired(retiredFile);
+			const known = new Set(old.map((c) => c.id));
+			const at = new Date(now()).toISOString();
+			const add = leaving.filter((c) => !known.has(c.id)).map(({ id, spki, alg, created, label, fingerprint }) => ({ id, spki, alg, created, label, fingerprint, retired_at: at }));
+			if (add.length) writeJsonAtomic(retiredFile, { credentials: [...old, ...add] });
+		}
 		const tmp = `${storeFile}.tmp`;
 		const fd = openSync(tmp, "w", 0o600);
 		try { writeSync(fd, JSON.stringify(s, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
@@ -284,7 +326,19 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	// Roadmap 3.2 (Task 2): the full credentials (ids and PUBLIC keys only) for the audit verifier, from THIS store (the
 	// self-test's scratch store in the self-test, never the live one there).
 	const credentials = (): Credential[] => load().credentials.map((c) => ({ ...c }));
-	return { registrationOptions, register, assertionOptions, verifyAssertion, list, credentials, count: () => load().credentials.length,
+	/** Final review I2a: take one credential (by its full id) out of the store; it is kept in the retired file first (save).
+	 *  No route calls this: removing a passkey is the owner's, on the Mac. Refuses an id the store does not hold. */
+	function retire(id: string): RetiredCredential {
+		const s = load();
+		const c = s.credentials.find((x) => x.id === id);
+		if (!c) throw new WebAuthnError("no such passkey in the store");
+		save({ ...s, credentials: s.credentials.filter((x) => x.id !== id) });
+		return readRetired(retiredFile).find((x) => x.id === id) ?? { ...c, retired_at: new Date(now()).toISOString() };
+	}
+	/** Final review I2a: the retired credentials (public keys only), for the audit verifier ALONE: never offered to or accepted
+	 *  by a live ceremony. Throws when the retired file is damaged. */
+	const retiredCredentials = (): RetiredCredential[] => readRetired(retiredFile).map((c) => ({ ...c }));
+	return { registrationOptions, register, assertionOptions, verifyAssertion, list, credentials, retire, retiredCredentials, count: () => load().credentials.length,
 		/** Roadmap 3.2 Task 3: how many challenges are live (issued, unused; expired ones count until the next sweep). */
 		liveChallenges: () => challenges.size };
 }

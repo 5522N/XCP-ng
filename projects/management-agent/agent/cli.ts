@@ -492,7 +492,9 @@ export function formatAudit(j: any): string[] {
  *  for tests). STATE_DIR is ~/.local/share/vmh000-xcpng, as in broker.ts. */
 export function auditPaths(env: Record<string, string | undefined> = process.env) {
 	const state = join(homedir(), ".local/share/vmh000-xcpng");
-	return { chain: join(state, "audit", "chain.jsonl"), pub: join(state, "audit", "key.pub"), passkeys: env.PASSKEY_FILE ?? join(state, "passkeys.json"),
+	const passkeys = env.PASSKEY_FILE ?? join(state, "passkeys.json");
+	// Final review I2a: the retired passkeys next to the store (broker/webauthn.ts retiredFileOf: <store>-retired.json).
+	return { chain: join(state, "audit", "chain.jsonl"), pub: join(state, "audit", "key.pub"), passkeys, retired: `${passkeys.replace(/\.json$/, "")}-retired.json`,
 		logmd: env.AUDIT_LOG_MD ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "xcpng-migration", "LOG.md") };
 }
 /**
@@ -503,7 +505,7 @@ export function auditPaths(env: Record<string, string | undefined> = process.env
  * records before it could pass, so it fails first), key.pub or the passkey store or LOG.md cannot be read (an anchor-less
  * pass would look complete), or verifyChain names a failing seq. Returns the printed lines and the exit code.
  */
-export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys: string; logmd: string }): Promise<{ code: number; lines: string[] }> {
+export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys: string; logmd: string; retired?: string }): Promise<{ code: number; lines: string[] }> {
 	const fail = (why: string) => ({ code: 1, lines: [oneLine(`audit chain NOT verified: ${why}`)] });
 	const audit = await import("../broker/audit.ts");
 	if (!existsSync(p.chain)) return fail(`there is no chain file (${p.chain}): the broker has not recorded anything yet, or the file is gone`);
@@ -520,14 +522,36 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 		if (!store || typeof store !== "object" || !Array.isArray(store.credentials)) return fail(`the passkey store is unreadable or damaged (${p.passkeys}): owner approvals cannot be checked`);
 		credentials = store.credentials;
 	}
+	// Final review I2a: the retired passkeys (public keys of passkeys removed from the store) prove the approvals they signed.
+	// Optional: a missing file is none; a damaged one fails (old approvals would be reported unprovable for no real reason).
+	let retiredN = 0;
+	if (p.retired && existsSync(p.retired)) {
+		let retired: any[];
+		try { retired = (await import("../broker/webauthn.ts")).readRetired(p.retired); } catch { return fail(`the retired passkey file is unreadable or damaged (${p.retired}): approvals by removed passkeys cannot be checked`); }
+		const ids = new Set(credentials.map((c: any) => c?.id));
+		const add = retired.filter((c) => !ids.has(c.id));
+		credentials = [...credentials, ...add];
+		retiredN = add.length;
+	}
 	let logText: string;
 	try { logText = readFileSync(p.logmd, "utf8"); } catch { return fail(`LOG.md cannot be read (${p.logmd}): the anchors cannot be checked`); }
 	const anchors = audit.parseAnchors(logText);
 	const r = audit.verifyChain(c.records, pubText, credentials, anchors);
-	if (!r.ok) return { code: 1, lines: [oneLine(`audit chain does NOT verify ${r.seq >= 0 ? `at seq ${r.seq}` : "(before the first record)"}: ${r.why}`)] };
+	if (!r.ok) {
+		// Final review I2b: an approval-only failure (the chain itself holds) and an integrity failure are said apart.
+		const af = r.approval_failures;
+		const listed = af.first.length ? ` (seq ${af.first.map((f) => f.seq).join(", ")}${af.count > af.first.length ? ", …" : ""})` : "";
+		if (r.kind === "approval") {
+			return { code: 1, lines: [oneLine(`audit chain does NOT verify: ${af.count} approval${af.count === 1 ? "" : "s"} cannot be proven${listed}; the chain itself (hashes, signatures, ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"}) holds`),
+				...af.first.map((f) => oneLine(`  seq ${f.seq}: ${f.why}`))] };
+		}
+		return { code: 1, lines: [oneLine(`audit chain does NOT verify ${r.seq >= 0 ? `at seq ${r.seq}` : "(before the first record)"}: ${r.why} (the chain itself is broken there; nothing after it was checked)`),
+			...(af.count ? [oneLine(`also ${af.count} approval${af.count === 1 ? "" : "s"} not proven before it${listed}`)] : [])] };
+	}
 	const k = r.counts;
 	const lines = [`audit chain OK: head seq ${r.head!.seq} hash ${r.head!.hash.slice(0, 16)}; ${k.records} records: passkey ${k.passkey}, policy ${k.policy}, none ${k.none}, refused ${k.refused}, unproven ${k.unproven}, genesis ${k.genesis}, gap ${k.gap}, late ${k.late}; ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked`];
 	if (!existsSync(p.passkeys)) lines.push("note: no passkey store was found; the chain holds no owner passkey approval to check");
+	if (retiredN) lines.push(`note: ${retiredN} retired passkey${retiredN === 1 ? "" : "s"} (removed from the store) checked too`);
 	// Shown plainly (the owner should see them): approvals the chain cannot prove, and approvals the broker refused to run on.
 	if (k.unproven) lines.push(`note: ${k.unproven} record${k.unproven === 1 ? " is" : "s are"} unproven (plans approved before the trail began; their assertions were not kept)`);
 	if (k.refused) lines.push(`note: ${k.refused} record${k.refused === 1 ? " keeps an approval" : "s keep approvals"} the broker refused to run on (nothing ran)`);

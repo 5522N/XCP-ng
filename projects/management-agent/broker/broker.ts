@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 13;
-import { createWebAuthn, ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createWebAuthn, ORIGIN_BROKER, retiredFileOf, RP_ID, WebAuthnError } from "./webauthn.ts";
 // Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts), and their checks.
 import { auditFooterSource, CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
 import { ceremonySelftest, headersOk, rawHttp, softAssertion, softKey, softRegistration } from "./ceremony-selftest.ts";
@@ -1484,10 +1484,16 @@ let plans: ReturnType<typeof createPlans> | undefined;
  *  and the late replay before the first settle), and in the self-test on a scratch folder with an in-memory key. Null until
  *  then: the plan hook then records nothing and GET /v1/audit says there is no audit key. */
 let audit: Audit | null = null;
-/** The registered passkeys' public keys (for verifying the chain's approvals), from the store `wa` points at (the live one
- *  in main, the scratch one in the self-test); [] when the store cannot be read. */
+/** The passkeys' public keys for verifying the chain's approvals: the registered ones from the store `wa` points at (the live
+ *  one in main, the scratch one in the self-test), then the RETIRED ones kept next to it (final review I2a: approvals a
+ *  removed passkey signed still verify). Each part is [] when it cannot be read (the verify then names the records it cannot
+ *  prove). For the audit verifier ONLY: no live ceremony reads this list. */
 function passkeyCredentials(): any[] {
-	try { return wa.credentials(); } catch { return []; }
+	let live: any[] = [], retired: any[] = [];
+	try { live = wa.credentials(); } catch { live = []; }
+	try { retired = wa.retiredCredentials(); } catch { retired = []; }
+	const ids = new Set(live.map((c) => c.id));
+	return [...live, ...retired.filter((c) => !ids.has(c.id))];
 }
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
@@ -2903,10 +2909,14 @@ async function selftest(): Promise<number> {
 		const firstUse0 = process.env.PASSKEY_FIRST_USE;
 		const kr = softKey(), kr2 = softKey();
 		const pushes0 = selftestPushes.length;
-		let firstOnPage: any, rfo: any, crg: any;
+		let firstOnPage: any, rfo: any, crg: any, pushesAfter409 = -1;
 		try {
 			delete process.env.PASSKEY_FIRST_USE;
 			firstOnPage = await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {});
+			// Final review minor: the push count is read straight after the 409 (one tick for a push in flight), before the
+			// switch is set, so the check proves the 409 itself pushed nothing.
+			await new Promise((r) => setImmediate(r));
+			pushesAfter409 = selftestPushes.length;
 			process.env.PASSKEY_FIRST_USE = "1";
 			rfo = JSON.parse((await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {})).text);
 			crg = await rawHttp(port, "POST", "/ceremony/passkeys/register", W8471, softRegistration(kr, rfo?.publicKey?.challenge, ORIGIN_BROKER));
@@ -2915,7 +2925,7 @@ async function selftest(): Promise<number> {
 		}
 		await new Promise((r) => setImmediate(r));
 		check("ceremony route: without PASSKEY_FIRST_USE=1 the first passkey is refused on the broker page through the real server (409 naming the switch, headers on)",
-			firstOnPage.status === 409 && /PASSKEY_FIRST_USE=1/.test(firstOnPage.text) && headersOk(firstOnPage.headers) && pushes0 === selftestPushes.length - 1, `${firstOnPage.status} ${firstOnPage.text.slice(0, 160)}`);
+			firstOnPage.status === 409 && /PASSKEY_FIRST_USE=1/.test(firstOnPage.text) && headersOk(firstOnPage.headers) && pushesAfter409 === pushes0, `${firstOnPage.status} ${firstOnPage.text.slice(0, 160)} pushes ${pushesAfter409 - pushes0}`);
 		check("ceremony route: with PASSKEY_FIRST_USE=1 in the broker's environment the first passkey registers on the page, with one push of fixed text",
 			crg.status === 200 && wa.count() === 1 && selftestPushes.length === pushes0 + 1 && selftestPushes[pushes0].title === "Passkey registered" && !selftestPushes[pushes0].text.includes("selftest"), crg.text.slice(0, 200));
 		const ro = JSON.parse((await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {})).text);
@@ -2979,8 +2989,16 @@ async function selftest(): Promise<number> {
 		const tokDeny = await tpost(`/v1/plans/${pb.id}/deny`, { reason: "denied in the console" });
 		check("ceremony route: stage 2: the console's deny (token route, no ceremony) still denies",
 			tokDeny.status === 200 && JSON.parse(readFileSync(join(plansDir, `${pb.id}.json`), "utf8")).status === "denied", tokDeny.text.slice(0, 160));
+		const pushesDn = selftestPushes.length;
 		const dn = await rawHttp(port, "POST", `/ceremony/plans/${pc.id}/deny`, W8471, {});
-		check("ceremony route: deny on the page through the real server", dn.status === 200 && JSON.parse(readFileSync(join(plansDir, `${pc.id}.json`), "utf8")).status === "denied", dn.text.slice(0, 160));
+		await new Promise((r) => setImmediate(r));
+		check("ceremony route: deny on the page through the real server, with one fixed-text push (final review I3)",
+			dn.status === 200 && JSON.parse(readFileSync(join(plansDir, `${pc.id}.json`), "utf8")).status === "denied"
+			&& selftestPushes.length === pushesDn + 1 && selftestPushes[pushesDn].title === "Plan denied on the approval page" && !selftestPushes[pushesDn].text.includes(pc.id), dn.text.slice(0, 160));
+		// Final review I3: the approved plan pa is NOT withdrawn through the tokenless route (409); it stays approved.
+		const wdr = await rawHttp(port, "POST", `/ceremony/plans/${pa.id}/deny`, W8471, {});
+		check("ceremony route: an approved plan cannot be withdrawn on the page through the real server (409, headers on); it stays approved",
+			wdr.status === 409 && headersOk(wdr.headers) && /console/.test(wdr.text) && JSON.parse(readFileSync(join(plansDir, `${pa.id}.json`), "utf8")).status === "approved", `${wdr.status} ${wdr.text.slice(0, 160)}`);
 		// The plan store's refusals are the broker's own VerbError (ceremony.ts is given the class and tests instanceof): they keep their status
 		// through the real server instead of becoming 500s.
 		const unknownPlan = await rawHttp(port, "GET", "/ceremony/plans/p-t3nosuchplan0", H8471);
@@ -2996,6 +3014,15 @@ async function selftest(): Promise<number> {
 		check("ceremony route: stage 2: 70 calls to the gone console options route issue nothing, and the broker page still issues",
 			pageStill.status === 200, `page ${pageStill.status}`);
 		wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`));
+		// Final review I2a: the broker's verifier list (passkeyCredentials: /v1/audit?verify=1 and the page's footer) keeps a
+		// passkey retired from the route store; the live store no longer has it.
+		const second = wa.credentials()[1]?.id;
+		const before = passkeyCredentials().length;
+		if (second) wa.retire(second);
+		check("I2a: passkeyCredentials (the broker's verifier list) still holds a passkey retired from the store; the live store does not",
+			!!second && before === 2 && passkeyCredentials().length === 2 && passkeyCredentials().some((c) => c.id === second) && !wa.credentials().some((c) => c.id === second),
+			`${before} ${passkeyCredentials().length}`);
+		try { rmSync(retiredFileOf(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)), { force: true }); } catch { /* scratch */ }
 	}
 	{
 		// Final review I1: the broker listens on BOTH loopbacks of its port (never the IPv6 wildcard). A scratch server on port 0:

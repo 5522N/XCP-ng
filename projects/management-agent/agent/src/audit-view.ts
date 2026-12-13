@@ -11,7 +11,10 @@
 // The broker's shape (broker/audit.ts createAudit().view): { key, appending, note?, notes[], head: { seq, hash } | null, count,
 // torn, records: [{ seq, at, plan, verb, digest, summary, outcome, exit, final_line, finished_at, late, approval: { via,
 // origin?, passkey_id?, rule?, by? }, hash }] (newest first, at most 20, NO assertion blobs), verify?: { ok: true, head, counts,
-// anchors } | { ok: false, seq, why } } (verify only with ?verify=1).
+// anchors } | { ok: false, seq, why, kind?, approval_failures? } } (verify only with ?verify=1). Since the final review (I2b)
+// a failure says its kind: "integrity" (the chain itself: seq, prev, hash, signatures, anchors; the walk stopped there) or
+// "approval" (the chain holds; some records' approvals cannot be proven), with approval_failures { count, first: [{ seq,
+// why }] }. An older broker sends neither: the failure then reads as before.
 //
 // Text safety (AGENTS.md rule 4): the mapping is FIELD BY FIELD into fixed shapes. Numbers must be finite, times must parse,
 // plan ids, verbs and outcomes must match their pattern, hashes are cut to their first 16 (head) or 8 (digest) hex. Free text
@@ -52,7 +55,9 @@ export type AuditRow = {
 /** The verifier's counts (broker audit.ts verifyChain). */
 export const COUNT_KEYS = ["records", "passkey", "policy", "none", "refused", "unproven", "late", "genesis", "gap"] as const;
 export type AuditCounts = Record<(typeof COUNT_KEYS)[number], number>;
-export type AuditVerify = { ok: true; head: { seq: number; hash: string } | null; counts: AuditCounts; anchors: number } | { ok: false; seq: number; why: string };
+export type AuditVerify = { ok: true; head: { seq: number; hash: string } | null; counts: AuditCounts; anchors: number }
+	// `kind` and the approval failures (count, first seqs) only from a broker that sends them (final review I2b).
+	| { ok: false; seq: number; why: string; kind?: "integrity" | "approval"; approval_failures?: { count: number; seqs: number[] } };
 export type AuditFacts = {
 	/** true when the answer was not an audit view at all (the broker away, a wrong shape): every reader says UNAVAILABLE. */
 	error: boolean;
@@ -107,7 +112,12 @@ function verifyOf(x: unknown): AuditVerify | null {
 	if (x.ok) return { ok: true, head: headOf(x.head), counts: countsOf(x.counts), anchors: nat(x.anchors) ?? 0 };
 	// seq -1: the broker could not even start (key.pub unreadable); kept as -1 so every reader can say "before any record".
 	const seq = typeof x.seq === "number" && Number.isInteger(x.seq) && x.seq >= -1 ? x.seq : -1;
-	return { ok: false, seq, why: clean(x.why, 300) || "no reason given" };
+	const out: AuditVerify = { ok: false, seq, why: clean(x.why, 300) || "no reason given" };
+	// Final review I2b: the kind only as one of the two fixed words; the approval failures as a count and at most five seqs.
+	if (x.kind === "integrity" || x.kind === "approval") out.kind = x.kind;
+	const af = isObj(x.approval_failures) ? x.approval_failures : null;
+	if (af) out.approval_failures = { count: nat(af.count) ?? 0, seqs: (Array.isArray(af.first) ? af.first : []).slice(0, 5).map((f: unknown) => (isObj(f) ? nat(f.seq) : null)).filter((n): n is number => n !== null) };
+	return out;
 }
 /** One record, field by field. Reads the broker's light record AND this module's own row (the CLI reads the console's view). */
 function rowOf(r: unknown): AuditRow | null {
@@ -174,7 +184,15 @@ export const howWord = (r: AuditRow): string => (r.refused ? "refused" : r.via);
  *  plainly (the owner should see them), the rest as figures. */
 export function verifyText(v: AuditVerify | null): string | null {
 	if (!v) return null;
-	if (!v.ok) return `does NOT verify ${v.seq >= 0 ? `at seq ${v.seq}` : "(before the first record)"}: ${v.why}`;
+	if (!v.ok) {
+		const af = v.approval_failures;
+		const listed = af && af.seqs.length ? ` (seq ${af.seqs.join(", ")}${af.count > af.seqs.length ? ", …" : ""})` : "";
+		// Final review I2b: say which kind failed. Approval only: the chain itself holds.
+		if (v.kind === "approval") return `does NOT verify: ${af?.count ?? 1} approval${(af?.count ?? 1) === 1 ? "" : "s"} cannot be proven${listed}, the first: ${v.why}; the chain itself (hashes, signatures, anchors) holds`;
+		const base = `does NOT verify ${v.seq >= 0 ? `at seq ${v.seq}` : "(before the first record)"}: ${v.why}`;
+		if (v.kind === "integrity") return `${base} (the chain itself is broken there; nothing after it was checked)${af && af.count ? `; also ${af.count} approval${af.count === 1 ? "" : "s"} not proven before it${listed}` : ""}`;
+		return base;
+	}
 	const c = v.counts;
 	return `verifies: head ${v.head ? `seq ${v.head.seq} hash ${v.head.hash}` : "none"}; ${c.records} records: passkey ${c.passkey}, policy ${c.policy}, none ${c.none}, refused ${c.refused}, unproven ${c.unproven}, genesis ${c.genesis}, gap ${c.gap}, late ${c.late}; ${v.anchors} anchor${v.anchors === 1 ? "" : "s"} checked`;
 }

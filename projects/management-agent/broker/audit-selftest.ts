@@ -22,7 +22,7 @@ import { join } from "node:path";
 import {
 	activityPlanIds, anchorText, appendRecord, AUDIT_ORIGINS, buildRecord, createAudit, genesisRecord, loadAuditKey, parseAnchors, publicPem,
 	readChain, recordHash, replayLate, sealRecord, verifyChain, ZERO_HASH, type AuditRecord, type PlanLike, type UnsealedRecord,
-	lightApproval,
+	lightApproval, policyRuleOf,
 } from "./audit.ts";
 import { planDigest } from "./canonical.ts";
 import { keepAssertion } from "./plans.ts";
@@ -490,6 +490,45 @@ export async function auditSelftest(check: Check) {
 				er.length === 5 && er[4].plan === ex.id && (er[4].approval as any).refused === true && er[4].outcome === "denied" && ev.counts?.refused === 1 && er[1].plan === ep.id && er[1].approval.via === "passkey" && er[2].approval.via === "none" && ev.ok && ev.counts.passkey === 3, `${failText(ev)} ${JSON.stringify(er.map((r) => [r.plan, r.approval.via]))}`);
 			check("audit 3.2 e2e: a passkey-approved job (vm_build) is recorded with its exit and last line, and its approval verifies",
 				ebDone.status === "done" && er[3]?.plan === eb.id && er[3].outcome === "done" && er[3].exit === 0 && /^NEWVM_OK lab-aud/.test(er[3].final_line) && er[3].approval.via === "passkey", JSON.stringify(er[3]).slice(0, 300));
+			{
+				// Final review I2a: approve with passkey X (above: the world's passkey approved three plans), remove X from the
+				// store with the store's own retire(): the chain still verifies with the store's and the retired credentials (the
+				// broker's passkeyCredentials and cli.ts audit verify read both), and without the retired file it names exactly
+				// those three records as approval failures, while the chain itself holds.
+				const store = createWebAuthn(join(e2, "passkeys.json"));
+				const x = store.credentials()[0];
+				store.retire(x.id);
+				const withRetired = verifyChain(er, pub, [...store.credentials(), ...store.retiredCredentials()]);
+				const liveOnly = verifyChain(er, pub, store.credentials());
+				check("audit I2a: approve with passkey X, retire X: the chain still verifies with the retired file (3 passkey approvals)",
+					store.count() === 0 && withRetired.ok && withRetired.counts.passkey === 3, failText(withRetired));
+				check("audit I2a: without the retired file the same chain is an APPROVAL failure on exactly those records; integrity holds (head, counts, anchors given)",
+					!liveOnly.ok && liveOnly.kind === "approval" && liveOnly.approval_failures.count === 3 && liveOnly.approval_failures.first.map((f) => f.seq).join(",") === "1,3,4"
+					&& liveOnly.seq === 1 && /not registered/.test(liveOnly.why) && liveOnly.head?.seq === 4 && liveOnly.counts.passkey === 0, JSON.stringify(liveOnly).slice(0, 400));
+			}
+		}
+		{
+			// Final review I2b: integrity (seq, prev, hash, signatures, anchors) stops the walk; approval proof is counted per record
+			// and the walk goes on. The mixed chain with NO credentials (two passkey records fail) plus a later edited record:
+			// integrity wins, named at its seq, with the approval failure before it listed.
+			const noCreds = verifyChain(chain, pub, [], []);
+			check("audit I2b: approval failures alone: kind approval, every failing record counted and listed (seq 1 and 2), the rest still counted",
+				!noCreds.ok && noCreds.kind === "approval" && noCreds.approval_failures.count === 2 && noCreds.approval_failures.first.map((f) => f.seq).join(",") === "1,2"
+				&& noCreds.counts.policy === 1 && noCreds.counts.unproven === 1 && noCreds.counts.passkey === 0 && noCreds.head?.seq === 5, JSON.stringify(noCreds).slice(0, 400));
+			const t = clone(chain); (t[4] as any).summary = "edited";
+			const both = verifyChain(t, pub, [], []);
+			check("audit I2b: an integrity failure after approval failures: kind integrity at its own seq, the approval failure before it listed",
+				!both.ok && both.kind === "integrity" && both.seq === 4 && /hash does not match/.test(both.why) && both.approval_failures.count === 2, JSON.stringify(both).slice(0, 400));
+			const anch = [{ seq: 3, hash: "00".repeat(8), at: "2026-12-13T09:00" }];
+			const anchBad = verifyChain(chain, pub, [], anch);
+			check("audit I2b: anchors are still checked after approval failures (a wrong anchor is an integrity failure)",
+				!anchBad.ok && anchBad.kind === "integrity" && anchBad.seq === 3 && /anchor/.test(anchBad.why), JSON.stringify(anchBad).slice(0, 300));
+			const many = chainOf([genesisU, ...Array.from({ length: 8 }, () => buildRecord(passkeyPlan(pk, ORIGIN_BROKER), "", 0, now))], key);
+			const manyR = verifyChain(many, pub, [], []);
+			check("audit I2b: eight unprovable records: all eight counted, the first five listed",
+				!manyR.ok && manyR.kind === "approval" && manyR.approval_failures.count === 8 && manyR.approval_failures.first.length === 5 && manyR.approval_failures.first[0].seq === 1, JSON.stringify(manyR).slice(0, 300));
+			check("audit minor: policyRuleOf ignores inherited names (Object.hasOwn): a stored rule id \"toString\" or \"constructor\" is not taken",
+				policyRuleOf("vm_start", "policy", "toString") === "unknown" && policyRuleOf("sandbox_create", "policy", "constructor") === "sandbox-quota" && policyRuleOf("vm_exec", "policy", "window") === "window");
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

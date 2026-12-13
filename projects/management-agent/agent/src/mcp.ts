@@ -49,6 +49,9 @@ type Deps = {
 	/** Phase 11: the broker's sandboxes view (GET /v1/sandboxes) and a sandbox plan for one owner (POST /v1/plans). */
 	sandboxes?: () => Promise<any>;
 	sandboxPlan?: (owner: string, verb: string, args: Record<string, unknown>) => Promise<any>;
+	/** Final review minor: a sandbox plan this module just proposed that waits for the owner (pending): approval-watch.ts
+	 *  track(), so it is started within seconds of the Touch ID like the console's STOP plans, not at the minute loop. */
+	trackStart?: (planId: string) => void;
 	/** Incident reports (roadmap 2.3, Task 6): the wiring's mode and state, or undefined while reports are not wired in
 	 *  (then agent_reports answers an empty list in mode off). Optional so older wiring and tests still work. */
 	reports?: () => ReportsSnapshot;
@@ -306,6 +309,7 @@ export function createMcp(d: Deps) {
 						...(a?.ttl_h !== undefined ? { ttl_h: int(a.ttl_h, 24, 1, 720) } : {}) };
 				}
 				const p = await d.sandboxPlan(convName(a?.conversation), name, args);
+				if (p?.status === "pending" && typeof p.id === "string") d.trackStart?.(p.id);
 				// The plan's own fields only (its summary is composed by the broker from the checked arguments).
 				return { plan: String(p?.id ?? ""), status: String(p?.status ?? ""), summary: String(p?.summary ?? "").slice(0, 400),
 					next: p?.status === "pending" ? "waiting for the owner's Touch ID in the broker's approval window" : "running: watch sandbox_list, or run `sbx new` / `sbx reset --wait` in your shell" };

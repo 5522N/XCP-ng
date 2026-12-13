@@ -13,7 +13,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAudit } from "./audit.ts";
-import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_TEXT } from "./ceremony.ts";
+import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, DENY_PUSH_TITLE, denyPushText, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_TEXT, WITHDRAW_ON_CONSOLE } from "./ceremony.ts";
 import { createPlans, planDigest } from "./plans.ts";
 import { createWebAuthn, ORIGIN_BROKER, RP_ID } from "./webauthn.ts";
 
@@ -94,6 +94,7 @@ export async function ceremonySelftest(check: Check) {
 		sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
 	} as any);
 	let verifies = 0, listThrows = false;
+	let verifyResult: any = null; // final review I2b: a verify result the footer check plants (null: OK)
 	const pushes: { title: string; text: string }[] = [];
 	const auditHead = { seq: 7, hash: "ab".repeat(32) };
 	// The broker's environment as the ceremony reads it at each call (Task 5: PASSKEY_FIRST_USE); the checks change it.
@@ -101,7 +102,7 @@ export async function ceremonySelftest(check: Check) {
 	const cer = createCeremony({
 		plans: () => (listThrows ? { ...pp, list: () => { throw new Error("planted fault"); } } : pp) as any,
 		wa: () => wa as any,
-		audit: () => ({ status: () => ({ head: auditHead, count: 8, off: null }), verify: () => { verifies++; return { ok: true, head: auditHead, counts: {}, anchors: 0 }; } }),
+		audit: () => ({ status: () => ({ head: auditHead, count: 8, off: null }), verify: () => { verifies++; return verifyResult ?? { ok: true, head: auditHead, counts: {}, anchors: 0 }; } }),
 		respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
 		readBody: (req: IncomingMessage) => new Promise((resolve, reject) => { let s = ""; req.on("data", (c) => { s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
 		logmd: async (x: string) => { logs.push(x); }, now, VerbError,
@@ -291,13 +292,42 @@ export async function ceremonySelftest(check: Check) {
 			viaConsole.startsWith("refused") && viaDefault.startsWith("refused") && pp.get(b.id).status === "pending" && fb.decision?.assertion === undefined, `${viaConsole} | ${viaDefault}`);
 
 		// ---- deny -----------------------------------------------------------------------------------------------------------
+		t += 61_000; // a fresh minute for the deny push limit
+		const pushD = pushes.length;
 		const c = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "to deny" }, key: "t3-c" });
 		const dn = await POST(`/ceremony/plans/${c.id}/deny`);
+		await new Promise((r) => setImmediate(r));
 		check("ceremony T3: deny on the page needs no passkey and sticks (denied, LOG.md line); options for it are then 409",
 			dn.status === 200 && json(dn.text)?.plan?.status === "denied" && pp.get(c.id).status === "denied" && logs.some((l) => l.includes(c.id) && /Plan denied/.test(l))
 			&& (await POST(`/ceremony/plans/${c.id}/options`)).status === 409, dn.text.slice(0, 160));
+		check("ceremony I3: a tokenless denial pushes one fixed-text notice (no plan id, verb or VM name)",
+			pushes.length === pushD + 1 && pushes[pushD].title === DENY_PUSH_TITLE && pushes[pushD].text === denyPushText(1) && !/p-|lab-|snapshot/.test(pushes[pushD].text), JSON.stringify(pushes.slice(pushD)));
+		// Final review I3: an approved plan is NOT withdrawn here: 409 with the fixed text, the approval stands, no push, no LOG.md line.
+		const logsW = logs.length;
 		const wd = await POST(`/ceremony/plans/${a.id}/deny`);
-		check("ceremony T3: deny on an approved plan that has not started withdraws the approval", wd.status === 200 && pp.get(a.id).status === "denied" && /withdrawn/.test(String(pp.get(a.id).decision?.reason)));
+		check("ceremony I3: deny on an approved plan is refused on the page (409, fixed text naming the console, headers on); the approval stands, nothing pushed or logged",
+			wd.status === 409 && json(wd.text)?.error === WITHDRAW_ON_CONSOLE && headersOk(wd.headers) && pp.get(a.id).status === "approved" && pushes.length === pushD + 1 && logs.length === logsW, `${wd.status} ${wd.text.slice(0, 160)}`);
+		const wdTok = await pp.deny(a.id, "owner withdrew in the console");
+		check("ceremony I3: the console's token deny (the plan store's deny without pendingOnly) still withdraws it", wdTok.status === "denied" && /withdrawn/.test(String(pp.get(a.id).decision?.reason)));
+		// Three more tokenless denials inside the same minute: none pushed; they are counted into the next push, a minute on.
+		const denyBurst = await Promise.all([1, 2, 3].map((i) => pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: `burst ${i}` }, key: `t3-burst-${i}` })));
+		for (const b of denyBurst) await POST(`/ceremony/plans/${b.id}/deny`);
+		await new Promise((r) => setImmediate(r));
+		const inMinute = pushes.length - pushD;
+		t += 61_000;
+		const last = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "after" }, key: "t3-after" });
+		await POST(`/ceremony/plans/${last.id}/deny`);
+		await new Promise((r) => setImmediate(r));
+		check("ceremony I3: denials inside a minute push nothing more; the next push a minute later counts them (4 plans)",
+			inMinute === 1 && pushes.length === pushD + 2 && pushes[pushD + 1].text === denyPushText(4) && /^4 plans were denied/.test(denyPushText(4)), JSON.stringify(pushes.slice(pushD)));
+		const denyAgain = await POST(`/ceremony/plans/${last.id}/deny`);
+		await new Promise((r) => setImmediate(r));
+		t += 61_000;
+		const after2 = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "after 2" }, key: "t3-after-2" });
+		await POST(`/ceremony/plans/${after2.id}/deny`);
+		await new Promise((r) => setImmediate(r));
+		check("ceremony I3: denying an already denied plan changes nothing and is not counted (the next push says one plan)",
+			denyAgain.status === 200 && pushes[pushes.length - 1].text === denyPushText(1), JSON.stringify(pushes.slice(pushD)));
 
 		// ---- rate limit on the options routes (per route, not per plan), and the 429 headers --------------------------------
 		const d = await pp.create({ verb: "snapshot_create", args: { vm: "lab-2", name: "rate" }, key: "t3-d" });
@@ -345,6 +375,13 @@ export async function ceremonySelftest(check: Check) {
 		check("ceremony T3: the full verify runs at most once per 10 minutes, not on every page load", verifies === v0 + 1, `${verifies - v0} verifies for 3 loads`);
 		t += AUDIT_VERIFY_EVERY_MS + 1; await GET("/ceremony/plans");
 		check("ceremony T3: after 10 minutes the verify runs again", verifies === v0 + 2, String(verifies - v0));
+		// Final review I2b: the footer passes the failure's kind and the count of approvals that cannot be proven.
+		verifyResult = { ok: false, kind: "approval", seq: 3, why: "the approving passkey is not registered", approval_failures: { count: 2, first: [{ seq: 3, why: "x" }, { seq: 5, why: "y" }] } };
+		t += AUDIT_VERIFY_EVERY_MS + 1;
+		const fk = json((await GET("/ceremony/plans")).text)?.audit;
+		verifyResult = null;
+		check("ceremony I2b: the footer says the failure's kind and how many approvals cannot be proven",
+			fk?.verify?.ok === false && fk.verify.kind === "approval" && fk.verify.failed === 2 && fk.verify.seq === 3 && /not registered/.test(fk.verify.why), JSON.stringify(fk?.verify));
 
 		// ---- the footer of a broker with NO audit key (deploy 1 runs before audit-key.sh create): a REAL audit.ts trail on an
 		// empty scratch folder, through the same footer source broker.ts uses. Neutral ("nothing recorded yet") with the trail's

@@ -185,6 +185,10 @@ try {
 	check("plan view (Task 5): no summary gives an empty lede, never 'undefined'; the heading shows an unknown verb's bidi override as an escape",
 		(await text(".lede")) === "" && (await text("h1")) === "x_\\u202eunknown" && !(await ev(`document.title.includes("\u202e")`))
 		&& !(await ev(`document.body.textContent.includes("undefined") || document.body.textContent.includes("\u202e")`)), `${await text("h1")} | ${await text(".lede")}`);
+	// Final review I3: an approved plan (a, approved above) has no deny or withdraw button on this page; it points to the console.
+	await go(`/approve/${a.id}`, "light");
+	check("plan view (I3): an approved plan offers no withdraw here (no button) and names the console's approval card",
+		(await ev(`document.querySelectorAll("#view .btn").length`)) === 0 && /console's approval card/.test(await text("#view") ?? ""), await text("#view"));
 	// Deny.
 	await go(`/approve/${c.id}`, "dark");
 	await click(".btn.danger"); await wait(900);

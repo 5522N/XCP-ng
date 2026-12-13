@@ -572,7 +572,23 @@ try {
 		const e7 = await verifyAuditFiles({ ...paths, passkeys: join(home, "bad-passkeys.json") });
 		check("audit verify: a damaged passkey store is named as the cause", e7.code === 1 && /passkey store is unreadable or damaged/.test(e7.lines[0]), JSON.stringify(e7));
 		const e8 = await verifyAuditFiles({ ...paths, passkeys: join(home, "no-passkeys.json") });
-		check("audit verify: with no passkey store, the owner's passkey approval cannot be verified (fails at its seq)", e8.code === 1 && /at seq 1: the approving passkey is not registered/.test(e8.lines[0]), JSON.stringify(e8));
+		// Final review I2b: that is an APPROVAL failure (the chain itself holds): said as such, the record named on its own line.
+		check("audit verify: with no passkey store, the owner's passkey approval cannot be verified: an approval failure at its seq, the chain itself holds",
+			e8.code === 1 && /^audit chain does NOT verify: 1 approval cannot be proven \(seq 1\); the chain itself \(hashes, signatures, 1 LOG\.md anchor\) holds$/.test(e8.lines[0])
+			&& /^  seq 1: the approving passkey is not registered/.test(e8.lines[1] ?? ""), JSON.stringify(e8));
+		// Final review I2a: the passkey retired from (a copy of) the store: with the retired file next to it the chain is OK again
+		// (and says a retired passkey was checked); a damaged retired file is named as the cause.
+		writeFileSync(join(home, "copy.json"), readFileSync(join(state, "passkeys.json")));
+		const cw = createWebAuthn(join(home, "copy.json"));
+		cw.retire(cw.credentials()[0].id);
+		const r1 = await verifyAuditFiles({ ...paths, passkeys: join(home, "copy.json"), retired: join(home, "copy-retired.json") });
+		check("audit verify (I2a): a passkey retired from the store still proves its approval through the retired file (OK, noted)",
+			r1.code === 0 && /^audit chain OK: head seq 2/.test(r1.lines[0]) && r1.lines.includes("note: 1 retired passkey (removed from the store) checked too"), JSON.stringify(r1));
+		const r2 = await verifyAuditFiles({ ...paths, passkeys: join(home, "copy.json") });
+		check("audit verify (I2a): the same store without the retired file: the approval cannot be proven", r2.code === 1 && /1 approval cannot be proven/.test(r2.lines[0]), JSON.stringify(r2));
+		writeFileSync(join(home, "copy-retired.json"), "{damaged");
+		const r3 = await verifyAuditFiles({ ...paths, passkeys: join(home, "copy.json"), retired: join(home, "copy-retired.json") });
+		check("audit verify (I2a): a damaged retired file is named as the cause", r3.code === 1 && /retired passkey file is unreadable or damaged/.test(r3.lines[0]), JSON.stringify(r3));
 		const e9 = await verifyAuditFiles({ ...paths, pub: join(adir, "none.pub") });
 		check("audit verify: no key.pub is NOT verified", e9.code === 1 && /public key cannot be read/.test(e9.lines[0]), JSON.stringify(e9));
 		// Another broker key's key.pub: every signature fails.
@@ -581,6 +597,7 @@ try {
 		check("audit verify: a chain signed by another key fails at seq 0", e10.code === 1 && /at seq 0: the broker's signature does not verify/.test(e10.lines[0]), JSON.stringify(e10));
 		check("auditPaths: the broker's state folder under HOME, PASSKEY_FILE and AUDIT_LOG_MD honoured, LOG.md in the host project by default",
 			auditPaths({}).chain.endsWith(".local/share/vmh000-xcpng/audit/chain.jsonl") && auditPaths({ PASSKEY_FILE: "/x/p.json" }).passkeys === "/x/p.json"
+			&& auditPaths({ PASSKEY_FILE: "/x/p.json" }).retired === "/x/p-retired.json" && auditPaths({}).retired.endsWith(".local/share/vmh000-xcpng/passkeys-retired.json")
 			&& auditPaths({ AUDIT_LOG_MD: "/x/L.md" }).logmd === "/x/L.md" && /projects\/xcpng-migration\/LOG\.md$/.test(auditPaths({}).logmd.replace(/\/agent\/\.\.\/\.\.\//, "/")), JSON.stringify(auditPaths({})));
 		// End to end: the real program, HOME pointing at the scratch home; the stubs show it read no Keychain item and asked no server.
 		const ev = run(["audit", "verify"], "none", { HOME: home, AUDIT_LOG_MD: logmd });

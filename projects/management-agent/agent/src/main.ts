@@ -575,6 +575,8 @@ const mcp = createMcp({
 	// Phase 11: sandbox tools for harnesses (mcp.ts sandboxView keeps guest text out). A policy-approved plan is executed at
 	// once, as the agent's own tools do; a held operation lock (423) leaves it approved for the harness to retry.
 	sandboxes: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "sandboxes"),
+	// Final review minor: a pending MCP plan is tracked by the approval watch at once (fast start after the Touch ID).
+	trackStart: (id) => approvalWatch.track(id),
 	sandboxPlan: async (owner, verb, args) => {
 		const cfg = { url: BROKER_URL, token: BROKER_TOKEN };
 		const p: any = await brokerPost(cfg, "plans", { verb, args, as_owner: owner, key: `mcp:${owner}:${verb}:${String(args.name ?? args.vm)}:${Date.now()}` });

@@ -261,6 +261,9 @@ check("a non-finite built or window does not throw; built is then empty ('unknow
 	const bad = withA({ ...base, verify: { ok: false, seq: 7, why: "hash does not match\u001b[2J\nforged" } });
 	check("audit: a chain that does not verify says so with the seq and why, one line, no control character",
 		/^The audit chain does NOT verify at seq 7: hash does not match/.test(al(bad)[1] ?? "") && !/[\u0000-\u001f]/.test(al(bad).join("")), JSON.stringify(al(bad)));
+	const apOnly = withA({ ...base, verify: { ok: false, kind: "approval", seq: 3, why: "the approving passkey is not registered", approval_failures: { count: 2, seqs: [3, 5] } } });
+	check("audit (I2b): an approval-only failure says how many approvals cannot be proven, the first seq, and that the chain itself holds",
+		al(apOnly)[1] === "The audit chain does NOT verify: 2 approvals cannot be proven, the first at seq 3: the approving passkey is not registered. The chain itself holds.", JSON.stringify(al(apOnly)));
 	check("audit: no audit key says nothing is recorded", /^Audit trail: the broker holds no audit key, so nothing is recorded \(no audit key\)\.$/.test(al(withA({ ...base, key: false, note: "no audit key", head: null, verify: null }))[0] ?? ""));
 	check("audit: an unreadable source is one line naming it", /^Could not read audit trail: the broker answered HTTP 404\.$/.test(al(withA({ unreadable: "the broker answered HTTP 404" }))[0] ?? ""));
 	check("audit: the section is not in the model's facts (summary prompt holds no head hash)", !summaryPrompt(ok).includes(AH) && !/Audit trail/.test(summaryPrompt(ok)));

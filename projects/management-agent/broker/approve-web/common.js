@@ -83,6 +83,8 @@ export function renderAudit(a) {
 	const v = a.verify ?? {};
 	// ok null: nothing to verify yet (an empty chain, e.g. before the audit key exists): neutral, never "broken".
 	const verdict = v.ok === true ? el("span", "tag ok", "chain verified") : v.ok === null ? el("span", "tag", String(v.why ?? "nothing recorded yet"))
+		// Final review I2b: "approval": the chain holds but some approvals cannot be proven; otherwise the chain is broken.
+		: v.kind === "approval" ? el("span", "tag bad", `${Number.isInteger(v.failed) ? v.failed : "some"} approval${v.failed === 1 ? "" : "s"} not proven${v.seq !== null && v.seq !== undefined ? `, first at seq ${v.seq}` : ""}`)
 		: el("span", "tag bad", `chain broken${v.seq !== null && v.seq !== undefined ? ` at seq ${v.seq}` : ""}`);
 	box.replaceChildren(el("span", "label", "| audit"), el("span", "label nocase", `head ${head}`), el("span", "label", `${a.count} records`), verdict,
 		...(v.ok === false ? [el("span", "label", String(v.why ?? ""))] : []), ...(v.at ? [el("span", "label muted", `checked ${fmtTime(v.at)}`)] : []),

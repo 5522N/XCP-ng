@@ -54,7 +54,10 @@ export type WatchDeps = {
 
 /** A once-only claim set shared by the two paths that start plans with no waiting tool (this watcher's `start` and the
  *  agent's minute loop): claim(id) is true for the FIRST caller only; release(id) gives it back after a failed start. Bounded
- *  like the watcher's own memory. */
+ *  like the watcher's own memory: past MEMORY_MAX claims the OLDEST is dropped (final review minor: deliberate). A dropped
+ *  claim could let the other path claim that plan again and call execute a second time; that is harmless, because the
+ *  broker's execute() starts a plan only while it is approved and answers a running or finished one without starting it
+ *  again (idempotent), and 2000 claims are far more than the plans one agent run starts. */
 export function createOnce() {
 	const held = new Set<string>();
 	return {

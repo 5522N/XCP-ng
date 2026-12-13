@@ -6,7 +6,7 @@
 //                      compare with the console's card), expiry and the owner-day hints (quiet hours, latest start).
 //   Approve: POST options (the broker issues a challenge for approve:<id>:<digest> as the plan stands NOW) -> stop if that
 //   digest is not the one on screen -> navigator.credentials.get (Touch ID) -> POST approve -> the broker's answer shown.
-//   Deny: POST deny (no passkey, as on the console). Every broker string is set with textContent.
+//   Deny: POST deny (no passkey; pending plans only, final review I3). Every broker string is set with textContent.
 import { $, api, assertWith, callout, el, fmtTime, initTheme, left, renderAudit } from "/approve/common.js";
 
 // Plain words for each verb (the console's labels, agent/web/approvals.js); destructive and emergency verbs in capitals.
@@ -81,10 +81,12 @@ async function showPlan(id) {
 	const out = el("div", "", undefined);
 	out.setAttribute("role", "status");
 	const approve = el("button", "btn accent", "approve with touch id");
-	const deny = el("button", "btn danger", p.status === "approved" ? "withdraw approval" : "deny");
+	const deny = el("button", "btn danger", "deny");
 	approve.type = "button"; deny.type = "button";
+	// Final review I3: this page denies PENDING plans only (any local program can reach it without a token); an approved plan
+	// that has not started is withdrawn on the console's approval card.
 	const controls = pending ? el("div", "row", undefined, approve, deny, el("span", "label muted", `expires in ${left(p.expires)}`))
-		: p.status === "approved" ? el("div", "row", undefined, deny, el("span", "label muted", "approved, not started yet: you can still withdraw it"))
+		: p.status === "approved" ? el("div", "row", undefined, el("span", "label muted", "approved, not started yet: to withdraw it, use the console's approval card"))
 		: null;
 	const statusTag = el("span", `tag ${pending ? "live" : p.status === "approved" || p.status === "done" ? "ok" : p.status === "denied" || p.status === "failed" || p.status === "expired" ? "bad" : ""}`, p.status);
 	$("#view").replaceChildren(

@@ -69,7 +69,7 @@ export const POLICY_RULES: Readonly<Record<string, (verb: string) => boolean>> =
 /** The rule id of a policy approval: the one markApproved stored, else (plans approved before rule ids existed) derived from
  *  the verb and how it was approved. "unknown" when nothing fits: such a record fails verification. */
 export function policyRuleOf(verb: string, via: string | undefined, stored: unknown): string {
-	if (typeof stored === "string" && stored in POLICY_RULES) return stored;
+	if (typeof stored === "string" && Object.hasOwn(POLICY_RULES, stored)) return stored;
 	if (via === "autopilot") return "autopilot";
 	for (const [id, ok] of Object.entries(POLICY_RULES)) if (id !== "autopilot" && ok(verb)) return id;
 	return POLICY_RULES.autopilot(verb) ? "autopilot" : "unknown";
@@ -90,9 +90,16 @@ export type PlanLike = {
 	job?: { exit?: number; finished?: string }; result?: unknown;
 };
 export type Anchor = { seq: number; hash: string; at: string };
+/** One record whose approval does not prove out (final review I2b). */
+export type ApprovalFailure = { seq: number; why: string };
+/** How many approval failures a verify result lists by seq (all are counted). */
+export const APPROVAL_FAILURES_LISTED = 5;
 export type VerifyResult =
 	| { ok: true; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number }
-	| { ok: false; seq: number; why: string };
+	// The chain itself is broken: the walk stopped at `seq`. Approval failures seen before it are listed too.
+	| { ok: false; kind: "integrity"; seq: number; why: string; approval_failures: { count: number; first: ApprovalFailure[] } }
+	// The chain holds; some records' approvals do not prove out (`seq`/`why`: the first of them).
+	| { ok: false; kind: "approval"; seq: number; why: string; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; approval_failures: { count: number; first: ApprovalFailure[] } };
 
 /** One line of free text: control characters and line separators flattened to one space, cut to `n`. */
 const oneLine = (t: unknown, n: number) => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, n);
@@ -240,20 +247,34 @@ export function loadPublicKey(pemText: string): KeyObject {
 export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
 	(createPublicKey(priv).export({ type: "spki", format: "der" }) as Buffer).equals(pub.export({ type: "spki", format: "der" }) as Buffer);
 
-/** Every check of the chain, in order, stopping at the first failure (named by seq, with why):
- *   - seq runs 0, 1, 2… with no gap (a removed or reordered record); seq 0 is the genesis record and only it;
+/** Two kinds of check (final review I2b; this deliberately changes the plan's "stop at the first failure"):
+ *  INTEGRITY: the chain itself. The walk stops at the first such failure (named by seq, with why):
+ *   - seq runs 0, 1, 2… with no gap (a removed or reordered record); seq 0 is the genesis record and only it; a genesis or gap
+ *     record carries no approval; a plan id has at most one record, and never one the genesis record says ended before;
  *   - prev is the previous record's hash; hash is the record's content; sig is the broker key's signature of the hash;
- *   - a passkey approval: its origin is one of AUDIT_ORIGINS; its purpose is exactly approve:<plan>:<digest> of THIS record;
- *     the digest is planDigest of the record's own plan id, verb, resolved and summary; the credential is registered; and
- *     the owner's signature verifies (verifyStoredAssertion: challenge, origin, type, RP ID, UP and UV flags, signature);
  *   - every anchor (from LOG.md) names a seq the chain holds, and that record's hash starts with the anchor's hash.
- *  `pubKey`: the broker's public key (KeyObject or SPKI PEM). `credentials`: the passkey store's credentials. */
+ *  APPROVAL PROOF: what approved each plan record. A failure is counted and listed per record (the first APPROVAL_FAILURES_LISTED
+ *  seq numbers with why) and the walk goes on, so one unprovable approval (a passkey removed by hand, a broker rolled back)
+ *  no longer hides every later hash, signature and anchor check:
+ *   - a passkey approval: its origin is one of AUDIT_ORIGINS; its purpose is exactly approve:<plan>:<digest> of THIS record;
+ *     the digest is planDigest of the record's own plan id, verb, resolved and summary; the credential is one of
+ *     `credentials` (registered or retired); and the owner's signature verifies (verifyStoredAssertion);
+ *   - a policy approval names one of the broker's policy paths, for a verb it may approve; an "unproven" one is a plan the
+ *     genesis record names; an approval marked refused sits on a denied plan.
+ *  `ok` is true only when nothing failed of either kind. A failure keeps `seq` and `why` (the FIRST failure: the integrity one
+ *  when there is one) and adds `kind` ("integrity" or "approval") and `approval_failures` ({ count, first }); with approval
+ *  failures alone the head, counts and anchors are given too, since the chain itself held.
+ *  `pubKey`: the broker's public key (KeyObject or SPKI PEM). `credentials`: the passkeys' public keys (the store's and the
+ *  retired ones). */
 export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject | string, credentials: readonly Credential[], anchors: readonly Anchor[] = []): VerifyResult {
+	const approvalFailures: ApprovalFailure[] = [];
+	let approvalCount = 0;
+	const failures = () => ({ count: approvalCount, first: approvalFailures.slice(0, APPROVAL_FAILURES_LISTED) });
 	let pub: KeyObject;
-	try { pub = typeof pubKey === "string" ? loadPublicKey(pubKey) : pubKey; } catch (e: any) { return { ok: false, seq: -1, why: String(e?.message ?? e) }; }
+	try { pub = typeof pubKey === "string" ? loadPublicKey(pubKey) : pubKey; } catch (e: any) { return { ok: false, kind: "integrity", seq: -1, why: String(e?.message ?? e), approval_failures: failures() }; }
 	// Fix round 1 (8): genesis and gap records are counted apart from plan records with no approval ("none").
 	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0 };
-	const fail = (seq: number, why: string): VerifyResult => ({ ok: false, seq, why });
+	const fail = (seq: number, why: string): VerifyResult => ({ ok: false, kind: "integrity", seq, why, approval_failures: failures() });
 	// Fix round 1 (1): the plans the genesis record names as passkey-approved but not final when the trail began: the ONLY
 	// plans a record may show as "unproven", each once. And (4): every plan id in at most one record, never one that genesis
 	// says ended before the trail.
@@ -261,6 +282,42 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 	const unprovenOk = new Set<string>(Array.isArray(g0?.pending_unproven) ? g0.pending_unproven.filter((x: unknown) => typeof x === "string") : []);
 	const endedBefore = new Set<string>(Array.isArray(g0?.plans) ? g0.plans.filter((x: unknown) => typeof x === "string") : []);
 	const seen = new Set<string>();
+	/** The approval-proof checks of one record that passed the integrity checks: null when it proves out (its kind counted),
+	 *  else why not (nothing counted for it). */
+	const approvalProblem = (r: AuditRecord, genesis: boolean): string | null => {
+		const a = r.approval as Approval;
+		if (!a || typeof a !== "object") return "no approval field";
+		// Fix round 1 (6): an approval kept from a plan refused at run time (outcome denied: nothing ran).
+		const refused = (a as any).refused === true;
+		if (refused && r.outcome !== "denied") return "an approval marked refused on a plan that was not denied";
+		if (a.via === "passkey") {
+			if (!AUDIT_ORIGINS.includes(a.origin)) return `approval origin ${oneLine(a.origin, 60)} is not one of the known origins`;
+			if (typeof r.plan !== "string" || typeof r.digest !== "string" || !HEX64.test(r.digest)) return "a passkey approval on a record with no plan or digest";
+			if (a.purpose !== `approve:${r.plan}:${r.digest}`) return "the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)";
+			// A refused plan's content may differ from what was approved (that is one reason the broker refuses: the binding
+			// check); the owner's signature still proves which digest of THIS plan id was approved, and nothing ran.
+			if (!refused && planDigest({ id: r.plan, verb: String(r.verb), resolved: r.resolved, summary: r.summary }) !== r.digest) return "the digest does not match the record's plan content";
+			const cred = credentials.find((c) => c.id === a.credential);
+			if (!cred) return "the approving passkey is not registered and not in the retired file";
+			const raw = { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature };
+			if (!verifyStoredAssertion(raw, cred, a.purpose, a.nonce, a.origin)) return "the owner's passkey signature does not verify for this plan's digest";
+			counts.passkey++;
+		} else if (a.via === "policy") {
+			if (typeof a.rule !== "string") return "a policy approval with no rule";
+			// Fix round 1 (5): only the broker's real policy paths, each for its own verbs.
+			const id = String((a as any).rule_id);
+			if (!Object.hasOwn(POLICY_RULES, id)) return `policy rule ${oneLine((a as any).rule_id, 40)} is not one of the broker's policy paths`;
+			if (!POLICY_RULES[id](String(r.verb))) return `policy rule ${oneLine(id, 40)} cannot approve ${oneLine(r.verb, 40)}: it needs the owner's passkey`;
+			counts.policy++;
+		} else if (a.via === "unproven") {
+			if (typeof r.plan !== "string" || !unprovenOk.has(r.plan)) return "an approval without its assertion on a plan the genesis record does not name as approved before the trail";
+			unprovenOk.delete(r.plan);
+			counts.unproven++;
+		} else if (a.via === "none") { if (genesis) counts.genesis++; else if (r.outcome !== "gap") counts.none++; }
+		else return `unknown approval kind ${oneLine((a as any).via, 30)}`;
+		if (refused) counts.refused++;
+		return null;
+	};
 	for (let i = 0; i < records.length; i++) {
 		const r = records[i];
 		const seq = typeof r?.seq === "number" ? r.seq : i;
@@ -274,43 +331,14 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 		if (!sigOk) return fail(seq, "the broker's signature does not verify");
 		const genesis = r.outcome === "genesis";
 		if ((i === 0) !== genesis || (genesis && r.plan !== null)) return fail(seq, i === 0 ? "seq 0 is not the genesis record" : "a genesis record after seq 0");
-		const a = r.approval as Approval;
-		if (!a || typeof a !== "object") return fail(seq, "no approval field");
-		if ((genesis || r.outcome === "gap") && a.via !== "none") return fail(seq, `a ${r.outcome} record carries an approval`);
+		if ((genesis || r.outcome === "gap") && (r.approval as any)?.via !== "none") return fail(seq, `a ${r.outcome} record carries an approval`);
 		if (typeof r.plan === "string") {
 			if (seen.has(r.plan)) return fail(seq, `plan ${oneLine(r.plan, 50)} already has a record: a plan is recorded once`);
 			if (endedBefore.has(r.plan)) return fail(seq, `plan ${oneLine(r.plan, 50)} ended before the trail (the genesis record names it)`);
 			seen.add(r.plan);
 		}
-		// Fix round 1 (6): an approval kept from a plan refused at run time (outcome denied: nothing ran).
-		const refused = (a as any).refused === true;
-		if (refused && r.outcome !== "denied") return fail(seq, "an approval marked refused on a plan that was not denied");
-		if (refused) counts.refused++;
-		if (a.via === "passkey") {
-			if (!AUDIT_ORIGINS.includes(a.origin)) return fail(seq, `approval origin ${oneLine(a.origin, 60)} is not one of the known origins`);
-			if (typeof r.plan !== "string" || typeof r.digest !== "string" || !HEX64.test(r.digest)) return fail(seq, "a passkey approval on a record with no plan or digest");
-			if (a.purpose !== `approve:${r.plan}:${r.digest}`) return fail(seq, "the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)");
-			// A refused plan's content may differ from what was approved (that is one reason the broker refuses: the binding
-			// check); the owner's signature still proves which digest of THIS plan id was approved, and nothing ran.
-			if (!refused && planDigest({ id: r.plan, verb: String(r.verb), resolved: r.resolved, summary: r.summary }) !== r.digest) return fail(seq, "the digest does not match the record's plan content");
-			const cred = credentials.find((c) => c.id === a.credential);
-			if (!cred) return fail(seq, "the approving passkey is not registered");
-			const raw = { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature };
-			if (!verifyStoredAssertion(raw, cred, a.purpose, a.nonce, a.origin)) return fail(seq, "the owner's passkey signature does not verify for this plan's digest");
-			counts.passkey++;
-		} else if (a.via === "policy") {
-			if (typeof a.rule !== "string") return fail(seq, "a policy approval with no rule");
-			// Fix round 1 (5): only the broker's real policy paths, each for its own verbs.
-			const rule = POLICY_RULES[String((a as any).rule_id)];
-			if (!Object.hasOwn(POLICY_RULES, String((a as any).rule_id)) || !rule) return fail(seq, `policy rule ${oneLine((a as any).rule_id, 40)} is not one of the broker's policy paths`);
-			if (!rule(String(r.verb))) return fail(seq, `policy rule ${(a as any).rule_id} cannot approve ${oneLine(r.verb, 40)}: it needs the owner's passkey`);
-			counts.policy++;
-		} else if (a.via === "unproven") {
-			if (typeof r.plan !== "string" || !unprovenOk.has(r.plan)) return fail(seq, "an approval without its assertion on a plan the genesis record does not name as approved before the trail");
-			unprovenOk.delete(r.plan);
-			counts.unproven++;
-		} else if (a.via === "none") { if (genesis) counts.genesis++; else if (r.outcome !== "gap") counts.none++; }
-		else return fail(seq, `unknown approval kind ${oneLine((a as any).via, 30)}`);
+		const problem = approvalProblem(r, genesis);
+		if (problem !== null) { approvalCount++; if (approvalFailures.length < APPROVAL_FAILURES_LISTED) approvalFailures.push({ seq, why: problem }); }
 		if (r.late === true) counts.late++;
 		if (r.outcome === "gap") counts.gap++;
 	}
@@ -319,7 +347,12 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 		if (!records[an.seq].hash.startsWith(an.hash)) return fail(an.seq, `the hash differs from the anchor of ${an.at}`);
 	}
 	const last = records[records.length - 1];
-	return { ok: true, head: last ? { seq: last.seq, hash: last.hash } : null, counts, anchors: anchors.length };
+	const head = last ? { seq: last.seq, hash: last.hash } : null;
+	if (approvalCount) {
+		const f0 = approvalFailures[0];
+		return { ok: false, kind: "approval", seq: f0.seq, why: f0.why, head, counts, anchors: anchors.length, approval_failures: failures() };
+	}
+	return { ok: true, head, counts, anchors: anchors.length };
 }
 
 /** The anchor's LOG.md text (logmd adds "**HH:MM " in front): "Audit anchor** (broker): seq <n> hash <first 16 hex>". */
@@ -606,7 +639,7 @@ export function createAudit(d: AuditDeps) {
 		if (verifyWith) {
 			let pub: KeyObject | null = null;
 			try { pub = loadPublicKey(readFileSync(d.pubFile, "utf8")); } catch { pub = null; }
-			out.verify = !pub ? { ok: false, seq: -1, why: "audit/key.pub cannot be read" }
+			out.verify = !pub ? { ok: false, kind: "integrity", seq: -1, why: "audit/key.pub cannot be read", approval_failures: { count: 0, first: [] } }
 				: verifyChain(c.records, pub, verifyWith.credentials, parseAnchors(d.logText?.() ?? ""));
 		}
 		return out;

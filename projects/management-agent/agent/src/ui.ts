@@ -753,7 +753,8 @@ export type StartOnce = { claim: (id: string) => boolean; release: (id: string) 
  *  @returns "started", "waiting" (the start failed: try again later) or "skipped". Never throws. */
 export async function startHarnessPlan(broker: BrokerConfig, p: any, log: (m: string) => void, once?: StartOnce): Promise<"started" | "waiting" | "skipped"> {
 	const id = String(p?.id ?? "");
-	if (p?.status !== "approved" || !runsAfterApproval(p.key) || !/^p-[a-z0-9]{6,40}$/.test(id)) return "skipped";
+	// The broker's plan id shape exactly (broker.ts PLAN: p- and 10 to 40 lower-case letters or digits; final review minor).
+	if (p?.status !== "approved" || !runsAfterApproval(p.key) || !/^p-[a-z0-9]{10,40}$/.test(id)) return "skipped";
 	// Quiet hours: a plan the broker holds until 09:00 is the broker's to start (it does so itself); executing it every
 	// minute all night would only collect 423s.
 	if (typeof p.held_until === "string") return "skipped";

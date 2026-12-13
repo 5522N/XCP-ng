@@ -576,7 +576,7 @@ export function mockBios(variant = "ok") {
 // refused at run time: nothing ran), a policy sandbox, a late record, an unproven one (approved before the trail began), an
 // expired card, a gap and the genesis record. A summary carries markup on purpose: it must stay text. Variants: "ok", "fail"
 // (the broker's check names a failing seq), "nokey" (no audit key: nothing appended), "error" (the broker could not give it),
-// "missing" (an older agent: 404).
+// "missing" (an older agent: 404), "approval" and "integrity" (the two failure kinds, final review I2b).
 const AH = (c) => c.repeat(8); // 16 hex: the console view cuts a hash to the anchor's form
 const auditRec = (seq, hoursAgo, o) => ({ seq, at: iso(hoursAgo), plan: null, verb: null, outcome: "done", exit: 0, finished_at: iso(hoursAgo), late: false, via: "none", refused: false, rule: null, passkey: null, origin: null, digest: "5e0d2c7a", summary: "", final_line: "", ...o });
 export function mockAudit(variant = "ok") {
@@ -591,7 +591,10 @@ export function mockAudit(variant = "ok") {
 		auditRec(35, 30, { outcome: "gap", exit: null, digest: null }),
 		auditRec(0, 200, { outcome: "genesis", exit: null, digest: null }),
 	];
+	// "approval" and "integrity" (final review I2b): the broker's failure kinds, as audit-view.ts reads them.
 	const verify = variant === "fail" ? { ok: false, seq: 38, why: "the owner's passkey signature does not verify for this plan's digest" }
+		: variant === "approval" ? { ok: false, kind: "approval", seq: 38, why: "the approving passkey is not registered and not in the retired file", approval_failures: { count: 2, seqs: [38, 41] } }
+		: variant === "integrity" ? { ok: false, kind: "integrity", seq: 40, why: "prev is not the previous record's hash", approval_failures: { count: 1, seqs: [38] } }
 		: { ok: true, head: { seq: 41, hash: AH("9c") }, counts: { records: 42, passkey: 19, policy: 15, none: 4, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 1 }, anchors: 12 };
 	return { error: false, key: true, appending: true, note: null, notes: ["late replay at start: 1 record(s) for plans that ended without one"], head: { seq: 41, hash: AH("9c") }, count: 42, torn: null, verify, records, approve_at: "http://localhost:8471/approve/" };
 }

@@ -12,8 +12,10 @@
 // Rules (global constraints, binding):
 //   - Routed BEFORE the bearer-token check (broker.ts startServer). No token: the container can reach Mac loopback through
 //     Docker Desktop's proxy, so NOTHING here changes state without a verified user-verified assertion from a registered
-//     passkey at the broker's origin, except deny (harmless; possible with the token already) and the FIRST passkey's
-//     registration, which is refused unless the broker itself runs with PASSKEY_FIRST_USE=1 (firstUseAllowed; owner only).
+//     passkey at the broker's origin, except the deny of a PENDING plan and the FIRST passkey's registration, which is refused
+//     unless the broker itself runs with PASSKEY_FIRST_USE=1 (firstUseAllowed; owner only). Final review I3: the tokenless
+//     deny is pending-only (an approved plan is withdrawn only on the console's token route: 409 here), and every tokenless
+//     denial writes its LOG.md line and pushes a fixed-text notice (at most one a minute; extra ones counted into the next).
 //   - `Host` must be exactly localhost:8471 (DNS rebinding); every POST needs `Origin: http://localhost:8471` and
 //     `Sec-Fetch-Site: same-origin`. Every answer (errors included) carries CEREMONY_HEADERS.
 //   - The options routes are rate-limited (20 a minute per route, not per plan) and the challenge map is capped (webauthn.ts),
@@ -59,6 +61,12 @@ export function firstUseAllowed(env: Readonly<Record<string, string | undefined>
 }
 /** Fix round 1 (I3c): the fixed text of the throttling notice (LOG.md and push). */
 export const THROTTLE_TEXT = "ceremony routes throttled by another local caller";
+/** Final review I3: the refusal (409) of a tokenless deny on a plan the owner already approved. */
+export const WITHDRAW_ON_CONSOLE = "this plan is already approved: an approval is withdrawn only on the console's approval card, not on this page";
+/** Final review I3: the fixed push of a tokenless denial (no plan id, verb, VM name or summary). */
+export const DENY_PUSH_TITLE = "Plan denied on the approval page";
+export const denyPushText = (n: number) => n <= 1 ? "A plan was denied on the broker's approval page. If it was not you, open the console's approvals."
+	: `${n} plans were denied on the broker's approval page. If it was not you, open the console's approvals.`;
 /** Options routes: at most this many per route per minute (roadmap 3.2 Task 3, controller ruling). */
 export const OPTIONS_PER_MINUTE = 20;
 /** The audit footer's verify result is recomputed at most this often (a full verify reads the whole chain). */
@@ -202,6 +210,15 @@ export function createCeremony(d: CeremonyDeps) {
 	/** Fix round 1 (I2), Task 5: refuse the FIRST passkey on these routes unless firstUseAllowed (PASSKEY_FIRST_USE=1). */
 	const refuseFirstUse = (wa: CeremonyWebAuthn) => { if (wa.count() === 0 && !firstUseAllowed(d.env?.() ?? process.env)) throw new CeremonyError(409, FIRST_USE_REFUSED); };
 	let verified: { at: number; result: any } | null = null;
+	// Final review I3: tokenless denials pushed at most once a minute; those inside the minute are counted into the next push.
+	let lastDenyPush = -Infinity, deniesUnpushed = 0;
+	function deniedHere(): void {
+		deniesUnpushed++;
+		if (!d.push || now() - lastDenyPush < 60_000) return;
+		lastDenyPush = now();
+		const n = deniesUnpushed; deniesUnpushed = 0;
+		void Promise.resolve(d.push(DENY_PUSH_TITLE, denyPushText(n))).catch(() => {});
+	}
 
 	/** The footer: the chain head (seq + first 16 hex), the count, and the last verify result (at most every 10 min). */
 	function footer() {
@@ -219,7 +236,11 @@ export function createCeremony(d: CeremonyDeps) {
 		const v = verified.result;
 		return { available: true, head: s.head ? { seq: s.head.seq, hash16: String(s.head.hash).slice(0, 16) } : null, count: s.count,
 			...(s.off ? { note: String(s.off).slice(0, 200) } : {}),
-			verify: { ok: v?.ok === true, ...(v?.ok === true ? {} : { seq: v?.seq ?? null, why: String(v?.why ?? "unknown").slice(0, 200) }), at: new Date(verified.at).toISOString() } };
+			// Final review I2b: a failure says its kind ("integrity": the chain is broken; "approval": the chain holds, some approvals
+			// cannot be proven, `failed` of them).
+			verify: { ok: v?.ok === true, ...(v?.ok === true ? {} : { seq: v?.seq ?? null, why: String(v?.why ?? "unknown").slice(0, 200),
+				...(v?.kind === "integrity" || v?.kind === "approval" ? { kind: v.kind } : {}),
+				...(Number.isInteger(v?.approval_failures?.count) ? { failed: v.approval_failures.count } : {}) }), at: new Date(verified.at).toISOString() } };
 	}
 
 	type Get = (m: RegExpMatchArray) => unknown | Promise<unknown>;
@@ -242,9 +263,15 @@ export function createCeremony(d: CeremonyDeps) {
 			await d.plans().approve(m[1], b?.assertion, origin);
 			return { plan: card(d.plans().get(m[1])) };
 		}],
-		// Deny (pending) or withdraw (approved, not started): needs nothing, as on the console. The reason is fixed text.
+		// Deny a PENDING plan: needs no passkey (any loopback caller reaches this route). Final review I3: pending-only (the plan
+		// store decides it in the same call, so no check-then-act race): an approved plan stays approved and the answer is 409
+		// (withdrawing is the console's, on its token route). Each real denial here writes the plan store's LOG.md line and
+		// pushes a fixed-text notice (deniedHere). The reason is fixed text.
 		[new RegExp(`^/ceremony/plans/${PLAN}/deny$`), async (_b, m) => {
-			await d.plans().deny(m[1], "denied on the broker approval page");
+			const before = d.plans().get(m[1])?.status;
+			const p = await d.plans().deny(m[1], "denied on the broker approval page", { pendingOnly: true });
+			if (p?.status === "approved") throw new CeremonyError(409, WITHDRAW_ON_CONSOLE);
+			if (before === "pending" && p?.status === "denied") deniedHere();
 			return { plan: card(d.plans().get(m[1])) };
 		}],
 		[/^\/ceremony\/passkeys\/register-options$/, () => { refuseFirstUse(d.wa()); return limited("register-options", () => d.wa().registrationOptions(origin)); }],

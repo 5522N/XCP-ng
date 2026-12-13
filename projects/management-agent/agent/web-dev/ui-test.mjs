@@ -604,6 +604,16 @@ await ev(`(window.__mock.auditVariant.v = "fail", document.querySelector('.tabs 
 await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
 check("audit: a chain that does not verify shows the failing seq and why in an error callout",
 	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "does not verifyseq 38: the owner's passkey signature does not verify for this plan's digest", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+// Final review I2b: the two failure kinds are said apart (the verdict word, the count and seqs, and whether the chain holds).
+await ev(`(window.__mock.auditVariant.v = "approval", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit (I2b): approvals that cannot be proven are said as such, with their count and seqs, and that the chain itself holds",
+	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "approvals not proven2 approvals cannot be proven (seq 38, 41); the first: the approving passkey is not registered and not in the retired file. The chain itself (hashes, signatures, anchors) holds."
+	&& (await ev(`document.querySelector("#au-verify")?.dataset.kind ?? ""`)) === "approval", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+await ev(`(window.__mock.auditVariant.v = "integrity", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit (I2b): a broken chain says so at its seq, and names the approval failure before it",
+	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "chain brokenseq 40: prev is not the previous record's hash. Also 1 approval not proven before it (seq 38).", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
 await ev(`(window.__mock.auditVariant.v = "nokey", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
 check("audit: no audit key: the state says so with the broker's note, no records", (await ev(`document.querySelector("#au-state")?.textContent`)) === "NO AUDIT KEY" && /audit-key\.sh create/.test(await ev(`document.querySelector("#audit .au-note")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) === 0);
