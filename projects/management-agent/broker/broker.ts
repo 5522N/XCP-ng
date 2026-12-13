@@ -4557,7 +4557,7 @@ if (process.argv.includes("--selftest")) {
 		if (key) { try { policySealKey = deriveSealKey(key); } catch (e: any) { policySealKey = null; console.error(`${new Date().toISOString()} policy seal: no seal key (${String(e?.message ?? e).slice(0, 80)})`); } }
 		if (!policySealKey) {
 			console.error(`${new Date().toISOString()} policy approvals are not sealed: no audit key`);
-			await logmd("Policy approvals are not sealed** (broker start): no audit key; policy approvals made since this start run unsealed, and any approved before it are refused at run time.").catch(() => false);
+			await logmd("Policy approvals are not sealed: no audit key** (broker start): policy approvals made since this start run unsealed; any approved before it, or sealed, are refused at run time.").catch(() => false);
 		}
 		// The daily anchor (09:00 local, the digest hour): checked every minute.
 		setInterval(() => audit?.tick(), 60_000).unref();

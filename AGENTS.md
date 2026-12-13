@@ -218,11 +218,13 @@ Since stage 2 the broker's own page is the ONLY place a plan is approved or a pa
   the file as it stands, then still runs the broker-state checks, and refuses a decision that changed (via, rule, seal, time)
   during the policy look-up. The audit record of a policy plan says `sealed: true|false` (shape only; `verifyChain` needs no
   seal key). **Without an audit key** (`BROKER_AUDIT_KEY` missing or unusable) the broker says once at start, in LOG.md,
-  "policy approvals are not sealed: no audit key"; it still approves by policy, unsealed, and runs only the unsealed approvals
+  "Policy approvals are not sealed: no audit key"; it still approves by policy, unsealed, and runs only the unsealed approvals
   THIS start made with the same sealed text (kept in memory): a restart forgets them, so they are refused afterwards, and a
   sealed approval is refused (nothing to check it with). **Deploying, rotating the audit key, or a no-key restart** each
-  refuse any policy or autopilot plan left approved but not started: the autopilot and the rotation propose again; a sandbox
-  or window plan is asked for again.
+  refuse any policy or autopilot plan left approved but not started (check the plans folder for approved ones first): the
+  autopilot counts such a refusal as one failed attempt of that runbook (its breaker opens at the second); the rotation
+  records the week's VM as skipped and gives the next slot to the next VM; a sandbox or window plan must be proposed again
+  under a new key (the old key returns the denied plan).
 - A plan with no agent tool waiting for it (the console's STOP and RELEASE, `sbx` and MCP plans) is started within a few
   seconds of the owner's Touch ID on the page: `agent/src/approval-watch.ts` reads the plans every 5 s while such a plan (or
   an agent plan) waits, and starts it through the minute loop's own start code (`ui.ts startHarnessPlan`) under one

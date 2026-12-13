@@ -1315,6 +1315,24 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 					bad.length === 0 && results.length === 9 + 4 + 2, bad.length ? bad.join(" | ") : `${results.length} cases`);
 				check("follow-up 2: every seal refusal writes its LOG.md line and the plan keeps the refused approval as decision.unverified",
 					S.w.logs.filter((l) => /Refused at run time: its policy approval/.test(l)).length >= 15 && fs.every((id) => S.disk(id).decision?.unverified?.via !== undefined), String(S.w.logs.filter((l) => /policy approval/.test(l)).length));
+				// One fact at a time that only the seal binds (outside the content digest, and still a rule allowed for the verb): the
+				// key, asked_by, the decision's time, its via and its rule id. Each alone breaks the seal; nothing else would refuse it.
+				const single: [string, () => Promise<string>, (j: any) => void][] = [
+					["key", genuine.autopilot, (j) => { j.key = `autopilot-pm-moved-${n}`; }],
+					["asked_by", genuine.sandbox, (j) => { j.asked_by = "beta"; }],
+					["decision.at", genuine.autopilot, (j) => { j.decision.at = new Date(Date.parse(j.decision.at) + 1000).toISOString(); }],
+					["via", genuine.autopilot, (j) => { j.decision.via = "policy"; }],
+					["policy_rule", genuine.autopilot, (j) => { delete j.decision.policy_rule; }],
+				];
+				const singleBad: string[] = [];
+				for (const [what, make, change] of single) {
+					const id = await make(); const dg = S.disk(id).approved_digest;
+					S.edit(id, change);
+					const o = await tryRun(id);
+					if (!(S.disk(id).approved_digest === dg && o.r === "409" && o.d.status === "denied" && !o.ran && /broker seal does not verify/.test(o.why))) singleBad.push(`${what}: ${o.r} ${o.d.status} ran=${o.ran} ${o.why}`);
+				}
+				check("follow-up 2: each fact outside the content digest (key, asked_by, decision time, via, rule id), edited alone on a genuine sealed plan, breaks the seal: refused, nothing ran",
+					singleBad.length === 0, singleBad.join(" | "));
 				// The genuine paths still run, sealed: the autopilot runbook, the caller's own sandbox reset, a window command, a
 				// sandbox create within quota.
 				const ga = await genuine.autopilot(), gs = await genuine.sandbox(), gw = await genuine.window();
