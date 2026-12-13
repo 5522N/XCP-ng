@@ -116,7 +116,10 @@ function verifyOf(x: unknown): AuditVerify | null {
 	// Final review I2b: the kind only as one of the two fixed words; the approval failures as a count and at most five seqs.
 	if (x.kind === "integrity" || x.kind === "approval") out.kind = x.kind;
 	const af = isObj(x.approval_failures) ? x.approval_failures : null;
-	if (af) out.approval_failures = { count: nat(af.count) ?? 0, seqs: (Array.isArray(af.first) ? af.first : []).slice(0, 5).map((f: unknown) => (isObj(f) ? nat(f.seq) : null)).filter((n): n is number => n !== null) };
+	// Both shapes are read: the broker's `first: [{ seq, why }]` and this module's own `seqs: [n]` (the CLI reads the console's
+	// view again, so auditFacts must be a fixed point for failures too).
+	const seqsIn: unknown[] = Array.isArray(af?.first) ? af!.first.map((f: unknown) => (isObj(f) ? f.seq : null)) : Array.isArray(af?.seqs) ? af!.seqs : [];
+	if (af) out.approval_failures = { count: nat(af.count) ?? 0, seqs: seqsIn.slice(0, 5).map((n) => nat(n)).filter((n): n is number => n !== null) };
 	return out;
 }
 /** One record, field by field. Reads the broker's light record AND this module's own row (the CLI reads the console's view). */

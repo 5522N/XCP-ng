@@ -3038,6 +3038,9 @@ async function selftest(): Promise<number> {
 		check("I1: the broker serves the approval page on the IPv4 AND the IPv6 loopback of its port, with the security headers",
 			page4.status === 200 && page6.status === 200 && headersOk(page6.headers) && page6.text === page4.text, `${page4.status} ${page6.status}`);
 		check("I1: the IPv6 loopback listener keeps the token rule (200 with the token, 401 without)", ping6 === 200 && noTok6 === 401, `${ping6} ${noTok6}`);
+		const a6 = (both as any).v6?.address();
+		check("I1: the second listener is bound to the IPv6 LOOPBACK exactly (never the wildcard), on the same port",
+			a6?.address === "::1" && a6?.family === "IPv6" && a6?.port === bp, JSON.stringify(a6));
 		await new Promise<void>((r) => both.close(() => r()));
 		const closed6 = await fetch(`http://[::1]:${bp}/v1/ping`).then((r) => r.status, () => 0);
 		check("I1: closing the broker's server closes its IPv6 listener too", closed6 === 0, String(closed6));

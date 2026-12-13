@@ -1521,6 +1521,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const itg = auditFacts({ ...raw, verify: { ok: false, kind: "integrity", seq: 5, why: "prev is not the previous record's hash", approval_failures: { count: 1, first: [{ seq: 2, why: "y" }] } } });
 	check("audit-view I2b: an integrity failure says the chain is broken there, and names the approval failures before it",
 		verifyText(itg.verify) === "does NOT verify at seq 5: prev is not the previous record's hash (the chain itself is broken there; nothing after it was checked); also 1 approval not proven before it (seq 2)", String(verifyText(itg.verify)));
+	check("audit-view I2b: auditFacts stays a fixed point for both failure kinds (the CLI reads the console's view again)",
+		JSON.stringify(auditFacts(auditConsoleView(apf))) === JSON.stringify(apf) && JSON.stringify(auditFacts(auditConsoleView(itg))) === JSON.stringify(itg)
+		&& (auditFacts(auditConsoleView(apf)).verify as any).approval_failures.seqs.join(",") === "3,4,6,9", JSON.stringify(auditFacts(auditConsoleView(apf)).verify));
 	const oddKind = auditFacts({ ...raw, verify: { ok: false, kind: "<b>x</b>", seq: 4, why: "w" } });
 	check("audit-view I2b: an unknown kind is dropped (an older or odd broker reads as before)", (oddKind.verify as any)?.kind === undefined && verifyText(oddKind.verify) === "does NOT verify at seq 4: w", String(verifyText(oddKind.verify)));
 	check("audit-view: an answer that is not an audit view (an error, a string, null) is error: true",
