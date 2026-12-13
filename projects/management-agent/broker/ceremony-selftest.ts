@@ -104,7 +104,9 @@ export async function ceremonySelftest(check: Check) {
 	const timers: { fn: () => void; ms: number }[] = [];
 	const fireTimers = async () => { const due = timers.splice(0); for (const x of due) x.fn(); await new Promise((r) => setImmediate(r)); return due; };
 	const cer = createCeremony({
-		setTimer: (fn: () => void, ms: number) => { timers.push({ fn, ms }); },
+		setTimer: (fn: () => void, ms: number) => { const x = { fn, ms }; timers.push(x); return x; },
+		// Approval follow-up 2 (P2): shutdown() cancels the armed timers through this.
+		clearTimer: (h: unknown) => { const i = timers.indexOf(h as any); if (i >= 0) timers.splice(i, 1); },
 		plans: () => (listThrows ? { ...pp, list: () => { throw new Error("planted fault"); } } : pp) as any,
 		wa: () => wa as any,
 		audit: () => ({ status: () => ({ head: auditHead, count: 8, off: null }), verify: () => { verifies++; return verifyResult ?? { ok: true, head: auditHead, counts: {}, anchors: 0 }; } }),
@@ -456,6 +458,29 @@ export async function ceremonySelftest(check: Check) {
 		listThrows = false;
 		check("ceremony T3: a fault inside a route is a 500 'internal error' with the headers (no stack in the answer)",
 			boom.status === 500 && headersOk(boom.headers) && json(boom.text)?.error === "internal error" && !boom.text.includes("planted"), boom.text.slice(0, 120));
+
+		// ---- Approval follow-up 2 (P2): at shutdown the F5/F6 timers are cancelled and what they held goes to LOG.md, not a push.
+		// LAST in this self-test: shutdown() stops the ceremony's timers for good.
+		t += 61_000;
+		const sd = await Promise.all([1, 2, 3].map((i) => pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: `shutdown ${i}` }, key: `pm-sd-${i}` })));
+		for (const b of sd) await POST(`/ceremony/plans/${b.id}/deny`); // the first pushed at once, two counted (timer armed)
+		t += 61_000;
+		let refused429 = 0; const logsThr = logs.length;
+		for (let i = 0; i < OPTIONS_PER_MINUTE + 3; i++) if ((await POST(`/ceremony/plans/${d.id}/options`)).status === 429) refused429++; // a first line, then the rest counted
+		await new Promise((r) => setImmediate(r));
+		const armedNow = timers.slice(), pushesSd = pushes.length, logsSd = logs.length;
+		await cer.shutdown();
+		const sdLines = logs.slice(logsSd);
+		// A flood still running from the checks above counts every refusal; a new flood writes its first line and counts the rest.
+		const counted = refused429 - (logs.slice(logsThr, logsSd).some((l) => /until it stops\.$/.test(l)) ? 1 : 0), cw = `${counted} more request${counted === 1 ? "" : "s"} refused with 429 before the broker stopped`;
+		check("follow-up 2 (P2): shutdown cancels both armed timers and writes the counted denials (2) and the throttled requests counted since the first line to LOG.md, with no push",
+			armedNow.length === 2 && timers.length === 0 && pushes.length === pushesSd && sdLines.length === 2
+			&& sdLines.some((l) => l.includes(denyPushText(2)) && /not yet pushed when the broker stopped/.test(l)) && counted >= 1 && sdLines.some((l) => l.includes(THROTTLE_TEXT) && l.includes(cw)),
+			JSON.stringify({ armed: armedNow.length, left: timers.length, sdLines, pushed: pushes.length - pushesSd }));
+		for (const x of armedNow) x.fn(); // a timer that fires anyway after shutdown
+		await cer.shutdown();
+		await new Promise((r) => setImmediate(r));
+		check("follow-up 2 (P2): after shutdown a late timer and a second shutdown write and push nothing", logs.length === logsSd + 2 && pushes.length === pushesSd, `${logs.length - logsSd} ${pushes.length - pushesSd}`);
 	} finally {
 		await new Promise<void>((r) => server.close(() => r()));
 		rmSync(dir, { recursive: true, force: true });

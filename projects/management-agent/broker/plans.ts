@@ -22,6 +22,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import { basename, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
+import { SEAL_RE, sealPlan, sealText, sealVerifies } from "./policyseal.ts";
 import { ORIGIN_BROKER, verifyStoredAssertion, type Credential, type RetiredCredential, type VerifiedAssertion } from "./webauthn.ts";
 import { CONSOLE_ORIGIN, credentialTimeProblem, POLICY_RULES, policyRuleOf } from "./audit.ts";
 import { unattendedPatchRefusal } from "./autopilot.ts";
@@ -113,7 +114,9 @@ export function pickScriptPid(found: readonly { pid: number; ppid: number }[], m
 }
 /** A plan's decision (approved, denied or expired). `unverified` (approval follow-up F8): the approval execute() could not
  *  verify, kept for the owner to look at when it refused the plan; never read as an approval (the audit records "none"). */
-export type PlanDecision = { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string; assertion?: KeptAssertion; policy_rule?: PolicyRuleId; unverified?: PlanDecision };
+/** `seal` (approval follow-up 2, P1): on an approval the broker made by itself (via policy or autopilot), the HMAC of
+ *  policyseal.ts sealText under the key derived from the broker's audit key; absent when the broker had no audit key. */
+export type PlanDecision = { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string; assertion?: KeptAssertion; policy_rule?: PolicyRuleId; seal?: string; unverified?: PlanDecision };
 /** Fix round 1 (5): the broker's policy approval paths (audit.ts POLICY_RULES holds the verbs each may approve). */
 export type PolicyRuleId = "sandbox-quota" | "window" | "containment" | "restore-rotation" | "autopilot";
 /** Fix round 1 (6): the `prior` field for a decision that REPLACES an approval (a run-time denial or a withdrawal): the
@@ -214,6 +217,11 @@ type Deps = {
 	/** Fix round (review I3): true when the audit chain already holds a FINAL record of this plan id (audit.ts covers). A plan
 	 *  that ended once never runs again, whatever its file says now (a replay). Without it only the file's own final_at counts. */
 	alreadyFinal?: (id: string) => boolean;
+	/** Approval follow-up 2 (P1): the policy seal key (policyseal.ts deriveSealKey of the broker's audit key), read at each
+	 *  approval and each execute; null or absent when the broker started without an audit key: policy approvals are then
+	 *  made unsealed, and execute() accepts an unsealed one only when THIS store made it (kept in memory, see markApproved).
+	 *  A getter, never a value in `env` (a job inherits env). */
+	sealKey?: () => Buffer | null;
 	/** W0.6: where a plan's intermediate steps are written (one scrubbed line each; default: the broker's stdout log).
 	 *  Only the self-test sets it, to read them back. */
 	note?: (line: string) => void;
@@ -640,7 +648,33 @@ export function createPlans(d: Deps) {
 	const markApproved = (p: Plan, by: string, via: "passkey" | "policy" | "autopilot", rule?: PolicyRuleId) => {
 		p.status = "approved"; p.decision = { kind: "approved", at: new Date(now()).toISOString(), by, via, ...(rule ? { policy_rule: rule } : {}) };
 		p.approved_digest = planDigest(p);
+		// Approval follow-up 2 (P1): the broker's own approvals (policy, window, containment, rotation, autopilot) are sealed,
+		// AFTER the decision is written (the seal covers its time, via and rule). Without a seal key the sealed text is kept in
+		// memory instead: execute() accepts that unsealed approval only from this store, and only for the same text.
+		if (via !== "passkey") {
+			const k = d.sealKey?.() ?? null;
+			if (k) p.decision.seal = sealPlan(k, p);
+			else unsealedHere.set(p.id, sealText(p));
+		}
 	};
+	/** Approval follow-up 2 (P1): policy approvals this store made while it had no seal key: plan id -> the sealed text
+	 *  (policyseal.ts sealText) at approval. Memory only: a restart forgets it, so such a plan is refused after a restart. */
+	const unsealedHere = new Map<string, string>();
+	/** Approval follow-up 2 (P1): why this policy approval's seal does not hold, or null (also null for a passkey approval).
+	 *  With a seal key: the decision's seal must verify over the plan file AS IT STANDS (sealVerifies, timing-safe). Without
+	 *  one: an unsealed approval made by this store, with the same sealed text, is accepted (the broker said at start that
+	 *  policy approvals are not sealed); anything else is refused, a sealed one included (it cannot be checked). */
+	function sealRefusal(p: Plan): string | null {
+		const dc = p.decision;
+		if (!dc || dc.kind !== "approved" || !approvedByPolicy(p)) return null;
+		const k = d.sealKey?.() ?? null;
+		if (k) return sealVerifies(k, p, dc.seal) ? null
+			: dc.seal === undefined ? "its policy approval carries no broker seal" : "its policy approval's broker seal does not verify for this plan as it stands";
+		if (dc.seal === undefined && unsealedHere.get(p.id) === sealText(p)) return null;
+		return dc.seal !== undefined && typeof dc.seal === "string" && SEAL_RE.test(dc.seal)
+			? "its policy approval is sealed, but this broker has no audit key to check the seal"
+			: "its policy approval carries no broker seal, and this broker (started without an audit key) did not make it";
+	}
 	/** W0.3: an approval withdrawn at run time (contained, over quota, window closed): the plan waits for the owner again
 	 *  and its old digest goes with the approval; the owner's next approval binds the changed card. */
 	const backToOwner = (p: Plan) => { p.status = "pending"; p.decision = undefined; delete p.approved_digest; };
@@ -660,13 +694,19 @@ export function createPlans(d: Deps) {
 		throw new d.VerbError(409, `plan ${p.id} refused: ${why}`);
 	};
 
-	/** F8: refuse a plan whose approval does not verify (approvalProofRefusal): denied, LOG.md line, fixed-text push, 409.
+	/** F8: refuse a plan whose approval does not verify (approvalProofRefusal, and since approval follow-up 2 a policy
+	 *  approval's seal: sealRefusal): denied, LOG.md line, fixed-text push, 409.
 	 *  The approval it could not verify is kept as decision.unverified, NOT as `prior`: the audit then records the plan as
 	 *  denied with no approval (the reason in its final line), rather than as an unprovable approval for ever. Passkeys that
 	 *  cannot be read are no verdict: 503, the plan stays approved and untouched. Returns only when the approval holds. */
 	function refuseUnverified(p: Plan): void {
 		const r = approvalProofRefusal(p, d.approvalCredentials);
-		if (!r) return;
+		if (!r) {
+			// Approval follow-up 2 (P1): a policy approval must also carry the broker's seal over the file as it stands.
+			const sr = sealRefusal(p);
+			if (sr) refuseApproval(p, sr);
+			return;
+		}
 		if ("unavailable" in r) throw new d.VerbError(503, `plan ${p.id} not started: its passkey approval cannot be checked now (${r.unavailable})`);
 		refuseApproval(p, r.why);
 	}
@@ -729,7 +769,11 @@ export function createPlans(d: Deps) {
 				const owner = (vm.tags ?? []).find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
 				// Fix round (review minor): the sandbox changed since (another VM under that name, no longer a sandbox, another owner):
 				// a state change, not a forgery: back to the owner.
-				if (vm.uuid !== r?.uuid || !(vm.tags ?? []).includes("sandbox") || owner !== r.owner) return { back: "the sandbox is not the caller's own sandbox now; approve to reset anyway" };
+				// Approval follow-up 2 (P2): the card says what changed and what approving does: sandbox-op.sh resets the VM that
+				// has this NAME when it runs, and refuses on dom0 when that VM's owner tag is not resolved.owner.
+				const does = `approving resets the VM that has this name now, or is refused on dom0 if it is no longer ${String(r.owner)}'s`;
+				if (vm.uuid === r?.uuid && (vm.tags ?? []).includes("sandbox") && owner !== r.owner) return { back: `the sandbox's owner tag changed since this reset was approved; ${does}` };
+				if (vm.uuid !== r?.uuid || !(vm.tags ?? []).includes("sandbox") || owner !== r.owner) return { back: `the sandbox is not the same VM (or no longer a sandbox) since this reset was approved; ${does}` };
 				return null; // a contained sandbox is handled by execute()'s containment re-check (back to the owner)
 			}
 			case "autopilot":
@@ -2238,13 +2282,17 @@ export function createPlans(d: Deps) {
 			// Fix round (review I1): the digest checked BEFORE the await; the re-read file must have exactly that content, and its
 			// approval is checked again (a file swapped during the look-up is refused, never run).
 			const expect = p.approved_digest as string;
+			// Approval follow-up 2 (P2): the decision as checked (seal included) before the await; the re-read one must be the
+			// same approval, not merely another that also verifies.
+			const sameDecision = (x: Plan) => { const c = x.decision; return c ? canonicalJson([c.kind, c.via ?? null, c.policy_rule ?? null, c.seal ?? null, c.at ?? null]) : "none"; };
+			const checked = sameDecision(p);
 			const why = await policyStateRefusal(p);
 			const again = load(id);
 			if (again.status !== "approved") return again;
 			p = again;
 			{ const nb = bindingRefusal(p, expect); if (nb) refuseBinding(p, nb, false); }
 			refuseUnverified(p);
-			if (!approvedByPolicy(p)) refuseApproval(p, "its approval changed while it was checked");
+			if (!approvedByPolicy(p) || sameDecision(p) !== checked) refuseApproval(p, "its approval changed while it was checked");
 			if (why && typeof why === "object") {
 				// A state change since the policy approved it: the owner decides (a card, Touch ID), nothing runs now.
 				backToOwner(p); p.summary = `${p.summary} — ${why.back}`;

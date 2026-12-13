@@ -16,7 +16,7 @@
 //   - seq 0 is the genesis record (Ruling I): it names the plans that had ended before the trail began (counts by status and
 //     their ids), so the late replay never records them.
 //
-// This module imports only node built-ins, canonical.ts and webauthn.ts (both import-safe): the agent's CLI (Task 4) imports
+// This module imports only node built-ins, canonical.ts, policyseal.ts and webauthn.ts (all import-safe): the agent's CLI (Task 4) imports
 // it to verify the chain on the Mac, and it must never pull in broker.ts or plans.ts.
 //
 // Gap records: a gap is written only for a plan id that another record (the per-VM activity log) names, that is not in the
@@ -26,6 +26,7 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyOb
 import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
+import { SEAL_RE } from "./policyseal.ts";
 import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
 
 /** The two origins a passkey approval can carry, as LITERALS: stage-1 console approvals (:8470) must stay verifiable for ever.
@@ -55,7 +56,7 @@ export type PasskeyApproval = {
 /** How a plan was approved. "unproven": a passkey approval with no kept assertion (a plan approved before the trail began and
  *  finished after it): the verifier accepts it but counts it apart, since nothing proves it. */
 export type Approval = (PasskeyApproval & { refused?: true })
-	| { via: "policy"; rule: string; rule_id: string; refused?: true }
+	| { via: "policy"; rule: string; rule_id: string; refused?: true; sealed?: boolean }
 	| { via: "none" } | { via: "unproven"; by: string };
 
 /** Fix round 1 (5): the broker's ONLY policy approval paths (plans.ts markApproved with a rule id), and the verbs each may
@@ -88,7 +89,7 @@ export type AuditRecord = {
 };
 export type UnsealedRecord = Omit<AuditRecord, "hash" | "sig">;
 /** A plan's decision as the audit reads it (plans.ts Plan["decision"], structurally). */
-export type PlanDecision = { kind: string; at?: string; by?: string; via?: string; reason?: string; policy_rule?: string; assertion?: Partial<Omit<PasskeyApproval, "via">> };
+export type PlanDecision = { kind: string; at?: string; by?: string; via?: string; reason?: string; policy_rule?: string; seal?: string; assertion?: Partial<Omit<PasskeyApproval, "via">> };
 /** The part of a plan file the audit reads (plans.ts Plan, structurally; this module must not import plans.ts). */
 export type PlanLike = {
 	id: string; verb: string; resolved: unknown; summary: string; status: string;
@@ -163,7 +164,11 @@ export function approvalOf(p: PlanLike): Approval {
 function approvalFrom(verb: string, dc: PlanDecision): Approval {
 	// A plan approved before `via` existed: a text ending in a passkey fingerprint is the owner's (plans.ts approvedByPolicy).
 	const passkey = dc.via === "passkey" || (!dc.via && /\([0-9a-f]{4}(?::[0-9a-f]{4}){3}\)$/.test(String(dc.by ?? "")));
-	if (!passkey) return { via: "policy", rule: oneLine(`${dc.via ?? "policy"}: ${dc.by ?? ""}`, 200), rule_id: policyRuleOf(String(verb), dc.via, dc.policy_rule) };
+	// Approval follow-up 2 (P1): `sealed` says whether the decision carried a broker seal of the right shape (policyseal.ts).
+	// verifyChain does not check it (it has no seal key): it is the broker's own statement, like the rule text; execute()
+	// verified the seal before the plan ran.
+	if (!passkey) return { via: "policy", rule: oneLine(`${dc.via ?? "policy"}: ${dc.by ?? ""}`, 200), rule_id: policyRuleOf(String(verb), dc.via, dc.policy_rule),
+		sealed: typeof dc.seal === "string" && SEAL_RE.test(dc.seal) };
 	const a = dc.assertion;
 	const str = (x: unknown) => typeof x === "string" && x.length > 0 && x.length <= 16384;
 	if (a && str(a.credential) && str(a.purpose) && str(a.nonce) && str(a.origin) && str(a.authenticatorData) && str(a.clientDataJSON) && str(a.signature)) {
@@ -571,7 +576,7 @@ export const VERIFY_CACHE_MS = 10 * 60_000;
 export function lightApproval(a: Approval | undefined | null): Record<string, unknown> {
 	const refused = (a as any)?.refused === true ? { refused: true } : {};
 	return a?.via === "passkey" ? { via: a.via, origin: a.origin, passkey_id: `${String(a.credential).slice(0, 8)}…`, ...refused }
-		: a?.via === "policy" ? { via: a.via, rule: a.rule, rule_id: (a as any).rule_id, ...refused }
+		: a?.via === "policy" ? { via: a.via, rule: a.rule, rule_id: (a as any).rule_id, ...(typeof (a as any).sealed === "boolean" ? { sealed: (a as any).sealed } : {}), ...refused }
 		: a?.via === "unproven" ? { via: a.via, by: (a as any).by } : { via: a?.via ?? "none" };
 }
 export function createAudit(d: AuditDeps) {

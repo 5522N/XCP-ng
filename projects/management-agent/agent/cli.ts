@@ -499,8 +499,8 @@ export function auditPaths(env: Record<string, string | undefined> = process.env
 }
 /**
  * `audit verify` (roadmap 3.2, controller's ruling): the whole chain verified HERE, from the files, with the broker's own
- * verifier (broker/audit.ts verifyChain, imported only on this path: it imports only node built-ins, canonical.ts and
- * webauthn.ts, never broker.ts). Read only: nothing is written, no Keychain item is read, no server is asked. Not OK (exit 1)
+ * verifier (broker/audit.ts verifyChain, imported only on this path: it imports only node built-ins, canonical.ts,
+ * policyseal.ts and webauthn.ts, never broker.ts). Read only: nothing is written, no Keychain item is read, no server is asked. Not OK (exit 1)
  * when: the chain file is missing or empty (nothing is proven), its last line is cut short or a line is not a record (the
  * records before it could pass, so it fails first), key.pub or the passkey store or LOG.md cannot be read (an anchor-less
  * pass would look complete), or verifyChain names a failing seq. Returns the printed lines and the exit code.

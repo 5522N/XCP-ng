@@ -71,6 +71,7 @@ import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
 import { activityPlanIds, anchorText, createAudit, loadAuditKey, parseAnchors, publicPem, type Audit } from "./audit.ts";
+import { deriveSealKey } from "./policyseal.ts";
 import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
 import { reportsSelftest } from "./reports-selftest.ts";
@@ -1395,6 +1396,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// a retired file that cannot be read is named, and only a plan whose passkey is not in the store waits on it (503).
 	// Fix round (review I3): a plan whose end the audit chain already holds never runs again.
 	alreadyFinal: (id: string) => audit?.covers(id) ?? false,
+	// Approval follow-up 2 (P1): read at each policy approval and each execute (a getter: the key never enters ENV).
+	sealKey: () => policySealKey,
 	approvalCredentials: () => { const live = wa.credentials(); try { return { live, retired: wa.retiredCredentials() }; } catch (e: any) { return { live, retired: [], retiredError: String(e?.message ?? e).slice(0, 160) }; } },
 	approvalOptions: (purpose: string, origin: string = ORIGIN_BROKER) => wa.assertionOptions(purpose, origin), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans
@@ -1503,6 +1506,10 @@ let plans: ReturnType<typeof createPlans> | undefined;
  *  and the late replay before the first settle), and in the self-test on a scratch folder with an in-memory key. Null until
  *  then: the plan hook then records nothing and GET /v1/audit says there is no audit key. */
 let audit: Audit | null = null;
+/** Approval follow-up 2 (P1): the policy seal key, derived in main from the audit key (policyseal.ts deriveSealKey). Memory
+ *  only: never logged, written or put into a job's environment. Null without an audit key (and in the self-test's broker
+ *  stores, which so run the no-key path; plans-selftest.ts runs the sealed one with scratch keys). */
+let policySealKey: Buffer | null = null;
 /** The passkeys' public keys for verifying the chain's approvals: the registered ones from the store `wa` points at (the live
  *  one in main, the scratch one in the self-test), then the RETIRED ones kept next to it (final review I2a: approvals a
  *  removed passkey signed still verify). Each part is [] when it cannot be read (the verify then names the records it cannot
@@ -2020,13 +2027,25 @@ function startMetrics() {
 		},
 		...(step ? { beat: (at: number, held: boolean) => step.beat(at, held), availability: (l: VmSeen[] | null, at: number) => step.availability(l, at) } : {}),
 	}).start();
-	// close() checkpoints and releases the SQLite file. There were no signal handlers before: a handler replaces Node's
-	// default exit, so it exits itself with the conventional 128 + signal number (launchd's KeepAlive restarts it as before).
-	// Both stores close in the same handlers (a second handler would never run after the first one's process.exit).
+	// close() checkpoints and releases the SQLite file. Both stores close in the broker's ONE pair of signal handlers
+	// (stopBroker, installed in main: a second handler would never run after the first one's process.exit), and on exit.
 	const closeAll = () => { try { av?.close(); } catch {} try { store.close(); } catch {} };
 	process.on("exit", closeAll);
-	process.on("SIGTERM", () => { closeAll(); process.exit(143); });
-	process.on("SIGINT", () => { closeAll(); process.exit(130); });
+	shutdownClosers.push(closeAll);
+}
+/** Synchronous closers run by stopBroker just before the process exits (the metrics and availability stores). */
+const shutdownClosers: (() => void)[] = [];
+let stopping = false;
+/** The broker's SIGTERM / SIGINT handler (installed in main only). A handler replaces Node's default exit, so it exits itself
+ *  with the conventional 128 + signal number (launchd's KeepAlive restarts it as before). Approval follow-up 2 (P2): first the
+ *  approval page's counted denials and throttled requests go to LOG.md (ceremony.shutdown: its timers are cancelled), waited
+ *  for at most 5 s (log-append.py is a child process); then the stores close. A second signal while stopping is ignored. */
+function stopBroker(code: number): void {
+	if (stopping) return;
+	stopping = true;
+	const done = () => { for (const c of shutdownClosers) { try { c(); } catch { /* closing is best effort */ } } process.exit(code); };
+	const bound = setTimeout(done, 5_000);
+	void ceremony.shutdown().catch(() => {}).finally(() => { clearTimeout(bound); done(); });
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -4517,6 +4536,9 @@ if (process.argv.includes("--selftest")) {
 	try { wa.reconcile(); } catch (e: any) { console.error(`${new Date().toISOString()} passkeys: the vanished-passkey check failed (${scrub(String(e?.message ?? e)).slice(0, 160)}); it runs again at the next save`); }
 	// Wave 1.1: the history store first, so the plans, the hardware monitor and the firmware check are created with it.
 	if (!metricsOff()) startMetrics();
+	// Approval follow-up 2 (P2): the one pair of signal handlers (they used to live in startMetrics, so METRICS_OFF=1 had none).
+	process.on("SIGTERM", () => stopBroker(143));
+	process.on("SIGINT", () => stopBroker(130));
 	// Roadmap 3.2 (Task 2): the audit trail, BEFORE the plan store (its first settle may finish plans). The key comes from the
 	// Keychain through the same loader as BROKER_TOKEN and is held in memory only; with none (the first deploy creates it with
 	// audit-key.sh, owner's OK) or an unusable one, the broker starts as before and records nothing (GET /v1/audit says why).
@@ -4530,6 +4552,13 @@ if (process.argv.includes("--selftest")) {
 			scrub: (t: string) => scrub(t), logmd, logText: () => { try { return readFileSync(join(PROJECT, "LOG.md"), "utf8"); } catch { return ""; } },
 			referenced: (since: string) => activityPlanIds(STATE_DIR, since) });
 		audit.start();
+		// Approval follow-up 2 (P1): the policy seal key from the same audit key. Without one, policy approvals are made and run
+		// unsealed (only those this start made: plans.ts sealRefusal); said once here, in LOG.md and the broker log.
+		if (key) { try { policySealKey = deriveSealKey(key); } catch (e: any) { policySealKey = null; console.error(`${new Date().toISOString()} policy seal: no seal key (${String(e?.message ?? e).slice(0, 80)})`); } }
+		if (!policySealKey) {
+			console.error(`${new Date().toISOString()} policy approvals are not sealed: no audit key`);
+			await logmd("Policy approvals are not sealed** (broker start): no audit key; policy approvals made since this start run unsealed, and any approved before it are refused at run time.").catch(() => false);
+		}
 		// The daily anchor (09:00 local, the digest hour): checked every minute.
 		setInterval(() => audit?.tick(), 60_000).unref();
 	}

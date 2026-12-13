@@ -22,7 +22,7 @@ import { join } from "node:path";
 import {
 	activityPlanIds, anchorText, appendRecord, AUDIT_ORIGINS, buildRecord, createAudit, genesisRecord, loadAuditKey, parseAnchors, publicPem,
 	readChain, recordHash, replayLate, sealRecord, verifyChain, ZERO_HASH, type AuditRecord, type PlanLike, type UnsealedRecord,
-	lightApproval, policyRuleOf, VERIFY_CACHE_MS,
+	lightApproval, policyRuleOf, VERIFY_CACHE_MS, approvalOf,
 } from "./audit.ts";
 import { planDigest } from "./canonical.ts";
 import { keepAssertion } from "./plans.ts";
@@ -352,6 +352,18 @@ export async function auditSelftest(check: Check) {
 			check("audit 3.2 T3 fix: the light view keeps rule_id and refused, and never the assertion blobs",
 				lp.rule_id === "sandbox-quota" && lp.refused === true && lk.refused === true && lk.passkey_id === "ABCDEFGH…" && !("signature" in lk) && ln.rule_id === "window" && !("refused" in ln),
 				JSON.stringify([lp, lk, ln]));
+			// Approval follow-up 2 (P1): a policy record says whether its decision carried a broker seal; verifyChain needs no seal key.
+			const sealedDc = { kind: "approved", at: new Date().toISOString(), by: "policy (sandbox quota)", via: "policy", policy_rule: "sandbox-quota", seal: "ab".repeat(32) };
+			const aS = approvalOf(plan({ verb: "sandbox_create", decision: sealedDc }) as any) as any;
+			const aU = approvalOf(plan({ verb: "sandbox_create", decision: { ...sealedDc, seal: undefined } }) as any) as any;
+			const aB = approvalOf(plan({ verb: "sandbox_create", decision: { ...sealedDc, seal: "not-a-seal" } }) as any) as any;
+			const gS: UnsealedRecord = { v: 1, seq: 0, at: now.toISOString(), prev: ZERO_HASH, plan: null, verb: null, digest: null, summary: "genesis", resolved: { counts: {}, plans: [], pending_unproven: [] },
+				approval: { via: "none" }, outcome: "genesis", exit: null, final_line: "", finished_at: null };
+			const sChain = chainOf([gS, buildRecord(plan({ verb: "sandbox_create", decision: sealedDc }), "", 0, now), buildRecord(plan({ verb: "sandbox_create", decision: { ...sealedDc, seal: undefined } }), "", 0, now)], key);
+			const sealedRec = sChain[1] as any;
+			check("follow-up 2: a policy approval records sealed true (a well-formed seal) or false; the light view keeps it; the chain still verifies without any seal key",
+				aS.sealed === true && aU.sealed === false && aB.sealed === false && lightApproval(aS).sealed === true && lightApproval(aU).sealed === false
+				&& sealedRec?.approval?.sealed === true && (sChain[2] as any).approval?.sealed === false && verifyChain(sChain, pub, [], []).ok, JSON.stringify([aS.sealed, aU.sealed, aB.sealed, sealedRec?.approval]));
 			// A key that is not key.pub's pair: nothing appended, said so.
 			const m = mk(other); m.start(); m.onPlanFinal(plan());
 			const mv: any = m.view();

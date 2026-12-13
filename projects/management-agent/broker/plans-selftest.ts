@@ -12,6 +12,9 @@ import { join } from "node:path";
 import { approvalProofRefusal, canonicalJson, CONSOLE_ORIGIN, CONSOLE_ORIGIN_UNTIL, createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, planDigest, scrubCut, UNVERIFIED_PUSH_TEXT, UNVERIFIED_PUSH_TITLE } from "./plans.ts";
 import { challengeFor, createWebAuthn, ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createDelegations } from "./delegations.ts";
+import { deriveSealKey, sealPlan } from "./policyseal.ts";
+import { ROTATION_KEY_PREFIX } from "./restores.ts";
+import { loadAuditKey } from "./audit.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
 export class VerbError extends Error {
@@ -47,7 +50,7 @@ const assertWith = (k: Soft, challenge: string, cd?: Buffer) => {
 const outcome = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e instanceof WebAuthnError ? "refused" : `crash: ${e?.constructor?.name}: ${e?.message}`; } };
 
 /** One isolated plans store with fake XO, fake lock, stand-in scripts and an owner passkey (label `label`). */
-export function world(root: string, name: string, opts: { label?: string; deps?: Record<string, unknown> } = {}) {
+export function world(root: string, name: string, opts: { label?: string; deps?: Record<string, unknown>; noSeal?: boolean } = {}) {
 	const dir = join(root, name);
 	mkdirSync(join(dir, "scripts"), { recursive: true });
 	const stub = (f: string, body: string) => writeFileSync(join(dir, "scripts", f), body + "\n");
@@ -75,6 +78,9 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 	// before any test clock instead (the rule itself is not loosened).
 	{ const pf = join(dir, "passkeys.json"); const st = JSON.parse(readFileSync(pf, "utf8")); for (const c of st.credentials) c.created = "2026-01-01T00:00:00.000Z"; writeFileSync(pf, JSON.stringify(st)); }
 	const pem = new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"); // broker.ts's quadratic shape
+	// Approval follow-up 2 (P1): every world seals its policy approvals with a scratch audit key of its own (as the broker with
+	// BROKER_AUDIT_KEY loaded), unless noSeal asks for the no-key path. `seal` lets a check forge a seal with this key.
+	const sealKey = opts.noSeal ? null : deriveSealKey(generateKeyPairSync("ed25519").privateKey);
 	const pp = createPlans({
 		stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
 		vms: async () => (cache ??= structuredClone(src)),
@@ -101,8 +107,11 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		quietOff: true,
 		sandboxes: async () => w.sandboxes,
 		site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
+		sealKey: () => sealKey,
 		...(opts.deps ?? {}),
 	} as any);
+	/** Seal a hand-written policy decision with this world's key (a forger who holds the audit key), in place. */
+	const seal = (j: any) => { if (sealKey && j.decision) j.decision.seal = sealPlan(sealKey, j); return j; };
 	const signFor = (id: string) => assertWith(key, (pp.approveOptions(id) as any).publicKey.challenge);
 	const file = (id: string) => join(dir, "plans", `${id}.json`);
 	const disk = (id: string) => JSON.parse(readFileSync(file(id), "utf8"));
@@ -112,7 +121,7 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		await pp.poll(); return pp.get(id);
 	};
 	const contain = (vm: string) => { src.find((v) => v.name === vm).tags.push("contained"); }; // as vm-contain.sh does, behind the cache
-	return { w, pp, wa, key, signFor, file, disk, edit, waitJob, contain };
+	return { w, pp, wa, key, signFor, file, disk, edit, waitJob, contain, seal, sealKey };
 }
 export const status = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e?.message}`; } };
 
@@ -556,7 +565,7 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 		}
 		// E031: "approved by policy" is a field (decision.via), not a text prefix a passkey label can imitate.
 		{
-			const { pp, signFor, waitJob, edit, w } = world(root, "e031", { label: "policy override" });
+			const { pp, signFor, waitJob, edit, w, disk } = world(root, "e031", { label: "policy override" });
 			w.sandboxes.push({ name: "sbx-big", owner: "alpha", vcpus: 1, memory_gib: 1, disk_gib: 10 });
 			const over = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-n", vcpus: 2, memory_gib: 4, disk_gib: 20 }, as_owner: "alpha", key: "e031-1" });
 			check("E031: (setup) an over-quota sandbox create waits for the owner", over.status === "pending" && (await status(() => pp.execute(over.id))) === "409");
@@ -572,9 +581,13 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const pol = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-p", owner: "beta", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "e031-3" });
 			check("E031: a policy approval is recorded as via policy", pol.status === "approved" && (pol.decision as any)?.via === "policy");
 			// A plan approved before this fix has no via: its text is read as before (policy, unless it ends in a passkey fingerprint).
-			edit(pol.id, (j) => { delete j.decision.via; });
+			// Approval follow-up 2: such a decision carries no broker seal (the seal covers via), so it is refused before the quota.
+			const old = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-p2", owner: "beta", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "e031-3b" });
+			edit(old.id, (j) => { delete j.decision.via; });
+			const oldr = await status(() => pp.execute(old.id));
+			check("E031 + follow-up 2: a policy plan without via (from before the fix) no longer matches its seal: refused (409), nothing ran", oldr === "409" && disk(old.id).status === "denied" && /seal/.test(disk(old.id).decision.reason), `${oldr} ${disk(old.id).decision?.reason}`);
 			w.sandboxes.push({ name: "sbx-beta-big", owner: "beta", vcpus: 8, memory_gib: 1, disk_gib: 10 });
-			check("E031: a policy plan approved before the fix (no via) is still re-checked against the quota", (await pp.execute(pol.id)).status === "pending");
+			check("E031: a policy plan is still re-checked against the quota at run time", (await pp.execute(pol.id)).status === "pending");
 			const ri = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-e031", "policy (autopilot test)");
 			check("E031: an autopilot plan is recorded as via autopilot", (ri.decision as any)?.via === "autopilot");
 		}
@@ -1174,9 +1187,11 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				let finding: any;
 				const P2 = world(root, "f8-policy", { deps: { delegations: dl, guardFinding: (u: string) => (u === "u-lab1" ? finding : undefined), restorePolicy: () => "auto" } });
 				// A pending plan forged into a policy-approved one of another verb (verb, resolved, key and asked_by are all in the file).
+				// Approval follow-up 2: sealed with the world's OWN key (a forger who holds the audit key), so these checks still reach
+				// the broker-state re-check behind the seal (defence in depth); the seal itself is checked in the section below.
 				const forge = async (k: string, over: Record<string, unknown>, rule: string) => {
 					const base = await P2.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: k });
-					P2.edit(base.id, (j) => { Object.assign(j, over); j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy", policy_rule: rule }; j.approved_digest = planDigest(j); });
+					P2.edit(base.id, (j) => { Object.assign(j, over); j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy", policy_rule: rule }; j.approved_digest = planDigest(j); P2.seal(j); });
 					return base.id;
 				};
 				const outcome = async (id: string) => { const xo0 = P2.w.xo.length; const r = await status(() => P2.pp.execute(id)); return { r, d: P2.disk(id), ran: P2.w.xo.length !== xo0 || existsSync(join(P2.w.dir, "plans", `${id}.log`)) }; };
@@ -1197,8 +1212,8 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 					[rt1, rt2].every((x) => x.r === "409" && x.d.status === "denied" && !x.ran && /not the rotation's own plan/.test(x.d.decision.reason)), JSON.stringify([rt1, rt2].map((x) => [x.r, x.ran, x.d.decision?.reason])));
 				const sr = await outcome(await forge("f8-sr", { verb: "sandbox_reset", resolved: { vm: "sbx-a", uuid: "u-sa", owner: "beta", by: "beta", ip: null } }, "sandbox-quota"));
 				const ap = await outcome(await forge("f8-ap", { verb: "rb_start", resolved: { vm: "lab-off", uuid: "u-off", probe: 22 } }, "autopilot"));
-				check("F8 ruling: a forged autopilot runbook (not the autopilot's key) is refused; a sandbox reset whose sandbox is not the caller's own now goes back to the owner (fix round: a state change); nothing ran",
-					ap.r === "409" && ap.d.status === "denied" && !ap.ran && sr.r === "ok" && sr.d.status === "pending" && /approve to reset anyway/.test(sr.d.summary) && !sr.ran,
+				check("F8 ruling: a forged autopilot runbook (not the autopilot's key) is refused; a sandbox reset whose sandbox is not the caller's own now goes back to the owner (fix round: a state change; follow-up 2 wording); nothing ran",
+					ap.r === "409" && ap.d.status === "denied" && !ap.ran && sr.r === "ok" && sr.d.status === "pending" && /the sandbox's owner tag changed since this reset was approved; approving resets the VM that has this name now, or is refused on dom0 if it is no longer beta's/.test(sr.d.summary) && !sr.ran,
 					JSON.stringify([sr, ap].map((x) => [x.r, x.ran, x.d.status, x.d.decision?.reason])));
 				// Fix round (review minor): a containment the guard's finding approved, whose finding cleared before it ran: a card for
 				// the owner (pending, summary says so), never a "could not be verified" denial.
@@ -1217,6 +1232,137 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				const ownr = own.status === "approved" ? await P2.pp.execute(own.id) : own;
 				check("F8 ruling: the genuine policy paths still run (a guard-finding containment, the caller's own sandbox reset)",
 					gcr.status === "executing" && ownr.status === "executing", `${gc.status}/${gcr.status} ${own.status}/${ownr.status}`);
+			}
+			{
+				// ---- Approval follow-up 2 (P1): the broker's seal on its own policy approvals. Each claim a plan FILE could make
+				// (the autopilot's key, the restore rotation, a sandbox owner, a window id) is forged three ways: with no seal, with
+				// a seal from another key, and with the genuine plan's valid seal kept over edited fields (digest recomputed, so the
+				// content binding passes and only the seal can catch it). All refused (409, denied, the seal named), nothing runs.
+				const dl = createDelegations(join(root, "pm-deleg-store"));
+				mkdirSync(join(root, "pm-deleg-store"), { recursive: true });
+				const win = dl.add({ id: "w-pm-alpha", plan: "p-windowplanpm1", conversation: "alpha", vms: [{ name: "lab-1", uuid: "u-lab1" }], start: new Date().toISOString(),
+					end: new Date(Date.now() + 3600_000).toISOString(), note: "test", approved_by: "owner", snapshots: [] });
+				dl.add({ id: "w-pm-beta", plan: "p-windowplanpm2", conversation: "beta", vms: [{ name: "lab-1", uuid: "u-lab1" }], start: new Date().toISOString(),
+					end: new Date(Date.now() + 3600_000).toISOString(), note: "test", approved_by: "owner", snapshots: [] });
+				const S = world(root, "pmac", { deps: { delegations: dl, restorePolicy: () => "auto" } });
+				const otherKey = deriveSealKey(generateKeyPairSync("ed25519").privateKey);
+				{
+					// The seal key is derived from the audit key's private seed: the same for the Keychain's PEM and DER forms (and so
+					// across restarts), different for another key; a public key or another key type is refused.
+					const kp = generateKeyPairSync("ed25519");
+					const pemK = loadAuditKey(String(kp.privateKey.export({ type: "pkcs8", format: "pem" })));
+					const derK = loadAuditKey((kp.privateKey.export({ type: "pkcs8", format: "der" }) as Buffer).toString("base64url"));
+					const refusePub = (() => { try { deriveSealKey(kp.publicKey); return "derived"; } catch { return "refused"; } })();
+					const refuseEc = (() => { try { deriveSealKey(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey); return "derived"; } catch { return "refused"; } })();
+					check("follow-up 2: the seal key is HKDF of the audit key's seed: equal for its PEM and DER forms, 32 bytes, different from another key's; public or non-Ed25519 keys refused",
+						deriveSealKey(pemK).equals(deriveSealKey(derK)) && deriveSealKey(pemK).length === 32 && !deriveSealKey(pemK).equals(otherKey) && refusePub === "refused" && refuseEc === "refused", `${refusePub} ${refuseEc}`);
+				}
+				const ran = (id: string, xo0: number) => S.w.xo.length !== xo0 || existsSync(join(S.w.dir, "plans", `${id}.log`)) || existsSync(join(S.w.dir, "plans", `${id}.exit`));
+				const tryRun = async (id: string) => { const xo0 = S.w.xo.length; const r = await status(() => S.pp.execute(id)); const d = S.disk(id); return { r, d, ran: ran(id, xo0), why: String(d.decision?.reason ?? "") }; };
+				// The genuine plans of each claim, made by the broker's own paths (sealed with the world's key).
+				let n = 0;
+				const genuine: Record<string, () => Promise<string>> = {
+					autopilot: async () => (await S.pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", `autopilot-pm-${++n}`, "policy (autopilot test)")).id,
+					sandbox: async () => (await S.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: `pm-sr-${++n}` })).id,
+					window: async () => (await S.pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, as_owner: "alpha", key: `pm-win-${++n}` })).id,
+				};
+				// What each forgery changes: a fact the policy relied on (inside or outside the content digest).
+				const editOf: Record<string, (j: any) => void> = {
+					autopilot: (j) => { j.key = "autopilot-pm-other"; j.resolved = { vm: "lab-1", uuid: "u-lab1", probe: 22 }; j.summary = "Start lab-1"; },
+					sandbox: (j) => { j.resolved = { ...j.resolved, owner: "beta", by: "beta" }; },
+					window: (j) => { j.asked_by = "beta"; j.resolved = { ...j.resolved, delegation: "w-pm-beta" }; },
+				};
+				const g0 = await Promise.all(Object.values(genuine).map((f) => f()));
+				check("follow-up 2 (setup): the broker's own policy paths seal their approvals (autopilot runbook, own sandbox reset, window command): a 64-hex seal, and no key material in the plan file",
+					g0.every((id) => { const t = readFileSync(S.file(id), "utf8"); const dc = S.disk(id).decision; return S.disk(id).status === "approved" && /^[0-9a-f]{64}$/.test(dc.seal ?? "") && !t.includes(S.sealKey!.toString("hex")); }),
+					JSON.stringify(g0.map((id) => [S.disk(id).status, S.disk(id).decision?.via, S.disk(id).decision?.seal?.length])));
+				const results: string[] = [], bad: string[] = [];
+				for (const claim of Object.keys(genuine)) {
+					for (const how of ["no seal", "another key's seal", "valid seal on edited fields"] as const) {
+						const id = await genuine[claim]();
+						S.edit(id, (j) => {
+							editOf[claim](j); j.approved_digest = planDigest(j);
+							if (how === "no seal") delete j.decision.seal;
+							else if (how === "another key's seal") j.decision.seal = sealPlan(otherKey, j);
+							// "valid seal on edited fields": the genuine seal stays as it was.
+						});
+						const o = await tryRun(id);
+						const ok = o.r === "409" && o.d.status === "denied" && !o.ran && (how === "no seal" ? /carries no broker seal/.test(o.why) : /broker seal does not verify/.test(o.why));
+						results.push(`${claim}/${how}: ${o.r} ${o.d.status} ran=${o.ran} ${o.why}`);
+						if (!ok) bad.push(results[results.length - 1]);
+					}
+				}
+				// A plan forged from scratch (a caller's pending plan rewritten into each claim, with no seal), the rotation included:
+				// its key prefix and week are the facts the rotation rule reads from the file.
+				const forgeNoSeal = async (k: string, over: Record<string, unknown>, rule: string, via = "policy") => {
+					const base = await S.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: k });
+					S.edit(base.id, (j) => { Object.assign(j, over); j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via, policy_rule: rule }; j.approved_digest = planDigest(j); });
+					return base.id;
+				};
+				const fs = [
+					await forgeNoSeal("pm-f1", { verb: "rb_start", key: "autopilot-pm-forged", resolved: { vm: "lab-off", uuid: "u-off", probe: 22 } }, "autopilot", "autopilot"),
+					await forgeNoSeal("pm-f2", { verb: "restore_test", key: `${ROTATION_KEY_PREFIX}2026-12-14`, asked_by: "restore-rotation", resolved: { vm: "lab-1", uuid: "u-lab1", rotation: "2026-12-14" } }, "restore-rotation"),
+					await forgeNoSeal("pm-f3", { verb: "sandbox_reset", resolved: { vm: "sbx-a", uuid: "u-sa", owner: "alpha", by: "alpha", ip: null } }, "sandbox-quota"),
+					await forgeNoSeal("pm-f4", { verb: "vm_exec", asked_by: "alpha", resolved: { vm: "lab-1", uuid: "u-lab1", command: "id", delegation: win.id } }, "window"),
+				];
+				for (const id of fs) { const o = await tryRun(id); results.push(`forged ${S.disk(id).verb}: ${o.r} ${o.d.status} ran=${o.ran} ${o.why}`); if (!(o.r === "409" && o.d.status === "denied" && !o.ran && /carries no broker seal/.test(o.why))) bad.push(results[results.length - 1]); }
+				// The rotation's own forgery with another key's seal and with a valid seal on an edited week.
+				const rot = async (k: string) => forgeNoSeal(k, { verb: "restore_test", key: `${ROTATION_KEY_PREFIX}2026-12-14-${k.slice(-1)}`, asked_by: "restore-rotation", resolved: { vm: "lab-1", uuid: "u-lab1", rotation: "2026-12-14" } }, "restore-rotation");
+				const r1 = await rot("pm-r1"); S.edit(r1, (j) => { j.decision.seal = sealPlan(otherKey, j); });
+				const r2 = await rot("pm-r2"); S.edit(r2, (j) => { S.seal(j); j.resolved.rotation = "2026-12-21"; j.approved_digest = planDigest(j); });
+				for (const id of [r1, r2]) { const o = await tryRun(id); results.push(`rotation: ${o.r} ${o.d.status} ran=${o.ran} ${o.why}`); if (!(o.r === "409" && o.d.status === "denied" && !o.ran && /broker seal does not verify/.test(o.why))) bad.push(results[results.length - 1]); }
+				check("follow-up 2: every forged policy claim (autopilot key, rotation, sandbox owner, window id) is refused with no seal, with another key's seal, and with a valid seal over edited fields; nothing ran",
+					bad.length === 0 && results.length === 9 + 4 + 2, bad.length ? bad.join(" | ") : `${results.length} cases`);
+				check("follow-up 2: every seal refusal writes its LOG.md line and the plan keeps the refused approval as decision.unverified",
+					S.w.logs.filter((l) => /Refused at run time: its policy approval/.test(l)).length >= 15 && fs.every((id) => S.disk(id).decision?.unverified?.via !== undefined), String(S.w.logs.filter((l) => /policy approval/.test(l)).length));
+				// The genuine paths still run, sealed: the autopilot runbook, the caller's own sandbox reset, a window command, a
+				// sandbox create within quota.
+				const ga = await genuine.autopilot(), gs = await genuine.sandbox(), gw = await genuine.window();
+				const gc = await S.pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-pm", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "pm-sc" });
+				const runs: string[] = [];
+				for (const id of [ga, gs, gw, gc.id]) { const e = await S.pp.execute(id); runs.push(`${e.status}/${(await S.waitJob(id)).status}`); } // one at a time (the lock)
+				check("follow-up 2: the genuine sealed policy paths still run (autopilot runbook, own sandbox reset, window command, sandbox create)",
+					// The window command's job has no stand-in script in this world (it fails at the job); executing proves the approval held.
+					runs[0] === "executing/done" && runs[1] === "executing/done" && /^executing\//.test(runs[2]) && runs[3] === "executing/done", JSON.stringify(runs));
+				// P2: the decision re-read after the policy look-up must be the one checked before it. A file whose decision is swapped
+				// during the look-up for another approval that ALSO verifies (re-dated and re-sealed with the broker's own key) is refused.
+				let swap: (() => void) | null = null;
+				const W2 = world(root, "pmac-swap", { deps: { vmByName: async (nm: string) => { if (swap) { const f = swap; swap = null; f(); } const v = W2.w.src.find((x) => x.name === nm); if (!v) throw new VerbError(404, `no VM called ${nm}`); return v; } } });
+				const own = await W2.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "pm-swap" });
+				swap = () => W2.edit(own.id, (j) => { j.decision.at = new Date(Date.now() + 1000).toISOString(); W2.seal(j); });
+				const xs = W2.w.xo.length;
+				const sw = await status(() => W2.pp.execute(own.id));
+				check("follow-up 2 (P2): a decision swapped during the policy look-up for another valid sealed one is refused (409) and nothing runs",
+					own.status === "approved" && swap === null && sw === "409" && /its approval changed while it was checked/.test(W2.disk(own.id).decision?.reason ?? "") && W2.w.xo.length === xs && !existsSync(join(W2.w.dir, "plans", `${own.id}.log`)),
+					`${sw} ${W2.disk(own.id).decision?.reason}`);
+				// No audit key: policy approvals are made unsealed and run, but only those THIS store made, with the same sealed text;
+				// a forged unsealed plan, a sealed plan (nothing to check it with), an edited fact outside the digest, and the store's own
+				// plan after a restart (a new store over the same folder) are refused.
+				const N = world(root, "pmac-nokey", { noSeal: true, deps: { delegations: dl } });
+				const nc = await N.pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-nk", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "nk-sc" });
+				const nw = await N.pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, as_owner: "alpha", key: "nk-win" });
+				const nr: string[] = [];
+				for (const id of [nc.id, nw.id]) { const e = await N.pp.execute(id); nr.push(`${e.status}/${(await N.waitJob(id)).status}`); }
+				check("follow-up 2, no audit key: policy approvals are made unsealed and still run (sandbox create, window command)",
+					nc.status === "approved" && N.disk(nc.id).decision.seal === undefined && nr[0] === "executing/done" && /^executing\//.test(nr[1]), JSON.stringify(nr));
+				const nf = await (async () => { const b = await N.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "nk-f" });
+					N.edit(b.id, (j) => { j.verb = "rb_start"; j.key = "autopilot-nk"; j.resolved = { vm: "lab-off", uuid: "u-off", probe: 22 }; j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "autopilot", via: "autopilot", policy_rule: "autopilot" }; j.approved_digest = planDigest(j); }); return b.id; })();
+				const ns = await N.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "nk-sealed" });
+				N.edit(ns.id, (j) => { j.decision.seal = sealPlan(otherKey, j); });
+				const ne = await N.pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, as_owner: "alpha", key: "nk-edit" });
+				N.edit(ne.id, (j) => { j.asked_by = "beta"; });
+				const nl = await N.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "nk-later" });
+				const outs = await Promise.all([nf, ns.id, ne.id].map(async (id) => { const r = await status(() => N.pp.execute(id)); return { r, why: String(N.disk(id).decision?.reason ?? "") }; }));
+				check("follow-up 2, no audit key: a forged unsealed plan, a sealed one (cannot be checked) and an edited fact outside the digest (asked_by) are refused",
+					outs[0].r === "409" && /did not make it/.test(outs[0].why) && outs[1].r === "409" && /no audit key to check the seal/.test(outs[1].why) && outs[2].r === "409" && /did not make it/.test(outs[2].why),
+					JSON.stringify(outs));
+				// The broker restarted, still without a key: a new store (its own memory) over the same plan file.
+				const N3 = world(root, "pmac-nokey-2", { noSeal: true });
+				mkdirSync(join(N3.w.dir, "plans"), { recursive: true });
+				writeFileSync(N3.file(nl.id), readFileSync(N.file(nl.id)));
+				const after = await status(() => N3.pp.execute(nl.id));
+				check("follow-up 2, no audit key: a policy approval made before a restart is refused after it (409, nothing ran)",
+					after === "409" && /did not make it/.test(String(N3.disk(nl.id).decision?.reason)) && !existsSync(join(N3.w.dir, "plans", `${nl.id}.log`)), `${after} ${N3.disk(nl.id).decision?.reason}`);
 			}
 			{
 				// ---- Fix round (review I1): a plan file swapped during the policy look-up (verb and content changed, a

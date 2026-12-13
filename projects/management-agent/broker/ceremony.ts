@@ -158,7 +158,10 @@ export type CeremonyDeps = {
 	now?: () => number;
 	/** F5, F6: a one-shot timer that never keeps the process alive (default setTimeout(...).unref()); the self-test passes one
 	 *  it fires by hand, with its own clock. */
-	setTimer?: (fn: () => void, ms: number) => void;
+	setTimer?: (fn: () => void, ms: number) => unknown;
+	/** Approval follow-up 2 (P2): cancels a timer setTimer returned (default clearTimeout). shutdown() calls it; a timer that
+	 *  fires after shutdown does nothing either way. */
+	clearTimer?: (handle: unknown) => void;
 };
 
 /** An answer with a status (403, 404, 405, 409, 429…); `status` decides the HTTP status. */
@@ -195,7 +198,10 @@ export function createCeremony(d: CeremonyDeps) {
 	const origin = d.origin ?? ORIGIN_BROKER;
 	const now = d.now ?? Date.now;
 	const limiter = createLimiter(OPTIONS_PER_MINUTE, 60_000, now);
-	const setTimer = d.setTimer ?? ((fn: () => void, ms: number) => { setTimeout(fn, ms).unref(); });
+	const setTimer = d.setTimer ?? ((fn: () => void, ms: number): unknown => setTimeout(fn, ms).unref());
+	const clearTimer = d.clearTimer ?? ((h: unknown) => { clearTimeout(h as ReturnType<typeof setTimeout>); });
+	// Approval follow-up 2 (P2): the F5/F6 timers in flight, so shutdown() can cancel them; `stopped` makes a late fire a no-op.
+	let throttleHandle: unknown = null, denyHandle: unknown = null, stopped = false;
 	// Fix round 1 (I3c): a refusal for throttling is made visible (one push an hour). F6: the FIRST refusal of a flood writes its
 	// LOG.md line at once; while it goes on, a timer writes at most one line per THROTTLE_LOG_EVERY_MS with the count of
 	// refusals since the line before; a timer that finds none ends the flood (the next refusal is a first line again).
@@ -204,15 +210,16 @@ export function createCeremony(d: CeremonyDeps) {
 		? `Ceremony throttled** (broker approval page): ${THROTTLE_TEXT}; the owner's options requests are refused with 429 until it stops.`
 		: `Ceremony throttled** (broker approval page): ${THROTTLE_TEXT}; still going: ${n} more request${n === 1 ? "" : "s"} refused with 429 in the last ${THROTTLE_LOG_EVERY_MS / 60_000} minutes.`)).catch(() => {});
 	function throttleFlush(): void {
-		throttleTimer = false;
+		throttleTimer = false; throttleHandle = null;
+		if (stopped) return;
 		if (!throttledSinceLine) return; // the flood stopped
 		const n = throttledSinceLine; throttledSinceLine = 0;
 		throttleLogLine(false, n);
-		throttleTimer = true; setTimer(throttleFlush, THROTTLE_LOG_EVERY_MS);
+		throttleTimer = true; throttleHandle = setTimer(throttleFlush, THROTTLE_LOG_EVERY_MS);
 	}
 	function throttled(): void {
 		const t = now();
-		if (!throttleTimer) { throttleLogLine(true, 1); throttleTimer = true; setTimer(throttleFlush, THROTTLE_LOG_EVERY_MS); }
+		if (!throttleTimer) { throttleLogLine(true, 1); throttleTimer = true; throttleHandle = setTimer(throttleFlush, THROTTLE_LOG_EVERY_MS); }
 		else throttledSinceLine++;
 		if (d.push && t - lastThrottlePush >= 3_600_000) { lastThrottlePush = t; void Promise.resolve(d.push("Approval page throttled", `${THROTTLE_TEXT}. Open the broker log.`)).catch(() => {}); }
 	}
@@ -239,7 +246,8 @@ export function createCeremony(d: CeremonyDeps) {
 	// denial comes, so every burst is reported with its size.
 	let lastDenyPush = -Infinity, deniesUnpushed = 0, denyTimer = false;
 	function flushDenies(): void {
-		denyTimer = false;
+		denyTimer = false; denyHandle = null;
+		if (stopped) return;
 		if (!d.push || !deniesUnpushed) return;
 		lastDenyPush = now();
 		const n = deniesUnpushed; deniesUnpushed = 0;
@@ -250,7 +258,7 @@ export function createCeremony(d: CeremonyDeps) {
 		if (!d.push || denyTimer) return;
 		const wait = lastDenyPush + 60_000 - now();
 		if (wait <= 0) { flushDenies(); return; }
-		denyTimer = true; setTimer(flushDenies, wait);
+		denyTimer = true; denyHandle = setTimer(flushDenies, wait);
 	}
 
 	/** The footer: the chain head (seq + first 16 hex), the count, and the last verify result (at most every 10 min). */
@@ -376,5 +384,20 @@ export function createCeremony(d: CeremonyDeps) {
 			return answer(status, { error: status === 500 ? "internal error" : String(e?.message ?? e) });
 		}
 	}
-	return { handle, footer };
+	/** Approval follow-up 2 (P2): the broker is stopping (SIGTERM, SIGINT). Cancels the F5/F6 timers and writes what they
+	 *  still held to LOG.md (never a push: a push at shutdown could be lost or late, and LOG.md is the record): the
+	 *  tokenless denials counted but not yet pushed, and the throttled options requests counted since the last line.
+	 *  Resolves when the lines are written (or failed); idempotent (a second call writes nothing). Never throws. */
+	async function shutdown(): Promise<void> {
+		if (stopped) return;
+		stopped = true;
+		for (const h of [throttleHandle, denyHandle]) if (h !== null && h !== undefined) { try { clearTimer(h); } catch { /* already gone */ } }
+		throttleHandle = denyHandle = null; throttleTimer = denyTimer = false;
+		const lines: string[] = [];
+		if (deniesUnpushed) lines.push(`Ceremony denials** (broker approval page): ${denyPushText(deniesUnpushed)} (counted, not yet pushed when the broker stopped)`);
+		if (throttledSinceLine) lines.push(`Ceremony throttled** (broker approval page): ${THROTTLE_TEXT}; ${throttledSinceLine} more request${throttledSinceLine === 1 ? "" : "s"} refused with 429 before the broker stopped.`);
+		deniesUnpushed = 0; throttledSinceLine = 0;
+		for (const l of lines) { try { await d.logmd(l); } catch { /* the record is best effort at shutdown */ } }
+	}
+	return { handle, footer, shutdown };
 }
