@@ -1654,9 +1654,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const uiS = rf5(new URL("../src/ui.ts", import.meta.url), "utf8");
 	check("stage 2: ui.ts relays no approve, approve-options or /api/webauthn ceremony to the broker",
 		!/approve-options|plans\/\$\{id\}\/approve[`"]|webauthn\/|WEBAUTHN_OPS/.test(uiS) && uiS.includes(String.raw`/^\/api\/approvals\/(p-[a-z0-9]{10,40})\/deny$/`), "");
-	const src = ["../src/skills.ts", "../src/writes.ts", "../src/mcp.ts", "../src/main.ts", "../src/sandbox.ts", "../cli.ts"].map((f) => [f, rf5(new URL(f, import.meta.url), "utf8")] as const);
+	const src = ["../src/skills.ts", "../src/writes.ts", "../src/mcp.ts", "../src/main.ts", "../src/sandbox.ts", "../cli.ts", "../../sbx/sbx.ts"].map((f) => [f, rf5(new URL(f, import.meta.url), "utf8")] as const);
 	const stale = src.filter(([, t]) => /(Touch ID|approv\w*)[^.\n]{0,40}in the (web )?console|web console's approve button|console's button still works/i.test(t)).map(([f]) => f);
-	check("stage 2 (note 4): no model-facing or CLI text says the owner approves in the (web) console", stale.length === 0, stale.join(", "));
+	check("stage 2 (note 4): no model-facing, CLI or sbx text says the owner approves in the (web) console", stale.length === 0, stale.join(", "));
 	const { INSTRUCTIONS } = await import("../src/skills.ts");
 	check("stage 2 (note 4): the agent's instructions say the owner approves with Touch ID in the broker's approval window (the console links to it)",
 		/Touch ID in the broker's approval window/.test(INSTRUCTIONS) && /console links to it/.test(INSTRUCTIONS) && !/web console/.test(INSTRUCTIONS.split("Who approves")[1]?.slice(0, 200) ?? "web console"));

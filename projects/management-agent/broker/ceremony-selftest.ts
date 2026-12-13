@@ -181,9 +181,8 @@ export async function ceremonySelftest(check: Check) {
 			ro1.status === 409 && reg1t.status === 409 && json(ro1.text)?.error === FIRST_USE_REFUSED && json(reg1t.text)?.error === FIRST_USE_REFUSED && /PASSKEY_FIRST_USE=1/.test(FIRST_USE_REFUSED)
 			&& !/console/.test(FIRST_USE_REFUSED) && wa.count() === 0 && wa.liveChallenges() === live0r + 1 && headersOk(ro1.headers) && pushes.length === 0, `${ro1.status} ${reg1t.status} ${ro1.text.slice(0, 160)}`);
 		check("ceremony stage 2: only exactly \"1\" opens first use (unset, true, 01, ' 1', '1 ', yes, 0 and empty are all 409)", firstTries.every((x) => x === 409), firstTries.join(","));
-		check("ceremony stage 2: the first-use decision is one function: PASSKEY_FIRST_USE exactly \"1\" in the environment it is given, or the dev override",
-			firstUseAllowed(undefined, {}) === false && firstUseAllowed(undefined, { PASSKEY_FIRST_USE: "1" }) === true && firstUseAllowed(undefined, { PASSKEY_FIRST_USE: "true" }) === false
-			&& firstUseAllowed(() => false, {}) === false && firstUseAllowed(() => true, {}) === true);
+		check("ceremony stage 2: the first-use decision is one function with no override: PASSKEY_FIRST_USE exactly \"1\" in the environment it is given",
+			firstUseAllowed({}) === false && firstUseAllowed({ PASSKEY_FIRST_USE: "1" }) === true && firstUseAllowed({ PASSKEY_FIRST_USE: "true" }) === false && firstUseAllowed.length <= 1);
 		// With the switch on, the owner registers the first passkey on the page: a LOG.md line and ONE push of fixed text.
 		cerEnv = { PASSKEY_FIRST_USE: "1" };
 		const rf = json((await POST("/ceremony/passkeys/register-options")).text);

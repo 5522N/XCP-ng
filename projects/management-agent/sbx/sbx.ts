@@ -10,7 +10,7 @@
 //   sbx check <name>                                 run the sandbox's profile checks (tooling present)
 //   sbx status <name> [--json]                       one sandbox: figures from dom0, egress, lifetime, last access
 //   sbx reset <name> [--wait]                        back to its "clean" baseline (no Touch ID inside the quota)
-//   sbx destroy <name>                               asks the owner (Touch ID in the console); never immediate
+//   sbx destroy <name>                               asks the owner (Touch ID in the broker's approval window); never immediate
 //   sbx cert [<name>] [--force]                      the owner's certificate (asked for automatically when needed)
 //   sbx config                                       write the ssh files; prints the config path last
 //   sbx profiles                                     the profiles a sandbox can be built with
@@ -127,7 +127,7 @@ async function plan(verb: string, a: Record<string, unknown>, wait: boolean): Pr
 	try { p = await broker("/v1/plans", { verb, args: a, as_owner: owner, key: `sbx:${verb}:${String(a.name ?? a.vm ?? "")}:${Date.now()}` }); }
 	catch (e: any) { return die(`${verb} refused: ${e.message}`); }
 	say(`plan ${p.id}: ${p.summary}`);
-	if (p.status === "pending") say("waiting for the owner's approval (Touch ID in the console, http://localhost:8470)");
+	if (p.status === "pending") say(`waiting for the owner's approval (Touch ID in the broker's approval window, http://localhost:8471/approve/${p.id})`);
 	if (!wait) return p;
 	const start = Date.now();
 	let lastNote = "";
@@ -181,7 +181,7 @@ async function main(): Promise<number> {
 		return 0;
 	}
 	case "reset": { await plan("sandbox_reset", { name: name0() }, Boolean(args.flags.wait)); return 0; }
-	case "destroy": { await plan("sandbox_destroy", { name: name0() }, false); say("the owner approves a destroy with Touch ID in the console; nothing is deleted until then"); return 0; }
+	case "destroy": { await plan("sandbox_destroy", { name: name0() }, false); say("the owner approves a destroy with Touch ID in the broker's approval window (http://localhost:8471/approve/); nothing is deleted until then"); return 0; }
 	case "cert": { const st = await ensureCert(args.pos[0], Boolean(args.flags.force)); await writeSshFiles(st); console.log(`valid until ${st.valid_before}`); return 0; }
 	case "config": { const st = await ensureCert(args.pos[0]); console.log(await writeSshFiles(st)); return 0; }
 	case "ssh": {

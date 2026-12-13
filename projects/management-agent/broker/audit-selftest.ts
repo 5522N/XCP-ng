@@ -486,7 +486,7 @@ export async function auditSelftest(check: Check) {
 			const er = readChain(join(e2, "audit", "chain.jsonl")).records;
 			const ecreds: Credential[] = JSON.parse(readFileSync(join(e2, "passkeys.json"), "utf8")).credentials;
 			const ev = verifyChain(er, pub, ecreds);
-			check("audit 3.2 e2e: a real plan approved by passkey (console origin) and a denied one are recorded and the chain verifies with the owner's signature",
+			check("audit 3.2 e2e: a real plan approved by passkey (broker origin) and a denied one are recorded and the chain verifies with the owner's signature",
 				er.length === 5 && er[4].plan === ex.id && (er[4].approval as any).refused === true && er[4].outcome === "denied" && ev.counts?.refused === 1 && er[1].plan === ep.id && er[1].approval.via === "passkey" && er[2].approval.via === "none" && ev.ok && ev.counts.passkey === 3, `${failText(ev)} ${JSON.stringify(er.map((r) => [r.plan, r.approval.via]))}`);
 			check("audit 3.2 e2e: a passkey-approved job (vm_build) is recorded with its exit and last line, and its approval verifies",
 				ebDone.status === "done" && er[3]?.plan === eb.id && er[3].outcome === "done" && er[3].exit === 0 && /^NEWVM_OK lab-aud/.test(er[3].final_line) && er[3].approval.via === "passkey", JSON.stringify(er[3]).slice(0, 300));

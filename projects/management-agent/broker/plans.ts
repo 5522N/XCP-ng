@@ -124,8 +124,8 @@ export function priorOf(p: Pick<Plan, "decision">): { prior?: PlanDecision } {
 export type KeptAssertion = { credential: string; purpose: string; nonce: string; origin: string; authenticatorData: string; clientDataJSON: string; signature: string };
 /** Roadmap 3.2 (Task 2): keep the verified assertion (webauthn.ts verifyAssertion's result) on an APPROVED plan's decision:
  *  the credential's id, the purpose and nonce the challenge was derived from, the ceremony's origin and the three raw fields
- *  exactly as received. The one storing function for every passkey approval path (the console's now, the broker page's in
- *  Task 3). Call it after markApproved (which replaces the decision). Throws if the plan is not approved. */
+ *  exactly as received. The one storing function for every passkey approval (since roadmap 3.2 stage 2 only the broker's own
+ *  approval page approves; the console's path was removed in Task 5). Call it after markApproved (which replaces the decision). Throws if the plan is not approved. */
 export function keepAssertion(p: Plan, v: VerifiedAssertion, origin: string): void {
 	if (!p.decision || p.decision.kind !== "approved") throw new Error(`plan ${p.id} is not approved: no assertion to keep`);
 	p.decision.assertion = { credential: v.credential.id, purpose: v.purpose, nonce: v.nonce, origin,

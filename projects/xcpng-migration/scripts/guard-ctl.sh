@@ -9,7 +9,8 @@
 #        guard-ctl.sh act-from <sandboxes|others> <YYYY-MM-DD|none>   date to switch to act if the observe period was clean
 #        guard-ctl.sh hold <vm> <minutes>            exempt one VM (tests that probe on purpose); at most 120 min
 #        guard-ctl.sh unhold <vm>
-# Release a contained VM: approve its vm_release plan in the console (Touch ID), or by hand:
+# Release a contained VM: approve its vm_release plan in the broker's approval window (Touch ID; the console links to it),
+# or by hand:
 #        zsh scripts/vm-contain.sh release <vm> "<why>"
 # Every change is written to LOG.md, with who ran it (VMH000_ACTOR, see below) and the parent process.
 set -u
