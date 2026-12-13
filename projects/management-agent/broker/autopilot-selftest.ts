@@ -101,11 +101,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true };
 		// Every probe is recorded for this case (the stub is swapped and put back): the copy's address is never asked.
 		const plainProbe = deps.probe, probedIps: string[] = [];
+		logs = [];
 		deps.probe = async (ip: string) => { probedIps.push(ip); return plainProbe(ip); };
 		ap = fresh(); now = NOW; await ap.tick();
 		up["198.51.100.1"] = false;
 		for (let k = 0; k < 20; k++) { now += 60_000; await ap.tick(); }
 		deps.probe = plainProbe;
+		// Fix round 1: the dropped keep-running name is said in LOG.md, once a day.
+		const rstSaid = logs.filter((l) => /\ba\b.*restore-test/.test(l));
+		check("autopilot (2.7): a keep-running name that is a restore-test copy is logged once a day, not silently dropped", rstSaid.length === 1, JSON.stringify(logs));
 		check("autopilot (2.7): a restore-test copy is never started, probed or rebooted",
 			rstStart === 0 && plans.length === 0 && !probedIps.includes("198.51.100.1") && probedIps.includes("198.51.100.2"), JSON.stringify({ v: verbs(), probedIps: [...new Set(probedIps)] }));
 		up = { "198.51.100.2": true, "198.51.100.3": true };

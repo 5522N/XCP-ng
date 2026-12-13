@@ -237,6 +237,7 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const file = join(dir, "restore-copy-late-tag.db");
 			const av = openAvailability(file, { now: () => clock, log: (m) => logs.push(m) });
 			const RT = ["restore-test", "no-auto-patch", "maintenance"];
+			const logsBefore = logs.length;
 			av.observe([vm(B, "Running", T0 - H)], T0);
 			av.observe([vm(B, "Running", T0 - H), vm(C, "Halted", null, ["agent-built", "os:rocky"])], T0 + M);
 			av.observe([vm(B, "Running", T0 - H), vm(C, "Halted", null, ["agent-built", "os:rocky"])], T0 + 2 * M);
@@ -249,6 +250,9 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			raw.close();
 			check("avail detect (2.7): a copy first seen untagged (import), then tagged, booted, halted and removed leaves no av_seen row and no outage",
 				Number(seenL.n) === 0 && all(av, C).length === 0 && all(av, B).length === 0, j({ seenL, c: all(av, C), b: all(av, B) }));
+			// Fix round 1: forgetting a row because of the tag is said once (a real VM tagged by mistake becomes visible).
+			const forgot = logs.slice(logsBefore).filter((l) => /forgot/.test(l) && l.includes(C) && /restore-test/.test(l));
+			check("avail detect (2.7): forgetting a row because of the restore-test tag is logged once, with the uuid", forgot.length === 1, j(logs.slice(logsBefore)));
 			av.close();
 		}
 		{

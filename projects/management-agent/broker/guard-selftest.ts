@@ -533,20 +533,23 @@ esac; }
 			const st = gg.status() as any;
 			return { contained: [...contained], f: (st.findings as any[]).map((f) => [f.vm, f.rule, f.mode, String(f.action ?? "")]), held: st.g3_suppressed, wouldAct: st.would_act ?? st.wouldAct, notes: [...notes] };
 		};
-		// The copy is the certain filler, both scopes act, and the lock does not name it: reported (storage is everyone's
-		// problem), but never paused (the restore job owns the copy and stops it itself), never "not in the inventory",
-		// and never a would-act that could hold back the "others" scope's switch to act.
+		// Ruling D (fix round 1): a copy that no job owns (the lock does not name it, no backup or patch run) and that
+		// certainly fills the SR is paused like any VM under the "others" scope: the copy is disposable, and nobody else
+		// would stop the growth. In act mode it is paused; in observe mode it is a would-act finding for "others".
 		const r1 = await rstRun({ busy: { all: false, vms: [] }, grow: 10, wC: 10, act: true });
-		check("guard (2.7): a restore-test copy that certainly fills the SR is alerted, never paused, never 'not in the inventory'",
-			r1.contained.length === 0 && r1.f.length === 1 && r1.f[0][0] === RC && r1.f[0][1] === "G3" && r1.f[0][2] === "alert" && /restore-test/.test(r1.f[0][3]) && !/not in the inventory/.test(r1.f[0][3]), JSON.stringify(r1));
+		check("guard (2.7, ruling D): an unowned restore-test copy that certainly fills the SR is paused when 'others' acts",
+			JSON.stringify(r1.contained) === JSON.stringify([RC]) && r1.f.length === 1 && r1.f[0][0] === RC && r1.f[0][1] === "G3" && r1.f[0][2] === "act", JSON.stringify(r1));
 		const r1o = await rstRun({ busy: { all: false, vms: [] }, grow: 10, wC: 10 });
-		check("guard (2.7): in observe mode the same is an alert, not a would-act finding for the 'others' scope",
-			r1o.f.length === 1 && r1o.f[0][2] === "alert" && !r1o.notes.some((n) => /would pause/.test(n)), JSON.stringify(r1o));
-		// The copy appears during the window (dom0 writing its imported disk: growth no sampled VM wrote) while the
-		// operation lock names it (ruling A: the restore job's lock names the copy up front): attributed to the lock's
-		// operation and held back, as for a named build.
+		check("guard (2.7, ruling D): in observe mode the same copy is a would-act finding for 'others', nothing paused",
+			r1o.contained.length === 0 && r1o.f.length === 1 && r1o.f[0][2] === "observe" && r1o.wouldAct?.others === 1, JSON.stringify(r1o));
+		// Pins of the existing F18/F36 busy rules (they passed before 2.7; kept so a later change cannot lose them). They
+		// hold only when the lock names the copy's EXACT name; the real one carries a time suffix
+		// ("[restore test] <source> (YYYYMMDDTHHMMSSZ)"), so Task 2/3 re-test with the lock text the restore job writes.
+		const r1l = await rstRun({ busy: { all: false, vms: ["lab-src", RC] }, grow: 10, wC: 10, act: true });
+		check("guard (2.7, pin of F18): a copy that certainly fills the SR while the lock names it is the job's own: not paused, no finding",
+			r1l.contained.length === 0 && r1l.f.length === 0, JSON.stringify(r1l));
 		const r2 = await rstRun({ busy: { all: false, vms: ["lab-src", RC] }, grow: 10, wC: 0.1, from: 3 });
-		check("guard (2.7): growth while a restore copy appears, the lock naming it, is attributed to that operation and held back",
+		check("guard (2.7, pin of F36): growth while a copy appears, the lock naming it, is held back as the operation's own",
 			r2.f.length === 0 && r2.held >= 1, JSON.stringify(r2));
 		// A copy pinned at full CPU for 15 minutes (its own boot check watches that, R5): no guard finding at all.
 		const r3 = await rstRun({ busy: { all: false, vms: [] }, grow: 0, wC: 0, cpu: true, ticks: 34 });

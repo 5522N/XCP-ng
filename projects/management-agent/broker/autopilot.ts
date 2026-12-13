@@ -439,7 +439,10 @@ export function createAutopilot(d: AutopilotDeps) {
 				// Roadmap 2.7 (R4): a restore-test copy is never a keep-running VM, even if it carries a keep-running name (the
 				// restore job names it "[restore test] <name>", but a rename by hand must not make the autopilot start, probe or
 				// reboot it): dropped here, before the probes, by its tag (the restore job sets it before the first start).
-				const vms = (names.length ? parseKr(await d.dom0(krScript(names)).catch((e) => { dom0Failed = true; throw e; }), t) : []).filter((v) => !isRestoreCopy(v.tags));
+				const krAll = names.length ? parseKr(await d.dom0(krScript(names)).catch((e) => { dom0Failed = true; throw e; }), t) : [];
+				// Said once a day per name in LOG.md (fix round 1): a copy renamed by hand to a keep-running name must be visible.
+				for (const v of krAll) if (isRestoreCopy(v.tags) && firstToday(`rstcopy:${v.name}`)) await d.logmd(`Autopilot** ${v.name} is tagged restore-test (a restore copy): not treated as a keep-running VM (never started, probed or rebooted)`);
+				const vms = krAll.filter((v) => !isRestoreCopy(v.tags));
 				const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
 				// Liveness first, for every running keep-running VM with an address.
 				let probed = 0, failing = 0;

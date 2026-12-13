@@ -169,6 +169,14 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 		lastLog.set(key, t);
 		try { log(`availability: ${key} failed: ${String((e as Error)?.message ?? e).replace(/[\r\n\t]+/g, " ").slice(0, 200)}`); } catch { /* ignore */ }
 	};
+	/** One informational line (not a failure), at most once per key per LOG_EVERY_MS, like note(). */
+	const say = (key: string, text: string) => {
+		const t = now();
+		const prev = lastLog.get(key);
+		if (prev !== undefined && t - prev < LOG_EVERY_MS) return;
+		lastLog.set(key, t);
+		try { log(`availability: ${text.replace(/[\r\n\t]+/g, " ").slice(0, 300)}`); } catch { /* ignore */ }
+	};
 
 	const tryOpen = () => {
 		lastOpenTry = now();
@@ -384,7 +392,9 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 								// start, so it has no outage, and any outage row that does exist (a VM tagged by mistake) is kept.
 								const u = lc(v.uuid);
 								if (seen.has(u)) {
-									try { forgetSeen.run(u); seen.delete(u); } catch (e) { note("forget restore copy", e); }
+									// Said (fix round 1): a real VM tagged restore-test by mistake would otherwise lose its history silently.
+									try { forgetSeen.run(u); seen.delete(u); say(`forget:${u}`, `forgot the history row of ${u}: it is tagged restore-test (a restore copy keeps no history; if this VM is not one, remove the tag)`); }
+									catch (e) { note("forget restore copy", e); }
 								}
 								continue;
 							}
