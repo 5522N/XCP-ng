@@ -624,7 +624,11 @@ export function mockMemory(variant = "ok") {
 		{ id: "m2", kind: "entry", target: null, author: "owner", at: day(60), date: day(60).slice(0, 10),
 			match: { fingerprints: ["fedcba9876543210"], duty: null, pattern: null, subject: null },
 			title: "XO reports managementAgentDetected false", cause: "A stale XO reading <b>not markup</b> after a guest tools update; the guest is fine.",
-			fix: "Restart the guest tools service, or wait for the next XO poll.", plans: ["p-mockxo0002"], refs: [] },
+			fix: "Restart the guest tools service, or wait for the next XO poll.", plans: ["p-mockxo0002"], refs: [],
+			// Roadmap 3.3 Task 5: the computed figures (ui.ts consoleMemory, from memory-insight.ts): a fix that may not hold and a
+			// contradiction in one report.
+			insight: { verdict: "may-not-hold", before14d: 9, since: 3, fixed_at: day(200), words: "fix check (computed from the kept reports): fired 3 times since the fix (2026-12-01), 9 in the 14 days before the fix (2026-12-01): the fix may not hold",
+				obsolete: false, contradicted_in: ["rep-mock-0007"], cited_in: 2 } },
 	];
-	return { entries, drafts_open: 2, error: false, approve_at: "http://localhost:8471/approve/memory" };
+	return { entries, drafts_open: 2, error: false, approve_at: "http://localhost:8471/approve/memory", insight_at: day(0.2) };
 }

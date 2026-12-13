@@ -15,6 +15,9 @@
 //   report.cause    string[]: checkCause's KEPT lines (at most three)
 //   report.insight.memoryCited  { id: "m<n>", how: "matches" | "contradicts" }[] (roadmap 3.3): the confirmed memory entries the
 //                   report's triage answer cited; served as `memoryCited` (ids and fixed words only, so MCP passes them too).
+//   report.insight.memoryCheck  (roadmap 3.3 Task 5) the code check of those citations: removed (a count), its fixed reasons,
+//                   the ids the context gave but the answer did not cite, and whether the memory could be read; served as
+//                   `memoryCheck` (counts, ids and fixed words only), or null on a report from before the check.
 //                   Not to be confused with `memory`, the episode memory of earlier reports (episodeMemory).
 // The dropped cause lines' TEXT is never served by any surface: only their count and the reasons (fixed words from
 // checkCause). report.dropped (alerts the engine did not keep, ITEMS_MAX) is a different count: `itemsDropped` here.
@@ -149,8 +152,18 @@ export function reportDetailView(snap: ReportsSnapshot, id: string) {
 		facts: factsOf(r.facts),
 		memory: ins.memory, next: ins.next,
 		memoryCited: citationsOf(isObj(r.insight) ? r.insight.memoryCited : undefined),
+		memoryCheck: memoryCheckOf(isObj(r.insight) ? r.insight.memoryCheck : undefined),
 		cause: { lines: arr(r.cause).filter((l) => typeof l === "string").map((l) => str(l, 200)).slice(0, 3), dropped: ins.dropped, why: ins.why },
 	};
+}
+
+/** The stored citation check read back: counts, entry ids and the check's own fixed reasons (memory-insight.ts words, matched
+ *  against that fixed list, so no other text passes); null when absent or of another shape. */
+const CHECK_REASONS = ["the memory could not be read to check it", "not a current entry", "its match does not fit this incident's alerts"];
+function memoryCheckOf(x: unknown): { removed: number; reasons: string[]; uncited: string[]; checked: boolean } | null {
+	if (!isObj(x) || !Number.isSafeInteger(x.removed) || (x.removed as number) < 0) return null;
+	return { removed: Math.min(x.removed as number, 100), reasons: arr(x.reasons).filter((w) => typeof w === "string" && CHECK_REASONS.includes(w)).slice(0, 5) as string[],
+		uncited: arr(x.uncited).filter((i) => typeof i === "string" && /^m[1-9]\d{0,5}$/.test(i)).slice(0, 10) as string[], checked: x.checked === true };
 }
 
 /** agent_reports: without an id the list (the same rows: names, times, counts, fixed-word spoken line); with an id one

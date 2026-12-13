@@ -61,11 +61,12 @@ import type { FeedItem } from "./duties.ts";
 import { MASKED_LEVEL } from "./incidents-wire.ts";
 import type { PlanView, Window } from "./incidents.ts";
 import { buildFacts, type Facts } from "./reports-facts.ts";
-import { checkCause, episodeMemory, nextStep, spokenLine, type FactsLike } from "./reports-insight.ts";
+import { checkCause, episodeMemory, memoryCitationInsight, nextStep, spokenLine, type FactsLike } from "./reports-insight.ts";
 import { reportStep, seriousFromBroker, type Report, type ReportsState, type StepInput } from "./reports.ts";
 import { laneOf, TRIAGE_BATCH, type Lane } from "./triage-open.ts";
 // Roadmap 3.3: stored memory citations are re-checked to their fixed shape (pure module).
-import { citationsOf } from "./memory-view.ts";
+import { memoryFacts, type Citation, type DraftBody, type MemoryEntryView } from "./memory-view.ts";
+import { contradictionDraft, draftRouteBody } from "./memory-insight.ts";
 
 export type ReportsMode = "off" | "observe" | "on";
 
@@ -221,7 +222,13 @@ export type ReportsDeps = {
 	/** Roadmap 3.3 (incident memory): the memory entries a report's triage answer cited ("matches memory m<id>" / "contradicts
 	 *  memory m<id>", memory-view.ts citations over the whole cleaned answer), by report id. Applied with that report's answer
 	 *  (stored as insight.memoryCited, ids and the two fixed words only) and removed. Optional: older wiring and tests. */
-	cited?: Map<string, { id: string; how: "matches" | "contradicts" }[]>;
+	cited?: Map<string, Citation[]>;
+	/** Roadmap 3.3 Task 5 (ambition 4): the investigation behind a report's answer (its incident conversation and submission),
+	 *  by report id, named as the source of a contradiction draft. Optional; removed with the citations. */
+	citedSource?: Map<string, { conversation: string; submission?: number }>;
+	/** Roadmap 3.3 Task 5 (ambition 4): file a draft for the owner (POST /v1/memory/drafts). Absent: no contradiction draft is
+	 *  filed (the check still runs). A draft is not memory: nothing else changes. Throws with `status` on a refusal. */
+	memoryDraft?: (body: DraftBody) => Promise<unknown>;
 	/** a Mac-only notice (ruling D) */
 	notifyMac: (title: string) => void;
 	log: (m: string) => void;
@@ -322,9 +329,11 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 		if (r) await applyCause(r, lines, deps, now);
 		// Roadmap 3.3: the answer's memory citations ride with it (ids and fixed words only; shown as links to the Memory tab).
 		// The latest answer wins: a later answer with no citation replaces earlier ones with [] (an empty array is set too).
-		const cited = deps.cited?.get(id);
-		deps.cited?.delete(id);
-		if (r && cited) insightOf(r).memoryCited = citationsOf(cited);
+		// Task 5 (ambition 2): each citation is checked in code first (current entry, match fits this report's alerts); the
+		// ones that fail are removed and counted, and the entries the context gave but the answer left uncited are counted.
+		const cited = deps.cited?.get(id), src = deps.citedSource?.get(id);
+		deps.cited?.delete(id); deps.citedSource?.delete(id);
+		if (r && cited) await applyCitations(r, cited, src, deps);
 	}
 
 	// 4. Reports closed now: facts, cause re-checked, memory, next step, spoken line.
@@ -361,8 +370,43 @@ const asFactsLike = (f: Facts): FactsLike => f;
 async function vmList(deps: ReportsDeps): Promise<string[] | null> {
 	try { const v = await deps.vms(); return Array.isArray(v) ? v.filter((x) => typeof x === "string") : null; } catch { return null; }
 }
-type Insight = { memory?: unknown; next?: unknown; spoken?: string; causeDropped?: { count: number; reasons: string[] }; memoryCited?: { id: string; how: "matches" | "contradicts" }[] };
+type Insight = { memory?: unknown; next?: unknown; spoken?: string; causeDropped?: { count: number; reasons: string[] }; memoryCited?: { id: string; how: "matches" | "contradicts" }[];
+	/** Task 5: the citation check's counts (fixed reasons, entry ids) and the entries a contradiction draft was filed for (once each). */
+	memoryCheck?: { removed: number; reasons: string[]; uncited: string[]; checked: boolean }; memoryDrafted?: string[] };
 const insightOf = (r: Wired): Insight => (isObj(r.insight) ? r.insight as Insight : (r.insight = {}) as Insight);
+
+/** At most this many contradiction drafts are kept as filed on one report (each entry once). */
+const DRAFTED_MAX = 10;
+/**
+ * Roadmap 3.3 Task 5: a report answer's citations, checked against the CURRENT memory (one GET /v1/memory; unreadable: every
+ * citation removed as unverifiable) and this report's alerts (reports-insight.ts memoryCitationInsight). The passed ones are
+ * stored as insight.memoryCited, the counts as insight.memoryCheck. For each passed CONTRADICTION a supersede draft is filed
+ * for the owner (ambition 4; once per entry per report, a 409 counts as filed: an open draft already covers it). Nothing else
+ * changes: no push, no alert, no ledger change. Triage's reason goes only into the draft, never onto the report.
+ */
+async function applyCitations(r: Wired, cited: Citation[], src: { conversation: string; submission?: number } | undefined, deps: ReportsDeps) {
+	let current: MemoryEntryView[] | null = null;
+	try { const f = memoryFacts(await deps.get("/v1/memory")); current = f.error ? null : f.entries; } catch { current = null; }
+	const out = memoryCitationInsight(cited, r, current);
+	const ins = insightOf(r);
+	ins.memoryCited = out.memoryCited;
+	ins.memoryCheck = out.memoryCheck;
+	if (out.memoryCheck.removed) deps.log(`reports: ${r.id}: ${out.memoryCheck.removed} memory citation(s) removed by the check (${out.memoryCheck.reasons.join("; ")})`);
+	if (!deps.memoryDraft) return;
+	for (const c of out.contradictions) {
+		const done = Array.isArray(ins.memoryDrafted) ? ins.memoryDrafted : [];
+		if (done.includes(c.entry.id) || done.length >= DRAFTED_MAX) continue;
+		const body = draftRouteBody(contradictionDraft(c.entry, c.reason, src ?? { conversation: "incident-report" }));
+		try {
+			await deps.memoryDraft(body);
+			ins.memoryDrafted = [...done, c.entry.id];
+			deps.log(`reports: ${r.id}: a supersede draft for ${c.entry.id} (contradicted) waits for the owner`);
+		} catch (e: any) {
+			if (e?.status === 409) ins.memoryDrafted = [...done, c.entry.id];
+			deps.log(`reports: ${r.id}: the contradiction draft for ${c.entry.id} was not filed (${e?.status === 409 ? "an open draft already covers it, or 20 are open" : `HTTP ${Number(e?.status) || "error"}`})`);
+		}
+	}
+}
 
 /** Store the checked cause of a triage answer: kept lines only, the dropped count and fixed reasons. */
 async function applyCause(r: Wired, lines: string[] | null, deps: ReportsDeps, now: number) {

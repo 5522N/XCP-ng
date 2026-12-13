@@ -39,8 +39,34 @@ function matchWords(m) {
 	return parts.join(" · ") || "none";
 }
 
-/** One entry as a card: head (id, author, date, title; a supersede names the entry it replaces), then cause, fix, plans,
- *  references and the match it is chosen by. */
+/** Roadmap 3.3 Task 5: the computed figures of one entry (ui.ts consoleMemory, from memory-insight.ts): the fix check's fixed
+ *  words, whether it is possibly obsolete, and the reports whose checked citation said it is contradicted. All computed by the
+ *  agent from its kept reports and ledger: labelled so, never a verdict of the owner's. */
+const ins = (e) => (e && typeof e.insight === "object" && e.insight ? e.insight : null);
+const REPORT_RE = /^[a-z0-9][a-z0-9-]{0,60}$/i;
+function insightTags(e) {
+	const x = ins(e);
+	if (!x) return [];
+	const contra = Array.isArray(x.contradicted_in) ? x.contradicted_in.filter((r) => REPORT_RE.test(String(r))) : [];
+	return [
+		x.verdict === "may-not-hold" ? h("span", { class: "tag warn mem-flag mem-nohold", text: "fix may not hold" }) : null,
+		contra.length ? h("span", { class: "tag warn mem-flag mem-contra", text: `contradicted in ${contra.length} report${contra.length === 1 ? "" : "s"}` }) : null,
+		x.obsolete === true ? h("span", { class: "tag muted mem-flag mem-obsolete", text: "possibly obsolete" }) : null,
+	];
+}
+function insightRows(e) {
+	const x = ins(e);
+	if (!x) return [];
+	const contra = Array.isArray(x.contradicted_in) ? x.contradicted_in.filter((r) => REPORT_RE.test(String(r))) : [];
+	return [
+		typeof x.words === "string" && x.words ? row("fix check", x.words) : null,
+		contra.length ? row("contradicted", `triage said the facts contradict this entry in ${contra.join(", ")}; a supersede draft waits on the broker page`) : null,
+		x.obsolete === true ? row("obsolete?", "no match in the kept history for 180 days and every plan older: listed for you only, never retracted by itself") : null,
+	];
+}
+
+/** One entry as a card: head (id, author, date, title; a supersede names the entry it replaces; Task 5's computed flags), then
+ *  cause, fix, plans, references, the match it is chosen by and the computed figures. */
 function entryCard(e) {
 	const id = String(e?.id ?? "");
 	return h("article", { class: `mem-entry${mstate.focus === id ? " is-focus" : ""}`, id: ID_RE.test(id) ? `mem-${id}` : null, "data-id": id },
@@ -48,14 +74,16 @@ function entryCard(e) {
 			h("span", { class: "mono mem-id", text: id }),
 			h("span", { class: `tag muted mem-author${e?.author === "owner" ? " mem-owner" : ""}`, text: authorWords(e?.author) }),
 			h("span", { class: "mono mem-date", text: e?.date ? fmtDate(`${e.date}T00:00`).slice(0, 10) : "date unknown" }),
-			e?.kind === "supersede" && e?.target ? h("span", { class: "tag muted mem-replaces", text: `replaces ${e.target}` }) : null),
+			e?.kind === "supersede" && e?.target ? h("span", { class: "tag muted mem-replaces", text: `replaces ${e.target}` }) : null,
+			...insightTags(e)),
 		h("div", { class: "mem-title", text: e?.title || "untitled" }),
 		h("dl", { class: "mem-meta" },
 			row("cause", e?.cause || "not given"),
 			row("fix", e?.fix || "not given"),
 			row("plans", Array.isArray(e?.plans) && e.plans.length ? e.plans.join(", ") : "none"),
 			row("refs", Array.isArray(e?.refs) && e.refs.length ? e.refs.join("; ") : "none"),
-			row("match", matchWords(e?.match))));
+			row("match", matchWords(e?.match)),
+			...insightRows(e)));
 }
 
 /** The whole tab. `m`: the console's view (or null when the read failed with 404: an older agent). */
@@ -76,7 +104,10 @@ export function memoryBlock(m) {
 		: h("div", { class: "hint", text: "No confirmed entries yet. Claude Code adds entries from the Mac; triage's drafts become entries once you confirm them." });
 	return h("div", { id: "memory" }, label, meta,
 		h("div", { class: "section-label", text: `current entries · newest first · ${rows.length}` }), list,
-		h("div", { class: "hint", text: "Read only. Triage cites an entry as 'matches memory m<id>'; memory never closes, quiets or acknowledges an alert. Superseded and retracted entries are not listed here (the broker serves current entries only)." }));
+		h("div", { class: "hint", text: "Read only. Triage cites an entry as 'matches memory m<id>'; memory never closes, quiets or acknowledges an alert. Superseded and retracted entries are not listed here (the broker serves current entries only)." }),
+		h("div", { id: "mem-computed", class: "hint", text: typeof m.insight_at === "string"
+			? `Fix checks, contradiction flags and the obsolete list are computed by the agent from its kept incident reports (90 days) and alert ledger, last at ${fmtDate(m.insight_at)} UTC. They inform only.`
+			: "Computed figures (fix checks, contradiction flags) are not available yet." }));
 }
 
 export async function renderMemory() {

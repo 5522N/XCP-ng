@@ -52,6 +52,7 @@ import { restoresConsoleView, restoresFacts } from "./restores-view.ts";
 import { biosFacts } from "./bios-view.ts";
 // Roadmap 3.3: the incident memory's console view (memory-view.ts reads the broker's answer field by field).
 import { byNewest, memoryFacts, MEMORY_APPROVE } from "./memory-view.ts";
+import { fixHoldWords, type EntryInsight } from "./memory-insight.ts";
 // Roadmap 3.2: the audit trail's view (pure; it imports nothing from broker/, which the container does not hold).
 import { auditConsoleView, auditFacts } from "./audit-view.ts";
 
@@ -209,7 +210,20 @@ export function consoleBios(body: unknown) { return biosFacts(body); }
  *  memory-view.ts: current entries newest first, every text field flattened and cut to the broker's limits, the open drafts'
  *  COUNT only (their text never reaches the agent) and the broker page where the owner confirms them. Never throws: an answer
  *  of another shape gives `error: true`. */
-export function consoleMemory(body: unknown) { const f = memoryFacts(body); return { ...f, entries: byNewest(f.entries), approve_at: MEMORY_APPROVE }; }
+export function consoleMemory(body: unknown, insight?: MemoryInsightSnapshot | null) {
+	const f = memoryFacts(body);
+	// Task 5: each entry's computed figures (memory-insight.ts entryInsights, from the wiring's last computation): the fix
+	// check in fixed words, possibly obsolete, the reports whose checked citation contradicted it. Absent: no figures.
+	const by = insight && isObjU(insight.byId) ? insight.byId : null;
+	const entries = byNewest(f.entries).map((e) => {
+		const x = by && Object.hasOwn(by, e.id) ? by[e.id] : null;
+		return x ? { ...e, insight: { verdict: x.hold.verdict, before14d: x.hold.before14d, since: x.hold.since, fixed_at: x.hold.fixed_at, words: fixHoldWords(x.hold), obsolete: x.obsolete, contradicted_in: x.contradicted_in, cited_in: x.cited_in } } : e;
+	});
+	return { ...f, entries, approve_at: MEMORY_APPROVE, ...(by && Number.isFinite(insight!.at) ? { insight_at: new Date(insight!.at).toISOString() } : {}) };
+}
+/** The wiring's last computation of the memory's figures (main.ts, every MEMORY_INSIGHT_MS): when, and per entry id. */
+export type MemoryInsightSnapshot = { at: number; byId: Record<string, EntryInsight> };
+const isObjU = (x: unknown): x is Record<string, any> => !!x && typeof x === "object" && !Array.isArray(x);
 
 /** Roadmap 3.2: the console's Audit view, the broker's GET /v1/audit read field by field by audit-view.ts (no assertion blobs
  *  reach it: the broker's light view has none; hashes cut to 16 hex, digests to 8; free text flattened and cut). Never throws:
@@ -283,6 +297,8 @@ type Deps = {
 	digests?: DigestsLike;
 	/** The local time zone for the digest's labels; default the process's own (the container's TZ). Tests pin it. */
 	tz?: string;
+	/** Roadmap 3.3 Task 5: the memory's computed figures (main.ts keeps the last computation), for the Memory tab. Optional. */
+	memoryInsight?: () => MemoryInsightSnapshot | null;
 };
 export function createUi(d: Deps) {
 	const { harness, context } = d;
@@ -652,7 +668,7 @@ export function createUi(d: Deps) {
 			const finish = async (body: unknown) => {
 				if (m![1] === "restores") return consoleRestores(body);
 				if (m![1] === "bios") return consoleBios(body);
-				if (m![1] === "memory") return consoleMemory(body);
+				if (m![1] === "memory") return consoleMemory(body, d.memoryInsight?.() ?? null);
 				if (m![1] === "audit") return consoleAudit(body);
 				if (m![1] !== "vm-activity") return body;
 				const f = ((await harness.snapshot(Feed as any, context)) as any) ?? {};

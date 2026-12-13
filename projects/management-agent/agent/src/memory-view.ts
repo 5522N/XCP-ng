@@ -139,9 +139,17 @@ export function memoryLine(e: MemoryEntryView): string {
 	return `${e.id} (${e.author}, ${e.date ?? "date unknown"}): ${e.title || "untitled"}${sup} | cause: ${e.cause || "not given"} | fix: ${e.fix || "not given"} | plans: ${e.plans.length ? e.plans.join(", ") : "none"}`;
 }
 
-/** The first `max` entries as context lines (task 4 brief interface: memoryLines(entries, max)). */
-export function memoryLines(entries: readonly MemoryEntryView[], max = MEMORY_CONTEXT_MAX): string[] {
-	return entries.slice(0, Math.max(0, max)).map(memoryLine);
+/** The computed figure shown after an entry (Task 5: memory-insight.ts fixHoldWords), by entry id; "" or undefined = none. */
+export type EntryExtra = (id: string) => string | undefined;
+/** The first `max` entries as context lines (task 4 brief interface: memoryLines(entries, max)). Task 5: `extra` appends an
+ *  entry's computed fix-check words to ITS OWN line (" | fix check ..."), flattened and cut, so the figure and its entry are
+ *  kept or dropped together and can never be read as another entry's. */
+export function memoryLines(entries: readonly MemoryEntryView[], max = MEMORY_CONTEXT_MAX, extra?: EntryExtra): string[] {
+	return entries.slice(0, Math.max(0, max)).map((e) => {
+		let w = "";
+		try { w = extra ? flat(extra(e.id), 300) : ""; } catch { w = ""; }
+		return w ? `${memoryLine(e)} | ${w}` : memoryLine(e);
+	});
 }
 
 /**
@@ -149,11 +157,11 @@ export function memoryLines(entries: readonly MemoryEntryView[], max = MEMORY_CO
  * entries only: when fewer are kept than matched, one fixed line says how many were left out, so the cut is never silent.
  * No entries at all gives MEMORY_NONE.
  */
-export function memorySectionLines(entries: readonly MemoryEntryView[], keep: number): string[] {
+export function memorySectionLines(entries: readonly MemoryEntryView[], keep: number, extra?: EntryExtra): string[] {
 	const shown = Math.min(entries.length, MEMORY_CONTEXT_MAX, Math.max(0, keep));
 	if (!entries.length) return [MEMORY_NONE];
 	const left = entries.length - shown;
-	const lines = memoryLines(entries, shown);
+	const lines = memoryLines(entries, shown, extra);
 	if (left > 0) lines.push(`(${left} more matching entr${left === 1 ? "y" : "ies"} not shown${shown < Math.min(entries.length, MEMORY_CONTEXT_MAX) ? " to fit the context limit" : ""}; memory_search finds them)`);
 	return lines;
 }
@@ -273,15 +281,31 @@ export function draftRefusal(status: unknown): string {
 }
 
 // ---- citations (the triage report says "matches memory m<id>" or "contradicts memory m<id>") ----------------------------
-export type Citation = { id: string; how: "matches" | "contradicts" };
+/** `reason` (Task 5, ambition 4): for a contradiction only, triage's words after "contradicts memory m<id>" on the same line
+ *  (model text written from guest data: it goes ONLY into a contradiction draft for the owner's page, shown there as text;
+ *  citationsOf drops it, so it never reaches the reports state, the console's report view or MCP). */
+export type Citation = { id: string; how: "matches" | "contradicts"; reason?: string };
 const CITE_RE = /\b(matches|contradicts) memory (m\d{1,6})\b/gi;
+/** The longest contradiction reason kept (the draft's cause holds 1,000 characters with the entry's own cause after it). */
+export const REASON_MAX = 300;
 /** Every citation in a report's text, in order, unique by id (the first wins). Only the two fixed phrases count. */
 export function citations(reportText: unknown): Citation[] {
 	const out: Citation[] = [], seen = new Set<string>();
-	for (const m of String(typeof reportText === "string" ? reportText : "").slice(0, 50_000).matchAll(CITE_RE)) {
+	const text = String(typeof reportText === "string" ? reportText : "").slice(0, 50_000);
+	for (const m of text.matchAll(CITE_RE)) {
 		const id = m[2].toLowerCase();
 		if (!MEMORY_ID_RE.test(id) || seen.has(id)) continue;
-		seen.add(id); out.push({ id, how: m[1].toLowerCase() as Citation["how"] });
+		seen.add(id);
+		const how = m[1].toLowerCase() as Citation["how"];
+		let reason = "";
+		if (how === "contradicts") {
+			// The rest of the clause: up to the line's end, a semicolon or a sentence's end (". "), without the joining words
+			// ("because", "and why:", a dash, a colon or brackets) at its start; another citation never becomes part of it.
+			const end = text.indexOf("\n", m.index! + m[0].length);
+			const rest = text.slice(m.index! + m[0].length, end < 0 ? undefined : end).replace(/^[\s:;,.(\u2013\u2014-]*(?:(?:and )?(?:why|because|as)\b[\s:,-]*)?/i, "");
+			reason = flat(rest.split(/;|\.\s|\)\s*$/)[0].replace(/[.)\s]+$/, ""), REASON_MAX);
+		}
+		out.push({ id, how, ...(reason ? { reason } : {}) });
 		if (out.length >= 10) break;
 	}
 	return out;

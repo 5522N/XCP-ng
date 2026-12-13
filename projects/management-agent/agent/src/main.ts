@@ -38,9 +38,11 @@ import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@e
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createMemoryTools, createSkills, INSTRUCTIONS } from "./skills.ts";
 // Roadmap 3.3 (incident memory): the citations of a report's triage answer (pure module).
-import { citations, type Citation } from "./memory-view.ts";
+import { citations, memoryFacts, type Citation } from "./memory-view.ts";
+// Roadmap 3.3 Task 5: the memory's computed figures (fix checks, obsolete list, contradiction flags) and grounded drafts.
+import { alertOf, draftRouteBody, entryInsights, fixHoldDraft, fixHoldKey, fixHoldWords, readPlanFacts, type InsightAlert } from "./memory-insight.ts";
 import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
-import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, triageContext, unavailableContext } from "./triage-context.ts";
+import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, TRIAGE_CONTEXT_MAX, triageContext, unavailableContext } from "./triage-context.ts";
 import { checkOpen, LATE_LINE, laneField, mergeOnDisk, nextBatch, parseOpen, stampOpen, type Lane, type OpenRecord, type TriageCursor } from "./triage-open.ts";
 import { compactionLine, resolveCompaction } from "./compaction.ts";
 import { Approval, createWrites, DECISION_KEY } from "./writes.ts";
@@ -235,7 +237,11 @@ log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (aske
 registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m), ownerOfConversation));
 // Roadmap 3.3: memory_draft (a DRAFT entry for the owner's Touch ID on the broker's page; skills.ts createMemoryTools). The
 // source conversation is the CALLING conversation's own name, looked up by code (nameOfConversation), never the model's word.
-registry.install(createMemoryTools({ url: BROKER_URL, token: BROKER_TOKEN }, { nameOf: nameOfConversation, submissionOf: submissionOfConversation }));
+// Task 5 (ambition 3): a draft is checked against the alerts of the investigation open in the calling conversation, kept here
+// in memory when investigateBatch submits it (lost at a restart: a draft from a run begun before it is then refused).
+const investigationAlerts = new Map<string, InsightAlert[]>();
+const INVESTIGATIONS_KEPT = 50;
+registry.install(createMemoryTools({ url: BROKER_URL, token: BROKER_TOKEN }, { nameOf: nameOfConversation, submissionOf: submissionOfConversation, alertsOf: (c) => investigationAlerts.get(c) }));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
 // Wave 1.3 (task 3b): a per-incident triage conversation ("incident-*") gets at most 8 turns. It starts with the context
 // block (lock, plans, LOG, hardware, previous verdict), so it needs fewer reads than the old shared "triage" conversation.
@@ -514,6 +520,7 @@ const approvalWatch = createApprovalWatch({ plans: () => brokerGet({ url: BROKER
 	startable: runsAfterApproval, start: (p) => startHarnessPlan({ url: BROKER_URL, token: BROKER_TOKEN }, p, (m) => log(`harness plans: ${m}`), startOnce) });
 setInterval(() => { approvalWatch.tick().catch(() => {}); }, APPROVAL_POLL_MS).unref();
 const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow(), digests,
+	memoryInsight: () => memoryInsightNow,
 	claimWake: (id) => approvalWatch.claim(id), releaseWake: (id) => approvalWatch.release(id), trackStart: (id) => approvalWatch.track(id) });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
@@ -810,7 +817,12 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	let ctx: string;
 	// Roadmap 3.3: the context also gets each item's ledger fingerprint and scope (the CONFIRMED MEMORY section's match).
 	const ctxAlerts = batch.map((i) => ({ at: String(i.at), duty: String(i.duty), text: String(i.text), ...(typeof i.fp === "string" ? { fp: i.fp } : {}), ...(typeof i.scope === "string" ? { scope: i.scope } : {}) }));
-	try { ctx = await triageContext({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, ctxAlerts, prev); }
+	// Task 5: the alerts of this investigation, for memory_draft's grounding (bounded: the oldest names go first).
+	investigationAlerts.set(name, ctxAlerts.map(alertOf));
+	while (investigationAlerts.size > INVESTIGATIONS_KEPT) investigationAlerts.delete(investigationAlerts.keys().next().value!);
+	// Task 5 (ambition 1): each memory entry's computed fix check rides on its own context line (the last computation).
+	const fixWords = (id: string) => { const x = memoryInsightNow?.byId[id]; return x ? fixHoldWords(x.hold) : undefined; };
+	try { ctx = await triageContext({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, ctxAlerts, prev, brokerGet, TRIAGE_CONTEXT_MAX, fixWords); }
 	catch (e: any) { log(`triage: context block failed, submitting with every section unavailable: ${String(e?.message ?? e).slice(0, 160)}`); ctx = unavailableContext(); }
 	const prompt = triagePrompt(alerts, waiting, scrubShapes(ctx));
 	const conv: any = await conversationByName(name, true);
@@ -878,7 +890,7 @@ async function triageTick() {
 				post: async (r, id, o) => {
 					const rep = reportsSide?.subs[String(id)];
 					const v = await postTriageReport(r, id, { ...o, ...(rep ? { report: rep } : {}) });
-					if (rep) reportAnswer(rep, id, r);
+					if (rep) reportAnswer(rep, id, r, rec.conv);
 					return v;
 				},
 				// pi-durable's public Conversation.abort() (harness/types.d.ts): withdraws queued inputs and aborts the
@@ -1023,6 +1035,8 @@ let reportsSide: Side | undefined;
 const reportAnswers = new Map<string, string[] | null>();
 /** Roadmap 3.3: the memory citations of each report's triage answer (reports-wire.ts applies them with the answer). */
 const reportCited = new Map<string, Citation[]>();
+/** Task 5: the incident conversation (and submission) behind each report's answer, for its contradiction drafts. */
+const reportCitedSource = new Map<string, { conversation: string; submission?: number }>();
 /** The askTriage promises still waiting, by report id (in memory; after a restart the answer goes to reportAnswers). */
 const reportWaiters = new Map<string, (lines: string[] | null) => void>();
 /** Failed submissions of the first ask in a row (in memory): after REPORT_ASK_FAILS_MAX the ask is dropped (cause none),
@@ -1065,7 +1079,9 @@ async function reportsStep(f: any, inc: IncidentsState, plans?: unknown): Promis
 		vms: async () => vmNamesFrom(await brokerGet(cfg, "vms")),
 		// Failed plans finished after reports started, at most a day back (older ones are not news; the key dedup covers repeats).
 		since: Math.max(reportsSide.since, now - 24 * 3600_000),
-		askTriage: askReportTriage, answers: reportAnswers, cited: reportCited,
+		askTriage: askReportTriage, answers: reportAnswers, cited: reportCited, citedSource: reportCitedSource,
+		// Task 5 (ambition 4): a contradicted entry gets a supersede DRAFT for the owner's Touch ID (never memory by itself).
+		memoryDraft: (body) => brokerPost(cfg, "memory/drafts", body),
 		// Ruling D: an ordinary info-level notice (the broker shows it on the Mac and never pushes it); never "incident…".
 		notifyMac: (title) => { brokerPost(cfg, "notify", notifyBody("self", "info", title, MAC_CLOSE_TEXT)).catch(() => undefined); },
 		log, save: (s) => saveReports(REPORTS_STATE, s), dropped,
@@ -1132,17 +1148,70 @@ async function reportTriageSubmit(st: TriageState, reports: readonly Report[]): 
 
 /** A report's triage answer, posted by the seam: its CAUSE lines (cleaned as the Watch-feed report is) go to the next
  *  reports step, which keeps only the lines checkCause accepts. A run that did not finish gives no cause. */
-function reportAnswer(reportId: string, subId: unknown, r: any) {
+function reportAnswer(reportId: string, subId: unknown, r: any, conv?: string) {
 	const lines = r?.status === "done" && r?.answer ? causeLines(printableLines(scrubAll(String(r.answer)))) : null;
 	// Roadmap 3.3: the citations are read from the WHOLE cleaned answer (the model may cite in EVIDENCE or CAUSE); only ids and
 	// the two fixed words are kept.
 	if (r?.status === "done" && r?.answer) reportCited.set(reportId, citations(printableLines(scrubAll(String(r.answer)))));
+	// Task 5: the investigation behind the answer, named as a contradiction draft's source.
+	const sub = Number(subId);
+	if (typeof conv === "string" && conv) reportCitedSource.set(reportId, { conversation: conv, ...(Number.isSafeInteger(sub) && sub > 0 ? { submission: sub } : {}) });
 	reportAnswers.set(reportId, lines);
 	settleAsk(reportId, lines);
 	if (reportsSide) { const { [String(subId)]: _gone, ...subs } = reportsSide.subs; reportsSide = { ...reportsSide, subs }; saveSideLogged(); }
 }
 
 setInterval(() => { triageTick().catch(() => {}); }, 60_000).unref();
+
+// ---- Roadmap 3.3 Task 5: the incident memory's computed figures (memory-insight.ts) ---------------------------------------
+// Every MEMORY_INSIGHT_MS: the current entries (GET /v1/memory), the alert ledger, the reports state and the entries' plan
+// records give each entry its fix check, the possibly-obsolete flag and the reports that contradicted it. The Memory tab and
+// the triage context read the last result. A fix that may NOT hold raises ONE draft for the owner's Touch ID per entry and
+// fix time (the keys are kept in MEMORY_INSIGHT_FILE, so a restart does not file it again); nothing else is done: no push,
+// no alert, no ledger change, no plan. A failed computation keeps the previous result and logs one line.
+const MEMORY_INSIGHT_MS = 10 * 60_000;
+const MEMORY_INSIGHT_FILE = "/data/memory-insight.json";
+const SUGGESTED_KEPT = 500;
+let memoryInsightNow: import("./ui.ts").MemoryInsightSnapshot | null = null;
+function suggestedKeys(): string[] {
+	try { const j = JSON.parse(readFileSync(MEMORY_INSIGHT_FILE, "utf8")); return Array.isArray(j?.suggested) ? j.suggested.filter((k: unknown) => typeof k === "string").slice(-SUGGESTED_KEPT) : []; }
+	catch { return []; }
+}
+function saveSuggested(keys: string[]) {
+	const tmp = `${MEMORY_INSIGHT_FILE}.tmp-${process.pid}`;
+	writeFileSync(tmp, JSON.stringify({ suggested: keys.slice(-SUGGESTED_KEPT) }), { mode: 0o600 });
+	renameSync(tmp, MEMORY_INSIGHT_FILE);
+}
+async function memoryInsightTick() {
+	const cfg = { url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 };
+	const f = memoryFacts(await brokerGet(cfg, "memory"));
+	if (f.error) throw new Error("the memory answer was malformed");
+	const ledger = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
+	let reports: unknown = null;
+	try { reports = loadReports(REPORTS_STATE, () => undefined).reports; } catch { reports = null; }
+	const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), (v) => brokerGet(cfg, v));
+	const now = Date.now();
+	const byId = entryInsights(f.entries, { ledger, reports, plans, now });
+	memoryInsightNow = { at: now, byId };
+	const done = suggestedKeys();
+	for (const e of f.entries) {
+		const h = byId[e.id]?.hold;
+		if (!h || h.verdict !== "may-not-hold") continue;
+		const key = fixHoldKey(e, h);
+		if (done.includes(key)) continue;
+		try {
+			await brokerPost(cfg, "memory/drafts", draftRouteBody(fixHoldDraft(e, h)));
+			log(`memory: ${e.id}'s fix may not hold (computed: ${h.since} since the fix); a draft waits for the owner`);
+		} catch (err: any) {
+			// 409: an open draft already covers it (or 20 are open): counted as suggested. Anything else: tried again next time.
+			if (err?.status !== 409) { log(`memory: the fix-check draft for ${e.id} was not filed (HTTP ${Number(err?.status) || "error"}); tried again later`); continue; }
+		}
+		done.push(key);
+		saveSuggested(done);
+	}
+}
+setTimeout(() => { memoryInsightTick().catch((e) => log(`memory: computed figures not refreshed: ${String(e?.message ?? e).slice(0, 160)}`)); }, 90_000).unref();
+setInterval(() => { memoryInsightTick().catch((e) => log(`memory: computed figures not refreshed: ${String(e?.message ?? e).slice(0, 160)}`)); }, MEMORY_INSIGHT_MS).unref();
 // Phase 11: approved plans with no waiting tool (console, sbx, MCP) that could not start at approval time (operation lock).
 setInterval(() => { startApprovedHarnessPlans({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(`harness plans: ${m}`), startOnce).catch(() => {}); }, 60_000).unref();
 

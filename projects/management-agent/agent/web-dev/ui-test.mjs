@@ -662,6 +662,13 @@ for (const theme of ["dark", "light"]) {
 		&& /replaces m1/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] .mem-head').textContent`)) && /Claude Code/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m3"]').textContent`))
 		&& (await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m4"] dt')].map((e) => e.textContent).join()`)) === "cause,fix,plans,refs,match"
 		&& /fingerprints 0123456789abcdef · duty hardware · pattern "controller \* C" · subject host/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"]').textContent`)));
+	// Roadmap 3.3 Task 5: the computed figures: flags in the head, the fix check and the contradiction as rows, the computed note.
+	check(`memory (${theme}): computed figures: "fix may not hold" and "contradicted in 1 report" flags, the fix-check words, labelled computed`,
+		(await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m2"] .mem-flag')].map((e) => e.textContent).join("|")`)) === "fix may not hold|contradicted in 1 report"
+		&& (await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m2"] dt')].map((e) => e.textContent).join()`)) === "cause,fix,plans,refs,match,fix check,contradicted"
+		&& /fired 3 times since the fix/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m2"]').textContent`))
+		&& (await ev(`document.querySelectorAll('#memory .mem-entry[data-id="m3"] .mem-flag').length`)) === 0
+		&& /computed by the agent from its kept incident reports/.test(await ev(`document.querySelector("#mem-computed")?.textContent ?? ""`)));
 	check(`memory (${theme}): everything is text (a <b> in a cause stays text), and the tab has no button or form (read only)`,
 		(await ev(`document.querySelectorAll("#memory b, #memory script, #memory img, #memory button, #memory form, #memory input").length`)) === 0 && /<b>not markup<\/b>/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m2"]').textContent`)));
 	// Contrast, shadows, weights, mono labels and tabular figures of this tab are audited with the other views (STYLE_VIEWS).

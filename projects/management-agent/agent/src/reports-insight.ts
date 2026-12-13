@@ -5,6 +5,7 @@
 //                       report's facts; a line naming a VM, plan id, duty or time that the report cannot vouch for is dropped
 //   3. next step        nextStep(): when an owner-approved plan verb fits, how it fared on the same fingerprints before
 //   4. spoken line      spokenLine(): one short sentence for the digest and the MCP session start
+//   (roadmap 3.3)       memoryCitationInsight(): the triage answer's memory citations checked in code (memory-insight.ts)
 // (The timeline figure, ambition 3 of the spec, is the console's: Task 6.)
 //
 // Pure functions: no clock, no I/O, no model; none changes its inputs. Facts come from code (Task 2's buildFacts); this
@@ -18,6 +19,9 @@
 // Known limit of the cause fact-check (accepted by the controller): it recognises a VM only by the names in `vms` (the
 // site's VM list). A VM name the model invents, one that is in no list, cannot be told from an ordinary word and passes.
 import type { Report } from "./reports.ts";
+// Roadmap 3.3 (incident memory, Task 5): the citation check (memoryCitationInsight, at the end of this file).
+import { citationsOf, type Citation, type MemoryEntryView } from "./memory-view.ts";
+import { checkCitationList, contextIdsFor, reportAlerts } from "./memory-insight.ts";
 
 /** The parts of Task 2's Facts this module reads (same field names and types; the real Facts is assignable to it). */
 export type FactsLike = {
@@ -337,4 +341,34 @@ export function spokenLine(report: Report, facts: FactsLike, memory: Memory): st
 	// Structurally under the limit (at most 21 words); the guard keeps it so if the vocabulary ever grows.
 	if (line.split(/\s+/).length >= SPOKEN_WORDS_MAX) line = `${head} ${state}: ${guests}.`;
 	return line.charAt(0).toUpperCase() + line.slice(1);
+}
+
+// ------------------------------------------------------------------------------------------------ memory citations (roadmap 3.3)
+
+/** What a report keeps of its triage answer's memory citations after the code check (roadmap 3.3, Task 5, ambition 2): the
+ *  citations that passed (ids and the two fixed words), and the check's counts: removed (with fixed reasons, never the
+ *  answer's text), the ids the context gave but the answer did not cite, and whether the memory could be read at all. */
+export type MemoryCitationInsight = {
+	memoryCited: { id: string; how: "matches" | "contradicts" }[];
+	memoryCheck: { removed: number; reasons: string[]; uncited: string[]; checked: boolean };
+	/** the passed contradictions with triage's reason (for the contradiction drafts only; never stored on the report) */
+	contradictions: { entry: MemoryEntryView; reason: string }[];
+};
+
+/**
+ * Roadmap 3.3, ambition 2: check a report's triage citations (memory-view.ts citations over the cleaned answer) against the
+ * current memory (null = it could not be read: every citation removed as unverifiable) and the report's own alerts
+ * (memory-insight.ts checkCitationList). Pure; reports-wire.ts reads the memory and stores the result on the report.
+ */
+export function memoryCitationInsight(cited: readonly Citation[], report: Report, current: readonly MemoryEntryView[] | null): MemoryCitationInsight {
+	const alerts = reportAlerts(report);
+	const chk = checkCitationList(cited, current ? contextIdsFor(current, alerts) : [], current, alerts);
+	return {
+		memoryCited: citationsOf(chk.keptCitations),
+		memoryCheck: { removed: chk.removed.length, reasons: [...new Set(chk.removed.map((x) => x.why))].slice(0, 5), uncited: chk.uncited, checked: current !== null },
+		contradictions: chk.keptCitations.filter((c) => c.how === "contradicts").flatMap((c) => {
+			const entry = current?.find((e) => e.id === c.id);
+			return entry ? [{ entry, reason: c.reason ?? "" }] : [];
+		}),
+	};
 }

@@ -35,6 +35,11 @@ import { localStamp } from "./digest-view.ts";
 import { restoresFacts, UNAVAILABLE as RESTORES_UNAVAILABLE, vmLabel as restoreLabel } from "./restores-view.ts";
 import { biosFacts, UNAVAILABLE as BIOS_UNAVAILABLE } from "./bios-view.ts";
 import { auditDigestFacts, auditFacts, UNAVAILABLE as AUDIT_UNAVAILABLE } from "./audit-view.ts";
+// Roadmap 3.3 Task 5: the incident memory's digest facts (ids and counts only).
+import { memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE } from "./memory-view.ts";
+import { entryInsights, idsToProbe, memoryDigestFacts, readPlanFacts, retractsOf } from "./memory-insight.ts";
+/** At most this many ?history reads for one digest's retract count (the store is small; past it the count is unknown). */
+const MEMORY_PROBES_MAX = 40;
 
 // ------------------------------------------------------------------------------------------------ types and constants
 
@@ -437,9 +442,41 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		if (f.error) throw new Malformed(AUDIT_UNAVAILABLE);
 		return auditDigestFacts(f, from, to);
 	});
+	// Roadmap 3.3 Task 5 (ambition 5): the incident memory's period. GET /v1/memory (current entries, drafts waiting), the
+	// chains of the ids that are not current (GET /v1/memory?history=<id>: superseded or retracted entries and the retract
+	// records, probed upwards until an empty answer; more than MEMORY_PROBES_MAX reads, or one that fails, makes "retracted"
+	// unknown), the reports state (checked citations, the check's counts), the ledger and the plan records (the computed fix
+	// checks and the possibly-obsolete list, as of the window's end). Ids and counts only (memory-insight.ts memoryDigestFacts).
+	const memoryP = source(async () => {
+		const f = memoryFacts(await get("memory"));
+		if (f.error) throw new Malformed(MEMORY_UNAVAILABLE);
+		let retracts: { id: string; at: string | null }[] | null = null;
+		const probe = idsToProbe(f.entries, 0, MEMORY_PROBES_MAX);
+		if (probe) {
+			try {
+				const hist: unknown[] = [];
+				for (const id of probe) hist.push(await get(`memory?history=${id}`));
+				// Past the highest current id: retract records (and entries since retracted) until the first empty chain.
+				let k = f.entries.reduce((n, e) => Math.max(n, Number(e.id.slice(1)), e.target ? Number(e.target.slice(1)) : 0), 0) + 1;
+				for (let reads = probe.length; reads < MEMORY_PROBES_MAX; reads++, k++) {
+					const h = await get(`memory?history=m${k}`);
+					hist.push(h);
+					if (!isObj(h) || !Array.isArray(h.history) || !h.history.length) { retracts = retractsOf(hist); break; }
+				}
+			} catch { retracts = null; }
+		}
+		let reportList: unknown = null;
+		try { const r = await deps.reports(); reportList = Array.isArray(r) ? r : null; } catch { reportList = null; }
+		let ledger: unknown = null;
+		try { ledger = await deps.ledger(); } catch { ledger = null; }
+		const plans = await readPlanFacts(f.entries.flatMap((e) => e.plans), get);
+		const insights = entryInsights(f.entries, { ledger, reports: reportList, plans, now: to });
+		return memoryDigestFacts({ current: f.entries, drafts_open: f.drafts_open, retracts, reports: reportList, insights }, from, to);
+	});
 	const restores = await restoresP;
 	const bios = await biosP;
 	const audit = await auditP;
+	const memory = await memoryP;
 	// Task 6b, ambition 5: the owner's decisions (in-process, from decisions.json).
 	const decisions = await source(async () => {
 		if (!deps.decisions) throw new Malformed("decisions are not wired in");
@@ -465,7 +502,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		return { weeks, outages, ...(b.outages.length >= OUTAGES_ROUTE_MAX ? { truncated: true } : {}) };
 	}) : undefined;
 	return { reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
-		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, audit, ...(trends ? { trends } : {}) } as DigestSources;
+		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, audit, memory, ...(trends ? { trends } : {}) } as DigestSources;
 }
 
 /** Roadmap 2.2: a host_bios plan's { setting, value } from its resolved fields, only when both are of the catalogue's word

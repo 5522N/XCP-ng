@@ -7,7 +7,7 @@
 import { brokerGet, type BrokerConfig } from "./skills.ts";
 // Roadmap 3.3 (incident memory): the CONFIRMED MEMORY section. memory-view.ts reads the broker's answer field by field and
 // builds the lines; ledger.ts normaliseAlert gives the alert text the broker's pattern matcher expects (the broker has none).
-import { MEMORY_SECTION, memoryFacts, memoryMatchVerb, memorySectionLines, rankForAlerts, MEMORY_CONTEXT_MAX, type MemoryEntryView } from "./memory-view.ts";
+import { MEMORY_SECTION, memoryFacts, memoryMatchVerb, memorySectionLines, rankForAlerts, MEMORY_CONTEXT_MAX, type EntryExtra, type MemoryEntryView } from "./memory-view.ts";
 import { normaliseAlert } from "./ledger.ts";
 
 /** Upper limit for the whole block (about 6k tokens). */
@@ -99,8 +99,11 @@ async function read(get: Getter, b: BrokerConfig, verb: string): Promise<unknown
  * memory's own shrinking matters; without memory it tops out near 18k).
  * `alerts`: the alerts investigated now. Their duty, normalised text, ledger fingerprint and scope select the memory entries
  * (broker GET /v1/memory?match=...); the other sections are the same for every alert.
+ * `fixWords` (roadmap 3.3 Task 5, ambition 1): an entry's computed fix check in fixed words (memory-insight.ts fixHoldWords,
+ * from the wiring's last computation), appended to that entry's own line; absent (eval, tests, older wiring): no figure.
+ * Data like the rest; the section heading and the instructions are unchanged, so the prompt version does not move.
  */
-export async function triageContext(b: BrokerConfig, alerts: ContextAlert[], prev: { key: string; summary: string } | null, get: Getter = brokerGet, max = TRIAGE_CONTEXT_MAX): Promise<string> {
+export async function triageContext(b: BrokerConfig, alerts: ContextAlert[], prev: { key: string; summary: string } | null, get: Getter = brokerGet, max = TRIAGE_CONTEXT_MAX, fixWords?: EntryExtra): Promise<string> {
 	const fps = alerts.map((a) => (typeof a.fp === "string" ? a.fp : "")).filter(Boolean);
 	const matchVerb = memoryMatchVerb(alerts.map((a) => ({ duty: String(a.duty ?? ""), text: normaliseAlert(String(a.text ?? "")), fingerprint: typeof a.fp === "string" ? a.fp : "", ...(typeof a.scope === "string" && a.scope ? { subject: a.scope } : { subject: "host" }) })));
 	const [lock, plans, log, hw, mem] = await Promise.all([read(get, b, "lock"), read(get, b, "plans"), read(get, b, `log?entries=${LOG_ENTRIES}`), read(get, b, "hardware"), read(get, b, matchVerb)]);
@@ -112,7 +115,7 @@ export async function triageContext(b: BrokerConfig, alerts: ContextAlert[], pre
 		section(S_PLANS, plans instanceof Error ? UNAVAILABLE : planLines(plans, finalPlans)),
 		section(S_LOG, log instanceof Error ? UNAVAILABLE : logLines(log, logKeep)),
 		section(S_HW, hw instanceof Error ? UNAVAILABLE : hardwareLines(hw)),
-		section(S_MEM, memory instanceof Error ? UNAVAILABLE : memorySectionLines(memory, memKeep)),
+		section(S_MEM, memory instanceof Error ? UNAVAILABLE : memorySectionLines(memory, memKeep, fixWords)),
 		section(S_PREV, verdict)].join("\n");
 	let text = build(FINAL_PLANS, LOG_ENTRIES, MEMORY_CONTEXT_MAX);
 	// Drop the oldest LOG entries one by one, then whole memory entries (lowest rank first), then the oldest final plans,

@@ -127,7 +127,9 @@ const memSection = (t: string) => { const a = t.indexOf(HEAD), b = t.indexOf("==
 		ins.includes("When you found a clear cause that no CONFIRMED MEMORY entry covers, you may call memory_draft once with the match, cause, fix and the plan ids that fixed it; the owner confirms or dismisses it. A draft changes nothing.")
 		&& ins.includes("You cannot change anything on the host here;") && !ins.includes("You cannot change anything here"));
 	const txt = "SUMMARY: expected\nEVIDENCE: matches memory m12 (the flash)\nCAUSE: contradicts memory m3 because the slot is hot; also Matches Memory M12 again; matches memory m0; matches memory m1234567";
-	check("citedIds: ids after the two fixed phrases only, unique, in order", J(MV.citedIds(txt)) === J(["m12", "m3"]) && J(MV.citations(txt)) === J([{ id: "m12", how: "matches" }, { id: "m3", how: "contradicts" }]), J(MV.citations(txt)));
+	check("citedIds: ids after the two fixed phrases only, unique, in order; a contradiction carries triage's reason up to the clause's end (Task 5)",
+		J(MV.citedIds(txt)) === J(["m12", "m3"]) && J(MV.citations(txt)) === J([{ id: "m12", how: "matches" }, { id: "m3", how: "contradicts", reason: "the slot is hot" }]), J(MV.citations(txt)));
+	check("citations: the reason is stripped by citationsOf (never stored on a report)", J(MV.citationsOf(MV.citations(txt))) === J([{ id: "m12", how: "matches" }, { id: "m3", how: "contradicts" }]));
 	check("citedIds: no phrase, no id (a bare m7 or 'memory m7' is not a citation)", MV.citedIds("m7 and memory m7 and the m7 entry").length === 0 && MV.citedIds(undefined).length === 0);
 }
 
@@ -135,7 +137,12 @@ const memSection = (t: string) => { const a = t.indexOf(HEAD), b = t.indexOf("==
 const realFetch = globalThis.fetch;
 const calls: { url: string; method: string; body: any }[] = [];
 let reply: { status: number; body: unknown } = { status: 200, body: {} };
-(globalThis as any).fetch = async (u: any, init: any = {}) => { calls.push({ url: String(u), method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : undefined }); return new Response(J(reply.body), { status: reply.status }); };
+// Task 5: plan records (GET /v1/plans/<id>, memory_draft's grounding) are answered apart and counted in planCalls: done, finished.
+const planCalls: string[] = [];
+(globalThis as any).fetch = async (u: any, init: any = {}) => {
+	if (/\/v1\/plans\/p-[a-z0-9]+$/.test(String(u))) { planCalls.push(String(u)); return new Response(J({ id: String(u).split("/").pop(), status: "done", job: { finished: "2026-12-12T10:00:00Z" } }), { status: 200 }); }
+	calls.push({ url: String(u), method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : undefined }); return new Response(J(reply.body), { status: reply.status });
+};
 const textOf = (r: any) => String(r?.output?.[0]?.text ?? "");
 try {
 	const ext: any = createSkills({ url: "http://broker.invalid", token: "t" });
@@ -150,7 +157,9 @@ try {
 	check("memory_search: no argument or a bad fingerprint is refused before any broker call", /at least one/.test(threw) && /16 lower-case hex/.test(threw2) && calls.length === 1);
 
 	const conv = (id: unknown) => Promise.resolve(id === 5 ? "incident-hardware-host-3" : id === 1 ? "ops" : undefined);
-	const draft = (createMemoryTools({ url: "http://broker.invalid", token: "t" }, { nameOf: conv }) as any).tools.find((t: any) => t.name === "memory_draft");
+	// Task 5 (grounded drafts): the investigation's alerts, as main.ts keeps them; one carries the draft's fingerprint.
+	const invAlerts = (c: string) => (c === "incident-hardware-host-3" ? [{ duty: "hardware", text: "controller <n> C", fingerprint: FP_A, subject: "host" }] : undefined);
+	const draft = (createMemoryTools({ url: "http://broker.invalid", token: "t" }, { nameOf: conv, alertsOf: invAlerts }) as any).tools.find((t: any) => t.name === "memory_draft");
 	check("memory_draft: its own extension, replay unsafe (a draft POST is not repeated after a crash)", !!draft && draft.replay === "unsafe");
 	const args = { match: { fingerprints: [FP_A], duty: "hardware", pattern: "controller * C" }, title: "Controller hot after a flash", cause: "the controller sensor reads high for an hour", fix: "wait an hour", plans: ["p-abcdef1234"], refs: ["2026-12-10 16:40", "abc1234"] };
 	calls.length = 0; reply = { status: 201, body: { id: "d3" } };
@@ -183,7 +192,7 @@ try {
 	check("draftBody: the shared 'triage' conversation, ops and a near-miss name are refused (only incident-* may draft)",
 		["triage", "ops", "incident-", "xincident-a-1", "incident-A-1"].every((c) => "error" in MV.draftBody(args, c)) && !("submission" in ((MV.draftBody(args, "incident-a-1", 0) as any).body.source)));
 	calls.length = 0; reply = { status: 201, body: { id: "d4" } };
-	const withSub = (createMemoryTools({ url: "http://broker.invalid", token: "t" }, { nameOf: conv, submissionOf: (n: string) => (n === "incident-hardware-host-3" ? 4242 : undefined) }) as any).tools[0];
+	const withSub = (createMemoryTools({ url: "http://broker.invalid", token: "t" }, { nameOf: conv, alertsOf: invAlerts, submissionOf: (n: string) => (n === "incident-hardware-host-3" ? 4242 : undefined) }) as any).tools[0];
 	await withSub.execute(args, { conversationId: 5 });
 	const trg = await (createMemoryTools({ url: "http://broker.invalid", token: "t" }, { nameOf: async () => "triage" }) as any).tools[0].execute(args, { conversationId: 9 });
 	check("memory_draft: sends the open investigation's submission id; the shared triage conversation is refused with no broker call",
@@ -228,7 +237,7 @@ try {
 	const { viewPath } = await import("../src/ui.ts");
 	const uiSrc = (await import("node:fs")).readFileSync(new URL("../src/ui.ts", import.meta.url), "utf8");
 	check("console: /api/view/memory reads the bare GET /v1/memory (no query passes) through consoleMemory",
-		J(viewPath("memory", new URLSearchParams("search=x&match=%5B%5D"))) === J({ path: "memory" }) && /m!?\[1\] === "memory"\) return consoleMemory\(body\)/.test(uiSrc));
+		J(viewPath("memory", new URLSearchParams("search=x&match=%5B%5D"))) === J({ path: "memory" }) && /m!?\[1\] === "memory"\) return consoleMemory\(body, d\.memoryInsight\?\.\(\) \?\? null\)/.test(uiSrc));
 	const L = formatMemoryList(c);
 	check("cli memory list: one line per entry (newest first), then the drafts line with the broker page",
 		L.length === 4 && /^m53  owner {7}2026-12-13  newest <b>x<\/b>$/.test(L[0]) && /^m52 /.test(L[1]) && /^m51 /.test(L[2]) && L[3] === "drafts waiting for the owner: 2 (confirm or dismiss at http://localhost:8471/approve/memory)", J(L));
@@ -247,7 +256,9 @@ try {
 	const item = (t: number, text: string, level: "alert" | "recovered" = "alert") => ({ at: new Date(t).toISOString(), duty: "health", level, text, scope: "lab-a", fp: "f1" });
 	let state = emptyReports();
 	const answers = new Map<string, string[] | null>(), cited = new Map<string, { id: string; how: "matches" | "contradicts" }[]>();
-	const get = async (p: string): Promise<unknown> => (p === "/v1/plans" ? [] : p === "/v1/autopilot" ? { recent: [] } : p === "/v1/guard" ? { findings: [] } : p.startsWith("/v1/availability/outages") ? { outages: [] } : p.startsWith("/v1/metrics") ? { series: [] } : {});
+	// Task 5: the citations are checked against GET /v1/memory: m4 and m2 are current and fit the report's health alert.
+	const mem = { current: [entry({ id: "m4", match: { duty: "health", pattern: "does not answer" } }), entry({ id: "m2", match: { duty: "health", pattern: "lab-a does not*" } })], drafts_open: 0 };
+	const get = async (p: string): Promise<unknown> => (p === "/v1/plans" ? [] : p === "/v1/memory" ? mem : p === "/v1/autopilot" ? { recent: [] } : p === "/v1/guard" ? { findings: [] } : p.startsWith("/v1/availability/outages") ? { outages: [] } : p.startsWith("/v1/metrics") ? { series: [] } : {});
 	const tick = async (items: any[], now: number, status: any) => {
 		state = await reportsTick({ state, mode: "on", items, windows: [], ledger: undefined, status, get, post: async () => ({ written: true, ok: true }), vms: async () => ["lab-a"], since: T0 - 60 * MIN,
 			answers, cited,
@@ -279,7 +290,7 @@ try {
 // ---- main.ts wiring (main.ts cannot be imported: it starts the agent; its source is read instead) --------------------------
 {
 	const src = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
-	check("main.ts: memory_draft is installed with the code-side conversation name and submission lookup", /registry\.install\(createMemoryTools\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, \{ nameOf: nameOfConversation, submissionOf: submissionOfConversation \}\)\)/.test(src));
+	check("main.ts: memory_draft is installed with the code-side conversation name and submission lookup", /registry\.install\(createMemoryTools\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, \{ nameOf: nameOfConversation, submissionOf: submissionOfConversation, alertsOf: \(c\) => investigationAlerts\.get\(c\) \}\)\)/.test(src));
 	check("main.ts: the submission lookup reads the triage state file without rewriting it", /function submissionOfConversation[\s\S]{0,600}JSON\.parse\(readFileSync\(TRIAGE_STATE, "utf8"\)\)/.test(src) && !/function submissionOfConversation[^}]{0,600}triageState\(\)/.test(src));
 	check("main.ts: the triage context gets each batch item's fingerprint and scope", /const ctxAlerts = batch\.map\(\(i\) => \(\{[^\n]*fp: i\.fp[^\n]*scope: i\.scope/.test(src));
 	check("main.ts: MCP agent_memory reads GET /v1/memory; a report's answer's citations go to reports-wire (cited)",

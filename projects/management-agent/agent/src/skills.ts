@@ -13,6 +13,8 @@ import { speedView } from "./speed.ts";
 import { biosFacts, biosMcpView } from "./bios-view.ts";
 // Roadmap 3.3 (incident memory): memory_search (a read tool, here) and memory_draft (a draft for the owner, createMemoryTools).
 import { draftBody, draftRefusal, MEMORY_SECTION, memoryFacts, memoryLine, memorySearchVerb } from "./memory-view.ts";
+// Task 5 (ambition 3): a model draft is checked against its investigation before it is sent.
+import { groundDraft, readPlanFacts, type InsightAlert } from "./memory-insight.ts";
 import type { Scheduler } from "./scheduler.ts";
 import type { OwnerOf } from "./writes.ts";
 
@@ -449,12 +451,15 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
  * replay "unsafe": a draft POST is not idempotent, so after a crash mid-call the harness does not send it again.
  * Broker refusals become fixed short texts (memory-view.ts draftRefusal): 409 limits, 503 writes off.
  */
-export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversationId: unknown) => Promise<string | undefined>; submissionOf?: (conversation: string) => number | undefined } = {}) {
+export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversationId: unknown) => Promise<string | undefined>; submissionOf?: (conversation: string) => number | undefined;
+	/** Task 5 (ambition 3, grounded drafts): the alerts of the investigation open in this conversation (main.ts keeps them from
+	 *  the batch it submitted, in memory), or undefined when not known. Absent: every draft is refused (it cannot be checked). */
+	alertsOf?: (conversation: string) => readonly InsightAlert[] | undefined } = {}) {
 	const reply = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: scrubShapes(t) }], ...(isError ? { isError: true } : {}) });
 	const tools = [
 		defineTool({
 			name: "memory_draft", replay: "unsafe",
-			description: "After an investigation that found a clear cause, file a DRAFT memory entry for the owner: the alert's signature, its cause and what fixed it. The owner confirms or dismisses it later with Touch ID; until then it is not memory and nothing changes. match: fingerprints (ledger fingerprints, 16 hex) and/or duty with pattern (a short wording of the alert; * allowed), optional subject (a VM name or host). title: one line, at most 100 characters. cause and fix: at most 1,000 characters each, facts from THIS investigation only. plans: plan ids that carried the fix out (optional). refs: up to 10 short references, each a LOG date-time (YYYY-MM-DD HH:MM), a commit hash, a plan id or an entry id (m<n>); no URLs. Only the automatic investigation can draft; at most one open draft per fingerprint.",
+			description: "After an investigation that found a clear cause, file a DRAFT memory entry for the owner: the alert's signature, its cause and what fixed it. The owner confirms or dismisses it later with Touch ID; until then it is not memory and nothing changes. match: fingerprints (ledger fingerprints, 16 hex) and/or duty with pattern (a short wording of the alert; * allowed), optional subject (a VM name or host). title: one line, at most 100 characters. cause and fix: at most 1,000 characters each, facts from THIS investigation only. plans: plan ids that carried the fix out (optional). refs: up to 10 short references, each a LOG date-time (YYYY-MM-DD HH:MM), a commit hash, a plan id or an entry id (m<n>); no URLs. Only the automatic investigation can draft; at most one open draft per fingerprint. A draft is refused unless every plan id exists and has finished and the match fits at least one alert of this investigation.",
 			parameters: obj({
 				match: obj({ fingerprints: opt(arr(str({ description: "a ledger fingerprint: 16 lower-case hex characters" }))), duty: opt(str({ description: "a duty name" })), pattern: opt(str({ description: "a short wording of the alert (case-insensitive; * matches anything)" })), subject: opt(str({ description: "a VM name or host" })) }),
 				title: str({ description: "one line, at most 100 characters" }), cause: str({ description: "at most 1,000 characters" }), fix: str({ description: "at most 1,000 characters" }),
@@ -467,6 +472,14 @@ export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversat
 				try { sub = conv && opts.submissionOf ? opts.submissionOf(conv) : undefined; } catch { sub = undefined; }
 				const b = draftBody(a ?? {}, conv, sub);
 				if ("error" in b) return reply(`not drafted: ${b.error}`, true);
+				// Task 5, ambition 3: grounded drafts only. Every plan id must exist at the broker and be final, and the match must
+				// fit at least one alert of THIS investigation (memory-insight.ts groundDraft); an investigation whose alerts code
+				// does not know is refused (fail closed). The reason is fixed words from code (a plan id at most).
+				let alerts: readonly InsightAlert[] | undefined;
+				try { alerts = conv && opts.alertsOf ? opts.alertsOf(conv) : undefined; } catch { alerts = undefined; }
+				const plans = alerts && b.body.plans.length ? await readPlanFacts(b.body.plans, (v) => brokerGet(cfg, v, api?.signal)) : new Map();
+				const g = groundDraft(b.body, alerts ? { alerts, plans } : undefined);
+				if (!g.ok) return reply(`not drafted: ${g.why}; nothing was stored`, true);
 				try {
 					const r: any = await brokerPost(cfg, "memory/drafts", b.body, api?.signal);
 					const id = typeof r?.id === "string" && /^d[1-9]\d{0,5}$/.test(r.id) ? r.id : typeof r?.id === "number" && Number.isSafeInteger(r.id) ? `d${r.id}` : "(no id given)";

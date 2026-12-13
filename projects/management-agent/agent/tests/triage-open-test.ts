@@ -232,7 +232,7 @@ check("the late line is one plain line", !LATE_LINE.includes("\n") && /^LATE REP
 	check("main.ts: the report names its conversation (M6) and a late one starts with LATE_LINE",
 		/Conversation: \$\{conv\}/.test(src) && /opts\.late \? `\$\{LATE_LINE\}\\n\$\{body\}`/.test(src));
 	// Roadmap 3.3: the context gets the batch with its fingerprints and scopes (ctxAlerts) for the memory match.
-	check("main.ts: the context reads time out after 15 s (M7)", /timeoutMs: 15_000 \}, ctxAlerts, prev\)/.test(seam));
+	check("main.ts: the context reads time out after 15 s (M7)", /timeoutMs: 15_000 \}, ctxAlerts, prev(?:\)|, brokerGet, TRIAGE_CONTEXT_MAX, fixWords\))/.test(seam)); // roadmap 3.3 Task 5 adds the fix-check words
 }
 
 if (fails) { console.log(`${fails} FAILED`); process.exit(1); }

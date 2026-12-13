@@ -32,6 +32,8 @@ import { basicLineProblem, DUTIES_DISTINCT, DUTIES_ORDINARY, DUTY_WORDS, dutyMat
 import { SKIP_TEXT, type RestoresFacts } from "./restores-view.ts";
 // Roadmap 3.2: the audit trail's digest facts (pure; imports nothing from broker/).
 import { approvalFailureWords, INTACT_WORDS, type AuditDigest } from "./audit-view.ts";
+// Roadmap 3.3 Task 5: the incident memory's digest facts (a type only: digest.ts stays free of the memory modules at run time).
+import type { MemoryDigest } from "./memory-insight.ts";
 
 // ------------------------------------------------------------------------------------------------ types
 
@@ -121,6 +123,10 @@ export type DigestSources = {
 	 *  the records appended in the window (`at_least`: a floor) and the broker's verify result. Absent (older wiring, pure tests)
 	 *  gives no section; unreadable gives ONE line in the audit section. */
 	audit?: Src<AuditDigest>;
+	/** Roadmap 3.3 Task 5 (ambition 5): the incident memory's period, from memory-insight.ts memoryDigestFacts (digest-wire.ts):
+	 *  entry ids and counts only (never title, cause, fix or reason text). Absent (older wiring, pure tests) gives no section;
+	 *  unreadable gives ONE line in the memory section. */
+	memory?: Src<MemoryDigest>;
 };
 /** Roadmap 2.2: a host_bios plan's setting and value (bios-view.ts word shape). */
 export type BiosTarget = { setting: string; value: string };
@@ -137,7 +143,9 @@ export type Digest = {
 		/** Task 6b (ambitions 1-5), after coming_up in this order; trends in the weekly digest only. */
 		unusual?: Section; runway?: Section; handled?: Section; trends?: Section; decisions?: Section;
 		/** Roadmap 3.2: the audit trail's anchor (head seq and 16 hex) and the period's record count; absent without the source. */
-		audit?: Section };
+		audit?: Section;
+		/** Roadmap 3.3 Task 5: the incident memory (ids and counts only); absent without the source. */
+		memory?: Section };
 	spoken: string;
 	summary: { lines: string[]; dropped: { count: number; reasons: string[] } } | null;
 	/** Ambition 7 (kind since only): the session's "start here" list, code-built (digest-extra.ts startHere). */
@@ -523,7 +531,8 @@ export function buildDigest(kind: DigestKind, from: number, to: number, src: Dig
 		headline: { incidents_opened: inc.opened, incidents_closed: inc.closed, serious: inc.serious, approvals_waiting: w.approvals, due_soon: up.due },
 		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section,
 			unusual: unusual.section, runway: runwaySection(s.capacity, s.restores), handled: handledSection(handledWithoutYou(s, from, to)), ...(trends ? { trends: trends.section } : {}),
-			decisions: decisionsSection(s.decisions, to), ...(s.audit !== undefined ? { audit: auditSection(s.audit) } : {}) },
+			decisions: decisionsSection(s.decisions, to), ...(s.audit !== undefined ? { audit: auditSection(s.audit) } : {}),
+			...(s.memory !== undefined ? { memory: memorySection(s.memory) } : {}) },
 		spoken: spokenOf(kind, inc, w, g, bk, cap),
 		summary: null,
 		...(unusual.list.length ? { unusual_list: unusual.list } : {}),
@@ -560,6 +569,36 @@ function auditSection(a: unknown): Section {
 	}
 	// F3: a retired passkey file the broker could not read (approvals by removed passkeys then cannot be checked).
 	if (v && v.retired_error) lines.push(`The retired passkey file could not be read: ${clean(v.retired_error, 200)}.`);
+	return { lines };
+}
+
+/** Entry ids as the memory section lists them: only the m<n> shape, at most LIST_MAX, then a count of the rest. */
+function memIds(xs: unknown): string {
+	const l = (Array.isArray(xs) ? xs : []).filter((x): x is string => str(x) && /^m[1-9]\d{0,5}$/.test(x));
+	return l.length > LIST_MAX ? `${l.slice(0, LIST_MAX).join(", ")} and ${l.length - LIST_MAX} more` : l.join(", ");
+}
+const memCount = (xs: unknown, what: string, many = what): string => {
+	const n = Array.isArray(xs) ? xs.length : 0;
+	return `${n} ${n === 1 ? what : many}${n ? ` (${memIds(xs)})` : ""}`;
+};
+/**
+ * Roadmap 3.3 Task 5 (ambition 5): the incident memory in the digest: entries added and retracted in the period, the ones
+ * incident reports cited and contradicted (checked citations), how many entries the context gave but the answers did not
+ * cite, how many citations the check removed, drafts waiting now, and the computed lists (fixes that may not hold, possibly
+ * obsolete). Entry ids and counts in fixed words only: no title, cause, fix or triage reason ever reaches a line (the lines
+ * pass whole to MCP). Not one of the model's facts (SECTION_KEYS), as the audit section.
+ */
+function memorySection(m: unknown): Section {
+	const bad = problem(m, "object");
+	if (bad) return { lines: [unreadableLine("the incident memory", bad)] };
+	const x = m as MemoryDigest;
+	const lines = [
+		`Memory: ${memCount(x.added, "added")}; ${Array.isArray(x.retracted) ? memCount(x.retracted, "retracted") : "retracted unknown"}.`,
+		`Cited by incident reports: ${memCount(x.cited, "matched")}, ${memCount(x.contradicted, "contradicted")}; ${isNum(x.uncited) ? x.uncited : 0} given in context but not cited; ${isNum(x.removed) ? x.removed : 0} citations removed by the check.`,
+		`Drafts waiting for your Touch ID: ${isNum(x.drafts_open) ? x.drafts_open : "unknown"}.`,
+	];
+	if (Array.isArray(x.may_not_hold) && x.may_not_hold.length) lines.push(`Fixes that may not hold (computed from the kept reports): ${memCount(x.may_not_hold, "entry", "entries")}.`);
+	if (Array.isArray(x.obsolete) && x.obsolete.length) lines.push(`Possibly obsolete (no match in the kept history for 180 days; never retracted by itself): ${memCount(x.obsolete, "entry", "entries")}.`);
 	return { lines };
 }
 
