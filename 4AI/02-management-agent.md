@@ -514,9 +514,11 @@ console ceremony first; go straight to the broker-served page.
   time. A headless browser with a virtual authenticator drives the real pages against a scratch server, never the
   live one. Agent tests: no approve path in the console, MCP or CLI. Live: the owner's first Touch ID on the new page,
   before the second deploy removed the console path. [All passed on 2026-12-13 (deploys at 18:16 and 18:55, a
-  follow-up with the run-time re-check at 20:12). Open: a plan file written by hand that claims the autopilot's
-  key prefix, the restore rotation or a sandbox owner still passes the run-time check, because those conditions
-  come from the file itself; broker-made ids or an HMAC would close it.]
+  follow-up with the run-time re-check at 20:12). Then open: a plan file written by hand that claims the autopilot's
+  key prefix, the restore rotation or a sandbox owner passed the run-time check, because those conditions came from
+  the file itself. Follow-up 2 (committed 2026-12-13 20:37, not yet deployed when this was written) seals every
+  policy approval with an HMAC keyed from the audit key (`broker/policyseal.ts`, HKDF info `vmh000 policy seal v1`);
+  `execute()` refuses a policy approval whose seal does not verify over the file as it stands.]
 
 ### Phase 6: MCP endpoint for the coding assistant
 
@@ -1036,9 +1038,10 @@ Each rule is general; the reference instance follows it.
   tampering detectable (hash links, broker signatures, log anchors), not impossible; someone holding the broker's
   audit key could rewrite the chain, which the passkey proof check then reports as proof-failed. A dedicated OS user
   and secret store for the broker would close more of this; the reference has not done it.
-- The run-time approval re-check does not cover policy plans whose condition comes from the plan file itself: a
-  hand-written plan file claiming the autopilot's key prefix, the restore rotation or a sandbox owner still passes.
-  Broker-made plan ids or an HMAC would close it (open in the reference).
+- Policy plans whose condition comes from the plan file itself (the autopilot's key prefix, the restore rotation, a
+  sandbox owner) need a broker seal: an HMAC over the decision's fields, keyed from the audit key, checked by
+  `execute()`. Without it a hand-written plan file passes the run-time re-check. In the reference the seal is follow-up
+  2 (`broker/policyseal.ts`); whoever holds the audit key can still seal anything.
 - Containers that can reach the workstation's loopback can fetch the broker's approval page and its JSON. That is
   acceptable only because approving needs a user-verified assertion from the owner's authenticator at the broker's
   origin; nothing on those routes may change state without one, except denying a pending plan.

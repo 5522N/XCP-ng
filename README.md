@@ -371,8 +371,9 @@ As of 13 December 2026:
   - any hardware action in act mode;
   - the autopilot's retry of a failed monthly patch (no VM has failed a real run yet);
   - the guard counting a running restore test as busy.
-- Known gap: a plan file written by hand on the Mac that claims the autopilot's key, the restore rotation or a sandbox
-  owner still passes the broker's run-time approval check; closing it needs broker-made plan ids or an HMAC.
+- Gap being closed: a plan file written by hand on the Mac that claims the autopilot's key, the restore rotation or a
+  sandbox owner passed the broker's run-time approval check. A broker seal on every policy approval (an HMAC derived
+  from the audit key) closes it; it is on master since 13 December but was not yet deployed when this was written.
 
 ---
 
