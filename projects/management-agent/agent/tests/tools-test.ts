@@ -1641,6 +1641,71 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		&& /!\(d\.claimWake\?\.\(id\) \?\? true\) \? "already signalled by the approval watch"\s*: await harness\.signal\(/.test(uiW) && /d\.releaseWake\?\.\(id\)/.test(uiW));
 }
 
+// Task 5, coordinator's ruling (fast start path): a plan with no waiting tool (console STOP/RELEASE, sbx, MCP) that the watcher
+// saw pending is started on the watcher's next tick once approved, through the SAME start code as the minute loop
+// (ui.ts startHarnessPlan), under one shared once-only claim (approval-watch.ts createOnce): the minute loop then does not
+// start it again. A start that fails releases the claim and the next tick retries; a failed read starts nothing.
+{
+	const { createApprovalWatch, createOnce } = await import("../src/approval-watch.ts");
+	const { startHarnessPlan, startApprovedHarnessPlans, runsAfterApproval } = await import("../src/ui.ts");
+	const B = { url: "http://broker.invalid", token: "t" };
+	const once = createOnce();
+	let tf = 5_000_000, readFails = false, execFail = false;
+	const stop = (id: string, status: string) => ({ id, status, key: `console-contain-${id}`, summary: "STOP lab-1", expires: new Date(tf + 3600_000).toISOString() });
+	let listF: any[] = [stop("p-consolestop1", "pending")];
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "GET" && u.includes("/v1/plans?status=approved") ? { status: 200, body: listF.filter((p) => p.status === "approved") }
+		: m === "POST" && u.endsWith("/execute") ? (execFail ? { status: 500, body: { error: "broker busy" } } : { status: 200, body: { status: "executing" } }) : { status: 404, body: {} });
+	const execs = (id: string) => brokerCalls.filter((c) => c.url.endsWith(`/plans/${id}/execute`)).length;
+	const flog: string[] = [];
+	const wf = createApprovalWatch({ plans: async () => { if (readFails) throw new Error("broker down"); return listF; }, wake: async () => ({}), now: () => tf, log: (l) => flog.push(l),
+		startable: runsAfterApproval, start: (p: any) => startHarnessPlan(B, p, (m) => flog.push(m), once) });
+	await wf.tick();
+	check("fast start: a pending console STOP plan is tracked by the watcher (so it reads every few seconds), nothing started yet",
+		wf.starting() === 1 && execs("p-consolestop1") === 0, `${wf.starting()} ${execs("p-consolestop1")}`);
+	listF = [stop("p-consolestop1", "approved")];
+	readFails = true; tf += 5_000;
+	check("fast start: a watcher read that fails starts nothing", (await wf.tick()) === 0 && execs("p-consolestop1") === 0);
+	readFails = false; tf += 5_000; await wf.tick();
+	check("fast start: the approved console STOP plan is started on the watcher's next tick (one execute)", execs("p-consolestop1") === 1 && wf.starting() === 0, `${execs("p-consolestop1")} ${flog.join(" | ")}`);
+	const mr = await startApprovedHarnessPlans(B, () => {}, once); // its list still shows the plan approved (a stale read)
+	tf += 5_000; await wf.tick();
+	check("fast start: the minute loop then does not start it again (shared once-only claim), nor does the next watcher tick",
+		execs("p-consolestop1") === 1 && mr.started === 0, JSON.stringify(mr));
+	// A start that fails: the claim is released and the next tick retries (and then starts it, once). (A new pending plan is
+	// found at the next idle scan, once a minute, unless the console route tracked it: checked below.)
+	const { IDLE_SCAN_MS: IDLE_F } = await import("../src/approval-watch.ts");
+	listF = [stop("p-consolestop2", "pending")]; tf += IDLE_F; await wf.tick();
+	listF = [stop("p-consolestop2", "approved")]; execFail = true; tf += 5_000; await wf.tick();
+	check("fast start: a start that fails releases the claim (the plan stays tracked for a retry)", execs("p-consolestop2") === 1 && wf.starting() === 1 && once.claim("p-consolestop2") === true && (once.release("p-consolestop2"), true),
+		`${execs("p-consolestop2")} ${wf.starting()}`);
+	execFail = false; tf += 5_000; await wf.tick();
+	const mr2 = await startApprovedHarnessPlans(B, () => {}, once);
+	check("fast start: the next tick retries and starts it; the minute loop does not start it a second time",
+		execs("p-consolestop2") === 2 && wf.starting() === 0 && mr2.started === 0, `${execs("p-consolestop2")} ${wf.starting()} ${JSON.stringify(mr2)}`);
+	// The minute loop stays the fallback: a plan approved while the watcher never saw it pending (an agent restart).
+	listF = [stop("p-consolestop3", "approved")]; tf += IDLE_F; await wf.tick();
+	const mr3 = await startApprovedHarnessPlans(B, () => {}, once);
+	check("fast start: a plan the watcher never saw pending is left to the minute loop, which starts it once",
+		execs("p-consolestop3") === 1 && mr3.started === 1, `${execs("p-consolestop3")} ${JSON.stringify(mr3)}`);
+	// An agent plan is never started by either (its tool runs it), and a quiet-hours hold is the broker's.
+	listF = [{ ...stop("p-consolestop4", "pending"), key: "agent-task-90" }, stop("p-consolestop5", "pending")]; tf += IDLE_F; await wf.tick();
+	listF = [{ ...stop("p-consolestop4", "approved"), key: "agent-task-90" }, { ...stop("p-consolestop5", "approved"), held_until: "2027-01-15T09:00:00.000Z" }]; tf += 5_000; await wf.tick();
+	check("fast start: never an agent plan (its tool runs it), never a plan the broker holds for quiet hours", execs("p-consolestop4") === 0 && execs("p-consolestop5") === 0 && wf.starting() === 0);
+	// The console's STOP route tracks its new plan at once (track): approved before any idle scan, it still starts on the
+	// next tick (a few seconds), not after the minute loop.
+	listF = []; tf += IDLE_F; await wf.tick();
+	wf.track("p-consolestop6");
+	listF = [stop("p-consolestop6", "approved")]; tf += 5_000; await wf.tick();
+	check("fast start: a console plan the STOP route tracked starts on the next tick even though no idle scan saw it pending", execs("p-consolestop6") === 1, String(execs("p-consolestop6")));
+	const { readFileSync: rfF } = await import("node:fs");
+	const mainF = rfF(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("fast start: main.ts gives the watcher the minute loop's own start code and ONE shared claim, which the minute loop uses too",
+		/startable: runsAfterApproval/.test(mainF) && /start: \(p\) => startHarnessPlan\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, p, [^\n]*startOnce\)/.test(mainF)
+		&& /startApprovedHarnessPlans\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, [^\n]*startOnce\)/.test(mainF)
+		&& /trackStart: \(id\) => approvalWatch\.track\(id\)/.test(mainF) && /d\.trackStart\?\.\(String\(plan\.id\)\)/.test(rfF(new URL("../src/ui.ts", import.meta.url), "utf8")));
+}
+
 // Roadmap 3.2 stage 2 (Task 5): the console's approve path is gone. No script in agent/web runs a WebAuthn ceremony, the
 // console's routes relay no approve, approve-options or passkey ceremony, and no model-facing text (the agent's instructions,
 // tool descriptions, MCP texts, CLI help) tells the owner to approve in the web console any more (controller note 4).

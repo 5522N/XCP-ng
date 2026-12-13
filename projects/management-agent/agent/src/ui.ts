@@ -258,6 +258,8 @@ type Deps = {
 	/** Task 5 (controller note 7): called when this relay's signal THREW after it claimed the plan, so the watcher's next scan
 	 *  signals it instead (approval-watch.ts release). Absent: nothing is released. */
 	releaseWake?: (planId: string) => void;
+	/** Task 5 (fast start path): a console STOP/RELEASE plan just proposed and pending: approval-watch.ts track(). */
+	trackStart?: (planId: string) => void;
 	conversationByName: (name: string, create: boolean) => Promise<any>;
 	simplify: (e: any) => any; textOf: (c: any) => string;
 	/** Task 4b: the Incidents block for /api/watch (incidents-wire.ts incidentsView: counts, duties, VM names from scope;
@@ -470,8 +472,8 @@ export function createUi(d: Deps) {
 		}
 		// ---- the owner's emergency STOP and RELEASE (PHASE8.md 8c). The plan acts for the administrator "ops": a
 		// sandbox is paused at once (policy); any other VM, and every release, waits for the owner's Touch ID on the broker's
-		// approval page (the card links to it). No agent tool waits for it: the agent's minute loop (startApprovedHarnessPlans)
-		// starts it once approved.
+		// approval page (the card links to it). No agent tool waits for it: approval-watch.ts starts it within a few seconds of
+		// the approval (startHarnessPlan), with the minute loop (startApprovedHarnessPlans) as the fallback.
 		if (req.method === "POST" && (m = p.match(/^\/api\/vms\/([^/]{1,200})\/(contain|release)$/))) {
 			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 8_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
 			let name: string;
@@ -482,6 +484,9 @@ export function createUi(d: Deps) {
 					args: { name, reason: reason || (m[2] === "release" ? "released by the owner in the console" : ""), ...(m[2] === "contain" && body.mode === "shutdown" ? { mode: "shutdown" } : {}) },
 					as_owner: "ops", key: `console-${m[2]}-${Date.now()}` });
 				const done: any = plan.status === "approved" ? await brokerPost(d.broker, `plans/${plan.id}/execute`, {}) : plan;
+				// Fast start path (Task 5): tell the watcher at once, so it reads every few seconds and starts the plan the moment
+				// the owner approves it on the broker page (it would otherwise first see it at its next idle scan, up to a minute).
+				if (plan.status === "pending") d.trackStart?.(String(plan.id));
 				d.log(`ui: console ${m[2]} ${name}: plan ${plan.id} ${done.status}`);
 				json(res, 200, { plan: done });
 			} catch (e: any) { json(res, [400, 403, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
@@ -728,26 +733,50 @@ export function createUi(d: Deps) {
 	return { handle, handleAuthed, hasSession, csrfOk };
 }
 
-/** Phase 11: plans with no agent tool waiting for them, which the agent's minute loop (startApprovedHarnessPlans) starts once
- *  the owner approves them (since roadmap 3.2 stage 2 always on the broker's page): the console's own (console-…), and those
- *  a harness made through `sbx` (sbx:…) or MCP (mcp:…). */
+/** Phase 11: plans with no agent tool waiting for them, which the agent starts once the owner approves them (since roadmap
+ *  3.2 stage 2 always on the broker's page): the console's own (console-…), and those a harness made through `sbx` (sbx:…)
+ *  or MCP (mcp:…). approval-watch.ts starts one within a few seconds of its approval; startApprovedHarnessPlans (every
+ *  minute) is the fallback. Both go through startHarnessPlan. */
 export function runsAfterApproval(key: unknown): boolean {
 	return typeof key === "string" && /^(console-|sbx:|mcp:)/.test(key);
 }
 
+/** A once-only claim on starting a plan (approval-watch.ts createOnce): true for the first caller, false after; release()
+ *  gives it back after a failed start. */
+export type StartOnce = { claim: (id: string) => boolean; release: (id: string) => void };
+
+/** The ONE start code for an approved plan with no waiting tool (Task 5, fast start path): used by the minute loop below and
+ *  by approval-watch.ts the moment it sees such a plan approved. Skipped (no call): any other status, an agent's own plan
+ *  (its tool runs it), a malformed id, a plan the broker holds for quiet hours (the broker starts it at 09:00 itself), or a
+ *  plan whose start the other path has already claimed (`once`: exactly one start). The claim is taken BEFORE the execute and
+ *  kept once it succeeds; a failed start (a held lock 423, a broker error) releases it, so a later round retries.
+ *  @returns "started", "waiting" (the start failed: try again later) or "skipped". Never throws. */
+export async function startHarnessPlan(broker: BrokerConfig, p: any, log: (m: string) => void, once?: StartOnce): Promise<"started" | "waiting" | "skipped"> {
+	const id = String(p?.id ?? "");
+	if (p?.status !== "approved" || !runsAfterApproval(p.key) || !/^p-[a-z0-9]{6,40}$/.test(id)) return "skipped";
+	// Quiet hours: a plan the broker holds until 09:00 is the broker's to start (it does so itself); executing it every
+	// minute all night would only collect 423s.
+	if (typeof p.held_until === "string") return "skipped";
+	if (once && !once.claim(id)) return "skipped";
+	try { await brokerPost(broker, `plans/${id}/execute`, {}); log(`approved plan ${id} started`); return "started"; }
+	catch (e: any) {
+		once?.release(id);
+		if (e?.status !== 423) log(`approved plan ${id} not started: ${String(e?.message ?? e).slice(0, 160)}`);
+		return "waiting";
+	}
+}
+
 /** Phase 11: start every APPROVED plan that has no tool waiting for it (runsAfterApproval: console, sbx, MCP), e.g. one
- *  the owner approved while the operation lock was held. Called every minute by main.ts. A held lock (423) waits for the
- *  next round; any other refusal is logged. Never touches the agent's own plans (their tools run them). */
-export async function startApprovedHarnessPlans(broker: BrokerConfig, log: (m: string) => void): Promise<{ started: number; waiting: number }> {
+ *  the owner approved while the operation lock was held, or while the agent was down. Called every minute by main.ts: the
+ *  FALLBACK since Task 5 (approval-watch.ts starts such a plan within seconds when it saw it pending). A held lock (423)
+ *  waits for the next round; any other refusal is logged. Never touches the agent's own plans (their tools run them).
+ *  `once` is the claim it shares with the watcher, so a plan is started exactly once. */
+export async function startApprovedHarnessPlans(broker: BrokerConfig, log: (m: string) => void, once?: StartOnce): Promise<{ started: number; waiting: number }> {
 	const list: any = await brokerGet(broker, "plans?status=approved");
 	let started = 0, waiting = 0;
 	for (const p of Array.isArray(list) ? list : []) {
-		if (p?.status !== "approved" || !runsAfterApproval(p.key) || !/^p-[a-z0-9]{6,40}$/.test(String(p.id))) continue;
-		// Quiet hours: a plan the broker holds until 09:00 is the broker's to start (it does so itself); executing it every
-		// minute all night would only collect 423s.
-		if (typeof p.held_until === "string") continue;
-		try { await brokerPost(broker, `plans/${p.id}/execute`, {}); started++; log(`approved plan ${p.id} started`); }
-		catch (e: any) { waiting++; if (e?.status !== 423) log(`approved plan ${p.id} not started: ${String(e?.message ?? e).slice(0, 160)}`); }
+		const r = await startHarnessPlan(broker, p, log, once);
+		if (r === "started") started++; else if (r === "waiting") waiting++;
 	}
 	return { started, waiting };
 }

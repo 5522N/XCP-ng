@@ -84,9 +84,9 @@ function planCard(p) {
 		brokerLink,
 		h("div", { class: "row" },
 			h("button", { class: "btn", onclick: () => deny(p, card) }, "deny"),
-			// A console plan (STOP, RELEASE) has no tool waiting: the agent's minute loop starts it once approved, so within
-			// about a minute of the owner's Touch ID on the broker page.
-			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), String(p.key).startsWith("console-") ? " · from the console: it starts within about a minute of your approval" : " · the agent's conversation waits until you decide")),
+			// A console plan (STOP, RELEASE) has no tool waiting: approval-watch.ts starts it within a few seconds of the owner's
+			// Touch ID on the broker page (the agent's minute loop is the fallback).
+			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), String(p.key).startsWith("console-") ? " · from the console: it starts within a few seconds of your approval in the broker window" : " · the agent's conversation waits until you decide")),
 		h("div", { class: "outcome", role: "status" }));
 	return card;
 }

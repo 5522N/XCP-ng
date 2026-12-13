@@ -166,9 +166,12 @@ Since stage 2 the broker's own page is the ONLY place a plan is approved or a pa
   variable to the broker LaunchAgent's environment, restarts the broker, registers on `/approve/passkeys` with Touch ID, then
   REMOVES it and restarts again. No agent sets it. A further passkey never needs the switch: it needs a Touch ID signature
   from a registered passkey. Every registration writes a LOG.md line and sends a push with fixed text.
-- A plan with no agent tool waiting for it (the console's STOP and RELEASE, `sbx` and MCP plans) is started by the agent's
-  minute loop once approved, so up to about a minute after the owner's Touch ID on the page; an agent plan's parked call is
-  woken by `agent/src/approval-watch.ts` (every 5 s while one waits).
+- A plan with no agent tool waiting for it (the console's STOP and RELEASE, `sbx` and MCP plans) is started within a few
+  seconds of the owner's Touch ID on the page: `agent/src/approval-watch.ts` reads the plans every 5 s while such a plan (or
+  an agent plan) waits, and starts it through the minute loop's own start code (`ui.ts startHarnessPlan`) under one
+  once-only claim shared with that loop. The minute loop (`startApprovedHarnessPlans`) stays the fallback (an agent restart,
+  a plan the watcher never saw pending, a start that failed five times). An agent plan's parked call is woken by the same
+  watcher.
 
 ## Restore proofs (roadmap 2.7)
 

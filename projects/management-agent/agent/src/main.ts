@@ -43,14 +43,14 @@ import { checkOpen, LATE_LINE, laneField, mergeOnDisk, nextBatch, parseOpen, sta
 import { compactionLine, resolveCompaction } from "./compaction.ts";
 import { Approval, createWrites, DECISION_KEY } from "./writes.ts";
 // Roadmap 3.2: wakes parked tool calls whose plan the owner decided on the broker's own page (no console relay then).
-import { createApprovalWatch, POLL_MS as APPROVAL_POLL_MS } from "./approval-watch.ts";
+import { createApprovalWatch, createOnce, POLL_MS as APPROVAL_POLL_MS } from "./approval-watch.ts";
 import { createDuties, Feed, notifyBody } from "./duties.ts";
 import { Ledger, recurringForMcp, recurringSection, triageTakes } from "./ledger.ts";
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson, scrubShapes } from "./scrub.ts";
-import { createUi, startApprovedHarnessPlans } from "./ui.ts";
+import { createUi, runsAfterApproval, startApprovedHarnessPlans, startHarnessPlan } from "./ui.ts";
 import { speedView } from "./speed.ts";
 import { createConversationClassifier, createScheduler, runBackground, setSharedScheduler } from "./scheduler.ts";
 import { createDigests, digestLine, digestMode, ollamaDigestModel } from "./digest-wire.ts";
@@ -480,11 +480,15 @@ const digests = createDigests({
 // there), so this watcher wakes its parked call with the same signal (every 5 s while an agent plan waits, once a minute
 // otherwise; read only towards the broker). The console's deny relay claims a plan before signalling and releases the claim
 // when its signal throws (Task 5), so exactly one path signals and a failed one is retried by the watcher.
+// Task 5 (fast start path): it also starts a console STOP/RELEASE, sbx or MCP plan the moment it sees it approved, through
+// the minute loop's own start code and ONE once-only claim shared with that loop (startOnce), so a plan starts exactly once.
+const startOnce = createOnce();
 const approvalWatch = createApprovalWatch({ plans: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "plans"),
-	wake: (task, outcome) => harness.signal(task, Approval, DECISION_KEY, { outcome }, context), log });
+	wake: (task, outcome) => harness.signal(task, Approval, DECISION_KEY, { outcome }, context), log,
+	startable: runsAfterApproval, start: (p) => startHarnessPlan({ url: BROKER_URL, token: BROKER_TOKEN }, p, (m) => log(`harness plans: ${m}`), startOnce) });
 setInterval(() => { approvalWatch.tick().catch(() => {}); }, APPROVAL_POLL_MS).unref();
 const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow(), digests,
-	claimWake: (id) => approvalWatch.claim(id), releaseWake: (id) => approvalWatch.release(id) });
+	claimWake: (id) => approvalWatch.claim(id), releaseWake: (id) => approvalWatch.release(id), trackStart: (id) => approvalWatch.track(id) });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {
@@ -1103,7 +1107,7 @@ function reportAnswer(reportId: string, subId: unknown, r: any) {
 
 setInterval(() => { triageTick().catch(() => {}); }, 60_000).unref();
 // Phase 11: approved plans with no waiting tool (console, sbx, MCP) that could not start at approval time (operation lock).
-setInterval(() => { startApprovedHarnessPlans({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(`harness plans: ${m}`)).catch(() => {}); }, 60_000).unref();
+setInterval(() => { startApprovedHarnessPlans({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(`harness plans: ${m}`), startOnce).catch(() => {}); }, 60_000).unref();
 
 // F02: a request listener must never let a rejection escape. node:http does not observe the promise an async listener
 // returns, so a throw outside the try below (once: `new URL()` of the raw request target, which rejects "GET //" and

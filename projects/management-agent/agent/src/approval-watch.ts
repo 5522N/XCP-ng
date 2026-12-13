@@ -15,6 +15,12 @@
 // not_found…) is logged as given. A signal that THROWS (Task 5, controller note 7) releases the claim (release(id)), so the
 // next scan tries again instead of the plan being lost; after MAX_TRIES failed tries a plan is left to its own expiry.
 //
+// Fast start path (Task 5, coordinator's ruling): a plan with NO waiting tool (the console's STOP and RELEASE, sbx and MCP
+// plans: `startable`) that it saw pending is started the moment it sees it approved, through the minute loop's own start code
+// (`start`, main.ts: ui.ts startHarnessPlan), which takes the once-only claim (createOnce) the minute loop shares: exactly one
+// start. A failed start (the claim is released there) is retried on the next ticks, at most MAX_TRIES times, then left to the
+// minute loop, which also starts plans the watcher never saw pending (an agent restart). A failed read starts nothing.
+//
 // Pure apart from its injected dependencies (no timers of its own: main.ts calls tick() every POLL_MS); importing it starts
 // nothing. Read only towards the broker: it never approves, denies or executes anything.
 import { taskIdOfKey } from "./writes.ts";
@@ -39,13 +45,30 @@ export type WatchDeps = {
 	wake: (taskId: number, outcome: "approved" | "denied") => Promise<unknown>;
 	log?: (line: string) => void;
 	now?: () => number;
+	/** Fast start path: is this plan key one with no waiting tool (ui.ts runsAfterApproval)? */
+	startable?: (key: unknown) => boolean;
+	/** Fast start path: start an approved plan (ui.ts startHarnessPlan with the shared claim): "started", "waiting" (failed,
+	 *  try again) or "skipped". Without it (or `startable`) the watcher starts nothing. */
+	start?: (plan: any) => Promise<"started" | "waiting" | "skipped">;
 };
+
+/** A once-only claim set shared by the two paths that start plans with no waiting tool (this watcher's `start` and the
+ *  agent's minute loop): claim(id) is true for the FIRST caller only; release(id) gives it back after a failed start. Bounded
+ *  like the watcher's own memory. */
+export function createOnce() {
+	const held = new Set<string>();
+	return {
+		claim(id: string): boolean { if (held.has(id)) return false; held.add(id); if (held.size > MEMORY_MAX) held.delete(held.values().next().value as string); return true; },
+		release(id: string): void { held.delete(id); },
+	};
+}
 
 export function createApprovalWatch(d: WatchDeps) {
 	const now = d.now ?? Date.now;
 	const pending = new Set<string>();   // agent plans seen pending, not yet woken
 	const woken = new Set<string>();     // plans already woken (by this watcher or by the console relay)
 	const failed = new Map<string, number>(); // plans whose wake threw, and how often (cleared on success; bounded like woken)
+	const toStart = new Map<string, number>(); // fast start path: startable plans seen pending -> failed start attempts so far
 	let lastScan = -Infinity;
 	const remember = (id: string) => { woken.add(id); if (woken.size > MEMORY_MAX) woken.delete(woken.values().next().value as string); };
 
@@ -71,7 +94,7 @@ export function createApprovalWatch(d: WatchDeps) {
 	/** One poll. Returns how many tasks it woke (for tests and the log). Never throws. */
 	async function tick(): Promise<number> {
 		const t = now();
-		if (!pending.size && t - lastScan < IDLE_SCAN_MS) return 0;
+		if (!pending.size && !toStart.size && t - lastScan < IDLE_SCAN_MS) return 0;
 		let list: unknown;
 		try { list = await d.plans(); } catch { return 0; } // the broker away: the next tick tries again
 		lastScan = t;
@@ -79,6 +102,20 @@ export function createApprovalWatch(d: WatchDeps) {
 		for (const p of Array.isArray(list) ? list : []) {
 			if (!p || typeof p !== "object") continue;
 			const id = String((p as any).id ?? ""), status = String((p as any).status ?? "");
+			// Fast start path: a plan with no waiting tool. Tracked while pending; started once it is approved; forgotten when it
+			// is anything else (denied, expired, already executing) or after MAX_TRIES failed starts (the minute loop goes on).
+			if (d.start && d.startable?.((p as any).key) && PLAN_ID.test(id)) {
+				if (status === "pending") { toStart.set(id, toStart.get(id) ?? 0); continue; }
+				if (!toStart.has(id)) continue; // never seen pending: the minute loop's (fallback)
+				if (status !== "approved") { toStart.delete(id); continue; }
+				let r: string;
+				try { r = await d.start(p); } catch { r = "waiting"; }
+				if (r !== "waiting") { toStart.delete(id); if (r === "started") d.log?.(`approval watch: plan ${id} approved; started at once`); continue; }
+				const n = (toStart.get(id) ?? 0) + 1;
+				if (n >= MAX_TRIES) { toStart.delete(id); d.log?.(`approval watch: plan ${id}: start failed ${n} times; left to the minute loop`); }
+				else toStart.set(id, n);
+				continue;
+			}
 			const task = taskIdOfKey((p as any).key);
 			if (task === undefined || !PLAN_ID.test(id) || woken.has(id)) continue;
 			if (status === "pending") { pending.add(id); continue; }
@@ -102,7 +139,12 @@ export function createApprovalWatch(d: WatchDeps) {
 		// A pending plan that left the list (pruned) is forgotten: its call ends at its own expiry.
 		const listed = new Set((Array.isArray(list) ? list : []).map((p: any) => String(p?.id ?? "")));
 		for (const id of [...pending]) if (!listed.has(id)) pending.delete(id);
+		for (const id of [...toStart.keys()]) if (!listed.has(id)) toStart.delete(id);
 		return n;
 	}
-	return { tick, claim, release, waiting: () => pending.size };
+	/** Fast start path: a plan with no waiting tool that the caller just proposed (the console's STOP/RELEASE route), tracked
+	 *  as if seen pending, so the watcher reads every POLL_MS from now on instead of finding it at its next idle scan. Only
+	 *  an id of the broker's shape; what is started is still decided from the broker's list (status and key). */
+	function track(id: string): void { if (d.start && PLAN_ID.test(id) && !toStart.has(id)) toStart.set(id, 0); }
+	return { tick, claim, release, track, waiting: () => pending.size, starting: () => toStart.size };
 }
