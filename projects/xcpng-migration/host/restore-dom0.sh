@@ -14,7 +14,13 @@
 #   sr                       the SR the XO restore writes to ("Local storage", the name xo-backup.mjs uses)
 #                                                                                      -> SR <uuid> <size bytes> <used bytes>
 #   source <source>          the source VM: name, power state, tags, disks             -> NAME <name-label>, POWER <state>,
-#                            WINDOWS yes|no, RTO <restore-test-of or ->, TAG <tag> (one per tag), VDI <uuid> <bytes> (one per Disk VBD), DISKBYTES <sum>
+#                            WINDOWS yes|no, RTO <restore-test-of or ->, TAG <tag> (one per tag), VDI <uuid> <bytes> (one per Disk VBD), DISKBYTES <sum>,
+#                            PASSTHRU none|pci|vusb|vgpu|? (final review M5: a passed-through device is a path the VIF strip
+#                            cannot close; "?" = an xe read failed; restore-test.sh refuses anything but none)
+#   copies <source> <name>   final review I1: every VM (not a template, snapshot or dom0) that is a restore copy of this source
+#                            by name ("[restore test] <name> (" …) or by other-config:restore-test-of = <source>
+#                                                                                      -> COPY <uuid> <power> <tag restore-test yes|no> <restore-test-plan or ->
+#                            (one per copy), then COPIES done (the list is complete; without it the answer is unknown)
 #   isolate <copy> <source> <plan>  R3 on a HALTED copy (refused when ANOTHER plan's restore-test-plan is on it): destroy every VIF; remove the tags vmh-agent, agent-built, os:*, sbx-*,
 #                            hostkey-*; add restore-test, no-auto-patch, maintenance; set other-config:restore-test-of and restore-test-plan;
 #                            remove other-config:auto_poweron (so a host boot never starts the copy). Refuses unless the
@@ -23,7 +29,9 @@
 #                                                                                      -> ISOLATED <vifs destroyed>
 #   readback <copy>          the copy as it is now                                     -> POWER, NAME_OK yes|no, NAME <label>, VIFS <n>, PLAN <restore-test-plan or ->,
 #                            TAG <tag>…, RTO <restore-test-of value or ->, AUTOPOWER yes|no, DISKBYTES <sum>
-#   start <copy> <source> <plan>  re-checks (the plan stamp too) everything isolate set (zero VIFs, tags, name, restore-test-of, halted), starts the
+#   start <copy> <source> <plan>  re-checks (the plan stamp too) everything isolate set (zero VIFs, tags, name, restore-test-of, halted),
+#                            refuses a copy the guard CONTAINED (tag contained, final review M6) or one with a passed-through
+#                            device (PCI, VUSB or vGPU; an unreadable list refuses: M5), starts the
 #                            copy PAUSED (its CPUs run nothing yet), counts its VIFs again on the built domain, and only
 #                            with zero unpauses it. A VIF seen while paused: the copy is left PAUSED (it never ran a single
 #                            instruction, so it cannot have used the network) and the command fails; the owner decides.
@@ -94,6 +102,19 @@ vbd_count() {
   echo "$o" | csv_words | grep -c . || true
 }
 vdi_bytes() { local b; b=$(xe vdi-param-get uuid="$1" param-name=physical-utilisation 2>/dev/null); [[ $b =~ ^[0-9]+$ ]] && echo "$b" || echo 0; }
+# passthru_of <uuid>: final review M5. "none" when the VM has no PCI passthrough (other-config:pci), no VUSB and no vGPU;
+# else the first kind found (pci, vusb, vgpu), or "?" when an xe read failed (callers accept only "none": fails closed).
+# The other-config map is read whole, so an xe error ("?") is told apart from a key that is simply absent.
+passthru_of() {
+  local o
+  o=$(xe vm-param-get uuid="$1" param-name=other-config 2>/dev/null) || { echo "?"; return 0; }
+  echo "$o" | tr ';' '\n' | sed 's/^ *//' | grep -q '^pci: *[^ ]' && { echo pci; return 0; }
+  o=$(xe vusb-list vm-uuid="$1" --minimal 2>/dev/null) || { echo "?"; return 0; }
+  [[ -z ${o//[[:space:]]/} ]] || { echo vusb; return 0; }
+  o=$(xe vgpu-list vm-uuid="$1" --minimal 2>/dev/null) || { echo "?"; return 0; }
+  [[ -z ${o//[[:space:]]/} ]] || { echo vgpu; return 0; }
+  echo none
+}
 # forbidden_tag <tag>: true for the inherited tags R3 removes
 forbidden_tag() { case $1 in vmh-agent|agent-built|os:*|sbx-*|hostkey-*) return 0 ;; esac; return 1; }
 
@@ -181,7 +202,27 @@ case $cmd in
     tags_of "$s" | while IFS= read -r t; do echo "TAG $t"; done
     sum=0
     for v in $(disk_vdis "$s"); do b=$(vdi_bytes "$v"); echo "VDI $v $b"; sum=$((sum + b)); done
-    echo "DISKBYTES $sum" ;;
+    echo "DISKBYTES $sum"
+    echo "PASSTHRU $(passthru_of "$s")" ;;
+
+  copies)
+    # Final review I1: restore-test.sh lists these before the import and again after an import that ended without naming
+    # its copy; a copy that is new in the second list is the one XO made. Reads only. An xe error on the VM list fails the
+    # whole answer (no "COPIES done"), so "none found" can never be read from an error.
+    s=${1:-} nm=${2:-}
+    [[ $s =~ $UUID_RE && -n $nm ]] || err "malformed arguments"
+    all=$(xe vm-list is-control-domain=false is-a-snapshot=false is-a-template=false --minimal 2>/dev/null) || err "the VM list could not be read"
+    want="${PREFIX}${nm} ("
+    for v in $(echo "$all" | csv_words); do
+      [[ $v =~ $UUID_RE && $v != "$s" ]] || continue
+      n=$(xget "$v" name-label)
+      r=$(xget "$v" other-config restore-test-of)
+      [[ ${n:0:${#want}} == "$want" || $r == "$s" ]] || continue
+      has_tag "$v" restore-test && tg=yes || tg=no
+      p=$(xget "$v" other-config restore-test-plan | tr -cd 'a-z0-9-')
+      echo "COPY $v $(xget "$v" power-state | tr -cd 'a-z') $tg ${p:--}"
+    done
+    echo "COPIES done" ;;
 
   isolate)
     c=${1:-} s=${2:-} pl=${3:-}
@@ -233,6 +274,11 @@ case $cmd in
     [[ $(xget "$c" other-config restore-test-of) == "$s" ]] || err "refused: other-config:restore-test-of does not name the source"
     [[ $(xget "$c" power-state) == halted ]] || err "refused: the copy is not halted"
     for t in no-auto-patch maintenance; do has_tag "$c" "$t" || err "refused: the copy lacks the tag $t"; done
+    # Final review M6: a copy the guard contained is never started (its containment is the owner's to lift).
+    has_tag "$c" contained && err "refused: the copy is contained (tag contained): it is never started"
+    # Final review M5: a passed-through device (PCI, VUSB, vGPU) is a way out that the VIF strip does not close.
+    pt=$(passthru_of "$c")
+    [[ $pt == none ]] || err "refused: passthrough device check: ${pt/\?/the device lists could not be read}; the copy is never started"
     tags_of "$c" | while IFS= read -r t; do forbidden_tag "$t" && { echo "BAD"; break; }; done | grep -q BAD && err "refused: an inherited tag is still on the copy"
     v=$(count_vifs "$c")
     [[ $v == 0 ]] || err "refused: the copy has $v VIF(s) just before the start"

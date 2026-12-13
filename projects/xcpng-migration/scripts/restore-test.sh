@@ -4,15 +4,15 @@
 #
 # Usage: restore-test.sh <source-vm-name> <source-vm-uuid> <plan-id>
 #   Run by the broker as the job of an approved restore_test plan. The broker holds the operation lock (holder
-#   broker-plan:<plan-id>, naming the source and the copy's predictable name) for the job's whole life and releases it
-#   when this script exits: this script never takes a lock itself.
+#   broker-plan:<plan-id>, naming the source; it adds the copy's REAL name once this script's "STEP imported" line names
+#   the copy: Ruling E) for the job's whole life and releases it when this script exits: this script never takes a lock.
 #
 # What it does, in order (every step prints one line "STEP <name> <detail>"):
 #   gates     only the exact RESTORE_DRYRUN=1 means a dry run (any other non-empty value is refused); a live run needs
 #             the ops lock to be this plan's (holder broker-plan:<plan-id>) and held by THIS script's parent (the
 #             broker's job wrapper), exactly as firmware-apply.sh; the source must not be the XO VM (SITE_XO_UUID), must
 #             exist on dom0 under that name, and must not be a sandbox or a restore copy itself (tag restore-test or
-#             other-config:restore-test-of)
+#             other-config:restore-test-of), nor carry a passed-through device (PCI, VUSB, vGPU: final review M5)
 #   backups   XO's restore points for the VM (xo-backup.sh list): none = refused. Chain health (Ambition 3): number of
 #             points, the newest one's age, and the number of 24 h windows in the last 7 days without a point; a gap or
 #             a newest point older than 36 h is printed as a finding (STEP chain), it does not fail the proof
@@ -20,6 +20,8 @@
 #             import must not take the SR past 80 % used. The size is the LARGER of the newest point's size and the
 #             source's disks' physical utilisation: with incremental (delta) backups the newest point's size is only the
 #             last night's change, so "3x newest" alone would under-protect
+#   copies    the restore copies of this source already on dom0 (restore-dom0.sh copies), so a copy XO makes during an import
+#             that then fails, times out or is stopped can be told apart and isolated (final review I1, below)
 #   import    xo-backup.sh restore <uuid> (XO's importVmBackup of the newest point: name "[restore test] <name>", tag
 #             restore-test, new MACs, halted; XO appends a time suffix to the name, so the copy's REAL name-label is
 #             read back from dom0 by uuid and used from then on). Its LAST JSON line gives restoredVm, fromBackup and timestamp. The uuid
@@ -28,7 +30,12 @@
 #             after it, before any other check, so every later ending leaves an isolated copy. After the import the SR must be
 #             at most 80 % used (else the copy is kept, halted, never started). An XO import cannot be cancelled from
 #             here (that would need a change to xo-vm/xo-backup.mjs, which is deployed on the XO VM): the 80 % rule is
-#             checked before (predicted) and after (measured), not during
+#             checked before (predicted) and after (measured), not during.
+#             An import that ends WITHOUT naming its copy (XO's restore failed or timed out, or a TERM ended the job) may still
+#             have made one (final review I1): the copies are listed again, and a copy new since the first list, tagged
+#             restore-test, halted and unstamped becomes this run's copy: "STEP imported <uuid> …" names it for the broker,
+#             and it is isolated like any other. A copy that cannot be isolated (no tag, not halted, another plan's stamp, a
+#             failed list) is named in the final line as NOT isolated.
 #   isolate   R3 on dom0 (host/restore-dom0.sh isolate; refused when the VM already carries ANOTHER plan's
 #             other-config:restore-test-plan, i.e. it is not this plan's fresh import): every VIF destroyed, inherited tags vmh-agent, agent-built,
 #             os:*, sbx-*, hostkey-* removed, tags restore-test, no-auto-patch, maintenance added,
@@ -39,28 +46,32 @@
 #             counts its VIFs again on the built domain and only with zero unpauses it (review focus 1: the copy never
 #             runs a single instruction with a VIF, even if the strip half-failed or XO re-added one). A VIF seen while
 #             paused leaves the copy paused (it has run nothing) and fails the run
-#   boot      R5 from dom0 only (never guest text): every poll requires zero VIFs; power-state running, a start-time
+#   boot      R5 from dom0 only (never guest text): every poll requires zero VIFs (a VIF on the running copy pauses it at
+#             once, BEFORE any stop check: final review I2); power-state running, a start-time
 #             different from the one read before the start, and guest metrics present (os-version for Linux, or
 #             PV-drivers-detected for Windows: review focus 5) within T_METRICS
 #   cpu       the domain's CPU time (dom0's toolstack) read three times over T_CPU: strictly rising, with the same
 #             domain id and start-time throughout (a boot loop or crash fails it)
 #   screenshot  a console capture through vnc-bridge.py, stored as restores/<source-uuid>-<plan-id>.png beside the
-#             ledger; best effort, never parsed, never a gate
-#   shutdown  a CLEAN shutdown (xe vm-shutdown, no force), halted within T_SHUTDOWN
+#             ledger; best effort, never parsed, never a gate; the VIFs are polled while it runs (final review M4)
+#   shutdown  a CLEAN shutdown (xe vm-shutdown, no force), halted within T_SHUTDOWN; the request runs in the background
+#             and the VIFs are polled meanwhile (M4): a VIF on the still-running copy pauses it at once
 #   uninstall restore-dom0.sh uninstall: the R2 guard (recorded uuid, tag restore-test, name prefix, restore-test-of,
 #             halted, no snapshots, every Disk VDI with one VBD and not the source's, no inserted CD) and xe vm-uninstall
 #             in ONE dom0 invocation; then every recorded disk is looked up again (a leftover fails the run)
 #
 # Output contract (read by the broker, Task 3): progress lines "STEP <name> <detail>"; then, once the backup list was read
 # (also on a failure; fields unknown at that point are null), one line "PROOF <json>" just before the last line, with
-#   { source, source_uuid, copy_uuid, copy_name, restore_point, restore_point_age_s, import_s, boot_s, shutdown_s,
+#   { source, source_uuid, copy_uuid, copy_name, restore_point, restore_point_at, restore_point_age_s, import_s, boot_s, shutdown_s,
 #     checks: { vifs_zero, start_time_new, guest_metrics, cpu_advancing, clean_shutdown }, screenshot,
 #     chain: { points, newest_age_s, gaps_7d }, throughput_gib_min }
-# (checks are true, false, or null = not reached; screenshot is a file name in ~/.local/share/vmh000-xcpng/restores or
+# (restore_point is XO's backup id (fromBackup), restore_point_at that point's time, ISO-8601 (final review M2);
+# checks are true, false, or null = not reached; screenshot is a file name in ~/.local/share/vmh000-xcpng/restores or
 # null; throughput is the copy's disk bytes per minute of import, in GiB/min). The LAST line is exactly
 #   RESTORE_OK <source-vm-name> <copy-uuid>                  exit 0, the only ending with exit 0 in a live run
 #   RESTORE_FAILED <step> <reason>                           exit 1; after an import the reason ends with what became of
-#                                                            the copy: "copy <uuid> kept, halted|paused|still running …"
+#                                                            the copy: "copy <uuid> kept, halted|paused|still running …",
+#                                                            with ", NOT isolated …" when its isolation was not proven
 # Nothing is printed after it. A failure after the import NEVER destroys the copy (review focus 2): a running copy gets a
 # clean shutdown (bounded, never forced), a paused one is left paused, and the copy is kept for the owner
 # (restore_cleanup); a CHANGES.md row records it.
@@ -198,7 +209,12 @@ vnc_port() { print -r -- $(( 6100 + $(print -rn -- "$1" | cksum | cut -d' ' -f1)
 src_name=${1-} src_uuid=${2-} plan_id=${3-}
 DRY=0; [[ ${RESTORE_DRYRUN-} == 1 ]] && DRY=1
 final_done=0 stop_req=0 proof_ready=0 shut_tried=0
-copy="" copy_uuid="" copy_name="" copy_gone=0 leftovers="" iso_ok=0 tmp="" rp_id="" rp_age="" import_s="" boot_s="" shutdown_s="" shot="" copy_bytes=""
+copy="" copy_uuid="" copy_name="" copy_gone=0 leftovers="" iso_ok=0 tmp="" rp_id="" rp_at="" rp_age="" import_s="" boot_s="" shutdown_s="" shot="" copy_bytes=""
+# final review I1: iso_why = why the read-back found the isolation incomplete ("" = not judged wrong); import_started = the
+# XO import was started; adopted = the copies were already looked for after it; pre_copies = the copies before it;
+# orphan_note = what that look found, for the final line
+iso_why="" import_started=0 adopted=0 orphan_note=""
+typeset -a pre_copies=()
 c_points="" c_age="" c_gaps="" c_size="" c_id=""
 typeset -A checks=(vifs_zero "" start_time_new "" guest_metrics "" cpu_advancing "" clean_shutdown "")
 name_safe=${${src_name//[^A-Za-z0-9 ._-]/?}[1,64]}
@@ -257,14 +273,14 @@ changes_row() {   # changes_row <note>: the kept copy, with its undo
 emit_proof() {
   (( proof_ready )) || return 0
   local j
-  j=$(jq -nc --arg source "$src_name" --arg su "$src_uuid" --arg cu "$copy_uuid" --arg cn "$copy_name" --arg rp "$rp_id" --arg rpa "$rp_age" \
+  j=$(jq -nc --arg source "$src_name" --arg su "$src_uuid" --arg cu "$copy_uuid" --arg cn "$copy_name" --arg rp "$rp_id" --arg rpt "$rp_at" --arg rpa "$rp_age" \
     --arg is "$import_s" --arg bs "$boot_s" --arg ss "$shutdown_s" --arg shot "$shot" --arg cp "$c_points" --arg ca "$c_age" \
     --arg cg "$c_gaps" --arg cb "$copy_bytes" --arg v "${checks[vifs_zero]}" --arg st "${checks[start_time_new]}" \
     --arg gm "${checks[guest_metrics]}" --arg cpu "${checks[cpu_advancing]}" --arg cs "${checks[clean_shutdown]}" '
     def s: if . == "" then null else . end;
     def n: if . == "" then null else tonumber end;
     def b: if . == "true" then true elif . == "false" then false else null end;
-    { source: $source, source_uuid: $su, copy_uuid: ($cu | s), copy_name: ($cn | s), restore_point: ($rp | s), restore_point_age_s: ($rpa | n),
+    { source: $source, source_uuid: $su, copy_uuid: ($cu | s), copy_name: ($cn | s), restore_point: ($rp | s), restore_point_at: ($rpt | s), restore_point_age_s: ($rpa | n),
       import_s: ($is | n), boot_s: ($bs | n), shutdown_s: ($ss | n),
       checks: { vifs_zero: ($v | b), start_time_new: ($st | b), guest_metrics: ($gm | b), cpu_advancing: ($cpu | b),
                 clean_shutdown: ($cs | b) },
@@ -275,17 +291,100 @@ emit_proof() {
   [[ -n $j ]] && print -r -- "PROOF $j"
 }
 
-# shutdown_copy: a clean shutdown of the copy, then halted within T_SHUTDOWN; never forced. Sets shut_tried, shutdown_s.
+# shutdown_copy [quiet]: a clean shutdown of the copy, then halted within T_SHUTDOWN; never forced. Sets shut_tried,
+# shutdown_s. Final review M4: xe vm-shutdown waits until the guest has halted, so the request runs in the BACKGROUND
+# (its own lim, its own process group) while the copy's state and VIFs are polled here. A VIF on the copy while it still
+# runs pauses it at once: without "quiet" the run then fails (isolate); with "quiet" (called from fail(), which reports
+# the state itself) it returns 2. Status 0 = halted, 1 = not halted within T_SHUTDOWN. A pause during a shutdown XAPI is
+# still working on may be refused (probably: another operation in progress); the state read afterwards is reported.
 shutdown_copy() {
   shut_tried=1
-  local t0=$SECONDS st
-  rd $(( T_SHUTDOWN + 30 )) shutdown $copy >/dev/null
+  local t0=$SECONDS o st v spid
+  rd $(( T_SHUTDOWN + 30 )) shutdown $copy > /dev/null 2>&1 &
+  spid=$!
   while :; do
-    st=$(copy_power)
-    [[ $st == halted ]] && { shutdown_s=$(( SECONDS - t0 )); return 0; }
-    (( SECONDS - t0 >= T_SHUTDOWN )) && return 1
     sleep $T_POLL
+    o=$(rd $T_CALL state $copy)
+    st=$(kv "$o" POWER) v=$(kv "$o" VIFS)
+    if [[ $st == running && $v != 0 ]]; then
+      pause_copy
+      kill $spid 2>/dev/null
+      [[ ${1-} == quiet ]] && return 2
+      checks[vifs_zero]=false
+      fail isolate "the copy shows ${v:-an unknown number of} VIF(s) during its clean shutdown: paused at once"
+    fi
+    [[ $st == halted ]] && { shutdown_s=$(( SECONDS - t0 )); wait $spid 2>/dev/null; return 0; }
+    (( SECONDS - t0 >= T_SHUTDOWN )) && { kill $spid 2>/dev/null; return 1; }
   done
+}
+
+# vif_guard <where>: one state read of the copy (review I2 / M4). A VIF count other than 0 while the copy RUNS pauses it
+# at once and fails the run (isolate). The pause comes BEFORE any stop check: fail() hands a pending TERM to term_exit
+# only after the pause, so a copy with a VIF never keeps running through a shutdown request. Status 0 otherwise.
+vif_guard() {
+  local o v p
+  o=$(rd $T_CALL state $copy)
+  v=$(kv "$o" VIFS) p=$(kv "$o" POWER)
+  [[ $v == 0 || $p != running ]] && return 0
+  checks[vifs_zero]=false
+  pause_copy
+  fail isolate "the running copy shows ${v:-an unknown number of} VIF(s) ($1): paused at once"
+}
+
+# iso_note: ", NOT isolated (…)" when this run never proved the copy isolated (final review I1 rider), else nothing
+iso_note() {
+  (( iso_ok )) && [[ -z $iso_why ]] && return 0
+  print -rn -- ", NOT isolated (${iso_why:-its isolation was refused or did not answer}; it may still have network interfaces)"
+}
+
+# adopt_orphans: final review I1. The import ended WITHOUT naming its copy (XO's restore failed or reached T_IMPORT, or a
+# TERM ended the job), yet XO may have made one. The copies of this source are listed again (restore-dom0.sh copies); a copy
+# that was not in the list taken before the import (pre_copies) is XO's work from this run. The first one that carries the
+# tag restore-test, is halted and has no other plan's stamp becomes this run's copy: "STEP imported <uuid>" names it (the
+# broker's ledger records the copy from that line, and restore_cleanup accepts only a recorded copy), it is isolated with
+# this plan's stamp and read back. Any further such copy is isolated too but only named (no run records it: removal by
+# hand). A copy that cannot be isolated here is named NOT isolated. Sets copy, copy_uuid, copy_name, iso_ok, iso_why,
+# orphan_note. Changes nothing but isolations; never destroys.
+adopt_orphans() {
+  adopted=1
+  local o l x u pw tg sp first="" r why
+  local -a extra=() bad=() notes=()
+  o=$(rd $T_CALL copies $src_uuid "$src_name")
+  if ! print -r -- "$o" | grep -qx 'COPIES done'; then
+    orphan_note="the restore copies could not be listed after the import ended ($(errline "$o")): a copy may exist or still appear, NOT isolated: look for VMs tagged restore-test"
+    return 0
+  fi
+  for l in ${(f)"$(print -r -- "$o" | grep '^COPY ')"}; do
+    read -r x u pw tg sp <<< "$l"
+    [[ $u =~ $UUID_RE ]] || continue
+    (( ${pre_copies[(Ie)$u]} )) && continue
+    [[ $u == $src_uuid || $u == ${SITE_XO_UUID-none} ]] && continue
+    if [[ $tg == yes && $pw == halted && ( $sp == - || $sp == $plan_id ) ]]; then
+      if [[ -z $first ]]; then first=$u; else extra+=$u; fi
+    else
+      why=${pw:-state unknown}; [[ $tg == yes ]] || why+=", no restore-test tag"; [[ $sp == - || $sp == $plan_id ]] || why+=", another plan's mark"
+      bad+="$u ($why)"
+    fi
+  done
+  if [[ -n $first ]]; then
+    copy=$first copy_uuid=$first
+    step imported "$first (found on dom0 after the import ended without naming it; isolating it now)"
+    try_isolate
+    if (( iso_ok )); then
+      o=$(rd $T_CALL readback $copy)
+      why=$(judge_isolation "$o" $src_uuid $plan_id) || iso_why=$why
+      copy_name=$(kv "$o" NAME)
+    fi
+  fi
+  for u in $extra; do
+    r=$(rd $T_CALL isolate $u $src_uuid $plan_id)
+    if [[ -n $(kv "$r" ISOLATED) ]] && judge_isolation "$(rd $T_CALL readback $u)" $src_uuid $plan_id >/dev/null; then
+      notes+="another copy $u was isolated too (no run records it: remove it by hand, with the owner's OK)"
+    else bad+="$u (its isolation failed)"; fi
+  done
+  (( ${#bad} )) && notes+="NOT isolated: ${(j:, :)bad} (look at them; remove by hand, with the owner's OK)"
+  [[ -z $first ]] && (( ! ${#bad} )) && notes+="no restore copy of this VM is on dom0 now: a copy may still appear if XO finishes the import (look for VMs tagged restore-test)"
+  orphan_note=${(j:; :)notes}
 }
 
 # fail <step> <reason>: the failing ending. Before the import: the final line (and PROOF once the list was read). After
@@ -297,6 +396,8 @@ fail() {
   (( stop_req )) && term_exit
   local s=$1 r=${2//[[:cntrl:]]/ } note="" st
   exec 1>&${job_out:-1} 2>&1
+  # Final review I1: an import that ended without naming its copy: look for one XO made anyway, and isolate it.
+  [[ -z $copy ]] && (( import_started && ! adopted )) && adopt_orphans
   if [[ -n $copy ]] && (( copy_gone )); then
     # The copy VM was uninstalled but disks are left (review fix 2): name them, record them, keep them.
     note="copy VM $copy uninstalled; disk(s) left: ${leftovers:-unknown}"
@@ -306,8 +407,8 @@ fail() {
     # Every exit after the import leaves an ISOLATED copy (review fix 3): if the isolation was never tried, try it now.
     if [[ $st == halted ]] && (( ! iso_ok )); then try_isolate; fi
     if [[ $st == running ]] && (( ! shut_tried )); then
-      step shutdown "clean shutdown of the copy after the failure (limit ${T_SHUTDOWN} s; never forced)"
-      shutdown_copy; st=$(copy_power)
+      step shutdown "clean shutdown of the copy after the failure (limit ${T_SHUTDOWN} s; never forced; a VIF pauses it)"
+      shutdown_copy quiet; st=$(copy_power)
     fi
     case $st in
       halted)  note="copy $copy kept, halted" ;;
@@ -315,8 +416,10 @@ fail() {
       running) note="copy $copy kept, still running (a clean shutdown did not complete within ${T_SHUTDOWN} s; never forced)" ;;
       *)       note="copy $copy kept, state ${st:-unknown}" ;;
     esac
+    note+=$(iso_note)
     changes_row "$s: ${r[1,200]}; $note"
   fi
+  [[ -n $orphan_note ]] && note+="${note:+; }$orphan_note"
   emit_proof
   records failed "$s: ${r[1,300]}${note:+; $note}"
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
@@ -331,17 +434,19 @@ term_exit() {
   final_done=1
   exec 1>&${job_out:-1} 2>&1
   local st
+  # Final review I1: a TERM during the import (no copy named yet): look for one XO made, and isolate it.
+  [[ -z $copy ]] && (( import_started && ! adopted )) && adopt_orphans
   if [[ -n $copy ]] && (( ! copy_gone )); then
     st=$(copy_power)
     if [[ $st == halted ]] && (( ! iso_ok )); then try_isolate; fi
     if [[ $st == running ]]; then
       rd $T_TERM shutdown $copy >/dev/null
-      step stopped "terminated: a clean shutdown of copy $copy was requested and waited for at most ${T_TERM} s; the copy is kept"
+      step stopped "terminated: a clean shutdown of copy $copy was requested and waited for at most ${T_TERM} s; the copy is kept$(iso_note)${orphan_note:+; $orphan_note}"
     else
-      step stopped "terminated: copy $copy kept, ${st:-state unknown}"
+      step stopped "terminated: copy $copy kept, ${st:-state unknown}$(iso_note)${orphan_note:+; $orphan_note}"
     fi
   else
-    step stopped "terminated before any copy existed"
+    step stopped "terminated before any copy was named${orphan_note:+; $orphan_note}"
   fi
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   exit 143
@@ -382,6 +487,10 @@ src_tags=(${(f)"$(print -r -- "$o" | sed -n 's/^TAG //p')"})
 [[ $(kv "$o" RTO) == - ]] || fail source "the VM carries other-config:restore-test-of: a restore copy is never restore-tested"
 src_disk=$(kv "$o" DISKBYTES); [[ $src_disk =~ '^[0-9]+$' ]] || src_disk=0
 src_win=$(kv "$o" WINDOWS); [[ $src_win == yes ]] || src_win=no
+# Final review M5: a passed-through device (PCI, VUSB, vGPU) would come with the copy and is a path the VIF strip cannot
+# close; "?" (an xe read failed) refuses too. Read here so a dry run sees it; restore-dom0.sh start checks the copy again.
+pt=$(kv "$o" PASSTHRU)
+[[ $pt == none ]] || fail source "the VM has a passed-through device (passthrough: ${pt:-unknown}): a restore copy could reach out without a VIF; not restore-tested"
 step source "${name_safe} is $(kv "$o" POWER), disks $(( src_disk / 1073741824 )) GiB"
 chk_stop
 
@@ -410,6 +519,14 @@ sc=$(storage_check $sr_size $sr_used $need)
 step storage "SR $(( sr_used * 100 / sr_size )) % used, $(( (sr_size - sr_used) / 1073741824 )) GiB free, restore about $(( need / 1073741824 )) GiB"
 chk_stop
 
+# ----- the restore copies of this source already on dom0 (final review I1) -----
+# The list an import that ends without naming its copy is compared with. A list that cannot be read refuses (nothing changed).
+o=$(rd $T_CALL copies $src_uuid "$src_name")
+print -r -- "$o" | grep -qx 'COPIES done' || fail gates "the restore copies on dom0 could not be listed ($(errline "$o")); nothing was changed"
+pre_copies=(${(f)"$(print -r -- "$o" | sed -n 's/^COPY \([^ ]*\) .*/\1/p')"})
+step copies "${#pre_copies} restore cop$( (( ${#pre_copies} == 1 )) && print y || print ies) of this VM on dom0 before the import"
+chk_stop
+
 # ================= the dry run ends here =================
 if (( DRY )); then
   step plan "zsh xo-backup.sh restore ${src_uuid}  (XO imports the newest point ${c_id} to SR ${sr_uuid} as '[restore test] ${name_safe} (<time stamp>)', tag restore-test, halted)"
@@ -433,19 +550,22 @@ fi
 # ================= import =================
 step import "restoring the newest backup through XO (limit ${T_IMPORT} s)"
 t0=$SECONDS
+import_started=1
 lim $T_IMPORT zsh $here/xo-backup.sh restore $src_uuid > $tmp/restore.out 2>&1; irc=$?
 import_s=$(( SECONDS - t0 ))
 rl=$(grep '^{' $tmp/restore.out | tail -1)
-(( irc == 0 )) || fail import "XO's restore failed (exit $irc$( (( irc == 142 )) && print ', time limit')); a copy may still appear: look for VMs tagged restore-test"
+# On a failure here fail() looks for a copy XO made anyway and isolates it (adopt_orphans: final review I1).
+(( irc == 0 )) || fail import "XO's restore failed (exit $irc$( (( irc == 142 )) && print ', time limit'))"
 rv=$(print -r -- "$rl" | jq -r '.restoredVm | strings' 2>/dev/null)
-[[ $rv =~ $UUID_RE ]] || fail import "no restoredVm uuid in XO's answer; a copy may exist: look for VMs tagged restore-test"
+[[ $rv =~ $UUID_RE ]] || fail import "no restoredVm uuid in XO's answer"
 [[ $rv != $src_uuid && $rv != ${SITE_XO_UUID-none} ]] || fail import "XO named the source or the XO VM as the restored copy: refused, nothing was changed"
 copy=$rv copy_uuid=$rv
 step imported "$copy in ${import_s} s"
 fb=$(print -r -- "$rl" | jq -r '.fromBackup | strings' 2>/dev/null)
 [[ $fb =~ '^[A-Za-z0-9._:/=+-]{1,255}$' ]] && rp_id=$fb || rp_id=""
 rp_ep=$(iso_epoch "$(print -r -- "$rl" | jq -r '.timestamp | strings' 2>/dev/null)")
-[[ $rp_ep =~ '^[0-9]+$' ]] && rp_age=$(( now0 - rp_ep ))
+# Final review M2: the point's time travels as ISO-8601 UTC (restore_point_at) beside XO's id (restore_point).
+[[ $rp_ep =~ '^[0-9]+$' ]] && { rp_age=$(( now0 - rp_ep )); rp_at=$(date -u -r $rp_ep +%Y-%m-%dT%H:%M:%SZ 2>/dev/null); }
 [[ -n $rp_id && $rp_id != $c_id ]] && step warn "the restore used restore point $rp_id, not the newest listed ($c_id)"
 # ================= isolate (R3) at once, then read back =================
 # Before ANY other check or exit (review fix 3): from here on every ending leaves an isolated copy (no VIF, no inherited
@@ -460,6 +580,7 @@ read sr_uuid sr_size sr_used <<< "$(kv "$o" SR)"
 (( sr_used * 100 <= 80 * sr_size )) || fail storage "the SR is $(( sr_used * 100 / sr_size )) % used after the import (over 80 %)"
 o=$(rd $T_CALL readback $copy)
 if ! why=$(judge_isolation "$o" $src_uuid $plan_id); then
+  iso_why=$why
   [[ $(kv "$o" VIFS) == 0 ]] && checks[vifs_zero]=true || checks[vifs_zero]=false
   fail isolate "read-back after the isolation: $why; the copy was never started"
 fi
@@ -486,7 +607,9 @@ while :; do
   chk_stop
   o=$(rd $T_CALL state $copy)
   v=$(kv "$o" VIFS)
-  [[ $v == 0 ]] || { checks[vifs_zero]=false; chk_stop; pause_copy; fail isolate "the running copy shows ${v:-an unknown number of} VIF(s)"; }
+  # Final review I2: the pause comes first; fail() hands a pending TERM on only after it (no clean shutdown of a copy
+  # that has a VIF). A copy not running (paused, halted) is not paused here: the checks below fail it.
+  [[ $v == 0 ]] || { checks[vifs_zero]=false; [[ $(kv "$o" POWER) == running ]] && pause_copy; fail isolate "the running copy shows ${v:-an unknown number of} VIF(s): paused at once"; }
   p=$(kv "$o" POWER) s=$(kv "$o" START)
   [[ $p == running && -n $s && $s != $st0 && $s != 19700101T00:00:00Z ]] && checks[start_time_new]=true
   if [[ $p == running && ${checks[start_time_new]} == true ]] && metrics_ok "$(kv "$o" OSVER)" "$(kv "$o" PVDRV)" $src_win; then booted=1; break; fi
@@ -509,7 +632,7 @@ d0=$(kv "$o" DOMID) s0=$(kv "$o" START) prev="" cwhy=""
 for i in 1 2 3; do
   (( i > 1 )) && { sleep $(( T_CPU / 2 )); chk_stop; }
   o=$(rd $T_CALL state $copy)
-  [[ $(kv "$o" VIFS) == 0 ]] || { checks[vifs_zero]=false; chk_stop; pause_copy; fail isolate "the running copy shows ${$(kv "$o" VIFS):-an unknown number of} VIF(s)"; }
+  [[ $(kv "$o" VIFS) == 0 ]] || { checks[vifs_zero]=false; [[ $(kv "$o" POWER) == running ]] && pause_copy; fail isolate "the running copy shows ${$(kv "$o" VIFS):-an unknown number of} VIF(s): paused at once"; }
   [[ $(kv "$o" POWER) == running && $(kv "$o" DOMID) == $d0 && $(kv "$o" START) == $s0 ]] || { cwhy="the domain stopped or restarted"; break; }
   c=$(kv "$o" CPU)
   [[ $c =~ '^[0-9]+(\.[0-9]+)?$' ]] || { cwhy="the domain's CPU time could not be read"; break; }
@@ -521,8 +644,11 @@ checks[cpu_advancing]=true
 
 # ----- screenshot (best effort, never parsed, never a gate) -----
 VNCDO=$HOME/.local/share/vmh000-xcpng/vncvenv/bin/vncdo VNCPY=$HOME/.local/share/vmh000-xcpng/vncvenv/bin/python
+# take_shot: sets shot (the PNG's file name, or ""). Not run in a command substitution: the VIF poll below (final review M4)
+# may end the run through fail(), which must happen in the job's own shell. The bridge is killed before that.
 take_shot() {
-  local dir=$HOME/.local/share/vmh000-xcpng/restores png port bpid i ready=0
+  shot=""
+  local dir=$HOME/.local/share/vmh000-xcpng/restores png port bpid cpid i ready=0
   mkdir -p $dir 2>/dev/null && chmod 700 $dir 2>/dev/null || return 1
   png=$dir/$src_uuid-$plan_id.png
   command rm -f -- $png
@@ -538,12 +664,26 @@ take_shot() {
     kill -0 $bpid 2>/dev/null || break
     sleep 0.2
   done
-  (( ready )) && lim $T_SHOT $VNCDO -s $HOME/.local/share/vmh000-xcpng/vnc/$port.sock capture $png >/dev/null 2>&1
+  if (( ready )); then
+    lim $T_SHOT $VNCDO -s $HOME/.local/share/vmh000-xcpng/vnc/$port.sock capture $png >/dev/null 2>&1 &
+    cpid=$!
+    # The copy's VIFs while the capture runs (M4): one state read per T_POLL; the guard pauses and fails on a VIF.
+    while kill -0 $cpid 2>/dev/null; do
+      sleep $T_POLL
+      kill -0 $cpid 2>/dev/null || break
+      o=$(rd $T_CALL state $copy)
+      if [[ $(kv "$o" VIFS) != 0 && $(kv "$o" POWER) == running ]]; then kill $cpid $bpid 2>/dev/null; vif_guard "during the screenshot"; fi
+    done
+    wait $cpid 2>/dev/null
+  fi
   kill $bpid 2>/dev/null; wait $bpid 2>/dev/null
-  [[ -s $png ]] && print -r -- ${png:t}
+  [[ -s $png ]] && shot=${png:t}
+  return 0
 }
-shot=$(take_shot 2>/dev/null)
+take_shot 2>/dev/null
 [[ -n $shot ]] && step screenshot "$shot" || { shot=""; step screenshot "no console capture (best effort; not a gate)"; }
+# One more read right after the capture (M4): a VIF that came during a capture too short to poll is still seen.
+vif_guard "after the screenshot"
 chk_stop
 
 # ================= clean shutdown =================

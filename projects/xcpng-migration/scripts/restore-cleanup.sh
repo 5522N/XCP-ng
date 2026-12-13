@@ -33,7 +33,9 @@
 #   "RESTORE_DRYRUN cleanup <copy-uuid> …" (exit 0; never RESTORE_CLEANED), no record, nothing changed.
 # TERM/HUP/INT: acted on at the next checkpoint: "STEP stopped …" with the copy's TRUE state, exit 143, no final line,
 #   nothing destroyed. A copy this run unpaused is paused again first (on a failure too), so a stop never undoes a
-#   containment. During the shutdown wait, a VIF count above the one seen before (or unreadable) pauses the copy at once.
+#   containment; so is one whose unpause got NO answer (final review I3: xe may have unpaused it and the reply was lost)
+#   and that is found running. During the shutdown wait, a VIF count above the one seen before (or unreadable) pauses the
+#   copy at once, before any stop check (final review I2).
 # Records (live): one LOG.md entry; a CHANGES.md row when the copy was removed, or when disks were left.
 set -u
 umask 077
@@ -49,7 +51,9 @@ UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 PLAN_RE='^p-[a-z0-9]{10,40}$'
 copy=${1-} src=${2-} stamp=${3-} plan_id=${4-}
 DRY=0; [[ ${RESTORE_DRYRUN-} == 1 ]] && DRY=1
-final_done=0 stop_req=0 copy_gone=0 unpaused=0 vif0=0
+# unpaused: this run unpaused the copy (UNPAUSED answered); unpause_lost: its unpause got no usable answer (final review
+# I3), so it may have run; repaused: this run paused the copy again (for the ending's text)
+final_done=0 stop_req=0 copy_gone=0 unpaused=0 unpause_lost=0 repaused=0 vif0=0
 copy_safe=${${copy//[^0-9a-f-]/?}[1,36]}
 
 step() { local s=$1; shift; local m="$*"; print -r -- "STEP $s ${m//[[:cntrl:]]/ }"; }
@@ -96,23 +100,29 @@ changes_row() {   # changes_row <what> <undo>
     step warn "could not append to CHANGES.md"
 }
 
-# repause: a copy THIS run unpaused (it was paused, e.g. by the guard's containment) and that still runs is paused again
-# (restore-dom0.sh pause: tag and prefix checked; xe vm-pause, not a hard action), so a stop or a failure never undoes a
-# containment (review Important 1). Prints the copy's power state afterwards (empty when unknown).
+# repause: a copy THIS run unpaused (it was paused, e.g. by the guard's containment), or whose unpause got no answer
+# (final review I3), and that runs now is paused again (restore-dom0.sh pause: tag and prefix checked; xe vm-pause, not a
+# hard action), so a stop or a failure never undoes a containment (review Important 1). Prints the copy's power state
+# afterwards (empty when unknown), then " repaused" when it paused it (so a caller in a command substitution can tell).
 repause() {
-  local st=$(copy_power)
-  if (( unpaused )) && [[ $st == running ]]; then
+  local st=$(copy_power) rp=""
+  if (( unpaused || unpause_lost )) && [[ $st == running ]]; then
     rd $T_CALL pause $copy >/dev/null
+    rp=" repaused"
     st=$(copy_power)
   fi
-  print -r -- "$st"
+  print -r -- "$st$rp"
 }
 # state_note <state>: the true state word for the ending's text
+# state_note <state> [repaused]: the true state word for the ending's text
 state_note() {
   case $1 in
     halted)  print -r -- "halted" ;;
-    paused)  (( unpaused )) && print -r -- "paused (this run had unpaused it and paused it again)" || print -r -- "paused" ;;
-    running) (( unpaused )) && print -r -- "RUNNING (this run unpaused it and could not pause it again; zero VIFs)" || print -r -- "running" ;;
+    paused)
+      if [[ ${2-} == repaused ]] && (( unpaused )); then print -r -- "paused (this run had unpaused it and paused it again)"
+      elif [[ ${2-} == repaused ]]; then print -r -- "paused (the answer to this run's unpause was lost and the copy was found running: paused again)"
+      else print -r -- "paused"; fi ;;
+    running) (( unpaused || unpause_lost )) && print -r -- "RUNNING (this run $( (( unpaused )) && print unpaused || print 'may have unpaused') it and could not pause it again; zero VIFs)" || print -r -- "running" ;;
     *)       print -r -- "${1:-in an unknown state}" ;;
   esac
 }
@@ -123,7 +133,7 @@ fail() {
   (( stop_req )) && term_exit
   local r=${1//[[:cntrl:]]/ } st
   exec 1>&${job_out:-1} 2>&1
-  if (( unpaused && ! copy_gone )); then st=$(repause); r+="; copy now $(state_note $st)"; fi
+  if (( (unpaused || unpause_lost) && ! copy_gone )); then st=$(repause); r+="; copy now $(state_note ${=st})"; fi
   records failed "${r[1,300]}"
   final_done=1
   print -r -- "RESTORE_FAILED cleanup ${r[1,400]}"
@@ -138,7 +148,7 @@ term_exit() {
   else
     # The TRUE state (review Important 1): a copy this run unpaused is paused again first.
     st=$(repause)
-    step stopped "terminated: copy ${copy_safe} kept, $(state_note $st); nothing destroyed by this run"
+    step stopped "terminated: copy ${copy_safe} kept, $(state_note ${=st}); nothing destroyed by this run"
   fi
   exit 143
 }
@@ -168,7 +178,7 @@ shutdown_wait() {
     st=$(kv "$o" POWER) v=$(kv "$o" VIFS)
     [[ $st == halted ]] && return 0
     if [[ $st == running ]] && ! { [[ $v =~ '^[0-9]+$' ]] && (( v <= vif0 )); }; then
-      chk_stop
+      # Final review I2: pause FIRST; fail() hands a pending TERM to term_exit only after it.
       rd $T_CALL pause $copy >/dev/null
       fail "${v:-an unknown number of} VIF(s) on the copy during its shutdown (before: $vif0): paused at once; copy now $(copy_power), nothing destroyed"
     fi
@@ -203,7 +213,13 @@ fi
 if [[ $st == paused ]]; then
   step halt "unpausing the paused copy (zero VIFs) so it can be shut down cleanly"
   o=$(rd $T_CALL unpause $copy $src $stamp)
-  [[ -n $(print -r -- "$o" | grep -x UNPAUSED) ]] || fail "the paused copy was not unpaused: $(errline "$o"); left $(copy_power || true), nothing destroyed"
+  if [[ -z $(print -r -- "$o" | grep -x UNPAUSED) ]]; then
+    # An ERROR answer: dom0 refused (identity, VIFs) or xe failed; the copy was not unpaused. No usable answer at all (the
+    # call reached its limit, the ssh reply was lost): xe may have unpaused it (final review I3), so fail() reads the power
+    # state and pauses a running copy again.
+    [[ -n $(print -r -- "$o" | sed -n 's/^ERROR //p') ]] || unpause_lost=1
+    fail "the paused copy was not unpaused: $(errline "$o")$( (( unpause_lost )) || print -r -- "; left $(copy_power || true)"), nothing destroyed"
+  fi
   unpaused=1 vif0=0
   chk_stop
   st=running

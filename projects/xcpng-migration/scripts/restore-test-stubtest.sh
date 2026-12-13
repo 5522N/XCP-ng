@@ -99,6 +99,11 @@ case $1 in
     fi
     [[ -e $S/flag-sr-fail-after-import ]] && print -r -- "00000000-0000-4000-8000-00000000500a x y" > $S/sr
     [[ -e $S/flag-term-at-restore ]] && kill -TERM $(<$S/scriptpid)
+    # review I1: XO created the copy, then the import "failed" (exit 1, no restoredVm), or a TERM ended the job mid-import
+    [[ -e $S/flag-untagged-copy ]] && grep -vxF restore-test $S/vm/$c/tags > $S/vm/$c/tags.n && command mv -f $S/vm/$c/tags.n $S/vm/$c/tags
+    [[ -e $S/flag-import-fail-after-copy ]] && { print "Error: import timed out"; exit 1; }
+    [[ -e $S/flag-term-in-import ]] && { kill -TERM $(<$S/scriptpid); print "Error: terminated"; exit 1; }
+    [[ -e $S/flag-pci ]] && print -r -- "0/0000:03:00.0" > $S/vm/$c/oc/pci
     fb=bk-0; [[ -e $S/flag-other-point ]] && fb=bk-1
     print "importing..."
     print -r -- "{\"restoredVm\":\"$c\",\"fromBackup\":\"$fb\",\"timestamp\":\"$(iso $(( now - 3600 )))\"}" ;;
@@ -114,7 +119,9 @@ print("bridge for %s on sock" % sys.argv[1], flush=True)
 time.sleep(30)' > $X/scripts/vnc-bridge.py
 print -r -- '#!/bin/zsh
 print -r -- "vncdo $*" >> $RST_STATE/calls
-[[ $3 == capture ]] && print "PNG" > $4' > $H/.local/share/vmh000-xcpng/vncvenv/bin/vncdo
+[[ $3 == capture ]] && print "PNG" > $4
+[[ -e $RST_STATE/flag-vif-at-shot ]] && print -r -- $RST_COPY > $RST_STATE/vif/00000000-0000-4000-8000-0000000f000a
+exit 0' > $H/.local/share/vmh000-xcpng/vncvenv/bin/vncdo
 print -r -- '#!/bin/zsh
 exec /usr/bin/python3 "$@"' > $H/.local/share/vmh000-xcpng/vncvenv/bin/python
 chmod +x $H/.local/share/vmh000-xcpng/vncvenv/bin/vncdo $H/.local/share/vmh000-xcpng/vncvenv/bin/python
@@ -168,6 +175,10 @@ case $sub in
     elif [[ -n ${a[snapshot-of]-} ]]; then
       [[ -e $S/flag-snaplist-fail ]] && exit 1
       [[ ${a[is-a-snapshot]-} == true && -e $S/flag-has-snapshot && ${a[snapshot-of]} == $RST_COPY ]] && print 00000000-0000-4000-8000-0000000005aa || print ""
+    else
+      # every VM (restore-dom0.sh copies, review I1); flag vmlist-all-fail: xe fails
+      [[ -e $S/flag-vmlist-all-fail ]] && exit 1
+      local -a all=($S/vm/*(N:t)); join $all
     fi ;;
   vm-param-get)
     [[ -d $V ]] || { print -u2 "The uuid you supplied was invalid."; exit 1; }
@@ -183,7 +194,12 @@ case $sub in
         if [[ -e $S/flag-vif-before-unpause && $u == $RST_COPY && ${a[param-key]} == restore-test-plan ]]; then
           print x >> $S/planreads; (( $(wc -l < $S/planreads) == 2 )) && print -r -- $u > $S/vif/00000000-0000-4000-8000-0000000f0006
         fi
-        [[ -f $V/oc/${a[param-key]} ]] && cat $V/oc/${a[param-key]} || { print -u2 "Key not found"; exit 1; } ;;
+        if [[ -z ${a[param-key]-} ]]; then
+          [[ -e $S/flag-oc-fail ]] && exit 1
+          local -a kv=(); for f in $V/oc/*(N); do kv+="${f:t}: $(<$f)"; done; print -r -- "${(j:; :)kv}"
+        else
+          [[ -f $V/oc/${a[param-key]} ]] && cat $V/oc/${a[param-key]} || { print -u2 "Key not found"; exit 1; }
+        fi ;;
       start-time) cat $V/start ;;
       dom-id) cat $V/domid ;;
       is-a-template|is-a-snapshot|is-control-domain)
@@ -202,8 +218,18 @@ case $sub in
     if [[ ${a[param-name]} == tags ]]; then grep -vxF -- ${a[param-key]} $V/tags > $V/tags.n; command mv -f $V/tags.n $V/tags
     else command rm -f -- $V/oc/${a[param-key]}; fi ;;
   vm-param-set)
-    for k in ${(k)a}; do [[ $k == other-config:* ]] && print -r -- ${a[$k]} > $V/oc/${k#other-config:}; done ;;
-  vif-list) [[ -e $S/flag-vif-list-fail ]] && { print -u2 "xe: connection refused"; exit 1; }; join $(vifs_of ${a[vm-uuid]}) ;;
+    for k in ${(k)a}; do [[ $k == other-config:* ]] && print -r -- ${a[$k]} > $V/oc/${k#other-config:}; done
+    # contain-before-start (M6): the guard contains the copy just after its isolation stamp
+    [[ -e $S/flag-contain-before-start && -n ${a[other-config:restore-test-plan]-} ]] && print contained >> $V/tags ;;
+  vif-list)
+    [[ -e $S/flag-vif-list-fail ]] && { print -u2 "xe: connection refused"; exit 1; }
+    # term-at-vif (review I2): the read that first shows a VIF on the RUNNING copy also brings a TERM (the Mac shutting down)
+    if [[ -e $S/flag-term-at-vif && ${a[vm-uuid]-} == $RST_COPY && ! -e $S/termvif-done && $(cat $S/vm/$RST_COPY/power 2>/dev/null) == running && -n $(vifs_of $RST_COPY) ]]; then
+      touch $S/termvif-done; kill -TERM $(<$S/scriptpid)
+    fi
+    join $(vifs_of ${a[vm-uuid]}) ;;
+  vusb-list) [[ -e $S/flag-vusb-list-fail ]] && exit 1; [[ -e $S/flag-vusb && ${a[vm-uuid]-} == $RST_COPY ]] && print 00000000-0000-4000-8000-0000000000e5 || print "" ;;
+  vgpu-list) [[ -e $S/flag-vgpu && ${a[vm-uuid]-} == $RST_COPY ]] && print 00000000-0000-4000-8000-0000000000e6 || print "" ;;
   vif-destroy) [[ -e $S/vifstick-$u ]] && exit 1; command rm -f -- $S/vif/$u ;;
   vbd-list)
     if [[ -n ${a[vdi-uuid]-} ]]; then join $(vbds_where 3 ${a[vdi-uuid]})
@@ -283,6 +309,7 @@ new_host() {
   [[ -e $S/flag-low-storage ]] && print -r -- "00000000-0000-4000-8000-00000000500a 1000000000000 990000000000" > $S/sr
   [[ -e $S/flag-over80 ]] && print -r -- "00000000-0000-4000-8000-00000000500a 1000000000000 700000000000" > $S/sr
   [[ -e $S/flag-source-rto ]] && print -r -- $OTHER > $S/vm/$SRC/oc/restore-test-of
+  [[ -e $S/flag-pci-source ]] && print -r -- "0/0000:03:00.0" > $S/vm/$SRC/oc/pci
   command rm -rf -- $H/.local/share/vmh000-xcpng/restores $H/.local/share/vmh000-xcpng/ops.lock
   return 0
 }
@@ -572,6 +599,79 @@ b1=$(print -r -- "$calls" | sed -n 's/^vnc-bridge .* \([0-9]*\)$/\1/p')
 run_live guest-a $SRC
 b2=$(print -r -- "$calls" | sed -n 's/^vnc-bridge .* \([0-9]*\)$/\1/p' | tail -1)
 [[ -n $b1 && $b1 == $b2 ]] && (( b1 >= 6100 && b1 <= 6999 )) && ok "R6: bridge socket number $b1 derived from the plan id" || bad "R6: bridge numbers '$b1' '$b2'"
+
+# ===== final review fixes (2026-12-13) =====
+# I1 the import fails AFTER XO created the copy: the copy is found by the before/after listing, named (STEP imported),
+# isolated with this plan's stamp, kept halted; the final line and PROOF name it
+new_host import-fail-after-copy
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED import "*"$COPY"*halted* ]] && ok "I1: failed import that left a copy -> RESTORE_FAILED import naming the copy, halted" || bad "I1: rc $rc last '$last'"
+print -r -- "$out" | grep -q "^STEP imported $COPY " && ok "I1: STEP imported names the found copy (the broker records it)" || bad "I1: no STEP imported line"
+copy_isolated && [[ $(copy_power) == halted && $(cat $S/vm/$COPY/oc/restore-test-plan 2>/dev/null) == $PLAN ]] && ! has "xe vm-start" &&
+  ok "I1: the found copy is isolated, stamped with this plan, halted, never started" || bad "I1: isolated=$(copy_isolated && print yes || print no) stamp=$(cat $S/vm/$COPY/oc/restore-test-plan 2>/dev/null)"
+[[ $(pj .copy_uuid) == $COPY ]] && ok "I1: PROOF names the found copy" || bad "I1: proof copy $(pj .copy_uuid)"
+[[ $last != *"NOT isolated"* ]] && ok "I1: an isolated copy is not called NOT isolated" || bad "I1: '$last'"
+inv I1
+# I1b a TERM during the import, the copy created: exit 143, the copy found and isolated, STEP imported names it
+new_host term-in-import
+run_live guest-a $SRC
+[[ $rc == 143 ]] && ! print -r -- "$out" | grep -qE '^RESTORE_' && print -r -- "$out" | grep -q "^STEP imported $COPY " && copy_isolated && [[ $(copy_power) == halted ]] &&
+  ok "I1b: TERM during the import -> exit 143, the found copy named and isolated" || bad "I1b: rc $rc isolated=$(copy_isolated && print yes || print no) out: $(print -r -- "$out" | tail -2 | tr '\n' '|')"
+inv I1b
+# I1c the copy left by the failed import lacks the restore-test tag: never written to, and the final line says NOT isolated
+new_host import-fail-after-copy untagged-copy
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED import "*"NOT isolated"*$COPY* ]] && ! has "xe vif-destroy" && ok "I1c: an untagged left copy -> named NOT isolated, nothing written" || bad "I1c: rc $rc last '$last'"
+inv I1c
+# I1d the import fails and no copy appears: no write, PROOF copy null, the final line says a copy may still appear
+new_host import-fail
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED import "*"may still appear"* && $(pj .copy_uuid) == null ]] && ok "I1d: no copy after a failed import -> says a copy may still appear" || bad "I1d: rc $rc last '$last'"
+# I1e the copies cannot be listed before the import: refused, nothing restored
+new_host vmlist-all-fail
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED gates "* ]] && ! has "xo-backup restore" && ok "I1e: copies unlistable before the import -> RESTORE_FAILED gates, nothing restored" || bad "I1e: rc $rc last '$last'"
+# NI a VIF stays on the copy after a half-failed strip: the final line says NOT isolated
+new_host vif-stick
+run_live guest-a $SRC
+[[ $last == *"NOT isolated"* ]] && ok "NI: a copy whose read-back failed is called NOT isolated" || bad "NI: '$last'"
+# I2 a VIF on the RUNNING copy while a TERM is pending: paused first (not a clean shutdown), then exit 143
+new_host vif-after-boot term-at-vif
+run_live guest-a $SRC
+[[ $rc == 143 && $(copy_power) == paused ]] && has "xe vm-pause uuid=$COPY" && ! has "xe vm-shutdown" &&
+  ok "I2: VIF with a TERM pending -> paused before the stop, no shutdown request, exit 143" || bad "I2: rc $rc power $(copy_power) shutdown=$(has 'xe vm-shutdown' && print yes || print no)"
+inv I2
+# M4 a VIF appears during the screenshot, or during the clean shutdown: paused at once, RESTORE_FAILED isolate
+for fl in vif-at-shot vif-at-shutdown; do
+  new_host $fl
+  run_live guest-a $SRC
+  [[ $rc == 1 && $last == "RESTORE_FAILED isolate "*paused* && $(copy_power) == paused ]] && has "xe vm-pause uuid=$COPY" && ! has vm-uninstall &&
+    ok "M4 $fl: VIF -> paused at once, RESTORE_FAILED isolate, kept" || bad "M4 $fl: rc $rc last '$last' power $(copy_power)"
+  inv "M4 $fl"
+done
+# M5 passthrough: the source carries PCI passthrough (refused before the import); the copy gains a VUSB (refused at start)
+new_host pci-source
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED source "*passthrough* ]] && ! has "xo-backup restore" && ok "M5: PCI passthrough on the source -> refused before the import" || bad "M5 pci: rc $rc last '$last'"
+new_host vusb
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED start "*passthrough* ]] && ! has "xe vm-start" && [[ $(copy_power) == halted ]] && ok "M5: a VUSB on the copy -> never started" || bad "M5 vusb: rc $rc last '$last'"
+inv "M5 vusb"
+new_host vusb-list-fail
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED source "* ]] && ! has "xo-backup restore" && ok "M5: an unreadable VUSB list fails closed" || bad "M5 vusb-list-fail: rc $rc last '$last'"
+new_host pci-source
+run_dry guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED source "*passthrough* ]] && ok "M5: a dry run sees the passthrough too" || bad "M5 dry: rc $rc last '$last'"
+# M6 the copy is contained between its isolation and its start: refused, never started
+new_host contain-before-start
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED start "*contained* ]] && ! has "xe vm-start" && ok "M6: a contained copy is never started" || bad "M6: rc $rc last '$last'"
+inv M6
+# M2 the restore point is carried as XO's backup id AND its time
+new_host
+run_live guest-a $SRC
+[[ $(pj .restore_point) == bk-0 && $(pj .restore_point_at) == 20[0-9][0-9]-*T*Z ]] && ok "M2: PROOF restore_point = XO's id, restore_point_at = its ISO time" || bad "M2: $(pj '[.restore_point,.restore_point_at]')"
 
 # ===== Q. dry run: reads only, prints the planned xe steps (Ambition 5) =====
 new_host

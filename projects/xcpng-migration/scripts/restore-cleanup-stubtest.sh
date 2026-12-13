@@ -52,6 +52,8 @@ S=$RST_STATE cmd=${@[-1]}
 print -r -- "ssh $cmd" >> $S/calls
 if [[ $cmd == "bash -s -- "* ]]; then
   a=(${(Q)${(z)${cmd#bash -s -- }}})
+  # unpause-reply-lost (final review I3): dom0 runs the unpause, but its answer never reaches the Mac
+  if [[ -e $S/flag-unpause-reply-lost && $a[1] == unpause ]]; then /bin/bash -s -- "${a[@]}" >/dev/null 2>&1; exit 255; fi
   exec /bin/bash -s -- "${a[@]}"
 fi
 print -r -- "VIOLATION ssh other than the dom0 script: $cmd" >> $S/violations
@@ -269,6 +271,24 @@ run_live $COPY $SRC $STAMP
 [[ $rc == 0 && $last == "RESTORE_CLEANED $COPY" ]] && has "xe vm-shutdown uuid=$COPY" && ! has "xe vm-pause" && ! copy_exists &&
   ok "C18: running copy with a VIF -> clean shutdown, removed" || bad "C18: rc $rc last '$last'"
 inv C18
+
+# ===== final review fixes (2026-12-13) =====
+# I3 the unpause ran on dom0 but its answer was lost: the copy is found running and paused again, and the text says so
+new_host paused unpause-reply-lost
+run_live $COPY $SRC $STAMP
+[[ $rc == 1 && $last == "RESTORE_FAILED cleanup "*"paused again"* && $(copy_power) == paused ]] && has "xe vm-unpause uuid=$COPY" && has "xe vm-pause uuid=$COPY" && ! has vm-uninstall &&
+  ok "I3: unpause reply lost -> the running copy paused again, RESTORE_FAILED says so" || bad "I3: rc $rc power $(copy_power) last '$last'"
+inv I3
+# I3b a refused unpause (a VIF in the same dom0 call): not called unpaused, not paused again
+new_host paused vif-before-unpause
+run_live $COPY $SRC $STAMP
+[[ $last != *"paused again"* && $last != *"unpaused it"* ]] && ok "I3b: a refused unpause is not reported as unpaused" || bad "I3b: '$last'"
+# I2 a VIF on the running copy during the shutdown wait with a TERM pending: paused first, then exit 143
+new_host running vif-at-shutdown term-at-vif
+run_live $COPY $SRC $STAMP
+[[ $rc == 143 && $(copy_power) == paused ]] && has "xe vm-pause uuid=$COPY" && ! has vm-uninstall &&
+  ok "I2: VIF with a TERM pending -> paused before the stop, exit 143" || bad "I2: rc $rc power $(copy_power) out $(print -r -- "$out" | tail -1)"
+inv I2
 
 # C14 dry run: reads only, plans printed
 new_host running
