@@ -43,7 +43,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { entryContent, memoryPurpose } from "./audit.ts";
-import { batchHash, CAUSE_MAX, DRAFTS_OPEN_MAX, FIX_MAX, MemoryError, sortDraftIds, TITLE_MAX, type MemoryContent } from "./memory.ts";
+import { batchHash, CAUSE_MAX, DRAFTS_OPEN_MAX, FIX_MAX, MEMORY_WITHHELD, MemoryError, sortDraftIds, TITLE_MAX, type MemoryContent } from "./memory.ts";
 import { ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The one Host the tokenless surface answers (from ORIGIN_BROKER: "localhost:8471"). */
@@ -170,8 +170,9 @@ export type CeremonyMemory = {
 	getDraft: (id: string) => any;
 	validate: (c: unknown) => { ok: true; content: MemoryContent } | { ok: false; why: string };
 	setDraft: (id: string, status: "confirmed" | "dismissed" | "expired") => any;
-	/** Every entry line of the file (memory.ts allEntries), to refuse a draft an owner entry already came from. */
-	allEntries: () => any[];
+	/** The draft ids an owner entry carries, from the COVERED entries only (memory.ts ownedDraftIds); null while memory is held
+	 *  back or the entries file cannot be read (fix round 3, re-review N6: then options and confirm answer MEMORY_WITHHELD). */
+	ownedDrafts: () => Set<string> | null;
 	/** The current entries (memory.ts current): a supersede or retract draft shows the entry it replaces from here, and is
 	 *  refused when that entry is no longer current (fix round 1, review I1). */
 	current: () => any[];
@@ -372,7 +373,10 @@ export function createCeremony(d: CeremonyDeps) {
 		}
 		const ids = sortDraftIds([...sent.keys()]);
 		const current = new Map<string, any>(m.current().map((e: any) => [e.id, e]));
-		const owned = new Set(m.allEntries().filter((e: any) => e?.author === "owner" && typeof e?.draft === "string").map((e: any) => e.draft));
+		// Fix round 3 (re-review N6): "already confirmed" is decided from the covered entries only, as reconciliation is; while it is
+		// not known which entries the trail covers, nothing is decided (409, the fixed text GET /v1/memory uses too).
+		const owned = m.ownedDrafts();
+		if (owned === null) throw new CeremonyError(409, MEMORY_WITHHELD);
 		const drafts = ids.map((id) => {
 			const x = m.getDraft(id);
 			if (!x) throw new CeremonyError(404, `no draft ${id}`);

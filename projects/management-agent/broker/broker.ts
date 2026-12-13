@@ -2546,7 +2546,7 @@ export function ceremonyMemoryOf(m: MemoryStore): CeremonyMemory {
 	// page never decides on drafts from a stale hold state (held after a fault that is gone, or free while coverage is unknown).
 	const r = <T>(fn: () => T): T => { memoryHoldRefresh(m); return fn(); };
 	return { openDrafts: () => r(() => m.openDrafts()), getDraft: (id: string) => r(() => m.getDraft(id)), validate: (c: unknown) => m.validate(c),
-		setDraft: (id, status) => r(() => m.setDraft(id, status)), allEntries: () => m.allEntries(), current: () => r(() => m.current()),
+		setDraft: (id, status) => r(() => m.setDraft(id, status)), ownedDrafts: () => r(() => m.ownedDraftIds()), current: () => r(() => m.current()),
 		write: (items, rec) => memoryWrite(items as MemoryWriteItem[], rec as any) };
 }
 /**
@@ -3491,15 +3491,35 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			const lst = J((await rawHttp(port, "GET", "/ceremony/memory/drafts", H)).text);
 			const disA = await post(`/ceremony/memory/drafts/${dA.id}/dismiss`, {}), disB = await post(`/ceremony/memory/drafts/${dB.id}/dismiss`, {});
 			const statusA = mm.getDraft(dA.id)?.status;
+			// Fix round 3 (re-review N6): options while held answer MEMORY_WITHHELD (not "already confirmed", from an uncovered entry).
+			const optHeld = await post("/ceremony/memory/options", { drafts: [{ id: dA.id, content: cc(2) }] });
+			// Fix round 3 (re-review N7): a draft (hand-written, d3) whose 14 days run out inside the hold, the hold having begun two
+			// hours ago (its recorded start moved back) and the draft expiring one hour ago: it stays open while held.
+			const nowMs = Date.now();
+			writeFileSync(mm.heldFile, `${JSON.stringify({ at: new Date(nowMs - 2 * 3_600_000).toISOString() })}\n`, { mode: 0o600 });
+			appendFileSync(mm.draftsFile, `${JSON.stringify({ id: "d3", kind: "entry", ...cc(4), at: new Date(nowMs - 14 * 86_400_000 - 3_600_000).toISOString(),
+				expires: new Date(nowMs - 3_600_000).toISOString(), source: { conversation: "triage", by: "triage" }, status: "open" })}\n`);
+			const lstHeld = J((await rawHttp(port, "GET", "/ceremony/memory/drafts", H)).text);
+			const d3Held = mm.getDraft("d3")?.status;
 			check("memory T3 fix 2 (N1): with a torn audit line at start and an uncovered owner entry carrying d<n>, memory is held back: d<n> stays OPEN (no reconcile), reads serve only covered entries, and dismissing ANY draft is 409 \"memory withheld: audit trail not intact\"",
 				heldAtCreation && r0 === null && r1 !== null && mm.isHeld() && statusA === "open" && mm.current().map((e) => e.id).join() === "m1"
 					&& (lst?.drafts ?? []).some((x: any) => x.id === dA.id) && disA.status === 409 && J(disA.text)?.error === MEMORY_WITHHELD && disB.status === 409 && J(disB.text)?.error === MEMORY_WITHHELD
 					&& mm.getDraft(dB.id)?.status === "open", `${r0} | ${r1} | held ${mm.isHeld()} ${statusA} ${disA.status} ${disA.text.slice(0, 80)} ${disB.status}`);
+			check("memory T3 fix 3 (N6): options for that draft while held answer 409 \"memory withheld: audit trail not intact\", not \"already confirmed\" from the uncovered entry",
+				optHeld.status === 409 && J(optHeld.text)?.error === MEMORY_WITHHELD, `${optHeld.status} ${optHeld.text.slice(0, 120)}`);
+			check("memory T3 fix 3 (N7): a draft whose 14 days run out while memory is held back is still open and listed",
+				d3Held === "open" && (lstHeld?.drafts ?? []).some((x: any) => x.id === "d3"), `${d3Held}`);
 			startAudit();                                                                           // the chain is whole again
 			const r2 = await memoryRepair("broker start");                                          // cut: the uncovered m2 set aside
 			const oA = J((await post("/ceremony/memory/options", { drafts: [{ id: dA.id, content: cc(2) }] })).text);
 			const cA = await post("/ceremony/memory/confirm", { drafts: [{ id: dA.id, content: cc(2) }], assertion: softAssertion(kr, oA?.publicKey?.challenge, ORIGIN_BROKER) });
 			const m2 = mm.allEntries().find((e) => e.id === "m2");
+			const d3After = mm.getDraft("d3");
+			const o3 = J((await post("/ceremony/memory/options", { drafts: [{ id: "d3", content: cc(4) }] })).text);
+			const c3 = await post("/ceremony/memory/confirm", { drafts: [{ id: "d3", content: cc(4) }], assertion: softAssertion(kr, o3?.publicKey?.challenge, ORIGIN_BROKER) });
+			check("memory T3 fix 3 (N7): after release d3 is open with at least 24 h left (its recorded hold start removed) and is confirmed with Touch ID",
+				d3After?.status === "open" && Date.parse(d3After.expires) >= Date.now() + 23 * 3_600_000 && !existsSync(mm.heldFile) && c3.status === 200 && mm.getDraft("d3")?.status === "confirmed",
+				`${d3After?.status} ${d3After?.expires} ${c3.status} ${c3.text.slice(0, 120)}`);
 			check("memory T3 fix 2 (N1): once the chain is whole and the uncovered tail is cut, d<n> is still open and is confirmed with Touch ID (m2 by the owner from it); memory is no longer held",
 				r2 === null && !mm.isHeld() && cA.status === 200 && m2?.author === "owner" && m2.draft === dA.id && (m2.assertion as any)?.origin === ORIGIN_BROKER && mm.getDraft(dA.id)?.status === "confirmed",
 				`${r2} ${cA.status} ${cA.text.slice(0, 160)}`);

@@ -32,7 +32,7 @@
 // import-safe for the agent-side tools and self-tests). The append mirrors audit.ts appendRecord: one write, fsync, and a
 // failed or short write is cut back to the size before it.
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson } from "./canonical.ts";
 
@@ -105,6 +105,9 @@ export const ASSERTION_MAX_BYTES = 8192;
 export const CONVERSATION_MAX = 64;
 export const DRAFTS_OPEN_MAX = 20;
 export const DRAFT_TTL_MS = 14 * 24 * 3600_000;
+/** Task 3 fix round 3 (re-review N7): a draft whose expiry passed while memory was held back gets its remaining lifetime at the
+ *  hold's start back on release, but at least this long. */
+export const DRAFT_EXTEND_MIN_MS = 24 * 3600_000;
 /** The triage context section lists at most this many entries; matching() never returns more. */
 export const MATCH_MAX = 5;
 /** Bounds on what matching() reads, so a flood of alerts cannot make it slow (the context is cut long before this). */
@@ -541,7 +544,40 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	 *  uncovered owner entry may be cut aside later, and its draft must stay open and confirmable. A plain store (no broker, the
 	 *  store's own self-test) is never held. */
 	let held = false;
-	const withhold = (on: boolean): void => { held = !!on; };
+	/** Fix round 3 (re-review N7): the hold's start, kept in `held-since.json` (mode 600) so a hold that spans a broker restart
+	 *  keeps its true start. Written when a hold begins (unless one is already recorded), removed on release. */
+	const heldFile = join(dir, "held-since.json");
+	const heldSince = (): number | null => {
+		try { const t = Date.parse(JSON.parse(readFileSync(heldFile, "utf8"))?.at); return Number.isFinite(t) ? t : null; } catch { return null; }
+	};
+	/** On release: every OPEN draft whose expiry fell inside the hold gets back the lifetime it had left when the hold began, but at
+	 *  least DRAFT_EXTEND_MIN_MS from now (an `extend` line each; one note naming how many). Drafts already past expiry when the
+	 *  hold began are not extended (the next free read expires them). Never throws: a failure leaves them to expire as usual. */
+	const release = (): void => {
+		try {
+			const start = heldSince();
+			if (start !== null) {
+				const now = deps.now().getTime();
+				let n = 0;
+				for (const d of loadDrafts()) {
+					const exp = Date.parse(d.expires);
+					if (d.status !== "open" || !(exp > start && exp <= now)) continue;
+					const until = new Date(now + Math.max(exp - start, DRAFT_EXTEND_MIN_MS)).toISOString();
+					ensureDir(dir);
+					appendLine(draftsFile, { extend: d.id, expires: until, at: new Date(now).toISOString() }, io);
+					n++;
+				}
+				if (n) deps.note?.(`Memory drafts extended** (broker): ${n} draft${n === 1 ? "" : "s"} whose expiry passed while memory was held back got ${n === 1 ? "its" : "their"} remaining lifetime back (at least 24 h).`);
+			}
+		} catch { /* the drafts expire as usual */ }
+		try { rmSync(heldFile, { force: true }); } catch { /* removed at the next release */ }
+	};
+	const withhold = (on: boolean): void => {
+		if (on && !held) {
+			held = true;
+			try { if (heldSince() === null) { ensureDir(dir); writeFileSync(heldFile, `${JSON.stringify({ at: deps.now().toISOString() })}\n`, { mode: 0o600 }); } } catch { /* no start recorded: nothing is extended */ }
+		} else if (!on && held) { held = false; release(); }
+	};
 	/** The verified entries as reads see them (limited by serveUpTo; held: at most serveUpTo, 0 by default). */
 	const readEntries = (): MemoryEntry[] => { const es = entriesOrThrow(); const lim = held ? (readLimit ?? 0) : readLimit; return lim === null ? es : es.slice(0, lim); };
 	/** Every verified line of the file, ignoring serveUpTo (the audit verifier's reader: it must see uncovered lines). */
@@ -616,7 +652,12 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		const byId = new Map<string, MemoryDraft>();
 		for (let i = 0; i < lines.length; i++) {
 			const l = lines[i];
-			if (typeof l.set === "string") {
+			if (typeof l.extend === "string") {
+				// Fix round 3 (re-review N7): a release's extension of an OPEN draft's expiry; a later time only. Anything else is ignored.
+				const d = byId.get(l.extend);
+				if (!d) throw new MemoryError(500, `drafts file is broken: line ${i + 1} extends an unknown draft`);
+				if (d.status === "open" && isStr(l.expires) && Date.parse(l.expires) > Date.parse(d.expires)) d.expires = l.expires;
+			} else if (typeof l.set === "string") {
 				const d = byId.get(l.set);
 				if (!d) throw new MemoryError(500, `drafts file is broken: line ${i + 1} sets an unknown draft`);
 				// Only open -> confirmed | dismissed | expired is a real move. Anything else (a hand edit reopening a dismissed
@@ -664,7 +705,9 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			}
 			if (fixed.length) deps.note?.(`Memory drafts reconciled** (broker): ${fixed.join(", ")} marked confirmed: an owner entry already carries ${fixed.length === 1 ? "its id" : "their ids"} (its status line was missing).`);
 		}
-		for (const d of ds) {
+		// Fix round 3 (re-review N7): no draft expires by the clock while memory is held back (its confirm may be waiting on the
+		// hold); the lifetime lost inside the hold is given back on release.
+		for (const d of held ? [] : ds) {
 			if (d.status === "open" && Date.parse(d.expires) <= now.getTime()) {
 				ensureDir(dir);
 				appendLine(draftsFile, { set: d.id, status: "expired", at: now.toISOString() }, io);
@@ -760,5 +803,5 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		return d;
 	};
 
-	return { validate, append, prepare, appendPrepared, truncateTo, setAsideTail, entriesSize, serveUpTo, withhold, isHeld: () => held, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
+	return { validate, append, prepare, appendPrepared, truncateTo, setAsideTail, entriesSize, serveUpTo, withhold, isHeld: () => held, ownedDraftIds, heldFile, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
 }

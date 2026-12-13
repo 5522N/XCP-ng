@@ -67,7 +67,7 @@ mem.addDraft({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, 
 mem.append("entry", { match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after a firmware flash", cause: "The slot sensor reads 8 C higher for an hour.", fix: "Wait an hour.", plans: [], refs: [] }, { author: "claude-code" });
 mem.addDraft({ match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after any reboot", cause: "Seen after reboots too.", fix: "Wait an hour.", plans: [], refs: [] }, { conversation: "triage", by: "triage" }, { kind: "supersede", target: "m1", reason: "seen after reboots too" });
 const memWrites = [];
-const memory = { openDrafts: () => mem.openDrafts(), getDraft: (id) => mem.getDraft(id), validate: (c) => mem.validate(c), setDraft: (id, st) => mem.setDraft(id, st), allEntries: () => mem.allEntries(), current: () => mem.current(),
+const memory = { openDrafts: () => mem.openDrafts(), getDraft: (id) => mem.getDraft(id), validate: (c) => mem.validate(c), setDraft: (id, st) => mem.setDraft(id, st), ownedDrafts: () => mem.ownedDraftIds(), current: () => mem.current(),
 	write: async (items, rec) => { const lines = mem.prepare(items); if (batchHash(lines) !== rec.content_hash) throw new VerbError(409, "content hash mismatch"); mem.appendPrepared(lines); memWrites.push(rec); return lines; } };
 let verifies = 0;
 const cer = createCeremony({

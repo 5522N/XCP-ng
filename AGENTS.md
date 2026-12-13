@@ -246,7 +246,9 @@ Since stage 2 the broker's own page is the ONLY place a plan is approved or a pa
   text only (field values and textContent, control and bidi characters as escapes) and links to no other origin. Dismissing an
   OPEN draft needs no passkey; while the broker does not know which entries the audit trail covers (a torn or unreadable chain,
   an uncovered tail not yet cut, an unreadable entries file) every dismissal is refused with "memory withheld: audit trail not
-  intact" and no draft is marked confirmed from an entry. A push "Memory drafts waiting: N" (the count only) goes at most once per 24 hours, 09:00-21:30
+  intact", options and confirm answer the same, no draft is marked confirmed from an entry, and no draft expires (on release a
+  draft whose expiry passed during the hold gets its remaining lifetime back, at least 24 hours; the hold's start is kept in
+  `memory/held-since.json`). A push "Memory drafts waiting: N" (the count only) goes at most once per 24 hours, 09:00-21:30
   local. Memory never acts.
 
 ## Incident memory (roadmap 3.3)

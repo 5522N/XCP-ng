@@ -476,7 +476,7 @@ export async function ceremonySelftest(check: Check) {
 				logmd: async (x: string) => { mlogs.push(x); }, push: async (title: string, text: string) => { mpushes.push({ title, text }); },
 				setTimer: (fn: () => void, ms: number) => { const x = { fn, ms }; mtimers.push(x); return x; },
 				clearTimer: (h: unknown) => { const i = mtimers.indexOf(h as any); if (i >= 0) mtimers.splice(i, 1); },
-				memory: () => ({ openDrafts: () => st.openDrafts(), getDraft: (id: string) => st.getDraft(id), validate: (c: unknown) => st.validate(c), allEntries: () => st.allEntries(), current: () => st.current(),
+				memory: () => ({ openDrafts: () => st.openDrafts(), getDraft: (id: string) => st.getDraft(id), validate: (c: unknown) => st.validate(c), ownedDrafts: () => st.ownedDraftIds(), current: () => st.current(),
 					setDraft: (id: string, status: any) => { if (status === "confirmed" && failConfirmOnce) { failConfirmOnce = false; throw new Error("planted: the status line failed"); } return st.setDraft(id, status); },
 					write: async (items: any[], rec: any) => {
 						const lines = st.prepare(items as any);
@@ -543,6 +543,22 @@ export async function ceremonySelftest(check: Check) {
 				const expiredLine = readFileSync(join(memDir, "drafts.jsonl"), "utf8").includes(`"set":"${dD.id}","status":"expired"`);
 				check("memory T3 fix 1 (I2): a draft that expired between the confirm's check and its status line ends confirmed (not stuck)",
 					expiredLine && cD.status === 200 && JSON.stringify(json(cD.text)?.stuck) === "[]" && st.getDraft(dD.id)?.status === "confirmed", `${cD.status} ${cD.text.slice(0, 160)} ${st.getDraft(dD.id)?.status}`);
+				// Fix round 3 (re-review N7): no expiry by the clock while held; on release the lifetime left at the hold's start comes
+				// back, at least 24 h. dF's hold begins an hour before its expiry and lasts past it.
+				const dF = draft(9);
+				const expF = Date.parse(dF.expires);
+				t = expF - 3_600_000; st.withhold(true);
+				t = expF + 5 * 3_600_000;
+				const heldRead = st.openDrafts().some((x) => x.id === dF.id), heldStatus = st.getDraft(dF.id)?.status;
+				const notesN7 = notes.length;
+				st.withhold(false);
+				const afterF = st.getDraft(dF.id);
+				const oF = await optsFor(dF.id);
+				const cF = await confirmWith(dF.id, oF);
+				check("memory T3 fix 3 (N7): a draft whose expiry passes while memory is held back stays open; on release it gets at least 24 h (one note naming how many) and is confirmable",
+					heldRead && heldStatus === "open" && afterF?.status === "open" && st.getDraft(dF.id)?.status === "confirmed" && notes.length === notesN7 + 1 && /1 draft whose expiry passed while memory was held back/.test(notes[notesN7] ?? "")
+						&& readFileSync(join(memDir, "drafts.jsonl"), "utf8").includes(`"extend":"${dF.id}","expires":"${new Date(t + 24 * 3_600_000).toISOString()}"`) && cF.status === 200 && !existsSync(join(memDir, "held-since.json")),
+					`${heldRead} ${heldStatus} ${afterF?.status} ${JSON.stringify(notes.slice(notesN7))} ${cF.status} ${cF.text.slice(0, 100)}`);
 				// M5: the dismissal burst: three inside a minute give one push at once and one timer push with the count (2); one more
 				// counted at shutdown goes to LOG.md, not a push.
 				t += 61_000;
