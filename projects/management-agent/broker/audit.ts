@@ -23,7 +23,7 @@
 // chain, and whose plan file is gone. The broker never deletes plan files and keeps no plan index, so in practice a gap
 // means someone removed a plan file by hand.
 import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
 import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
@@ -46,17 +46,45 @@ export type PasskeyApproval = {
 };
 /** How a plan was approved. "unproven": a passkey approval with no kept assertion (a plan approved before the trail began and
  *  finished after it): the verifier accepts it but counts it apart, since nothing proves it. */
-export type Approval = PasskeyApproval | { via: "policy"; rule: string } | { via: "none" } | { via: "unproven"; by: string };
+export type Approval = (PasskeyApproval & { refused?: true })
+	| { via: "policy"; rule: string; rule_id: string; refused?: true }
+	| { via: "none" } | { via: "unproven"; by: string };
+
+/** Fix round 1 (5): the broker's ONLY policy approval paths (plans.ts markApproved with a rule id), and the verbs each may
+ *  approve. A policy record whose rule id is not here, or whose verb its rule cannot approve, fails verification: a plan-file
+ *  edit can no longer turn the owner's approval of an owner-only verb into a "policy" record.
+ *    sandbox-quota     create(): sandbox_create / sandbox_reset within the owner's quota (PHASE7.md S5)
+ *    window            create(): vm_setup / vm_exec inside a delegated window the owner approved (phase 10 stage 3)
+ *    containment       create(): vm_contain that the guard's policy allows (phase 8)
+ *    restore-rotation  createRotation(): restore_test with RESTORE_POLICY=auto (roadmap 2.7, R1)
+ *    autopilot         createInternal(): the autopilot's own rb_* runbooks (phase 8b) */
+export const POLICY_RULES: Readonly<Record<string, (verb: string) => boolean>> = {
+	"sandbox-quota": (v) => v === "sandbox_create" || v === "sandbox_reset",
+	window: (v) => v === "vm_setup" || v === "vm_exec",
+	containment: (v) => v === "vm_contain",
+	"restore-rotation": (v) => v === "restore_test",
+	autopilot: (v) => /^rb_(start|reboot|service|backup|snapshot|patch)$/.test(v),
+};
+/** The rule id of a policy approval: the one markApproved stored, else (plans approved before rule ids existed) derived from
+ *  the verb and how it was approved. "unknown" when nothing fits: such a record fails verification. */
+export function policyRuleOf(verb: string, via: string | undefined, stored: unknown): string {
+	if (typeof stored === "string" && stored in POLICY_RULES) return stored;
+	if (via === "autopilot") return "autopilot";
+	for (const [id, ok] of Object.entries(POLICY_RULES)) if (id !== "autopilot" && ok(verb)) return id;
+	return POLICY_RULES.autopilot(verb) ? "autopilot" : "unknown";
+}
 export type AuditRecord = {
 	v: 1; seq: number; at: string; prev: string; plan: string | null; verb: string | null; digest: string | null;
 	summary: string; resolved: unknown; approval: Approval; outcome: string; exit: number | null; final_line: string;
 	finished_at: string | null; late?: true; hash: string; sig: string;
 };
 export type UnsealedRecord = Omit<AuditRecord, "hash" | "sig">;
+/** A plan's decision as the audit reads it (plans.ts Plan["decision"], structurally). */
+export type PlanDecision = { kind: string; at?: string; by?: string; via?: string; reason?: string; policy_rule?: string; assertion?: Partial<Omit<PasskeyApproval, "via">> };
 /** The part of a plan file the audit reads (plans.ts Plan, structurally; this module must not import plans.ts). */
 export type PlanLike = {
 	id: string; verb: string; resolved: unknown; summary: string; status: string;
-	decision?: { kind: string; at?: string; by?: string; via?: string; reason?: string; assertion?: Partial<Omit<PasskeyApproval, "via">> };
+	decision?: PlanDecision & { prior?: PlanDecision };
 	approved_digest?: string; lapsed?: string; final_at?: string;
 	job?: { exit?: number; finished?: string }; result?: unknown;
 };
@@ -72,11 +100,20 @@ const oneLine = (t: unknown, n: number) => String(t ?? "").replace(/[\u0000-\u00
  *  and a plan sent back to the owner loses it: those are "none"). An approval by policy, a window or the autopilot is
  *  "policy" with the broker's own text as its rule. */
 export function approvalOf(p: PlanLike): Approval {
-	const dc = p.decision;
-	if (!dc || dc.kind !== "approved") return { via: "none" };
+	// Fix round 1 (6): a plan denied at run time AFTER an approval keeps that approval under decision.prior; the record keeps
+	// it too (marked refused), so the owner's approval evidence is not lost when the broker refuses to run the plan.
+	const cur = p.decision;
+	if (cur && cur.kind !== "approved" && cur.prior?.kind === "approved") {
+		const a = approvalFrom(p.verb, cur.prior);
+		return a.via === "passkey" || a.via === "policy" ? { ...a, refused: true } : a;
+	}
+	if (!cur || cur.kind !== "approved") return { via: "none" };
+	return approvalFrom(p.verb, cur);
+}
+function approvalFrom(verb: string, dc: PlanDecision): Approval {
 	// A plan approved before `via` existed: a text ending in a passkey fingerprint is the owner's (plans.ts approvedByPolicy).
 	const passkey = dc.via === "passkey" || (!dc.via && /\([0-9a-f]{4}(?::[0-9a-f]{4}){3}\)$/.test(String(dc.by ?? "")));
-	if (!passkey) return { via: "policy", rule: oneLine(`${dc.via ?? "policy"}: ${dc.by ?? ""}`, 200) };
+	if (!passkey) return { via: "policy", rule: oneLine(`${dc.via ?? "policy"}: ${dc.by ?? ""}`, 200), rule_id: policyRuleOf(String(verb), dc.via, dc.policy_rule) };
 	const a = dc.assertion;
 	const str = (x: unknown) => typeof x === "string" && x.length > 0 && x.length <= 16384;
 	if (a && str(a.credential) && str(a.purpose) && str(a.nonce) && str(a.origin) && str(a.authenticatorData) && str(a.clientDataJSON) && str(a.signature)) {
@@ -101,7 +138,8 @@ export function finalLineOf(p: PlanLike, scrub: (t: string) => string = (t) => t
 /** The digest the record names: what the owner (or the policy) approved (approved_digest) when the plan was approved, since
  *  that is what a passkey approval's purpose signed; otherwise the content digest of the plan as it ended. */
 function digestOf(p: PlanLike): string {
-	if (p.decision?.kind === "approved" && typeof p.approved_digest === "string" && HEX64.test(p.approved_digest)) return p.approved_digest;
+	const approved = p.decision?.kind === "approved" || p.decision?.prior?.kind === "approved";
+	if (approved && typeof p.approved_digest === "string" && HEX64.test(p.approved_digest)) return p.approved_digest;
 	return planDigest(p);
 }
 
@@ -129,12 +167,27 @@ export function sealRecord(r: UnsealedRecord, privateKey: KeyObject): AuditRecor
 }
 /** Append one sealed record as one line, in ONE write, flushed to disk (fsync). The directory is made mode 700 and the file
  *  is kept mode 600. Throws on a write error (the caller logs it; the late replay catches the plan at the next start). */
-export function appendRecord(file: string, r: AuditRecord): void {
+export function appendRecord(file: string, r: AuditRecord, io: AppendIo = {}): void {
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 	const fd = openSync(file, "a", 0o600);
-	try { writeSync(fd, `${JSON.stringify(r)}\n`); fsyncSync(fd); } finally { closeSync(fd); }
+	try {
+		// Fix round 1 (2): the size before the write. A failed or short write, or a failed fsync, is cut back to it, so no
+		// fragment is left for the next append to follow (that record's plan is caught by the late replay).
+		const before = fstatSync(fd).size;
+		try {
+			const line = Buffer.from(`${JSON.stringify(r)}\n`);
+			const n = (io.write ?? ((f, b) => writeSync(f, b)))(fd, line);
+			if (n !== line.length) throw new Error(`short write (${n} of ${line.length} bytes)`);
+			(io.fsync ?? fsyncSync)(fd);
+		} catch (e) {
+			ftruncateSync(fd, before); fsyncSync(fd); // throws in turn if even that fails: the caller then switches appends off
+			throw e;
+		}
+	} finally { closeSync(fd); }
 	chmodSync(file, 0o600);
 }
+/** Test seams for appendRecord (the self-test injects a failing write or fsync); production passes nothing. */
+export type AppendIo = { write?: (fd: number, b: Buffer) => number; fsync?: (fd: number) => void };
 /** Read the chain. `torn` names what is wrong at the first bad place (a last line cut short with no line end, or a line that
  *  is not a record); `records` are the good records before it and `validBytes` the length of the file up to and including
  *  their last line end (the start uses it to set a torn tail aside). A missing file is an empty chain. */
@@ -197,8 +250,16 @@ export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
 export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject | string, credentials: readonly Credential[], anchors: readonly Anchor[] = []): VerifyResult {
 	let pub: KeyObject;
 	try { pub = typeof pubKey === "string" ? loadPublicKey(pubKey) : pubKey; } catch (e: any) { return { ok: false, seq: -1, why: String(e?.message ?? e) }; }
-	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, late: 0, gap: 0 };
+	// Fix round 1 (8): genesis and gap records are counted apart from plan records with no approval ("none").
+	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0 };
 	const fail = (seq: number, why: string): VerifyResult => ({ ok: false, seq, why });
+	// Fix round 1 (1): the plans the genesis record names as passkey-approved but not final when the trail began: the ONLY
+	// plans a record may show as "unproven", each once. And (4): every plan id in at most one record, never one that genesis
+	// says ended before the trail.
+	const g0 = (records[0]?.outcome === "genesis" ? records[0].resolved : null) as any;
+	const unprovenOk = new Set<string>(Array.isArray(g0?.pending_unproven) ? g0.pending_unproven.filter((x: unknown) => typeof x === "string") : []);
+	const endedBefore = new Set<string>(Array.isArray(g0?.plans) ? g0.plans.filter((x: unknown) => typeof x === "string") : []);
+	const seen = new Set<string>();
 	for (let i = 0; i < records.length; i++) {
 		const r = records[i];
 		const seq = typeof r?.seq === "number" ? r.seq : i;
@@ -215,11 +276,22 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 		const a = r.approval as Approval;
 		if (!a || typeof a !== "object") return fail(seq, "no approval field");
 		if ((genesis || r.outcome === "gap") && a.via !== "none") return fail(seq, `a ${r.outcome} record carries an approval`);
+		if (typeof r.plan === "string") {
+			if (seen.has(r.plan)) return fail(seq, `plan ${oneLine(r.plan, 50)} already has a record: a plan is recorded once`);
+			if (endedBefore.has(r.plan)) return fail(seq, `plan ${oneLine(r.plan, 50)} ended before the trail (the genesis record names it)`);
+			seen.add(r.plan);
+		}
+		// Fix round 1 (6): an approval kept from a plan refused at run time (outcome denied: nothing ran).
+		const refused = (a as any).refused === true;
+		if (refused && r.outcome !== "denied") return fail(seq, "an approval marked refused on a plan that was not denied");
+		if (refused) counts.refused++;
 		if (a.via === "passkey") {
 			if (!AUDIT_ORIGINS.includes(a.origin)) return fail(seq, `approval origin ${oneLine(a.origin, 60)} is not one of the known origins`);
 			if (typeof r.plan !== "string" || typeof r.digest !== "string" || !HEX64.test(r.digest)) return fail(seq, "a passkey approval on a record with no plan or digest");
 			if (a.purpose !== `approve:${r.plan}:${r.digest}`) return fail(seq, "the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)");
-			if (planDigest({ id: r.plan, verb: String(r.verb), resolved: r.resolved, summary: r.summary }) !== r.digest) return fail(seq, "the digest does not match the record's plan content");
+			// A refused plan's content may differ from what was approved (that is one reason the broker refuses: the binding
+			// check); the owner's signature still proves which digest of THIS plan id was approved, and nothing ran.
+			if (!refused && planDigest({ id: r.plan, verb: String(r.verb), resolved: r.resolved, summary: r.summary }) !== r.digest) return fail(seq, "the digest does not match the record's plan content");
 			const cred = credentials.find((c) => c.id === a.credential);
 			if (!cred) return fail(seq, "the approving passkey is not registered");
 			const raw = { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature };
@@ -227,9 +299,16 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 			counts.passkey++;
 		} else if (a.via === "policy") {
 			if (typeof a.rule !== "string") return fail(seq, "a policy approval with no rule");
+			// Fix round 1 (5): only the broker's real policy paths, each for its own verbs.
+			const rule = POLICY_RULES[String((a as any).rule_id)];
+			if (!Object.hasOwn(POLICY_RULES, String((a as any).rule_id)) || !rule) return fail(seq, `policy rule ${oneLine((a as any).rule_id, 40)} is not one of the broker's policy paths`);
+			if (!rule(String(r.verb))) return fail(seq, `policy rule ${(a as any).rule_id} cannot approve ${oneLine(r.verb, 40)}: it needs the owner's passkey`);
 			counts.policy++;
-		} else if (a.via === "unproven") counts.unproven++;
-		else if (a.via === "none") counts.none++;
+		} else if (a.via === "unproven") {
+			if (typeof r.plan !== "string" || !unprovenOk.has(r.plan)) return fail(seq, "an approval without its assertion on a plan the genesis record does not name as approved before the trail");
+			unprovenOk.delete(r.plan);
+			counts.unproven++;
+		} else if (a.via === "none") { if (genesis) counts.genesis++; else if (r.outcome !== "gap") counts.none++; }
 		else return fail(seq, `unknown approval kind ${oneLine((a as any).via, 30)}`);
 		if (r.late === true) counts.late++;
 		if (r.outcome === "gap") counts.gap++;
@@ -277,10 +356,14 @@ export function genesisRecord(planDir: string, now: Date = new Date()): Unsealed
 	const counts: Record<string, number> = {};
 	for (const p of before) counts[p.status] = (counts[p.status] ?? 0) + 1;
 	const open = plans.filter((p) => !FINAL_STATUSES.has(p.status)).length;
+	// Fix round 1 (1): plans not folded into genesis whose approval is a passkey with no kept assertion (approved before this
+	// code; recorded later, live or late). Only these may ever show as "unproven" (verifyChain).
+	const beforeIds = new Set(before.map((p) => p.id));
+	const pendingUnproven = plans.filter((p) => !beforeIds.has(p.id) && approvalOf(p).via === "unproven").map((p) => p.id).sort();
 	return {
 		v: 1, seq: 0, at: now.toISOString(), prev: ZERO_HASH, plan: null, verb: null, digest: null,
 		summary: `genesis: ${before.length} plan(s) had ended before the audit trail began; ${open} not final then`,
-		resolved: { counts, ended_before: before.length, open, plans: before.map((p) => p.id).sort() },
+		resolved: { counts, ended_before: before.length, open, plans: before.map((p) => p.id).sort(), pending_unproven: pendingUnproven },
 		approval: { via: "none" }, outcome: "genesis", exit: null, final_line: "", finished_at: null,
 	};
 }
@@ -361,6 +444,8 @@ export type AuditDeps = {
 	/** Plan ids named elsewhere (activityPlanIds), for gap records. */
 	referenced?: (since: string) => string[];
 	now?: () => Date;
+	/** Test seam (fix round 1, 2): appendRecord's write and fsync; production passes nothing. */
+	appendIo?: AppendIo;
 	/** Where errors go (default console.error with a time stamp). */
 	warn?: (line: string) => void;
 };
@@ -399,7 +484,17 @@ export function createAudit(d: AuditDeps) {
 	}
 	function append(u: UnsealedRecord) {
 		const s = sealRecord(u, d.key!);
-		appendRecord(d.file, s);
+		try { appendRecord(d.file, s, d.appendIo); }
+		catch (e: any) {
+			// Fix round 1 (2): appendRecord cut the file back to its size before the write. Re-read to be sure: a chain that is
+			// not exactly what it was (a fragment left, a record lost) switches appends off until the owner looks.
+			const msg = `an append failed (${oneLine(e?.message ?? e, 120)})`;
+			let intact = false;
+			try { const c = readChain(d.file); intact = !c.torn && c.records.length === count && (count === 0 || c.records[count - 1].hash === head?.hash); } catch { intact = false; }
+			if (intact) notes.push(`${msg}; the chain was cut back intact, and the plan is recorded by the late replay at the next start`);
+			else { off = `${msg} and the chain is not intact after it: nothing more is appended until the owner repairs it`; warn(off); }
+			throw e;
+		}
 		head = { seq: s.seq, hash: s.hash }; count++;
 		if (typeof s.plan === "string") covered.add(s.plan);
 		// The first append after a start writes the day's anchor if none was written today.
@@ -450,7 +545,19 @@ export function createAudit(d: AuditDeps) {
 			}
 			if (c.torn) { off = `the audit chain is damaged (${c.torn}): nothing is appended until the owner repairs it`; warn(off); readState(); return; }
 			readState();
-			if (!count) append(genesisRecord(d.planDir, now()));
+			if (!count) {
+				// Fix round 1 (3): LOG.md names anchors, so a chain existed: a missing or empty chain.jsonl is a loss to look into,
+				// never a reason to start a fresh chain silently.
+				const anchors = parseAnchors(d.logText?.() ?? "");
+				if (anchors.length) {
+					const last = anchors[anchors.length - 1];
+					off = `the audit chain file is missing or empty, but LOG.md holds ${anchors.length} anchor(s) (the last: seq ${last.seq} on ${last.at}): no new chain is started; restore chain.jsonl from a backup, or move the anchors aside with the owner's OK`;
+					warn(off);
+					void Promise.resolve(d.logmd?.(`Audit chain missing** (broker): chain.jsonl is missing or empty while LOG.md holds ${anchors.length} anchor(s); nothing is recorded until the owner restores it.`)).catch(() => {});
+					return;
+				}
+				append(genesisRecord(d.planDir, now()));
+			}
 			const genesisAt = (readChain(d.file).records[0]?.at) ?? "";
 			const r = replayLate(d.planDir, d.file, d.key, { scrub: d.scrub, now, referenced: d.referenced?.(genesisAt) ?? [] });
 			readState();

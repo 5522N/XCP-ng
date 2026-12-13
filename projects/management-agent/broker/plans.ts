@@ -52,7 +52,9 @@ export type Plan = {
 	// text chosen at registration. Plans approved before `via` existed are read by approvedByPolicy() below.
 	// `assertion` (roadmap 3.2, Task 2): the owner's verified passkey assertion, kept exactly as received with its purpose,
 	// nonce and the ceremony's origin (keepAssertion below), so the audit chain can prove the owner signed this content.
-	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string; assertion?: KeptAssertion };
+	// `policy_rule` (fix round 1): which of the broker's policy paths approved it (audit.ts POLICY_RULES). `prior` (fix round 1):
+	// the approval a plan had when the broker denied it at run time, kept so the audit keeps the owner's approval evidence.
+	decision?: PlanDecision & { prior?: PlanDecision };
 	/** Roadmap 3.2 (Task 2): when the plan reached its final status (ISO), stamped by save() on that transition. The audit's
 	 *  late replay orders by it, and a final plan WITHOUT it ended before the audit trail began (the genesis record counts it). */
 	final_at?: string;
@@ -106,6 +108,16 @@ export function pickScriptPid(found: readonly { pid: number; ppid: number }[], m
 	const pool = outer.length ? outer : found;
 	return pool.reduce((a, f) => (f.pid < a ? f.pid : a), pool[0].pid);
 }
+/** A plan's decision (approved, denied or expired). */
+export type PlanDecision = { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string; assertion?: KeptAssertion; policy_rule?: PolicyRuleId };
+/** Fix round 1 (5): the broker's policy approval paths (audit.ts POLICY_RULES holds the verbs each may approve). */
+export type PolicyRuleId = "sandbox-quota" | "window" | "containment" | "restore-rotation" | "autopilot";
+/** Fix round 1 (6): the `prior` field for a decision that REPLACES an approval (a run-time denial or a withdrawal): the
+ *  approval as it stood, assertion included; nothing when the plan was not approved. Spread into the new decision. */
+export function priorOf(p: Pick<Plan, "decision">): { prior?: PlanDecision } {
+	const dc = p.decision;
+	return dc && dc.kind === "approved" ? { prior: { ...dc } } : {};
+}
 /** Roadmap 3.2 (Task 2): a verified passkey assertion as a plan keeps it (and the audit record copies it). */
 export type KeptAssertion = { credential: string; purpose: string; nonce: string; origin: string; authenticatorData: string; clientDataJSON: string; signature: string };
 /** Roadmap 3.2 (Task 2): keep the verified assertion (webauthn.ts verifyAssertion's result) on an APPROVED plan's decision:
@@ -122,8 +134,11 @@ export function keepAssertion(p: Plan, v: VerifiedAssertion, origin: string): vo
  *  is not a plan with an assertion comes back as it is. */
 export function withoutAssertion<T>(x: T): T {
 	const p = x as any;
-	if (!p || typeof p !== "object" || !p.decision || typeof p.decision !== "object" || !("assertion" in p.decision)) return x;
+	if (!p || typeof p !== "object" || !p.decision || typeof p.decision !== "object") return x;
+	const prior = p.decision.prior && typeof p.decision.prior === "object" ? p.decision.prior : null;
+	if (!("assertion" in p.decision) && !(prior && "assertion" in prior)) return x;
 	const { assertion: _a, ...dc } = p.decision;
+	if (prior) { const { assertion: _b, ...pr } = prior; dc.prior = pr; } // fix round 1 (6): the kept prior approval too
 	return { ...p, decision: dc };
 }
 // canonicalJson and planDigest moved to canonical.ts (roadmap 3.2, Task 2: audit.ts needs them without this module's
@@ -503,7 +518,7 @@ export function createPlans(d: Deps) {
 		if (FINAL.has(p.status)) { try { was = JSON.parse(readFileSync(target, "utf8"))?.status; } catch { was = undefined; } }
 		const transition = FINAL.has(p.status) && was !== p.status;
 		// Roadmap 3.2 (Task 2): the moment the plan became final, stamped once (a final-to-final change keeps the first).
-		if (transition && !p.final_at) p.final_at = new Date().toISOString();
+		if (transition && !p.final_at) p.final_at = new Date(now()).toISOString(); // the store's clock (fix round 1, 7)
 		const fd = openSync(tmp, "w", 0o600);
 		try { writeSync(fd, JSON.stringify(p, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
 		renameSync(tmp, target);
@@ -554,8 +569,8 @@ export function createPlans(d: Deps) {
 	};
 	/** W0.3: every approval goes through here (passkey, policy, window, autopilot), so every approved plan carries the
 	 *  digest of its content as approved. Call it AFTER the last change to resolved or summary. */
-	const markApproved = (p: Plan, by: string, via: "passkey" | "policy" | "autopilot") => {
-		p.status = "approved"; p.decision = { kind: "approved", at: new Date(now()).toISOString(), by, via };
+	const markApproved = (p: Plan, by: string, via: "passkey" | "policy" | "autopilot", rule?: PolicyRuleId) => {
+		p.status = "approved"; p.decision = { kind: "approved", at: new Date(now()).toISOString(), by, via, ...(rule ? { policy_rule: rule } : {}) };
 		p.approved_digest = planDigest(p);
 	};
 	/** W0.3: an approval withdrawn at run time (contained, over quota, window closed): the plan waits for the owner again
@@ -572,7 +587,7 @@ export function createPlans(d: Deps) {
 	/** W0.3: refuse a plan whose binding failed: lock released (when this plan holds it), plan denied, 409. Never returns. */
 	const refuseBinding = (p: Plan, why: string, lockHeld: boolean): never => {
 		if (lockHeld) d.lockRelease(holder(p));
-		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+		p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
 		d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
 		throw new d.VerbError(409, `plan ${p.id} refused: ${why}`);
 	};
@@ -1293,7 +1308,7 @@ export function createPlans(d: Deps) {
 		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID; since F16 (2026-12-02)
 		// only for the caller's own sandbox (`by` is the acting owner, `owner` the sandbox's).
 		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained && (resolved as any).by === (resolved as any).owner) {
-			markApproved(p, "policy (PHASE7.md S5: sandbox within quota)", "policy");
+			markApproved(p, "policy (PHASE7.md S5: sandbox within quota)", "policy", "sandbox-quota");
 			save(p);
 			note(`plan ${p.id} approved by policy (sandbox within quota, PHASE7.md S5): ${summary}`);
 			return p;
@@ -1309,7 +1324,7 @@ export function createPlans(d: Deps) {
 				else {
 					(p.resolved as any).delegation = w.id;
 					p.summary = `${summary} [inside window ${w.id} for "${w.conversation}", until ${w.end.slice(11, 16)} UTC]`;
-					markApproved(p, `delegation ${w.id} (window approved by the owner: ${w.approved_by})`, "policy"); // after resolved.delegation and summary
+					markApproved(p, `delegation ${w.id} (window approved by the owner: ${w.approved_by})`, "policy", "window"); // after resolved.delegation and summary
 					save(p);
 					note(`plan ${p.id} approved by the owner's window ${w.id}: ${p.summary}`);
 					return p;
@@ -1318,7 +1333,7 @@ export function createPlans(d: Deps) {
 		}
 		// Phase 8: an emergency containment the policy allows runs at once.
 		if (p.verb === "vm_contain" && (resolved as any).policy) {
-			markApproved(p, String((resolved as any).policy), "policy");
+			markApproved(p, String((resolved as any).policy), "policy", "containment");
 			save(p);
 			note(`plan ${p.id} approved by ${(resolved as any).policy}: ${summary}`);
 			return p;
@@ -1340,7 +1355,7 @@ export function createPlans(d: Deps) {
 		if (same) return same;
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb, args, resolved: args, summary,
 			created: new Date(now()).toISOString(), expires: new Date(now() + 3600_000).toISOString(), status: "pending" };
-		markApproved(p, by, "autopilot");
+		markApproved(p, by, "autopilot", "autopilot");
 		save(p);
 		note(`autopilot plan ${p.id} approved by ${by}: ${summary}`);
 		return p;
@@ -1361,7 +1376,7 @@ export function createPlans(d: Deps) {
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: "restore_test", args: { vm }, resolved,
 			summary: `${summary} [weekly restore rotation, week of ${week}]`, created: new Date(now()).toISOString(), expires: new Date(now() + 86400_000).toISOString(), status: "pending", asked_by: "restore-rotation" };
 		if (d.restorePolicy?.() === "auto") {
-			markApproved(p, "policy (RESTORE_POLICY=auto: the weekly restore rotation, R1)", "policy");
+			markApproved(p, "policy (RESTORE_POLICY=auto: the weekly restore rotation, R1)", "policy", "restore-rotation");
 			save(p);
 			note(`plan ${p.id} approved by policy (RESTORE_POLICY=auto, weekly restore rotation): ${p.summary}`);
 			return p;
@@ -1413,7 +1428,7 @@ export function createPlans(d: Deps) {
 		// (C0, DEL, C1, Unicode line and paragraph separators) to one space BEFORE it is stored or logged. One LOG.md
 		// entry is one paragraph; a reason with blank lines or "## " lines could forge entries and days there (F07).
 		const clean = String(reason ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
-		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: (withdrawn ? "approval withdrawn: " : "") + clean || undefined }; save(p);
+		p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: (withdrawn ? "approval withdrawn: " : "") + clean || undefined }; save(p);
 		await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}${p.decision.reason ? ` (${p.decision.reason})` : ""}. Nothing was changed.`);
 		return p;
 	}
@@ -1504,7 +1519,7 @@ export function createPlans(d: Deps) {
 		// Stricter than approvedByPolicy(), which reads a decision without `via` (a plan from before `via` existed) by its text:
 		// this verb is newer than `via`, so anything but an explicit passkey approval is refused.
 		if (p.decision?.via !== "passkey" || approvedByPolicy(p)) {
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a firmware update needs the owner's Touch ID" }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: "a firmware update needs the owner's Touch ID" }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `plan ${p.id}: a firmware update needs the owner's Touch ID`);
 		}
@@ -1546,7 +1561,7 @@ export function createPlans(d: Deps) {
 		if (nb) refuseBinding(p, nb, true);
 		if (why) {
 			d.lockRelease(holder(p));
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `host_firmware ${r.key} refused at run time: ${why}`);
 		}
@@ -1590,7 +1605,7 @@ export function createPlans(d: Deps) {
 		const maint = p.verb === "host_maintenance";
 		const what = maint ? "a host maintenance cycle" : "starting the guests after maintenance";
 		if (p.decision?.via !== "passkey" || approvedByPolicy(p)) {
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${what} needs the owner's Touch ID` }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `${what} needs the owner's Touch ID` }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `plan ${p.id}: ${what} needs the owner's Touch ID`);
 		}
@@ -1637,7 +1652,7 @@ export function createPlans(d: Deps) {
 		if (nb) refuseBinding(p, nb, true);
 		if (why) {
 			d.lockRelease(holder(p));
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `${p.verb} refused at run time: ${why}`);
 		}
@@ -1673,7 +1688,7 @@ export function createPlans(d: Deps) {
 		let p = p0;
 		const r = p.resolved as any;
 		if (p.decision?.via !== "passkey" || approvedByPolicy(p)) {
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a BIOS experiment needs the owner's Touch ID" }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: "a BIOS experiment needs the owner's Touch ID" }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `plan ${p.id}: a BIOS experiment needs the owner's Touch ID`);
 		}
@@ -1703,7 +1718,7 @@ export function createPlans(d: Deps) {
 		if (nb) refuseBinding(p, nb, true);
 		if (why) {
 			d.lockRelease(holder(p));
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `host_bios refused at run time: ${why}`);
 		}
@@ -1754,7 +1769,7 @@ export function createPlans(d: Deps) {
 		}
 		if (!viaPasskey && !rotationPolicy) {
 			const what = test ? "a restore test needs the owner's Touch ID (or the rotation's own plan with RESTORE_POLICY=auto)" : "destroying a restore-test copy needs the owner's Touch ID";
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: what }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: what }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `plan ${p.id}: ${what}`);
 		}
@@ -1793,7 +1808,7 @@ export function createPlans(d: Deps) {
 		if (nb) refuseBinding(p, nb, true);
 		if (why) {
 			d.lockRelease(holder(p));
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `${p.verb} refused at run time: ${why}`);
 		}
@@ -2058,7 +2073,7 @@ export function createPlans(d: Deps) {
 		// W0.6: snapshot_delete is the owner's alone. No policy, window or autopilot path creates an approved one, but a plan
 		// file says how it was approved, so anything but an explicit passkey approval is refused here as well (as host_firmware).
 		if (p.verb === "snapshot_delete" && (p.decision?.via !== "passkey" || approvedByPolicy(p))) {
-			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "deleting a snapshot needs the owner's Touch ID" }; save(p);
+			p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: "deleting a snapshot needs the owner's Touch ID" }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `plan ${p.id}: deleting a snapshot needs the owner's Touch ID`);
 		}
@@ -2090,7 +2105,7 @@ export function createPlans(d: Deps) {
 				}
 				if (p.verb !== "sandbox_reset") {
 					// Creation refuses these verbs on a contained VM outright, so the approval is void: deny the plan.
-					p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${rc.vm} was contained after this plan was approved` }; save(p);
+					p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `${rc.vm} was contained after this plan was approved` }; save(p);
 					await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. ${rc.vm} was contained after the approval; nothing was changed.`);
 					throw new d.VerbError(409, `${rc.vm} is CONTAINED (emergency stop) since this plan was approved: only the owner can release it first (vm_release, Touch ID)`);
 				}
@@ -2106,7 +2121,7 @@ export function createPlans(d: Deps) {
 			if (p.verb === "rb_patch") {
 				const no = unattendedPatchRefusal(vmNow, rc.uuid);
 				if (no) {
-					p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `unattended patch refused at run time: ${rc.vm} ${no}` }; save(p);
+					p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `unattended patch refused at run time: ${rc.vm} ${no}` }; save(p);
 					await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${rc.vm} ${no}; nothing was changed.`);
 					throw new d.VerbError(409, `unattended patch of ${rc.vm} refused: ${no}`);
 				}
@@ -2181,7 +2196,7 @@ export function createPlans(d: Deps) {
 		// approval may come hours after the proposal, so this is checked now). The plan stays approved; run it again later.
 		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && (p.resolved as any).xo) {
 			if (approvedByPolicy(p)) {
-				p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a change on Xen Orchestra needs the owner's Touch ID" }; save(p);
+				p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: "a change on Xen Orchestra needs the owner's Touch ID" }; save(p);
 				d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. A change on Xen Orchestra needs the owner's Touch ID; nothing was changed.`).catch(() => {});
 				throw new d.VerbError(409, "a change on Xen Orchestra needs the owner's Touch ID: denied");
 			}
@@ -2205,7 +2220,7 @@ export function createPlans(d: Deps) {
 			catch (e: any) { stop = `could not read ${r.vm} again before acting: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`; }
 			if (contained || stop) {
 				inflight.delete(p.id);
-				if (contained) { p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${r.vm} was contained after this plan was approved` }; }
+				if (contained) { p.status = "denied"; p.decision = { ...priorOf(p), kind: "denied", at: new Date().toISOString(), reason: `${r.vm} was contained after this plan was approved` }; }
 				else { p.status = "failed"; p.result = { error: stop }; }
 				d.lockRelease(holder(p)); save(p);
 				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. ${contained ? `${r.vm} was contained just before the action` : "The VM could not be read again"}; nothing was changed.`);
