@@ -167,7 +167,7 @@ The agent was built in gated phases (`PLAN.md`). Each phase had to pass a live t
 | 11 | **Sandboxes for harnesses**: tool profiles, template clones, per-owner SSH certificates, sandbox monitoring and the `sbx` command, proven by a live gate run for three owners |
 | 12 | **Hardware monitor**: the broker reads the iLO (Redfish) every 30 s and dom0's controller and hypervisor logs; deterministic overheat (guest shutdown, then the power button) and hung-host (NMI, then a forced restart) actions, in observe until the owner switches them; encrypted pushes to the owner's phone |
 | 13 | **Firmware updates**: a daily check against HPE's listing; one Touch ID flashes one entry of a pinned, signature-checked catalogue (iLO in place; controller or ROM with a host cycle) |
-| roadmap 0–1 | Recurring-alert ledger, phone pushes for every alert, plan content bound into the passkey challenge; a **metrics store** (400 days); an eval harness for the model |
+| roadmap 0–1 | Recurring-alert ledger, phone pushes for every alert, plan content bound into the passkey challenge; a **metrics store** (400 days); triage per incident; a priority scheduler in front of the model; an eval harness that gates model switches |
 | roadmap 2 | **Host maintenance** cycles (reboot, power-off) with resume and the owner's **quiet hours** (21:30–09:00); **BIOS cooling experiments** that back themselves out; **incident reports** (one per episode); **VM history and availability**; a **daily digest** with capacity and runway; a weekly **restore proof** of a long-lived VM |
 | roadmap 3.2 | **Approval ceremony and audit trail**: approval only on the broker's own page, re-verified before every run, and every finished plan a record in a signed, hash-linked chain anchored daily in the log |
 | later (optional) | Move monthly patching from launchd into the agent |
@@ -227,8 +227,8 @@ Everything below serves that.
 - **Secrets live only in the macOS login Keychain.** Scripts load them with `secret_load`/`secret_get` and pass them on
   by stdin, askpass or `curl -K -`. Nothing prints a value. A repository hook (`.claude/hooks/secret-guard.sh`) refuses
   commands that would echo one.
-- **The broker is the trust boundary.** The container holds only the broker's bearer token, its own API token and a
-  sandbox-only SSH key. Every broker response is scrubbed, first for exact secret values and then for secret-shaped
+- **The broker is the trust boundary.** The container holds only the broker's bearer token, its own API token, the
+  model proxy's token and a sandbox-only SSH key. Every broker response is scrubbed, first for exact secret values and then for secret-shaped
   text (keys, hashes, tokens, auth headers). The agent scrubs again before anything reaches the model or a transcript.
 - **The model is local.** Tool output goes to Ollama on the Mac, never to a hosted LLM. The log sweep's judge is the
   same local model (a hosted classifier was considered and kept out, 2026-11-30).
@@ -347,9 +347,9 @@ This repository is meant to be worked on by Claude Code together with the owner.
 
 As of 13 December 2026:
 
-- Phases 2 to 13 are live, with the roadmap waves 0 to 3.2 on top. The broker's self-test passes 2,144 checks and the
+- Phases 2 to 13 are live, with roadmap waves 0 to 2 on top (all but item 1.5, an off-Mac heartbeat that waits for the NAS) and item 3.2 of wave 3. The broker's self-test passes 2,144 checks and the
   host passes its 12 health checks; besides `xo` and `agent-gw` it runs the long-lived guests, the agent-built VMs and
-  two older sandboxes kept as a baseline for the guard.
+  the older sandboxes kept as a baseline for the guard (two, as of 6 December).
 - The **guard acts** by itself: on sandboxes since 5 December and on other VMs (floods and storage fill only) since
   12 December, after clean observe periods.
 - The **hardware monitor only observes** so far (both scopes, overheat and hung); the owner reviews its would-act log
@@ -362,9 +362,12 @@ As of 13 December 2026:
   NAS arrives; the weekly restore test proves they restore, not that they survive losing the host.
 - The autopilot restarts no services yet: the service lists in `remediation.json` are empty until the owner fills them.
 - Sandboxes: a `dev` sandbox is ready in about 200 s from its template (two UEFI boots set the floor near 190 s); a first
-  sandbox for a new owner adds about 15 s for its network.
+  sandbox for a new owner adds about 15 s for its network. The `harness` template has not been timed.
 - Not yet tested for real:
   - a BIOS cooling experiment through the agent (the job's dry run passed);
+  - a controller or System ROM flash through the agent (the catalogue holds only the iLO entry so far);
+  - the owner's Stop on a live host cycle, and a night-time approval held and started at 09:00;
+  - cleaning up a kept restore copy (`restore_cleanup`);
   - any hardware action in act mode;
   - the autopilot's retry of a failed monthly patch (no VM has failed a real run yet);
   - the guard counting a running restore test as busy.

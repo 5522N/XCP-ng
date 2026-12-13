@@ -488,7 +488,7 @@ reports its IP through the guest agent in XO; a clean reboot through the XO API 
 > `with-ops-lock.sh`, `patch-linux.sh`, `patch-windows.sh` with `../projects/xcpng-migration/win/wu-run.ps1`,
 > `patch-monthly.sh` started daily at 03:30 by `../projects/xcpng-migration/launchd/local.vmh000.patch-monthly.plist`.
 > Passwords rotated to 40 alphanumeric characters (the iLO to 39, its maximum). The Windows patch run's reboot branch
-> was **not yet exercised** at hand-over.
+> was **not yet exercised** at hand-over (it ran for real in the first unattended monthly run, 2026-12-09: PATCH_OK).
 
 **Gate:** health check all PASS; every credential rotated and proven; one patch run per guest OS family ended in
 `PATCH_OK`; the runbook exists and its access commands were each tested once; action log and change ledger are

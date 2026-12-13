@@ -115,8 +115,8 @@ table{border-collapse:collapse}
 .nav-item{padding:6px 9px;border-radius:var(--r-md);font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;font-weight:500;text-decoration:none;white-space:nowrap}
 .nav-item:hover{background:var(--chip)} .nav-item.active{background:var(--ink);color:var(--on-ink)}
 .nav-item .kbd{color:var(--muted)} .nav-item.active .kbd{color:inherit;opacity:.7}
-/* Thirteen chapters: below 1600 px the [n] key hints in the nav are hidden so every chapter fits (keys still work). */
-@media (max-width:1600px){.nav-item .kbd{display:none}}
+/* Thirteen chapters: below 1760 px the [n] key hints in the nav are hidden so every chapter fits (keys still work). */
+@media (max-width:1760px){.nav-item .kbd{display:none}}
 .window{border:var(--rule);border-radius:var(--r-md);background:var(--surface);overflow:hidden}
 .window-bar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;height:32px;padding:0 var(--sp-3);background:var(--frame);border-bottom:var(--rule);font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:500}
 .window-bar>:last-child{text-align:right}
@@ -553,7 +553,7 @@ document.addEventListener("DOMContentLoaded", () => {
     </figure>
   </div>
   <dl class="meta-band">
-    <div class="meta-row"><dt>status</dt><dd>phases 2–13 and roadmap waves 0–3 live</dd></div>
+    <div class="meta-row"><dt>status</dt><dd>phases 2–13, roadmap waves 0–2 (but 1.5) and 3.2 live</dd></div>
     <div class="meta-row"><dt>as of</dt><dd>2026.12.13</dd></div>
     <div class="meta-row"><dt>model</dt><dd>qwen3.8 27b (mlx), 128 k context, set in model.conf</dd></div>
     <div class="meta-row"><dt>runtime</dt><dd>docker · launchd</dd></div>
@@ -738,7 +738,7 @@ document.addEventListener("DOMContentLoaded", () => {
   <div class="two">
     <div class="prose">
       <p><b>One Harness, one file.</b> <code>main.ts</code> opens a Harness on <code>/data/agent.sqlite</code> and calls <code>harness.resume()</code>, which picks up whatever the previous process left unfinished: a model turn, a tool call, a sleeping task. The phase 3 gate killed node with SIGKILL in the middle of a health check; the call re-ran after Docker restarted the container and the conversation answered from memory.</p>
-      <p><b>Tools that park.</b> A change tool never changes anything. It files a plan with the broker, keyed by its own task id so a replay finds the same plan, then returns <code>{ kind: "sleep", signals, until, checkpoint }</code>. No process is held while the owner thinks. When the console relays a decision it sends the signal <code>vmh000.approval</code>; the tool wakes and asks the broker what the plan's status really is. The signal's value is never trusted.</p>
+      <p><b>Tools that park.</b> A change tool never changes anything. It files a plan with the broker, keyed by its own task id so a replay finds the same plan, then returns <code>{ kind: "sleep", signals, until, checkpoint }</code>. No process is held while the owner thinks. When the owner decides on the broker's page, the agent's approval watcher sees it within seconds and sends the signal <code>vmh000.approval</code>; the tool wakes and asks the broker what the plan's status really is. The signal's value is never trusted.</p>
       <p><b>Duties as durable tasks.</b> The thirteen standing duties are pi-durable tasks that commit a <code>sleeping</code> status with their next run time. A duty that was due while the container was down runs on restart and reports. Only the log sweep consults the local model, to classify a new kind of message; the decision stays in code.</p>
       <p><b>Bounded context.</b> The MLX runner does not enforce Ollama's context setting, so the agent declares its context window itself (128 k tokens since 2026.12.12) and pi-durable compacts the conversation in the background from 55 % full, and blocks to compact only near the end. A summary is rendered as markdown in its own block.</p>
     </div>
@@ -940,7 +940,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   log prefix <span class="s">"agw-drop "</span> <span class="e">drop</span>
 }</pre>
         </div>
-        <div class="section-label">isolation gate · 21 checks · passed twice</div>
+        <div class="section-label">isolation gate · the original 21 checks for two owners · passed twice (since 2026.12.06 it runs every owner network against every other: 131/131 on five)</div>
         <div class="row"><div class="seg" role="group" aria-label="Filter checks"><button class="seg-opt active" data-chk="all" aria-pressed="true">all</button><button class="seg-opt" data-chk="block" aria-pressed="false">must be blocked</button><button class="seg-opt" data-chk="allow" aria-pressed="false">must work</button></div></div>
         <div class="checks" id="checks"></div>
       </div>
@@ -1228,7 +1228,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
             <thead><tr><th>verb</th><th>does</th><th>proven live</th></tr></thead>
             <tbody>
               <tr><td class="mono">host_maintenance</td><td>reboot or power off and on, with health, addresses and Azure Arc checked after</td><td>reboot and power-off, 2026.12.12</td></tr>
-              <tr><td class="mono">host_firmware</td><td>one catalogue entry: the iLO in place, or the controller or System ROM with a host cycle</td><td>iLO 4, 2026.12.10</td></tr>
+              <tr><td class="mono">host_firmware</td><td>one catalogue entry: the iLO in place, or (built, no entry yet) the controller or System ROM with a host cycle</td><td>iLO 4, 2026.12.10</td></tr>
               <tr><td class="mono">host_bios</td><td>try one cooling setting, watch, back out by itself</td><td>dry run only</td></tr>
               <tr><td class="mono">host_guests_up</td><td>start the guests a failed cycle held down</td><td>stub tests</td></tr>
             </tbody>
@@ -1253,7 +1253,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
       <p>The server runs its fans to a BIOS thermal profile, and the RAID controller runs hot. <code>host_bios</code> lets the owner try one value from a short catalogue (the thermal profile only) with a single Touch ID: a dedicated iLO account that may change settings and nothing else sets it, a clean host cycle makes it active, and a 30-minute watch follows. If the controller reaches 70 C or its slot 67 C on two readings, or the readings stop for 5 minutes, the job puts the previous value back and reboots again <i>by itself, at any hour</i>; the owner chose that over a hot night. It will not start unless both cycles and the watch can end before 21:30. Each run leaves a before-and-after report against the same hours of the previous week.</p>
     </div>
   </div>
-  <div class="callout warn" style="margin-top:var(--sp-6)"><span class="label">honest</span><div>No hardware action has ever acted: both scopes are in observe. No BIOS experiment has run through the agent yet (one hand trial on 2026.12.10 is its baseline). The System ROM cannot be updated from the catalogue, because HPE does not publish it publicly.</div></div>
+  <div class="callout warn" style="margin-top:var(--sp-6)"><span class="label">honest</span><div>No hardware action has ever acted: both scopes are in observe. No BIOS experiment has run through the agent yet (one hand trial on 2026.12.10 is its baseline). The catalogue holds only the iLO entry so far: the controller and System ROM path is built and passes its stub tests and dry runs, but has never flashed (the controller was updated by hand before phase 13, and HPE does not publish the System ROM publicly). The owner's Stop on a live cycle and a night-time approval held to 09:00 are set, not yet seen live.</div></div>
 </section>
 
 <!-- ================= 10 MEMORY AND PROOF (roadmap 1.1, 2.3-2.8, 3.2) ================= -->
@@ -1350,7 +1350,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
       <li><span><b>Accepted residuals.</b> The model runner's random ports are reachable from containers, and Docker Desktop's proxy reaches every service on the Mac's loopback. Sandboxes still upgrade from repository metadata frozen at the download site.</span></li>
     </ul>
     <ul class="list">
-      <li><span><b>Set, not tested:</b> the autopilot's patch retry (no VM has failed a real run yet); the first cross-owner Touch ID request; a BIOS experiment through the agent; the guard treating a running restore as busy; any hardware action in act mode. Proven since the last edition: the Windows patch reboot branch (2026.12.09) and a job surviving a broker restart (a host power-off cycle, 2026.12.12).</span></li>
+      <li><span><b>Set, not tested:</b> the autopilot's patch retry (no VM has failed a real run yet); the first cross-owner Touch ID request; a BIOS experiment through the agent; a controller or ROM flash through the agent; the owner's Stop on a live host cycle; a quiet-hours hold started at 09:00; cleaning up a kept restore copy; the guard treating a running restore as busy; any hardware action in act mode. Proven since the last edition: the Windows patch reboot branch (2026.12.09) and a job surviving a broker restart (a host power-off cycle, 2026.12.12).</span></li>
       <li><span><b>Thresholds are starting values.</b> G1 and once G2 met real traffic; the guard has acted by itself since 2026.12.05 (sandboxes) and 2026.12.12 (others) after clean observe periods. The hardware limits are HPE's and the owner's, not yet tuned by a hot summer.</span></li>
       <li><span><b>Backups are on the same array.</b> Nightly XO backups guard against mistakes and bad patches, and the weekly restore test proves they restore, but not against losing the host, until the NAS arrives.</span></li>
       <li><span><b>The model is local and modest.</b> The first model, a 35B mixture-of-experts, passed 19 of 20 scripted bake-off tasks, and the current 27B model passed 20 of 20 in one run; it reports inferences as facts at times. That is acceptable only because it holds no authority.</span></li>
@@ -1432,9 +1432,9 @@ const NODES = {
              d: { what: "pi-durable keeps every conversation, tool call and task in one SQLite file on a named volume. resume() continues unfinished work after a crash; tools park with a checkpoint until a time or a signal.", holds: "Transcripts, already scrubbed; no credential values.", may: "Run model turns and tools; compacts the context in the background from 55 % of its 128 k tokens.", files: "agent/src/main.ts" } },
   tools:   { x: 200, y: 234, w: 216, h: 58, kind: "extensions", name: "Tools · duties · triage", sub: "read · write (parked) · sandbox", secret: "broker token",
              d: { what: "Typed tools only: read tools (inventory, health, backups, logs, stats), write tools that file a plan and park, sandbox tools bound to the conversation's owner, thirteen standing duties, the read-only triage conversation, incident reports and the daily digest.", holds: "BROKER_TOKEN and the sandbox SSH key, as Compose secret files.", may: "Ask the broker; open sandboxes through the jump user. No shell against the host, XO or the long-lived guests; inside VMs it built, only a typed set-up (vm_setup) or one command shown whole (vm_exec), each after Touch ID.", files: "agent/src/skills.ts · writes.ts · duties.ts · sandbox.ts" } },
-  llm:     { x: 476, y: 66,  w: 226, h: 58, kind: "local model", name: "Ollama · qwen3.8 27b", sub: "native, metal · behind a token proxy", cls: "",
+  llm:     { x: 476, y: 66,  w: 226, h: 58, kind: "local model", name: "Ollama · qwen3.8 27b", sub: "native, metal · token proxy", cls: "",
              d: { what: "A dedicated Ollama instance under launchd with its own model store, on a loopback port that pf opens only to a token proxy, running the model named in agent/model.conf (now a 27B model) on the M2 Ultra's GPU. Chosen by the owner and checked in a 20-task bake-off; switched with set-model.sh, which pins the model digest.", holds: "Nothing. It only ever sees scrubbed text.", may: "Choose tools from the list it is given.", files: "llm/local.vmh000.agent-llm.plist · agent/model.conf · bakeoff/" } },
-  broker:  { x: 476, y: 212, w: 226, h: 74, kind: "native · launchd · :8471", name: "Broker (the gatekeeper)", sub: "verbs · plans · approve page · audit\nguard · autopilot · hardware · metrics", cls: "key", secret: "all secrets",
+  broker:  { x: 476, y: 212, w: 226, h: 74, kind: "native · launchd · :8471", name: "Broker (the gatekeeper)", sub: "plans · approve page · audit\nguard · autopilot · hardware", cls: "key", secret: "all secrets",
              d: { what: "The only part that holds credentials. Each verb maps to one proven script or one XO read, with validated arguments. It stores plans, serves the approval page and verifies passkey assertions (again before each run), signs the audit chain, runs the guard (30 s), the autopilot (60 s) and the hardware monitor (iLO every 30 s), records metrics and VM outages, proves restores, holds the operation lock and scrubs every reply.", holds: "Loads the Keychain secrets it needs into memory, to use them and to redact their exact values.", may: "Run a write only for an approved plan or an explicit policy; refuses the xo VM and unknown names.", files: "broker/broker.ts · plans.ts · webauthn.ts · ceremony.ts · audit.ts · guard.ts · autopilot.ts · hardware.ts · metrics.ts" } },
   keychain:{ x: 476, y: 326, w: 226, h: 52, kind: "store", name: "macOS Keychain", sub: "one service · one item per secret", cls: "", secret: "every secret",
              d: { what: "The only credential store: host root, XO accounts and token, guest passwords, iLO, per-VM console passwords, the broker and agent tokens.", holds: "Everything; read only through secrets.sh.", may: "—", files: "xcpng-migration/scripts/secrets.sh" } },
@@ -1456,7 +1456,9 @@ const NODES = {
 const EDGES = [
   { id: "e-owner-console", a: "owner", b: "console", lbl: "console", pts: [[146, 98], [200, 98]] },
   // Since 2026.12.13 the passkey ceremony runs on the broker's own page (:8471), not in the console.
-  { id: "e-owner-broker", a: "owner", b: "broker", lbl: "passkey · :8471/approve", pts: [[82, 70], [82, 46], [458, 46], [458, 222], [476, 222]] },
+  // Routed over the top and into the broker's right side, clear of the container's heading and the model edge;
+  // lp places its label by hand (left of the Mac group's heading).
+  { id: "e-owner-broker", a: "owner", b: "broker", lbl: "passkey · :8471", lp: [40, 29], pts: [[82, 70], [82, 33], [722, 33], [722, 232], [702, 232]] },
   { id: "e-claude-console", a: "claude", b: "console", lbl: "mcp", pts: [[146, 238], [172, 238], [172, 108], [200, 108]] },
   { id: "e-console-harness", a: "console", b: "harness", pts: [[308, 124], [308, 150]] },
   { id: "e-harness-tools", a: "harness", b: "tools", pts: [[308, 208], [308, 234]] },
@@ -1480,7 +1482,7 @@ for (const e of EDGES) {
     const [p, q] = e.pts.length > 2 ? [e.pts[1], e.pts[2]] : [e.pts[0], e.pts[1]];
     const x = (p[0] + q[0]) / 2, y = (p[1] + q[1]) / 2;
     const vertical = p[0] === q[0];
-    const tx = vertical ? x + 5 : x - e.lbl.length * 2.6, ty = vertical ? y : y - 4;
+    const [tx, ty] = e.lp ?? [vertical ? x + 5 : x - e.lbl.length * 2.6, vertical ? y : y - 4];
     svgEl("rect", { class: "lbl-bg", x: tx - 2, y: ty - 9, width: e.lbl.length * 5.6 + 4, height: 12 }, g);
     const t = svgEl("text", { x: tx, y: ty }, g); t.textContent = e.lbl;
   }
@@ -1564,8 +1566,8 @@ const SIM = [
   { t: "The model calls snapshot_create { vm: \"rhel-01\" }", row: { task: 620, tool: "snapshot_create", status: "running", checkpoint: null }, p: "run", note: "A tool call is a task row before any code runs, so a crash from here on is recoverable." },
   { t: "The tool files a plan: POST /v1/plans, key agent-task-620", row: { task: 620, status: "running", checkpoint: null, broker: "plan p-… pending (key agent-task-620)" }, p: "run", note: "The key is the task id. A replayed call after a crash finds the SAME plan instead of filing a second one." },
   { t: "It parks: { kind: \"sleep\", signals: [vmh000.approval/decision], until: expiry }", row: { task: 620, status: "sleeping", until: "expiry + 5 s", signals: ["vmh000.approval/decision"], checkpoint: { phase: "approval", plan_id: "p-…" } }, p: "parked", note: "No process is held. The conversation shows 'waiting for your approval'; new messages queue until the owner decides." },
-  { t: "The owner approves with Touch ID; the broker verifies the assertion", row: { task: 620, status: "sleeping", checkpoint: { phase: "approval", plan_id: "p-…" }, broker: "plan p-… approved (passkey, UV)" }, p: "parked", note: "The decision is recorded at the broker, not in the agent." },
-  { t: "The console sends the signal; the tool wakes and asks the broker for the status", row: { task: 620, status: "running", checkpoint: { phase: "approval", plan_id: "p-…" } }, p: "run", note: "The signal's value is never trusted: a forged 'approved' meets a broker that still says pending." },
+  { t: "The owner approves with Touch ID on the broker's page; the broker verifies the assertion", row: { task: 620, status: "sleeping", checkpoint: { phase: "approval", plan_id: "p-…" }, broker: "plan p-… approved (passkey, UV)" }, p: "parked", note: "The decision is recorded at the broker, not in the agent." },
+  { t: "The approval watcher sends the signal; the tool wakes and asks the broker for the status", row: { task: 620, status: "running", checkpoint: { phase: "approval", plan_id: "p-…" } }, p: "run", note: "The signal's value is never trusted: a forged 'approved' meets a broker that still says pending." },
   { t: "Approved → POST /v1/plans/p-…/execute (takes the operation lock)", row: { task: 620, status: "running", checkpoint: { phase: "approved", plan_id: "p-…" }, broker: "executing · ops.lock held" }, p: "run", note: "Execute is idempotent: running it again returns the same job, never a second run (replay: \"safe\")." },
   { t: "Done: the tool returns what happened; the broker logs it as \"agent\"", row: { task: 620, status: "completed", result: "Done: Snapshot rhel-01 …" }, p: "run", note: "Every plan, decision and execution is appended to the operations log." },
 ];
@@ -1606,7 +1608,7 @@ const secTabs = tabset($$("#security [role=tab]"), $$("#security [role=tabpanel]
 
 /* ---------- approval sequence diagram ---------- */
 const LIVES = [
-  { id: "model", h: "MODEL", s: "local llm" }, { id: "tool", h: "WRITE TOOL", s: "pi-durable, parks" }, { id: "broker", h: "BROKER", s: "plans · approve page :8471", key: true },
+  { id: "model", h: "MODEL", s: "local llm" }, { id: "tool", h: "WRITE TOOL", s: "pi-durable, parks" }, { id: "broker", h: "BROKER", s: "plans · approve :8471", key: true },
   { id: "console", h: "CONSOLE", s: "agent :8470 · watcher" }, { id: "owner", h: "OWNER", s: "browser · touch id" }, { id: "host", h: "HOST", s: "script · xo · lock" },
 ];
 const LX = (id) => 90 + LIVES.findIndex((l) => l.id === id) * 184;
