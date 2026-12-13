@@ -118,6 +118,8 @@ textarea.input { height: auto; min-height: var(--control-h); padding: var(--sp-2
 /* The content hash's first 8 hex, beside the Touch ID button: what the owner's Touch ID signs. */
 .purpose-hex { font-family: var(--font-mono); font-size: 20px; letter-spacing: 0.02em; }
 .memory-note { display: grid; gap: var(--sp-2); }
+/* What a supersede or retract replaces (fix round 1): the current entry, read-only, set apart by an inset ground. */
+.replaces { background: var(--inset); border-radius: var(--r-md); padding: 0 var(--sp-3); }
 
 @media (max-width: 640px) {
   .display { font-size: 32px; }

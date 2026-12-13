@@ -57,7 +57,9 @@ export type DraftEvidence = { alerts: string[]; plans: string[] };
 /** Who writes an entry and how it was confirmed (append / prepare). */
 export type MemoryMeta = { author: MemoryAuthor; target?: string; reason?: string; draft?: string; assertion?: object };
 export type MemoryAlert = { duty: string; text: string; fingerprint: string; subject?: string };
-export type MemoryDeps = { now(): Date; scrub(t: string): string; planExists(id: string): boolean };
+/** `note` (Task 3 fix round 1, optional): one line for the broker's LOG.md when the store repairs something by itself (a draft
+ *  marked confirmed because an owner entry carries its id). Without it the repair is silent. */
+export type MemoryDeps = { now(): Date; scrub(t: string): string; planExists(id: string): boolean; note?(text: string): void };
 export type Validated = { ok: true; content: MemoryContent } | { ok: false; why: string };
 
 /** An error with the HTTP status a route should answer (400 bad input, 404 unknown id, 409 limit or state, 500 broken file). */
@@ -148,6 +150,18 @@ export function globMatch(pattern: string, text: string): boolean {
  *  contents, as a list in the order given (the caller passes them in draft id order). */
 export function contentHash(cs: MemoryContent[]): string {
 	return createHash("sha256").update(canonicalJson(cs)).digest("hex");
+}
+/** Task 3 fix round 1 (controller's addition): one item of a written batch as the content hash covers it: the entry's kind and
+ *  target (for a supersede or retract) with its six content fields. So an owner's Touch ID proves "supersede m7", not only the
+ *  text, and an audit record's content hash cannot be moved onto an entry of another kind or target. */
+export type BatchItem = MemoryContent & { kind: MemoryKind; target?: string };
+/** The BatchItem of an entry line, a draft or a prepared entry (the store's fixed key set; extra fields ignored). */
+export const batchItemOf = (e: Record<string, any>): BatchItem => ({ kind: e.kind, ...(typeof e.target === "string" ? { target: e.target } : {}),
+	match: e.match, title: e.title, cause: e.cause, fix: e.fix, plans: e.plans, refs: e.refs });
+/** THE content hash of a memory write (the purpose's hash, the audit record's content_hash, the verifier's check): SHA-256 hex of
+ *  the canonical JSON of the batch's items in entry order. */
+export function batchHash(items: BatchItem[]): string {
+	return createHash("sha256").update(canonicalJson(items.map(batchItemOf))).digest("hex");
 }
 
 /** SHA-256 hex of an entry line without its hash. */
@@ -596,7 +610,9 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 				if (!d) throw new MemoryError(500, `drafts file is broken: line ${i + 1} sets an unknown draft`);
 				// Only open -> confirmed | dismissed | expired is a real move. Anything else (a hand edit reopening a dismissed
 				// draft, an unknown status, a second move) makes the draft read as expired: it can then never be confirmed.
-				const ok = d.status === "open" && (l.status === "confirmed" || l.status === "dismissed" || l.status === "expired");
+				// Task 3 fix round 1 (review I2): expired -> confirmed is real too: a draft whose entry was written while an expiry line
+				// slipped in (the owner's assertion was verified while it was open) is reconciled to confirmed.
+				const ok = (d.status === "open" && (l.status === "confirmed" || l.status === "dismissed" || l.status === "expired")) || (d.status === "expired" && l.status === "confirmed");
 				d.status = ok ? (l.status as DraftStatus) : "expired";
 			} else {
 				if (typeof l.id !== "string" || !/^d[1-9]\d*$/.test(l.id) || byId.has(l.id)) throw new MemoryError(500, `drafts file is broken: line ${i + 1} is not a new draft`);
@@ -611,10 +627,30 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		}
 		return [...byId.values()];
 	};
-	/** The drafts after marking every open one past its expiry as expired (written, so the change is recorded once). */
-	const draftsNow = (): MemoryDraft[] => {
+	/** Task 3 fix round 1 (review I2): the draft ids an OWNER entry carries (the entries reads may serve); empty when the entries
+	 *  file cannot be read (no repair then: the drafts read as they are). */
+	const ownedDraftIds = (): Set<string> => {
+		try { return new Set(readEntries().filter((e) => e.author === "owner" && typeof e.draft === "string").map((e) => e.draft as string)); } catch { return new Set(); }
+	};
+	/** The drafts after (1) marking confirmed every draft an owner entry already came from but whose status line is missing (a
+	 *  confirm whose status write failed, or an expiry written between its check and its write): the entry is the truth; one
+	 *  status line each, once, and one note; then (2) marking every open one past its expiry as expired (written, so the change is
+	 *  recorded once). `reconcile` false skips (1) (setDraft's own read: it writes the confirmed line itself). */
+	const draftsNow = (reconcile = true): MemoryDraft[] => {
 		const ds = loadDrafts();
 		const now = deps.now();
+		if (reconcile) {
+			const owned = ownedDraftIds();
+			const fixed: string[] = [];
+			for (const d of ds) {
+				if (owned.has(d.id) && (d.status === "open" || d.status === "expired")) {
+					ensureDir(dir);
+					appendLine(draftsFile, { set: d.id, status: "confirmed", at: now.toISOString() }, io);
+					d.status = "confirmed"; fixed.push(d.id);
+				}
+			}
+			if (fixed.length) deps.note?.(`Memory drafts reconciled** (broker): ${fixed.join(", ")} marked confirmed: an owner entry already carries ${fixed.length === 1 ? "its id" : "their ids"} (its status line was missing).`);
+		}
 		for (const d of ds) {
 			if (d.status === "open" && Date.parse(d.expires) <= now.getTime()) {
 				ensureDir(dir);
@@ -692,12 +728,16 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	const getDraft = (id: string): MemoryDraft | undefined => draftsNow().find((d) => d.id === id);
 
 	/** Move an OPEN draft to confirmed, dismissed or expired (a draft never comes back to open, nor leaves a final status):
-	 *  404 for an unknown id, 409 for one that is not open (an expired one included). */
+	 *  404 for an unknown id, 409 for one that is not open (an expired one included). Task 3 fix round 1 (review I2): a draft an
+	 *  owner entry already came from is never dismissed or expired (409 "already confirmed into an entry"), and may still be
+	 *  confirmed when it expired between its confirm's check and its status line. */
 	const setDraft = (id: string, status: "confirmed" | "dismissed" | "expired"): MemoryDraft => {
 		if (status !== "confirmed" && status !== "dismissed" && status !== "expired") throw new MemoryError(400, "status must be confirmed, dismissed or expired");
-		const d = draftsNow().find((x) => x.id === id);
+		const d = draftsNow(false).find((x) => x.id === id);
 		if (!d) throw new MemoryError(404, `no draft ${String(id)}`);
-		if (d.status !== "open") throw new MemoryError(409, `draft ${id} is ${d.status}, not open`);
+		const owned = ownedDraftIds().has(id);
+		if (status !== "confirmed" && owned) throw new MemoryError(409, `draft ${id} was already confirmed into an entry`);
+		if (d.status !== "open" && !(status === "confirmed" && owned && d.status === "expired")) throw new MemoryError(409, `draft ${id} is ${d.status}, not open`);
 		ensureDir(dir);
 		appendLine(draftsFile, { set: id, status, at: deps.now().toISOString() }, io);
 		d.status = status;

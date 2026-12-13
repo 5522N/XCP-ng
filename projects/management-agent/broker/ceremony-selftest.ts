@@ -13,7 +13,8 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAudit } from "./audit.ts";
-import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, DENY_PUSH_TITLE, denyPushText, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_LOG_EVERY_MS, THROTTLE_TEXT, WITHDRAW_ON_CONSOLE } from "./ceremony.ts";
+import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, DENY_PUSH_TITLE, denyPushText, DISMISS_PUSH_TITLE, dismissPushText, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_LOG_EVERY_MS, THROTTLE_TEXT, WITHDRAW_ON_CONSOLE } from "./ceremony.ts";
+import { batchHash, createMemory } from "./memory.ts";
 import { createPlans, planDigest } from "./plans.ts";
 import { createWebAuthn, ORIGIN_BROKER, RP_ID } from "./webauthn.ts";
 
@@ -453,6 +454,114 @@ export async function ceremonySelftest(check: Check) {
 				check("ceremony fix 1: card() carries the owner-day hints: a host plan proposed in quiet hours 'starts at 09:00 …', an approved one held shows 'held until 09:00 …'",
 					/^at 09:00 if approved now/.test(pend?.starts ?? "") && /^held until 09:00/.test(held?.held ?? "") && pend?.held === undefined && held?.starts === undefined, `${pend?.starts} | ${held?.held}`);
 			} finally { await new Promise<void>((r) => qs.close(() => r())); }
+		}
+
+		// ---- roadmap 3.3 Task 3 fix round 1: memory drafts on a SCRATCH store (store-only write; broker.ts's memoryWrite and its
+		// audit record are proven by the broker self-test). A second ceremony with its own timers and clock `t`, so the plan
+		// checks' timers and counts above and below are untouched. Covers: real expiry by the clock (M4), two overlapping
+		// confirms of one draft (M5), a status line that fails after the write (I2: stuck, dismiss refused, reconciled on the next
+		// read with one note), an expiry written between the check and the status line (expired -> confirmed), the dismissal
+		// burst and its shutdown line (M5).
+		{
+			const memDir = join(dir, "memory-t3"); mkdirSync(memDir, { recursive: true });
+			const notes: string[] = [];
+			const st = createMemory(memDir, { now: () => new Date(t), scrub: (x: string) => x, planExists: () => false, note: (x: string) => { notes.push(x); } });
+			let failConfirmOnce = false, duringWrite: (() => void) | null = null;
+			const mtimers: { fn: () => void; ms: number }[] = [];
+			const mlogs: string[] = [], mpushes: { title: string; text: string }[] = [];
+			const mc = createCeremony({
+				plans: () => pp as any, wa: () => wa as any, audit: () => null, now, VerbError,
+				respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
+				readBody: (req: IncomingMessage) => new Promise((resolve, reject) => { let x = ""; req.on("data", (c) => { x += c; }); req.on("end", () => { try { resolve(x ? JSON.parse(x) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
+				logmd: async (x: string) => { mlogs.push(x); }, push: async (title: string, text: string) => { mpushes.push({ title, text }); },
+				setTimer: (fn: () => void, ms: number) => { const x = { fn, ms }; mtimers.push(x); return x; },
+				clearTimer: (h: unknown) => { const i = mtimers.indexOf(h as any); if (i >= 0) mtimers.splice(i, 1); },
+				memory: () => ({ openDrafts: () => st.openDrafts(), getDraft: (id: string) => st.getDraft(id), validate: (c: unknown) => st.validate(c), allEntries: () => st.allEntries(), current: () => st.current(),
+					setDraft: (id: string, status: any) => { if (status === "confirmed" && failConfirmOnce) { failConfirmOnce = false; throw new Error("planted: the status line failed"); } return st.setDraft(id, status); },
+					write: async (items: any[], rec: any) => {
+						const lines = st.prepare(items as any);
+						if (batchHash(lines) !== rec.content_hash) throw new VerbError(409, "content hash mismatch");
+						await new Promise((r) => setTimeout(r, 30)); // an await, as memoryWrite has one: the overlap check needs it
+						if (duringWrite) { const f = duringWrite; duringWrite = null; f(); } // e.g. the nudge's read inside memoryWrite's await
+						st.appendPrepared(lines);
+						return lines;
+					} }),
+			});
+			const ms = createServer((req, res) => { void mc.handle(req, res, new URL(req.url ?? "/", "http://broker")); });
+			await new Promise<void>((r) => ms.listen(0, "127.0.0.1", () => r()));
+			const mport = (ms.address() as any).port;
+			const MP = (p: string, body: unknown = {}) => rawHttp(mport, "POST", p, writer, body);
+			const draft = (n: number) => st.addDraft({ match: { duty: "health", pattern: `fix one draft ${n}` }, title: `Fix one draft ${n}`, cause: `Cause ${n}.`, fix: "", plans: [], refs: [] } as any, { conversation: "triage", by: "triage" });
+			const body = (id: string) => ({ id, content: (() => { const x = st.getDraft(id)!; return { match: x.match, title: x.title, cause: x.cause, fix: x.fix, plans: x.plans }; })() });
+			const optsFor = async (id: string) => json((await MP("/ceremony/memory/options", { drafts: [body(id)] })).text);
+			const confirmWith = (id: string, o: any) => MP("/ceremony/memory/confirm", { drafts: [body(id)], assertion: softAssertion(k1, o?.publicKey?.challenge, ORIGIN_BROKER) });
+			try {
+				// M4: real expiry by the clock (no hand setDraft): options at t, then t past the draft's 14 days.
+				const dA = draft(1);
+				const oA = await optsFor(dA.id);
+				t = Date.parse(dA.expires) + 1;
+				const cA = await confirmWith(dA.id, oA);
+				const listA = json((await rawHttp(mport, "GET", "/ceremony/memory/drafts", page)).text);
+				check("memory T3 fix 1 (M4): a draft that passes its expiry by the clock after options is refused at confirm (409) and leaves the list; nothing written",
+					typeof oA?.purpose_hash === "string" && cA.status === 409 && /expired/.test(cA.text) && !(listA?.drafts ?? []).some((x: any) => x.id === dA.id) && st.verifyFile().count === 0, `${cA.status} ${cA.text.slice(0, 120)}`);
+				// M5: two overlapping confirms of the same draft with the same assertion: exactly one is written.
+				const dB = draft(2);
+				const oB = await optsFor(dB.id);
+				const bb = { drafts: [body(dB.id)], assertion: softAssertion(k1, oB?.publicKey?.challenge, ORIGIN_BROKER) };
+				const both = await Promise.all([MP("/ceremony/memory/confirm", bb), MP("/ceremony/memory/confirm", bb)]);
+				check("memory T3 fix 1 (M5): two overlapping confirms of one draft: exactly one 200, the other refused, ONE entry written",
+					both.filter((r) => r.status === 200).length === 1 && both.some((r) => r.status === 409 || r.status === 400) && st.verifyFile().count === 1 && st.getDraft(dB.id)?.status === "confirmed",
+					both.map((r) => `${r.status} ${r.text.slice(0, 60)}`).join(" | "));
+				// I2: the status line fails after the entry was written: the answer reports it stuck; dismiss is refused; the next
+				// read marks it confirmed with one note; a second read writes nothing more.
+				const dC = draft(3);
+				const oC = await optsFor(dC.id);
+				failConfirmOnce = true;
+				const cC = await confirmWith(dC.id, oC);
+				check("memory T3 fix 1 (I2): a status line that fails after the write: 200 with stuck [the draft], the entry written",
+					cC.status === 200 && JSON.stringify(json(cC.text)?.stuck) === JSON.stringify([dC.id]) && st.verifyFile().count === 2, cC.text.slice(0, 200));
+				const dC2 = draft(33); // a second stuck case, checked BEFORE any read reconciles it
+				const oC2 = await optsFor(dC2.id);
+				failConfirmOnce = true;
+				await confirmWith(dC2.id, oC2);
+				const notes0 = notes.length;
+				const dis = await MP(`/ceremony/memory/drafts/${dC2.id}/dismiss`);
+				check("memory T3 fix 1 (I2): dismissing a draft an owner entry already came from is refused (409 'already confirmed into an entry'), with no LOG.md dismissal line",
+					dis.status === 409 && /already confirmed into an entry/.test(dis.text) && !mlogs.some((l) => l.includes(`${dC2.id} (no passkey`)), `${dis.status} ${dis.text.slice(0, 120)}`);
+				const listC = json((await rawHttp(mport, "GET", "/ceremony/memory/drafts", page)).text);
+				const notes1 = notes.length;
+				st.openDrafts();
+				check("memory T3 fix 1 (I2): the next read marks the stuck drafts confirmed (one note, once), so the list, the nudge's count and the caps no longer see them",
+					!(listC?.drafts ?? []).some((x: any) => x.id === dC.id || x.id === dC2.id) && st.getDraft(dC.id)?.status === "confirmed" && st.getDraft(dC2.id)?.status === "confirmed"
+						&& notes1 === notes0 + 1 && /reconciled/.test(notes[notes0] ?? "") && notes.length === notes1 && st.openDrafts().every((x) => x.id !== dC.id && x.id !== dC2.id), JSON.stringify(notes.slice(notes0)));
+				// An expiry written between the confirm's check and its status line (the nudge's read in memoryWrite's await): the
+				// draft still ends confirmed (expired -> confirmed is allowed when an owner entry carries its id), not stuck.
+				const dD = draft(4);
+				const oD = await optsFor(dD.id);
+				duringWrite = () => { t = Date.parse(st.getDraft(dD.id)!.expires) + 1; void st.openDrafts(); }; // writes dD's expiry line before its entry
+				const cD = await confirmWith(dD.id, oD);
+				const expiredLine = readFileSync(join(memDir, "drafts.jsonl"), "utf8").includes(`"set":"${dD.id}","status":"expired"`);
+				check("memory T3 fix 1 (I2): a draft that expired between the confirm's check and its status line ends confirmed (not stuck)",
+					expiredLine && cD.status === 200 && JSON.stringify(json(cD.text)?.stuck) === "[]" && st.getDraft(dD.id)?.status === "confirmed", `${cD.status} ${cD.text.slice(0, 160)} ${st.getDraft(dD.id)?.status}`);
+				// M5: the dismissal burst: three inside a minute give one push at once and one timer push with the count (2); one more
+				// counted at shutdown goes to LOG.md, not a push.
+				t += 61_000;
+				const ds = [draft(5), draft(6), draft(7)];
+				for (const x of ds) await MP(`/ceremony/memory/drafts/${x.id}/dismiss`);
+				await new Promise((r) => setImmediate(r));
+				const atOnce = mpushes.length, armed = mtimers.length;
+				for (const x of mtimers.splice(0)) x.fn();
+				await new Promise((r) => setImmediate(r));
+				check("memory T3 fix 1 (M5): three dismissals inside a minute: one push at once, one timer, then one push with the count (2); fixed text, no draft id",
+					atOnce === 1 && armed === 1 && mpushes.length === 2 && mpushes.every((p) => p.title === DISMISS_PUSH_TITLE) && mpushes[1].text === dismissPushText(2) && !/d\d/.test(JSON.stringify(mpushes)),
+					JSON.stringify(mpushes));
+				const dE = draft(8);
+				await MP(`/ceremony/memory/drafts/${dE.id}/dismiss`);
+				const logs0 = mlogs.length;
+				await mc.shutdown();
+				check("memory T3 fix 1 (M5): at shutdown a counted dismissal goes to LOG.md (its own line), not a push; no timer left",
+					mlogs.slice(logs0).some((l) => /^Ceremony memory dismissals\*\*/.test(l) && l.includes(dismissPushText(1))) && mpushes.length === 2 && mtimers.length === 0, JSON.stringify(mlogs.slice(logs0)));
+			} finally { await new Promise<void>((r) => ms.close(() => r())); }
 		}
 
 		// ---- a fault is a 500 with the headers, not a crash ------------------------------------------------------------------

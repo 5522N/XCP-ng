@@ -46,12 +46,22 @@ function draftBlock(x) {
 		el("span", "draft-id", visible(`${x.id} · ${x.kind}${x.target ? ` of ${x.target}` : ""}`)),
 		el("span", `tag ${x.kind === "retract" ? "bad" : x.kind === "supersede" ? "warn" : ""}`, x.kind));
 	const meta = el("p", "label nocase muted draft-meta", visible(`from ${src.by ?? "?"} · conversation ${src.conversation ?? "?"}${src.submission !== undefined ? ` · submission ${src.submission}` : ""} · filed ${fmtTime(x.at)} · expires ${fmtTime(x.expires)} (${left(x.expires)})`));
-	const parts = [head, meta];
+	// Fix round 1 (spec's console link, controller's ruling): this page links to no other origin, so the investigation is named
+	// as text with a fixed hint.
+	const hint = el("p", "label nocase muted", "Open the console's Watch feed to read this investigation.");
+	const parts = [head, meta, hint];
 	const f = {};
 	if (x.reason) parts.push(rows([["reason", x.reason]]));
+	// Fix round 1 (review I1): a supersede or retract shows the CURRENT entry it replaces, from the broker's own file, read-only.
+	if (x.kind !== "entry") {
+		const r = x.replaces;
+		parts.push(el("div", "section-label replaces-label", visible(`replaces ${x.target ?? "?"}`)));
+		parts.push(r ? el("div", "replaces", undefined, rows([["title", r.title], ["cause", r.cause], ["fix", r.fix || "—"], ["match", JSON.stringify(r.match ?? {})],
+				["plans", (r.plans ?? []).join(", ") || "—"], ["written", `${r.author ?? "?"} · ${fmtTime(r.at)}`]]))
+			: callout("warn", "gone", `${visible(x.target ?? "?")} is no longer current (superseded or retracted since this draft was filed): this draft cannot be confirmed. Dismiss it.`));
+	}
 	if (x.kind === "retract") {
-		parts.push(el("p", "body-sm", `Confirming this retracts ${visible(x.target ?? "?")}: triage stops seeing it. Its content, repeated:`),
-			rows([["title", x.title], ["cause", x.cause], ["fix", x.fix || "—"], ["match", JSON.stringify(x.match ?? {})], ["plans", (x.plans ?? []).join(", ") || "—"]]));
+		parts.push(el("p", "body-sm", `Confirming this retracts ${visible(x.target ?? "?")}: triage stops seeing it.`));
 	} else {
 		const m = x.match ?? {};
 		const add = (label, name, value, multi, r) => { const q = field(label, name, value, multi, r); f[name] = q.box; parts.push(q.wrap); };
@@ -158,7 +168,8 @@ async function doConfirm() {
 		const assertion = await assertWith(p.options);
 		const r = await api("/ceremony/memory/confirm", { drafts: p.sent, assertion });
 		const pairs = (r.entries ?? []).map((e) => `${e.draft} → ${e.id} (${e.kind}${e.target ? ` of ${e.target}` : ""})`).join(", ");
-		out.replaceChildren(callout("ok", "confirmed", `The broker wrote ${pairs}, content ${String(r.purpose_hash ?? "").slice(0, 8)}. Triage sees them from now on.`));
+		const stuck = (r.stuck ?? []).length ? ` The status of ${r.stuck.join(", ")} could not be written yet; the broker marks ${r.stuck.length === 1 ? "it" : "them"} confirmed at its next read.` : "";
+		out.replaceChildren(callout("ok", "confirmed", `The broker wrote ${pairs}, content ${String(r.purpose_hash ?? "").slice(0, 8)}. Triage sees them from now on.${stuck}`));
 		prepared = null;
 		setTimeout(() => load().catch(fail), 1500);
 	} catch (e) {

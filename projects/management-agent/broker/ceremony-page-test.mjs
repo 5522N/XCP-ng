@@ -17,7 +17,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCeremony, isCeremonyPath } from "./ceremony.ts";
-import { createMemory, contentHash } from "./memory.ts";
+import { batchHash, createMemory } from "./memory.ts";
 import { createPlans } from "./plans.ts";
 import { createWebAuthn } from "./webauthn.ts";
 
@@ -63,9 +63,12 @@ writeFileSync(join(memDir, "drafts.jsonl"), `${JSON.stringify({ id: "d1", kind: 
 	evidence: { alerts: [`${PLANT} alert \u202Ereversed`], plans: ["p-pageevidence01"] } })}\n`, { mode: 0o600 });
 const mem = createMemory(memDir, { now: () => new Date(), scrub: (x) => x, planExists: () => false });
 mem.addDraft({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, title: "Disk fills when the log rotation stops", cause: "logrotate.timer was masked.", fix: "Unmask the timer.", plans: [], refs: [] }, { conversation: "triage", by: "triage" });
+// Fix round 1 (review I1): an entry m1 (Claude Code's) and a supersede draft d3 of it: the page must show m1's text under "Replaces m1".
+mem.append("entry", { match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after a firmware flash", cause: "The slot sensor reads 8 C higher for an hour.", fix: "Wait an hour.", plans: [], refs: [] }, { author: "claude-code" });
+mem.addDraft({ match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after any reboot", cause: "Seen after reboots too.", fix: "Wait an hour.", plans: [], refs: [] }, { conversation: "triage", by: "triage" }, { kind: "supersede", target: "m1", reason: "seen after reboots too" });
 const memWrites = [];
-const memory = { openDrafts: () => mem.openDrafts(), getDraft: (id) => mem.getDraft(id), validate: (c) => mem.validate(c), setDraft: (id, st) => mem.setDraft(id, st), allEntries: () => mem.allEntries(),
-	write: async (items, rec) => { const lines = mem.prepare(items); if (contentHash(lines.map((e) => ({ match: e.match, title: e.title, cause: e.cause, fix: e.fix, plans: e.plans, refs: e.refs }))) !== rec.content_hash) throw new VerbError(409, "content hash mismatch"); mem.appendPrepared(lines); memWrites.push(rec); return lines; } };
+const memory = { openDrafts: () => mem.openDrafts(), getDraft: (id) => mem.getDraft(id), validate: (c) => mem.validate(c), setDraft: (id, st) => mem.setDraft(id, st), allEntries: () => mem.allEntries(), current: () => mem.current(),
+	write: async (items, rec) => { const lines = mem.prepare(items); if (batchHash(lines) !== rec.content_hash) throw new VerbError(409, "content hash mismatch"); mem.appendPrepared(lines); memWrites.push(rec); return lines; } };
 let verifies = 0;
 const cer = createCeremony({
 	memory: () => memory,
@@ -219,11 +222,11 @@ try {
 	// ---- roadmap 3.3 Task 3: the memory drafts page ----
 	await go("/approve/", "dark");
 	check("list view: the 'Memory drafts' section says how many drafts wait and links to the memory page",
-		/2 memory drafts wait/.test(await text(".memory-note") ?? "") && (await ev(`document.querySelector('.memory-note a').getAttribute("href")`)) === "/approve/memory", await text(".memory-note"));
+		/3 memory drafts wait/.test(await text(".memory-note") ?? "") && (await ev(`document.querySelector('.memory-note a').getAttribute("href")`)) === "/approve/memory", await text(".memory-note"));
 	for (const theme of ["light", "dark"]) { await go("/approve/memory", theme); await shot(`memory-${theme}`); }
 	const sec1 = `document.querySelectorAll("section.draft")[0]`;
 	check("memory page: the drafts in the broker's order (d1, d2), each with a checkbox, editable fields (textarea/input) and a dismiss button",
-		(await ev(`[...document.querySelectorAll("section.draft .draft-id")].map((x) => x.textContent.split(" ")[0]).join()`)) === "d1,d2"
+		(await ev(`[...document.querySelectorAll("section.draft .draft-id")].map((x) => x.textContent.split(" ")[0]).join()`)) === "d1,d2,d3"
 		&& (await ev(`${sec1}.querySelectorAll("textarea").length`)) === 3 && (await ev(`${sec1}.querySelectorAll("input[type=text]").length`)) === 5 && (await ev(`${sec1}.querySelectorAll("input[type=checkbox]").length`)) === 1);
 	const titleVal = await ev(`${sec1}.querySelector("textarea[name=title]").value`);
 	const causeVal = await ev(`${sec1}.querySelector("textarea[name=cause]").value`);
@@ -245,25 +248,40 @@ try {
 	await click(".confirm-row .btn:not(.accent)"); await wait(900);
 	await shot("memory-refused-dark");
 	check("memory page: reviewing the planted draft is refused (over the limits) and the page says so; no entry written",
-		/Not ready/.test(await text("[role=status]") ?? "") && /title|cause/.test(await text("[role=status]") ?? "") && mem.verifyFile().count === 0, await text("[role=status]"));
-	// d2 alone, with an edit: review shows the hash's first 8 hex beside the Touch ID button; Touch ID confirms it.
+		/Not ready/.test(await text("[role=status]") ?? "") && /title|cause/.test(await text("[role=status]") ?? "") && mem.verifyFile().count === 1, await text("[role=status]"));
+	// Fix round 1 (review I1): the supersede draft d3 shows the CURRENT m1 it replaces, read-only, with the console hint as text.
+	const sec3 = `document.querySelectorAll("section.draft")[2]`;
+	check("memory page (fix 1, I1): a supersede draft shows the entry it replaces (m1's title and cause, read-only) under 'Replaces m1'; every draft names its investigation as text with the console hint",
+		/replaces m1/i.test(await ev(`${sec3}.querySelector(".replaces-label").textContent`)) && (await ev(`${sec3}.querySelector(".replaces").textContent`)).includes("Controller sensor reads hot after a firmware flash")
+		&& (await ev(`${sec3}.querySelector(".replaces").textContent`)).includes("The slot sensor reads 8 C higher") && (await ev(`${sec3}.querySelectorAll(".replaces textarea, .replaces input").length`)) === 0
+		&& (await ev(`[...document.querySelectorAll("section.draft")].every((x) => x.textContent.includes("Open the console's Watch feed to read this investigation."))`)) && (await ev(`document.querySelectorAll("a[href^='http']").length`)) === 0,
+		await ev(`${sec3}.querySelector(".replaces")?.textContent ?? ""`));
+	// d2 alone, with an edit: review shows the hash's first 8 hex beside the Touch ID button; Touch ID confirms it. First the duty
+	// typed in capitals: the broker stores it lower-cased, so the page writes it back and asks for another review (review M5).
 	await ev(`(document.querySelectorAll("section.draft .pick")[0].click(), document.querySelectorAll("section.draft .pick")[1].click(), true)`);
 	await ev(`(() => { const t = document.querySelectorAll("section.draft")[1].querySelector("textarea[name=title]"); t.value = "Disk fills when log rotation is masked"; t.dispatchEvent(new Event("input")); return true; })()`);
+	await ev(`(() => { const t = document.querySelectorAll("section.draft")[1].querySelector("input[name=duty]"); t.value = "HEALTH"; t.dispatchEvent(new Event("input")); return true; })()`);
 	await click(".confirm-row .btn:not(.accent)"); await wait(900);
-	const want = contentHash([mem.validate({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, title: "Disk fills when log rotation is masked", cause: "logrotate.timer was masked.", fix: "Unmask the timer.", plans: [], refs: [] }).content]);
+	check("memory page (fix 1, M5): when the broker's cleaning changes a field the page writes it back, says so and keeps Touch ID off until another review",
+		/cleaned/i.test(await text("[role=status]") ?? "") && (await ev(`document.querySelectorAll("section.draft")[1].querySelector("input[name=duty]").value`)) === "health"
+		&& (await ev(`document.querySelector(".confirm-row .btn.accent").disabled`)) && (await text(".purpose-hex")) === "--------", await text("[role=status]"));
+	await click(".confirm-row .btn:not(.accent)"); await wait(900);
+	const want = batchHash([{ kind: "entry", ...mem.validate({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, title: "Disk fills when log rotation is masked", cause: "logrotate.timer was masked.", fix: "Unmask the timer.", plans: [], refs: [] }).content }]);
 	for (const theme of ["dark"]) await shot(`memory-reviewed-${theme}`);
 	check("memory page: the review shows the content hash's first 8 hex beside the Touch ID button (the hash the broker binds) and freezes the fields",
 		(await text(".purpose-hex")) === want.slice(0, 8) && !(await ev(`document.querySelector(".confirm-row .btn.accent").disabled`)) && (await ev(`document.querySelectorAll("section.draft")[1].querySelector("textarea[name=title]").readOnly`)),
 		`${await text(".purpose-hex")} vs ${want.slice(0, 8)}`);
 	await click(".confirm-row .btn.accent"); await wait(1500);
-	const e1 = mem.allEntries()[0];
+	const e1 = mem.allEntries()[1];
 	check("memory page: Touch ID (virtual authenticator) confirms the batch: one owner entry from d2 with the edited title, the assertion kept with this page's origin and purpose memory:d2:<hash>; d2 confirmed",
-		mem.verifyFile().count === 1 && e1?.author === "owner" && e1.draft === "d2" && e1.title === "Disk fills when log rotation is masked" && e1.assertion?.origin === ORIGIN && e1.assertion?.purpose === `memory:d2:${want}`
-		&& mem.getDraft("d2")?.status === "confirmed" && memWrites.length === 1 && /d2 → m1/.test(await text("[role=status]") ?? ""), `${await text("[role=status]")} ${JSON.stringify(e1 ?? null).slice(0, 160)}`);
+		mem.verifyFile().count === 2 && e1?.author === "owner" && e1.draft === "d2" && e1.title === "Disk fills when log rotation is masked" && e1.assertion?.origin === ORIGIN && e1.assertion?.purpose === `memory:d2:${want}`
+		&& mem.getDraft("d2")?.status === "confirmed" && memWrites.length === 1 && /d2 → m2/.test(await text("[role=status]") ?? ""), `${await text("[role=status]")} ${JSON.stringify(e1 ?? null).slice(0, 160)}`);
 	// Dismiss d1 (no passkey).
 	await go("/approve/memory", "light");
 	await click("section.draft .btn.danger"); await wait(900);
 	check("memory page: dismissing a draft needs no Touch ID and the broker records it", mem.getDraft("d1")?.status === "dismissed" && /dismissed/.test(await text("[role=status]") ?? ""), await text("[role=status]"));
+	await go("/approve/memory", "dark");
+	await click("section.draft .btn.danger"); await wait(900); // d3 too
 	await go("/approve/memory", "dark");
 	check("memory page: with nothing open the page says so", (await text("h1")) === "No memory draft is waiting.");
 	await shot("memory-empty-dark");

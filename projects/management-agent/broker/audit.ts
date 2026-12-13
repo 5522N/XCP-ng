@@ -18,7 +18,7 @@
 //
 // This module imports only node built-ins, canonical.ts, policyseal.ts and webauthn.ts (all import-safe): the agent's CLI (Task 4) imports
 // it to verify the chain on the Mac, and it must never pull in broker.ts or plans.ts. Roadmap 3.3 adds memory.ts (node built-ins
-// and canonical.ts only; import-safe) for contentHash.
+// and canonical.ts only; import-safe) for batchHash.
 //
 // Roadmap 3.3 (incident memory, Task 2): records of kind `memory` (outcome "memory", verb "memory", plan null). Every write to the
 // incident memory's entries.jsonl (an owner confirmation with Touch ID, or a Claude Code write with the Mac-only admin token) is
@@ -34,7 +34,7 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyOb
 import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
-import { contentHash, sortDraftIds, type MemoryContent } from "./memory.ts";
+import { batchHash, sortDraftIds, type MemoryContent, type MemoryKind } from "./memory.ts";
 import { SEAL_RE } from "./policyseal.ts";
 import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
 
@@ -238,12 +238,13 @@ const idNumber = (id: string) => Number(id.slice(1));
  *  the ONE comparator (compareDraftIds) lives, so the broker page's routes, memoryWrite and this verifier share it. */
 export { sortDraftIds };
 /** The purpose an owner's Touch ID signs for a batch of drafts (Global Constraints): memory:<sorted draft ids joined by ,>:
- *  <SHA-256 hex of the canonical JSON of the edited contents of the selected drafts, in id order> (memory.ts contentHash). */
+ *  <SHA-256 hex of the canonical JSON of the edited contents of the selected drafts, in id order> (memory.ts batchHash: since
+ *  Task 3 fix round 1 each item also carries its kind and target). */
 export const memoryPurpose = (drafts: readonly string[], contentHashHex: string): string => `memory:${sortDraftIds(drafts).join(",")}:${contentHashHex}`;
 /** What one memory write gives the audit trail.
  *    ids           the ENTRY ids written (m<n>), in id order (one per entry line appended);
  *    entry_hashes  each written line's own `hash` field (memory.ts entryHash), in the same order (controller ruling 1);
- *    content_hash  memory.ts contentHash of the written entries' contents in id order: for an owner batch it is exactly the hash
+ *    content_hash  memory.ts batchHash of the written entries (kind, target and contents) in id order: for an owner batch it is exactly the hash
  *                  the owner's Touch ID signed (so entries must be appended in draft id order, one per draft);
  *    drafts        owner only: the DRAFT ids confirmed (d<n>), which the purpose names;
  *    assertion     owner only: the verified passkey assertion (PasskeyApproval, origin the broker's). */
@@ -253,7 +254,7 @@ export type MemoryAuditInput = {
 };
 /** The `resolved` part of a memory record. */
 export type MemoryResolved = { ids: string[]; entry_hashes: string[]; content_hash: string; author: "owner" | "claude-code"; drafts?: string[] };
-/** The content part of an entry line (what contentHash covers), in the store's fixed key set. */
+/** The content part of an entry line (what batchHash covers, with the kind and target), in the store's fixed key set. */
 export const entryContent = (e: Record<string, any>): MemoryContent => ({ match: e.match, title: e.title, cause: e.cause, fix: e.fix, plans: e.plans, refs: e.refs });
 
 /** A record for one memory write (one Claude Code write, or one owner batch), before it is sealed. Throws on input that could
@@ -287,7 +288,7 @@ export function buildMemoryRecord(e: MemoryAuditInput, prev: string, seq: number
 }
 /** The entries file as the audit verifier reads it (the memory store's own reader, wired in broker.ts): every line in file order
  *  with its id, hash and content, or `why` when the file does not verify (a broken or torn file is an integrity failure). */
-export type MemoryFileView = { entries: { id: string; hash: string; content: MemoryContent }[]; why: string | null };
+export type MemoryFileView = { entries: { id: string; hash: string; kind: MemoryKind; target?: string; content: MemoryContent }[]; why: string | null };
 /** The MemoryFileView of a memory store, read ONLY through the store's own reader: verifyFile says whether the whole file
  *  verifies; allEntries gives every verified line in file order, IGNORING the store's read limit (serveUpTo), because the
  *  verifier must see entries no audit record covers. */
@@ -295,7 +296,7 @@ export function memoryFileViewOf(store: { verifyFile(): { ok: boolean; why?: str
 	const v = store.verifyFile();
 	if (!v.ok) return { entries: [], why: v.why ?? "the memory file does not verify" };
 	try {
-		return { entries: store.allEntries().map((e) => ({ id: String(e.id), hash: String(e.hash), content: entryContent(e) })), why: null };
+		return { entries: store.allEntries().map((e) => ({ id: String(e.id), hash: String(e.hash), kind: e.kind, ...(typeof e.target === "string" ? { target: e.target } : {}), content: entryContent(e) })), why: null };
 	} catch (e: any) { return { entries: [], why: oneLine(e?.message ?? e, 200) || "the memory file cannot be read" }; }
 }
 /** Roadmap 3.3 fix round 2: every record's seq is its place, its prev the record before's hash, and its hash its content. */
@@ -431,7 +432,7 @@ export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
  *     content_hash); an owner record is a passkey approval at the broker's origin ONLY whose purpose is exactly
  *     memory:<its sorted draft ids>:<its content_hash>, signed by a passkey registered (not yet retired) at the time; a Claude
  *     Code record is approval { via: "claude-code" } (the broker's signature is its proof); with the entries file given, the
- *     content_hash must equal contentHash of the written entries' contents (a content swapped under a kept owner assertion is
+ *     content_hash must equal batchHash of the written entries (kind, target, contents) (a content swapped under a kept owner assertion is
  *     proof-failed). Approval via "claude-code" on any other record is proof-failed.
  *   - INTEGRITY, with `opts.memory` (the entries file through the memory store's reader; controller ruling 1): the file must
  *     verify, every id and entry hash the memory records name must be the file's line at that place, and every line of the file
@@ -493,7 +494,7 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 		const contentProblem = () => {
 			if (!memFile || memFile.why) return null;
 			const lines = ids.map((id) => memFile.entries[idNumber(id) - 1]);
-			if (lines.every((l, i) => l && l.id === ids[i] && l.hash === hashes[i]) && contentHash(lines.map((l) => l!.content)) !== ch) {
+			if (lines.every((l, i) => l && l.id === ids[i] && l.hash === hashes[i]) && batchHash(lines.map((l) => ({ kind: l!.kind, ...(l!.target !== undefined ? { target: l!.target } : {}), ...l!.content }))) !== ch) {
 				return proof("the content hash does not match the contents of the entries written (content swapped under the record)");
 			}
 			return null;

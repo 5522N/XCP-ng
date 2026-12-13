@@ -24,7 +24,11 @@
 //     unless the broker itself runs with PASSKEY_FIRST_USE=1 (firstUseAllowed; owner only). Final review I3: the tokenless
 //     deny is pending-only (an approved plan is withdrawn only on the console's token route: 409 here), and every tokenless
 //     denial writes its LOG.md line and pushes a fixed-text notice (at most one a minute; extra ones counted into the next,
-//     which a 60 s timer sends even when no further denial comes: approval follow-up F5).
+//     which a 60 s timer sends even when no further denial comes: approval follow-up F5). Roadmap 3.3 Task 3 adds a THIRD
+//     tokenless change: the dismissal of an OPEN memory draft (never a confirmed one; LOG.md line and the same throttled
+//     fixed-text push). Reads may also append status lines to the drafts file by themselves: an expired line for a draft past
+//     its 14 days, and a confirmed line for a draft an owner entry already came from (memory.ts draftsNow). A memory ENTRY is
+//     written only after a verified assertion for exactly its batch.
 //   - `Host` must be exactly localhost:8471 (DNS rebinding); every POST needs `Origin: http://localhost:8471` and
 //     `Sec-Fetch-Site: same-origin`. Every answer (errors included) carries CEREMONY_HEADERS.
 //   - The options routes are rate-limited (20 a minute per route, not per plan) and the challenge map is capped (webauthn.ts),
@@ -39,7 +43,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { entryContent, memoryPurpose } from "./audit.ts";
-import { CAUSE_MAX, contentHash, DRAFTS_OPEN_MAX, FIX_MAX, MemoryError, sortDraftIds, TITLE_MAX, type MemoryContent } from "./memory.ts";
+import { batchHash, CAUSE_MAX, DRAFTS_OPEN_MAX, FIX_MAX, MemoryError, sortDraftIds, TITLE_MAX, type MemoryContent } from "./memory.ts";
 import { ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The one Host the tokenless surface answers (from ORIGIN_BROKER: "localhost:8471"). */
@@ -92,6 +96,8 @@ export const DISMISS_PUSH_TITLE = "Memory draft dismissed on the approval page";
 export const dismissPushText = (n: number) => `${n} memory draft${n === 1 ? "" : "s"} dismissed on the approval page. If it was not you, open the broker's LOG.md.`;
 /** At most this many drafts in one confirmed batch (the open-draft cap: a batch can hold every open draft). */
 export const MEMORY_BATCH_MAX = DRAFTS_OPEN_MAX;
+/** Fix round 1 (review I1): the refusal when the entry a supersede or retract draft replaces is no longer current. */
+export const targetGone = (draft: string, target: unknown) => `the entry draft ${draft} replaces (${String(target)}) is no longer current: nothing was confirmed; dismiss the draft`;
 /** A draft id in a route or a request (memory.ts writes d1, d2, …). */
 const DRAFT_ID_RE = /^d[1-9]\d{0,8}$/;
 
@@ -166,6 +172,9 @@ export type CeremonyMemory = {
 	setDraft: (id: string, status: "confirmed" | "dismissed" | "expired") => any;
 	/** Every entry line of the file (memory.ts allEntries), to refuse a draft an owner entry already came from. */
 	allEntries: () => any[];
+	/** The current entries (memory.ts current): a supersede or retract draft shows the entry it replaces from here, and is
+	 *  refused when that entry is no longer current (fix round 1, review I1). */
+	current: () => any[];
 	write: (items: { kind: "entry" | "supersede" | "retract"; content: MemoryContent | null; meta: Record<string, unknown> }[],
 		rec: { author: "owner"; drafts: string[]; assertion: Record<string, unknown>; content_hash: string }) => Promise<any[]>;
 };
@@ -285,7 +294,7 @@ export function createCeremony(d: CeremonyDeps) {
 	// denial comes, so every burst is reported with its size.
 	// Roadmap 3.3 Task 3: the same rule, as one helper, for a second kind of tokenless change (a memory draft dismissed): its
 	// own counter, timer, fixed text and shutdown line, so the two kinds never share a count.
-	type Burst = { hit: () => void; stop: () => string | null; handle: () => unknown };
+	type Burst = { hit: () => void; stop: () => string | null };
 	function burst(title: string, text: (n: number) => string, shutdownLine: (n: number) => string): Burst {
 		let last = -Infinity, unpushed = 0, armed = false, handle: unknown = null;
 		function flush(): void {
@@ -311,7 +320,6 @@ export function createCeremony(d: CeremonyDeps) {
 				const n = unpushed; unpushed = 0;
 				return n ? shutdownLine(n) : null;
 			},
-			handle: () => handle,
 		};
 	}
 	const denies = burst(DENY_PUSH_TITLE, denyPushText, (n) => `Ceremony denials** (broker approval page): ${denyPushText(n)} (counted, not yet pushed when the broker stopped)`);
@@ -326,9 +334,15 @@ export function createCeremony(d: CeremonyDeps) {
 	let memQueue: Promise<unknown> = Promise.resolve();
 	const serial = <T>(fn: () => Promise<T> | T): Promise<T> => { const r = memQueue.then(fn, fn); memQueue = r.then(() => {}, () => {}); return r; };
 	/** The page's view of one draft (memory.ts MemoryDraft without anything else): the text fields as stored, the source as text. */
-	function draftCard(x: any) {
+	function draftCard(x: any, current: Map<string, any>) {
 		const src = x?.source && typeof x.source === "object" ? x.source : {};
-		return { id: x.id, kind: x.kind, ...(x.target !== undefined ? { target: x.target } : {}), ...(x.reason !== undefined ? { reason: x.reason } : {}),
+		// Fix round 1 (review I1): a supersede or retract draft carries the CURRENT entry it replaces, from the broker's own file
+		// (the owner reads what the Touch ID replaces); null when that entry is no longer current (the draft cannot be confirmed).
+		const t = x.kind !== "entry" && typeof x.target === "string" ? current.get(x.target) : undefined;
+		const replaces = x.kind === "entry" ? undefined : t
+			? { id: t.id, kind: t.kind, title: t.title, cause: t.cause, fix: t.fix, match: t.match ?? {}, plans: t.plans ?? [], refs: t.refs ?? [], author: t.author, at: t.at }
+			: null;
+		return { ...(replaces !== undefined ? { replaces } : {}), id: x.id, kind: x.kind, ...(x.target !== undefined ? { target: x.target } : {}), ...(x.reason !== undefined ? { reason: x.reason } : {}),
 			match: x.match ?? {}, title: x.title, cause: x.cause, fix: x.fix, plans: x.plans ?? [], refs: x.refs ?? [], at: x.at, expires: x.expires, status: x.status,
 			source: { conversation: src.conversation, ...(src.submission !== undefined ? { submission: src.submission } : {}), by: src.by },
 			// Controller's ruling (Task 5 review): what backs the draft, for the owner's eyes only (the page shows it as text under
@@ -357,26 +371,31 @@ export function createCeremony(d: CeremonyDeps) {
 			sent.set(it.id, it.content);
 		}
 		const ids = sortDraftIds([...sent.keys()]);
+		const current = new Map<string, any>(m.current().map((e: any) => [e.id, e]));
 		const owned = new Set(m.allEntries().filter((e: any) => e?.author === "owner" && typeof e?.draft === "string").map((e: any) => e.draft));
 		const drafts = ids.map((id) => {
 			const x = m.getDraft(id);
 			if (!x) throw new CeremonyError(404, `no draft ${id}`);
 			if (x.status !== "open") throw new CeremonyError(409, `draft ${id} is ${x.status}, not open: nothing was confirmed`);
 			if (owned.has(id)) throw new CeremonyError(409, `draft ${id} was already confirmed into an entry`);
+			// Fix round 1 (review I1): what a supersede or retract replaces must still be current (the page showed it).
+			if (x.kind !== "entry" && !current.has(x.target)) throw new CeremonyError(409, targetGone(id, x.target));
 			return x;
 		});
 		const contents: MemoryContent[] = drafts.map((x) => {
 			const c = sent.get(x.id);
 			if (x.kind === "retract") {
 				if (c !== undefined && c !== null) throw new CeremonyError(400, `draft ${x.id} is a retract: its content cannot be edited`);
-				return entryContent(x);
+				return entryContent(current.get(x.target)); // the retract line repeats the CURRENT target's content
 			}
 			if (!isObj(c)) throw new CeremonyError(400, `draft ${x.id} needs its content`);
 			const v = m.validate({ match: c.match, title: c.title, cause: c.cause, fix: c.fix, plans: c.plans, refs: x.refs });
 			if (!v.ok) throw new CeremonyError(400, `draft ${x.id}: ${v.why}`);
 			return v.content;
 		});
-		const hash = contentHash(contents);
+		// Fix round 1 (controller's addition): the hash covers each item's kind and target with its content (memory.ts batchHash),
+		// the same form memoryWrite checks and the audit verifier recomputes. The purpose string's format is unchanged.
+		const hash = batchHash(drafts.map((x, i) => ({ kind: x.kind, ...(x.kind !== "entry" ? { target: x.target } : {}), ...contents[i] })));
 		return { ids, drafts, contents, hash, purpose: memoryPurpose(ids, hash) };
 	}
 	/** A refusal a store call throws keeps its status here (400, 404, 409; 500 a broken file names the line, no text). */
@@ -425,7 +444,8 @@ export function createCeremony(d: CeremonyDeps) {
 			const open = memCall(() => m.openDrafts());
 			const order = sortDraftIds(open.map((x: any) => x.id));
 			const byId = new Map(open.map((x: any) => [x.id, x]));
-			return { origin, rp_id: RP_ID, drafts: order.map((id) => draftCard(byId.get(id))),
+			const current = new Map<string, any>(memCall(() => m.current()).map((e: any) => [e.id, e]));
+			return { origin, rp_id: RP_ID, drafts: order.map((id) => draftCard(byId.get(id), current)),
 				limits: { title: TITLE_MAX, cause: CAUSE_MAX, fix: FIX_MAX, batch: MEMORY_BATCH_MAX }, audit: footer() };
 		}],
 	];
@@ -467,6 +487,8 @@ export function createCeremony(d: CeremonyDeps) {
 		[/^\/ceremony\/passkeys\/test-options$/, () => limited("test-options", () => d.wa().assertionOptions("assert-test", origin))],
 		[/^\/ceremony\/passkeys\/test$/, (b) => { const c = d.wa().verifyAssertion(b, "assert-test", origin).credential; return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
 		// ---- roadmap 3.3 Task 3: memory drafts ----
+		// Fix round 1 (review M8): GET /ceremony/memory/drafts and refused options calls are not charged to any limit, as plan GETs
+		// are not; both read the files on every call and may append expiry or reconcile lines. Acceptable at loopback scale.
 		// Options for a batch as the broker would write it NOW: the batch is checked first (a refusal is never charged to the
 		// rate limit), then ONE challenge for memory:<sorted ids>:<content hash> at this origin. The cleaned contents go back
 		// with the hash, so the page shows exactly what the Touch ID will sign (and stops when the cleaning changed a field).
@@ -491,13 +513,16 @@ export function createCeremony(d: CeremonyDeps) {
 			const items = x.drafts.map((dr: any, i: number) => ({ kind: dr.kind, content: dr.kind === "retract" ? null : x.contents[i],
 				meta: { author: "owner", draft: dr.id, assertion: kept, ...(dr.target !== undefined ? { target: dr.target } : {}), ...(dr.reason !== undefined ? { reason: dr.reason } : {}) } }));
 			const written = await m.write(items, { author: "owner", drafts: x.ids, assertion: { via: "passkey", ...kept, approved_at: new Date(now()).toISOString() }, content_hash: x.hash });
-			// The entries are written and covered by their audit record: the drafts are now confirmed. A status line that fails
-			// leaves its draft open, but batchOf refuses it from then on (an owner entry carries its id): said in LOG.md.
+			// The entries are written and covered by their audit record: the drafts are now confirmed (the write order stays:
+			// entries and record first, status lines after). Fix round 1 (review I2): a status line that fails (or a draft that
+			// expired between the check and here: the store allows expired -> confirmed when an owner entry carries its id) is
+			// reported as `stuck`; the store's next read reconciles it (memory.ts draftsNow writes the missing line once, with a
+			// LOG.md line), dismiss refuses it, and batchOf refuses a second confirm.
 			const stuck: string[] = [];
 			for (const id of x.ids) { try { m.setDraft(id, "confirmed"); } catch { stuck.push(id); } }
 			const pairs = x.ids.map((id, i) => `${id} -> ${written[i]?.id ?? "?"}`).join(", ");
-			await Promise.resolve(d.logmd(`Memory confirmed** (broker approval page, roadmap 3.3): ${pairs} by the owner with passkey \`${v.credential.fingerprint}\` (Touch ID; content ${x.hash.slice(0, 8)}).${stuck.length ? ` The draft status of ${stuck.join(", ")} could not be written; they stay listed but cannot be confirmed again.` : ""}`)).catch(() => {});
-			return { ok: true, purpose_hash: x.hash, entries: written.map((e: any, i: number) => ({ id: e.id, kind: e.kind, ...(e.target !== undefined ? { target: e.target } : {}), draft: x.ids[i] })) };
+			await Promise.resolve(d.logmd(`Memory confirmed** (broker approval page, roadmap 3.3): ${pairs} by the owner with passkey \`${v.credential.fingerprint}\` (Touch ID; content ${x.hash.slice(0, 8)}).${stuck.length ? ` The draft status of ${stuck.join(", ")} could not be written now; the next read of the drafts marks ${stuck.length === 1 ? "it" : "them"} confirmed.` : ""}`)).catch(() => {});
+			return { ok: true, purpose_hash: x.hash, entries: written.map((e: any, i: number) => ({ id: e.id, kind: e.kind, ...(e.target !== undefined ? { target: e.target } : {}), draft: x.ids[i] })), stuck };
 		})],
 		// Dismiss an OPEN draft: needs no passkey (any loopback caller reaches this route), exactly like the tokenless deny of a
 		// pending plan: a confirmed, dismissed or expired draft is 409 (the store decides it), every real dismissal writes a
@@ -558,7 +583,9 @@ export function createCeremony(d: CeremonyDeps) {
 			if (res.headersSent) { res.destroy(); return status; }
 			if (e?.close === true) { res.setHeader("connection", "close"); res.once("finish", () => req.destroy()); }
 			if (status === 500) d.warn?.(`ceremony: ${String(e?.stack ?? e).slice(0, 400)}`);
-			return answer(status, { error: status === 500 && !memError && !verbError ? "internal error" : String(e?.message ?? e) });
+			// Fix round 1 (review M1): a 500 on this tokenless surface says only "internal error" (any local program reads it, and
+			// a file-system error can name the Mac's home folder); the detail goes to the broker log (warn above).
+			return answer(status, { error: status === 500 ? "internal error" : String(e?.message ?? e) });
 		}
 	}
 	/** Approval follow-up 2 (P2): the broker is stopping (SIGTERM, SIGINT). Cancels the F5/F6 timers and writes what they

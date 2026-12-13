@@ -25,7 +25,10 @@ import {
 	lightApproval, policyRuleOf, VERIFY_CACHE_MS, approvalOf,
 	buildMemoryRecord, memoryPurpose, memoryFileViewOf, MEMORY_ORIGIN, type MemoryFileView,
 } from "./audit.ts";
-import { contentHash, createMemory, entryHash, type MemoryContent } from "./memory.ts";
+import { batchHash, createMemory, entryHash, type MemoryContent } from "./memory.ts";
+/** Roadmap 3.3 Task 3 fix round 1: a record's content hash covers each entry's kind (and target) with its content; these
+ *  fixtures write new entries only. */
+const contentHash = (cs: MemoryContent[]) => batchHash(cs.map((x) => ({ kind: "entry" as const, ...x })));
 import { planDigest } from "./canonical.ts";
 import { keepAssertion } from "./plans.ts";
 import { world } from "./plans-selftest.ts";
