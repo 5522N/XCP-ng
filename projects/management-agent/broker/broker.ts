@@ -1726,6 +1726,17 @@ export function lockTargets(info: { holder?: unknown; vms?: unknown }, plansDir 
 		return ok(n) ? [n] : [];
 	} catch { return []; }
 }
+/** Restore proof follow-up (2026-12-13, owner: "treat it the same way"): is the operation lock held by a running
+ *  restore_test plan? Its XO import streams the backup from the XO VM at backup-like rates (41-43 MiB/s on the first live
+ *  run), which the guard's G2 flagged on xo while a nightly backup's identical traffic is exempt. So the guard counts a
+ *  restore test as busy exactly like an XO backup (busy.all: only VMs it positively knows are not sandboxes are exempt,
+ *  F18). Only a holder "broker-plan:<id>" whose own plan record has verb restore_test counts; free text never does.
+ *  A lock outlives nothing: when the job ends its lock goes, and with it the exemption. */
+export function restorePlanRunning(info: { holder?: unknown } | null | undefined, plansDir = join(STATE_DIR, "plans")): boolean {
+	const id = typeof info?.holder === "string" ? info.holder.match(/^broker-plan:(p-[a-z0-9]{10,40})$/)?.[1] : undefined;
+	if (!id) return false;
+	try { return JSON.parse(readFileSync(join(plansDir, `${id}.json`), "utf8"))?.verb === "restore_test"; } catch { return false; }
+}
 /** F18: is an XO backup running? A run counts while its log says pending or running AND it started in the last 6 h:
  *  a log left "pending" by an interrupted run must not keep the guard's backup exemption on for ever. */
 export function backupRunning(runs: { status?: unknown; started?: unknown }[], now: number): boolean {
@@ -1759,14 +1770,15 @@ function guardDeps() {
 			cache.clear();
 			return { ok: r.code === 0 && line.startsWith("CONTAIN_OK"), line: scrubCut(line, 500, "head") };
 		},
-		// Legitimately busy: the monthly patch run or an XO backup (all: the guard exempts only VMs it positively knows
-		// are not sandboxes, F18), and the operation lock holder's TARGETS by exact name (lockTargets). XO being down
-		// must not stop the guard: then only patch.lock and the lock count.
+		// Legitimately busy: the monthly patch run, an XO backup or a restore test's XO import (all: the guard exempts only
+		// VMs it positively knows are not sandboxes, F18; restorePlanRunning), and the operation lock holder's TARGETS by
+		// exact name (lockTargets). XO being down must not stop the guard: then only patch.lock and the lock count.
 		busy: async () => {
 			let backup = false;
 			try { backup = backupRunning(((await backups()) as any).recent_runs, Date.now()); } catch {}
 			const l = lockStatus();
-			return { all: !!l.patch_run || backup, vms: l.held && l.info ? lockTargets(l.info) : [] };
+			const restore = !!(l.held && l.info && restorePlanRunning(l.info));
+			return { all: !!l.patch_run || backup || restore, vms: l.held && l.info ? lockTargets(l.info) : [] };
 		},
 		gwLogLimit: GW_LOG_LIMIT,
 		logmd, notify: async (t: string, x: string) => { await notifyMac(t, x); },
@@ -3204,6 +3216,12 @@ async function selftest(): Promise<number> {
 			JSON.stringify(lockTargets({ holder: "broker-plan:p-f18aaaaaaaaaa" }, pd)) === '["sbx-1"]' && JSON.stringify(lockTargets({ holder: "broker-plan:p-f18bbbbbbbbbb" }, pd)) === '["sbx-new"]'
 			&& lockTargets({ holder: "broker-plan:p-f18cccccccccc" }, pd).length === 0 && lockTargets({ holder: "broker-plan:p-f18dddddddddd" }, pd).length === 0
 			&& lockTargets({ holder: "broker-plan:p-nosuchplan000" }, pd).length === 0);
+		plan("p-rstaaaaaaaaaa", "restore_test", { vm: "guest-a" });
+		check("restore follow-up: a lock held by a restore_test plan counts as busy like a backup; any other plan, free text, a missing plan or no lock does not",
+			restorePlanRunning({ holder: "broker-plan:p-rstaaaaaaaaaa" }, pd) && !restorePlanRunning({ holder: "broker-plan:p-f18aaaaaaaaaa" }, pd)
+			&& !restorePlanRunning({ holder: "broker-plan:p-f18cccccccccc" }, pd) && !restorePlanRunning({ holder: "broker-plan:p-nosuchplan000" }, pd)
+			&& !restorePlanRunning({ holder: "claude-code:4242 restore_test p-rstaaaaaaaaaa" }, pd) && !restorePlanRunning({ holder: 5 } as any, pd)
+			&& !restorePlanRunning(null, pd) && !restorePlanRunning({ holder: "broker-plan:p-rstaaaaaaaaaa/../x" }, pd));
 		check("F18: a lock holder's free text names no VM (a sandbox called after a word of it, e.g. 'backup', is not exempt)",
 			lockTargets({ holder: "claude-code:4242", op: "backup local nightly sbx-1" } as any, pd).length === 0
 			&& lockTargets({ holder: "claude-code:4242", op: "sbx-1", pid: 4242, since: "x" } as any, pd).length === 0

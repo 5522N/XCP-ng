@@ -102,6 +102,21 @@ vbd_count() {
   echo "$o" | csv_words | grep -c . || true
 }
 vdi_bytes() { local b; b=$(xe vdi-param-get uuid="$1" param-name=physical-utilisation 2>/dev/null); [[ $b =~ ^[0-9]+$ ]] && echo "$b" || echo 0; }
+# chain_bytes <vdi>: physical utilisation of the disk's whole VHD chain (the leaf plus each sm-config vhd-parent, at
+# most 32 levels). A VM with an XO backup snapshot has a small leaf (only what changed since the snapshot) over a large
+# parent, so the leaf alone understated the source's disk use (2.2 GiB of about 28 GiB, first live run 2026-12-13).
+# Parents are shared with the snapshot, so this is the data a full restore must write, not extra space on the SR.
+# A parent that cannot be read ends the walk (what was summed so far is kept); reads only.
+chain_bytes() {
+  local cur="$1" sum=0 n=0 p
+  while [[ -n $cur && $n -lt 32 ]]; do
+    sum=$((sum + $(vdi_bytes "$cur")))
+    p=$(xe vdi-param-get uuid="$cur" param-name=sm-config param-key=vhd-parent 2>/dev/null) || break
+    [[ $p =~ ^[0-9a-f-]{36}$ && $p != "$1" && $p != "$cur" ]] || break   # a damaged self-reference ends the walk
+    cur=$p; n=$((n + 1))
+  done
+  echo "$sum"
+}
 # passthru_of <uuid>: final review M5. "none" when the VM has no PCI passthrough (other-config:pci), no VUSB and no vGPU;
 # else the first kind found (pci, vusb, vgpu), or "?" when an xe read failed (callers accept only "none": fails closed).
 # The other-config map is read whole, so an xe error ("?") is told apart from a key that is simply absent.
@@ -201,7 +216,7 @@ case $cmd in
     r=$(xget "$s" other-config restore-test-of); echo "RTO ${r:--}"
     tags_of "$s" | while IFS= read -r t; do echo "TAG $t"; done
     sum=0
-    for v in $(disk_vdis "$s"); do b=$(vdi_bytes "$v"); echo "VDI $v $b"; sum=$((sum + b)); done
+    for v in $(disk_vdis "$s"); do b=$(chain_bytes "$v"); echo "VDI $v $b"; sum=$((sum + b)); done
     echo "DISKBYTES $sum"
     echo "PASSTHRU $(passthru_of "$s")" ;;
 

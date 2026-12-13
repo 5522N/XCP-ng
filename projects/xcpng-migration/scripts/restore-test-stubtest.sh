@@ -242,7 +242,9 @@ case $sub in
   vbd-param-get)
     local -a r=(${=$(<$S/vbd/$u)})
     case ${a[param-name]} in type) print $r[2] ;; vdi-uuid) [[ $r[3] == - ]] && print "<not in database>" || print -r -- $r[3] ;; empty) print $r[4] ;; esac ;;
-  vdi-param-get) cat $S/vdi/$u ;;
+  vdi-param-get)
+    # sm-config param-key=vhd-parent: the parent named in $S/vdiparent/<vdi>, else the error xe gives for a missing key (exit 1)
+    if [[ ${a[param-name]} == sm-config ]]; then [[ -f $S/vdiparent/$u ]] && cat $S/vdiparent/$u || exit 1; else cat $S/vdi/$u; fi ;;
   vdi-list) [[ -e $S/flag-vdi-list-fail ]] && exit 1; [[ -f $S/vdi/$u ]] && print -r -- $u || print "" ;;
   vdi-destroy)
     [[ $u == $RST_SRC_VDI ]] && viol "vdi-destroy of the source disk"
@@ -309,6 +311,8 @@ new_host() {
   [[ -e $S/flag-low-storage ]] && print -r -- "00000000-0000-4000-8000-00000000500a 1000000000000 990000000000" > $S/sr
   [[ -e $S/flag-over80 ]] && print -r -- "00000000-0000-4000-8000-00000000500a 1000000000000 700000000000" > $S/sr
   [[ -e $S/flag-source-rto ]] && print -r -- $OTHER > $S/vm/$SRC/oc/restore-test-of
+  # source-chain: the source disk is a small leaf over a 20 GiB parent (an XO backup snapshot's base), as on the live host
+  [[ -e $S/flag-source-chain ]] && { mkdir -p $S/vdiparent; print -r -- 00000000-0000-4000-8000-0000000cfa01 > $S/vdiparent/$SVDI; print 21474836480 > $S/vdi/00000000-0000-4000-8000-0000000cfa01; }
   [[ -e $S/flag-pci-source ]] && print -r -- "0/0000:03:00.0" > $S/vm/$SRC/oc/pci
   command rm -rf -- $H/.local/share/vmh000-xcpng/restores $H/.local/share/vmh000-xcpng/ops.lock
   return 0
@@ -378,6 +382,7 @@ has "xe vm-param-remove uuid=$COPY param-name=other-config param-key=auto_powero
 has "xe vm-shutdown uuid=$COPY" && has "xe vm-uninstall uuid=$COPY force=true" && ! copy_exists && [[ ! -f $S/vdi/$CVDI ]] && ok "A: clean shutdown, then the copy and its disk uninstalled" || bad "A: copy not removed"
 [[ -d $S/vm/$SRC && -f $S/vdi/$SVDI && $(<$S/vm/$SRC/power) == running ]] && ok "A: the source untouched (running, disk present)" || bad "A: source touched"
 [[ $(pj .copy_name) == "[restore test] guest-a (20261129T220856Z)" ]] && ok "A: PROOF names the copy by its real, suffixed name-label" || bad "A: copy_name $(pj .copy_name)"
+print -r -- "$out" | grep -q "^STEP source guest-a is running, disks 8 GiB$" && ok "A: source disk use is the single disk (8 GiB, no parent)" || bad "A: source step $(print -r -- "$out" | grep "^STEP source")"
 has "vnc-bridge [restore test] guest-a (20261129T220856Z) " && ok "A: the console bridge is opened on the copy's real (suffixed) name" || bad "A: bridge name wrong"
 (( $(line_no "xe vm-uninstall") < $(line_no "xe vdi-destroy uuid=$CVDI") )) && ok "A: the copy's unowned disk destroyed after vm-uninstall" || bad "A: no vdi-destroy of the copy's disk"
 grep -q "Restore test guest-a OK" $X/LOG.md && ok "A: LOG.md entry" || bad "A: no LOG.md entry"
@@ -385,6 +390,11 @@ print -r -- "$out" | grep -vE '^(STEP |PROOF |RESTORE_OK |RESTORE_FAILED )' | gr
 print -r -- "$out" | grep -q 'name: Fake Linux' && bad "A: guest text (os-version) printed" || ok "A: no guest text printed"
 
 # ===== B. Windows source: no os-version, PV drivers detected (review focus 5) =====
+# A2: the source's disk use counts its whole VHD chain (follow-up of the first live run, 2026-12-13)
+new_host source-chain
+run_live guest-a $SRC
+[[ $rc == 0 ]] && print -r -- "$out" | grep -q "^STEP source guest-a is running, disks 28 GiB$" && ok "A2: source disk use counts the whole VHD chain (8 GiB leaf + 20 GiB parent)" || bad "A2: rc $rc, $(print -r -- "$out" | grep "^STEP source")"
+[[ -f $S/vdi/00000000-0000-4000-8000-0000000cfa01 && -f $S/vdi/$SVDI ]] && ! has "xe vdi-destroy uuid=00000000-0000-4000-8000-0000000cfa01" && ok "A2: the parent and the leaf untouched" || bad "A2: chain touched"
 new_host windows
 run_live guest-a $SRC
 [[ $rc == 0 && $last == "RESTORE_OK guest-a $COPY" && $(pj .checks.guest_metrics) == true ]] && ok "B: Windows (PV drivers, no os-version) passes" || bad "B: rc $rc last '$last'"
