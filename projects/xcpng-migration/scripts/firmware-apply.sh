@@ -58,8 +58,9 @@
 #      SITE_ILO_PIN and a mismatch (curl 90) fails the job at once ("pin"), never accepted;
 #   7. the read-only monitor account must read the iLO again (the hardware monitor depends on it).
 # Method dom0-rpm (H240, system ROM; host reboot), the 2026-12-08 hand procedure made into a script:
-#   3. record the running guests from XO (refuse if any VM is Paused or Suspended: R6; restore-test copies are never
-#      guests: left out, a running one paused by the cycle), dom0's boot id, the running
+#   3. record the running guests from XO (refuse if any VM is Paused or Suspended: R6; restore-test copies (tag AND name
+#      prefix) are never guests: left out, a running one with zero VIFs paused by the cycle; the broker's gate refuses any
+#      Paused VM anyway), dom0's boot id, the running
 #      component version (must not already be the target);
 #   4. copy the package to a private folder on dom0; host/fw-dom0.sh prepare: rpm -K against dom0's rpm keys, signing
 #      key id = the pinned signer's, rpm -i --noscripts (files only, nothing flashed). A refusal here changes nothing;
@@ -611,7 +612,7 @@ print(v if isinstance(v, str) else "")' 2>/dev/null | tr -cd '[:alnum:]._ ()/-'
 
 dom0_rpm() {
   if (( DRY )); then
-    say "DRY would record the running guests from XO and refuse if any VM is Paused or Suspended, restore-test copies left out (a running one would be paused) (SITE_XO_UUID required)"
+    say "DRY would record the running guests from XO and refuse if any VM is Paused or Suspended, restore-test copies (tag AND name prefix) left out, a running one with zero VIFs would be paused, a tagged VM without the prefix refuses; the broker itself refuses while ANY VM is paused, so clean kept copies up first (SITE_XO_UUID required)"
     say "DRY would read dom0's boot id and the running ${component} version, and refuse if it is already ${version}"
     say "DRY would copy $E[E_FILE] to a private folder on dom0; fw-dom0.sh prepare: rpm -K, signing key id $E[E_KEYID], rpm -i --noscripts (no flash)"
     say "DRY would switch the autopilot off (if on); clean-shut every running guest through XO (agent gateway last but one), the XO VM last from dom0"

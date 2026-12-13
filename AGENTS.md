@@ -159,9 +159,12 @@ The broker proves that each long-lived VM's newest XO backup restores and boots,
   reason code; the next day's slot goes to the next VM, and the skipped VM is first in line again the next week.
 - An import that ends without naming its copy (failed, timed out, stopped) may still leave one: `restore-test.sh` lists this
   source's copies before the import and again after, and isolates (and names, `STEP imported`) a new one, or says NOT isolated.
-- Restore-test copies are never guests: host cycles (`lib/host-cycle.zsh`) leave them out (a running copy is paused, not shut
-  down, and never started again; a paused one does not refuse the cycle) and the hardware monitor's hung-host recovery (A2)
-  never records or starts one.
+- Restore-test copies are never guests. A VM counts as a copy only with the tag `restore-test` AND the name prefix
+  `[restore test] `; a tagged VM without the prefix refuses a host cycle (named), never guessed either way. Host cycles
+  (`lib/host-cycle.zsh`) leave copies out: a running copy is paused (only with zero VIFs, read on dom0 in the same call, else
+  the cycle backs out before any guest goes down), never shut down or started again. The broker's `host_maintenance` and
+  `host_firmware` gates still refuse a cycle while ANY VM is paused (naming it, copies included): clean kept copies up
+  (`restore_cleanup`) before a host cycle. The hardware monitor's hung-host recovery (A2) never records or starts a copy.
 - The ledger is `~/.local/share/vmh000-xcpng/restores/<source uuid>.jsonl`; `GET /v1/restores` serves it with the next test and
   any leftover copies. A copy (tag `restore-test`) is never listed as a guest (`/v1/vms`, availability).
 - The broker never signals a restore job; exit 143 with no final line settles `interrupted`.

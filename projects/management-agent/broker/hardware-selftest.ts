@@ -744,6 +744,19 @@ async function hardwareLoopSelftest(check: Check) {
 			await step(e, h, 12);
 			check("loop A2 (restore copy): the staged starts never start the copy", e.starts.length === 4 && !e.starts.includes("u-copy"), JSON.stringify(e.starts));
 		}
+		// ---- re-review N1: a REAL guest that carries the tag (no "[restore test] " prefix) is still recorded and started by A2 ----
+		{
+			const e = newEnv({ hung: "act" });
+			e.vms.push({ uuid: "u-tagged", name: "real-b", ip: "192.0.2.25", running: true, tags: ["restore-test"] } as Vm);
+			const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			silentHost(e); await step(e, h, 31 + 10);
+			check("loop A2 (N1): a tagged VM without the copy prefix is recorded as a guest", (e.resets[0]?.disk?.st?.a2?.running ?? []).includes("u-tagged"), JSON.stringify(e.resets[0]?.disk?.st?.a2));
+			for (const v of e.vms) v.running = v.uuid === "u-xo";
+			e.probes = { dom0: true, xapi: true, xo: true, keep: false, router: true, ilo: true };
+			await step(e, h, 14);
+			check("loop A2 (N1): and it is started again", e.starts.includes("u-tagged"), JSON.stringify(e.starts));
+		}
 		// ---- A2 in observe ----
 		{
 			const e = newEnv({ hung: "observe" }); const h = mk(e);

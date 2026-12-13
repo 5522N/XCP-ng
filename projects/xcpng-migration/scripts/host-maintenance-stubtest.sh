@@ -228,6 +228,11 @@ case $cmd in
   "xe vm-shutdown uuid="*) u=${cmd#xe vm-shutdown uuid=}; [[ -e $S/stuck-$u ]] || print halted > $S/pw/$u ;;
   "xe vm-start uuid="*) u=${cmd#xe vm-start uuid=}; print running > $S/pw/$u ;;
   "xe vm-pause uuid="*) u=${cmd#xe vm-pause uuid=}; print paused > $S/pw/$u ;;
+  'v=$(xe vif-list vm-uuid='*)
+    # re-review N1: the copy's VIF check and pause in one dom0 call (vif-<uuid>: the VM has a VIF -> exit 4)
+    u=${${cmd#v=\$\(xe vif-list vm-uuid=}%% *}
+    [[ -e $S/vif-$u ]] && exit 4
+    [[ -e $S/nopause-$u ]] || print paused > $S/pw/$u ;;
   "xe vm-list power-state=running"*)
     l=""; [[ -e $S/ghost ]] && l="99999999-9999-4999-8999-999999999999,"
     for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;

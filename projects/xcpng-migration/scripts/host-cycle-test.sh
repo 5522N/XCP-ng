@@ -128,6 +128,11 @@ case $cmd in
   "xe vm-shutdown uuid="*) u=${cmd#xe vm-shutdown uuid=}; [[ -e $S/stuck-$u ]] || print halted > $S/pw/$u ;;
   "xe vm-start uuid="*) u=${cmd#xe vm-start uuid=}; print running > $S/pw/$u ;;
   "xe vm-pause uuid="*) u=${cmd#xe vm-pause uuid=}; [[ -e $S/nopause-$u ]] || print paused > $S/pw/$u ;;
+  'v=$(xe vif-list vm-uuid='*)
+    # re-review N1: the copy's VIF check and pause in one dom0 call (vif-<uuid>: the VM has a VIF -> exit 4)
+    u=${${cmd#v=\$\(xe vif-list vm-uuid=}%% *}
+    [[ -e $S/vif-$u ]] && exit 4
+    [[ -e $S/nopause-$u ]] || print paused > $S/pw/$u ;;
   "xe vm-list power-state=running"*)
     l=""; [[ -e $S/ghost ]] && l="99999999-9999-4999-8999-999999999999,"
     for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;
@@ -311,6 +316,8 @@ $XO xo" > $S/vms
   local f; for f in "$@"; do touch $S/$f; done
   [[ -e $S/allhalted ]] && for u in $GA $AGW $GB $GW $XO; do print halted > $S/pw/$u; done   # flag: every VM halted
   # flags copy-run / copy-paused (final review I5): a restore-test copy, running or paused, listed by XO with its tag
+  # realtag (re-review N1): a real guest (guest-a, no prefix) carries the restore-test tag
+  [[ -e $S/realtag ]] && print -r -- '["restore-test"]' > $S/tags-$GA
   if [[ -e $S/copy-run || -e $S/copy-paused ]]; then
     print -r -- "$CP [restore test] guest-a (20261213T110000Z)" >> $S/vms
     print -r -- '["keep-me","restore-test","no-auto-patch","maintenance"]' > $S/tags-$CP
@@ -448,6 +455,16 @@ p=$(first_line_no "xe vm-pause uuid=$CP") a=$(first_line_no "vms/$GA/actions/cle
 run_d down copy-run nopause-$CP
 [[ $(v RC) == 1 && $(v CODE) == guest-halt && $(v DETAIL) == *"restore-test copy"*"could not be paused"* ]] && ! has "actions/clean_shutdown" && ! has "xe vm-shutdown" &&
   ok "guests_down: a copy that will not pause backs out before any guest goes down" || bad "down nopause: ${out//$'\n'/ | }"
+# re-review N1: the tag alone never makes a copy; a copy with a VIF is never paused
+run_d record realtag
+[[ $(v RC) == 1 && $(v CODE) == guests-state && $(v DETAIL) == *"tagged restore-test is not a restore copy (guest-a: no '[restore test] ' name prefix)"* ]] && ! has "vm-pause" && ! has "actions/clean_shutdown" &&
+  ok "N1 record: a real guest tagged restore-test (no prefix) refuses the cycle, named; nothing paused or shut down" || bad "N1 realtag: ${out//$'\n'/ | }"
+run_d down realtag
+[[ $(v RC) == "" && $out != *"halted guest-a"* ]] && ! has "vm-pause" && ! has "actions/clean_shutdown" &&
+  ok "N1 down: with the tagged real guest, guests_down is never reached (refused at record)" || bad "N1 down realtag: ${out//$'\n'/ | }"
+run_d down copy-run vif-$CP
+[[ $(v RC) == 1 && $(v CODE) == guest-halt && $(v DETAIL) == *"has a network interface"* && $(cat $S/pw/$CP) == running ]] && ! has "actions/clean_shutdown" && ! has "xe vm-shutdown" &&
+  ok "N1 down: a copy with a VIF is not paused and the cycle backs out before any guest goes down" || bad "N1 vif: rc $(v RC) pw $(cat $S/pw/$CP) ${out//$'\n'/ | }"
 run_d down copy-paused
 [[ $(v RC) == 0 ]] && ! has "xe vm-pause" && ! has "vms/$CP/" && ok "guests_down: an already paused copy is left alone" || bad "down copy-paused: ${out//$'\n'/ | }"
 

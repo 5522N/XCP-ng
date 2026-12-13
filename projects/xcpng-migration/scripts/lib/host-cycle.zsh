@@ -275,14 +275,19 @@ cycle_tmp_cleanup() {
 cycle_fail() { CYCLE_CODE=$1 CYCLE_DETAIL=$2; return $3; }
 
 # cycle_record_guests: the running guests from XO (refusing if any VM is Paused or Suspended: phase 13 R6) and dom0's boot id.
-#   Restore-test copies (XO tag restore-test; roadmap 2.7 final review I5, Ruling O) are NEVER guests: never recorded, never
-#   shut down, started or waited for, and a Paused or Suspended copy does not refuse the cycle. A Running copy goes into
-#   copy_run (cycle_guests_down pauses it: it has no network and is disposable, and a clean shutdown that hangs would back
-#   the whole cycle out). A paused domain does not keep the host from rebooting (probably: XAPI's host-reboot checks for
+#   Restore-test copies (roadmap 2.7 final review I5, Ruling O) are NEVER guests: never recorded, never shut down, started
+#   or waited for. A VM counts as a copy only with the XO tag restore-test (an exact list element) AND the name prefix
+#   "[restore test] " (re-review N1; cycle_guests_down also requires zero VIFs on dom0 before it pauses one). A VM that
+#   carries the tag without the prefix refuses the cycle here (guests-state), naming it: never guessed either way. This
+#   function leaves a Paused or Suspended copy out, but the BROKER's host_maintenance and host_firmware gates refuse a
+#   cycle while any VM is Paused (naming it, copies included), so in practice kept copies are cleaned up first
+#   (restore_cleanup). A Running copy goes into copy_run (cycle_guests_down pauses it: it has no network and is disposable,
+#   and a clean shutdown that hangs would back the whole cycle out). A paused domain does not keep the host from rebooting (probably: XAPI's host-reboot checks for
 #   RUNNING VMs; set, not tested live); the reboot ends its domain and the copy comes back halted (auto_poweron removed).
 #   reads SITE_XO_UUID, T_CALL; sets run_uuids (recorded order) vname xo_uuid agw_uuid boot0 copy_run copy_left (all reset first)
 #   returns 0, or 1 with CYCLE_CODE/CYCLE_DETAIL: xo (SITE_XO_UUID unset; no VM list; the XO VM not running),
-#   guests-state (a VM is Paused or Suspended), prepare (no boot id from dom0). Changes nothing either way.
+#   guests-state (a VM is Paused or Suspended; a VM tagged restore-test without the copy name prefix), prepare (no boot id
+#   from dom0). Changes nothing either way.
 cycle_record_guests() {
   run_uuids=() vname=() xo_uuid="" agw_uuid="" boot0="" copy_run=() copy_left=0
   # 3. what runs now, and the checks that need no change
@@ -291,13 +296,17 @@ cycle_record_guests() {
   local o l u st n cp r
   o=$(xo 'vms?fields=uuid,name_label,power_state,tags')
   [[ $o == \[* ]] || { cycle_fail xo "XO did not answer with the VM list" 1; return; }
-  # Each line: uuid, power state, copy (1 = tagged restore-test), name (last: it may hold anything but a tab).
-  for l in ${(f)"$(print -r -- "$o" | jq -r '.[] | [.uuid, .power_state, (if ((.tags // []) | index("restore-test")) != null then "1" else "0" end), .name_label] | @tsv' 2>/dev/null)"}; do
+  # Each line: uuid, power state, tagged (1 = the tags LIST holds exactly "restore-test"; a tags string never counts), name
+  # (last: it may hold anything but a tab).
+  for l in ${(f)"$(print -r -- "$o" | jq -r '.[] | [.uuid, .power_state, (if ((.tags | type) == "array" and (.tags | index("restore-test")) != null) then "1" else "0" end), .name_label] | @tsv' 2>/dev/null)"}; do
     u=${(L)${l%%$'\t'*}} r=${l#*$'\t'}
     st=${r%%$'\t'*} r=${r#*$'\t'}
     cp=${r%%$'\t'*} n=${r#*$'\t'}
     [[ $u =~ $UUID_RE ]] || continue
     if [[ $cp == 1 ]]; then
+      # N1: the tag alone never makes a copy (an owner may tag a real guest by mistake, or keep a proven copy as the
+      # replacement): without the prefix, refuse the cycle with the VM named, before anything changes.
+      [[ $n == "[restore test] "* ]] || { cycle_fail guests-state "a VM tagged restore-test is not a restore copy (${${n//[[:cntrl:]]/ }[1,60]}: no '[restore test] ' name prefix): remove the tag in XO, or clean the copy up, before a host cycle" 1; return; }
       copy_left=$(( copy_left + 1 ))
       [[ $st == Running ]] && copy_run+=$u
       continue
@@ -328,9 +337,14 @@ cycle_record_guests() {
 cycle_guests_down() {
   local u st t0
   # Final review I5 (Ruling O): a RUNNING restore-test copy is paused first (xe vm-pause from dom0; it is no guest of this
-  # cycle). A copy that will not pause backs the cycle out before any guest goes down (CODE guest-halt).
+  # cycle). Re-review N1: in the SAME dom0 call, the copy must have zero VIFs (xe vif-list empty; an xe error refuses), or it
+  # is not paused and the cycle backs out (exit 4 = a VIF, 3 = the list unreadable). A copy that will not pause, or fails that
+  # check, backs the cycle out before any guest goes down (CODE guest-halt), the copy named.
+  local prc
   for u in $copy_run; do
-    dom0 $T_CALL "xe vm-pause uuid=$u" >/dev/null 2>&1
+    dom0 $T_CALL "v=\$(xe vif-list vm-uuid=$u --minimal) || exit 3; [ -z \"\$v\" ] || exit 4; xe vm-pause uuid=$u" >/dev/null 2>&1; prc=$?
+    (( prc == 4 )) && { cycle_fail guest-halt "a VM tagged restore-test ($u) has a network interface: not treated as a restore copy, not paused; clean it up or remove the tag before a host cycle; no guest went down" 1; cycle_bring_back; return 1; }
+    (( prc == 3 )) && { cycle_fail guest-halt "the network interfaces of a restore-test copy ($u) could not be read on dom0: not paused; no guest went down" 1; cycle_bring_back; return 1; }
     st=$(power_state $u)
     [[ $st == (paused|halted) ]] || { cycle_fail guest-halt "a restore-test copy ($u) could not be paused (state '${st:-unknown}'); no guest went down" 1; cycle_bring_back; return 1; }
     say "restore-test copy $u paused by the cycle (not shut down; never started again by it)"
