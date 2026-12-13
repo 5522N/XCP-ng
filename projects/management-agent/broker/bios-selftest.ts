@@ -79,6 +79,8 @@ export async function biosSelftest(check: Check): Promise<void> {
 		cycleBudgetMs([NaN, -5, 0, Infinity, "x" as any, 30 * MIN, 31 * MIN]) === 20 * MIN);
 	check("bios budget: garbage among enough good samples does not move the answer", cycleBudgetMs([NaN, ...mins(16, 17, 18, 19, 20), -1]) === 20 * MIN,
 		String(cycleBudgetMs([NaN, ...mins(16, 17, 18, 19, 20), -1]) / MIN));
+	check("bios budget: the budget is capped at 60 min (one freak sample cannot make every start refuse)",
+		cycleBudgetMs(mins(16, 17, 300)) === 60 * MIN && cycleBudgetMs(mins(90, 100, 120, 130)) === 60 * MIN, String(cycleBudgetMs(mins(16, 17, 300)) / MIN));
 	const sd = mkdtempSync(join(tmpdir(), "bios-selftest-"));
 	try {
 		const rec = (plan: string, at: string, job = "maintenance") => J({ v: 1, step: "recorded", at, job, mode: "reboot", plan, boot0: "x", guests: [] });
@@ -90,11 +92,22 @@ export async function biosSelftest(check: Check): Promise<void> {
 		writeFileSync(join(sd, "p-torn.json"), "{\"v\":1,\"step\":\"rec");
 		writeFileSync(join(sd, "p-empty.json"), "");
 		writeFileSync(join(sd, "p-single.json"), rec("p-single", "2026-12-10T10:00:00Z") + "\n"); // no end yet (running or abandoned)
+		// Not a fair sample: a power-off, a held or failed or interrupted cycle, a resumed one, an iLO-only firmware flash.
+		const recM = (plan: string, at: string, mode: string, job = "maintenance") => J({ v: 1, step: "recorded", at, job, mode, plan, boot0: "x", guests: [] });
+		writeFileSync(join(sd, "p-off.json"), [recM("p-off", "2026-12-11T09:00:00Z", "poweroff"), step("done", "2026-12-11T09:14:00Z")].join("\n") + "\n");
+		writeFileSync(join(sd, "p-held.json"), [rec("p-held", "2026-12-11T11:00:00Z"), J({ step: "held_unhealthy", at: "2026-12-11T11:40:00Z", guests_held: true })].join("\n") + "\n");
+		writeFileSync(join(sd, "p-heldmid.json"), [rec("p-heldmid", "2026-12-11T12:00:00Z"), J({ step: "host_back", at: "2026-12-11T12:10:00Z", guests_held: true }), step("done", "2026-12-11T12:30:00Z")].join("\n") + "\n");
+		writeFileSync(join(sd, "p-failed.json"), [rec("p-failed", "2026-12-11T13:00:00Z"), step("failed", "2026-12-11T13:44:00Z")].join("\n") + "\n");
+		writeFileSync(join(sd, "p-stopped.json"), [rec("p-stopped", "2026-12-11T14:00:00Z"), step("stopped", "2026-12-11T14:09:00Z")].join("\n") + "\n");
+		writeFileSync(join(sd, "p-resumed.json"), [rec("p-resumed", "2026-12-11T15:00:00Z"), J({ run: { pid: 1, start: "a" }, at: "2026-12-11T15:01:00Z" }), J({ run: { pid: 2, start: "b" }, at: "2026-12-11T15:40:00Z" }), step("done", "2026-12-11T16:00:00Z")].join("\n") + "\n");
+		writeFileSync(join(sd, "p-ilo.json"), [recM("p-ilo", "2026-12-11T17:00:00Z", "firmware", "firmware"), step("flashed", "2026-12-11T17:05:00Z"), step("done", "2026-12-11T17:09:00Z")].join("\n") + "\n");
+		// A firmware dom0-rpm cycle that rebooted the host and ended done, one run line: counts (12 min).
+		writeFileSync(join(sd, "p-fw.json"), [recM("p-fw", "2026-12-10T08:00:00Z", "firmware", "firmware"), J({ run: { pid: 1, start: "a" }, at: "2026-12-10T08:00:30Z" }), step("host_back", "2026-12-10T08:09:00Z"), step("done", "2026-12-10T08:12:00Z")].join("\n") + "\n");
 		writeFileSync(join(sd, "notes.txt"), "not a state file");
 		mkdirSync(join(sd, "sub.json"));
 		const d = readCycleDurations(sd).sort((a, b) => a - b);
-		check("bios budget: readCycleDurations reads finished cycles only (first to last line), skipping torn, empty, single-line, non-json, bios-job files and folders",
-			J(d) === J([15 * MIN, 20.5 * MIN]), J(d));
+		check("bios budget: readCycleDurations reads finished cycles only (first to last line), counting reboot and firmware-reboot cycles that ended done, and skipping power-off, held, failed, stopped, resumed, iLO-only, bios-job, torn, empty, single-line, non-json files and folders",
+			J(d) === J([12 * MIN, 15 * MIN, 20.5 * MIN]), J(d));
 		check("bios budget: readCycleDurations on a missing folder is empty", readCycleDurations(join(sd, "nope")).length === 0);
 	} finally { rmSync(sd, { recursive: true, force: true }); }
 
@@ -117,6 +130,10 @@ export async function biosSelftest(check: Check): Promise<void> {
 	check("bios latest start: 09:00 sharp is fine", l6.ok && l6.endsBy.getTime() === at(12, 14, 10, 0).getTime());
 	check("bios latest start: a long budget (40 min: end = now + 110 min) is ok at 19:00 (ends 20:50) and refused at 19:45 (ends 21:35)",
 		latestStart(at(12, 14, 19, 0), 40 * MIN, 30).ok && !latestStart(at(12, 14, 19, 45), 40 * MIN, 30).ok);
+	// With the capped 60 min budget the worst case is 150 min: from 09:00 it ends 11:30, so a start is possible in the morning
+	// and the hold at night is the next 09:00, never an endless refusal.
+	const lc = latestStart(at(12, 14, 22, 0), 60 * MIN, 30);
+	check("bios latest start: even the capped 60 min budget gives a hold to the next 09:00, and from 09:00 it fits", !lc.ok && lc.holdUntil?.getTime() === at(12, 15, 9, 0).getTime() && latestStart(lc.holdUntil!, 60 * MIN, 30).ok, J(lc));
 	const l8 = latestStart(at(12, 31, 23, 0), B, 30);
 	check("bios latest start: across a year end the hold is 09:00 on 1 January", !l8.ok && l8.holdUntil?.getTime() === new Date(2027, 0, 1, 9, 0, 0, 0).getTime(), J(l8));
 }

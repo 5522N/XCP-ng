@@ -3080,8 +3080,10 @@ async function selftest(): Promise<number> {
 			!refused && JSON.stringify(afterRefused) === JSON.stringify(before) && !lockSetKind("broker-plan:p-biosselftest01", "bogus" as any, kd) && toJob && recJob.kind === "job" && toMaint && recMaint.kind === "maintenance"
 			&& recJob.holder === before.holder && recJob.pid === before.pid && recJob.since === before.since && JSON.stringify(recJob.vms) === JSON.stringify(before.vms) && Math.abs(statSync(kd).mtimeMs - k0) < 1,
 			`${refused} ${toJob} ${toMaint} ${JSON.stringify(recJob)}`);
+		const missingOk = lockSetKind("x", "job", join(dir, "lock-kind-none"));
+		const backToJob = lockSetKind("broker-plan:p-biosselftest01", "job", kd); // the state change, on its own line
 		check("lock (2.2): lockSetKind on a missing lock is false, and a job-kind lock is not the hardware monitor's maintenance lock",
-			!lockSetKind("x", "job", join(dir, "lock-kind-none")) && (lockSetKind("broker-plan:p-biosselftest01", "job", kd), hardwareLock(kd, pl, () => "")?.kind !== "maintenance"));
+			!missingOk && backToJob && hardwareLock(kd, pl, () => "")?.kind !== "maintenance");
 		lockRelease("broker-plan:p-biosselftest01", kd);
 	}
 	{

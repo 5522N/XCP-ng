@@ -86,12 +86,12 @@ export const validTemp = (x: unknown): x is number => typeof x === "number" && N
 
 /** Decide whether the watch must back out. Pure. `at`, `now` and `startedAt` are epoch SECONDS (the fixtures file and the zsh
  *  copy use seconds); `startedAt` is when the watch began (the blind clock's start before any valid reading). Only readings
- *  at or before `now` are used, ordered by time. For each source separately, the readings that carry a valid value form a
+ *  from `startedAt` to `now` are used (older ones belong to an earlier watch), ordered by time. For each source separately, the readings that carry a valid value form a
  *  sequence (a null or invalid value between them neither resets nor counts); `consecutive` of them in a row at or over the
  *  limit trips the rule, ctrl first. Blind: no valid reading from either source for blind_min minutes, measured from the
  *  newest valid reading or, with none, from startedAt, and exactly blind_min counts. A trip is reported before blindness. */
 export function evalBackout(readings: Reading[], rule: BackoutRule, now: number, startedAt: number): BackoutVerdict {
-	const rs = (Array.isArray(readings) ? readings : []).filter((r) => r && typeof r.at === "number" && Number.isFinite(r.at) && r.at <= now).sort((a, b) => a.at - b.at);
+	const rs = (Array.isArray(readings) ? readings : []).filter((r) => r && typeof r.at === "number" && Number.isFinite(r.at) && r.at >= startedAt && r.at <= now).sort((a, b) => a.at - b.at);
 	for (const [src, limit] of [["ctrl", rule.ctrl_c], ["slot", rule.slot_c]] as const) {
 		let run = 0, peak = -Infinity;
 		for (const r of rs) {
@@ -113,21 +113,27 @@ export function evalBackout(readings: Reading[], rule: BackoutRule, now: number,
 export const BUDGET_FLOOR_MS = 15 * 60_000;
 export const BUDGET_DEFAULT_MS = 20 * 60_000;
 export const BUDGET_MIN_SAMPLES = 3;
+/** The budget never exceeds 60 min: with few samples p90 is the maximum, so one freak sample must not make every start refuse. */
+export const BUDGET_CAP_MS = 60 * 60_000;
 
 /** The time one host cycle (guests down, host reboot, guests up, checks) is budgeted at: the 90th percentile (nearest rank) of
- *  measured cycle durations in ms, at least 15 min. Samples that are not finite positive numbers are dropped; with fewer than
+ *  measured cycle durations in ms, at least 15 min and at most 60 min. Samples that are not finite positive numbers are dropped; with fewer than
  *  3 good ones the default is 20 min. */
 export function cycleBudgetMs(history: number[]): number {
 	const xs = (Array.isArray(history) ? history : []).filter((x) => typeof x === "number" && Number.isFinite(x) && x > 0).sort((a, b) => a - b);
 	if (xs.length < BUDGET_MIN_SAMPLES) return BUDGET_DEFAULT_MS;
 	const p90 = xs[Math.max(0, Math.ceil(0.9 * xs.length) - 1)];
-	return Math.max(BUDGET_FLOOR_MS, p90);
+	return Math.min(BUDGET_CAP_MS, Math.max(BUDGET_FLOOR_MS, p90));
 }
 
-/** Durations (ms) of finished host cycles from the broker's state files (STATE_DIR/maintenance/<plan>.json: JSON lines, the
- *  first is the "recorded" record, the last the final step; see scripts/lib/cycle-state.py). Duration = last line's `at` minus
- *  the first line's. Skipped, never an error: a missing folder, a torn or empty file, a file with one line (no end yet), a
- *  non-JSON name, and any record of job "bios" (its state file also spans the watch, so it is not a cycle's length). */
+/** Durations (ms) of host cycles that make a fair sample of one reboot cycle, from the broker's state files
+ *  (STATE_DIR/maintenance/<plan>.json: JSON lines, the first is the "recorded" record, the last the final step; see
+ *  scripts/lib/cycle-state.py). Counted only: job "maintenance" mode "reboot", or job "firmware" whose file shows the host
+ *  came back (step host_back; an iLO-only flash never reboots the host); AND the last step is "done"; AND no line says
+ *  guests_held; AND at most one "run" line (more means the cycle was interrupted and resumed, so its length includes the wait).
+ *  Power-off cycles (their length includes the time the host stays off) and job "bios" (spans the watch) never count.
+ *  Duration = last line's `at` minus the first line's. Skipped, never an error: a missing folder, a torn or empty file, a file
+ *  with one line, a non-JSON name. */
 export function readCycleDurations(dir: string): number[] {
 	let names: string[];
 	try { names = readdirSync(dir); } catch { return []; }
@@ -135,10 +141,13 @@ export function readCycleDurations(dir: string): number[] {
 	for (const n of names) {
 		if (!n.endsWith(".json")) continue;
 		try {
-			const lines = readFileSync(join(dir, n), "utf8").split("\n").filter((l) => l.trim());
-			if (lines.length < 2) continue;
-			const first = JSON.parse(lines[0]), last = JSON.parse(lines[lines.length - 1]);
-			if (first?.job === "bios") continue;
+			const recs = readFileSync(join(dir, n), "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+			if (recs.length < 2) continue;
+			const first = recs[0], last = recs[recs.length - 1];
+			const reboot = (first?.job === "maintenance" && first?.mode === "reboot") || (first?.job === "firmware" && recs.some((r) => r?.step === "host_back"));
+			if (!reboot || last?.step !== "done") continue;
+			if (recs.some((r) => r?.guests_held === true)) continue;
+			if (recs.filter((r) => r && typeof r === "object" && "run" in r).length > 1) continue;
 			const a = Date.parse(first?.at), b = Date.parse(last?.at);
 			if (Number.isFinite(a) && Number.isFinite(b) && b > a) out.push(b - a);
 		} catch { /* a torn or foreign file: skipped */ }

@@ -19,6 +19,8 @@
     { "name": "blind is measured from the last valid reading of either source", "startedAt": 1000, "now": 1490, "readings": [ { "at": 1190, "ctrl": 50, "slot": null }, { "at": 1250, "ctrl": null, "slot": 50 } ], "expect": { "trip": false } },
     { "name": "blind exactly 5 min after the last valid reading", "startedAt": 1000, "now": 1550, "readings": [ { "at": 1190, "ctrl": 50, "slot": null }, { "at": 1250, "ctrl": null, "slot": 50 } ], "expect": { "trip": true, "reason": "blind" } },
     { "name": "one source still reading keeps the watch sighted", "startedAt": 1000, "now": 1600, "readings": [ { "at": 1300, "ctrl": null, "slot": 60 }, { "at": 1400, "ctrl": null, "slot": 60 }, { "at": 1500, "ctrl": null, "slot": 60 } ], "expect": { "trip": false } },
+    { "name": "readings older than the watch start are ignored (hot pair before startedAt does not trip)", "startedAt": 1150, "now": 1200, "readings": [ { "at": 1100, "ctrl": 80, "slot": null }, { "at": 1120, "ctrl": 80, "slot": null } ], "expect": { "trip": false } },
+    { "name": "readings older than the watch start do not give sight (blind from startedAt)", "startedAt": 1100, "now": 1400, "readings": [ { "at": 1000, "ctrl": 50, "slot": 50 }, { "at": 1090, "ctrl": 50, "slot": 50 } ], "expect": { "trip": true, "reason": "blind" } },
     { "name": "a trip beats blindness", "startedAt": 1000, "now": 2000, "readings": [ { "at": 1100, "ctrl": 75, "slot": null }, { "at": 1160, "ctrl": 75, "slot": null } ], "expect": { "trip": true, "reason": "ctrl" } }
   ]
 }
