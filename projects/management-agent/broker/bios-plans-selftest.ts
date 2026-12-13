@@ -9,7 +9,8 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { appendBiosLedger, HAND_RUNS, loadBiosCatalogue, readBiosLedger, type BiosMetrics } from "./bios.ts";
+import { appendBiosLedger, biosGuestsUpNote, HAND_RUNS, loadBiosCatalogue, readBiosLedger, type BiosJobState, type BiosMetrics } from "./bios.ts";
+import { pickScriptPid } from "./plans.ts";
 import { status, world } from "./plans-selftest.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
@@ -345,6 +346,10 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 			const wp = await settled(Wr, wid);
 			check("host_bios resume: a state file recording another setting or value is not resumed: failed with the reason, an emergency push, lock free",
 				wp.status === "failed" && !wp.resumes && /not the approved ThermalConfig OptimalCooling/.test(String(wp.result?.error)) && Wr.sent.some((m) => m.prio === 2 && m.title === "BIOS experiment") && !Wr.w.lock, J({ st: wp.status, r: wp.result, res: wp.resumes }));
+			// Final review item 10: the mismatch has its own fixed push text, not the "unreadable" one.
+			check("host_bios resume: the mismatch push says the state file recorded a different setting or value (not 'unreadable')",
+				Wr.sent.some((m) => m.prio === 2 && m.text === "BIOS experiment interrupted and its state file recorded a different setting or value: not resumed; look at the host and the BIOS")
+				&& !Wr.sent.some((m) => /unreadable/.test(m.text)), J(Wr.sent));
 			// No state file: the job died at its gates (nothing changed): interrupted, one normal push.
 			const N = biosWorld("hb-resume-nostate");
 			N.mode("termnostate");
@@ -362,6 +367,7 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 			await U.pp.execute(uid);
 			const up = await settled(U, uid);
 			check("host_bios resume: an unreadable state file → interrupted with an emergency push", up.status === "interrupted" && U.sent.some((m) => m.prio === 2 && m.title === "BIOS experiment"), J({ st: up.status, sent: U.sent }));
+			check("host_bios resume: the unreadable state file keeps its own push text", U.sent.some((m) => m.text === "BIOS experiment interrupted and its state file is unreadable: look at the host and the BIOS"), J(U.sent));
 		});
 
 		await guarded("host_bios stop", async () => {
@@ -410,6 +416,82 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 			// host_guests_up {plan} accepts a bios plan by hand too.
 			const s = await status(() => H.pp.create({ verb: "host_guests_up", args: { plan: CYC }, key: "hb-gu-hand" }));
 			check("host_bios start guests: host_guests_up { plan } accepts a host_bios plan id", s === "ok", s);
+		});
+
+		await guarded("host_bios live script (scriptSearch)", async () => {
+			// Final review item 7: a `$( )` subshell of bios-apply.sh shares its argv. pickScriptPid takes the outermost match
+			// (parent not itself a match), lowest pid only among those; a match filtered out by time still counts as a parent.
+			check("pickScriptPid: the outermost match wins over a lower-pid subshell; lowest pid among outermost; none → null; a cycle → lowest",
+				pickScriptPid([{ pid: 4100, ppid: 4200 }, { pid: 4200, ppid: 1 }, { pid: 4300, ppid: 4200 }]) === 4200
+				&& pickScriptPid([{ pid: 900, ppid: 1 }, { pid: 800, ppid: 1 }]) === 800 && pickScriptPid([]) === null
+				&& pickScriptPid([{ pid: 7, ppid: 8 }, { pid: 8, ppid: 7 }]) === 7
+				&& pickScriptPid([{ pid: 4100, ppid: 4200 }], [4200, 4100]) === 4100 /* the only candidate left */
+				&& pickScriptPid([{ pid: 4100, ppid: 4200 }, { pid: 4500, ppid: 1 }], [4200]) === 4500);
+			// Through the broker with a fake ps listing (psCmd): the job's wrapper is gone, its script lives as pid 4200 with a
+			// subshell 4100 (lower pid, same argv). The lock must be pointed at 4200, never at the subshell.
+			const id = "p-hbliveps0001";
+			const fakePs = (dir: string) => {
+				const f = join(dir, "scripts", "fake-ps");
+				const cmd = `zsh ${join(dir, "scripts", "bios-apply.sh")} ThermalConfig OptimalCooling ${id}`;
+				writeFileSync(f, `#!/bin/zsh
+if [[ "$*" == *"pid=,ppid=,lstart=,command="* ]]; then
+`
+					+ `  print -r -- " 4100  4200 Mon Dec 14 10:00:05 2026 ${cmd}"
+  print -r -- " 4200     1 Mon Dec 14 10:00:00 2026 ${cmd}"
+`
+					+ `  print -r -- " 4300  4200 Mon Dec 14 10:00:06 2026 ${cmd}"
+  print -r -- " 4400     1 Mon Dec 14 10:00:00 2026 zsh -c grep ${id}"
+  exit 0
+fi
+exec /bin/ps "$@"
+`);
+				chmodSync(f, 0o755);
+				return f;
+			};
+			mkdirSync(join(root, "hb-liveps", "scripts"), { recursive: true });
+			const H2 = biosWorld("hb-liveps", { extra: { psCmd: fakePs(join(root, "hb-liveps")) } });
+			fakePlan(H2, id, "host_bios", "executing", { resolved: { setting: "ThermalConfig", value: "OptimalCooling", from: "IncreasedCooling", guests: [] },
+				job: { pid: 999_999, started: new Date().toISOString(), log: join(H2.w.dir, "plans", `${id}.log`), exitFile: join(H2.w.dir, "plans", `${id}.exit`) } });
+			H2.w.lock = { holder: `broker-plan:${id}`, pid: 999_999, opts: { kind: "maintenance" } };
+			await H2.pp.poll();
+			const after = H2.disk(id);
+			check("host_bios live script: with the wrapper gone, the lock is pointed at the outermost bios-apply.sh (4200), not its lower-pid subshell (4100); the plan is kept",
+				after.status === "executing" && H2.w.lock?.pid === 4200, J({ st: after.status, lock: H2.w.lock }));
+		});
+
+		await guarded("host_bios start guests: the card's BIOS words", async () => {
+			// Final review item 1: the note on a start-guests card after a host_bios cycle, for each kind of cycle file.
+			const st = (over: Partial<BiosJobState> = {}): BiosJobState => ({ phase: "done", previous: "IncreasedCooling", setting: "ThermalConfig", value: "OptimalCooling", watch_started: null, backout_reason: null, final: null, ...over });
+			const e1 = biosGuestsUpNote("experiment", st({ final: "BIOS_FAILED dom0-timeout dom0 did not come back; the previous value IncreasedCooling was set pending again (it applies at the next reboot)" }));
+			check("start-guests BIOS note (experiment, final says pending): trial value probably ACTIVE, previous set pending for the next reboot, a host_maintenance reboot needed, the job's code",
+				/trial value OptimalCooling is probably ACTIVE/.test(e1) && /The previous value IncreasedCooling was set pending \(the job's last line says so\): it applies only at the next reboot/.test(e1)
+				&& /run a host maintenance reboot \(host_maintenance reboot\) to apply IncreasedCooling/.test(e1) && /last recorded: BIOS_FAILED dom0-timeout\./.test(e1), e1);
+			const e2 = biosGuestsUpNote("experiment", st({ final: "BIOS_FAILED dom0-timeout x; WARNING the previous value IncreasedCooling could not be set pending (403): set it back by hand" }));
+			check("start-guests BIOS note (experiment, final says NOT pending): says so and asks for it by hand", /could NOT be set pending/.test(e2) && !/was set pending/.test(e2), e2);
+			const e3 = biosGuestsUpNote("experiment", st({ phase: "experiment", final: null }));
+			check("start-guests BIOS note (experiment, no final line): pending not confirmed; phase named", /probably set pending, but nothing the job recorded confirms it/.test(e3) && /phase experiment, no final line/.test(e3), e3);
+			const e4 = biosGuestsUpNote("experiment", null);
+			check("start-guests BIOS note (no state file): no doubled words, nothing claimed as confirmed",
+				!/value the (trial|previous) value/i.test(e4) && /The previous value is probably set pending, but nothing/.test(e4) && /cannot be read/.test(e4) && !/was set pending/.test(e4), e4);
+			const b1 = biosGuestsUpNote("backout-2", st({ phase: "done", final: "BIOS_FAILED backout-dom0-timeout dom0 did not come back" }));
+			check("start-guests BIOS note (backout-2): the previous value may already be active, the job's last record, check and reboot if needed",
+				/back-out cycle 2/.test(b1) && /previous value IncreasedCooling may already be active/.test(b1) && /last recorded: BIOS_FAILED backout-dom0-timeout\./.test(b1)
+				&& /if it is not IncreasedCooling, run a host maintenance reboot/.test(b1), b1);
+			// Through the broker: a held experiment cycle with the job's state file.
+			const H = biosWorld("hb-gu-note");
+			const CYC = "p-hmfixture0001";
+			fakePlan(H, CYC, "host_bios", "failed", { resolved: { setting: "ThermalConfig", value: "OptimalCooling", from: "IncreasedCooling", guests: [] } });
+			const bd = join(H.w.dir, "bios");
+			mkdirSync(bd, { recursive: true, mode: 0o700 }); chmodSync(bd, 0o700);
+			copyFileSync(join(FIX, "m-failed.json"), join(bd, `${CYC}.experiment.json`)); chmodSync(join(bd, `${CYC}.experiment.json`), 0o600);
+			writeFileSync(join(bd, `${CYC}.state.json`), J({ v: 1, plan: CYC, setting: "ThermalConfig", value: "OptimalCooling", previous: "IncreasedCooling", phase: "done", patched: true, watch_started: null,
+				backout_reason: null, backout_patched: false, backout_attempt: 0, ctrl_slot: 4, final: "BIOS_FAILED dom0-timeout dom0 did not come back; the previous value IncreasedCooling was set pending again (it applies at the next reboot)", code: 1 }) + "\n", { mode: 0o600 });
+			await H.pp.poll();
+			const cyc = H.disk(CYC);
+			const card = cyc.guests_up_plan ? H.disk(cyc.guests_up_plan) : null;
+			check("host_bios start guests: the experiment cycle's card says the trial value is probably ACTIVE, the previous one pending, and a host_maintenance reboot is needed",
+				!!card && card.resolved.cycle_file === "experiment" && /OptimalCooling is probably ACTIVE/.test(card.summary) && /IncreasedCooling was set pending/.test(card.summary)
+				&& /host_maintenance reboot/.test(card.summary) && /Approval starts it at once/.test(card.summary), card?.summary ?? "no card");
 		});
 
 		await guarded("host_bios status view", async () => {

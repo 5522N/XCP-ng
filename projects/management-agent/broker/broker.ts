@@ -510,17 +510,24 @@ export function lockAddVms(holder: string, vms: string[], dir = LOCK_DIR): boole
 }
 /** Roadmap 2.2 (host_bios, Ruling B): change this holder's OWN lock record from maintenance to job and back, in place, so a
  *  watch can let the hardware monitor act (a job lock) without the lock ever being released and re-taken (a gap another job
- *  could fill). Same contract as lockAddVms: only the current holder; the record is rewritten whole (writeOwner) and the
- *  directory's mtime put back (the 6 h rule reads it). "job" is written as an explicit kind "job" (every reader treats
- *  anything but "maintenance" as a job lock). True when the record was this holder's and was rewritten. */
+ *  could fill). Same contract as lockAddVms for the record: only the current holder; the record is rewritten whole
+ *  (writeOwner). "job" is written as an explicit kind "job" (every reader treats anything but "maintenance" as a job lock).
+ *  Final review item 6: unlike lockAddVms, the directory's mtime (what the 6 h rule reads, here and in with-ops-lock.sh's
+ *  ops_lock_stale) is REFRESHED to now on every kind change, not put back. A job lock older than 6 h is stale even while its
+ *  holder lives, and the job kind lasts from the watch's start through a back-out's wait for an overheat episode (A1, up to
+ *  2 h) after a long experiment cycle; with the lock's first mtime kept, that stretch could make a live experiment's lock
+ *  look stale and be taken over. Refreshing at the switch to "job" gives the watch and the A1 wait a full 6 h; refreshing at
+ *  the switch to "maintenance" restarts the clock for the back-out cycle (a live maintenance holder is kept whatever its age,
+ *  so that refresh changes no verdict today; it keeps the record honest if the kind is ever read otherwise). Only the holder
+ *  can do this, so it never lengthens another party's lock. True when the record was this holder's and was rewritten. */
 export function lockSetKind(holder: string, kind: "maintenance" | "job", dir = LOCK_DIR): boolean {
 	try {
 		if (kind !== "maintenance" && kind !== "job") return false;
 		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
 		if (info.holder !== holder) return false;
-		const before = statSync(dir);
 		writeOwner(dir, { ...info, kind });
-		utimesSync(dir, before.atime, before.mtime);
+		const t = new Date();
+		utimesSync(dir, t, t);
 		return true;
 	} catch { return false; }
 }
@@ -3098,17 +3105,37 @@ async function selftest(): Promise<number> {
 		// only the holder may, the kind is written, the other fields and the mtime stay, nothing else can change it.
 		const kd = join(dir, "lock-kind");
 		lockAcquire("broker-plan:p-biosselftest01", "bios", kd, pl, () => "", undefined, { kind: "maintenance", vms: ["guest-a"] });
+		// Final review item 6: the lock is made 5 h old first; every kind change by its holder refreshes the mtime to now.
+		const old = new Date(Date.now() - 5 * 3600_000);
+		utimesSync(kd, old, old);
 		const k0 = statSync(kd).mtimeMs, before = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
 		const refused = lockSetKind("someone-else", "job", kd);
 		const afterRefused = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
+		const mRefused = statSync(kd).mtimeMs;
 		const toJob = lockSetKind("broker-plan:p-biosselftest01", "job", kd);
 		const recJob = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
+		const mJob = statSync(kd).mtimeMs;
+		utimesSync(kd, old, old); // aged again, as after a long watch and an A1 wait
 		const toMaint = lockSetKind("broker-plan:p-biosselftest01", "maintenance", kd);
 		const recMaint = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
-		check("lock (2.2): lockSetKind refuses another holder and a bad kind, changes the holder's kind both ways in place, keeps holder, pid, since, vms and the mtime",
-			!refused && JSON.stringify(afterRefused) === JSON.stringify(before) && !lockSetKind("broker-plan:p-biosselftest01", "bogus" as any, kd) && toJob && recJob.kind === "job" && toMaint && recMaint.kind === "maintenance"
-			&& recJob.holder === before.holder && recJob.pid === before.pid && recJob.since === before.since && JSON.stringify(recJob.vms) === JSON.stringify(before.vms) && Math.abs(statSync(kd).mtimeMs - k0) < 1,
-			`${refused} ${toJob} ${toMaint} ${JSON.stringify(recJob)}`);
+		const mMaint = statSync(kd).mtimeMs;
+		const fresh = (m: number) => Math.abs(Date.now() - m) < 60_000;
+		check("lock (2.2): lockSetKind refuses another holder and a bad kind (record and mtime untouched), changes the holder's kind both ways in place, keeps holder, pid, since and vms, and REFRESHES the mtime to now each time (final review item 6)",
+			!refused && JSON.stringify(afterRefused) === JSON.stringify(before) && Math.abs(mRefused - k0) < 1 && !lockSetKind("broker-plan:p-biosselftest01", "bogus" as any, kd) && toJob && recJob.kind === "job" && toMaint && recMaint.kind === "maintenance"
+			&& recJob.holder === before.holder && recJob.pid === before.pid && recJob.since === before.since && JSON.stringify(recJob.vms) === JSON.stringify(before.vms)
+			&& fresh(mJob) && fresh(mMaint) && Date.now() - k0 > 4 * 3600_000,
+			`${refused} ${toJob} ${toMaint} ${JSON.stringify(recJob)} ${k0} ${mJob} ${mMaint}`);
+		// The point of the refresh: a lock taken 7 h ago (a long experiment cycle and watch) whose holder lives, switched to "job",
+		// is HELD; with its first mtime kept it would be stale (a job lock older than 6 h) and could be taken over.
+		const seven = new Date(Date.now() - 7 * 3600_000);
+		utimesSync(kd, seven, seven);
+		lockSetKind("broker-plan:p-biosselftest01", "maintenance", kd);
+		utimesSync(kd, seven, seven);
+		const staleBefore = lockStatus(kd, pl, () => "");
+		const switched = lockSetKind("broker-plan:p-biosselftest01", "job", kd);
+		const after = lockStatus(kd, pl, () => "");
+		check("lock (2.2): a 7 h old lock of a live holder switched to a job lock is held, not stale (the 6 h rule counts from the kind change)",
+			staleBefore.held === true && switched && after.held === true && after.stale === false && after.info?.kind === "job", JSON.stringify({ staleBefore, after }));
 		const missingOk = lockSetKind("x", "job", join(dir, "lock-kind-none"));
 		const backToJob = lockSetKind("broker-plan:p-biosselftest01", "job", kd); // the state change, on its own line
 		check("lock (2.2): lockSetKind on a missing lock is false, and a job-kind lock is not the hardware monitor's maintenance lock",

@@ -1355,6 +1355,10 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		brokerCalls.some((c) => c.method === "GET" && c.url.endsWith("/v1/bios")) && bj?.active === "IncreasedCooling" && bj?.catalogue?.ThermalConfig?.values?.length === 3
 		&& bj?.experiments?.[0]?.verdict === "quieter but hotter (ctrl): backed out" && bj?.latest_start_today === "before 20:20" && !/IGNORE|"readings":\[/.test(bout?.output?.[0]?.text ?? ""), bout?.output?.[0]?.text?.slice(0, 300));
 	// host_bios: { setting, value } only; the catalogue check before proposing; the broker's gate still decides.
+	// Final review item 2: host_guests_up names a BIOS experiment cycle too (its card exists for one).
+	const hgb = tool("ops", "host_guests_up");
+	check("bios: host_guests_up's description and its plan parameter name the BIOS experiment cycle",
+		/maintenance, firmware or BIOS experiment cycle left down/.test(String(hgb?.description)) && /BIOS experiment \(host_bios\)/.test(JSON.stringify(hgb?.parameters ?? {})), String(hgb?.description));
 	const hb = tool("ops", "host_bios");
 	const hbd = JSON.stringify(hb?.parameters ?? {});
 	check("bios: host_bios takes {setting, value} only (additionalProperties false) and says Touch ID, guests down, automatic back-out at any hour",

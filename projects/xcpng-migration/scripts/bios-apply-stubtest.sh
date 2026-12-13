@@ -54,6 +54,7 @@ PLAN=p-stubbios00001
 JSF=$ST/bios/$PLAN.state.json
 CLOCK0=$(TZ=UTC date -j -f '%Y-%m-%d %H:%M' '2026-12-14 10:00' +%s)
 CLOCK_LATE=$(TZ=UTC date -j -f '%Y-%m-%d %H:%M' '2026-12-14 21:40' +%s)
+CLOCK_2045=$(TZ=UTC date -j -f '%Y-%m-%d %H:%M' '2026-12-14 20:45' +%s)
 bootid() { printf '%08d-1111-1111-1111-111111111111' $1; }
 print -r -- "SITE_HOST_NAME=host-01
 SITE_DOM0=192.0.2.7
@@ -274,7 +275,8 @@ r = {"v": 1, "plan": a[2], "setting": "ThermalConfig", "value": "OptimalCooling"
 fd = os.open(a[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, (json.dumps(r) + "\n").encode()); os.close(fd)' $JSF $PLAN "$@"
 }
-# mkcyc <tag> <boot count at the start> <step…>: a cycle state file written by lib/cycle-state.py itself
+# mkcyc <tag> <boot count at the start> <step…>: a cycle state file written by lib/cycle-state.py itself; a step may carry
+# its fields after a space ("failed rc=3"), split into words for cycle-state.py
 mkcyc() {
   local tag=$1 b0=$2; shift 2
   local f=$BD/$PLAN.$tag.json js s
@@ -283,7 +285,7 @@ mkcyc() {
     '{job:"maintenance",mode:"reboot",plan:$p,boot0:$b,xo_uuid:$xo,agw_uuid:$agw,ap_prior:"on",
       guests:[{uuid:$ga,name:"guest-a"},{uuid:$agw,name:"agent-gw"},{uuid:$gb,name:"guest-b"},{uuid:$gw,name:"guest-w"},{uuid:$xo,name:"xo"}]}')
   /usr/bin/python3 -I $X/scripts/lib/cycle-state.py init $f "$js" >/dev/null || print -r -- "FIXTURE init failed $tag"
-  for s in "$@"; do /usr/bin/python3 -I $X/scripts/lib/cycle-state.py step $f $s >/dev/null || print -r -- "FIXTURE step failed $s"; done
+  for s in "$@"; do /usr/bin/python3 -I $X/scripts/lib/cycle-state.py step $f ${=s} >/dev/null || print -r -- "FIXTURE step failed $s"; done
 }
 
 # run_scn <case> [flags…]: a fresh fake host (all VMs running, BIOS active = pending = IncreasedCooling, controller 60 C,
@@ -477,6 +479,12 @@ common_end "B12 resume too late for a full window" "$(BO late)" 1
 chk "B12: backed out at once (no reading), one reboot (the back-out), previous written once" eval '(( $(ocount "^READING ") == 0 && $(count "host-reboot") == 1 && $(count "PATCH IncreasedCooling") == 1 && $(count "PATCH OptimalCooling") == 0 ))'
 chk "B12: the back-out ran inside quiet hours and says so" eval 'grep -q "inside quiet hours" $X/LOG.md && pushes | tail -1 | grep -q "inside quiet hours"'
 
+# B12b (final review item 3): the resume's late test is the watch + ONE cycle. At 20:45 with the test's 10 min watch and the
+# 20 min budget: 21:15 < 21:30, so the watch runs (the broker's start rule, two cycles: 21:35, would have called it late).
+PREP=prep_watch run_scn b12b boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling clock=$CLOCK_2045
+common_end "B12b resume of the watch at 20:45: in time for the watch plus one back-out cycle" "$OK_LINE" 0
+chk "B12b: a full watch (20 samples), no PATCH, no reboot" eval '(( $(ocount "^READING ") == 20 )) && ! has "PATCH " && ! has "host-reboot"'
+
 # ================= B13 resume in the back-out =================
 prep_bo() { mkjs backout 1 0 0 ctrl -; mkcyc experiment 0 guests_down host_rebooting host_back guests_up checks_ok done; }
 PREP=prep_bo run_scn b13 boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
@@ -574,10 +582,11 @@ PREP=prep_watch run_scn b27 boots=1 bios-active=OptimalCooling bios-pending=MaxC
 common_end "B27 resume of the watch, pending differs" "$(BO not-active)" 1
 chk "B27: no reading; previous written" eval '(( $(ocount "^READING ") == 0 && $(count "PATCH IncreasedCooling") == 1 ))'
 
-# ================= B28 a finalised experiment cycle after a reboot without host_back (XO failed) is not "before the host went down" =================
+# ================= B28 a finalised experiment cycle after a reboot without host_back is not "before the host went down" =================
+# (no rc on its final line: not a failed check; an address or Arc miss ends "failed" that way and the run goes on to watch)
 prep_b28() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down host_rebooting failed; }
 PREP=prep_b28 run_scn b28 boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
-common_end "B28 resume of a cycle that ended failed after its reboot" "$OK_LINE" 0
+common_end "B28 resume of a cycle that ended failed (no rc) after its reboot" "$OK_LINE" 0
 prep_b28b() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down failed; }
 PREP=prep_b28b run_scn b28b boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
 common_end "B28b no reboot step but dom0 on a new boot id: the host rebooted" "$OK_LINE" 0
@@ -586,6 +595,26 @@ common_end "B28b no reboot step but dom0 on a new boot id: the host rebooted" "$
 PREP=prep_b28 run_scn b29 boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling usr1-at="Systems/1/Bios/"
 common_end "B29 Stop in prove-active after a resumed, finished cycle" "$(BO stop)" 1
 chk "B29: no watch; the back-out cycle ran; the trap said it backs out" eval '(( $(ocount "^READING ") == 0 && $(count "host-reboot") == 1 )) && print -r -- "$out" | grep -q "then backing out"'
+
+# ================= B30 (final review item 5) a finished cycle that ended with XO or host-health failed backs out (checks) =================
+prep_b30() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down host_rebooting "failed rc=3"; }
+PREP=prep_b30 run_scn b30 boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
+common_end "B30 resume of a cycle that ended XO-failed (rc=3, no host_back)" "$(BO checks)" 1
+chk "B30: no watch, never the active value proven for the experiment; the back-out cycle ran (one reboot); the reason names xo" eval '(( $(ocount "^READING ") == 0 && $(count "host-reboot") == 1 )) && ! print -r -- "$out" | grep -q "^STEP active OptimalCooling" && grep -q "BACK-OUT.*xo after the experiment" $X/LOG.md'
+prep_b30h() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down host_rebooting host_back guests_up "failed rc=3"; }
+PREP=prep_b30h run_scn b30h boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
+common_end "B30h resume of a cycle that ended health-failed (rc=3 after host_back)" "$(BO checks)" 1
+chk "B30h: the reason names health; no watch" eval '(( $(ocount "^READING ") == 0 )) && grep -q "BACK-OUT.*health after the experiment" $X/LOG.md'
+# ... and a finished cycle that ended well: its recorded guests are watched (a guest going down backs out, reason guests)
+prep_b30g() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down host_rebooting host_back guests_up checks_ok done; }
+PREP=prep_b30g run_scn b30g boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling guest-down-at=3
+common_end "B30g resume of a finished cycle: a recorded guest going down in the watch backs out" "$(BO guests)" 1
+chk "B30g: backed out right after the 3rd watch reading (the guest went down at the 3rd controller read; a resume has no start read); one reboot (the back-out's)" eval '(( $(ocount "^READING ") == 3 && $(count "host-reboot") == 1 ))'
+
+# ================= B31 (final review item 4) an experiment-phase resume that reaches the watch too late backs out at once =================
+PREP=prep_b10 run_scn b31 boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling pw/$GA=halted pw/$AGW=halted pw/$GB=halted pw/$GW=halted clock=$CLOCK_LATE
+common_end "B31 experiment-phase resume reaching the watch inside quiet hours" "$(BO late)" 1
+chk "B31: the experiment's cycle finished (guests started), the value proven active, then no reading; one reboot (the back-out's)" eval 'has "xe vm-start" && print -r -- "$out" | grep -q "^STEP active OptimalCooling" && (( $(ocount "^READING ") == 0 && $(count "host-reboot") == 1 ))'
 
 # ================= B22 the dry run (stub tree only: the real one would read the Keychain and the iLO) =================
 command rm -rf -- $ST; mkdir -p $ST $S/pw; : > $S/calls

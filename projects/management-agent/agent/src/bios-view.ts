@@ -58,7 +58,7 @@ export type BiosRunFact = {
 };
 export type BiosPhase = "experiment" | "watch" | "backout" | "done";
 export type BiosRunning = { plan: string; status: "executing" | "resuming"; setting: string | null; value: string | null; phase: BiosPhase | null;
-	/** epoch SECONDS the current watch began (null outside the watch, unreadable, or an older broker) */ watch_started: number | null;
+	/** epoch SECONDS the current (or last) watch began: it stays set after the watch, through a back-out; null only before the first watch, when unreadable, or from an older broker */ watch_started: number | null;
 	readings_tail: BiosReading[] };
 export type BiosFacts = {
 	/** false: the broker's 200 { error } or an answer it could not give; everything else is then empty because UNKNOWN */ error: boolean;

@@ -352,8 +352,10 @@ function guestsUpWarning(st: CycleState): string {
 }
 
 /** The host_guests_up plan card: starts the recorded guests of one held cycle; touches nothing else. */
-export function guestsUpSummary(cyclePlanId: string, st: CycleState, label?: string): string {
+export function guestsUpSummary(cyclePlanId: string, st: CycleState, label?: string, note?: string): string {
 	// Task 4 (host_bios): a BIOS experiment's cycle is a maintenance-shaped file; the caller names it ("BIOS experiment …").
+	// Final review item 1: `note` (bios.ts biosGuestsUpNote) says what the BIOS is probably set to and that a host reboot is
+	// still needed; it goes before "Approval starts it at once".
 	const what = label ? flat(label, 80) : st.job === "firmware" ? `firmware update${st.key ? ` ${flat(st.key, 60)}` : ""}` : `host maintenance (${st.mode === "poweroff" ? "power off" : "reboot"})`;
-	return `START GUESTS after ${what}, plan ${flat(cyclePlanId, 50)} (last step: ${flat(st.last ?? "none", 20)}): every recorded guest that is not running is started (the XO VM first, then the agent gateway, then the others), then their addresses and Azure Arc are checked and the autopilot is put back as it was before the cycle. Nothing is shut down and the host is not touched; no host-health check is run.${guestsUpWarning(st)} Approval starts it at once. Guests: ${names(st.guests.map((g) => g.name))}`;
+	return `START GUESTS after ${what}, plan ${flat(cyclePlanId, 50)} (last step: ${flat(st.last ?? "none", 20)}): every recorded guest that is not running is started (the XO VM first, then the agent gateway, then the others), then their addresses and Azure Arc are checked and the autopilot is put back as it was before the cycle. Nothing is shut down and the host is not touched; no host-health check is run.${guestsUpWarning(st)}${note ? ` ${flat(note, 900)}` : ""} Approval starts it at once. Guests: ${names(st.guests.map((g) => g.name))}`;
 }

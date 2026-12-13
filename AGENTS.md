@@ -203,12 +203,16 @@ One owner Touch ID tries a BIOS value and undoes it by itself when the host runs
   inside a running job is the job's and is never held.
 - Lock (Ruling B): the job starts under a maintenance lock; when its log shows `STEP watch-begin` the broker changes THIS
   plan's own lock record to kind job in place (`broker.ts lockSetKind`), and back to maintenance on `STEP backout-begin`,
-  derived from the whole log at each poll (never from an offset). The job waits 60 s for each change.
+  derived from the whole log at each poll (never from an offset). The job waits 60 s for each change. Each change also
+  refreshes the lock directory's mtime, so the 6 h rule for a job lock counts from the watch's start, not the plan's.
 - Settle: done only on exit 0 and the whole last line `BIOS_OK <setting> <value>`; `BIOS_BACKED_OUT …` and `BIOS_FAILED …`
   are failed. A job that ended with ANY exit code but no `BIOS_` final line (a TERM at a Mac shutdown, a SIGKILL, zsh dying),
   or whose wrapper died, is resumed with the same command under a new maintenance lock (at most 3 times; the job's state file `bios/<plan>.state.json` says where it goes
   on); no state file = it died at its gates, nothing changed (interrupted, one push); an unreadable one = interrupted with an
   emergency push; a state file of another setting or value = failed with an emergency push. The owner's Stop is SIGUSR1 as for host_maintenance (the job backs out in the watch, refuses in the back-out).
+  A resumed job that reaches the watch (from the watch or from the experiment's cycle) backs out at once when the watch plus
+  ONE back-out cycle could no longer end before 21:30 (Ruling F; the START rule's two cycles apply only to the start). A
+  resumed experiment cycle that had already ended with XO or host-health failed (its final line carries `rc` 3) backs out.
 - Each finished run is one line of `~/.local/share/vmh000-xcpng/bios/experiments.jsonl` (outcome ok, backed_out or failed, the
   job's READING lines, this plan's clean cycle durations, whether a back-out began in quiet hours, and the report: watch vs
   the same-length window before the start vs the same clock window over the last 7 days; the verdict is fixed words built
@@ -217,7 +221,8 @@ One owner Touch ID tries a BIOS value and undoes it by itself when the host runs
   today's latest start.
 - A bios cycle that ended with its guests held down gets the same "start guests" card as a maintenance cycle; it names the
   newest cycle file (`bios/<plan>.experiment.json` or `.backout-<n>.json`), which `host-maintenance.sh guests-up` takes as
-  its 4th argument.
+  its 4th argument. The card also says what the BIOS probably is (after the experiment's cycle: the trial value probably
+  active, the previous one pending only if the job's last line says so) and that a `host_maintenance` reboot is still needed.
 
 ## VMs from installer ISOs
 

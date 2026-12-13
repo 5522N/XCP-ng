@@ -14,8 +14,9 @@
 #                            "ERROR <why>" with status 1
 #   bios_a1_state <file>     the hardware monitor's overheat (A1) episode: none | open | closed | unreadable
 #   bios_too_late <now> <budget_s> <watch_min>
-#                            status 0 when a full watch plus two cycles can no longer end before 21:30 local (or now is
-#                            inside quiet hours, 21:30-09:00): bios.ts latestStart's rule with the times in seconds
+#                            Ruling F's RESUME test: status 0 when a full watch plus ONE (back-out) cycle can no longer end
+#                            before 21:30 local (or now is inside quiet hours, 21:30-09:00). Not the broker's START rule
+#                            (bios.ts latestStart: two cycles and the watch), which stays in the broker
 # Values reach python as arguments, never inside its code.
 
 # The pattern of a BIOS value as bios.ts VALUE_RE has it: plain letters and digits, so nothing odd can reach a PATCH body.
@@ -127,8 +128,11 @@ elif isinstance(a1, dict): print("closed" if d.get("a1Closed") is True else "ope
 else: print("unreadable")' "$1" 2>/dev/null || print unreadable
 }
 
-# bios_too_late <now epoch> <budget_s> <watch_min>: Ruling F's resume test and bios.ts latestStart's rule: too late (status 0)
-# when now is inside quiet hours (21:30-09:00 local) or now + 2 x budget + the watch ends at or after 21:30 the same day.
+# bios_too_late <now epoch> <budget_s> <watch_min>: Ruling F's resume test ("a full window plus a back-out cycle"): too late
+# (status 0) when now is inside quiet hours (21:30-09:00 local) or now + the watch + ONE cycle budget ends at or after 21:30
+# the same day. A resume reaches the watch with the experiment's cycle already behind it, so only the watch and a possible
+# back-out cycle are still ahead (final review item 3). The broker's start rule (bios.ts latestStart: two cycles and the
+# watch) is a different, stricter test and is not this one.
 bios_too_late() {
   local now=$1 budget=$2 watch=$3 hm d limit
   zmodload zsh/datetime 2>/dev/null
@@ -137,5 +141,5 @@ bios_too_late() {
   strftime -s d %Y-%m-%d $now
   # 21:30 local on the same day, as epoch seconds (strftime -r reads local time)
   strftime -r -s limit '%Y-%m-%d %H:%M' "$d 21:30" || return 0
-  (( now + 2 * budget + watch * 60 >= limit ))
+  (( now + budget + watch * 60 >= limit ))
 }

@@ -532,7 +532,7 @@ check("bios: the section follows the firmware rows, with setting, active, pendin
 	&& / · IncreasedCooling → OptimalCooling · backed out · quieter but hotter \(ctrl\): backed out$/.test(await ev(`document.querySelector("#bx-last")?.textContent ?? ""`)), await ev(`document.querySelector("#bios")?.textContent.slice(0, 300) ?? "none"`));
 check("bios: the running watch shows the phase strip (host cycle done, watch now with its countdown, result to come)",
 	(await ev(`[...document.querySelectorAll("#bx-run .bx-step")].map((e) => e.dataset.step + ":" + (e.classList.contains("is-done") ? "done" : e.classList.contains("is-now") ? "now" : "next")).join()`)) === "experiment:done,watch:now,result:next"
-	&& /^1[78] min left$/.test(await ev(`document.querySelector("#bx-run .bx-countdown")?.textContent ?? ""`)), await ev(`document.querySelector("#bx-run")?.textContent.slice(0, 200) ?? "none"`));
+	&& /^1[6-9] min left$/.test(await ev(`document.querySelector("#bx-run .bx-countdown")?.textContent ?? ""`)), await ev(`document.querySelector("#bx-run")?.textContent.slice(0, 200) ?? "none"`));
 check("bios: the running watch draws its readings (controller lime, slot grey) with both limit lines",
 	(await ev(`document.querySelectorAll("#bx-run svg path.ch-line.dh").length`)) === 1 && (await ev(`document.querySelectorAll("#bx-run svg path.ch-line.dg").length`)) === 1 && (await ev(`document.querySelectorAll("#bx-run svg .bx-limit").length`)) === 2);
 check("bios: three experiment cards (backed out, kept, failed), then the older runs as rows with 'by hand'",

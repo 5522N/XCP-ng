@@ -35,7 +35,7 @@ import { isRestoreCopy, isSandbox, lockVmNameOk, RESTORE_SOURCE_NAME_RULE } from
 import { cleanReason, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, maintenanceRefusal, maintenanceSummary, readCycleState, readCycleStateAt, resumeDecision, type CycleState, type MaintHw } from "./maintenance.ts";
 import {
 	appendBiosLedger, BIOS_FINAL_RE, BIOS_HOLD_MAX_MS, BIOS_PUSH_TITLE, BIOS_SCRIPT, biosBudgetMs, biosCycleTag, biosDir, biosExperiments, biosHistory, biosLatestStartText, biosSummary,
-	buildBiosReport, latestStart, loadBiosCatalogue, lockKindFromLog, parseBiosEnd, readBiosJobState, readCycleDurations, readingsFromLog, type BackoutRule, type BiosCatalogue, type BiosMetrics, type BiosRun, type LedgerReading,
+	biosGuestsUpNote, buildBiosReport, latestStart, loadBiosCatalogue, lockKindFromLog, parseBiosEnd, readBiosJobState, readCycleDurations, readingsFromLog, type BackoutRule, type BiosCatalogue, type BiosMetrics, type BiosRun, type LedgerReading,
 } from "./bios.ts";
 
 // "resuming" (roadmap 2.1, Task 7): a host_maintenance or host_firmware plan whose job died with the Mac (no exit code) and
@@ -90,6 +90,20 @@ export type Plan = {
  *  undefined in a list becomes null, exactly as save() and load() do, so a digest taken in memory at a policy approval
  *  equals one taken from the file at execute), then keys sorted at every depth (code-unit order), lists kept in order,
  *  no whitespace. */
+
+/** Final review item 7: the script's own process among the processes whose command line matched (scriptSearch). A `$( )`
+ *  subshell of the script shares its argv, so it matches too; it is a CHILD of a match. Prefer the matches whose parent is
+ *  not itself a match (the outermost script), lowest pid first among them; when every match has a matching parent (a cycle
+ *  in a damaged listing), the lowest pid. Null when nothing matched. `matched`: the pids of EVERY command-line match, taken
+ *  before scriptSearch's start-time filter, so a subshell of an older matching script is never taken for an outermost one.
+ *  Pure: scriptSearch reads pid and ppid in one ps call. */
+export function pickScriptPid(found: readonly { pid: number; ppid: number }[], matched: readonly number[] = []): number | null {
+	if (!found.length) return null;
+	const pids = new Set([...found.map((f) => f.pid), ...matched]);
+	const outer = found.filter((f) => !pids.has(f.ppid));
+	const pool = outer.length ? outer : found;
+	return pool.reduce((a, f) => (f.pid < a ? f.pid : a), pool[0].pid);
+}
 export function canonicalJson(v: unknown): string {
 	const canon = (x: unknown): string => {
 		if (x === null || typeof x !== "object") return JSON.stringify(x);
@@ -963,7 +977,9 @@ export function createPlans(d: Deps) {
 				if (!c.ok) throw new d.VerbError(c.status, `host_guests_up refused: ${c.why}`);
 				// Roadmap 2.2: for a BIOS experiment the cycle file (experiment or backout-<n>) is part of the approved content.
 				return { resolved: { plan: cyc, job: c.st.job, mode: c.st.mode, guests: c.guests, ...(c.tag ? { cycle_file: c.tag } : {}) },
-					summary: guestsUpSummary(cyc, c.st, c.tag ? `BIOS experiment (its ${c.tag === "experiment" ? "experiment" : c.tag} cycle)` : undefined) };
+					summary: guestsUpSummary(cyc, c.st, c.tag ? `BIOS experiment (its ${c.tag === "experiment" ? "experiment" : c.tag} cycle)` : undefined,
+						// Final review item 1: what the BIOS probably is now, and that a host reboot must still apply the previous value.
+						c.tag ? biosGuestsUpNote(c.tag, ((r) => (r.ok ? r.st : null))(readBiosJobState(d.stateDir, cyc))) : undefined) };
 			}
 			case "host_bios": {
 				// Roadmap 2.2 (Task 4): a BIOS cooling experiment (scripts/bios-apply.sh): the value set pending, a clean host
@@ -1899,6 +1915,8 @@ export function createPlans(d: Deps) {
 	const BIOS_EARLY_TEXT = "BIOS experiment interrupted before any change: nothing to undo";
 	const BIOS_STATE_BAD_TEXT = "BIOS experiment interrupted and its state file is unreadable: look at the host and the BIOS";
 	const BIOS_GIVEUP_TEXT = "BIOS experiment interrupted: could not resume; look at the host and the BIOS";
+	/** Final review item 10: its own text for a state file that reads fine but records another setting or value. */
+	const BIOS_MISMATCH_TEXT = "BIOS experiment interrupted and its state file recorded a different setting or value: not resumed; look at the host and the BIOS";
 	/** A host_bios job that died with no final line (the wrapper gone, or a TERM/HUP/INT exit with none: the Mac shut down).
 	 *  The job's own resume is the SAME command run again (bios-apply.sh reads bios/<plan>.state.json and goes on from its
 	 *  phase: the experiment's cycle, the watch from zero, the back-out; never the experiment again after a back-out began).
@@ -1923,7 +1941,7 @@ export function createPlans(d: Deps) {
 		// The state file must be this plan's experiment: the same setting and value the owner approved (the job checks it too).
 		const rv = p.resolved as any;
 		if (rs.st.setting !== rv?.setting || rs.st.value !== rv?.value) {
-			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_STATE_BAD_TEXT);
+			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_MISMATCH_TEXT);
 			p.status = "failed"; j.finished = new Date().toISOString();
 			p.result = { error: `the job's state file records ${clip(rs.st.setting).slice(0, 40)} ${clip(rs.st.value).slice(0, 40)}, not the approved ${clip(rv?.setting).slice(0, 40)} ${clip(rv?.value).slice(0, 40)}: not resumed` };
 			return "interrupted"; // settled by the caller (lock released, saved, logged) with status failed
@@ -1986,7 +2004,8 @@ export function createPlans(d: Deps) {
 			const st = readBiosJobState(d.stateDir, run.id);
 			const tail = run.job && existsSync(run.job.log) ? readingsFromLog(readLogTail(run.job.log, BIOS_LOG_WINDOW).text).slice(-20).map((x) => [x.at, x.ctrl, x.slot]) : [];
 			running = { plan: run.id, status: run.status, setting: (run.resolved as any)?.setting ?? null, value: (run.resolved as any)?.value ?? null, phase: st.ok ? st.st.phase : null,
-				// Task 5: when the current watch began (epoch s, from the job's state file; null outside the watch or unreadable), so the
+				// Task 5: when the current watch began (epoch s, from the job's state file; it stays set after the watch, through a
+				// back-out; null only before the first watch or when the file is unreadable), so the
 				// console can count the watch down (the readings tail holds only the last 20 readings, about 10 minutes).
 				watch_started: st.ok ? st.st.watch_started : null, readings_tail: tail };
 		}
@@ -2518,21 +2537,23 @@ export function createPlans(d: Deps) {
 	 *  (the start of the job's wrapper as the plan file records it; when unparsable no time filter applies, which can only
 	 *  keep a plan, never resume one). Since Task 10 (N1) a match is also a Stop's target (keepForLiveScript): still safe
 	 *  without the time filter, because the plan's own id (or its firmware key and sha256) is one of the exact tokens. The LOWEST matching pid is taken: forked subshells of the script repeat its command
-	 *  line and are younger. Parent pid 1 is NOT required: while a resumed job's record is held only in memory (I2), its
+	 *  line and are younger; since the final review (item 7) a match whose PARENT is itself a match (a `$( )` subshell, which
+	 *  shares the script's argv) is passed over first (pickScriptPid: ppid read in the same ps call), so the lowest pid wins
+	 *  only among the outermost matches, and a recycled lower pid of a subshell can never be preferred. Parent pid 1 is NOT required: while a resumed job's record is held only in memory (I2), its
 	 *  script's parent is the new, living wrapper, and requiring launchd as parent would miss exactly that script (M-B).
 	 *  Returns a pid, null (no such process) or "unknown" (ps did not answer). */
 	function scriptSearch(p: Plan, notBefore: string | undefined): number | null | "unknown" {
-		const r = spawnSync(PS, ["-A", "-o", "pid=,lstart=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
+		const r = spawnSync(PS, ["-A", "-o", "pid=,ppid=,lstart=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 		if (r.status !== 0) return "unknown";
 		const rv = p.resolved as any;
 		const nb = lstartMs(notBefore);
-		let best: number | null = null;
+		const found: { pid: number; ppid: number }[] = [], matched: number[] = [];
 		for (const line of String(r.stdout ?? "").split("\n")) {
-			const m = /^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(line);
+			const m = /^\s*(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(line);
 			if (!m) continue;
 			const pid = Number(m[1]);
 			if (pid === process.pid || pid === p.job?.pid) continue;
-			const t = m[3].trim().split(/\s+/);
+			const t = m[4].trim().split(/\s+/);
 			// Roadmap 2.2: `zsh <…>/bios-apply.sh <setting> <value> <plan id>` has five tokens.
 			if (t.length !== (p.verb === "host_bios" ? 5 : 4) || basename(t[0]) !== "zsh") continue;
 			const ok = p.verb === "host_maintenance"
@@ -2541,10 +2562,11 @@ export function createPlans(d: Deps) {
 				? basename(t[1]) === BIOS_SCRIPT && t[2] === String(rv?.setting) && t[3] === String(rv?.value) && t[4] === p.id
 				: basename(t[1]) === "firmware-apply.sh" && t[2] === String(rv?.key) && t[3] === String(rv?.sha256);
 			if (!ok) continue;
-			if (!Number.isNaN(nb) && !(lstartMs(m[2]) >= nb)) continue;
-			if (best === null || pid < best) best = pid;
+			matched.push(pid);
+			if (!Number.isNaN(nb) && !(lstartMs(m[3]) >= nb)) continue;
+			found.push({ pid, ppid: Number(m[2]) });
 		}
-		return best;
+		return pickScriptPid(found, matched);
 	}
 	/** Is a script of this plan still running, now that the job's wrapper is gone? (fix rounds 1 and 2: I1, M2, M-B)
 	 *  1. The state's run line names a live process with the recorded start (pid AND start time must match: pidIs) → it.

@@ -202,9 +202,13 @@ export function parseBiosLine(line: string): BiosLine | null {
 	if (!(at > 0)) return null;
 	const val = (x: string): number | null | undefined => {
 		if (x === "-") return null;
-		if (!/^\d{1,3}(?:\.\d{1,2})?$/.test(x)) return undefined; // not a number: the whole line is garbage
+		// Final review item 8: what the job's rule accepts (lib/bios-lib.zsh bios_valid: an optionally signed plain decimal with
+		// any number of decimals, e.g. an iLO reading of 67.375), bounded in length; anything else makes the line garbage.
+		if (!/^-?\d{1,6}(?:\.\d{1,12})?$/.test(x)) return undefined;
 		const v = Number(x);
-		return validTemp(v) ? v : null;
+		// Validity is judged on the value as the job judged it; only the stored value is rounded (2 decimals, for the
+		// ledger and the console), so a reading the job counted is never dropped here.
+		return validTemp(v) ? Math.round(v * 100) / 100 : null;
 	};
 	const ctrl = val(m[2]), slot = val(m[3]);
 	if (ctrl === undefined || slot === undefined) return null;
@@ -486,6 +490,37 @@ export function biosHistory(runs: readonly BiosRun[], value: string, now: { fans
 	const inletText = (x: number | null, none: string) => (x === null ? `inlet ${none}` : `inlet ${Math.round(x)} C`);
 	const who = r.by === "hand" ? "by hand" : `plan ${r.plan}`;
 	return { run: r, line: `Last time (${localDate(r.started)}, ${who}): ${what}, ${fanText(fansThen, "fans not recorded")}, ${inletText(inletThen, "not recorded")}. Now: ${fanText(now.fans, "fans not read")}, ${inletText(now.inlet, "not read")}.` };
+}
+/** Final review item 1: the BIOS sentence of a "start guests" card after a host_bios cycle left the guests down. `tag` is the
+ *  cycle file the card is for ("experiment" or "backout-<n>"); `js` the job's state file (readBiosJobState), or null when it
+ *  cannot be read. The values come from that file only when they passed its word check; the job's last record is named by
+ *  its final line's kind and code only (never its free text). Plain words, one paragraph, no site values. */
+export function biosGuestsUpNote(tag: string, js: BiosJobState | null): string {
+	const trial = js ? `the trial value ${js.value}` : "the trial value";
+	const prev = js ? `the previous value ${js.previous}` : "the previous value";
+	const prevName = js ? js.previous : "the previous value";
+	const Prev = prev[0].toUpperCase() + prev.slice(1);
+	const end = js?.final ? parseBiosEnd(js.final, js.setting, js.value) : null;
+	const code = (s: string) => (/^[a-z0-9-]{1,40}$/.test(s) ? s : "a failure");
+	const last = !js ? "nothing readable (its state file cannot be read)"
+		: end?.kind === "ok" ? "BIOS_OK"
+		: end?.kind === "backed_out" ? `BIOS_BACKED_OUT (${code(end.reason)})`
+		: end?.kind === "failed" ? `BIOS_FAILED ${code(end.step)}`
+		: `phase ${js.phase}, no final line`;
+	// prev_restore's own words in the final line: "… was set pending again" or "… could not be set pending". Without either,
+	// nothing proves the previous value is pending, and the card says so.
+	const notPending = !!js?.final && /could not be set pending/i.test(js.final);
+	const pendingSaid = !!js?.final && /was set pending again/i.test(js.final);
+	if (tag === "experiment") {
+		return `BIOS: ${trial} is probably ACTIVE on the host (the experiment's reboot was probably sent and nothing watched it). `
+			+ (notPending ? `${Prev} could NOT be set pending (the job's last line says so): set it back by hand first. `
+				: pendingSaid ? `${Prev} was set pending (the job's last line says so): it applies only at the next reboot. `
+				: `${Prev} is probably set pending, but nothing the job recorded confirms it: check the pending value (bios_status). `)
+			+ `Before trusting the host, run a host maintenance reboot (host_maintenance reboot) to apply ${prevName}, then check the active value (bios_status). The job last recorded: ${last}.`;
+	}
+	const n = /^backout-([1-9])$/.exec(tag)?.[1] ?? "?";
+	return `BIOS: this was back-out cycle ${n}: ${prev} may already be active (the back-out's reboot was probably sent) or still only pending, and ${trial} may still be active. `
+		+ `The job last recorded: ${last}. Check the active value (bios_status); if it is not ${prevName}, run a host maintenance reboot (host_maintenance reboot) before trusting the host.`;
 }
 /** The catalogue's back-out rule in plain words (the card). */
 export function biosRuleWords(r: BackoutRule): string {

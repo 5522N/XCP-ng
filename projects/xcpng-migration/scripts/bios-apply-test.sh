@@ -105,12 +105,13 @@ print -r -- '{"v":1,"st":{"a1":{"at":"2026-12-13T10:00:00.000Z","stopped":[],"ph
 print -r -- '{"v":1,"st":' > $a1f
 [[ $(bios_a1_state $a1f) == unreadable ]] && ok "A1: a torn file = unreadable" || bad "A1: torn"
 
-# ---- the quiet-hours test of a resumed watch (Ruling F; TZ fixed so the case does not depend on the machine) ----
+# ---- the quiet-hours test of a resume (Ruling F: the watch plus ONE back-out cycle; TZ fixed so the case does not depend on the machine) ----
 ep() { TZ=UTC date -j -f '%Y-%m-%d %H:%M' "$1" +%s; }
 late() { TZ=UTC bios_too_late $(ep "$1") $2 $3 && print late || print ok; }
-[[ $(late '2026-12-14 10:00' 1200 30) == ok ]] && ok "too late: 10:00 with 2 x 20 min + 30 min is in time" || bad "too late: 10:00"
-[[ $(late '2026-12-14 20:19' 1200 30) == ok ]] && ok "too late: 20:19 ends 21:29, in time" || bad "too late: 20:19"
-[[ $(late '2026-12-14 20:20' 1200 30) == late ]] && ok "too late: 20:20 ends exactly 21:30, too late" || bad "too late: 20:20"
+[[ $(late '2026-12-14 10:00' 1200 30) == ok ]] && ok "too late: 10:00 with 20 min + 30 min is in time" || bad "too late: 10:00"
+[[ $(late '2026-12-14 20:39' 1200 30) == ok ]] && ok "too late: 20:39 + one 20 min cycle + 30 min ends 21:29, in time" || bad "too late: 20:39"
+[[ $(late '2026-12-14 20:40' 1200 30) == late ]] && ok "too late: 20:40 ends exactly 21:30, too late" || bad "too late: 20:40"
+[[ $(late '2026-12-14 20:20' 1200 30) == ok ]] && ok "too late: 20:20 is in time on a resume (ONE cycle; the broker's start rule with two would refuse it)" || bad "too late: 20:20 (one cycle, final review item 3)"
 [[ $(late '2026-12-14 21:00' 1200 30) == late ]] && ok "too late: 21:00" || bad "too late: 21:00"
 [[ $(late '2026-12-14 23:00' 1200 30) == late ]] && ok "too late: 23:00 (quiet hours)" || bad "too late: 23:00"
 [[ $(late '2026-12-14 08:59' 1200 30) == late ]] && ok "too late: 08:59 (quiet hours)" || bad "too late: 08:59"

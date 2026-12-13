@@ -170,6 +170,11 @@ async function biosLedgerSelftest(check: Check): Promise<void> {
 	const rs = readingsFromLog(lines.join("\n") + "\n");
 	check("bios lines: READING lines parse to epoch, ctrl, slot ('-' and out-of-range values are null); garbage, short, long, indented and negative lines are ignored",
 		J(rs) === J([{ at: 1765800000, ctrl: 66, slot: 60 }, { at: 1765800030, ctrl: null, slot: 61 }, { at: 1765800060, ctrl: 67, slot: null }, { at: 1765800090, ctrl: null, slot: null }]), J(rs));
+	// Final review item 8: the job's rule (bios-lib.zsh bios_valid) counts any plain decimal, so the broker keeps such a reading
+	// (rounded to 2 decimals for storage) instead of dropping it; exponents and other shapes stay garbage.
+	const fine = readingsFromLog("READING 1765800200 67.375 66.0625\nREADING 1765800230 70.006 -\nREADING 1765800260 -3.5 124.999\nREADING 1765800290 1e2 60\nREADING 1765800320 67. 60\n");
+	check("bios lines: READING values with more than two decimals are kept (rounded to 2 for storage); a negative value is null; an exponent or a bare point is garbage",
+		J(fine) === J([{ at: 1765800200, ctrl: 67.38, slot: 66.06 }, { at: 1765800230, ctrl: 70.01, slot: null }, { at: 1765800260, ctrl: null, slot: 125 }]), J(fine));
 	check("bios lines: parseBiosLine knows STEP and READING lines only", parseBiosLine("STEP backout-begin ctrl")?.kind === "step" && (parseBiosLine("STEP backout-begin ctrl") as any).name === "backout-begin"
 		&& parseBiosLine("STEP no_such-step x") === null && parseBiosLine("PUSH x") === null && parseBiosLine("") === null && parseBiosLine("READING 1 2 3")?.kind === "reading");
 	// The lock kind the log asks for: the LAST complete watch-begin / backout-begin line; an unterminated last line counts

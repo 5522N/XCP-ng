@@ -90,11 +90,15 @@
 #   experiment  the experiment's write not recorded, or no cycle file yet: the previous value is set pending again (never
 #               the experiment's write a second time) and BIOS_FAILED resumed; a cycle file: the cycle goes on from its last
 #               step as host-maintenance.sh resume does (before the power action is proven: no power action; the old boot
-#               id: the guests back, previous pending again, BIOS_FAILED resumed; a new boot id: on as after host_back);
+#               id: the guests back, previous pending again, BIOS_FAILED resumed; a new boot id: on as after host_back); a
+#               cycle that had already ENDED after its reboot with XO or host-health failed (its final line carries rc=3)
+#               backs out (checks) as a fresh run would; one that ended well goes on with that cycle's guests watched.
+#               When such a resume reaches the watch, the same late test as below applies first (final review item 4);
 #   watch       the watch starts again from zero (more watching, never less), after the value is read active again; if
-#               2 x BUDGET_S + the watch could no longer end before 21:30 (or it is quiet hours) the job backs out at once
-#               (late). BUDGET_S is a fixed 20 min here (bios.ts BUDGET_DEFAULT_MS): the broker's measured budget gates only
-#               the START of a plan;
+#               the watch + ONE BUDGET_S (a full window plus a back-out cycle) could no longer end before 21:30 (or it is
+#               quiet hours) the job backs out at once (late; final review item 3). BUDGET_S is a fixed 20 min here
+#               (bios.ts BUDGET_DEFAULT_MS): the broker's measured budget, and its stricter rule (two cycles and the
+#               watch), gate only the START of a plan;
 #   backout     the back-out goes on (never the experiment): the previous value set pending if not yet recorded, a cycle
 #               resumed from its file or started again (a new numbered file), the previous value proven active;
 #   done        the recorded final line is printed again, with its exit status.
@@ -149,6 +153,7 @@ stop_req=0 stop_late=0 stop_watch=0
 final_done=0 ending=0 ext_term=0 in_exit=0
 g_down=0                # guests are down and this job has not brought them back
 bc_final=0 bc_code="" bc_detail="" bc_warn="" resumed=0 rec_epoch=""
+job_resumed=0           # this run is a resume of the plan's job (its state file existed): the late test applies at the watch
 R_WATCH="" R_CTRL="" R_SLOT="" R_CONS="" R_BLIND=""
 typeset -ga VALUES watch_guests BR_AT BR_CTRL BR_SLOT
 DRY=0; [[ ${HOSTBIOS_DRYRUN:-} == 1 ]] && DRY=1
@@ -472,7 +477,9 @@ bc_after_boot() {
   rebooting=0
   if ! cycle_wait_xo; then
     stop_req=0; cycle_bring_back; g_down=0
-    bc_final_step failed guests_held=0; bc_ap_restore
+    # rc=3 marks "ended after the reboot with a failed check" (XO here, host-health below) in the cycle file itself, so a
+    # resume of the finished cycle backs out as this run does (final review item 5); an address or Arc miss carries no rc.
+    bc_final_step failed guests_held=0 rc=3; bc_ap_restore
     bc_code=xo bc_detail="$CYCLE_DETAIL; the guests were started from dom0${back_missing:+; not back: $back_missing}"
     return 3
   fi
@@ -486,7 +493,7 @@ bc_after_boot() {
   (( m & 1 )) && bc_warn+="addresses: not back with an address: $back_missing; "
   (( m & 2 )) && bc_warn+="arc: Azure Arc not Connected after ${T_ARC} s on $arc_bad; "
   if (( ! health_ok )); then
-    bc_final_step failed guests_held=0; bc_ap_restore
+    bc_final_step failed guests_held=0 rc=3; bc_ap_restore
     bc_code=health bc_detail="host-health.sh did not pass within ${T_HEALTH} s after the reboot (the guests were started)"
     return 3
   fi
@@ -508,10 +515,28 @@ bc_resume() {
   pk=$(state_peek $f); w=(${=pk})
   [[ $w[1] == ok && ${#w} == 5 && $w[2] == maintenance && $w[3] == reboot ]] || { bc_code=state bc_detail="the cycle's state file ($1) cannot be read or is not a reboot cycle: not continuing blind"; return 4; }
   if [[ $w[5] == 1 ]]; then
+    # Final review item 5: the finished cycle's recorded guests (run_uuids, vname) are this run's too, so the watch that may
+    # follow checks that they stay up (watch_guests). Loaded for the names only: everything a load would let this run act
+    # on (the file as CYCLE_STATE, the autopilot flag, guests down, rebooting) is cleared again, and no step is ever
+    # appended to a finished file (bc_final).
+    if cycle_state_load $f >/dev/null 2>&1; then
+      CYCLE_STATE="" ap_changed=0 down_uuids=() rebooting=0 g_down=0 bc_final=1
+    else
+      say "WARNING the $1 cycle's guests could not be read again: the watch cannot tell if they go down"
+    fi
     # Every return-0 path below means the host went down: a Stop from now on is a late one (review round 2, item 1).
     [[ $w[4] == done ]] && { cyc_phase=finishing; say "the $1 cycle had already finished"; return 0; }
     if [[ -n $(jq -c 'select(.guests_held? == true)' $f 2>/dev/null) ]]; then
       bc_code=dom0-timeout bc_detail="the $1 cycle had ended with the guests held down (the host did not come back)"; return 2
+    fi
+    # Ended after its reboot with XO or host-health failed (rc=3 on the final line, as bc_after_boot writes it): the same
+    # outcome as that run's (3: the experiment backs out, reason checks), never a watch on a host that failed its checks.
+    if [[ -n $(jq -c 'select(.step? == "failed" and .rc? == 3)' $f 2>/dev/null) ]]; then
+      cyc_phase=finishing
+      if has_step $f host_back; then bc_code=health bc_detail="the $1 cycle had ended with host-health failing after the reboot"
+      else bc_code=xo bc_detail="the $1 cycle had ended with the XO API not answering after the reboot"; fi
+      say "the $1 cycle had ended after the reboot with a failed check ($bc_code)"
+      return 3
     fi
     local b0 bn o
     b0=$(head -1 $f | jq -r '.boot0 // ""' 2>/dev/null)
@@ -804,6 +829,11 @@ exp_after_cycle() {
   (( stop_late || stop_req )) && backout stop "the owner's Stop after the experiment's reboot"
   step_line active "$value"
   watch_guests=($run_uuids)
+  # Final review item 4: a RESUMED job that reaches the watch from the experiment phase gets Ruling F's late test too (a full
+  # window plus a back-out cycle must end before 21:30); a fresh run was already gated by the broker's start rule.
+  if (( job_resumed )) && bios_too_late $(bios_now) $BUDGET_S $R_WATCH; then
+    backout late "a full watch plus a back-out cycle could no longer end before 21:30"
+  fi
   watch_run
 }
 
@@ -911,6 +941,7 @@ if [[ -e $JSF || -L $JSF ]]; then
     print -r -- "$fin_line"
     exit $fin_code
   fi
+  job_resumed=1
   bios_log RESUMED "the job was resumed in phase $phase (its earlier run is gone)"
   say "resuming the BIOS experiment of plan $plan_id in phase $phase"
   case $phase in

@@ -124,7 +124,7 @@ export function formatApprovals(j: any): string[] {
 	const line = (p: any) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`
 		+ `${typeof p.starts === "string" ? `  (starts ${p.starts})` : ""}${typeof p.held === "string" ? `  (${p.held})` : ""}`);
 	const lines = j.pending.length ? ["waiting for the owner:", ...j.pending.map(line)] : ["nothing waiting for the owner"];
-	// Running host plans (host_maintenance, host_guests_up, host_firmware) are kept out of `recent` by the agent, so list them
+	// Running host plans (host_maintenance, host_guests_up, host_firmware, host_bios) are kept out of `recent` by the agent, so list them
 	// here with their verb: `cli.ts stop PLAN` needs the id, and a power-off cycle can run for days.
 	const running: any[] = Array.isArray(j.running) ? j.running : [];
 	if (running.length) lines.push("running:", ...running.map((p) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.verb}  ${p.summary}`)));

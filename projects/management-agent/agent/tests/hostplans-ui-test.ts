@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 // site.ts refuses to load without these: documentation values only, set before the dynamic imports.
 for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" }))
 	process.env[k] ??= v;
-const { createUi } = await import("../src/ui.ts");
+const { createUi, heldWake } = await import("../src/ui.ts");
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -40,6 +40,27 @@ const send = async (method: string, path: string, viaBearer = false) => {
 
 const ID = "p-hm9test0001";
 const plan = (id: string, verb: string, status: string, age: number, extra: any = {}) => ({ id, verb, status, summary: `s ${id}`, created: new Date(Date.UTC(2026, 11, 11) - age * 60_000).toISOString(), expires: new Date(Date.UTC(2026, 11, 11)).toISOString(), ...extra });
+
+// 0. Final review item 9: approving a held plan from the console says why it is held, from the broker's hold_reason in fixed
+// words: a host_bios latest-start hold is not "quiet hours". Through the route (approve, then execute refused 423) and the helper.
+{
+	const HB = "p-hbheld00001";
+	const ask = async (reason: string) => {
+		replies = {
+			[`plans/${HB}/approve`]: { status: 200, body: { id: HB, key: "console-hb", verb: "host_bios", status: "approved", held_until: "2026-12-15T09:00:00.000Z", hold_reason: reason } },
+			[`plans/${HB}/execute`]: { status: 423, body: { error: `plan ${HB} is held` } },
+		};
+		return (await send("POST", `/api/approvals/${HB}/approve`)).json?.wake;
+	};
+	const late = await ask("latest start: two host cycles and the watch could end as late as 21:50, after 21:30; starts at 09:00");
+	const quiet = await ask("quiet hours (21:30-09:00): starts at 09:00");
+	check("approve of a held host_bios plan: a latest-start hold says 'would not end before 21:30', never 'quiet hours'",
+		late === "approved: held until 09:00 (it would not end before 21:30); the broker starts it then", String(late));
+	check("approve of a held plan: a quiet-hours hold still says 'quiet hours'", quiet === "approved: held until 09:00 (quiet hours); the broker starts it then", String(quiet));
+	check("heldWake: not held → starts when the lock is free; no hold_reason → quiet hours; the broker's free text is never passed on",
+		heldWake({}) === "approved: it starts as soon as the operation lock is free" && heldWake({ held_until: "x" }) === "approved: held until 09:00 (quiet hours); the broker starts it then"
+		&& !heldWake({ held_until: "x", hold_reason: "latest start <b>x</b>" }).includes("<b>"));
+}
 
 // 1. The stop route forwards to the broker with by "owner (console)"; 404 and 409 pass through; other failures are 502.
 {
