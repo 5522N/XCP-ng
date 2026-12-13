@@ -27,6 +27,8 @@ import { restoresFacts, restoresMcpView } from "./restores-view.ts";
 import { biosFacts, biosMcpView } from "./bios-view.ts";
 // Roadmap 3.2: the audit trail, read field by field (pure; imports nothing from broker/).
 import { auditFacts, auditMcpView } from "./audit-view.ts";
+// Roadmap 3.3: the incident memory, read field by field (pure; facts only for MCP: ids, authors, dates, lengths).
+import { memoryFacts, memoryMcpView } from "./memory-view.ts";
 
 type Deps = {
 	ask: (conv: string, text: string, waitS: number, requestId?: string) => Promise<any>;
@@ -46,6 +48,10 @@ type Deps = {
 	/** Roadmap 3.2 (audit trail): the broker's GET /v1/audit?verify=1. Optional so older wiring still works (the tool then says
 	 *  so). A READ: there is no audit-write, approve or Stop dependency anywhere in this module. */
 	audit?: () => Promise<any>;
+	/** Roadmap 3.3 (incident memory): the broker's GET /v1/memory. Optional so older wiring still works (the tool then says so).
+	 *  A READ: drafting, confirming and retracting are not here (the owner's Touch ID on the broker page; Claude Code's own
+	 *  entries go through scripts/memory-ctl.sh on the Mac). */
+	memory?: () => Promise<any>;
 	/** Phase 11: the broker's sandboxes view (GET /v1/sandboxes) and a sandbox plan for one owner (POST /v1/plans). */
 	sandboxes?: () => Promise<any>;
 	sandboxPlan?: (owner: string, verb: string, args: Record<string, unknown>) => Promise<any>;
@@ -94,6 +100,10 @@ const TOOLS = [
 	{ name: "agent_audit", description: "The broker's signed, hash-chained audit trail (roadmap 3.2): one record per plan that reached a final status. The chain's head (seq and the first 16 hex of its hash), the record count, whether the broker holds its audit key and appends now (and why not), the broker's verification of the whole chain (OK with counts by how each plan was approved: passkey, policy, none, refused, unproven, genesis, gap, late, and the LOG.md anchors checked; or the first seq that fails and why), and the last 20 records newest first: plan, verb, outcome, exit, how it was approved (passkey, policy with its rule, none, unproven, or refused: an approval the broker refused to run on), the first 8 hex of the content digest, the summary cut to 120 characters and the final line's length. Read only: the owner approves in the broker window (approve_at), and nothing can write to the trail.",
 		inputSchema: { type: "object", properties: {} } },
 	{ name: "agent_bios", description: "BIOS cooling experiments (roadmap 2.2, host_bios): the BIOS setting's active and pending values (ThermalConfig), the reviewed catalogue of values with its automatic back-out rule (controller and slot sensor limits, readings in a row, blind minutes, watch minutes), a running experiment's phase (host cycle, watch, back-out) with its watch start and last reading, and the last experiments: from and to value, outcome (kept, backed out with its reason code, failed), the broker's verdict in its own fixed words, controller and slot peaks of the watch and the fan change; plus the cycle budget and today's latest start. Facts only: no notes, no readings lists. Read only: an experiment is the owner's Touch ID, and only the owner can stop one.",
+		inputSchema: { type: "object", properties: {} } },
+	// Roadmap 3.3 (incident memory; memory-view.ts memoryMcpView): read only, facts only. Entry text (title, cause, fix,
+	// pattern, refs) as lengths; drafts as a count with the broker page where the owner confirms them.
+	{ name: "agent_memory", description: "The confirmed incident memory (roadmap 3.3): what the owner (Touch ID) or Claude Code recorded about earlier alerts, which triage reads and cites as \"matches memory m<id>\". Facts only: per current entry its id, kind (entry or supersede, with the entry it replaces), author (owner or claude-code), date, the match's fingerprints and duty, the plan ids, and the LENGTHS of its title, cause, fix, pattern and refs (never their text); plus how many drafts wait for the owner and the broker page where the owner confirms them. Read only: Claude Code writes entries with scripts/memory-ctl.sh on the Mac; drafts are confirmed only with the owner's Touch ID.",
 		inputSchema: { type: "object", properties: {} } },
 	// Incident reports (roadmap 2.3, Task 6; reports-view.ts reportsMcpView): read only. Guest-derived text and cause lines (ruling R) as lengths only.
 	{ name: "agent_reports", description: "Incident reports (one per episode of alerts, written by the agent itself): without an id, the list (newest first, open ones first: kind, status, scope, opened, closed, minutes, alert count, guests down, a one-sentence spoken summary, known pattern); with an id, one report: the facts built in code (plans with id, verb and status; autopilot, guard and hardware actions and iLO lines with their times and text LENGTHS only; temperature min and max; VM outages and guests down with minutes), the episode memory, the next step with its track record, and the cause: at most three model lines, labelled probably, fact-checked against the facts, given as their LENGTHS only (line_chars; a past episode's cause as cause_chars), with dropped lines counted and the reasons given. Alert texts and cause lines are given as lengths only: the owner reads them in the console or with cli.ts reports ID. Read only.",
@@ -258,6 +268,11 @@ export function createMcp(d: Deps) {
 				if (!d.audit) throw new RpcError(-32601, "the audit tool is not available here");
 				// auditFacts never throws: an answer of another shape becomes { error: UNAVAILABLE } (a fixed message).
 				return auditMcpView(auditFacts(await d.audit()));
+			}
+			case "agent_memory": {
+				if (!d.memory) throw new RpcError(-32601, "the memory tool is not available here");
+				// memoryFacts never throws: an answer of another shape becomes { error: UNAVAILABLE } (a fixed message).
+				return memoryMcpView(memoryFacts(await d.memory()));
 			}
 			case "agent_bios": {
 				if (!d.bios) throw new RpcError(-32601, "the BIOS tool is not available here");

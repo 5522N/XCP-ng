@@ -395,7 +395,15 @@ try {
 	check("e2e availability: with no VM and no --days, asks for every VM over 7 days", av0.code === 0 && av0.stderr.includes("/api/view/availability?days=7"), JSON.stringify(av0));
 	const rs = run(["restores"], { status: 200, body: JSON.stringify(rsJ) });
 	check("e2e restores: asks /api/view/restores and prints five lines with no control character", rs.code === 0 && rs.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/restores") && rs.stdout.trim().split("\n").length === 5 && controlsIn(rs.stdout.replace(/\n$/, "")) === 0, JSON.stringify(rs));
-	for (const bad of [["availability", "--days", "14"], ["availability", "a/b"], ["arc-gaps", "--from", "yesterday"], ["arc-gaps", "extra"], ["restores", "lab-a"]]) {
+	// Roadmap 3.3: `memory` lists one line per current entry (plus the drafts line) from /api/view/memory, read only.
+	const memJ = { entries: [{ id: "m3", kind: "entry", author: "owner", at: "2026-12-13T10:00:00Z", match: { duty: "logs", pattern: "x" }, title: "third\u001b[2J", cause: "c", fix: "f", plans: [], refs: [] },
+		{ id: "m1", kind: "entry", author: "claude-code", at: "2026-12-12T10:00:00Z", match: { fingerprints: ["0123456789abcdef"] }, title: "first", cause: "c", fix: "f", plans: [], refs: [] }], drafts_open: 1, error: false };
+	const ml = run(["memory", "list"], { status: 200, body: JSON.stringify(memJ) });
+	check("e2e memory list: asks /api/view/memory and prints one line per entry plus the drafts line, no control character",
+		ml.code === 0 && ml.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/memory") && ml.stdout.trim().split("\n").length === 3 && /^m3 /.test(ml.stdout) && controlsIn(ml.stdout.replace(/\n$/, "")) === 0, JSON.stringify(ml));
+	const ms = run(["memory", "show", "m1"], { status: 200, body: JSON.stringify(memJ) }), mn = run(["memory", "show", "m9"], { status: 200, body: JSON.stringify(memJ) });
+	check("e2e memory show: one entry in full (exit 0); an id that is not current exits 1", ms.code === 0 && /^m1 /.test(ms.stdout) && /fingerprints 0123456789abcdef/.test(ms.stdout) && mn.code === 1 && /no current entry m9/.test(mn.stderr), JSON.stringify([ms, mn]));
+	for (const bad of [["availability", "--days", "14"], ["availability", "a/b"], ["arc-gaps", "--from", "yesterday"], ["arc-gaps", "extra"], ["restores", "lab-a"], ["memory", "show"], ["memory", "show", "x1"], ["memory", "add"], ["memory", "list", "extra"]]) {
 		const x = run(bad);
 		check(`e2e: ${bad.join(" ")} is a usage error (exit 2, no request)`, x.code === 2 && /usage: cli\.ts/.test(x.stderr) && !x.stderr.includes("STUB fetch"), JSON.stringify(x));
 	}

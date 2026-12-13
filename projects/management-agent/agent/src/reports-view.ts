@@ -13,6 +13,9 @@
 //                     spoken: string (spokenLine), causeDropped: { count, reasons: string[] } (reports-wire.ts; absent when
 //                     none was dropped) }; an older `dropped` ({ line, why }[] or a count) is still read
 //   report.cause    string[]: checkCause's KEPT lines (at most three)
+//   report.insight.memoryCited  { id: "m<n>", how: "matches" | "contradicts" }[] (roadmap 3.3): the confirmed memory entries the
+//                   report's triage answer cited; served as `memoryCited` (ids and fixed words only, so MCP passes them too).
+//                   Not to be confused with `memory`, the episode memory of earlier reports (episodeMemory).
 // The dropped cause lines' TEXT is never served by any surface: only their count and the reasons (fixed words from
 // checkCause). report.dropped (alerts the engine did not keep, ITEMS_MAX) is a different count: `itemsDropped` here.
 //
@@ -22,6 +25,8 @@
 // cause line, current and past, as its length only (controller ruling R). The spoken line and the next-step line (fixed
 // words) are passed on. Every reply also goes through scrubJson in ui.ts and mcp.ts.
 import type { Report, ReportsState } from "./reports.ts";
+// Roadmap 3.3 (incident memory): the memory entries a report's triage answer cited, re-checked to ids and two fixed words.
+import { citationsOf } from "./memory-view.ts";
 
 // One mode type everywhere: Task 5's (a type-only import: nothing of the wiring loads here).
 import type { ReportsMode } from "./reports-wire.ts";
@@ -143,6 +148,7 @@ export function reportDetailView(snap: ReportsSnapshot, id: string) {
 		itemsDropped: Math.max(0, num(r.dropped) ?? 0),
 		facts: factsOf(r.facts),
 		memory: ins.memory, next: ins.next,
+		memoryCited: citationsOf(isObj(r.insight) ? r.insight.memoryCited : undefined),
 		cause: { lines: arr(r.cause).filter((l) => typeof l === "string").map((l) => str(l, 200)).slice(0, 3), dropped: ins.dropped, why: ins.why },
 	};
 }

@@ -6,11 +6,13 @@
 // All tools are `replay: "safe"`: they only read, so after a crash mid-call the Harness may run them again
 // (the phase 3 gate tests exactly that). State-changing tools are in writes.ts (phase 5, owner-approved).
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { int, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { scrubShapes } from "./scrub.ts";
 import { SITE } from "./site.ts";
 import { speedView } from "./speed.ts";
 import { biosFacts, biosMcpView } from "./bios-view.ts";
+// Roadmap 3.3 (incident memory): memory_search (a read tool, here) and memory_draft (a draft for the owner, createMemoryTools).
+import { draftBody, draftRefusal, MEMORY_SECTION, memoryFacts, memoryLine, memorySearchVerb } from "./memory-view.ts";
 import type { Scheduler } from "./scheduler.ts";
 import type { OwnerOf } from "./writes.ts";
 
@@ -401,6 +403,23 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 		// setting and a value from the catalogue given here.
 		read("bios_status", "BIOS cooling (roadmap 2.2): the BIOS setting's active and pending values (ThermalConfig), the reviewed catalogue of values host_bios may set with its automatic back-out rule, a running experiment's phase and watch start, and the last experiments (from and to value, outcome, the broker's verdict, controller and slot peaks, fan change), the cycle budget and today's latest start. Read-only.",
 			obj({}), () => "bios", undefined, (body) => biosMcpView(biosFacts(body))),
+		// Roadmap 3.3: search the confirmed incident memory (current entries only: the broker never serves drafts' text, and a
+		// superseded or retracted entry is not current). Read only. The reply labels the lines with the context section's own
+		// heading, so the model reads them as the owner's knowledge, cited as "matches memory m<id>".
+		defineTool({
+			name: "memory_search", replay: "safe",
+			description: "Search the confirmed incident memory: what the owner or Claude Code wrote down about earlier alerts (cause, fix, the plans that fixed it). text: words to look for in the title, cause or fix (case-insensitive); duty: a duty name (health, logs, hardware, trend:ctrl, ...); fingerprint: a ledger fingerprint (16 hex). Give at least one. Current entries only. Cite an entry that explains the alert as \"matches memory m<id>\".",
+			parameters: obj({ text: opt(str({ description: "words to look for (1-200 characters)" })), duty: opt(str({ description: "a duty name" })), fingerprint: opt(str({ description: "a ledger fingerprint: 16 lower-case hex characters" })) }),
+			execute: async (a: any, api: any) => {
+				const q = memorySearchVerb(a ?? {});
+				if ("error" in q) throw new Error(q.error);
+				const f = memoryFacts(await brokerGet(cfg, q.verb, api?.signal));
+				if (f.error) throw new Error("the broker's memory answer was malformed");
+				const lines = f.entries.slice(0, 20).map(memoryLine);
+				const text = [`${MEMORY_SECTION}: ${f.entries.length} current entr${f.entries.length === 1 ? "y" : "ies"} found${f.entries.length > 20 ? " (the first 20 shown)" : ""}`, ...(lines.length ? lines : ["none matching"])].join("\n");
+				return { output: [{ type: "text" as const, text: scrubShapes(text) }] };
+			},
+		} as any),
 		// Phase 9: the broker's VM inventory (collected every 6 h and after each monthly patch run; reading it never starts
 		// a collection). Without a name, a fleet summary (compactInventory); with one, that VM's full entry.
 		defineTool({
@@ -417,6 +436,45 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 		}),
 	];
 	return defineExtension({ name: "vmh000-read", tools });
+}
+
+/**
+ * Roadmap 3.3: memory_draft, the triage run's one write: a DRAFT memory entry for the owner to confirm (or dismiss) with Touch
+ * ID on the broker's own page. It is not a read tool, so it lives in its own extension (eval/run.ts offers createSkills' tools
+ * to replay as the read tools). Nothing else changes: a draft is never memory until the owner confirms it, never reaches
+ * triage before that, quiets nothing and changes no threshold.
+ * The source conversation is decided by code (`nameOf`, from the calling conversation's id), never by the model; only the
+ * per-incident triage conversations (and the old shared "triage" one) may draft: a draft from any other conversation would
+ * carry a false `by: "triage"`. Without `nameOf` (tests that build the tools alone) every draft is refused.
+ * replay "unsafe": a draft POST is not idempotent, so after a crash mid-call the harness does not send it again.
+ * Broker refusals become fixed short texts (memory-view.ts draftRefusal): 409 limits, 503 writes off.
+ */
+export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversationId: unknown) => Promise<string | undefined> } = {}) {
+	const reply = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: scrubShapes(t) }], ...(isError ? { isError: true } : {}) });
+	const tools = [
+		defineTool({
+			name: "memory_draft", replay: "unsafe",
+			description: "After an investigation that found a clear cause, file a DRAFT memory entry for the owner: the alert's signature, its cause and what fixed it. The owner confirms or dismisses it later with Touch ID; until then it is not memory and nothing changes. match: fingerprints (ledger fingerprints, 16 hex) and/or duty with pattern (a short wording of the alert; * allowed), optional subject (a VM name or host). title: one line, at most 100 characters. cause and fix: at most 1,000 characters each, facts from THIS investigation only. plans: plan ids that carried the fix out (optional). refs: up to 10 short references, each a LOG date-time (YYYY-MM-DD HH:MM), a commit hash, a plan id or an entry id (m<n>); no URLs. Only the automatic investigation can draft; at most one open draft per fingerprint.",
+			parameters: obj({
+				match: obj({ fingerprints: opt(arr(str({ description: "a ledger fingerprint: 16 lower-case hex characters" }))), duty: opt(str({ description: "a duty name" })), pattern: opt(str({ description: "a short wording of the alert (case-insensitive; * matches anything)" })), subject: opt(str({ description: "a VM name or host" })) }),
+				title: str({ description: "one line, at most 100 characters" }), cause: str({ description: "at most 1,000 characters" }), fix: str({ description: "at most 1,000 characters" }),
+				plans: opt(arr(str({ description: "a plan id such as p-abc123def4" }))), refs: opt(arr(str({ description: "a LOG date-time (YYYY-MM-DD HH:MM), a commit hash, a plan id or an entry id; no URL" }))),
+			}),
+			execute: async (a: any, api: any) => {
+				const conv = opts.nameOf ? await opts.nameOf(api?.conversationId) : undefined;
+				const b = draftBody(a ?? {}, conv);
+				if ("error" in b) return reply(`not drafted: ${b.error}`, true);
+				try {
+					const r: any = await brokerPost(cfg, "memory/drafts", b.body, api?.signal);
+					const id = typeof r?.id === "string" && /^d[1-9]\d{0,5}$/.test(r.id) ? r.id : typeof r?.id === "number" && Number.isSafeInteger(r.id) ? `d${r.id}` : "(no id given)";
+					return reply(`drafted ${id}: it waits for the owner on the broker's page and is not memory until confirmed; nothing else changed`);
+				} catch (e: any) {
+					return reply(draftRefusal(e?.status), true);
+				}
+			},
+		} as any),
+	];
+	return defineExtension({ name: "vmh000-memory", tools });
 }
 
 /** The agent's standing instructions (the condensed xcp-ng skill), sent as conversation instructions. */

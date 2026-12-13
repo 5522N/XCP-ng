@@ -1,0 +1,89 @@
+// memory.js: the MEMORY tab (key M; roadmap 3.3, incident memory): what the owner (Touch ID on the broker's page) or Claude Code
+// (scripts/memory-ctl.sh on the Mac) recorded about earlier alerts: the signature, the cause, the fix and the plans that carried
+// it out. Triage reads the entries that match each alert (the CONFIRMED MEMORY section of its context) and cites one as
+// "matches memory m<id>" or "contradicts memory m<id>"; an incident report shows those citations as links to this tab.
+//
+// Rules this file keeps:
+//   * The data is the agent's /api/view/memory (ui.ts consoleMemory: memory-view.ts facts, read field by field, every text
+//     flattened and cut to the broker's limits; current entries only, newest first; the open drafts as a COUNT: their text
+//     never reaches the agent). Every value reaches the page as TEXT (h()'s `text`, i.e. textContent); nothing goes through
+//     innerHTML.
+//   * Read only. Nothing here writes, confirms, dismisses or retracts: the only link leaves for the broker's own page
+//     (http://localhost:8471/approve/memory), where the owner reads, edits and confirms drafts with Touch ID.
+//   * Served without sign-in like every root .js: no site values and no secrets here (placeholders only in web-dev/).
+//   * No inline style attributes (CSP): every colour comes from app.css classes on the console's own tokens.
+
+import { $, h, view, fmtDate, hooks } from "./core.js";
+
+/** The broker page where drafts are confirmed (memory-view.ts MEMORY_APPROVE; a fixed address, never built from data). */
+export const MEMORY_APPROVE = "http://localhost:8471/approve/memory";
+const ID_RE = /^m[1-9]\d{0,5}$/;
+/** The entry an incident report's citation asked to see (openMemory), highlighted and scrolled to once drawn. */
+const mstate = { focus: null };
+
+/** Open the Memory tab on one entry (an incident report's "memory cited" link). An id of another shape opens the tab only. */
+export function openMemory(id) {
+	mstate.focus = typeof id === "string" && ID_RE.test(id) ? id : null;
+	if (hooks.currentTab() === "memory") return renderMemory();
+	hooks.showTab("memory");
+}
+hooks.openMemory = openMemory;
+
+const authorWords = (a) => (a === "owner" ? "owner · Touch ID" : a === "claude-code" ? "Claude Code" : "unknown");
+/** One label/value row of an entry (the value as text). */
+const row = (k, v) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v }));
+function matchWords(m) {
+	if (!m || typeof m !== "object") return "none";
+	const parts = [Array.isArray(m.fingerprints) && m.fingerprints.length ? `fingerprints ${m.fingerprints.join(", ")}` : "", m.duty ? `duty ${m.duty}` : "",
+		m.pattern ? `pattern "${m.pattern}"` : "", m.subject ? `subject ${m.subject}` : ""].filter(Boolean);
+	return parts.join(" · ") || "none";
+}
+
+/** One entry as a card: head (id, author, date, title; a supersede names the entry it replaces), then cause, fix, plans,
+ *  references and the match it is chosen by. */
+function entryCard(e) {
+	const id = String(e?.id ?? "");
+	return h("article", { class: `mem-entry${mstate.focus === id ? " is-focus" : ""}`, id: ID_RE.test(id) ? `mem-${id}` : null, "data-id": id },
+		h("div", { class: "mem-head" },
+			h("span", { class: "mono mem-id", text: id }),
+			h("span", { class: `tag muted mem-author${e?.author === "owner" ? " mem-owner" : ""}`, text: authorWords(e?.author) }),
+			h("span", { class: "mono mem-date", text: e?.date ? fmtDate(`${e.date}T00:00`).slice(0, 10) : "date unknown" }),
+			e?.kind === "supersede" && e?.target ? h("span", { class: "tag muted mem-replaces", text: `replaces ${e.target}` }) : null),
+		h("div", { class: "mem-title", text: e?.title || "untitled" }),
+		h("dl", { class: "mem-meta" },
+			row("cause", e?.cause || "not given"),
+			row("fix", e?.fix || "not given"),
+			row("plans", Array.isArray(e?.plans) && e.plans.length ? e.plans.join(", ") : "none"),
+			row("refs", Array.isArray(e?.refs) && e.refs.length ? e.refs.join("; ") : "none"),
+			row("match", matchWords(e?.match))));
+}
+
+/** The whole tab. `m`: the console's view (or null when the read failed with 404: an older agent). */
+export function memoryBlock(m) {
+	const label = h("div", { class: "section-label", text: "incident memory" });
+	if (!m || typeof m !== "object") return h("div", { id: "memory" }, label, h("div", { class: "hint", text: "The memory view is not available from the agent yet." }));
+	if (m.error === true) return h("div", { id: "memory" }, label, h("div", { class: "hint err", text: "The incident memory is not available now: the broker could not give it." }));
+	const rows = Array.isArray(m.entries) ? m.entries : [];
+	const drafts = typeof m.drafts_open === "number" ? m.drafts_open : null;
+	const meta = h("div", { class: "rp-meta mem-sum" },
+		h("span", { class: "label muted", text: "entries" }), h("span", { id: "mem-count", class: "mono num", text: String(rows.length) }),
+		h("span", { class: "label muted", text: "drafts" }), h("span", {},
+			h("span", { id: "mem-drafts", class: `mono num${drafts ? " mem-waiting" : ""}`, text: drafts === null ? "unknown" : String(drafts) }),
+			h("span", { class: "hint", text: drafts ? " waiting for your Touch ID" : " none waiting" })),
+		h("span", { class: "label muted", text: "confirm at" }),
+		h("span", {}, h("a", { id: "mem-approve", class: "mono", href: MEMORY_APPROVE, target: "_blank", rel: "noopener noreferrer", text: "localhost:8471/approve/memory" })));
+	const list = rows.length ? h("div", { id: "mem-list", class: "mem-list" }, rows.map(entryCard))
+		: h("div", { class: "hint", text: "No confirmed entries yet. Claude Code adds entries from the Mac; triage's drafts become entries once you confirm them." });
+	return h("div", { id: "memory" }, label, meta,
+		h("div", { class: "section-label", text: `current entries · newest first · ${rows.length}` }), list,
+		h("div", { class: "hint", text: "Read only. Triage cites an entry as 'matches memory m<id>'; memory never closes, quiets or acknowledges an alert. Superseded and retracted entries are not listed here (the broker serves current entries only)." }));
+}
+
+export async function renderMemory() {
+	let m = null;
+	try { m = await view("memory"); } catch (e) { m = e?.status === 404 ? null : { error: true }; }
+	const body = $("#tab-memory");
+	body.replaceChildren(memoryBlock(m));
+	// A citation link asked for one entry: bring it into view once (later repaints leave the scroll alone).
+	if (mstate.focus) { const el = body.querySelector(`#mem-${mstate.focus}`); el?.scrollIntoView({ block: "start" }); el?.setAttribute("tabindex", "-1"); el?.focus({ preventScroll: true }); mstate.focus = null; }
+}

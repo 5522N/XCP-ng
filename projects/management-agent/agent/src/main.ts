@@ -36,7 +36,9 @@ import { createModels, createProvider, type Model } from "@earendil-works/pi-ai"
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createSkills, INSTRUCTIONS } from "./skills.ts";
+import { createMemoryTools, createSkills, INSTRUCTIONS } from "./skills.ts";
+// Roadmap 3.3 (incident memory): the citations of a report's triage answer (pure module).
+import { citations, type Citation } from "./memory-view.ts";
 import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
 import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, triageContext, unavailableContext } from "./triage-context.ts";
 import { checkOpen, LATE_LINE, laneField, mergeOnDisk, nextBatch, parseOpen, stampOpen, type Lane, type OpenRecord, type TriageCursor } from "./triage-open.ts";
@@ -231,6 +233,9 @@ registry.install(Duties.extension);
 log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (asked after ${MODEL_ID}, never deciding; record ${SHADOW_FILE})` : "log sweep: no shadow judge");
 // Phase 7: sandbox_list and sandbox_exec (pi-env over SSH through agent-gw; sandbox.ts).
 registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m), ownerOfConversation));
+// Roadmap 3.3: memory_draft (a DRAFT entry for the owner's Touch ID on the broker's page; skills.ts createMemoryTools). The
+// source conversation is the CALLING conversation's own name, looked up by code (nameOfConversation), never the model's word.
+registry.install(createMemoryTools({ url: BROKER_URL, token: BROKER_TOKEN }, { nameOf: nameOfConversation }));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
 // Wave 1.3 (task 3b): a per-incident triage conversation ("incident-*") gets at most 8 turns. It starts with the context
 // block (lock, plans, LOG, hardware, previous verdict), so it needs fewer reads than the old shared "triage" conversation.
@@ -302,6 +307,15 @@ async function ownerOfConversation(id: unknown): Promise<string | undefined> {
 	// did before them: same view in vm_list/vm_get/sandbox_list, and a long incident name is not refused for its length.
 	if (name?.startsWith(INCIDENT_PREFIX)) return "triage";
 	return name && /^[a-z][a-z0-9-]{0,30}$/.test(name) ? name : undefined;
+}
+/** Roadmap 3.3: the stored name of a conversation by its id ("ops" for the root), for memory_draft's source; undefined for
+ *  an id that is not a stored conversation. Same lookups as ownerOfConversation (own properties only). */
+async function nameOfConversation(id: unknown): Promise<string | undefined> {
+	const n = Number(id);
+	if (!Number.isSafeInteger(n) || n < 1) return undefined;
+	if (n === Number(root.id)) return "ops";
+	const map = await namesMap();
+	return Object.keys(map).find((k) => Object.hasOwn(map, k) && Number(map[k]) === n);
 }
 // ---- archiving conversations (archive.ts; owner's request 2026-12-04) ----------------------------------------------
 // An archived conversation is only hidden from the console's list: its name, id and transcript stay. The map lives in
@@ -572,6 +586,8 @@ const mcp = createMcp({
 	bios: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "bios"),
 	// Roadmap 3.2: agent_audit (audit-view.ts maps the answer field by field; the broker verifies the whole chain).
 	audit: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "audit?verify=1"),
+	// Roadmap 3.3: agent_memory (memory-view.ts memoryMcpView: ids, authors, dates and lengths, never the text).
+	memory: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "memory"),
 	// Phase 11: sandbox tools for harnesses (mcp.ts sandboxView keeps guest text out). A policy-approved plan is executed at
 	// once, as the agent's own tools do; a held operation lock (423) leaves it approved for the harness to retry.
 	sandboxes: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "sandboxes"),
@@ -780,7 +796,9 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	// section reads "unavailable" (R7) rather than triage being skipped. scrubShapes as every read tool's output is.
 	// timeoutMs (M7): a hung broker read becomes "unavailable" after 15 s instead of holding the tick for 4 minutes.
 	let ctx: string;
-	try { ctx = await triageContext({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, alerts, prev); }
+	// Roadmap 3.3: the context also gets each item's ledger fingerprint and scope (the CONFIRMED MEMORY section's match).
+	const ctxAlerts = batch.map((i) => ({ at: String(i.at), duty: String(i.duty), text: String(i.text), ...(typeof i.fp === "string" ? { fp: i.fp } : {}), ...(typeof i.scope === "string" ? { scope: i.scope } : {}) }));
+	try { ctx = await triageContext({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, ctxAlerts, prev); }
 	catch (e: any) { log(`triage: context block failed, submitting with every section unavailable: ${String(e?.message ?? e).slice(0, 160)}`); ctx = unavailableContext(); }
 	const prompt = triagePrompt(alerts, waiting, scrubShapes(ctx));
 	const conv: any = await conversationByName(name, true);
@@ -991,6 +1009,8 @@ let reportsSide: Side | undefined;
  *  answer that arrives is handed over within one tick; a submission still open at a restart finds its report again
  *  through reportsSide.subs (persisted), so its answer is not lost. */
 const reportAnswers = new Map<string, string[] | null>();
+/** Roadmap 3.3: the memory citations of each report's triage answer (reports-wire.ts applies them with the answer). */
+const reportCited = new Map<string, Citation[]>();
 /** The askTriage promises still waiting, by report id (in memory; after a restart the answer goes to reportAnswers). */
 const reportWaiters = new Map<string, (lines: string[] | null) => void>();
 /** Failed submissions of the first ask in a row (in memory): after REPORT_ASK_FAILS_MAX the ask is dropped (cause none),
@@ -1033,7 +1053,7 @@ async function reportsStep(f: any, inc: IncidentsState, plans?: unknown): Promis
 		vms: async () => vmNamesFrom(await brokerGet(cfg, "vms")),
 		// Failed plans finished after reports started, at most a day back (older ones are not news; the key dedup covers repeats).
 		since: Math.max(reportsSide.since, now - 24 * 3600_000),
-		askTriage: askReportTriage, answers: reportAnswers,
+		askTriage: askReportTriage, answers: reportAnswers, cited: reportCited,
 		// Ruling D: an ordinary info-level notice (the broker shows it on the Mac and never pushes it); never "incident…".
 		notifyMac: (title) => { brokerPost(cfg, "notify", notifyBody("self", "info", title, MAC_CLOSE_TEXT)).catch(() => undefined); },
 		log, save: (s) => saveReports(REPORTS_STATE, s), dropped,
@@ -1102,6 +1122,9 @@ async function reportTriageSubmit(st: TriageState, reports: readonly Report[]): 
  *  reports step, which keeps only the lines checkCause accepts. A run that did not finish gives no cause. */
 function reportAnswer(reportId: string, subId: unknown, r: any) {
 	const lines = r?.status === "done" && r?.answer ? causeLines(printableLines(scrubAll(String(r.answer)))) : null;
+	// Roadmap 3.3: the citations are read from the WHOLE cleaned answer (the model may cite in EVIDENCE or CAUSE); only ids and
+	// the two fixed words are kept.
+	if (r?.status === "done" && r?.answer) reportCited.set(reportId, citations(printableLines(scrubAll(String(r.answer)))));
 	reportAnswers.set(reportId, lines);
 	settleAsk(reportId, lines);
 	if (reportsSide) { const { [String(subId)]: _gone, ...subs } = reportsSide.subs; reportsSide = { ...reportsSide, subs }; saveSideLogged(); }

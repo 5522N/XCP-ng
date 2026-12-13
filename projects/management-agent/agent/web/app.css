@@ -674,3 +674,23 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .au-verify-text { color: var(--ink-2); }
 #audit > .au-note { margin-bottom: var(--sp-3); }
 .au-table .mono, .au-meta .mono { font-family: var(--font-mono); }
+
+/* Roadmap 3.3: the Memory tab (memory.js) and the incident report's memory citations (panels.js). One card per current entry
+   (hairline, no shadow), the head in mono with the id first; the entry an incident report's citation opened is marked with
+   the ink border (not the accent: the accent stays for the one accent button and the selection). Tokens only: no new colours. */
+.mem-list { display: grid; gap: var(--sp-3); }
+.mem-entry { border: var(--rule); border-radius: var(--r-sm); padding: var(--sp-3); background: var(--surface); scroll-margin-top: var(--sp-4); }
+.mem-entry.is-focus { border-color: var(--ink); }
+.mem-entry:focus { outline: none; }
+.mem-head { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: baseline; font-family: var(--font-mono); font-size: var(--mono-sm-size); }
+.mem-id { color: var(--ink); }
+.mem-date { color: var(--ink-2); font-variant-numeric: tabular-nums lining-nums; }
+.mem-title { margin: var(--sp-2) 0; max-width: 68ch; color: var(--ink); }
+.mem-meta { display: grid; grid-template-columns: auto 1fr; gap: var(--sp-1) var(--sp-4); margin: 0; font-size: var(--body-sm-size); }
+.mem-meta .meta-row { display: contents; }
+.mem-meta dt { font-family: var(--font-mono); font-size: var(--label-size); letter-spacing: var(--label-tr); text-transform: uppercase; color: var(--muted); }
+.mem-meta dd { margin: 0; max-width: 68ch; color: var(--ink-2); overflow-wrap: anywhere; }
+.mem-sum a { color: var(--accent-text, var(--ink)); text-underline-offset: 3px; }
+.mem-waiting { color: var(--warning-text); }
+.rep-cited { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); }
+.rep-cited .mem-cite { height: 24px; padding: 0 var(--sp-2); font-family: var(--font-mono); }

@@ -640,6 +640,41 @@ await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); aw
 check("audit: an older agent without the view: one hint", /not available from the agent yet/.test(await ev(`document.querySelector("#audit .hint")?.textContent ?? ""`)));
 await ev(`(window.__mock.auditVariant.v = "ok", document.querySelector('.tabs [data-tab="fleet"]').click(), true)`); await wait(600);
 
+// ---- Roadmap 3.3 (Task 4): the MEMORY tab (web/memory.js, key M) from the fixture (fixtures.js mockMemory): the confirmed
+// entries newest first (id, author, date, title, cause, fix, plans, refs, match), the drafts' count with the broker page
+// (new tab, no opener, no referrer); everything as text (m2's cause carries a planted <b>); read only (the one link leaves).
+// Checked in BOTH themes from a fresh navigation each. Variants: empty, error, missing. Then the incident report's citations.
+for (const theme of ["dark", "light"]) {
+	await go(`file://${MOCK}#theme=${theme}&tab=fleet`, 2200);
+	await ev(`(window.__mock.memoryVariant.v = "ok", document.activeElement?.blur(), true)`);
+	await key("m"); await wait(1200);
+	check(`memory (${theme}): key M opens the Memory tab with three entries newest first, the drafts' count and where to confirm them`,
+		(await ev(`document.body.dataset.tab`)) === "memory" && (await ev(`[...document.querySelectorAll("#memory .mem-entry")].map((e) => e.dataset.id).join()`)) === "m4,m3,m2"
+		&& (await ev(`document.querySelector("#mem-count").textContent`)) === "3" && (await ev(`document.querySelector("#mem-drafts").textContent`)) === "2"
+		&& (await ev(`(() => { const a = document.querySelector("#mem-approve"); return a.href === "http://localhost:8471/approve/memory" && a.target === "_blank" && a.rel === "noopener noreferrer"; })()`)) === true,
+		await ev(`document.querySelector("#memory")?.textContent.slice(0, 240) ?? "no #memory"`));
+	check(`memory (${theme}): an entry shows author, date, title, cause, fix, plans, refs and match; a supersede names the entry it replaces`,
+		/^m4/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] .mem-head').textContent`)) && /owner · Touch ID/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"]').textContent`))
+		&& /replaces m1/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] .mem-head').textContent`)) && /Claude Code/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m3"]').textContent`))
+		&& (await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m4"] dt')].map((e) => e.textContent).join()`)) === "cause,fix,plans,refs,match"
+		&& /fingerprints 0123456789abcdef · duty hardware · pattern "controller \* C" · subject host/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"]').textContent`)));
+	check(`memory (${theme}): everything is text (a <b> in a cause stays text), and the tab has no button or form (read only)`,
+		(await ev(`document.querySelectorAll("#memory b, #memory script, #memory img, #memory button, #memory form, #memory input").length`)) === 0 && /<b>not markup<\/b>/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m2"]').textContent`)));
+	// Contrast, shadows, weights, mono labels and tabular figures of this tab are audited with the other views (STYLE_VIEWS).
+}
+await ev(`(window.__mock.memoryVariant.v = "empty", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="memory"]').click(), true`); await wait(1000);
+check("memory: no entries: says so, drafts 0, the broker link still there", (await ev(`document.querySelectorAll("#memory .mem-entry").length`)) === 0 && /No confirmed entries yet/.test(await ev(`document.querySelector("#memory").textContent`)) && (await ev(`document.querySelector("#mem-drafts").textContent`)) === "0" && (await ev(`!!document.querySelector("#mem-approve")`)) === true);
+await ev(`(window.__mock.memoryVariant.v = "error", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="memory"]').click(), true`); await wait(1000);
+check("memory: the broker with no memory to give: one error hint, no entries", /could not give it/.test(await ev(`document.querySelector("#memory .hint.err")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#memory .mem-entry").length`)) === 0);
+await ev(`(window.__mock.memoryVariant.v = "missing", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="memory"]').click(), true`); await wait(1000);
+check("memory: an older agent without the view: one hint", /not available from the agent yet/.test(await ev(`document.querySelector("#memory .hint")?.textContent ?? ""`)));
+await ev(`(window.__mock.memoryVariant.v = "ok", document.querySelector('.tabs [data-tab="fleet"]').click(), true)`); await wait(600);
+check("memory: key N still opens the network tab (M is the Memory tab's since roadmap 3.3)", await (async () => { await ev(`(document.activeElement?.blur(), true)`); await key("n"); await wait(800); return (await ev(`document.body.dataset.tab`)) === "network"; })());
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(600);
+
 // ---- Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline.
 // Fixtures (web-dev/fixtures.js MOCK_REPORTS): A closed on lab-a and lab-b with every kind of mark and a next-step verb;
 // B open on the host with no facts yet; C a closed known pattern with no verb. Guest text carries markup on purpose.
@@ -679,6 +714,13 @@ check("report view: dropped cause lines are counted with their reason, never sho
 check("report view: alert texts and fact lines with markup stay text (no element, no script ran)",
 	(await ev(`document.querySelectorAll("#report-view img, #report-view b").length`)) === 0 && (await ev(`window.__xss === undefined`)) === true && (await ev(`document.querySelector("#report-view").textContent.includes("<img")`)) === true);
 check("report view: the spoken line and the memory are shown", /^VM incident closed after 22 minutes/.test(await ev(`document.querySelector("#report-spoken")?.textContent ?? ""`)) && /seen before 2 times/.test(await ev(`document.querySelector("#report-memory")?.textContent ?? ""`)));
+// Roadmap 3.3: the confirmed memory entries the report's triage answer cited, as buttons that open the Memory tab on that entry.
+check("report view: the memory citations are listed (how and id) under the memory section",
+	(await ev(`[...document.querySelectorAll("#report-cited .mem-cite")].map((b) => b.textContent).join("|")`)) === "matches m4|contradicts m2");
+await ev(`document.querySelector('#report-cited .mem-cite[data-id="m2"]').click(), true`); await wait(1200);
+check("report view: a citation opens the Memory tab on that entry (marked)", (await ev(`document.body.dataset.tab`)) === "memory" && (await ev(`document.querySelector("#memory .mem-entry.is-focus")?.dataset.id ?? ""`)) === "m2");
+// Back to the Watch tab: the report stays open there (reportState.open), so the next checks continue on it.
+await ev(`document.querySelector('.tabs [data-tab="watch"]').click(), true`); await wait(1200);
 const prompt0 = await ev(`document.querySelector("#prompt").value`), sent0 = await ev(`document.querySelectorAll("#transcript .msg").length`);
 await ev(`document.querySelector("#report-propose").click(), true`); await wait(300);
 check("report view: 'propose' pre-fills the composer with the verb and the report id, and sends nothing",
@@ -705,7 +747,7 @@ for (const theme of ["dark", "light"]) {
 		await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
 }
 // Roadmap 3.2: the Audit tab (key A) comes after the digest.
-check("digest: the D key's tab button is there, after watch (then audit)", (await ev(`[...document.querySelectorAll(".tabs .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`)) === "fleet,network,3d,host,backups,log,watch,digest,audit");
+check("digest: the D key's tab button is there, after watch (then audit and memory)", (await ev(`[...document.querySelectorAll(".tabs .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`)) === "fleet,network,3d,host,backups,log,watch,digest,audit,memory");
 check("digest: five headline tiles; a count the agent could not read is 'unknown', never 0",
 	(await ev(`[...document.querySelectorAll("#dg-tiles .stat .label")].map((l) => l.textContent).join()`)) === "incidents opened,incidents closed,serious,approvals waiting,due soon"
 	&& (await ev(`[...document.querySelectorAll("#dg-tiles .stat .value")].map((v) => v.textContent).join()`)) === "2,1,unknown,1,2");
@@ -850,7 +892,7 @@ const STYLE_AUDIT = String.raw`(() => {
 	};
 	return true;
 })()`;
-const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"], ["audit", "tab=audit"]];
+const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"], ["audit", "tab=audit"], ["memory", "tab=memory"]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 const colouredSeen = { dark: {}, light: {} };
@@ -890,6 +932,12 @@ if (process.env.UI_SHOT_DIR) {
 			const r = await send("Page.captureScreenshot", { format: "png", clip: { x: bx.x, y: bx.y, width: bx.w, height: bx.h, scale: 1 } });
 			writeFileSync(join(process.env.UI_SHOT_DIR, `bios-${name}-${theme}.png`), Buffer.from(r.result.data, "base64"));
 		}
+	}
+	// Roadmap 3.3 (Task 4): the Memory tab (panel in focus mode) and a report's memory citations, both themes.
+	for (const theme of ["dark", "light"]) {
+		await go(`file://${MOCK}#theme=${theme}&tab=memory&focus=1`, 2600);
+		const r = await send("Page.captureScreenshot", { format: "png" });
+		writeFileSync(join(process.env.UI_SHOT_DIR, `memory-${theme}.png`), Buffer.from(r.result.data, "base64"));
 	}
 	// Roadmap 3.2 (Task 4): the Audit tab (panel in focus mode) and the approval card with its broker-window link, both themes.
 	for (const theme of ["dark", "light"]) {
@@ -1001,6 +1049,11 @@ await key("a"); await wait(1200);
 check("served: the Audit tab draws under the CSP (head, the broker's check, eight records)",
 	(await ev(`document.querySelector("#au-head")?.textContent`)) === "seq 41 · 9c9c9c9c9c9c9c9c" && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) === 8 && (await ev(`!!document.querySelector("#au-verify")`)) === true,
 	await ev(`document.querySelector("#tab-audit")?.textContent.slice(0, 200) ?? "no tab"`));
+// Roadmap 3.3: the Memory tab on the real modules under the CSP (key M; the served mock answers the same fixture).
+await key("m"); await wait(1200);
+check("served: the Memory tab draws under the CSP (three entries, the drafts' count, the broker link)",
+	(await ev(`document.querySelectorAll("#memory .mem-entry").length`)) === 3 && (await ev(`document.querySelector("#mem-drafts")?.textContent`)) === "2" && (await ev(`document.querySelector("#mem-approve")?.getAttribute("href")`)) === "http://localhost:8471/approve/memory",
+	await ev(`document.querySelector("#tab-memory")?.textContent.slice(0, 200) ?? "no tab"`));
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");

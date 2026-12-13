@@ -24,6 +24,9 @@
 //                                          hash, prev and broker signature, every owner passkey approval against the passkey store,
 //                                          and every anchor in LOG.md; prints OK with the head and counts, or the first failing seq
 //                                          and why; exit 0 only when it verifies (reads no Keychain item and asks no server)
+//        node cli.ts memory [list|show ID|drafts]   the confirmed incident memory (roadmap 3.3): one line per current entry
+//                                          (id, author, date, title), one entry in full (title, cause, fix, plans, refs,
+//                                          match), or how many drafts wait for the owner's Touch ID on the broker page (read only)
 //        node cli.ts stop PLAN_ID          the owner's Stop of a running host_maintenance cycle or host_bios experiment (no Touch
 //                                          ID: it only stops; a BIOS experiment in its watch backs out, in its back-out refuses)
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in the
@@ -61,6 +64,8 @@ import { localTime, restoresFacts, UNAVAILABLE } from "./src/restores-view.ts";
 // Roadmap 2.2: the field-by-field reading of /v1/bios shared with the agent (pure module; no side effects).
 import { biosFacts, outcomeWords, PHASE_WORDS, UNAVAILABLE as BIOS_UNAVAILABLE } from "./src/bios-view.ts";
 // Roadmap 3.2: the audit trail's view shared with the agent (pure module; imports nothing from broker/).
+// Roadmap 3.3: the incident memory's view shared with the agent (pure module; no side effects).
+import { MEMORY_APPROVE, MEMORY_ID_RE, memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE, type MemoryEntryView } from "./src/memory-view.ts";
 import { approvalFailureWords, auditFacts, BROKER_APPROVE, howText, INTACT_WORDS, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -297,6 +302,9 @@ export function formatReport(d: any): string[] {
 	if (c.dropped > 0) add(`  ${c.dropped} cause line${c.dropped === 1 ? "" : "s"} dropped${Array.isArray(c.why) && c.why.length ? `: ${c.why.join("; ")}` : ""}`);
 	const m = d?.memory;
 	if (m) add(`memory: ${m.seen ? `seen before ${m.seen} time${m.seen === 1 ? "" : "s"}` : "not seen before"}${m.last ? `, last ${repTime(m.last.at)} (${m.last.minutes ?? "?"} min, resolved by ${m.last.resolvedBy ?? "?"})${m.last.cause ? `, cause then (probably): ${m.last.cause}` : ""}` : ""}${m.knownPattern ? ", known pattern" : ""}`);
+	// Roadmap 3.3: the confirmed memory entries the triage answer cited (ids and fixed words; read them with cli.ts memory show ID).
+	const mc = Array.isArray(d?.memoryCited) ? d.memoryCited.filter((c: any) => typeof c?.id === "string" && MEMORY_ID_RE.test(c.id) && (c.how === "matches" || c.how === "contradicts")) : [];
+	if (mc.length) add(`memory cited: ${mc.map((c: any) => `${c.how} ${c.id}`).join(", ")} (cli.ts memory show ID)`);
 	if (d?.next?.line) add(`next step: ${d.next.line}${d.next.verb ? ` [${d.next.verb}: the agent can propose it; the owner approves with Touch ID]` : ""}`);
 	return L;
 }
@@ -567,6 +575,38 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 	return { code: 0, lines: lines.map(oneLine) };
 }
 
+/** `memory` (roadmap 3.3): the console's /api/view/memory (ui.ts consoleMemory) read again by memory-view.ts, so only checked
+ *  fields are printed. Every line through oneLine() (an entry's text is the owner's or Claude Code's, flattened already; the
+ *  escape is the terminal's safety net). Exported for tests. */
+function memoryOf(j: any) { return j?.error === true || !Array.isArray(j?.entries) ? memoryFacts(null) : memoryFacts({ current: j.entries, drafts_open: j.drafts_open }); }
+const memoryHead = (e: MemoryEntryView) => `${e.id}  ${e.author.padEnd(11)} ${e.date ?? "date?    "}  ${e.title || "untitled"}${e.kind === "supersede" && e.target ? ` (replaces ${e.target})` : ""}`;
+/** `memory` / `memory list`: one line per current entry, newest first, then the open drafts' count. */
+export function formatMemoryList(j: any): string[] {
+	const f = memoryOf(j);
+	if (f.error) return [`memory: ${MEMORY_UNAVAILABLE}`];
+	const lines = f.entries.length ? f.entries.map(memoryHead) : ["memory: no current entries"];
+	lines.push(`drafts waiting for the owner: ${f.drafts_open ?? "unknown"}${f.drafts_open ? ` (confirm or dismiss at ${MEMORY_APPROVE})` : ""}`);
+	return lines.map(oneLine);
+}
+/** `memory show ID`: one current entry in full; a missing id says so (it may be superseded or retracted). */
+export function formatMemoryShow(j: any, id: string): { code: number; lines: string[] } {
+	const f = memoryOf(j);
+	if (f.error) return { code: 1, lines: [`memory: ${MEMORY_UNAVAILABLE}`] };
+	const e = f.entries.find((x) => x.id === id);
+	if (!e) return { code: 1, lines: [oneLine(`memory: no current entry ${id} (it may have been superseded or retracted)`)] };
+	const m = e.match;
+	return { code: 0, lines: [memoryHead(e), `  cause: ${e.cause || "not given"}`, `  fix: ${e.fix || "not given"}`, `  plans: ${e.plans.join(", ") || "none"}`,
+		`  refs: ${e.refs.join("; ") || "none"}`,
+		`  match: ${[m.fingerprints.length ? `fingerprints ${m.fingerprints.join(", ")}` : "", m.duty ? `duty ${m.duty}` : "", m.pattern ? `pattern "${m.pattern}"` : "", m.subject ? `subject ${m.subject}` : ""].filter(Boolean).join("; ") || "none"}`,
+		`  written: ${e.at ?? "unknown"} by ${e.author === "owner" ? "the owner (Touch ID)" : "Claude Code"}`].map(oneLine) };
+}
+/** `memory drafts`: the count only (the agent never sees a draft's text) and where the owner confirms them. */
+export function formatMemoryDrafts(j: any): string[] {
+	const f = memoryOf(j);
+	if (f.error) return [`memory: ${MEMORY_UNAVAILABLE}`];
+	return [oneLine(`drafts waiting for the owner: ${f.drafts_open ?? "unknown"}; read, edit, confirm (Touch ID) or dismiss them at ${MEMORY_APPROVE}`)];
+}
+
 const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr !== undefined) err(f.stderr); };
 /** `ui`: the AppleScript that opens `href` in the default browser, for osascript to read on its STANDARD INPUT.
  *  F30: the console URL carries the one-time login code, so it must stay off every command line: any local
@@ -663,6 +703,15 @@ async function main(args: string[]) {
 			return;
 		}
 		for (const line of formatAudit(await call("GET", "/api/view/audit"))) out(line);
+	} else if (cmd === "memory") {
+		// Roadmap 3.3: read only. Entries are written by the owner (Touch ID on the broker page) or by Claude Code
+		// (scripts/memory-ctl.sh on the Mac); nothing here writes.
+		const act = args.shift() ?? "list", id = args.shift();
+		if (args.length || !["list", "show", "drafts"].includes(act) || (act === "show") !== (id !== undefined) || (id !== undefined && !MEMORY_ID_RE.test(id))) { err("usage: cli.ts memory [list | show ID | drafts]   (ID such as m3)"); process.exit(2); }
+		const j = await call("GET", "/api/view/memory");
+		if (act === "list") for (const line of formatMemoryList(j)) out(line);
+		else if (act === "drafts") for (const line of formatMemoryDrafts(j)) out(line);
+		else { const r = formatMemoryShow(j, id!); for (const line of r.lines) (r.code ? err : out)(line); process.exitCode = r.code; }
 	} else if (cmd === "restores") {
 		// Roadmap 2.7: read only; restore tests and clean-ups are plans the owner approves with Touch ID.
 		if (args.length) { err("usage: cli.ts restores"); process.exit(2); }
@@ -715,7 +764,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | audit [verify] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | memory [list|show ID|drafts] | audit [verify] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

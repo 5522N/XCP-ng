@@ -64,6 +64,8 @@ import { buildFacts, type Facts } from "./reports-facts.ts";
 import { checkCause, episodeMemory, nextStep, spokenLine, type FactsLike } from "./reports-insight.ts";
 import { reportStep, seriousFromBroker, type Report, type ReportsState, type StepInput } from "./reports.ts";
 import { laneOf, TRIAGE_BATCH, type Lane } from "./triage-open.ts";
+// Roadmap 3.3: stored memory citations are re-checked to their fixed shape (pure module).
+import { citationsOf } from "./memory-view.ts";
 
 export type ReportsMode = "off" | "observe" | "on";
 
@@ -216,6 +218,10 @@ export type ReportsDeps = {
 	askTriage: (r: Report) => Promise<string[] | null>;
 	/** triage answers that arrived (report id → cause lines, null = none); applied and removed by the next tick */
 	answers: Map<string, string[] | null>;
+	/** Roadmap 3.3 (incident memory): the memory entries a report's triage answer cited ("matches memory m<id>" / "contradicts
+	 *  memory m<id>", memory-view.ts citations over the whole cleaned answer), by report id. Applied with that report's answer
+	 *  (stored as insight.memoryCited, ids and the two fixed words only) and removed. Optional: older wiring and tests. */
+	cited?: Map<string, { id: string; how: "matches" | "contradicts" }[]>;
 	/** a Mac-only notice (ruling D) */
 	notifyMac: (title: string) => void;
 	log: (m: string) => void;
@@ -314,6 +320,10 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 		deps.answers.delete(id);
 		const r = byId.get(id);
 		if (r) await applyCause(r, lines, deps, now);
+		// Roadmap 3.3: the answer's memory citations ride with it (ids and fixed words only; shown as links to the Memory tab).
+		const cited = deps.cited?.get(id);
+		deps.cited?.delete(id);
+		if (r && cited) insightOf(r).memoryCited = citationsOf(cited);
 	}
 
 	// 4. Reports closed now: facts, cause re-checked, memory, next step, spoken line.
@@ -350,7 +360,7 @@ const asFactsLike = (f: Facts): FactsLike => f;
 async function vmList(deps: ReportsDeps): Promise<string[] | null> {
 	try { const v = await deps.vms(); return Array.isArray(v) ? v.filter((x) => typeof x === "string") : null; } catch { return null; }
 }
-type Insight = { memory?: unknown; next?: unknown; spoken?: string; causeDropped?: { count: number; reasons: string[] } };
+type Insight = { memory?: unknown; next?: unknown; spoken?: string; causeDropped?: { count: number; reasons: string[] }; memoryCited?: { id: string; how: "matches" | "contradicts" }[] };
 const insightOf = (r: Wired): Insight => (isObj(r.insight) ? r.insight as Insight : (r.insight = {}) as Insight);
 
 /** Store the checked cause of a triage answer: kept lines only, the dropped count and fixed reasons. */

@@ -597,6 +597,12 @@ function reportView(d) {
 			: [h("span", { text: m.seen ? `seen before ${m.seen} time${m.seen === 1 ? "" : "s"}${m.last ? `, last ${fmtDate(m.last.at)}, closed after ${m.last.minutes ?? "?"} min, resolved by ${clip(m.last.resolvedBy, 20)}` : ""}` : "not seen before" }),
 				...(m.knownPattern ? [" ", h("span", { class: "tag muted", text: "known pattern" })] : []),
 				m.last?.cause ? h("div", { class: "hint", text: `cause then (probably): ${clip(m.last.cause, 200)}` }) : null]);
+	// Roadmap 3.3: the confirmed memory entries this report's triage answer cited ("matches memory m<id>" or "contradicts
+	// memory m<id>"), each a link to its card in the Memory tab (hooks.openMemory). Ids and two fixed words only (the agent
+	// re-checks their shape: reports-view.ts citationsOf); set as text.
+	const cited = (Array.isArray(d.memoryCited) ? d.memoryCited : []).filter((c) => /^m[1-9]\d{0,5}$/.test(String(c?.id ?? "")) && (c.how === "matches" || c.how === "contradicts"));
+	const citedEl = cited.length ? h("div", { id: "report-cited", class: "rep-cited" }, h("span", { class: "label muted", text: "memory cited" }),
+		cited.map((c) => h("button", { type: "button", class: "btn ghost mem-cite", "data-id": c.id, title: `open ${c.id} in the Memory tab`, text: `${c.how} ${c.id}`, onclick: () => hooks.openMemory(c.id) }))) : null;
 
 	const n = d.next && typeof d.next === "object" ? d.next : null;
 	const names = Array.isArray(d.scope) && d.scope.length ? d.scope.map(String) : ["the host"];
@@ -615,7 +621,7 @@ function reportView(d) {
 		h("div", { class: "section-label", text: "timeline" }), fig,
 		h("div", { class: "section-label", text: "facts" }), h("div", { class: "rep-facts" }, factsEls.filter(Boolean)),
 		h("div", { class: "section-label", text: "cause (probably)" }), cause,
-		h("div", { class: "section-label", text: "memory" }), memory,
+		h("div", { class: "section-label", text: "memory" }), memory, citedEl,
 		h("div", { class: "section-label", text: "next step" }), next);
 }
 

@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, mockBios, mockAudit, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
+import { MOCK_VMS, mockBios, mockAudit, mockMemory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -68,6 +68,9 @@ export const biosVariant = { v: "ok" };
 /** Roadmap 3.2: the Audit tab: "ok", "fail" (the broker's check names a failing seq), "nokey", "error" (the broker could not give
  *  it) or "missing" (an older agent without the view: 404). `auditLog` keeps the query strings asked for (verify=1). */
 export const auditVariant = { v: "ok" };
+/** Roadmap 3.3: the Memory tab: "ok" (three entries, two drafts), "empty", "error" (the broker could not give it) or "missing"
+ *  (an older agent without the view: 404). */
+export const memoryVariant = { v: "ok" };
 export const auditLog = [];
 export const shotLog = [];
 export const availLog = [];
@@ -183,6 +186,10 @@ export async function mockApi(path, opts = {}) {
 				if (auditVariant.v === "missing") return json({ error: "no such view" }, 404);
 				if (auditVariant.v === "error") return json({ error: true, key: false, appending: false, note: null, notes: [], head: null, count: null, torn: null, verify: null, records: [] });
 				return json(mockAudit(auditVariant.v));
+			case "memory":
+				if (memoryVariant.v === "missing") return json({ error: "no such view" }, 404);
+				if (memoryVariant.v === "error") return json({ entries: [], drafts_open: null, error: true, approve_at: "http://localhost:8471/approve/memory" });
+				return json(mockMemory(memoryVariant.v));
 			case "bios":
 				if (biosVariant.v === "missing") return json({ error: "no such view" }, 404);
 				if (biosVariant.v === "error") return json({ error: true, active: null, pending: null, readable: false, catalogue: null, running: null, experiments: [], budget_ms: null, latest_start_today: null });

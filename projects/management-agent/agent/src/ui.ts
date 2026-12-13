@@ -50,6 +50,8 @@ import { DECISION_ID_RE } from "./digest-extra.ts";
 import { DecisionError } from "./digest-wire.ts";
 import { restoresConsoleView, restoresFacts } from "./restores-view.ts";
 import { biosFacts } from "./bios-view.ts";
+// Roadmap 3.3: the incident memory's console view (memory-view.ts reads the broker's answer field by field).
+import { byNewest, memoryFacts, MEMORY_APPROVE } from "./memory-view.ts";
 // Roadmap 3.2: the audit trail's view (pure; it imports nothing from broker/, which the container does not hold).
 import { auditConsoleView, auditFacts } from "./audit-view.ts";
 
@@ -90,7 +92,9 @@ const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "b
 	// Roadmap 2.2 (host_bios): the host tab's BIOS line and experiment cards (GET /v1/bios; no query passes).
 	"bios",
 	// Roadmap 3.2: the Audit tab (GET /v1/audit; only ?verify=1 passes, see viewPath).
-	"audit"]);
+	"audit",
+	// Roadmap 3.3: the Memory tab (GET /v1/memory, the current entries and the open drafts' count; no query passes).
+	"memory"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {
@@ -200,6 +204,12 @@ export function consoleRestores(body: unknown, now = Date.now()) { return restor
  *  read_error text, no run notes; verdicts and the sampling sentence verbatim when of their fixed shape). Throws on an answer
  *  that is not an object. */
 export function consoleBios(body: unknown) { return biosFacts(body); }
+
+/** Roadmap 3.3: the console's Memory view (and cli.ts memory's), the broker's GET /v1/memory read field by field by
+ *  memory-view.ts: current entries newest first, every text field flattened and cut to the broker's limits, the open drafts'
+ *  COUNT only (their text never reaches the agent) and the broker page where the owner confirms them. Never throws: an answer
+ *  of another shape gives `error: true`. */
+export function consoleMemory(body: unknown) { const f = memoryFacts(body); return { ...f, entries: byNewest(f.entries), approve_at: MEMORY_APPROVE }; }
 
 /** Roadmap 3.2: the console's Audit view, the broker's GET /v1/audit read field by field by audit-view.ts (no assertion blobs
  *  reach it: the broker's light view has none; hashes cut to 16 hex, digests to 8; free text flattened and cut). Never throws:
@@ -642,6 +652,7 @@ export function createUi(d: Deps) {
 			const finish = async (body: unknown) => {
 				if (m![1] === "restores") return consoleRestores(body);
 				if (m![1] === "bios") return consoleBios(body);
+				if (m![1] === "memory") return consoleMemory(body);
 				if (m![1] === "audit") return consoleAudit(body);
 				if (m![1] !== "vm-activity") return body;
 				const f = ((await harness.snapshot(Feed as any, context)) as any) ?? {};

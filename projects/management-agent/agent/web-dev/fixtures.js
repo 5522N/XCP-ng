@@ -251,6 +251,8 @@ export const MOCK_REPORTS = {
 				guestsDown: [{ vm: "lab-a", minutes: 9 }, { vm: "lab-b", minutes: 0 }] },
 			memory: { seen: 2, knownPattern: false, last: { id: "r-mhzzzzzz0", at: iso(26 + 72), minutes: 14, resolvedBy: "autopilot", cause: "probably the disk on lab-a filled" } },
 			next: { line: "a clean reboot worked 3 of 3 times on this kind of episode", verb: "vm_clean_reboot", record: { verb: "vm_clean_reboot", ok: 3, of: 3 } },
+			// Roadmap 3.3: the confirmed memory entries this report's triage answer cited (links to the Memory tab).
+			memoryCited: [{ id: "m4", how: "matches" }, { id: "m2", how: "contradicts" }],
 			cause: { lines: ["probably <b>x</b> the disk on lab-a filled", "the autopilot restart of lab-b followed it"], dropped: 1, why: ["named a VM outside this incident"] } },
 		[REPORT_ROWS.b.id]: { mode: "observe", ...REPORT_ROWS.b, links: [], serious: { kind: "hw-critical", at: B_OPEN }, itemsDropped: 0,
 			items: [{ at: B_OPEN, duty: "hardware", level: "alert", text: "inlet 41 C (critical 42 C)" }], facts: null, memory: null, next: null, cause: { lines: [], dropped: 0, why: [] } },
@@ -602,4 +604,27 @@ export function mockAudit(variant = "ok") {
 		: variant === "retired" ? { ok: true, head: { seq: 41, hash: AH("9c") }, counts: { records: 42, passkey: 19, policy: 15, none: 4, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 1, retired: 2 }, anchors: 12, retired_error: "the retired passkey file (passkeys-retired.json) is unreadable or damaged" }
 		: { ok: true, head: { seq: 41, hash: AH("9c") }, counts: { records: 42, passkey: 19, policy: 15, none: 4, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 1 }, anchors: 12 };
 	return { error: false, key: true, appending: true, note: null, notes: ["late replay at start: 1 record(s) for plans that ended without one"], head: { seq: 41, hash: AH("9c") }, count: 42, torn: null, verify, records, approve_at: "http://localhost:8471/approve/" };
+}
+
+/** Roadmap 3.3: the Memory tab's fixture, as the agent's /api/view/memory serves it (ui.ts consoleMemory: entries newest first,
+ *  drafts as a count, the broker page). Placeholder names and RFC 5737 thinking only. "empty": no entries, no drafts. Entry m2's
+ *  cause carries markup to prove it stays text. */
+export function mockMemory(variant = "ok") {
+	if (variant === "empty") return { entries: [], drafts_open: 0, error: false, approve_at: "http://localhost:8471/approve/memory" };
+	const day = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+	const entries = [
+		{ id: "m4", kind: "supersede", target: "m1", author: "owner", at: day(3), date: day(3).slice(0, 10),
+			match: { fingerprints: ["0123456789abcdef"], duty: "hardware", pattern: "controller * C", subject: "host" },
+			title: "Controller reads hot after a firmware flash", cause: "The controller's own sensor reads about 8 C above the slot sensor for an hour after a flash; the slot sensor is the one to trust.",
+			fix: "None needed: wait an hour and compare with the slot sensor before acting.", plans: ["p-mockfw0001"], refs: ["2026-12-10 16:40"] },
+		{ id: "m3", kind: "entry", target: null, author: "claude-code", at: day(30), date: day(30).slice(0, 10),
+			match: { fingerprints: [], duty: "logs", pattern: "authorized principal", subject: "gw-01" },
+			title: "Gateway sshd principal lines paired with a jump login", cause: "Each jump login writes one principal line before the certificate is accepted; routine.",
+			fix: "None: the log sweep treats paired lines as routine.", plans: [], refs: ["commit abc1234"] },
+		{ id: "m2", kind: "entry", target: null, author: "owner", at: day(60), date: day(60).slice(0, 10),
+			match: { fingerprints: ["fedcba9876543210"], duty: null, pattern: null, subject: null },
+			title: "XO reports managementAgentDetected false", cause: "A stale XO reading <b>not markup</b> after a guest tools update; the guest is fine.",
+			fix: "Restart the guest tools service, or wait for the next XO poll.", plans: ["p-mockxo0002"], refs: [] },
+	];
+	return { entries, drafts_open: 2, error: false, approve_at: "http://localhost:8471/approve/memory" };
 }
