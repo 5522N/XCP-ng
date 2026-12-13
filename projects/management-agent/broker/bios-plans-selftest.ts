@@ -423,9 +423,9 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 			const v: any = await H.pp.bios();
 			writeFileSync(join(H.w.dir, "scripts", "go1"), ""); writeFileSync(join(H.w.dir, "scripts", "go2"), "");
 			await settled(H, id);
-			check("GET /v1/bios: active and pending, the catalogue, the running plan with its phase and readings, the experiments (seed once + ledger, newest first, at most 10), the budget and today's latest start",
+			check("GET /v1/bios: active and pending, the catalogue, the running plan with its phase, watch start and readings, the experiments (seed once + ledger, newest first, at most 10), the budget and today's latest start",
 				v.active === "IncreasedCooling" && v.pending === "IncreasedCooling" && J(v.catalogue?.ThermalConfig?.values) === J(["OptimalCooling", "IncreasedCooling", "MaxCooling"])
-				&& v.running?.plan === id && Array.isArray(v.running?.readings_tail) && v.experiments.length === 3 && v.experiments[0].plan === "p-viewrun000001"
+				&& v.running?.plan === id && Array.isArray(v.running?.readings_tail) && "watch_started" in v.running && (v.running.watch_started === null || Number.isSafeInteger(v.running.watch_started)) && v.experiments.length === 3 && v.experiments[0].plan === "p-viewrun000001"
 				&& v.experiments.filter((r: any) => r.plan === HAND_RUNS[0].plan).length === 1 && v.budget_ms === 20 * MIN && v.latest_start_today === "before 20:20", J(v).slice(0, 600));
 			const F = biosWorld("hb-view-fail");
 			F.bs.fail = true;

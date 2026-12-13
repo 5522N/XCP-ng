@@ -1985,7 +1985,10 @@ export function createPlans(d: Deps) {
 		if (run) {
 			const st = readBiosJobState(d.stateDir, run.id);
 			const tail = run.job && existsSync(run.job.log) ? readingsFromLog(readLogTail(run.job.log, BIOS_LOG_WINDOW).text).slice(-20).map((x) => [x.at, x.ctrl, x.slot]) : [];
-			running = { plan: run.id, status: run.status, setting: (run.resolved as any)?.setting ?? null, value: (run.resolved as any)?.value ?? null, phase: st.ok ? st.st.phase : null, readings_tail: tail };
+			running = { plan: run.id, status: run.status, setting: (run.resolved as any)?.setting ?? null, value: (run.resolved as any)?.value ?? null, phase: st.ok ? st.st.phase : null,
+				// Task 5: when the current watch began (epoch s, from the job's state file; null outside the watch or unreadable), so the
+				// console can count the watch down (the readings tail holds only the last 20 readings, about 10 minutes).
+				watch_started: st.ok ? st.st.watch_started : null, readings_tail: tail };
 		}
 		const budget = biosBudgetMs(d.stateDir);
 		const watch = catalogue?.ThermalConfig?.backout.watch_min ?? 30;
