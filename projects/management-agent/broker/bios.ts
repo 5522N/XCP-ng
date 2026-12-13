@@ -515,8 +515,11 @@ export function biosGuestsUpNote(tag: string, js: BiosJobState | null): string {
 		return `BIOS: ${trial} is probably ACTIVE on the host (the experiment's reboot was probably sent and nothing watched it). `
 			+ (notPending ? `${Prev} could NOT be set pending (the job's last line says so): set it back by hand first. `
 				: pendingSaid ? `${Prev} was set pending (the job's last line says so): it applies only at the next reboot. `
-				: `${Prev} is probably set pending, but nothing the job recorded confirms it: check the pending value (bios_status). `)
-			+ `Before trusting the host, run a host maintenance reboot (host_maintenance reboot) to apply ${prevName}, then check the active value (bios_status). The job last recorded: ${last}.`;
+				: `Nothing the job recorded says whether ${prev} is pending (every path that sets it pending again records a final line, so it may well NOT be). `)
+			+ (pendingSaid
+				? `Before trusting the host, run a host maintenance reboot (host_maintenance reboot) to apply ${prevName}, then check the active value (bios_status). `
+				: `Check the pending value first (bios_status): a reboot with the trial value still pending keeps it. Only when it reads ${prevName}, run a host maintenance reboot (host_maintenance reboot) before trusting the host. `)
+			+ `The job last recorded: ${last}.`;
 	}
 	const n = /^backout-([1-9])$/.exec(tag)?.[1] ?? "?";
 	return `BIOS: this was back-out cycle ${n}: ${prev} may already be active (the back-out's reboot was probably sent) or still only pending, and ${trial} may still be active. `

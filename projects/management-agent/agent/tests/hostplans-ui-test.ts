@@ -59,7 +59,8 @@ const plan = (id: string, verb: string, status: string, age: number, extra: any 
 	check("approve of a held plan: a quiet-hours hold still says 'quiet hours'", quiet === "approved: held until 09:00 (quiet hours); the broker starts it then", String(quiet));
 	check("heldWake: not held → starts when the lock is free; no hold_reason → quiet hours; the broker's free text is never passed on",
 		heldWake({}) === "approved: it starts as soon as the operation lock is free" && heldWake({ held_until: "x" }) === "approved: held until 09:00 (quiet hours); the broker starts it then"
-		&& !heldWake({ held_until: "x", hold_reason: "latest start <b>x</b>" }).includes("<b>"));
+		&& !heldWake({ held_until: "x", hold_reason: "latest start <b>x</b>" }).includes("<b>")
+		&& heldWake({ held_until: "x", held: "held until 09:00 (would not end before 21:30)" }) === "approved: held until 09:00 (it would not end before 21:30); the broker starts it then");
 }
 
 // 1. The stop route forwards to the broker with by "owner (console)"; 404 and 409 pass through; other failures are 502.

@@ -727,13 +727,15 @@ export function createUi(d: Deps) {
 }
 
 /** The console's answer after approving a plan whose start the broker refused (final review item 9). A held plan (held_until
- *  set) says WHY it is held in fixed words, from the broker's hold_reason: a host_bios latest-start hold ("latest start: …",
- *  plans.ts quietHold) is "would not end before 21:30", anything else "quiet hours", as the broker's own `held` text
- *  (plans.ts view) words it. The broker's free text is never passed on. */
+ *  set) says WHY it is held in fixed words: a host_bios latest-start hold is "would not end before 21:30", anything else
+ *  "quiet hours". Read from either form the broker gives: the raw plan's hold_reason ("latest start: …", plans.ts quietHold;
+ *  what /v1/plans/<id>/approve returns) or the view's fixed `held` text ("… (would not end before 21:30)", plans.ts
+ *  quietView). The broker's free text is never passed on. */
+export const lateHold = (p: any): boolean => /^latest start/.test(String(p?.hold_reason ?? "")) || /would not end before/.test(String(p?.held ?? ""));
 export function heldWake(plan: unknown): string {
 	const p: any = plan && typeof plan === "object" ? plan : {};
 	if (typeof p.held_until !== "string") return "approved: it starts as soon as the operation lock is free";
-	const why = /^latest start/.test(String(p.hold_reason ?? "")) ? "it would not end before 21:30" : "quiet hours";
+	const why = lateHold(p) ? "it would not end before 21:30" : "quiet hours";
 	return `approved: held until 09:00 (${why}); the broker starts it then`;
 }
 

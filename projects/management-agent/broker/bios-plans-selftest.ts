@@ -5,11 +5,13 @@
 // start-guests card for a bios cycle that held its guests down, and the status the broker serves (GET /v1/bios).
 // Stub scripts only (plans-selftest.ts world()): nothing here reaches the iLO, dom0, XO, the Keychain, the live lock or the
 // live state folder. Called from broker.ts --selftest with the self-test's check().
+import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendBiosLedger, biosGuestsUpNote, HAND_RUNS, loadBiosCatalogue, readBiosLedger, type BiosJobState, type BiosMetrics } from "./bios.ts";
+import { readCycleStateAt } from "./maintenance.ts";
 import { pickScriptPid } from "./plans.ts";
 import { status, world } from "./plans-selftest.ts";
 
@@ -469,14 +471,29 @@ exec /bin/ps "$@"
 			const e2 = biosGuestsUpNote("experiment", st({ final: "BIOS_FAILED dom0-timeout x; WARNING the previous value IncreasedCooling could not be set pending (403): set it back by hand" }));
 			check("start-guests BIOS note (experiment, final says NOT pending): says so and asks for it by hand", /could NOT be set pending/.test(e2) && !/was set pending/.test(e2), e2);
 			const e3 = biosGuestsUpNote("experiment", st({ phase: "experiment", final: null }));
-			check("start-guests BIOS note (experiment, no final line): pending not confirmed; phase named", /probably set pending, but nothing the job recorded confirms it/.test(e3) && /phase experiment, no final line/.test(e3), e3);
+			check("start-guests BIOS note (experiment, no final line): neutral on pending (it may well not be), check the pending value before any reboot; phase named",
+				/Nothing the job recorded says whether the previous value IncreasedCooling is pending/.test(e3) && /Check the pending value first/.test(e3) && /Only when it reads IncreasedCooling, run a host maintenance reboot/.test(e3)
+				&& !/to apply IncreasedCooling/.test(e3) && /phase experiment, no final line/.test(e3), e3);
 			const e4 = biosGuestsUpNote("experiment", null);
-			check("start-guests BIOS note (no state file): no doubled words, nothing claimed as confirmed",
-				!/value the (trial|previous) value/i.test(e4) && /The previous value is probably set pending, but nothing/.test(e4) && /cannot be read/.test(e4) && !/was set pending/.test(e4), e4);
+			check("start-guests BIOS note (no state file): no doubled words, nothing claimed as pending, check before any reboot",
+				!/value the (trial|previous) value/i.test(e4) && /Nothing the job recorded says whether the previous value is pending/.test(e4) && /Check the pending value first/.test(e4) && /cannot be read/.test(e4) && !/was set pending/.test(e4), e4);
 			const b1 = biosGuestsUpNote("backout-2", st({ phase: "done", final: "BIOS_FAILED backout-dom0-timeout dom0 did not come back" }));
 			check("start-guests BIOS note (backout-2): the previous value may already be active, the job's last record, check and reboot if needed",
 				/back-out cycle 2/.test(b1) && /previous value IncreasedCooling may already be active/.test(b1) && /last recorded: BIOS_FAILED backout-dom0-timeout\./.test(b1)
 				&& /if it is not IncreasedCooling, run a host maintenance reboot/.test(b1), b1);
+			// Final review item 5: the cycle file of an XO- or health-failed ending carries rc 3 on its `failed` line (bios-apply.sh);
+			// the broker's TypeScript reader (readCycleStateAt, used for the start-guests card and the A1 wait's guests) must accept it.
+			{
+				const R = join(root, "hb-rc3");
+				mkdirSync(R, { recursive: true, mode: 0o700 }); chmodSync(R, 0o700);
+				const name = "p-hmfixture0001.experiment.json";
+				copyFileSync(join(FIX, "m-guests_up.json"), join(R, name)); chmodSync(join(R, name), 0o600);
+				const w = spawnSync("/usr/bin/python3", ["-I", join(HERE, "../../xcpng-migration/scripts/lib/cycle-state.py"), "step", join(R, name), "failed", "guests_held=0", "rc=3"], { encoding: "utf8" });
+				const rr = readCycleStateAt(R, name, "p-hmfixture0001", "bios");
+				const lastLine = JSON.parse(readFileSync(join(R, name), "utf8").trim().split("\n").pop() ?? "{}");
+				check("cycle file: a `failed guests_held=0 rc=3` line written by cycle-state.py is read by maintenance.ts readCycleStateAt (last step failed, rc kept in the file)",
+					w.status === 0 && rr.ok && rr.st.last === "failed" && lastLine.rc === 3 && lastLine.guests_held === false, J({ w: w.stdout + w.stderr, rr }));
+			}
 			// Through the broker: a held experiment cycle with the job's state file.
 			const H = biosWorld("hb-gu-note");
 			const CYC = "p-hmfixture0001";

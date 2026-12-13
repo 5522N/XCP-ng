@@ -73,6 +73,11 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 					// broker's record (read again, never the error text) is the only judge of the hold.
 					if (e.status === 423) {
 						const now: any = await brokerGet(cfg, `plans/${plan.id}`, api.signal).catch(() => undefined);
+						// Final review item 9: a host_bios latest-start hold (the broker's hold_reason "latest start: …" or its view's
+						// `held` "… (would not end before 21:30)") is not a quiet-hours hold and is not called one.
+						const late = now?.id === plan.id && (/^latest start/.test(String(now?.hold_reason ?? "")) || /would not end before/.test(String(now?.held ?? "")));
+						if (late && now.status === "approved" && typeof now.held_until === "string")
+							return text(`Approved by the owner and HELD by the latest-start rule (its worst case could not end before 21:30): ${plan.summary}. The broker starts it by itself at 09:00 (${String(now.held_until).slice(0, 16)}Z), with all its checks again; nothing has changed yet. Plan ${plan.id}: the owner can withdraw it in the console until then. Tell the owner it is held until 09:00 because it would not end before 21:30.`);
 						if (now?.id === plan.id && now.status === "approved" && typeof now.held_until === "string")
 							return text(`Approved by the owner and HELD for the quiet hours (no host restart 21:30-09:00): ${plan.summary}. The broker starts it by itself at 09:00 (${String(now.held_until).slice(0, 16)}Z), with all its checks again; nothing has changed yet. Plan ${plan.id}: the owner can withdraw it in the console until then. Tell the owner it is held until 09:00 (quiet hours).`);
 					}

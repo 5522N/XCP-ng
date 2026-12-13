@@ -417,6 +417,14 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("quiet hours: a held host plan (423 + held_until) ends the call at once, not an error, saying it starts at 09:00 by itself; executed once",
 		out?.kind !== "sleep" && out?.isError !== true && /held/i.test(txt) && /09:00/.test(txt) && /quiet hours/.test(txt) && !/did not run it/.test(txt)
 		&& brokerCalls.filter((c) => c.url.endsWith("/execute")).length === 1, JSON.stringify(out).slice(0, 300));
+	// Final review item 9: a latest-start hold (host_bios, set in the afternoon) is not called a quiet-hours hold.
+	const lateHeld = plan("approved", { verb: "host_maintenance", summary: "HOST MAINTENANCE reboot", held_until: "2027-01-15T09:00:00.000Z", hold_reason: "latest start: two host cycles and the watch could end as late as 21:50, after 21:30; starts at 09:00", held: "held until 09:00 (would not end before 21:30)" });
+	brokerReply = (m, u) => (u.endsWith("/execute") ? { status: 423, body: { error: "held" } }
+		: m === "GET" && u.endsWith("/v1/plans/p-abcdefghij") ? { status: 200, body: lateHeld } : { status: 404, body: {} });
+	const lo = await tool("ops", "host_maintenance").execute({ mode: "reboot", reason: "fit a fan" }, fakeApi({ phase: "approval", plan_id: "p-abcdefghij" }), {});
+	const lt = String(lo?.output?.[0]?.text ?? "");
+	check("latest start: a held plan whose hold is the latest-start rule says so, never 'quiet hours'",
+		/HELD by the latest-start rule/.test(lt) && /would not end before 21:30/.test(lt) && !/quiet hours/.test(lt) && lo?.isError !== true, lt);
 	// The minute loop leaves held plans to the broker (no execute every minute all night).
 	const { startApprovedHarnessPlans } = await import("../src/ui.ts");
 	brokerCalls.length = 0;
