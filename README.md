@@ -281,12 +281,17 @@ from outside the agent (a strict Content-Security-Policy).
 | **3D environment (dark).** The host, its networks, the VMs on them, the fenced sandbox network behind its gateway, storage, backups and the Mac-side agent, all generated from live data. Markers show problems by shape and colour; flows animate only where activity is measured. | **Unfurled card (light).** Click any component for its status and key figures, then open it in the inspector or ask the agent about it. The scene updates in place as the environment changes. |
 | ![Light theme: the inspector's processes tab, with watched units, failed units and top processes](docs/images/console-light-processes.png) | ![Dark theme: the standing duties, including the inventory duty, and the report feed](docs/images/console-dark-watch.png) |
 | **Processes (light).** The units the owner watches for this VM (from `remediation.json`; "may restart" means the autopilot may restart it), failed units, top processes by CPU and memory, listening ports and disks. | **Standing duties (dark).** Each duty with its state and next run, including the inventory duty, and the feed of alerts and reports. |
+| ![Dark theme: the host view with the hardware panel, fan and temperature readings with sparklines, and the controller and array state](docs/images/console-dark-host.png) | ![Light theme: the daily digest with the start-here list, incidents, changes and the decisions due](docs/images/console-light-digest.png) |
+| **Host and hardware (dark).** The host's memory, disk and health checks above the hardware monitor's panel: fans and temperatures read from the iLO every 30 s with their recent trend, the RAID controller against its 80 C limit, the array, power supplies and each scope's mode. | **Digest (light).** What happened since you last looked: a start-here list, incidents opened and closed, changes, what waits for you, each guest's availability and the backups. Daily and weekly views sit beside it; it is stored, never pushed. |
+| ![Dark theme: the audit trail, its verification result and the newest records](docs/images/console-dark-audit.png) | ![Light theme: the inspector's history tab for one VM, with a planned outage and its cause](docs/images/console-light-history.png) |
+| **Audit trail (dark).** The signed chain of finished plans: its head, the broker's check of every hash, signature, passkey approval and log anchor, and the newest records with the approval each rests on. It links to the broker's approval page; it changes nothing. | **History (light).** One VM's outages over 30 days with their class (planned, unplanned, unexplained), cause and availability, recorded live by the broker. |
 
 These screenshots show the real console code running on placeholder data (29 VMs named `web-01`, `db-01` …, documentation
 addresses only), because the live console shows the site's own names and addresses, which stay out of git. They are
-rebuilt with `node docs/figures/readme-shots.mjs --gpu`. They date from 4 December: the console has since gained the
-hardware panel, trend charts, the History, Digest and Audit tabs and incident reports, was restyled on 12 December, and
-its approval cards now link to the broker's page; new captures wait for the owner's review.
+rebuilt with `node docs/figures/readme-shots.mjs --gpu` (last on 13 December, after the 12 December restyle). The
+fixtures' deliberate markup-injection test strings are stripped from the visible text before each capture; the
+placeholder data also shows faults on purpose (a failed disk, missing fans, a contained sandbox), so every view has
+something to show.
 
 ---
 
