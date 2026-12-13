@@ -79,6 +79,11 @@ export const PLANS_MAX = 20;
 export const REFS_MAX = 10;
 export const REF_MAX = 120;
 export const REASON_MAX = 300;
+/** The only shapes a ref may take: a LOG.md date-time, a commit hash, a plan id, a memory entry id. */
+export const REF_SHAPES: readonly RegExp[] = [/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, /^[0-9a-f]{7,40}$/, /^p-[a-z0-9]{10,40}$/, /^m[1-9]\d*$/];
+/** An owner entry's passkey assertion: the PasskeyApproval fields that must be present, and the cap on its JSON. */
+export const ASSERTION_FIELDS: readonly string[] = ["credential", "purpose", "nonce", "authenticatorData", "clientDataJSON", "signature"];
+export const ASSERTION_MAX_BYTES = 8192;
 export const CONVERSATION_MAX = 64;
 export const DRAFTS_OPEN_MAX = 20;
 export const DRAFT_TTL_MS = 14 * 24 * 3600_000;
@@ -90,16 +95,21 @@ export const MATCH_TEXT_MAX = 4000;
 
 // ---- text ------------------------------------------------------------------------------------------------------------
 
-// C0 and C1 controls except tab and line feed (handled per field), DEL, the bidi embeddings, overrides and isolates, the
-// Arabic letter mark, and invisible zero-width characters and the BOM: none belongs in a note the owner reads, and the bidi
-// ones can make text read differently from what is stored.
-const STRIP_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+// Removed by Unicode CATEGORY, not by a hand list (fix round 1, I1): every control (Cc, which includes C0, C1 and DEL;
+// line feed is put back by the caller), every format character (Cf: bidi embeddings, overrides and isolates, zero-width
+// characters, the BOM, the soft hyphen, U+180E, the interlinear annotation marks U+FFF9-FFFB and the tag characters
+// U+E0000-E007F that carry invisible "ASCII smuggled" instructions), private use (Co) and unassigned code points (Cn). Plus
+// the invisible characters that sit in other categories: the line and paragraph separators (folded to \n first), the
+// variation selectors U+FE00-FE0F and U+E0100-E01EF and the combining grapheme joiner U+034F (Mn), and the Hangul fillers
+// (Lo). None belongs in a note the owner reads on the confirm page: what the owner sees must be all that is stored.
+const STRIP_RE = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u034F\u115F\u1160\u3164\uFFA0]/gu;
 
 /** Clean one text field: line ends folded to \n (and \u2028/\u2029 too), tabs to a space, then every control, bidi and
  *  zero-width character removed. Multi-line keeps \n (trailing spaces on a line dropped); single-line turns any line end into
  *  a space. Markup is NOT stripped or escaped: `<b>` stays as the four characters, and every surface renders it as text. */
 export function cleanText(t: string, multiLine: boolean): string {
-	let s = String(t).replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(/\t/g, " ").replace(STRIP_RE, "");
+	// Line ends and tabs first, then the strip, which keeps \n only (it is a Cc character like the rest).
+	let s = String(t).replace(/\r\n?|[\u2028\u2029]/g, "\n").replace(/\t/g, " ").replace(STRIP_RE, (c) => (c === "\n" ? c : ""));
 	s = multiLine ? s.split("\n").map((l) => l.replace(/ +$/, "")).join("\n") : s.replace(/\n/g, " ");
 	return s.trim();
 }
@@ -135,6 +145,36 @@ export function entryHash(e: Omit<MemoryEntry, "hash"> | MemoryEntry): string {
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const idNum = (id: string) => Number(id.slice(1));
+const isStr = (v: unknown): v is string => typeof v === "string";
+const strList = (v: unknown): boolean => Array.isArray(v) && v.every(isStr);
+
+/** Why an owner entry's assertion is not usable, or null: it must be an object with the PasskeyApproval fields as
+ *  non-empty text (what audit.ts verifyStoredAssertion needs) and at most 8 KiB of JSON. */
+export function assertionWhy(a: unknown): string | null {
+	if (!isObj(a)) return "the assertion is not an object";
+	const missing = ASSERTION_FIELDS.filter((k) => !isStr(a[k]) || !(a[k] as string).length);
+	if (missing.length) return `the assertion lacks ${missing.join(", ")}`;
+	if (Buffer.byteLength(JSON.stringify(a)) > ASSERTION_MAX_BYTES) return `the assertion is over ${ASSERTION_MAX_BYTES} bytes`;
+	return null;
+}
+
+/** Why a stored entry line does not have an entry's shape, or null (fix round 1: a forged line with a recomputed hash must
+ *  fail closed as a MemoryError 500, never as a TypeError deep inside matching()). */
+function entryShapeWhy(e: Record<string, unknown>): string | null {
+	const m = e.match;
+	if (!isObj(m)) return "match is not an object";
+	if (m.fingerprints !== undefined && !(strList(m.fingerprints) && (m.fingerprints as string[]).every((f) => FINGERPRINT_RE.test(f)))) return "bad fingerprints";
+	for (const k of ["duty", "pattern", "subject"]) if (m[k] !== undefined && !isStr(m[k])) return `match.${k} is not text`;
+	if (m.pattern !== undefined && m.duty === undefined) return "a pattern without a duty";
+	if (m.fingerprints === undefined && m.pattern === undefined) return "a match with neither fingerprints nor a pattern";
+	for (const k of ["title", "cause", "fix", "at"]) if (!isStr(e[k])) return `${k} is not text`;
+	if (!strList(e.plans) || !strList(e.refs)) return "plans or refs is not a list of text";
+	for (const k of ["target", "reason", "draft"]) if (e[k] !== undefined && !isStr(e[k])) return `${k} is not text`;
+	if (e.kind !== "entry" && !isStr(e.target)) return "a supersede or retract without a target";
+	if (e.author === "owner" && (!isStr(e.draft) || assertionWhy(e.assertion))) return "an owner entry without its draft id or a usable assertion";
+	if (e.author === "claude-code" && (e.draft !== undefined || e.assertion !== undefined)) return "a Claude Code entry with a draft or assertion";
+	return null;
+}
 
 // ---- file I/O ---------------------------------------------------------------------------------------------------------
 
@@ -227,13 +267,13 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		if (fps.length) match.fingerprints = [...new Set(fps as string[])];
 		if (m.duty !== undefined) {
 			if (typeof m.duty !== "string" || !DUTY_RE.test(m.duty)) throw new MemoryError(400, "match.duty is not a duty name");
-			match.duty = m.duty;
+			match.duty = m.duty.toLowerCase(); // duties are compared lower-cased (an entry for "Hardware" fits "hardware")
 		}
 		if (m.pattern !== undefined) {
 			if (match.duty === undefined) throw new MemoryError(400, "match.pattern needs match.duty");
 			const p = text(m.pattern, "match.pattern", PATTERN_MAX, { required: true });
 			if (p.replace(/\*/g, "").length < PATTERN_MIN_LITERAL) throw new MemoryError(400, `match.pattern needs at least ${PATTERN_MIN_LITERAL} characters besides *`);
-			match.pattern = p;
+			match.pattern = p.replace(/ {2,}/g, " "); // folded like the alert text it is matched against
 		}
 		if (match.duty !== undefined && match.pattern === undefined && !match.fingerprints) throw new MemoryError(400, "match.duty needs match.pattern (or fingerprints)");
 		if (!match.fingerprints && match.pattern === undefined) throw new MemoryError(400, "match needs fingerprints, or duty and pattern");
@@ -250,8 +290,9 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		const refs: string[] = [];
 		for (const r of list(c.refs, "refs", REFS_MAX)) {
 			const s = text(r, "a ref", REF_MAX, { required: true });
-			// No URLs: a ref is a short pointer (a LOG.md date-time, a commit hash), never a link anyone follows.
-			if (/[a-z][a-z0-9+.-]*:\/\/|\b(?:https?|ftps?|file|data|javascript|mailto):|\bwww\./i.test(s)) throw new MemoryError(400, "a ref may not be a URL");
+			// Allow-list (fix round 1): a ref is a short pointer of a known shape, never a link anyone follows, so anything that
+			// is not one of these is refused (a scheme-less host path such as example.com/x included).
+			if (!REF_SHAPES.some((re) => re.test(s))) throw new MemoryError(400, "a ref must be a LOG date-time (YYYY-MM-DD HH:MM), a commit hash (7-40 hex), a plan id or an entry id (m<n>)");
 			refs.push(s);
 		}
 		return { match, title, cause, fix, plans, refs };
@@ -283,6 +324,8 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			if (typeof e.hash !== "string" || entryHash(e) !== e.hash) return { entries, why: `${where} (${e.id}): hash does not match its content (edited by hand?)` };
 			if (e.kind !== "entry" && e.kind !== "supersede" && e.kind !== "retract") return { entries, why: `${where} (${e.id}): unknown kind` };
 			if (e.author !== "owner" && e.author !== "claude-code") return { entries, why: `${where} (${e.id}): unknown author` };
+			const shape = entryShapeWhy(lines[i]);
+			if (shape) return { entries, why: `${where} (${e.id}): not an entry (${shape})` };
 			if (e.kind === "entry") {
 				heads.set(e.id, e.id); rootOf.set(e.id, e.id);
 			} else {
@@ -321,8 +364,10 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	const append = (kind: MemoryKind, content: MemoryContent | null, meta: { author: MemoryAuthor; target?: string; reason?: string; draft?: string; assertion?: object }): MemoryEntry => {
 		if (kind !== "entry" && kind !== "supersede" && kind !== "retract") throw new MemoryError(400, "kind must be entry, supersede or retract");
 		if (meta?.author !== "owner" && meta?.author !== "claude-code") throw new MemoryError(400, "author must be owner or claude-code");
-		if (meta.author === "owner" && (typeof meta.draft !== "string" || !/^d[1-9]\d*$/.test(meta.draft) || !isObj(meta.assertion))) {
-			throw new MemoryError(400, "an owner entry needs the draft id and the passkey assertion it was confirmed with");
+		if (meta.author === "owner") {
+			if (typeof meta.draft !== "string" || !/^d[1-9]\d*$/.test(meta.draft)) throw new MemoryError(400, "an owner entry needs the draft id it was confirmed from");
+			const aw = assertionWhy(meta.assertion);
+			if (aw) throw new MemoryError(400, `an owner entry needs the passkey assertion it was confirmed with: ${aw}`);
 		}
 		if (meta.author === "claude-code" && (meta.assertion !== undefined || meta.draft !== undefined)) throw new MemoryError(400, "a Claude Code entry carries no draft or assertion");
 		const entries = entriesOrThrow();
@@ -378,7 +423,10 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	const matching = (alerts: MemoryAlert[], max = MATCH_MAX): MemoryEntry[] => {
 		const cap = Math.max(0, Math.min(Number.isFinite(max) ? Math.floor(max) : MATCH_MAX, MATCH_MAX));
 		const as = (Array.isArray(alerts) ? alerts : []).slice(0, MATCH_ALERTS_MAX).filter(isObj).map((a) => ({
-			duty: String(a.duty ?? ""), text: String(a.text ?? "").slice(0, MATCH_TEXT_MAX), fingerprint: String(a.fingerprint ?? ""),
+			// The alert text goes through the same cleaner as the stored pattern, white space folded, so a tab or a zero-width
+			// character in an alert cannot stop a pattern that reads the same from fitting.
+			duty: String(a.duty ?? "").toLowerCase(), text: cleanText(String(a.text ?? "").slice(0, MATCH_TEXT_MAX), false).replace(/ {2,}/g, " "),
+			fingerprint: String(a.fingerprint ?? ""),
 			subject: a.subject === undefined ? undefined : String(a.subject).toLowerCase(),
 		}));
 		const fps = new Set(as.map((a) => a.fingerprint));
@@ -401,7 +449,7 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	const search = (q: { text?: string; duty?: string; fingerprint?: string } = {}): MemoryEntry[] => {
 		const t = typeof q.text === "string" && q.text.trim() ? q.text.trim().toLowerCase() : undefined;
 		return current().filter((e) => {
-			if (q.duty !== undefined && e.match.duty !== q.duty) return false;
+			if (q.duty !== undefined && e.match.duty !== String(q.duty).toLowerCase()) return false;
 			if (q.fingerprint !== undefined && !e.match.fingerprints?.includes(q.fingerprint)) return false;
 			if (t !== undefined) {
 				const hay = [e.title, e.cause, e.fix, e.match.pattern ?? "", e.match.subject ?? "", ...e.refs].join("\n").toLowerCase();
@@ -428,11 +476,17 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			const l = lines[i];
 			if (typeof l.set === "string") {
 				const d = byId.get(l.set);
-				if (!d || typeof l.status !== "string") throw new MemoryError(500, `drafts file is broken: line ${i + 1} sets an unknown draft or status`);
-				d.status = l.status as DraftStatus;
+				if (!d) throw new MemoryError(500, `drafts file is broken: line ${i + 1} sets an unknown draft`);
+				// Only open -> confirmed | dismissed | expired is a real move. Anything else (a hand edit reopening a dismissed
+				// draft, an unknown status, a second move) makes the draft read as expired: it can then never be confirmed.
+				const ok = d.status === "open" && (l.status === "confirmed" || l.status === "dismissed" || l.status === "expired");
+				d.status = ok ? (l.status as DraftStatus) : "expired";
 			} else {
 				if (typeof l.id !== "string" || !/^d[1-9]\d*$/.test(l.id) || byId.has(l.id)) throw new MemoryError(500, `drafts file is broken: line ${i + 1} is not a new draft`);
-				byId.set(l.id, l as unknown as MemoryDraft);
+				const shape = entryShapeWhy({ ...l, author: "claude-code", draft: undefined, assertion: undefined });
+				if (shape || !isStr(l.expires) || !Number.isFinite(Date.parse(l.expires))) throw new MemoryError(500, `drafts file is broken: line ${i + 1} (${l.id}) is not a draft (${shape ?? "bad expiry"})`);
+				// A draft line is written open; one stored with any other status was edited by hand and reads as expired.
+				byId.set(l.id, { ...(l as unknown as MemoryDraft), status: l.status === "open" ? "open" : "expired" });
 			}
 		}
 		return [...byId.values()];
