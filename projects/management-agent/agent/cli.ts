@@ -523,11 +523,13 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 		credentials = store.credentials;
 	}
 	// Final review I2a: the retired passkeys (public keys of passkeys removed from the store) prove the approvals they signed.
-	// Optional: a missing file is none; a damaged one fails (old approvals would be reported unprovable for no real reason).
-	let retiredN = 0;
+	// Optional: a missing file is none. Fix round (review minor): a damaged one is what the broker makes of it, an
+	// approval-proof problem (verifyChain's retiredError: the approvals it would prove read key-missing), never a total failure:
+	// every hash link, broker signature and anchor is still checked.
+	let retiredN = 0, retiredError: string | null = null;
 	if (p.retired && existsSync(p.retired)) {
-		let retired: any[];
-		try { retired = (await import("../broker/webauthn.ts")).readRetired(p.retired); } catch { return fail(`the retired passkey file is unreadable or damaged (${p.retired}): approvals by removed passkeys cannot be checked`); }
+		let retired: any[] = [];
+		try { retired = (await import("../broker/webauthn.ts")).readRetired(p.retired); } catch { retiredError = `the retired passkey file is unreadable or damaged (${p.retired}): approvals by removed passkeys cannot be checked`; }
 		const ids = new Set(credentials.map((c: any) => c?.id));
 		const add = retired.filter((c) => !ids.has(c.id));
 		credentials = [...credentials, ...add];
@@ -536,7 +538,8 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 	let logText: string;
 	try { logText = readFileSync(p.logmd, "utf8"); } catch { return fail(`LOG.md cannot be read (${p.logmd}): the anchors cannot be checked`); }
 	const anchors = audit.parseAnchors(logText);
-	const r = audit.verifyChain(c.records, pubText, credentials, anchors);
+	const r = audit.verifyChain(c.records, pubText, credentials, anchors, { retiredError });
+	const rfLine = retiredError ? [oneLine(`note: ${retiredError}`)] : [];
 	if (!r.ok) {
 		// Final review I2b, approval follow-up F1: integrity apart from the two approval kinds, each said in its own words
 		// (proof-failed: NOT proven, what a rewrite by the broker key's holder leaves; key-missing: cannot be checked). "Intact" is
@@ -545,14 +548,15 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 		const listed = af.first.length ? ` (seq ${af.first.map((f) => f.seq).join(", ")}${af.count > af.first.length ? ", …" : ""})` : "";
 		const each = af.first.map((f) => oneLine(`  seq ${f.seq} (${f.kind}): ${f.why}`));
 		if (r.kind !== "integrity") {
-			return { code: 1, lines: [oneLine(`audit chain does NOT verify: ${approvalFailureWords(r.kind, af)}${listed}; ${INTACT_WORDS} (${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked)`), ...each] };
+			return { code: 1, lines: [oneLine(`audit chain does NOT verify: ${approvalFailureWords(r.kind, af)}${listed}; ${INTACT_WORDS} (${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked)`), ...each, ...rfLine] };
 		}
 		return { code: 1, lines: [oneLine(`audit chain does NOT verify ${r.seq >= 0 ? `at seq ${r.seq}` : "(before the first record)"}: ${r.why} (hash links, broker signatures or anchors are broken there; nothing after it was checked)`),
-			...(af.count ? [oneLine(`also before it: ${approvalFailureWords(undefined, af)}${listed}`), ...each] : [])] };
+			...(af.count ? [oneLine(`also before it: ${approvalFailureWords(undefined, af)}${listed}`), ...each] : []), ...rfLine] };
 	}
 	const k = r.counts;
 	const lines = [`audit chain OK: head seq ${r.head!.seq} hash ${r.head!.hash.slice(0, 16)}; ${k.records} records: passkey ${k.passkey}, policy ${k.policy}, none ${k.none}, refused ${k.refused}, unproven ${k.unproven}, genesis ${k.genesis}, gap ${k.gap}, late ${k.late}; ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked`];
 	if (!existsSync(p.passkeys)) lines.push("note: no passkey store was found; the chain holds no owner passkey approval to check");
+	lines.push(...rfLine);
 	if (retiredN) lines.push(`note: ${retiredN} retired passkey${retiredN === 1 ? "" : "s"} (removed from the store) checked too`);
 	// F3: how many approvals rest on those retired passkeys (each was proven made before its passkey's retirement).
 	if (k.retired) lines.push(`note: ${k.retired} approval${k.retired === 1 ? " rests" : "s rest"} on retired passkeys (each made before its passkey was retired)`);

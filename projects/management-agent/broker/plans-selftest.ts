@@ -1197,8 +1197,18 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 					[rt1, rt2].every((x) => x.r === "409" && x.d.status === "denied" && !x.ran && /not the rotation's own plan/.test(x.d.decision.reason)), JSON.stringify([rt1, rt2].map((x) => [x.r, x.ran, x.d.decision?.reason])));
 				const sr = await outcome(await forge("f8-sr", { verb: "sandbox_reset", resolved: { vm: "sbx-a", uuid: "u-sa", owner: "beta", by: "beta", ip: null } }, "sandbox-quota"));
 				const ap = await outcome(await forge("f8-ap", { verb: "rb_start", resolved: { vm: "lab-off", uuid: "u-off", probe: 22 } }, "autopilot"));
-				check("F8 ruling: a forged sandbox reset of another owner's sandbox and a forged autopilot runbook (not the autopilot's key) are refused; nothing ran",
-					[sr, ap].every((x) => x.r === "409" && x.d.status === "denied" && !x.ran), JSON.stringify([sr, ap].map((x) => [x.r, x.ran, x.d.decision?.reason])));
+				check("F8 ruling: a forged autopilot runbook (not the autopilot's key) is refused; a sandbox reset whose sandbox is not the caller's own now goes back to the owner (fix round: a state change); nothing ran",
+					ap.r === "409" && ap.d.status === "denied" && !ap.ran && sr.r === "ok" && sr.d.status === "pending" && /approve to reset anyway/.test(sr.d.summary) && !sr.ran,
+					JSON.stringify([sr, ap].map((x) => [x.r, x.ran, x.d.status, x.d.decision?.reason])));
+				// Fix round (review minor): a containment the guard's finding approved, whose finding cleared before it ran: a card for
+				// the owner (pending, summary says so), never a "could not be verified" denial.
+				finding = { id: "g-0", rule: "probe", evidence: "scanned" };
+				const lapsed = await P2.pp.create({ verb: "vm_contain", args: { name: "lab-1", reason: "probing the LAN" }, key: "f8-lapse" });
+				finding = undefined;
+				const lo = await outcome(lapsed.id);
+				check("fix round: a guard-finding containment whose finding cleared goes back to the owner as a card; nothing ran",
+					lapsed.status === "approved" && lo.r === "ok" && lo.d.status === "pending" && /the guard finding has cleared; approve to pause anyway/.test(lo.d.summary) && !lo.ran,
+					JSON.stringify([lapsed.status, lo.r, lo.d.status, lo.d.summary]));
 				// The genuine paths still run: the guard's finding (containment by policy) and the caller's own sandbox reset.
 				finding = { id: "g-1", rule: "probe", evidence: "scanned the LAN" };
 				const gc = await P2.pp.create({ verb: "vm_contain", args: { name: "lab-1", reason: "probing the LAN" }, key: "f8-gc" });
@@ -1207,6 +1217,36 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				const ownr = own.status === "approved" ? await P2.pp.execute(own.id) : own;
 				check("F8 ruling: the genuine policy paths still run (a guard-finding containment, the caller's own sandbox reset)",
 					gcr.status === "executing" && ownr.status === "executing", `${gc.status}/${gcr.status} ${own.status}/${ownr.status}`);
+			}
+			{
+				// ---- Fix round (review I1): a plan file swapped during the policy look-up (verb and content changed, a
+				// self-consistent approved_digest, a passkey-marked decision) is refused, never run ----
+				let swap: (() => void) | null = null;
+				const S2 = world(root, "f8-swap2", { deps: { vmByName: async (n: string) => { if (swap) { const f = swap; swap = null; f(); } const v = S2.w.src.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; } } });
+				const own = await S2.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "f8-swap-own" });
+				swap = () => S2.edit(own.id, (j) => { j.verb = "vm_clean_shutdown"; j.resolved = { vm: "lab-1", uuid: "u-lab1", ip: null }; j.summary = "Shut down lab-1"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "owner (aaaa:bbbb:cccc:dddd)", via: "passkey" }; j.approved_digest = planDigest(j); });
+				const xo0 = S2.w.xo.length;
+				const sw = await status(() => S2.pp.execute(own.id));
+				const sd = S2.disk(own.id);
+				check("fix round I1: a plan file swapped during the policy look-up (verb, content and a self-consistent digest) is refused (409) and nothing runs",
+					own.status === "approved" && swap === null && sw === "409" && sd.status === "denied" && S2.w.xo.length === xo0 && !existsSync(join(S2.w.dir, "plans", `${own.id}.log`)), `${own.status} ${sw} ${sd.status} ${sd.decision?.reason}`);
+				// ---- Fix round (review I3): a finished broker-page plan set back to approved (assertion intact, decision redated) ----
+				const R = world(root, "f8-replay", { deps: { alreadyFinal: (id: string) => finished.has(id) } });
+				const finished = new Set<string>();
+				const rp = await R.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f8-replay" });
+				await R.pp.approve(rp.id, R.signFor(rp.id));
+				const first = await R.pp.execute(rp.id);
+				finished.add(rp.id); // what the audit's covered set holds after the record of its end
+				const replay = (strip: boolean) => R.edit(rp.id, (j) => { j.status = "approved"; j.decision = { ...(j.decision.kind === "approved" ? j.decision : j.decision.unverified ?? j.decision), kind: "approved", at: new Date().toISOString() }; if (strip) { delete j.final_at; delete j.result; delete j.job; } });
+				replay(false);
+				const xr0 = R.w.xo.length, lr0 = R.w.logs.length;
+				const r1 = await status(() => R.pp.execute(rp.id));
+				const d1 = R.disk(rp.id);
+				replay(true); // the file's own final_at removed too: the audit's record still refuses it
+				const r2 = await status(() => R.pp.execute(rp.id));
+				check("fix round I3: a finished plan set back to approved (kept assertion intact, decision redated) is refused as a replay: 409, LOG.md line, nothing ran, also without its final_at",
+					first.status === "done" && r1 === "409" && d1.status === "denied" && /already ended once/.test(d1.decision.reason) && r2 === "409" && R.w.xo.length === xr0
+					&& R.w.logs.slice(lr0).some((l) => l.includes(rp.id) && /replay/.test(l)), `${first.status} ${r1} ${r2} ${d1.decision?.reason}`);
 			}
 			// No passkey verifier (or an unreadable store): no verdict: 503, the plan stays approved and untouched.
 			const Y = world(root, "f8-nocreds", { deps: { approvalCredentials: undefined } });

@@ -23,7 +23,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readd
 import { basename, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
 import { ORIGIN_BROKER, verifyStoredAssertion, type Credential, type RetiredCredential, type VerifiedAssertion } from "./webauthn.ts";
-import { credentialTimeProblem, POLICY_RULES, policyRuleOf } from "./audit.ts";
+import { CONSOLE_ORIGIN, credentialTimeProblem, POLICY_RULES, policyRuleOf } from "./audit.ts";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
 import { loadProfiles } from "./sbxprofiles.ts";
@@ -211,6 +211,9 @@ type Deps = {
 	/** Approval follow-up F8: the passkeys' public keys, registered (`live`) and retired, that execute() re-verifies a kept
 	 *  passkey approval against. Throws when they cannot be read. Without it a passkey-approved plan is not started (503). */
 	approvalCredentials?: () => { live: Credential[]; retired: RetiredCredential[]; retiredError?: string };
+	/** Fix round (review I3): true when the audit chain already holds a FINAL record of this plan id (audit.ts covers). A plan
+	 *  that ended once never runs again, whatever its file says now (a replay). Without it only the file's own final_at counts. */
+	alreadyFinal?: (id: string) => boolean;
 	/** W0.6: where a plan's intermediate steps are written (one scrubbed line each; default: the broker's stdout log).
 	 *  Only the self-test sets it, to read them back. */
 	note?: (line: string) => void;
@@ -499,7 +502,7 @@ function approvedByPolicy(p: Plan): boolean {
 
 /** Approval follow-up F8: the console's stage-1 origin, accepted on a kept approval only when it is dated before deploy 2
  *  (CONSOLE_ORIGIN_UNTIL, when the console's approve route was removed); every later passkey approval is the broker page's. */
-export const CONSOLE_ORIGIN = "http://localhost:8470";
+export { CONSOLE_ORIGIN }; // audit.ts holds the one literal (fix round: no duplicate)
 export const CONSOLE_ORIGIN_UNTIL = "2026-12-13T18:54:48Z";
 /** F8: the fixed push when execute() refuses a plan whose approval does not verify (no plan id, verb or VM name). */
 export const UNVERIFIED_PUSH_TITLE = "Plan refused";
@@ -685,7 +688,7 @@ export function createPlans(d: Deps) {
 	 *                      yet; the quota is re-checked by execute() itself just below).
 	 *    autopilot         rb_*: only the autopilot's own plan (its reserved key prefix INTERNAL_KEY_PREFIX, refused over HTTP).
 	 *  A failed VM read is no verdict: it throws (503-like, the plan stays approved). */
-	async function policyStateRefusal(p: Plan): Promise<string | null> {
+	async function policyStateRefusal(p: Plan): Promise<string | { back: string } | null> {
 		const dc = p.decision;
 		if (!dc || dc.kind !== "approved" || !approvedByPolicy(p)) return null;
 		const rule = policyRuleOf(p.verb, dc.via, dc.policy_rule);
@@ -710,7 +713,11 @@ export function createPlans(d: Deps) {
 				if (vm.name === "xo") return "the Xen Orchestra VM is never contained by policy";
 				const owner = (vm.tags ?? []).find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
 				const own = (vm.tags ?? []).includes("sandbox") && typeof r?.by === "string" && r.by === owner;
-				return own || d.guardFinding?.(vm.uuid) ? null : "no policy allows this containment now (not the caller's own sandbox, and no guard finding for it)";
+				if (own || d.guardFinding?.(vm.uuid)) return null;
+				// Fix round (review minor): a containment the guard's finding approved, whose finding has cleared since (the guard
+				// paused it itself, 10 minutes passed, or it left act mode), is a state change, not a forgery: back to the owner.
+				if (typeof r?.policy === "string" && r.policy.startsWith("policy (PHASE8.md 8c: guard finding")) return { back: "the guard finding has cleared; approve to pause anyway" };
+				return "no policy allows this containment now (not the caller's own sandbox, and no guard finding for it)";
 			}
 			case "restore-rotation":
 				return typeof p.key === "string" && p.key.startsWith(ROTATION_KEY_PREFIX) && typeof r?.rotation === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.rotation)
@@ -720,7 +727,9 @@ export function createPlans(d: Deps) {
 				if (p.verb === "sandbox_create") return null;
 				const vm = await fresh(r?.vm);
 				const owner = (vm.tags ?? []).find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
-				if (vm.uuid !== r?.uuid || !(vm.tags ?? []).includes("sandbox") || owner !== r.owner) return "the sandbox is not the caller's own sandbox now";
+				// Fix round (review minor): the sandbox changed since (another VM under that name, no longer a sandbox, another owner):
+				// a state change, not a forgery: back to the owner.
+				if (vm.uuid !== r?.uuid || !(vm.tags ?? []).includes("sandbox") || owner !== r.owner) return { back: "the sandbox is not the caller's own sandbox now; approve to reset anyway" };
 				return null; // a contained sandbox is handled by execute()'s containment re-check (back to the owner)
 			}
 			case "autopilot":
@@ -2211,6 +2220,10 @@ export function createPlans(d: Deps) {
 		let p = load(id);
 		if (["executing", "resuming", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
+		// Fix round (review I3): a plan that ended once never runs again. Its file set back to "approved" (with its genuine kept
+		// assertion and a redated decision) would otherwise pass every check below; the audit chain's record of its end (or the
+		// file's own final_at stamp) refuses it. No plan legitimately leaves a final status.
+		if (typeof p.final_at === "string" || d.alreadyFinal?.(p.id)) refuseApproval(p, "this plan already ended once (its end is recorded): a replay");
 		// W0.3: whoever approved it (passkey, policy, window, autopilot), the plan runs only with the content it was approved
 		// with. A plan approved before approved_digest existed is never run: it is denied and must be proposed again.
 		// `bound` is checked again on every later re-read of the file in this call.
@@ -2222,11 +2235,24 @@ export function createPlans(d: Deps) {
 		// F8 (ruling): a policy approval re-proves its proposal-time condition in the broker's own state. The look-up may await
 		// XO: the plan is read again afterwards and must still be approved with the same content (as the containment re-check).
 		if (approvedByPolicy(p)) {
+			// Fix round (review I1): the digest checked BEFORE the await; the re-read file must have exactly that content, and its
+			// approval is checked again (a file swapped during the look-up is refused, never run).
+			const expect = p.approved_digest as string;
 			const why = await policyStateRefusal(p);
 			const again = load(id);
 			if (again.status !== "approved") return again;
 			p = again;
-			{ const nb = bindingRefusal(p, p.approved_digest); if (nb) refuseBinding(p, nb, false); }
+			{ const nb = bindingRefusal(p, expect); if (nb) refuseBinding(p, nb, false); }
+			refuseUnverified(p);
+			if (!approvedByPolicy(p)) refuseApproval(p, "its approval changed while it was checked");
+			if (why && typeof why === "object") {
+				// A state change since the policy approved it: the owner decides (a card, Touch ID), nothing runs now.
+				backToOwner(p); p.summary = `${p.summary} — ${why.back}`;
+				p.expires = new Date(now() + 86400_000).toISOString(); save(p);
+				note(`plan ${p.id} back to the owner (${why.back}): ${p.summary}`);
+				pushPending(p);
+				return p;
+			}
 			if (why) refuseApproval(p, why);
 		}
 		const bound = p.approved_digest as string;

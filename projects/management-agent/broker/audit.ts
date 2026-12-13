@@ -31,7 +31,9 @@ import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
 /** The two origins a passkey approval can carry, as LITERALS: stage-1 console approvals (:8470) must stay verifiable for ever.
  *  Since stage 2 (roadmap 3.2 Task 5) webauthn.ts has no console origin and no live ceremony accepts :8470; it stays HERE only,
  *  so records kept before the change-over still verify (verifyStoredAssertion takes the origin each record names). */
-export const AUDIT_ORIGINS: readonly string[] = ["http://localhost:8470", "http://localhost:8471"];
+/** The console's stage-1 origin (roadmap 3.2): the one literal kept for old approvals (plans.ts F8 imports it from here). */
+export const CONSOLE_ORIGIN = "http://localhost:8470";
+export const AUDIT_ORIGINS: readonly string[] = [CONSOLE_ORIGIN, "http://localhost:8471"];
 export const ZERO_HASH = "0".repeat(64);
 /** The statuses after which a plan never changes again ("resuming" and "executing" are not final; a plan sent back to the
  *  owner is "pending" again: not final). plans.ts uses the same set for its history marker. */
@@ -741,6 +743,9 @@ export function createAudit(d: AuditDeps) {
 		}
 		return out;
 	}
-	return { start, onPlanFinal, tick, view, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
+	/** Fix round (review I3): does the chain already cover this plan id (a record of a FINAL plan, or genesis's "ended
+	 *  before" list)? From the in-memory set kept by start() and every append: no scan per call. */
+	const covers = (id: string): boolean => covered.has(id);
+	return { start, onPlanFinal, tick, view, covers, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
 }
 export type Audit = ReturnType<typeof createAudit>;

@@ -593,7 +593,8 @@ try {
 		check("audit verify (F3): the OK line notes how many approvals rest on retired passkeys", r1.lines.includes("note: 1 approval rests on retired passkeys (each made before its passkey was retired)"), JSON.stringify(r1));
 		writeFileSync(join(home, "copy-retired.json"), "{damaged");
 		const r3 = await verifyAuditFiles({ ...paths, passkeys: join(home, "copy.json"), retired: join(home, "copy-retired.json") });
-		check("audit verify (I2a): a damaged retired file is named as the cause", r3.code === 1 && /retired passkey file is unreadable or damaged/.test(r3.lines[0]), JSON.stringify(r3));
+		check("audit verify (I2a, fix round): a damaged retired file is an approval-proof problem as at the broker: the approval it would prove cannot be checked (key-missing), links still checked, the file named",
+			r3.code === 1 && /^audit chain does NOT verify: 1 approval cannot be checked/.test(r3.lines[0]) && /intact/.test(r3.lines[0]) && r3.lines.some((l) => /retired passkey file is unreadable or damaged/.test(l)), JSON.stringify(r3));
 		const e9 = await verifyAuditFiles({ ...paths, pub: join(adir, "none.pub") });
 		check("audit verify: no key.pub is NOT verified", e9.code === 1 && /public key cannot be read/.test(e9.lines[0]), JSON.stringify(e9));
 		// Another broker key's key.pub: every signature fails.

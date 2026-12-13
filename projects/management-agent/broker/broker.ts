@@ -1393,6 +1393,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// Approval follow-up F8: the passkeys execute() re-verifies a kept approval against (the store `wa` points at, then its
 	// retired file). A store that cannot be read throws: execute() then answers 503 and leaves the plan approved (no verdict);
 	// a retired file that cannot be read is named, and only a plan whose passkey is not in the store waits on it (503).
+	// Fix round (review I3): a plan whose end the audit chain already holds never runs again.
+	alreadyFinal: (id: string) => audit?.covers(id) ?? false,
 	approvalCredentials: () => { const live = wa.credentials(); try { return { live, retired: wa.retiredCredentials() }; } catch (e: any) { return { live, retired: [], retiredError: String(e?.message ?? e).slice(0, 160) }; } },
 	approvalOptions: (purpose: string, origin: string = ORIGIN_BROKER) => wa.assertionOptions(purpose, origin), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans

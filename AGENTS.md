@@ -197,7 +197,17 @@ Since stage 2 the broker's own page is the ONLY place a plan is approved or a pa
   (rb_*). Otherwise the
   plan is denied (409, LOG.md line, fixed-text push) and the approval it could not verify is kept as `decision.unverified`
   (never `prior`, so the audit records no approval). Passkeys that cannot be read are no verdict: 503, the plan stays
-  approved. A plan file edited by hand cannot be made to run.
+  approved. A plan whose end the audit chain records (or whose file carries `final_at`) never runs again. A policy
+  approval whose broker-state condition no longer holds because things changed (a guard finding cleared, a sandbox's
+  owner changed) goes back to the owner as a card instead.
+  **What this refuses:** forged or moved passkey approvals (and a plan file swapped while it is checked), policy approvals
+  whose broker-state condition does not hold, and replays of plans that already ended. **What it does NOT cover:** a plan
+  file written by hand that claims the autopilot's key prefix (`autopilot-`), the restore rotation (its key prefix and a
+  week), or a sandbox owner (`resolved.by` = the sandbox's owner tag, also for an own-sandbox containment): those conditions
+  come from the file itself (deferred: broker-made policy plan ids or a broker HMAC). Anyone who can write the state folder
+  can also change the broker's other state there. The time bounds rest on `decision.at` / `approved_at`, which no
+  signature covers. A plan approved by a passkey that is retired before the plan runs still runs (it was approved before
+  the retirement): deny it on the console card if that is not wanted.
 - A plan with no agent tool waiting for it (the console's STOP and RELEASE, `sbx` and MCP plans) is started within a few
   seconds of the owner's Touch ID on the page: `agent/src/approval-watch.ts` reads the plans every 5 s while such a plan (or
   an agent plan) waits, and starts it through the minute loop's own start code (`ui.ts startHarnessPlan`) under one

@@ -284,23 +284,37 @@ export function webauthnSelftest(check: Check) {
 				gone.length === 1 && gone[0].id === idB && ret.length === 1 && ret[0].id === idB && ret[0].retired_at === new Date(clock).toISOString() && ret[0].note === "vanished"
 				&& typeof ret[0].spki === "string" && seen.length === 1 && (seen[0] as any[]).length === 1, JSON.stringify(ret));
 			check("F9: the next check finds nothing new (the snapshot follows the store; no second notice)", wv.reconcile().length === 0 && seen.length === 1 && wv.retiredCredentials().length === 1);
+			{
+				// Fix round (review minor): B restored by hand (from .bak), then removed by hand again: its retired_at moves to the
+				// second removal (the first kept in earlier_retired_at), so what it approved while back in the store still proves out.
+				const firstAt = wv.retiredCredentials()[0].retired_at;
+				const stR = JSON.parse(readFileSync(store, "utf8")); stR.credentials.push({ id: idB, spki: ret[0].spki, alg: ret[0].alg, created: ret[0].created, label: ret[0].label, fingerprint: ret[0].fingerprint }); writeFileSync(store, JSON.stringify(stR));
+				wv.reconcile(); // the snapshot now holds B again
+				clock += 3_600_000;
+				const stX = JSON.parse(readFileSync(store, "utf8")); stX.credentials = stX.credentials.filter((c: any) => c.id !== idB); writeFileSync(store, JSON.stringify(stX));
+				const again2 = wv.reconcile();
+				const r2 = wv.retiredCredentials().find((c) => c.id === idB) as any;
+				check("fix round: a passkey that vanishes again after a restore gets the later retired_at (one entry; the first kept as earlier_retired_at) and a notice",
+					again2.length === 1 && wv.retiredCredentials().length === 1 && r2.retired_at === new Date(clock).toISOString() && JSON.stringify(r2.earlier_retired_at) === JSON.stringify([firstAt]) && seen.length === 2,
+					JSON.stringify(r2));
+			}
 			// A hand edit followed by a save through the module (a registration) before any start: save() reconciles first.
 			const kc = softKey();
 			const idA = ka.credId.toString("base64url");
 			const st2 = JSON.parse(readFileSync(store, "utf8")); st2.credentials = []; writeFileSync(store, JSON.stringify(st2)); // the first-use switch's empty store
 			const regC = outcome(() => wv.register(regBody(kc, wv.registrationOptions(ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER));
 			check("F9: a save after a hand edit retires the vanished passkey first (none lost from the snapshot)",
-				regC === "ok" && wv.retiredCredentials().some((c) => c.id === idA && c.note === "vanished") && seen.length === 2, regC);
+				regC === "ok" && wv.retiredCredentials().some((c) => c.id === idA && c.note === "vanished") && seen.length === 3, regC);
 			// A store that cannot be read retires nothing and keeps the snapshot.
 			const before = readFileSync(snap, "utf8");
 			writeFileSync(store, "{damaged");
 			const none = wv.reconcile();
-			check("F9: a damaged store retires nothing and leaves the snapshot as it was", none.length === 0 && readFileSync(snap, "utf8") === before && seen.length === 2);
+			check("F9: a damaged store retires nothing and leaves the snapshot as it was", none.length === 0 && readFileSync(snap, "utf8") === before && seen.length === 3);
 			// No snapshot yet (the first start after this change): only the snapshot is written.
 			const fresh = join(dir, "passkeys-fresh.json");
 			writeFileSync(fresh, JSON.stringify({ credentials: [] }));
 			const wf = createWebAuthn(fresh, { onVanished: () => { seen.push([]); } });
-			check("F9: the first check with no snapshot only writes one", wf.reconcile().length === 0 && JSON.parse(readFileSync(webauthnModule.seenFileOf(fresh), "utf8")).credentials.length === 0 && seen.length === 2);
+			check("F9: the first check with no snapshot only writes one", wf.reconcile().length === 0 && JSON.parse(readFileSync(webauthnModule.seenFileOf(fresh), "utf8")).credentials.length === 0 && seen.length === 3);
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

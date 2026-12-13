@@ -66,6 +66,25 @@ export function readRetired(file: string): RetiredCredential[] {
 	if (!s || typeof s !== "object" || !Array.isArray(s.credentials)) throw new WebAuthnError(`the retired passkey file (${file.split("/").pop()}) is unreadable or damaged`);
 	return s.credentials.filter((c: any) => c && typeof c === "object" && typeof c.id === "string" && typeof c.spki === "string");
 }
+/** Fix round (review minor): append `leaving` credentials to a retired list. One already there left the store AGAIN (it was
+ *  restored, e.g. from passkeys.json.bak, and removed once more): its retired_at moves to this later time (the earlier one is
+ *  kept in `earlier_retired_at`), so approvals it made while it was back in the store still prove out. Returns the new list
+ *  and the entries added or refreshed. */
+function mergeRetired(old: RetiredCredential[], leaving: RetiredCredential[]): { list: RetiredCredential[]; changed: RetiredCredential[] } {
+	const list = old.map((c) => ({ ...c }));
+	const changed: RetiredCredential[] = [];
+	for (const c of leaving) {
+		const i = list.findIndex((x) => x.id === c.id);
+		if (i < 0) { list.push(c); changed.push(c); continue; }
+		const prev = list[i];
+		if (Date.parse(c.retired_at) > Date.parse(prev.retired_at)) {
+			const earlier = [...(Array.isArray((prev as any).earlier_retired_at) ? (prev as any).earlier_retired_at : []), prev.retired_at];
+			list[i] = { ...prev, retired_at: c.retired_at, ...(c.note ? { note: c.note } : {}), earlier_retired_at: earlier } as RetiredCredential;
+			changed.push(list[i]);
+		}
+	}
+	return { list, changed };
+}
 /** Atomic write of a small JSON file, mode 600 (the store's own way: temporary file, flush, rename). */
 function writeJsonAtomic(file: string, value: unknown): void {
 	mkdirSync(dirname(file), { recursive: true });
@@ -216,10 +235,10 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 		let added: RetiredCredential[] = [];
 		if (gone.length) {
 			const old = readRetired(retiredFile); // throws on a damaged retired file: nothing is lost (the snapshot is kept)
-			const known = new Set(old.map((c) => c.id));
 			const at = new Date(now()).toISOString();
-			added = gone.filter((c) => !known.has(c.id)).map((c) => ({ ...pub(c), retired_at: at, note: "vanished" }));
-			if (added.length) writeJsonAtomic(retiredFile, { credentials: [...old, ...added] });
+			const m = mergeRetired(old, gone.map((c) => ({ ...pub(c), retired_at: at, note: "vanished" })));
+			added = m.changed;
+			if (added.length) writeJsonAtomic(retiredFile, { credentials: m.list });
 		}
 		writeSeen(s.credentials);
 		if (added.length) { try { opts.onVanished?.(added.map((c) => ({ ...c }))); } catch { /* a notice never stops the store */ } }
@@ -237,10 +256,9 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 		const leaving = (Array.isArray(before) ? before : []).filter((c) => c && typeof c.id === "string" && !keep.has(c.id));
 		if (leaving.length) {
 			const old = readRetired(retiredFile);
-			const known = new Set(old.map((c) => c.id));
 			const at = new Date(now()).toISOString();
-			const add = leaving.filter((c) => !known.has(c.id)).map(({ id, spki, alg, created, label, fingerprint }) => ({ id, spki, alg, created, label, fingerprint, retired_at: at }));
-			if (add.length) writeJsonAtomic(retiredFile, { credentials: [...old, ...add] });
+			const m = mergeRetired(old, leaving.map(({ id, spki, alg, created, label, fingerprint }) => ({ id, spki, alg, created, label, fingerprint, retired_at: at })));
+			if (m.changed.length) writeJsonAtomic(retiredFile, { credentials: m.list });
 		}
 		const tmp = `${storeFile}.tmp`;
 		const fd = openSync(tmp, "w", 0o600);
