@@ -176,7 +176,14 @@ case $sub in
       name-label) cat $V/name ;;
       power-state) cat $V/power ;;
       tags) local -a tl=(${(f)"$(cat $V/tags 2>/dev/null)"}); local IFS=", "; print -r -- "${(j:, :)tl}" ;;
-      other-config) [[ -f $V/oc/${a[param-key]} ]] && cat $V/oc/${a[param-key]} || { print -u2 "Key not found"; exit 1; } ;;
+      other-config)
+        # vif-before-unpause (restore-cleanup): the SECOND read of restore-test-plan on the copy (the identity check inside
+        # the dom0 unpause, after the ident and state reads from the Mac) adds a VIF, so only the same-call count on dom0
+        # can stop the unpause
+        if [[ -e $S/flag-vif-before-unpause && $u == $RST_COPY && ${a[param-key]} == restore-test-plan ]]; then
+          print x >> $S/planreads; (( $(wc -l < $S/planreads) == 2 )) && print -r -- $u > $S/vif/00000000-0000-4000-8000-0000000f0006
+        fi
+        [[ -f $V/oc/${a[param-key]} ]] && cat $V/oc/${a[param-key]} || { print -u2 "Key not found"; exit 1; } ;;
       start-time) cat $V/start ;;
       dom-id) cat $V/domid ;;
       is-a-template|is-a-snapshot|is-control-domain)
@@ -242,6 +249,11 @@ case $sub in
     [[ -e $S/flag-tag-lost ]] && { grep -vxF restore-test $V/tags > $V/tags.n; command mv -f $V/tags.n $V/tags; }
     [[ -e $S/flag-rto-change ]] && print -r -- $RST_OTHER > $V/oc/restore-test-of
     [[ -e $S/flag-plan-change ]] && print -r -- p-otherplan0001 > $V/oc/restore-test-plan
+    # restore-cleanup flags: the request refused; a VIF added while the copy shuts down (it stays running); a TERM to
+    # the job during the shutdown wait (the copy stays running)
+    [[ -e $S/flag-shutdown-fail ]] && exit 1
+    [[ -e $S/flag-vif-at-shutdown ]] && { print -r -- $u > $S/vif/00000000-0000-4000-8000-0000000f0007; exit 0; }
+    [[ -e $S/flag-term-at-shutdown ]] && { kill -TERM $(<$S/scriptpid); exit 0; }
     [[ -e $S/flag-shutdown-stuck ]] && exit 0
     print halted > $V/power; print -- -1 > $V/domid ;;
   vm-uninstall)

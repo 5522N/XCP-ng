@@ -158,6 +158,9 @@ The broker proves that each long-lived VM's newest XO backup restores and boots,
 - The ledger is `~/.local/share/vmh000-xcpng/restores/<source uuid>.jsonl`; `GET /v1/restores` serves it with the next test and
   any leftover copies. A copy (tag `restore-test`) is never listed as a guest (`/v1/vms`, availability).
 - The broker never signals a restore job; exit 143 with no final line settles `interrupted`.
+- `RESTORE_OFF=1` (exactly) in the broker's environment stops the rotation and makes both verbs refuse ("restores off");
+  `GET /v1/restores` still serves the ledger. A source name must start with a letter or digit, with single spaces only between
+  characters, at most 63 characters (so its copy's name fits the lock's name rule).
 
 ## VMs from installer ISOs
 

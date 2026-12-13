@@ -15,7 +15,7 @@
 // Imports nothing from broker.ts (importing that starts a broker) and nothing from plans.ts (plans.ts imports this file).
 import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isRestoreCopy, isSandbox } from "./vmtags.ts";
+import { isRestoreCopy, isSandbox, RESTORE_COPY_NAME_RE, RESTORE_SOURCE_NAME_RE } from "./vmtags.ts";
 
 /** The job scripts (in projects/xcpng-migration/scripts). restore-cleanup.sh is the CONTRACT this task defines for a later
  *  task (args <copy uuid> <source uuid> <stamp plan id> <cleanup plan id>, the stamp being the copy's other-config
@@ -27,8 +27,9 @@ export const RESTORE_TEST_SCRIPT = "restore-test.sh";
 export const RESTORE_CLEANUP_SCRIPT = "restore-cleanup.sh";
 /** The copy's name prefix (R2) and the tag XO's import and the job put on it (R3, vmtags.ts). */
 export const COPY_PREFIX = "[restore test] ";
-/** A source name the job accepts (restore-test.sh: `[A-Za-z0-9 ._-]`, 1 to 64 characters). */
-export const SOURCE_NAME_RE = /^[A-Za-z0-9 ._-]{1,64}$/;
+/** A source name the broker accepts: vmtags.ts's one rule (fix round 1), a subset of what restore-test.sh takes, so its
+ *  copy's real name always fits the lock's name rule. */
+export const SOURCE_NAME_RE = RESTORE_SOURCE_NAME_RE;
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** The rotation's plan keys: "console-" so the agent's console runner executes the card once the owner approves it
  *  (agent/src/ui.ts runsAfterApproval); the whole prefix is reserved (plans.ts create() refuses it from callers). */
@@ -164,7 +165,7 @@ export type Proof = {
 	screenshot: string | null; chain: { points: number | null; newest_age_s: number | null; gaps_7d: number | null }; throughput_gib_min: number | null;
 };
 const PROOF_MAX = 8192;
-const COPY_NAME_RE = /^\[restore test\] [A-Za-z0-9 ._-]{1,64} \(\d{8}T\d{6}Z\)$/;
+const COPY_NAME_RE = RESTORE_COPY_NAME_RE;
 /** The JSON after "PROOF " (the line before the job's last), or null when it is too long, not JSON or not an object. */
 export function parseProof(json: string): Proof | null {
 	if (typeof json !== "string" || json.length > PROOF_MAX) return null;
@@ -278,6 +279,9 @@ export function createRestores(d: RestoresDeps) {
 	const now = () => (d.now ? d.now() : Date.now());
 	const ledger = createRestoreLedger(d.stateDir);
 	const stateFile = join(ledger.dir, "rotation.json");
+	/** When the leftovers' first-seen times were last refreshed from XO's list (ms; 0 = never in this process). */
+	let lastSeenRead = 0;
+	const SEEN_EVERY_MS = 3600_000;
 	const note = (t: string) => { try { (d.note ?? ((l: string) => console.log(`${new Date().toISOString()} restores: ${l}`)))(oneLine(t, 400)); } catch { /* best effort */ } };
 	type RotState = { week: string; days: Record<string, { at: string; plan?: string; vm?: string; skipped?: string }>; seen: Record<string, string> };
 	const readState = (): RotState => {
@@ -317,8 +321,9 @@ export function createRestores(d: RestoresDeps) {
 			const sl = slotState(t);
 			let st: RotState = s0.week === sl.week ? s0 : { week: sl.week, days: {}, seen: s0.seen };
 			// Leftover first-seen times (the "since" of /v1/restores when no run recorded the copy).
+			// Read XO's list for this at most once an hour (review minor 1: no steady load every minute, all week).
 			let vmsNow: any[] | null = null;
-			try { vmsNow = await d.vms(); } catch { vmsNow = null; }
+			if (t.getTime() - lastSeenRead >= SEEN_EVERY_MS) { lastSeenRead = t.getTime(); try { vmsNow = await d.vms(); } catch { vmsNow = null; } }
 			if (vmsNow) {
 				const left = leftoversOf(vmsNow).map((v) => String(v.uuid));
 				const seen: Record<string, string> = {};
