@@ -1,4 +1,5 @@
 #!/bin/zsh
+# Run only by hand, one at a time, never in parallel with other Keychain users (securityd crash 2026-12-13).
 # memory-ctl-stubtest.sh: stub tests for memory-ctl.sh (roadmap 3.3, Task 2). Nothing live: a stub broker (node, on a random
 # loopback port, BROKER_URL) that records every request, and a scratch Keychain (VMH_KEYCHAIN) holding stub tokens. The real
 # Keychain and the live broker (8471) are never touched; the run refuses to start unless both scratch settings are in force.
@@ -7,10 +8,25 @@ set -u
 here=${0:A:h}
 script=${MEMORY_CTL_SCRIPT:-$here/memory-ctl.sh}
 work=$(mktemp -d /tmp/memory-ctl-stubtest.XXXXXX) || exit 1
-kc=$work/scratch.keychain-db
 stub_pid=""
-trap '[[ -n $stub_pid ]] && kill $stub_pid 2>/dev/null; security delete-keychain $kc >/dev/null 2>&1; /bin/rm -rf $work' EXIT
-security create-keychain -p "" $kc >/dev/null 2>&1 && security unlock-keychain -p "" $kc >/dev/null 2>&1 || { echo "cannot make the scratch Keychain"; exit 1; }
+kc=$work/scratch.keychain-db
+kc_pass="vmh000-scratch-$$"   # known password of the SCRATCH keychain only (never a real secret)
+# The user's Keychain search list before the scratch keychain exists: `security create-keychain` adds a new keychain to the
+# search list, so the list is put back at once (the scratch keychain is only ever named by path, through VMH_KEYCHAIN).
+saved_list=("${(@f)$(security list-keychains -d user 2>/dev/null | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')}")
+# EXIT trap at the top level: delete the scratch keychain (security delete-keychain, never rm of the .keychain-db alone),
+# put the search list back, then remove the scratch folder.
+trap '[[ -n $stub_pid ]] && kill $stub_pid 2>/dev/null; security delete-keychain $kc >/dev/null 2>&1; (( ${#saved_list} )) && security list-keychains -d user -s "${saved_list[@]}" >/dev/null 2>&1; /bin/rm -rf $work' EXIT
+# Known password, unlocked, and NO automatic lock (no timeout, no lock on sleep): a locked scratch keychain is what makes
+# macOS ask for its password. Nothing in this test ever locks it.
+security create-keychain -p "$kc_pass" $kc >/dev/null 2>&1 \
+  && { (( ${#saved_list} == 0 )) || security list-keychains -d user -s "${saved_list[@]}" >/dev/null 2>&1; } \
+  && security unlock-keychain -p "$kc_pass" $kc >/dev/null 2>&1 \
+  && security set-keychain-settings $kc >/dev/null 2>&1 \
+  || { echo "cannot make the scratch Keychain"; exit 1; }
+# Never on the search list, never the default.
+security list-keychains -d user 2>/dev/null | grep -qF -- "${work:t}" && { echo "REFUSED: the scratch Keychain is on the search list"; exit 1; }
+security default-keychain -d user 2>/dev/null | grep -qF -- "${work:t}" && { echo "REFUSED: the scratch Keychain is the default"; exit 1; }
 export VMH_KEYCHAIN=$kc
 unset BROKER_TOKEN
 source $here/secrets.sh
@@ -18,8 +34,11 @@ source $here/secrets.sh
 # Stub tokens (scratch only): the admin one and the ordinary one, both in the scratch Keychain.
 admin_tok=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 40)
 read_tok=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 40)
-print -rn -- $admin_tok | secret_put BROKER_ADMIN_TOKEN || { echo "cannot store the stub admin token"; exit 1; }
-print -rn -- $read_tok | secret_put BROKER_TOKEN || { echo "cannot store the stub read token"; exit 1; }
+# Delete before every put: secrets.sh's add-generic-password -U must only ever CREATE an item (an update with -T changes the
+# access list and makes macOS ask for the keychain's password).
+put() { security delete-generic-password -s $VMH_SERVICE -a $1 $VMH_KEYCHAIN >/dev/null 2>&1; secret_put $1; }
+print -rn -- $admin_tok | put BROKER_ADMIN_TOKEN || { echo "cannot store the stub admin token"; exit 1; }
+print -rn -- $read_tok | put BROKER_TOKEN || { echo "cannot store the stub read token"; exit 1; }
 
 # ---- the stub broker: records { method, url, auth, origin, body } per request; answers like the real routes ----
 cat > $work/stub.mjs <<'STUBEOF'
