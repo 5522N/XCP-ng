@@ -85,6 +85,7 @@ case $1 in
       { cat $S/vm/$RST_SRC/tags; print restore-test; } > $V/tags
       print halted > $V/power; print 19700101T00:00:00Z > $V/start; print -- -1 > $V/domid
       print true > $V/oc/auto_poweron
+      [[ -e $S/flag-copy-stale-plan ]] && print -r -- p-oldplan000001 > $V/oc/restore-test-plan
       print -r -- $c > $S/vif/00000000-0000-4000-8000-0000000f0001
       print -r -- $c > $S/vif/00000000-0000-4000-8000-0000000f0002
       [[ -e $S/flag-vif-stick ]] && touch $S/vifstick-00000000-0000-4000-8000-0000000f0002
@@ -161,7 +162,9 @@ u=${a[uuid]-}
 V=$S/vm/$u
 case $sub in
   vm-list)
-    if [[ -n ${a[uuid]-} ]]; then [[ -d $V ]] && print -r -- $u || print ""
+    if [[ -n ${a[uuid]-} ]]; then
+      [[ -e $S/flag-vmlist-fail-after-uninstall && $u == $RST_COPY && ! -d $V && -e $S/uninstalled ]] && exit 1
+      [[ -d $V ]] && print -r -- $u || print ""
     elif [[ -n ${a[snapshot-of]-} ]]; then
       [[ -e $S/flag-snaplist-fail ]] && exit 1
       [[ ${a[is-a-snapshot]-} == true && -e $S/flag-has-snapshot && ${a[snapshot-of]} == $RST_COPY ]] && print 00000000-0000-4000-8000-0000000005aa || print ""
@@ -176,7 +179,10 @@ case $sub in
       other-config) [[ -f $V/oc/${a[param-key]} ]] && cat $V/oc/${a[param-key]} || { print -u2 "Key not found"; exit 1; } ;;
       start-time) cat $V/start ;;
       dom-id) cat $V/domid ;;
-      is-a-template|is-a-snapshot|is-control-domain) print false ;;
+      is-a-template|is-a-snapshot|is-control-domain)
+        # isolate-err-once: the first identity read of the copy fails, so the first isolate answers ERROR
+        if [[ -e $S/flag-isolate-err-once && $u == $RST_COPY && ! -e $S/isoerr-done ]]; then touch $S/isoerr-done; exit 1; fi
+        print false ;;
       os-version) [[ -s $V/osver ]] && print "name: Fake Linux; major: 9" || print "<not in database>" ;;
       PV-drivers-detected) [[ -e $V/pvdrv ]] && print true || print false ;;
       platform) [[ ${a[param-key]-} == viridian && $u == $RST_SRC && -e $S/flag-windows ]] && print true || print false ;;
@@ -204,7 +210,7 @@ case $sub in
     local -a r=(${=$(<$S/vbd/$u)})
     case ${a[param-name]} in type) print $r[2] ;; vdi-uuid) [[ $r[3] == - ]] && print "<not in database>" || print -r -- $r[3] ;; empty) print $r[4] ;; esac ;;
   vdi-param-get) cat $S/vdi/$u ;;
-  vdi-list) [[ -f $S/vdi/$u ]] && print -r -- $u || print "" ;;
+  vdi-list) [[ -e $S/flag-vdi-list-fail ]] && exit 1; [[ -f $S/vdi/$u ]] && print -r -- $u || print "" ;;
   vdi-destroy)
     [[ $u == $RST_SRC_VDI ]] && viol "vdi-destroy of the source disk"
     [[ -n $(vbds_where 3 $u) ]] && viol "vdi-destroy of a disk with a VBD"
@@ -235,6 +241,7 @@ case $sub in
     (( ${flags[(I)--force]} )) || [[ -n ${a[force]-} ]] && viol "forced shutdown"
     [[ -e $S/flag-tag-lost ]] && { grep -vxF restore-test $V/tags > $V/tags.n; command mv -f $V/tags.n $V/tags; }
     [[ -e $S/flag-rto-change ]] && print -r -- $RST_OTHER > $V/oc/restore-test-of
+    [[ -e $S/flag-plan-change ]] && print -r -- p-otherplan0001 > $V/oc/restore-test-plan
     [[ -e $S/flag-shutdown-stuck ]] && exit 0
     print halted > $V/power; print -- -1 > $V/domid ;;
   vm-uninstall)
@@ -242,7 +249,7 @@ case $sub in
     [[ ${a[force]-} == true ]] || exit 1
     for f in $S/vbd/*(N); do local -a r=(${=$(<$f)}); if [[ $r[1] == $u ]]; then [[ $r[2] == Disk && $r[5] == true ]] && command rm -f -- $S/vdi/$r[3]; command rm -f -- $f; fi; done
     for f in $S/vif/*(N); do [[ $(<$f) == $u ]] && command rm -f -- $f; done
-    command rm -rf -- $V ;;
+    command rm -rf -- $V; touch $S/uninstalled ;;
   *) print -u2 "fake xe: unknown $sub"; exit 1 ;;
 esac
 exit 0' > $B/xe
@@ -263,6 +270,7 @@ new_host() {
   local f; for f in "$@"; do touch $S/flag-$f; done
   [[ -e $S/flag-low-storage ]] && print -r -- "00000000-0000-4000-8000-00000000500a 1000000000000 990000000000" > $S/sr
   [[ -e $S/flag-over80 ]] && print -r -- "00000000-0000-4000-8000-00000000500a 1000000000000 700000000000" > $S/sr
+  [[ -e $S/flag-source-rto ]] && print -r -- $OTHER > $S/vm/$SRC/oc/restore-test-of
   command rm -rf -- $H/.local/share/vmh000-xcpng/restores $H/.local/share/vmh000-xcpng/ops.lock
   return 0
 }
@@ -390,7 +398,7 @@ run_live guest-a $SRC
 inv G
 
 # ===== H. R2 legs: each refusal keeps the copy =====
-for fl step in tag-lost guard rto-change guard shared-vdi guard cd-iso guard has-snapshot guard; do
+for fl step in tag-lost guard rto-change guard plan-change guard shared-vdi guard cd-iso guard has-snapshot guard; do
   new_host $fl
   run_live guest-a $SRC
   [[ $rc == 1 && $last == "RESTORE_FAILED $step "* ]] && ok "H $fl: RESTORE_FAILED $step" || bad "H $fl: rc $rc last '$last'"
@@ -517,6 +525,34 @@ new_host pv-only
 run_live guest-a $SRC
 [[ $rc == 1 && $last == "RESTORE_FAILED boot "* ]] && ok "R5: Linux source with PV drivers but no os-version -> RESTORE_FAILED boot" || bad "R5: rc $rc last '$last'"
 inv R5
+# ===== fix round 2 =====
+# F1 (minor a) an isolate that answers ERROR once is retried by fail(): the kept copy ends isolated
+new_host isolate-err-once
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED isolate "* ]] && copy_isolated && [[ $(copy_power) == halted ]] && ! has "xe vm-start" &&
+  ok "F1: a failed first isolation is retried on the failure path: the kept copy is isolated" || bad "F1: rc $rc last '$last' isolated=$(copy_isolated && print yes || print no)"
+inv F1
+# F2 (minor b) the leftover look-up fails closed: an xe error is a possible leftover, never RESTORE_OK
+for fl in vdi-list-fail vmlist-fail-after-uninstall; do
+  new_host $fl
+  run_live guest-a $SRC
+  [[ $rc == 1 && $last == "RESTORE_FAILED uninstall "*"?"* ]] && ok "F2 $fl: unreadable leftover check -> RESTORE_FAILED uninstall with '?'" || bad "F2 $fl: rc $rc last '$last'"
+  inv "F2 $fl"
+done
+# F3 (minor 3) a source that is itself a restore copy (restore-test-of set) is refused before any restore
+new_host source-rto
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED source "* ]] && ! has "xo-backup restore" && ok "F3: a source carrying restore-test-of -> RESTORE_FAILED source, nothing restored" || bad "F3: rc $rc last '$last'"
+# F4 the copy is stamped with this plan; another plan's marker on the imported VM is refused
+new_host
+run_live guest-a $SRC
+has "other-config:restore-test-plan=$PLAN" && ok "F4: isolation stamps other-config:restore-test-plan=<plan id>" || bad "F4: no plan stamp"
+new_host copy-stale-plan
+run_live guest-a $SRC
+[[ $rc == 1 && $last == "RESTORE_FAILED isolate "* ]] && ! has "xe vm-start" && ! has "xe vif-destroy" && ! has vm-uninstall &&
+  ok "F4: an imported VM already marked by another plan -> RESTORE_FAILED isolate, nothing written" || bad "F4 stale: rc $rc last '$last'"
+inv "F4 stale"
+
 # R6 the screenshot bridge runs on the vnc venv's interpreter, on a socket number derived from the plan id
 new_host
 run_live guest-a $SRC

@@ -11,7 +11,8 @@
 #   gates     only the exact RESTORE_DRYRUN=1 means a dry run (any other non-empty value is refused); a live run needs
 #             the ops lock to be this plan's (holder broker-plan:<plan-id>) and held by THIS script's parent (the
 #             broker's job wrapper), exactly as firmware-apply.sh; the source must not be the XO VM (SITE_XO_UUID), must
-#             exist on dom0 under that name, and must not be a sandbox or a restore copy itself
+#             exist on dom0 under that name, and must not be a sandbox or a restore copy itself (tag restore-test or
+#             other-config:restore-test-of)
 #   backups   XO's restore points for the VM (xo-backup.sh list): none = refused. Chain health (Ambition 3): number of
 #             points, the newest one's age, and the number of 24 h windows in the last 7 days without a point; a gap or
 #             a newest point older than 36 h is printed as a finding (STEP chain), it does not fail the proof
@@ -28,9 +29,11 @@
 #             at most 80 % used (else the copy is kept, halted, never started). An XO import cannot be cancelled from
 #             here (that would need a change to xo-vm/xo-backup.mjs, which is deployed on the XO VM): the 80 % rule is
 #             checked before (predicted) and after (measured), not during
-#   isolate   R3 on dom0 (host/restore-dom0.sh isolate): every VIF destroyed, inherited tags vmh-agent, agent-built,
+#   isolate   R3 on dom0 (host/restore-dom0.sh isolate; refused when the VM already carries ANOTHER plan's
+#             other-config:restore-test-plan, i.e. it is not this plan's fresh import): every VIF destroyed, inherited tags vmh-agent, agent-built,
 #             os:*, sbx-*, hostkey-* removed, tags restore-test, no-auto-patch, maintenance added,
-#             other-config:restore-test-of=<source uuid> set, other-config:auto_poweron removed. Then READ BACK
+#             other-config:restore-test-of=<source uuid> and restore-test-plan=<plan id> set (the destroy guard requires
+#             both), other-config:auto_poweron removed. Then READ BACK
 #             (readback) and judged here: any mismatch stops the run before the start, the copy kept halted
 #   start     restore-dom0.sh start: in ONE dom0 invocation it re-checks zero VIFs and the tags, starts the copy PAUSED,
 #             counts its VIFs again on the built domain and only with zero unpauses it (review focus 1: the copy never
@@ -161,16 +164,18 @@ kv() { print -r -- "$1" | sed -n "s/^$2 //p" | head -1; }
 # forbidden_tag <tag>: the inherited tags R3 removes (the same list as host/restore-dom0.sh)
 forbidden_tag() { [[ $1 == vmh-agent || $1 == agent-built || $1 == os:* || $1 == sbx-* || $1 == hostkey-* ]]; }
 
-# judge_isolation <readback text> <source uuid>: R3's read-back, judged. Returns 0 when the copy is halted, named with the
-# prefix, has zero VIFs, carries restore-test, no-auto-patch and maintenance and none of the inherited tags, names the
-# source in restore-test-of and has no auto_poweron; else prints the first reason and returns 1.
+# judge_isolation <readback text> <source uuid> <plan id>: R3's read-back, judged. Returns 0 when the copy is halted, named
+# with the prefix, has zero VIFs, carries restore-test, no-auto-patch and maintenance and none of the inherited tags, names
+# the source in restore-test-of and THIS plan in restore-test-plan, and has no auto_poweron; else prints the first reason
+# and returns 1.
 judge_isolation() {
-  local o=$1 src=$2 t
+  local o=$1 src=$2 pl=$3 t
   local -a tags=(${(f)"$(print -r -- "$o" | sed -n 's/^TAG //p')"})
   [[ $(kv "$o" VIFS) == 0 ]] || { print -r -- "the copy has ${$(kv "$o" VIFS):-an unknown number of} VIF(s)"; return 1; }
   [[ $(kv "$o" POWER) == halted ]] || { print -r -- "the copy is not halted"; return 1; }
   [[ $(kv "$o" NAME_OK) == yes ]] || { print -r -- "the copy's name lacks the prefix"; return 1; }
   [[ $(kv "$o" RTO) == $src ]] || { print -r -- "other-config:restore-test-of does not name the source"; return 1; }
+  [[ -n $pl && $(kv "$o" PLAN) == $pl ]] || { print -r -- "other-config:restore-test-plan does not name this plan"; return 1; }
   [[ $(kv "$o" AUTOPOWER) == no ]] || { print -r -- "other-config:auto_poweron is still set"; return 1; }
   for t in restore-test no-auto-patch maintenance; do (( ${tags[(Ie)$t]} )) || { print -r -- "the tag $t is missing"; return 1; }; done
   for t in $tags; do forbidden_tag $t && { print -r -- "the inherited tag $t is still there"; return 1; }; done
@@ -193,7 +198,7 @@ vnc_port() { print -r -- $(( 6100 + $(print -rn -- "$1" | cksum | cut -d' ' -f1)
 src_name=${1-} src_uuid=${2-} plan_id=${3-}
 DRY=0; [[ ${RESTORE_DRYRUN-} == 1 ]] && DRY=1
 final_done=0 stop_req=0 proof_ready=0 shut_tried=0
-copy="" copy_uuid="" copy_name="" copy_gone=0 leftovers="" iso_tried=0 tmp="" rp_id="" rp_age="" import_s="" boot_s="" shutdown_s="" shot="" copy_bytes=""
+copy="" copy_uuid="" copy_name="" copy_gone=0 leftovers="" iso_ok=0 tmp="" rp_id="" rp_age="" import_s="" boot_s="" shutdown_s="" shot="" copy_bytes=""
 c_points="" c_age="" c_gaps="" c_size="" c_id=""
 typeset -A checks=(vifs_zero "" start_time_new "" guest_metrics "" cpu_advancing "" clean_shutdown "")
 name_safe=${${src_name//[^A-Za-z0-9 ._-]/?}[1,64]}
@@ -312,7 +317,7 @@ fail() {
   elif [[ -n $copy ]]; then
     st=$(copy_power)
     # Every exit after the import leaves an ISOLATED copy (review fix 3): if the isolation was never tried, try it now.
-    if [[ $st == halted ]] && (( ! iso_tried )); then iso_tried=1; rd $T_CALL isolate $copy $src_uuid >/dev/null; fi
+    if [[ $st == halted ]] && (( ! iso_ok )); then try_isolate; fi
     if [[ $st == running ]] && (( ! shut_tried )); then
       step shutdown "clean shutdown of the copy after the failure (limit ${T_SHUTDOWN} s; never forced)"
       shutdown_copy; st=$(copy_power)
@@ -341,7 +346,7 @@ term_exit() {
   local st
   if [[ -n $copy ]] && (( ! copy_gone )); then
     st=$(copy_power)
-    if [[ $st == halted ]] && (( ! iso_tried )); then iso_tried=1; rd $T_CALL isolate $copy $src_uuid >/dev/null; fi
+    if [[ $st == halted ]] && (( ! iso_ok )); then try_isolate; fi
     if [[ $st == running ]]; then
       rd $T_TERM shutdown $copy >/dev/null
       step stopped "terminated: a clean shutdown of copy $copy was requested and waited for at most ${T_TERM} s; the copy is kept"
@@ -355,6 +360,9 @@ term_exit() {
   exit 143
 }
 chk_stop() { (( stop_req )) && term_exit; return 0; }
+# try_isolate: the isolation again, for the failure and TERM paths, while no isolate has answered ISOLATED (review minor a:
+# an isolate cut short by a signal, or answering ERROR, is retried; a refusal by dom0 is harmless). Sets iso_ok on success.
+try_isolate() { [[ -n $(kv "$(rd $T_CALL isolate $copy $src_uuid $plan_id)" ISOLATED) ]] && iso_ok=1; return 0; }
 # pause_copy: a VIF on the RUNNING copy: freeze it at once (restore-dom0.sh pause; xe vm-pause, not a hard action) instead
 # of a clean shutdown that would let it run for minutes; fail() then finds it paused and leaves it so (review, minor 1).
 pause_copy() { kv "$(rd $T_CALL pause $copy)" PAUSED >/dev/null; }
@@ -383,6 +391,8 @@ o=$(rd $T_CALL source $src_uuid)
 [[ $(kv "$o" NAME) == $src_name ]] || fail source "the VM with this uuid is not named ${name_safe}"
 src_tags=(${(f)"$(print -r -- "$o" | sed -n 's/^TAG //p')"})
 (( ${src_tags[(Ie)sandbox]} || ${src_tags[(Ie)restore-test]} )) && fail source "a sandbox or a restore copy is never restore-tested"
+# A VM carrying other-config:restore-test-of is a restore copy (review minor 3), whatever its tags say.
+[[ $(kv "$o" RTO) == - ]] || fail source "the VM carries other-config:restore-test-of: a restore copy is never restore-tested"
 src_disk=$(kv "$o" DISKBYTES); [[ $src_disk =~ '^[0-9]+$' ]] || src_disk=0
 src_win=$(kv "$o" WINDOWS); [[ $src_win == yes ]] || src_win=no
 step source "${name_safe} is $(kv "$o" POWER), disks $(( src_disk / 1073741824 )) GiB"
@@ -454,16 +464,15 @@ rp_ep=$(iso_epoch "$(print -r -- "$rl" | jq -r '.timestamp | strings' 2>/dev/nul
 # Before ANY other check or exit (review fix 3): from here on every ending leaves an isolated copy (no VIF, no inherited
 # identity tags, no auto_poweron), so even a copy kept by a failure can never come up as the live guest.
 step isolate "destroying every VIF, fixing the tags, marking the copy"
-iso_tried=1
-o=$(rd $T_CALL isolate $copy $src_uuid)
-[[ -n $(kv "$o" ISOLATED) ]] || fail isolate "$(errline "$o")"
+o=$(rd $T_CALL isolate $copy $src_uuid $plan_id)
+[[ -n $(kv "$o" ISOLATED) ]] && iso_ok=1 || fail isolate "$(errline "$o")"
 chk_stop
 o=$(rd $T_CALL sr)
 read sr_uuid sr_size sr_used <<< "$(kv "$o" SR)"
 [[ ${sr_size-} =~ '^[0-9]+$' && ${sr_used-} =~ '^[0-9]+$' ]] || fail storage "the SR could not be read after the import: $(errline "$o")"
 (( sr_used * 100 <= 80 * sr_size )) || fail storage "the SR is $(( sr_used * 100 / sr_size )) % used after the import (over 80 %)"
 o=$(rd $T_CALL readback $copy)
-if ! why=$(judge_isolation "$o" $src_uuid); then
+if ! why=$(judge_isolation "$o" $src_uuid $plan_id); then
   [[ $(kv "$o" VIFS) == 0 ]] && checks[vifs_zero]=true || checks[vifs_zero]=false
   fail isolate "read-back after the isolation: $why; the copy was never started"
 fi
@@ -479,7 +488,7 @@ chk_stop
 st0=$(kv "$(rd $T_CALL state $copy)" START)
 step start "starting the copy paused; unpaused only with zero VIFs"
 t_start=$SECONDS
-o=$(rd $T_START start $copy $src_uuid)
+o=$(rd $T_START start $copy $src_uuid $plan_id)
 [[ -n $(print -r -- "$o" | grep -x STARTED) ]] || fail start "$(errline "$o")"
 chk_stop
 
@@ -490,7 +499,7 @@ while :; do
   chk_stop
   o=$(rd $T_CALL state $copy)
   v=$(kv "$o" VIFS)
-  [[ $v == 0 ]] || { checks[vifs_zero]=false; pause_copy; fail isolate "the running copy shows ${v:-an unknown number of} VIF(s)"; }
+  [[ $v == 0 ]] || { checks[vifs_zero]=false; chk_stop; pause_copy; fail isolate "the running copy shows ${v:-an unknown number of} VIF(s)"; }
   p=$(kv "$o" POWER) s=$(kv "$o" START)
   [[ $p == running && -n $s && $s != $st0 && $s != 19700101T00:00:00Z ]] && checks[start_time_new]=true
   if [[ $p == running && ${checks[start_time_new]} == true ]] && metrics_ok "$(kv "$o" OSVER)" "$(kv "$o" PVDRV)" $src_win; then booted=1; break; fi
@@ -513,7 +522,7 @@ d0=$(kv "$o" DOMID) s0=$(kv "$o" START) prev="" cwhy=""
 for i in 1 2 3; do
   (( i > 1 )) && { sleep $(( T_CPU / 2 )); chk_stop; }
   o=$(rd $T_CALL state $copy)
-  [[ $(kv "$o" VIFS) == 0 ]] || { checks[vifs_zero]=false; pause_copy; fail isolate "the running copy shows ${$(kv "$o" VIFS):-an unknown number of} VIF(s)"; }
+  [[ $(kv "$o" VIFS) == 0 ]] || { checks[vifs_zero]=false; chk_stop; pause_copy; fail isolate "the running copy shows ${$(kv "$o" VIFS):-an unknown number of} VIF(s)"; }
   [[ $(kv "$o" POWER) == running && $(kv "$o" DOMID) == $d0 && $(kv "$o" START) == $s0 ]] || { cwhy="the domain stopped or restarted"; break; }
   c=$(kv "$o" CPU)
   [[ $c =~ '^[0-9]+(\.[0-9]+)?$' ]] || { cwhy="the domain's CPU time could not be read"; break; }
@@ -559,7 +568,7 @@ chk_stop
 
 # ================= R2 guard and uninstall (one dom0 invocation) =================
 step uninstall "R2 guard, then the copy and its disks uninstalled"
-o=$(rd $(( T_CALL * 5 )) uninstall $copy $src_uuid)
+o=$(rd $(( T_CALL * 5 )) uninstall $copy $src_uuid $plan_id)
 left=$(kv "$o" UNINSTALLED)
 if [[ ! $left =~ '^[0-9]+$' ]]; then
   e=$(errline "$o")
@@ -570,9 +579,10 @@ print -r -- "$o" | sed -n 's/^DESTROYED vdi /disk destroyed after vm-uninstall: 
 if (( left > 0 )); then
   lo=${(j:, :)${(f)"$(print -r -- "$o" | sed -n 's/^LEFTOVER //p')"}}
   # The copy stays named in the final line (review fix 2). With the VM itself gone only disks are left: fail() records them.
-  if ! print -r -- "$o" | grep -q '^LEFTOVER vm '; then
+  # "LEFTOVER ? …" = the look-up failed (dom0 fails closed): reported as a possible leftover, never as gone.
+  if ! print -r -- "$o" | grep -qE '^LEFTOVER (\? )?vm '; then
     copy_gone=1
-    leftovers=${(j:, :)${(f)"$(print -r -- "$o" | sed -n 's/^LEFTOVER vdi //p')"}}
+    leftovers=${(j:, :)${(f)"$(print -r -- "$o" | sed -nE 's/^LEFTOVER (\? )?vdi /\1/p')"}}
   fi
   fail uninstall "$left item(s) left after xe vm-uninstall of copy $copy_uuid: $lo"
 fi

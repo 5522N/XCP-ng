@@ -14,16 +14,16 @@
 #   sr                       the SR the XO restore writes to ("Local storage", the name xo-backup.mjs uses)
 #                                                                                      -> SR <uuid> <size bytes> <used bytes>
 #   source <source>          the source VM: name, power state, tags, disks             -> NAME <name-label>, POWER <state>,
-#                            WINDOWS yes|no, TAG <tag> (one per tag), VDI <uuid> <bytes> (one per Disk VBD), DISKBYTES <sum>
-#   isolate <copy> <source>  R3 on a HALTED copy: destroy every VIF; remove the tags vmh-agent, agent-built, os:*, sbx-*,
-#                            hostkey-*; add restore-test, no-auto-patch, maintenance; set other-config:restore-test-of;
+#                            WINDOWS yes|no, RTO <restore-test-of or ->, TAG <tag> (one per tag), VDI <uuid> <bytes> (one per Disk VBD), DISKBYTES <sum>
+#   isolate <copy> <source> <plan>  R3 on a HALTED copy (refused when ANOTHER plan's restore-test-plan is on it): destroy every VIF; remove the tags vmh-agent, agent-built, os:*, sbx-*,
+#                            hostkey-*; add restore-test, no-auto-patch, maintenance; set other-config:restore-test-of and restore-test-plan;
 #                            remove other-config:auto_poweron (so a host boot never starts the copy). Refuses unless the
 #                            copy is halted, is not the source, carries the tag restore-test and the name prefix
 #                            "[restore test] ". It does NOT judge the result: restore-test.sh reads it back with `readback`.
 #                                                                                      -> ISOLATED <vifs destroyed>
-#   readback <copy>          the copy as it is now                                     -> POWER, NAME_OK yes|no, NAME <label>, VIFS <n>,
+#   readback <copy>          the copy as it is now                                     -> POWER, NAME_OK yes|no, NAME <label>, VIFS <n>, PLAN <restore-test-plan or ->,
 #                            TAG <tag>…, RTO <restore-test-of value or ->, AUTOPOWER yes|no, DISKBYTES <sum>
-#   start <copy> <source>    re-checks everything isolate set (zero VIFs, tags, name, restore-test-of, halted), starts the
+#   start <copy> <source> <plan>  re-checks (the plan stamp too) everything isolate set (zero VIFs, tags, name, restore-test-of, halted), starts the
 #                            copy PAUSED (its CPUs run nothing yet), counts its VIFs again on the built domain, and only
 #                            with zero unpauses it. A VIF seen while paused: the copy is left PAUSED (it never ran a single
 #                            instruction, so it cannot have used the network) and the command fails; the owner decides.
@@ -34,8 +34,8 @@
 #                            DOMID <n>, OSVER yes|no, PVDRV yes|no, CPU <seconds|?>, VIFS <n|?>
 #   shutdown <copy>          a CLEAN shutdown (xe vm-shutdown without force: the guest's OS is asked through ACPI or the PV
 #                            drivers). Never a hard shutdown, from any command here.       -> SHUTDOWN_SENT | ERROR …
-#   guard <copy> <source>    the R2 destroy guard alone (read-only)                    -> GUARD ok, VDI <uuid> … | ERROR …
-#   uninstall <copy> <source> the R2 guard again, then xe vm-uninstall; every disk the guard recorded that is still there
+#   guard <copy> <source> <plan>  the R2 destroy guard alone (read-only)                    -> GUARD ok, VDI <uuid> … | ERROR …
+#   uninstall <copy> <source> <plan>  the R2 guard again, then xe vm-uninstall; every disk the guard recorded that is still there
 #                            (vm-uninstall takes only disks whose VBD has other-config:owner) is destroyed with xe
 #                            vdi-destroy once it has NO VBD and is none of the source's; then each is looked up again
 #                                                                -> DESTROYED vdi <uuid>…, LEFTOVER vm|vdi <uuid>…, UNINSTALLED <n left>
@@ -57,6 +57,7 @@ export LC_ALL=C
 err() { echo "ERROR $*"; exit 1; }
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 PREFIX='[restore test] '
+PLAN_RE='^p-[a-z0-9]{10,40}$'
 SR_NAME='Local storage'
 
 # xget <uuid> <param> [key]: one VM parameter, empty when absent (xe prints an error for a missing map key)
@@ -108,11 +109,14 @@ is_copy() {
   return 0
 }
 
-# guard_check <copy> <source>: R2 (header). Prints VDI lines for the copy's disks; on a refusal prints the reason and returns 1.
+# guard_check <copy> <source> <plan>: R2 (header). Prints VDI lines for the copy's disks; on a refusal prints the reason and
+# returns 1. Freshness (review minor 3): the copy must carry other-config:restore-test-plan = THIS plan, stamped by this
+# plan's isolate, so an older kept copy of the same source can never pass.
 guard_check() {
-  local c=$1 s=$2 why vbd vbds snaps typ vdi n src disks=0
+  local c=$1 s=$2 pl=$3 why vbd vbds snaps typ vdi n src disks=0
   why=$(is_copy "$c" "$s") || { echo "$why"; return 1; }
   [[ $(xget "$c" other-config restore-test-of) == "$s" ]] || { echo "other-config:restore-test-of does not name the source"; return 1; }
+  [[ $pl =~ $PLAN_RE && $(xget "$c" other-config restore-test-plan) == "$pl" ]] || { echo "other-config:restore-test-plan does not name this plan"; return 1; }
   [[ $(xget "$c" power-state) == halted ]] || { echo "the copy is not halted"; return 1; }
   # Snapshots are listed only with is-a-snapshot=true (plain vm-list hides them); an xe error refuses (fails closed).
   snaps=$(xe vm-list is-a-snapshot=true snapshot-of="$c" --minimal 2>/dev/null) || { echo "the copy's snapshots could not be listed"; return 1; }
@@ -160,15 +164,22 @@ case $cmd in
     # Windows or not, for R5's guest-metrics rule: platform:viridian (Hyper-V enlightenments) is set by Windows templates
     # and is XAPI's own data, never the guest's. A Linux VM made from a template that sets it only gets the weaker rule.
     [[ $(xget "$s" platform viridian) == true ]] && echo "WINDOWS yes" || echo "WINDOWS no"
+    # A source that is itself a restore copy (it carries restore-test-of) is refused by restore-test.sh (review minor 3).
+    r=$(xget "$s" other-config restore-test-of); echo "RTO ${r:--}"
     tags_of "$s" | while IFS= read -r t; do echo "TAG $t"; done
     sum=0
     for v in $(disk_vdis "$s"); do b=$(vdi_bytes "$v"); echo "VDI $v $b"; sum=$((sum + b)); done
     echo "DISKBYTES $sum" ;;
 
   isolate)
-    c=${1:-} s=${2:-}
+    c=${1:-} s=${2:-} pl=${3:-}
+    [[ $pl =~ $PLAN_RE ]] || err "malformed plan id"
     why=$(is_copy "$c" "$s") || err "refused: $why"
     [[ $(xget "$c" power-state) == halted ]] || err "refused: the copy is not halted"
+    # Freshness (review minor 3): a VM already stamped by ANOTHER plan is not this plan's fresh import (a retry by this
+    # plan, after a part-done isolation, carries this plan's own stamp and is allowed).
+    old=$(xget "$c" other-config restore-test-plan)
+    [[ -z $old || $old == "$pl" ]] || err "refused: the VM is already marked by another restore plan"
     n=0
     for v in $(xe vif-list vm-uuid="$c" --minimal 2>/dev/null | csv_words); do
       xe vif-destroy uuid="$v" >/dev/null 2>&1 && n=$((n + 1))
@@ -180,6 +191,7 @@ case $cmd in
       has_tag "$c" "$t" || xe vm-param-add uuid="$c" param-name=tags param-key="$t" >/dev/null 2>&1
     done
     xe vm-param-set uuid="$c" other-config:restore-test-of="$s" >/dev/null 2>&1
+    xe vm-param-set uuid="$c" other-config:restore-test-plan="$pl" >/dev/null 2>&1
     [[ -n $(xget "$c" other-config auto_poweron) ]] && xe vm-param-remove uuid="$c" param-name=other-config param-key=auto_poweron >/dev/null 2>&1
     echo "ISOLATED $n" ;;
 
@@ -196,14 +208,16 @@ case $cmd in
     echo "VIFS $(count_vifs "$c")"
     tags_of "$c" | while IFS= read -r t; do echo "TAG $t"; done
     r=$(xget "$c" other-config restore-test-of); echo "RTO ${r:--}"
+    r=$(xget "$c" other-config restore-test-plan | tr -cd 'a-z0-9-'); echo "PLAN ${r:--}"
     [[ -n $(xget "$c" other-config auto_poweron) ]] && echo "AUTOPOWER yes" || echo "AUTOPOWER no"
     sum=0
     for v in $(disk_vdis "$c"); do sum=$((sum + $(vdi_bytes "$v"))); done
     echo "DISKBYTES $sum" ;;
 
   start)
-    c=${1:-} s=${2:-}
+    c=${1:-} s=${2:-} pl=${3:-}
     why=$(is_copy "$c" "$s") || err "refused: $why"
+    [[ $pl =~ $PLAN_RE && $(xget "$c" other-config restore-test-plan) == "$pl" ]] || err "refused: other-config:restore-test-plan does not name this plan"
     [[ $(xget "$c" other-config restore-test-of) == "$s" ]] || err "refused: other-config:restore-test-of does not name the source"
     [[ $(xget "$c" power-state) == halted ]] || err "refused: the copy is not halted"
     for t in no-auto-patch maintenance; do has_tag "$c" "$t" || err "refused: the copy lacks the tag $t"; done
@@ -255,30 +269,37 @@ case $cmd in
     echo "PAUSED" ;;
 
   guard)
-    c=${1:-} s=${2:-}
-    out=$(guard_check "$c" "$s") || err "refused: $(echo "$out" | tail -1)"
+    c=${1:-} s=${2:-} pl=${3:-}
+    out=$(guard_check "$c" "$s" "$pl") || err "refused: $(echo "$out" | tail -1)"
     echo "$out"
     echo "GUARD ok" ;;
 
   uninstall)
-    c=${1:-} s=${2:-}
-    out=$(guard_check "$c" "$s") || err "refused: $(echo "$out" | tail -1)"
+    c=${1:-} s=${2:-} pl=${3:-}
+    out=$(guard_check "$c" "$s" "$pl") || err "refused: $(echo "$out" | tail -1)"
     # The disks the guard has just passed (each with exactly one VBD, this copy's, and none of the source's), recorded
     # BEFORE the uninstall: xe vm-uninstall destroys only disks whose VBD carries other-config:owner, and XO's import
     # probably sets none (review fix 2), so the rest are destroyed below, one by one, each re-checked first.
     vdis=$(echo "$out" | sed -n 's/^VDI //p')
     # force=true only answers xe's "are you sure" prompt; the VM is halted (checked just above), so nothing is shut down.
     xe vm-uninstall uuid="$c" force=true >/dev/null 2>&1 || err "xe vm-uninstall failed"
+    # Every look-up below FAILS CLOSED (review minor b): an xe error is "unknown", reported as "LEFTOVER ? …" (a possible
+    # leftover), so an unreadable answer can never end in RESTORE_OK, and no disk is destroyed on an unknown.
     left=0
-    [[ -z $(xe vm-list uuid="$c" --minimal 2>/dev/null) ]] || { echo "LEFTOVER vm $c"; left=$((left + 1)); }
+    if o=$(xe vm-list uuid="$c" --minimal 2>/dev/null); then
+      [[ -z $o ]] || { echo "LEFTOVER vm $c"; left=$((left + 1)); }
+    else echo "LEFTOVER ? vm $c"; left=$((left + 1)); fi
     src=$(disk_vdis_strict "$s") || src="?"
     for v in $vdis; do
-      [[ -z $(xe vdi-list uuid="$v" --minimal 2>/dev/null) ]] && continue
+      o=$(xe vdi-list uuid="$v" --minimal 2>/dev/null) || { echo "LEFTOVER ? vdi $v"; left=$((left + 1)); continue; }
+      [[ -z $o ]] && continue
       # Still there: destroyed only if NO VBD uses it now and the source's disk list was read and does not hold it.
       if [[ $left == 0 && $src != "?" && $(vbd_count "$v") == 0 ]] && ! echo "$src" | grep -qxF -- "$v"; then
         xe vdi-destroy uuid="$v" >/dev/null 2>&1 && echo "DESTROYED vdi $v"
       fi
-      [[ -z $(xe vdi-list uuid="$v" --minimal 2>/dev/null) ]] || { echo "LEFTOVER vdi $v"; left=$((left + 1)); }
+      if o=$(xe vdi-list uuid="$v" --minimal 2>/dev/null); then
+        [[ -z $o ]] || { echo "LEFTOVER vdi $v"; left=$((left + 1)); }
+      else echo "LEFTOVER ? vdi $v"; left=$((left + 1)); fi
     done
     echo "UNINSTALLED $left" ;;
 

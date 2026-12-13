@@ -67,17 +67,20 @@ TAG restore-test
 TAG no-auto-patch
 TAG maintenance
 RTO $SRC
+PLAN p-abcdefghij01
 AUTOPOWER no
 DISKBYTES 100"
-judge_isolation "$good" $SRC >/dev/null && ok "isolation: a clean read-back passes" || bad "isolation: clean refused: $(judge_isolation "$good" $SRC)"
+judge_isolation "$good" $SRC p-abcdefghij01 >/dev/null && ok "isolation: a clean read-back passes" || bad "isolation: clean refused: $(judge_isolation "$good" $SRC p-abcdefghij01)"
+judge_isolation "${good/PLAN p-abcdefghij01/PLAN p-otherplan0001}" $SRC p-abcdefghij01 >/dev/null && bad "isolation: accepted another plan's marker" || ok "isolation: another plan's restore-test-plan refused"
+judge_isolation "${good/PLAN p-abcdefghij01/PLAN -}" $SRC p-abcdefghij01 >/dev/null && bad "isolation: accepted a missing plan marker" || ok "isolation: a missing restore-test-plan refused"
 for case_ in "VIFS 0/VIFS 1" "VIFS 0/VIFS ?" "POWER halted/POWER running" "NAME_OK yes/NAME_OK no" "RTO $SRC/RTO -" "AUTOPOWER no/AUTOPOWER yes" \
              "TAG maintenance/TAG other" "TAG no-auto-patch/TAG x" "TAG restore-test/TAG y" "TAG keep-me/TAG os:rhel" "TAG keep-me/TAG vmh-agent" \
              "TAG keep-me/TAG agent-built" "TAG keep-me/TAG sbx-ca" "TAG keep-me/TAG hostkey-ed25519-x"; do
   from=${case_%%/*} to=${case_#*/}
-  judge_isolation "${good/$from/$to}" $SRC >/dev/null && bad "isolation: accepted '$to'" || ok "isolation: refused '$to'"
+  judge_isolation "${good/$from/$to}" $SRC p-abcdefghij01 >/dev/null && bad "isolation: accepted '$to'" || ok "isolation: refused '$to'"
 done
-judge_isolation "${good/VIFS 0/VIFS ?}" $SRC >/dev/null && bad "isolation: accepted VIFS ? (xe failed)" || ok "isolation: VIFS ? (xe failed) refused"
-judge_isolation "${good/VIFS 0/}" $SRC >/dev/null && bad "isolation: accepted a read-back without a VIFS line" || ok "isolation: no VIFS line refused"
+judge_isolation "${good/VIFS 0/VIFS ?}" $SRC p-abcdefghij01 >/dev/null && bad "isolation: accepted VIFS ? (xe failed)" || ok "isolation: VIFS ? (xe failed) refused"
+judge_isolation "${good/VIFS 0/}" $SRC p-abcdefghij01 >/dev/null && bad "isolation: accepted a read-back without a VIFS line" || ok "isolation: no VIFS line refused"
 
 # ---- metrics_ok <OSVER> <PVDRV> <WINDOWS> (R5; review focus 5) ----
 metrics_ok yes no no && ok "metrics: Linux os-version present" || bad "metrics linux"
