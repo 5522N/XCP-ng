@@ -66,6 +66,9 @@ check("problems: the failed run names its step and plan, not its reason", /faile
 check("problems: the stale proof says how old it is; the VM is the scope", /40 days old/.test(p.find((x) => x.key === `proof:${U(2)}`)!.text) && p.find((x) => x.key === `proof:${U(2)}`)!.vm === "lab-b");
 const edge = restoresFacts(raw({ vms: [{ vm: "lab-e", uuid: U(6), last_ok_at: ago(35), last_run: { at: ago(35), outcome: "interrupted" }, runs: [] }], leftovers: [] }));
 const pe = restoreProblems(edge, NOW);
+check("problems: a recorded leftover points at restore_cleanup; an unrecorded one at removal by hand (restore_cleanup refuses it)",
+	/owner-approved restore_cleanup plan/.test(p.find((x) => x.key === `leftover:${U(9)}`)!.text)
+	&& /remove it by hand after a look/.test(restoreProblems(restoresFacts(raw({ leftovers: [{ uuid: U(8), source: null, recorded: false }] })), NOW).find((x) => x.key === `leftover:${U(8)}`)?.text ?? ""));
 check("problems: exactly 35 days old is not yet over the limit; an interrupted last run is a problem", !pe.some((x) => x.key.startsWith("proof:")) && pe.some((x) => x.key === `run:${U(6)}` && /interrupted/.test(x.text)), JSON.stringify(pe));
 
 // ---- rtoDepartures

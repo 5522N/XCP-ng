@@ -576,6 +576,8 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .rp-meta { display: grid; grid-template-columns: auto 1fr; gap: var(--sp-1) var(--sp-4); align-items: baseline; margin: var(--sp-2) 0 var(--sp-4); font-size: var(--body-sm-size); }
 #rp-leftovers { margin-bottom: var(--sp-4); }
 .rp-left { font-size: var(--mono-sm-size); overflow-wrap: anywhere; }
+/* values that are system facts (VM names, dates, copy names, step and plan ids) set in mono, as the house style asks */
+.rp-meta .mono, .rp-left, .rp-legend, .rp-failstep { font-family: var(--font-mono); }
 .rp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--sp-4); }
 .rp-card { border: var(--rule); border-radius: var(--r-md); background: var(--surface); padding: var(--sp-3) var(--sp-4); display: grid; gap: var(--sp-3); min-width: 0; }
 .rp-card.rp-tone-fail { border-left: 2px solid var(--error); }

@@ -134,8 +134,12 @@ export function restoreProblems(f: RestoresFacts, now: number): RestoreProblem[]
 		if (v.last_run && v.last_run.outcome !== "ok")
 			out.push({ key: `run:${v.uuid}`, vm: v.vm, text: `restore proof: the last restore test of ${v.vm} ${v.last_run.outcome === "failed" ? `failed${v.last_run.step ? ` at step ${v.last_run.step}` : ""}` : "was interrupted"} (${day(v.last_run.at)}${v.last_run.plan ? `, plan ${v.last_run.plan}` : ""})` });
 	}
+	// The broker lists a copy only while no plan works on it (restores.ts leftoversOf skips busy copies), so a copy mid-test is
+	// never reported here. What removes it depends on whether a run recorded it (R2): restore_cleanup accepts only a recorded copy.
 	for (const l of f.leftovers)
-		out.push({ key: `leftover:${l.uuid}`, vm: l.source ?? "host", text: `restore proof: a restore copy was left behind (${l.uuid}${l.source ? `, of ${l.source}` : ""}${l.power_state ? `, ${l.power_state.toLowerCase()}` : ""}${l.contained ? ", contained" : ""}); the owner's restore_cleanup card removes it` });
+		out.push({ key: `leftover:${l.uuid}`, vm: l.source ?? "host", text: `restore proof: a restore copy was left behind (${l.uuid}${l.source ? `, of ${l.source}` : ""}${l.power_state ? `, ${l.power_state.toLowerCase()}` : ""}${l.contained ? ", contained" : ""}); ${l.recorded
+			? "it is never removed automatically: an owner-approved restore_cleanup plan for its uuid removes it"
+			: "no restore run recorded it, so restore_cleanup refuses it: remove it by hand after a look"}` });
 	return out;
 }
 

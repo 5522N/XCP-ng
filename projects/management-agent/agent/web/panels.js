@@ -391,7 +391,10 @@ function restoresBlock(r) {
 		h("span", { class: "label muted", text: "limit" }), h("span", { class: "mono", text: `proof under ${maxAge} days` }));
 	const leftovers = left.length ? h("div", { id: "rp-leftovers", class: "callout warn" }, h("span", { class: "label", text: "left behind" }),
 		h("div", {}, ...left.map((l) => h("div", { class: "mono rp-left", text: `${String(l.name ?? l.uuid ?? "a copy")}${l.power_state ? ` · ${String(l.power_state).toLowerCase()}` : ""}${l.contained ? " · contained" : ""}${l.since ? ` · since ${fmtDate(l.since)}` : ""}` })),
-			h("div", { class: "hint", text: "Never removed automatically: a restore_cleanup card waits for your Touch ID." }))) : null;
+			// What removes a copy depends on whether a restore run recorded it (R2: restore_cleanup accepts only a recorded copy).
+			h("div", { class: "hint", text: left.every((l) => l.recorded === true)
+				? "Never removed automatically: an owner-approved restore_cleanup plan for its uuid removes it."
+				: "Never removed automatically. A copy no restore run recorded is refused by restore_cleanup: remove it by hand after a look." }))) : null;
 	const cards = vms.map((v, i) => rpCard(v, i, maxAge));
 	return h("div", { id: "restores" }, label, head, leftovers,
 		vms.length ? h("div", { class: "rp-grid" }, cards) : h("div", { class: "hint", text: "No long-lived VM in the rotation." }));
@@ -403,8 +406,11 @@ function rpCard(v, i, maxAge) {
 	const lastOk = okRuns[okRuns.length - 1] ?? null;
 	const lr = v.last_run && typeof v.last_run === "object" ? v.last_run : null;
 	const age = fin(v.age_days) ? v.age_days : null;
+	// Over the limit by the same rule as the duty (restores-view.ts restoreProblems): milliseconds since the proof, not the
+	// broker's floored day count, so the card and the alert never disagree at 35.5 days.
+	const okAt = Date.parse(v.last_ok_at ?? "");
 	const failed = lr && lr.outcome !== "ok";
-	const stale = !v.last_ok_at || (age !== null && age > maxAge);
+	const stale = !Number.isFinite(okAt) || Date.now() - okAt > maxAge * 86400_000;
 	const tone = failed ? "fail" : stale ? "warn" : "ok";
 	const word = failed ? (lr.outcome === "failed" ? "failed" : "interrupted") : !v.last_ok_at ? "no proof yet" : stale ? "proof too old" : "proven";
 	const stat = (k, val, sub) => h("div", { class: "rp-stat" }, h("div", { class: "label muted", text: k }), h("div", { class: "value num", text: val }), sub ? h("div", { class: "delta", text: sub }) : null);

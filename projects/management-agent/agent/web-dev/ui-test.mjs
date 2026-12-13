@@ -490,6 +490,8 @@ check("restores: a never-proven VM reads 'no proof yet', a dash for RPO and RTO,
 check("restores: names and copies stay text (a <b> in a name is not an element); the screenshot is named, never shown",
 	(await ev(`document.querySelectorAll("#restores b, #restores img").length`)) === 0 && /<b>x<\/b>/.test(await ev(`document.querySelector("#rp-2 .rp-name").textContent`)) && /boot screenshot kept on the Mac/.test(await ev(`document.querySelector("#rp-0 .rp-foot").textContent`))
 	&& /backup chain 7 points, 0 gaps in 7 days/.test(await ev(`document.querySelector("#rp-0 .rp-foot").textContent`)));
+check("restores: a recorded leftover points at restore_cleanup; the values are set in mono",
+	/owner-approved restore_cleanup plan/.test(await ev(`document.querySelector("#rp-leftovers .hint")?.textContent ?? ""`)) && /Mono/.test(await ev(`getComputedStyle(document.querySelector("#rp-next")).fontFamily`)) && /Mono/.test(await ev(`getComputedStyle(document.querySelector("#rp-0 .rp-legend")).fontFamily`)));
 check("restores: the leftover copy is listed with its state, and the next test with its VM",
 	/\[restore test\] db-01 \(20261212T110000Z\) · halted/.test(await ev(`document.querySelector("#rp-leftovers")?.textContent ?? ""`)) && /^wide-01 · 2026\.12\.16 11:00$/.test(await ev(`document.querySelector("#rp-next").textContent`)));
 await ev(`(window.__mock.restoresVariant.v = "error", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
