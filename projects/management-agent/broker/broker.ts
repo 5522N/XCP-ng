@@ -38,6 +38,7 @@ import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } fr
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
 import { restoresSelftest } from "./restores-selftest.ts";
 import { biosSelftest } from "./bios-selftest.ts";
+import { biosMetricsFrom } from "./bios.ts";
 import { biosPlansSelftest } from "./bios-plans-selftest.ts";
 import { isRestoreCopy, lockVmNameOk } from "./vmtags.ts";
 import { loadIsoCatalogue } from "./isocatalogue.ts";
@@ -1419,14 +1420,7 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 			return { active: biosThermal(a), pending: biosThermal(p) };
 		},
 		lockSetKind: (h: string, k: "maintenance" | "job") => lockSetKind(h, k),
-		metrics: () => {
-			const ms = metricsStore;
-			if (!ms) return null;
-			return {
-				query: (series: string, from: number, to: number) => ms.query({ series: [series], from, to, maxPoints: 1000 }).series[0]?.points ?? [],
-				names: (prefix: string) => ms.seriesNames(prefix),
-			};
-		},
+		metrics: () => (metricsStore ? biosMetricsFrom(metricsStore) : null),
 	} });
 /** Roadmap 2.7 (fix round 1): RESTORE_OFF=1 (exactly) in the broker LaunchAgent's environment: no rotation, both restore
  *  verbs refuse, GET /v1/restores still serves the ledger (with off: true). */
@@ -2757,6 +2751,13 @@ async function selftest(): Promise<number> {
 		let json = true, jsonErr = "";
 		try { JSON.parse(r.text); } catch (e: any) { json = false; jsonErr = leaked.length ? "" : `, not JSON: ${String(e.message).slice(0, 160)}`; }
 		check(`verb ${p} (scrubbing wired on this route)`, r.status === 200 && json && leaked.length === 0, `HTTP ${r.status}, ${r.text.length} bytes${leaked.length ? `, LEAK of ${leaked.join(", ")}` : ""}${jsonErr}`);
+	}
+	{
+		// Roadmap 2.2: the self-test runs no hardware monitor, so GET /v1/bios never reads the iLO here (bios.read refuses).
+		const b = await get("/v1/bios");
+		let bj: any; try { bj = JSON.parse(b.text); } catch {}
+		check("route /v1/bios: in the self-test it reads no iLO (read_error: no hardware monitor) and serves the hand-run seed",
+			b.status === 200 && bj?.active === null && bj?.pending === null && /hardware monitor does not run/.test(String(bj?.read_error)) && Array.isArray(bj?.experiments) && bj.experiments.some((r: any) => r?.by === "hand"), b.text.slice(0, 300));
 	}
 	{
 		// Task 4 review I2 (ruling M): GET /v1/restores/<uuid>/screenshot end to end on the scratch ledger: 404 JSON with none, the

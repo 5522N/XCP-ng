@@ -39,6 +39,12 @@ case $m in
       if [[ -e $d/second ]]; then print -r -- "READING 1765800100 65 59"; print -r -- "BIOS_OK $1 $2"; exit 0; fi
       touch $d/second; exit 143 ;;
   termnostate) exit 143 ;;
+  kill9) state "$@" watch; print -r -- "STEP watch-begin 30 min"
+      if [[ -e $d/second ]]; then print -r -- "BIOS_OK $1 $2"; exit 0; fi
+      touch $d/second; kill -9 $$ ;;
+  backout) state "$@" backout; print -r -- "STEP backout-begin ctrl"
+      if [[ -e $d/second ]]; then print -r -- "BIOS_BACKED_OUT $1 $2 -> IncreasedCooling (ctrl)"; exit 1; fi
+      touch $d/second; exit 143 ;;
   steps) print -r -- "STEP watch-begin 30 min"; waitfor go1; print -r -- "STEP backout-begin ctrl"; waitfor go2
       print -r -- "BIOS_BACKED_OUT $1 $2 -> IncreasedCooling (ctrl)"; exit 1 ;;
   stop) trap 'print -r -- "BIOS_BACKED_OUT $1 $2 -> IncreasedCooling (stop)"; exit 1' USR1
@@ -303,6 +309,30 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 			check("host_bios resume: exit 143 without a final line → resuming (run 1, the same command under a maintenance lock, at 23:00: never held), then done",
 				(mid.status === "resuming" || mid.status === "done") && mid.resumes === 1 && mid.held_until === undefined && r1.startsWith(`args 3 ThermalConfig OptimalCooling ${id}`) && p.status === "done" && !H.w.lock, J({ mid: mid.status, res: mid.resumes, st: p.status, r1: r1.slice(0, 60) }));
 			check("host_bios resume: the ledger holds the readings of both runs", !!led && led.readings.length === 3 && led.outcome === "ok", J(led?.readings));
+			// A SIGKILL (exit 137, no final line) with the state in the watch: resumed too (never a silent "failed").
+			const K = biosWorld("hb-resume-kill9");
+			K.mode("kill9");
+			const kid = await approved(K);
+			await K.pp.execute(kid);
+			await settled(K, kid);
+			const kmid = K.disk(kid);
+			const kp = await settled(K, kid, 1);
+			check("host_bios resume: a job killed (exit 137, no final line) in the watch is resumed, not settled failed; then done",
+				kmid.status === "resuming" && kmid.resumes === 1 && existsSync(join(K.w.dir, "plans", `${kid}.exit`)) && readFileSync(join(K.w.dir, "plans", `${kid}.exit`), "utf8").trim() === "137" && kp.status === "done",
+				J({ mid: kmid.status, res: kmid.resumes, st: kp.status }));
+			// A back-out interrupted at 23:00 with quiet hours enforced: resumed at once (Ruling D), never held.
+			const Bo = biosWorld("hb-resume-backout", { quiet: true });
+			Bo.mode("backout");
+			Bo.clock.t = localAt(14, 10, 0);
+			const bid = await approved(Bo);
+			await Bo.pp.execute(bid);
+			Bo.clock.t = localAt(14, 23, 0);
+			await settled(Bo, bid);
+			const bmid = Bo.disk(bid);
+			const bp = await settled(Bo, bid, 1);
+			const bled = readBiosLedger(Bo.w.dir).find((r) => r.plan === bid);
+			check("host_bios resume: a back-out interrupted at 23:00 (quiet hours on) resumes at once, never held; it ends backed out and the ledger says the back-out began in quiet hours",
+				bmid.resumes === 1 && bmid.held_until === undefined && bp.status === "failed" && bled?.outcome === "backed_out" && bled?.quiet_hours_backout === true, J({ mid: bmid.status, res: bmid.resumes, st: bp.status, led: bled && { o: bled.outcome, q: bled.quiet_hours_backout } }));
 			// No state file: the job died at its gates (nothing changed): interrupted, one normal push.
 			const N = biosWorld("hb-resume-nostate");
 			N.mode("termnostate");

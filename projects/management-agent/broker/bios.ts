@@ -374,6 +374,14 @@ export function biosBudgetMs(stateDir: string): number {
 /** The metrics the report reads (broker.ts wires metrics.ts): points [epoch ms, value or null] of one series in [from, to]
  *  (ms), and the series names under a prefix (the fans: hw.fan.N). Pure over these two. */
 export type BiosMetrics = { query: (series: string, from: number, to: number) => [number, number | null][]; names: (prefix: string) => string[] };
+/** The adapter broker.ts wires: a metrics.ts store (its query and seriesNames) as BiosMetrics. One series per query, at most
+ *  1000 points (the store picks the tier: raw within 48 h, 5-min rollups after), [epoch ms, value]; an error answer is []. */
+export function biosMetricsFrom(ms: { query: (q: { series: string[]; from: number; to: number; maxPoints?: number }) => { series: { name: string; points: [number, number | null][] }[] }; seriesNames: (prefix?: string) => string[] }): BiosMetrics {
+	return {
+		query: (series, from, to) => ms.query({ series: [series], from, to, maxPoints: 1000 }).series.find((x) => x.name === series)?.points ?? [],
+		names: (prefix) => ms.seriesNames(prefix),
+	};
+}
 export type BiosStat = { peak: number | null; mean: number | null };
 export type BiosWindow = { from: number; to: number; ctrl: BiosStat; slot: BiosStat; inlet: number | null; fans: Record<string, number | null> };
 export type BiosReport = {

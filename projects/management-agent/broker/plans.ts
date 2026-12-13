@@ -1880,7 +1880,10 @@ export function createPlans(d: Deps) {
 			const run: BiosRun & { detail?: string } = {
 				plan: p.id, setting: String(r.setting), from: typeof r.from === "string" ? r.from : null, to: String(r.value), started, ended: p.job?.finished ?? new Date().toISOString(),
 				outcome, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}),
-				quiet_hours_backout: typeof p.bios?.backout_at === "string" && inQuietHours(new Date(p.bios.backout_at)),
+				// When the back-out began (first seen by biosScan) or, when no poll saw it running (a short back-out), when it was
+				// settled: either inside quiet hours means a back-out ran at night (the owner's Ruling D allows it; LOG.md says so).
+				quiet_hours_backout: (typeof p.bios?.backout_at === "string" && inQuietHours(new Date(p.bios.backout_at)))
+					|| (outcome === "backed_out" && !p.bios?.backout_at && inQuietHours(new Date(now()))),
 				readings: readings.slice(-600), cycle_s: readCycleDurations(biosDir(d.stateDir), (n) => n.startsWith(`${p.id}.`)).map((ms) => Math.round(ms / 1000)),
 				report: null, watched_s: lastRun.length > 1 ? lastRun[lastRun.length - 1][0] - lastRun[0][0] : null,
 			};
@@ -2359,8 +2362,11 @@ export function createPlans(d: Deps) {
 				// SIGTERM 143: a clean Mac shutdown) writes no final state line and stays resumable, even when its wrapper lived
 				// long enough to write the exit code. It is settled through resumeOrInterrupt like a dead wrapper, not as failed.
 				let external = false;
-				// Roadmap 2.2: a BIOS job ended by a signal with no final line of its own is resumed (the same command again).
-				if (p.verb === "host_bios" && ["129", "130", "143"].includes(code)) external = !BIOS_FINAL_RE.test(existsSync(j.log) ? lastLogLine(j.log) : "");
+				// Roadmap 2.2: every deliberate ending of bios-apply.sh prints a BIOS_ final line, so a BIOS job that exited with ANY
+				// code and none (a TERM at a Mac shutdown: 143; a SIGKILL: 137; zsh itself dying) is an abnormal death: it goes to
+				// resumeBios like a dead wrapper (the same command again, or interrupted with a push), never a silent "failed" that
+				// would leave the trial value active with nobody watching.
+				if (p.verb === "host_bios" && /^\d+$/.test(code)) external = !BIOS_FINAL_RE.test(existsSync(j.log) ? lastLogLine(j.log) : "");
 				else if (RESUME_VERBS.has(p.verb) && ["129", "130", "143"].includes(code)) {
 					const rs = readCycleState(d.stateDir, p.id);
 					external = rs.ok && !rs.st.ended;

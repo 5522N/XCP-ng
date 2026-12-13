@@ -7,10 +7,11 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	appendBiosLedger, BIOS_CATALOGUE_FILE, BIOS_RULE_FIXTURES_FILE, biosBudgetMs, biosCycleTag, biosExperiments, biosHistory, biosLatestStartText, biosRuleWords, biosSummary, buildBiosReport,
+	appendBiosLedger, BIOS_CATALOGUE_FILE, biosMetricsFrom, BIOS_RULE_FIXTURES_FILE, biosBudgetMs, biosCycleTag, biosExperiments, biosHistory, biosLatestStartText, biosRuleWords, biosSummary, buildBiosReport,
 	checkBiosCatalogue, cycleBudgetMs, evalBackout, HAND_RUNS, latestStart, loadBiosCatalogue, lockKindFromLog, parseBiosEnd, parseBiosLine, readBiosJobState, readCycleDurations, readingsFromLog,
 	type BackoutRule, type BiosMetrics,
 } from "./bios.ts";
+import { openMetrics } from "./metrics.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const J = JSON.stringify;
@@ -298,6 +299,24 @@ async function biosLedgerSelftest(check: Check): Promise<void> {
 	check("bios report: a run with no readings has a null watch and the verdict 'no watch readings: no verdict'", r0.watch.ctrl.peak === null && r0.watch.rise_ctrl === null && r0.verdict === "no watch readings: no verdict", J(r0));
 	check("bios report: garbage samples (null, NaN, text) in the store are skipped", buildBiosReport({ started: new Date(T0 * 1000).toISOString(), outcome: "ok", readings },
 		{ query: (n, f, t) => [...metrics.query(n, f, t), [f, null], [f, NaN], [f, "x" as any]], names: metrics.names }).before.ctrl.peak === 58);
+
+	// ---- the adapter broker.ts wires (a real metrics.ts store in a scratch file) ----------------------------------------
+	{
+		const md = mkdtempSync(join(tmpdir(), "bios-selftest-metrics-"));
+		const clock = Date.UTC(2026, 11, 14, 12, 0, 0);
+		const store = openMetrics(join(md, "m.db"), { now: () => clock });
+		try {
+			const rows: { series: string; at: number; value: number }[] = [];
+			for (let i = 0; i < 20; i++) { rows.push({ series: "hw.fan.1", at: clock - 600_000 + i * 30_000, value: 15 }, { series: "hw.fan.2", at: clock - 600_000 + i * 30_000, value: 13 }, { series: "hw.inlet", at: clock - 600_000 + i * 30_000, value: 21 }); }
+			store.add(rows);
+			const bm = biosMetricsFrom(store);
+			const pts = bm.query("hw.fan.1", clock - 600_000, clock);
+			const rep2 = buildBiosReport({ started: new Date(clock - 300_000).toISOString(), outcome: "ok", readings: [[(clock - 290_000) / 1000, 60, 50], [(clock - 10_000) / 1000, 61, 51]] }, bm);
+			check("bios metrics adapter: a real metrics.ts store reads as BiosMetrics (epoch ms points, fan names by prefix, no answer for an unknown series) and feeds the report",
+				pts.length === 20 && pts[0][0] === clock - 600_000 && pts[0][1] === 15 && J(bm.names("hw.fan.")) === J(["hw.fan.1", "hw.fan.2"]) && bm.query("hw.nothing", clock - 600_000, clock).length === 0
+				&& near(rep2.before.fans["hw.fan.1"], 15) && near(rep2.before.inlet, 21), J({ n: pts.length, p0: pts[0], names: bm.names("hw.fan."), b: rep2.before }));
+		} finally { store.close(); rmSync(md, { recursive: true, force: true }); }
+	}
 
 	// ---- the history line and the card ------------------------------------------------------------------------------
 	const h = biosHistory(HAND_RUNS, "OptimalCooling", { fans: 3, inlet: 22 });
