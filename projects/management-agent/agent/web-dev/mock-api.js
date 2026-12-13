@@ -60,9 +60,11 @@ export const metricsLog = [];
 /** VM history and availability: "ok", "error" (the broker's { error: "availability unavailable" }) or "empty" (no VM in the answer).
  *  `log` keeps the query strings of the calls (the ui-test reads days/vm/format back). */
 export const availVariant = { v: "ok" };
-/** Restore proofs (roadmap 2.7): "ok" (the fixture), "error" (the broker's 200 with `error`: it could not read the VM list) or
- *  "missing" (an older broker without the route: 404). */
+/** Restore proofs (roadmap 2.7): "ok" (the fixture), "error" (the broker had no restore proofs to give), "off" (RESTORE_OFF:
+ *  no next test, the ledger still served) or "missing" (an older agent without the view: 404). `shotLog` keeps the uuids whose
+ *  boot screenshot the console asked for (mock-shim.js media.restoreShot). */
 export const restoresVariant = { v: "ok" };
+export const shotLog = [];
 export const availLog = [];
 
 /** A placeholder answer for /api/view/metrics, shaped like the broker's /v1/metrics: hw.inlet has ONE gap (a null in the middle),
@@ -164,8 +166,10 @@ export async function mockApi(path, opts = {}) {
 				return json(MOCK_DIGEST.capacity(from, to));
 			}
 			case "restores":
-				if (restoresVariant.v === "missing") return json({ error: "broker: no verb /v1/restores" }, 404);
-				return json(restoresVariant.v === "error" ? { policy: "owner", proof_max_age_days: 35, next: { vm: null, due_at: null, reason: "the VM list could not be read" }, vms: [], leftovers: [], error: "fetch failed" } : MOCK_MISC.restores);
+				if (restoresVariant.v === "missing") return json({ error: "no such view" }, 404);
+				if (restoresVariant.v === "error") return json({ policy: "owner", off: false, error: true, max_age_days: 35, next: { vm: null, due_at: null, state: "none", plan: null, plan_status: null }, vms: [], leftovers: [] });
+				if (restoresVariant.v === "off") return json({ ...MOCK_MISC.restores, off: true, next: { vm: null, due_at: null, state: "off", plan: null, plan_status: null } });
+				return json(MOCK_MISC.restores);
 			case "firmware": return json(fwVariant.v === "none" ? { latest: null, schedule: null } : MOCK_MISC.firmware);
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-inventory": { const e = MOCK_INVENTORY.vms.find((x) => x.vm === name); return e ? json(e) : json({ error: `no VM called ${name}` }, 404); }

@@ -481,26 +481,41 @@ check("restores: the proven card shows last proof, RPO, RTO (import + boot), its
 	&& (await ev(`document.querySelectorAll("#rp-0 .rp-split i").length`)) === 3 && Math.abs((await ev(`[...document.querySelectorAll("#rp-0 .rp-split i")].reduce((a, e) => a + parseFloat(e.style.width), 0)`)) - 100) < 0.01
 	&& /import 11 min · boot 1 min · shutdown 25 s/.test(await ev(`document.querySelector("#rp-0 .rp-legend").textContent`)));
 check("restores: a 12-run RTO sparkline in the SVG namespace, its failed run a gap (two path moves)",
-	(await ev(`document.querySelector("#rp-0 .rp-trend svg.spark")?.namespaceURI`)) === "http://www.w3.org/2000/svg" && /last 12 runs/.test(await ev(`document.querySelector("#rp-0 .rp-trend").textContent`))
+	(await ev(`document.querySelector("#rp-0 .rp-trend svg.spark")?.namespaceURI`)) === "http://www.w3.org/2000/svg" && /rto · 12 runs/.test(await ev(`document.querySelector("#rp-0 .rp-trend").textContent`))
 	&& (await ev(`(document.querySelector("#rp-0 .rp-trend path.spark-line")?.getAttribute("d").match(/M/g) ?? []).length`)) === 2);
 check("restores: the failed card shows the step it died at and its plan, in the error tone",
 	(await ev(`document.querySelector("#rp-1")?.classList.contains("rp-tone-fail") ?? false`)) === true && /failed at step boot · \d{4}\.\d\d\.\d\d \d\d:\d\d · p-mockrst002/.test(await ev(`document.querySelector("#rp-1 .rp-failstep")?.textContent ?? ""`)));
 check("restores: a never-proven VM reads 'no proof yet', a dash for RPO and RTO, and 'no measured run yet'",
 	/no proof yet/.test(await ev(`document.querySelector("#rp-2 .rp-head").textContent`)) && (await ev(`document.querySelector("#rp-2")?.classList.contains("rp-tone-warn") ?? false`)) === true && /never/.test(await ev(`document.querySelector("#rp-2 .rp-stats").textContent`)) && /no measured run yet/.test(await ev(`document.querySelector("#rp-2 .rp-legend").textContent`)));
-check("restores: names and copies stay text (a <b> in a name is not an element); the screenshot is named, never shown",
-	(await ev(`document.querySelectorAll("#restores b, #restores img").length`)) === 0 && /<b>x<\/b>/.test(await ev(`document.querySelector("#rp-2 .rp-name").textContent`)) && /boot screenshot kept on the Mac/.test(await ev(`document.querySelector("#rp-0 .rp-foot").textContent`))
+check("restores: names stay text (a <b> in a name is not an element); the proving run's boot screenshot is an image with alt text from the signed-in route, the others have none (ruling M)",
+	(await ev(`document.querySelectorAll("#restores b").length`)) === 0 && /<b>x<\/b>/.test(await ev(`document.querySelector("#rp-2 .rp-name").textContent`))
+	&& (await ev(`document.querySelectorAll("#restores img").length`)) === 1 && (await ev(`document.querySelector("#rp-0 img.rp-shot")?.alt ?? ""`)) === "Boot screenshot of web-01 from its last restore test (taken from the console, never read by the agent)"
+	&& (await ev(`window.__mock.shotLog.length > 0 && window.__mock.shotLog.every((u) => u === "00000011-0000-4000-8000-000000000011")`)) === true && (await ev(`document.querySelector("#rp-0 img.rp-shot").complete && document.querySelector("#rp-0 img.rp-shot").naturalWidth > 0`)) === true
 	&& /backup chain 7 points, 0 gaps in 7 days/.test(await ev(`document.querySelector("#rp-0 .rp-foot").textContent`)));
 check("restores: a recorded leftover points at restore_cleanup; the values are set in mono",
-	/owner-approved restore_cleanup plan/.test(await ev(`document.querySelector("#rp-leftovers .hint")?.textContent ?? ""`)) && /Mono/.test(await ev(`getComputedStyle(document.querySelector("#rp-next")).fontFamily`)) && /Mono/.test(await ev(`getComputedStyle(document.querySelector("#rp-0 .rp-legend")).fontFamily`)));
+	/ask the agent for restore_cleanup/.test(await ev(`document.querySelector("#rp-leftovers .hint")?.textContent ?? ""`)) && /Mono/.test(await ev(`getComputedStyle(document.querySelector("#rp-next")).fontFamily`)) && /Mono/.test(await ev(`getComputedStyle(document.querySelector("#rp-0 .rp-legend")).fontFamily`)));
 check("restores: the leftover copy is listed with its state, and the next test with its VM",
-	/\[restore test\] db-01 \(20261212T110000Z\) · halted/.test(await ev(`document.querySelector("#rp-leftovers")?.textContent ?? ""`)) && /^wide-01 · 2026\.12\.16 11:00$/.test(await ev(`document.querySelector("#rp-next").textContent`)));
+	/copy of db-01 · 00000099-0000-4000-8000-000000000099 · halted · since \d{4}\.\d\d\.\d\d \d\d:\d\d/.test(await ev(`document.querySelector("#rp-leftovers")?.textContent ?? ""`)) && /^wide-01 · \d{4}\.\d\d\.\d\d \d\d:\d\d$/.test(await ev(`document.querySelector("#rp-next").textContent`)));
+// Review M4: the console's times are the browser's local time, 24-hour (the next slot is 11:00 local in the fixture's zone).
+check("M4: the next test's time is local 24-hour (the fixture's 11:00Z in the browser's zone)",
+	(await ev(`document.querySelector("#rp-next").textContent.slice(-16)`)) === (await ev(`(() => { const p = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date("2026-12-16T11:00:00.000Z")).map((x) => [x.type, x.value])); return p.year + "." + p.month + "." + p.day + " " + p.hour + ":" + p.minute; })()`)));
+// Review M5: layout polish: the trend label on one line, the leftover's date and time kept together, the three figures level.
+check("M5: the trend label does not wrap, the stat figures sit level, the leftover's since stays on one line",
+	(await ev(`getComputedStyle(document.querySelector("#rp-0 .rp-trend .label")).whiteSpace`)) === "nowrap"
+	&& (await ev(`(() => { const t = [...document.querySelectorAll("#rp-0 .rp-stat .value")].map((e) => Math.round(e.getBoundingClientRect().top)); return t.length === 3 && t.every((x) => x === t[0]); })()`)) === true
+	&& (await ev(`getComputedStyle(document.querySelector("#rp-leftovers .rp-since")).whiteSpace`)) === "nowrap");
 await ev(`(window.__mock.restoresVariant.v = "error", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(900);
-check("restores: a broker that could not read its VM list gives one hint, the backup jobs still draw",
-	/could not read the VM list/.test(await ev(`document.querySelector("#restores .hint.err")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#restores .rp-card").length`)) === 0 && (await ev(`document.querySelectorAll("#tab-backups tbody tr").length`)) >= 3);
+check("restores: a broker with no restore proofs to give: one hint (review M3 wording), the backup jobs still draw",
+	/could not give the restore proofs now/.test(await ev(`document.querySelector("#restores .hint.err")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#restores .rp-card").length`)) === 0 && (await ev(`document.querySelectorAll("#tab-backups tbody tr").length`)) >= 3);
 await ev(`(window.__mock.restoresVariant.v = "missing", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(900);
 check("restores: an older broker without the route: one hint, no error callout", /not available from the broker yet/.test(await ev(`document.querySelector("#restores .hint")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#tab-backups .callout.error").length`)) === 0);
+// Ruling L: restore tests switched off in the broker: a fixed next-test row, the cards still drawn (the ledger is still served).
+await ev(`(window.__mock.restoresVariant.v = "off", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(900);
+check("L: restore tests switched off: the next-test row says so, no VM or date; the proof cards still show",
+	(await ev(`document.querySelector("#rp-next")?.textContent ?? ""`)) === "restore tests switched off (RESTORE_OFF)" && (await ev(`document.querySelectorAll("#restores .rp-card").length`)) === 3);
 await ev(`(window.__mock.restoresVariant.v = "ok", true)`);
 
 // ---- Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline.
@@ -599,7 +614,10 @@ check("digest: the live view's capacity block has the window's temperatures with
 // Review Important 2: the sparklines ask for exactly the series /v1/capacity's temperatures come from (broker metrics-wire.ts TEMP:
 // the controller is the iLO slot sensor hw.ctrl.slot); the mock answers only names it knows, and every one must come back drawn.
 check("digest: the sparklines ask for hw.inlet, hw.cpu1, hw.cpu2 and hw.ctrl.slot (the controller row's own series), each drawn with points",
-	decodeURIComponent((await ev(`[...window.__mock.metricsLog].reverse().find((q) => q.includes("hw.inlet")) ?? ""`)).match(/series=([^&]*)/)?.[1] ?? "") === "hw.inlet,hw.cpu1,hw.cpu2,hw.ctrl.slot"
+	// Review M7: the capacity block and the unusual block ask for metrics in parallel and BOTH name hw.inlet, so the check waits
+	// for both and picks the capacity one by its own series (hw.cpu2), whichever lands last.
+	(await (async () => { for (let i = 0; i < 40; i++) { if (await ev(`window.__mock.metricsLog.some((q) => q.includes("hw.cpu2")) && window.__mock.metricsLog.some((q) => /series=vm\./.test(q))`)) break; await wait(100); } return true; })())
+	&& decodeURIComponent((await ev(`[...window.__mock.metricsLog].reverse().find((q) => q.includes("hw.cpu2")) ?? ""`)).match(/series=([^&]*)/)?.[1] ?? "") === "hw.inlet,hw.cpu1,hw.cpu2,hw.ctrl.slot"
 	&& (await ev(`document.querySelectorAll("#dg-temps svg.spark path.spark-line").length`)) === 4, await ev(`[...window.__mock.metricsLog].slice(-3).join(" | ")`));
 check("digest: the live view lists the latest stored daily and weekly digests below it",
 	(await ev(`[...document.querySelectorAll("#dg-latest .dg-latest-row")].map((r) => r.querySelector(".hint").textContent).join("|")`)) === "day to 2026.12.12 09:00|week to Monday 2026.12.14");

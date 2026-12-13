@@ -847,7 +847,7 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const r1 = await rs.check(null, rd);
 	check("restores: all proven: ok, no event, the summary counts the proofs and names the next test", r1.ok && r1.events.length === 0 && /1\/1 long-lived VM proven within 35 days/.test(r1.summary) && /next: lab-b/.test(r1.summary), r1.summary);
 	replies = { restores: { ...base, vms: [vmA, vmB], leftovers: [left] } };
-	const r2 = await rs.check(deepFreeze(structuredClone(r1.state)), rd);
+	const r2 = await rs.check(deepFreeze({ ...structuredClone(r1.state), first: NOWR - 100 * DAYR }), rd);
 	const al = r2.events.filter((e: any) => e.level === "alert");
 	check("restores: a stale proof, a failed run and a leftover copy: three alerts, each with a fixed subject and its VM as scope",
 		!r2.ok && al.length === 3 && al.every((e: any) => typeof e.subject === "string" && e.scope === "lab-b") && al.some((e: any) => /40 days old/.test(e.text)) && al.some((e: any) => /failed at step boot/.test(e.text)) && al.some((e: any) => /left behind/.test(e.text)), JSON.stringify(r2.events));
@@ -859,8 +859,47 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const rec = r4.events.filter((e: any) => e.level === "recovered");
 	check("restores: cleared: three recoveries, each naming the alert it clears by subject and scope", r4.ok && rec.length === 3 && r4.events.length === 3 && rec.every((e: any) => e.clears?.subject && e.clears?.scope === "lab-b"), JSON.stringify(r4.events));
 	replies = { restores: { ...base, vms: [{ vm: "lab-c", uuid: UR(3), last_ok_at: null, last_run: null, runs: [] }], leftovers: [] } };
-	const r5 = await rs.check(null, rd);
-	check("restores: a long-lived VM with no proof at all alerts", !r5.ok && r5.events.length === 1 && /no restore proof yet/.test(r5.events[0].text), JSON.stringify(r5.events));
+	// Ruling J: no "missing proof" alert until 35 days after the duty first ran (its first run is kept in its state).
+	const r5a = await rs.check(null, rd);
+	check("J: a VM with no proof on the duty's first run: no alert yet (the rotation has not had its 35 days); the first run is recorded",
+		r5a.ok && r5a.events.length === 0 && r5a.state.first === NOWR && /no proof yet: 1/.test(r5a.summary), JSON.stringify([r5a.events, r5a.state.first, r5a.summary]));
+	const r5b = await rs.check(deepFreeze(structuredClone(r5a.state)), { ...rd, now: () => NOWR + 34 * DAYR });
+	check("J: 34 days later still no alert", r5b.ok && r5b.events.length === 0 && r5b.state.first === NOWR);
+	const r5 = await rs.check(deepFreeze(structuredClone(r5b.state)), { ...rd, now: () => NOWR + 36 * DAYR });
+	check("J: 36 days after the first run the missing proof alerts", !r5.ok && r5.events.length === 1 && /no restore proof yet/.test(r5.events[0].text), JSON.stringify(r5.events));
+	// Ruling L: while the broker's RESTORE_OFF switch is on, no stale or missing proof alerts: one info line when it goes off, the
+	// standing proof alert kept quietly (no false recovery), failed runs and leftovers still alert, one info when it comes back.
+	replies = { restores: { ...base, off: true, vms: [{ vm: "lab-c", uuid: UR(3), last_ok_at: null, last_run: null, runs: [] }], leftovers: [left] } };
+	const o1 = await rs.check(deepFreeze(structuredClone(r5.state)), { ...rd, now: () => NOWR + 37 * DAYR });
+	check("L: switched off: an info line, no recovery of the standing proof alert, the leftover still alerts; the summary says off",
+		o1.events.some((e: any) => e.level === "info" && /switched off/.test(e.text)) && !o1.events.some((e: any) => e.level === "recovered") && o1.events.some((e: any) => e.level === "alert" && /left behind/.test(e.text))
+		&& /restore tests switched off \(RESTORE_OFF\)/.test(o1.summary) && Object.keys(o1.state.problems).some((k) => k.startsWith("proof:")), JSON.stringify([o1.events, o1.summary]));
+	const o2 = await rs.check(deepFreeze(structuredClone(o1.state)), { ...rd, now: () => NOWR + 38 * DAYR });
+	check("L: still off the next day: nothing new", o2.events.length === 0, JSON.stringify(o2.events));
+	replies = { restores: { ...base, vms: [{ vm: "lab-c", uuid: UR(3), last_ok_at: null, last_run: null, runs: [] }], leftovers: [left] } };
+	const o3 = await rs.check(deepFreeze(structuredClone(o2.state)), { ...rd, now: () => NOWR + 39 * DAYR });
+	check("L: back on: one info line, and the standing proof alert is neither raised again nor recovered", o3.events.length === 1 && o3.events[0].level === "info" && /back on/.test(o3.events[0].text), JSON.stringify(o3.events));
+	// Review M2: a second failed run (another plan) while the first alert stands raises anew.
+	replies = { restores: { ...base, vms: [vmA, vmB], leftovers: [] } };
+	const f1 = await rs.check(deepFreeze({ first: NOWR - 100 * DAYR, problems: {} }), rd);
+	replies = { restores: { ...base, vms: [vmA, { ...vmB, last_run: { at: agoR(1), outcome: "failed", step: "import", plan: "p-dddddddddd" } }], leftovers: [] } };
+	const f2 = await rs.check(deepFreeze(structuredClone(f1.state)), rd);
+	check("M2: a second failed run alerts anew and the first one's alert recovers", f2.events.some((e: any) => e.level === "alert" && /p-dddddddddd/.test(e.text)) && f2.events.some((e: any) => e.level === "recovered" && /p-bbbbbbbbbb/.test(e.text)), JSON.stringify(f2.events));
+	// Ruling N: the backup chain behind the latest run: a gap in 7 days or a newest point over 36 h is a watch-level line (info,
+	// never pushed), once, and once more when it clears; it does not make the duty not ok.
+	const chainVm = (c: any) => ({ ...vmA, runs: [{ ...okRun(3), chain: c }] });
+	replies = { restores: { ...base, vms: [chainVm({ points: 6, newest_age_s: 3600, gaps_7d: 1 })], leftovers: [] } };
+	const c1 = await rs.check(deepFreeze({ first: NOWR - 100 * DAYR, problems: {} }), rd);
+	check("N: a chain gap is one info line (no alert), the duty stays ok", c1.ok && c1.events.length === 1 && c1.events[0].level === "info" && /1 gap in the last 7 days/.test(c1.events[0].text), JSON.stringify(c1.events));
+	const c2 = await rs.check(deepFreeze(structuredClone(c1.state)), rd);
+	check("N: the same gap the next day: nothing", c2.events.length === 0);
+	replies = { restores: { ...base, vms: [chainVm({ points: 7, newest_age_s: 3600, gaps_7d: 0 })], leftovers: [] } };
+	const c3 = await rs.check(deepFreeze(structuredClone(c2.state)), rd);
+	check("N: the chain healthy again: one info line", c3.events.length === 1 && c3.events[0].level === "info" && /resolved/.test(c3.events[0].text), JSON.stringify(c3.events));
+	// Review M4: the summary's times are local 24-hour, no zone letter.
+	replies = { restores: { ...base, vms: [vmA], leftovers: [] } };
+	const lt = await rs.check(null, rd);
+	check("M4: the summary's next test time is local (no 'Z')", !/\d\dZ/.test(lt.summary) && /next: lab-b \d{4}-\d\d-\d\d \d\d:\d\d/.test(lt.summary), lt.summary);
 	replies = { restores: { ...base, vms: [], leftovers: [], error: "fetch failed" } };
 	let threwR = false; try { await rs.check(deepFreeze(structuredClone(r2.state)), rd); } catch { threwR = true; }
 	check("restores: the broker could not read its VM list: the check throws (could not check), it does not recover every alert", threwR);

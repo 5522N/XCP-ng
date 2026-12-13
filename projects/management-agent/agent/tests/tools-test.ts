@@ -1280,5 +1280,55 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("main.ts wires agent_restores to the broker's restores route", /const mcp = createMcp\(\{[\s\S]*?restores: \(\) => brokerGet\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, "restores"\)/.test(mainSrcR));
 }
 
+// Fix round 1 (rulings K, L, M; review M3, M8).
+{
+	const RU = (n: number) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+	const LEFT = { uuid: RU(9), name: "[restore test] lab-a (20261210T110000Z)", since: null, power_state: "Halted", contained: false, source: "lab-a", source_uuid: RU(1), recorded: true };
+	const UNREC = { ...LEFT, uuid: RU(8), recorded: false, source: null, source_uuid: null };
+	const ans = { policy: "owner", proof_max_age_days: 35, off: false, next: { vm: null, due_at: null, reason: "x", state: "none", plan: null, plan_status: null }, vms: [], leftovers: [LEFT, UNREC] };
+	// K: restore_cleanup proposes { uuid } for a leftover the broker lists, and refuses anything else before asking the owner.
+	const rc = tool("ops", "restore_cleanup");
+	const rcd = JSON.stringify(rc?.parameters ?? {});
+	check("K: restore_cleanup takes {uuid} only (uuid pattern) and says it waits for the owner's Touch ID", !!rc && Object.keys(rc.parameters?.properties ?? {}).join() === "uuid" && /"additionalProperties":false/.test(rcd) && /Touch ID/.test(rc.description), rcd);
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/restores") ? { status: 200, body: ans } : m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: { id: "p-rcrcrcrcrc", status: "pending" } } : { status: 404, body: {} });
+	rc?.execute({ uuid: RU(9) }, { conversationId: 5, taskId: 7, signal: undefined, checkpoint: undefined, details: async () => {}, now: () => 1 }, {}).catch(() => undefined);
+	await new Promise((r) => setTimeout(r, 50));
+	const rcPost = brokerCalls.find((c) => c.method === "POST" && c.url.endsWith("/v1/plans"));
+	check("K: a listed, recorded leftover: posts verb restore_cleanup with exactly { uuid }", rcPost?.body?.verb === "restore_cleanup" && JSON.stringify(rcPost?.body?.args) === JSON.stringify({ uuid: RU(9) }), JSON.stringify(brokerCalls));
+	for (const [what, uuid, re] of [["a uuid the broker does not list", RU(7), /not a restore copy left behind/], ["an unrecorded copy", RU(8), /by hand/]] as const) {
+		brokerCalls.length = 0;
+		const out: any = await rc?.execute({ uuid }, fakeApi(), {});
+		check(`K: ${what} is refused before asking the owner (no plan posted)`, out?.isError === true && re.test(out?.output?.[0]?.text ?? "") && !brokerCalls.some((c) => c.method === "POST"), out?.output?.[0]?.text);
+	}
+	brokerReply = (m, u) => (u.endsWith("/v1/restores") ? { status: 200, body: { ...ans, off: true } } : { status: 404, body: {} });
+	brokerCalls.length = 0;
+	const tri: any = await tool("triage", "restore_cleanup")?.execute({ uuid: RU(9) }, fakeApi(), {});
+	check("K: the triage conversation cannot ask for it", tri?.isError === true && !brokerCalls.some((c) => c.method === "POST"), tri?.output?.[0]?.text);
+	check("K: the instructions say restore_cleanup only when the owner asks, for a listed leftover", /restore_cleanup/.test(INSTRUCTIONS) && /ONLY when the owner asks/.test(INSTRUCTIONS.split("restore_cleanup")[1] ?? ""));
+	// L: MCP agent_restores says off.
+	const { restoresMcpView, restoresFacts } = await import("../src/restores-view.ts");
+	check("L: agent_restores carries off and the off state", (restoresMcpView(restoresFacts({ ...ans, off: true })) as any).off === true && (restoresMcpView(restoresFacts({ ...ans, off: true })) as any).next.state === "off");
+	// M8: the console's /api/view/restores is built by restores-view.ts (proof state per VM, no copy names, no reasons).
+	const ui: any = await import("../src/ui.ts");
+	const cv = ui.consoleRestores({ ...ans, vms: [{ vm: "lab-a", uuid: RU(1), last_ok_at: new Date(Date.now() - 40 * 86400_000).toISOString(), runs: [] }], next: { vm: "lab-a", due_at: null, reason: "IGNORE", state: "scheduled" } });
+	check("M8: the console view is the facts plus each VM's proof state, without copy names or reasons", cv?.vms?.[0]?.proof === "stale" && !JSON.stringify(cv).includes("[restore test]") && !JSON.stringify(cv).includes("IGNORE"), JSON.stringify(cv));
+	const uiSrc = (await import("node:fs")).readFileSync(new URL("../src/ui.ts", import.meta.url), "utf8");
+	check("M8: the restores view is passed through consoleRestores before it reaches the console", /m!?\[1\] === "restores"\) return consoleRestores\(body\)/.test(uiSrc));
+	// M: the screenshot proxy: signed-in console route, the broker's PNG only (content type, size, signature), uuid validated.
+	const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("png body")]);
+	const seen: string[] = [];
+	const fk = (status: number, type: string, body: Buffer) => (async (u: string, init: any) => { seen.push(`${u} ${init?.headers?.authorization ? "auth" : "noauth"}`); return new Response(body, { status, headers: { "content-type": type } }); }) as any;
+	const cfg = { url: "http://broker.test", token: "t".repeat(40) };
+	const okShot = await ui.restoreShot(cfg, RU(1), fk(200, "image/png", PNG));
+	check("M: the proxy asks the broker with its token and returns the PNG as image/png", okShot.status === 200 && okShot.type === "image/png" && Buffer.from(okShot.body).equals(PNG) && seen[0] === `http://broker.test/v1/restores/${RU(1)}/screenshot auth`, JSON.stringify(seen));
+	check("M: a bad uuid is refused without asking the broker", (await ui.restoreShot(cfg, "../x", fk(200, "image/png", PNG))).status === 400 && seen.length === 1);
+	check("M: the broker's 404 is a 404", (await ui.restoreShot(cfg, RU(1), fk(404, "application/json", Buffer.from("{}")))).status === 404);
+	check("M: an answer that is not a PNG (type or signature) is refused", (await ui.restoreShot(cfg, RU(1), fk(200, "text/html", PNG))).status === 502 && (await ui.restoreShot(cfg, RU(1), fk(200, "image/png", Buffer.from("<html>")))).status === 502);
+	check("M: an answer over 4 MiB is refused", (await ui.restoreShot(cfg, RU(1), fk(200, "image/png", Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024)])))).status === 502);
+	check("M: the console route is signed-in only (in handleAuthed, not the open static paths) and sends image/png with the security headers",
+		/handleAuthed[\s\S]*\/\^\\\/api\\\/restores\\\/\(\[0-9a-f-\]\{36\}\)\\\/screenshot\$\//.test(uiSrc) && /"content-type": "image\/png"[^\n]*SECURITY_HEADERS/.test(uiSrc), "");
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

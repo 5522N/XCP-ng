@@ -58,18 +58,18 @@ check("facts: an answer without vms or leftovers (and no error) throws", threw);
 check("facts: a missing limit falls back to 35", restoresFacts(raw({ proof_max_age_days: undefined })).max_age_days === PROOF_MAX_AGE_DAYS);
 
 // ---- restoreProblems
-const p = restoreProblems(f, NOW);
+const p = restoreProblems(f, NOW, { graceFrom: NOW - 100 * DAY }); // ruling J: the feature first ran long ago
 const keys = p.map((x) => x.key).sort();
 check("problems: lab-b stale and failed, lab-c without a proof, the leftover; lab-a fine",
-	JSON.stringify(keys) === JSON.stringify([`leftover:${U(9)}`, `proof:${U(2)}`, `proof:${U(3)}`, `run:${U(2)}`].sort()), JSON.stringify(keys));
-check("problems: the failed run names its step and plan, not its reason", /failed at step boot/.test(p.find((x) => x.key === `run:${U(2)}`)!.text) && /p-run0000002/.test(p.find((x) => x.key === `run:${U(2)}`)!.text) && !p.some((x) => /IGNORE/.test(x.text)));
+	JSON.stringify(keys) === JSON.stringify([`leftover:${U(9)}`, `proof:${U(2)}`, `proof:${U(3)}`, `run:${U(2)}:p-run0000002`].sort()), JSON.stringify(keys));
+check("problems: the failed run names its step and plan, not its reason", /failed at step boot/.test(p.find((x) => x.key === `run:${U(2)}:p-run0000002`)!.text) && /p-run0000002/.test(p.find((x) => x.key === `run:${U(2)}:p-run0000002`)!.text) && !p.some((x) => /IGNORE/.test(x.text)));
 check("problems: the stale proof says how old it is; the VM is the scope", /40 days old/.test(p.find((x) => x.key === `proof:${U(2)}`)!.text) && p.find((x) => x.key === `proof:${U(2)}`)!.vm === "lab-b");
 const edge = restoresFacts(raw({ vms: [{ vm: "lab-e", uuid: U(6), last_ok_at: ago(35), last_run: { at: ago(35), outcome: "interrupted" }, runs: [] }], leftovers: [] }));
-const pe = restoreProblems(edge, NOW);
+const pe = restoreProblems(edge, NOW, { graceFrom: NOW - 100 * DAY });
 check("problems: a recorded leftover points at restore_cleanup; an unrecorded one at removal by hand (restore_cleanup refuses it)",
-	/owner-approved restore_cleanup plan/.test(p.find((x) => x.key === `leftover:${U(9)}`)!.text)
+	/ask the agent for restore_cleanup of its uuid/.test(p.find((x) => x.key === `leftover:${U(9)}`)!.text)
 	&& /remove it by hand after a look/.test(restoreProblems(restoresFacts(raw({ leftovers: [{ uuid: U(8), source: null, recorded: false }] })), NOW).find((x) => x.key === `leftover:${U(8)}`)?.text ?? ""));
-check("problems: exactly 35 days old is not yet over the limit; an interrupted last run is a problem", !pe.some((x) => x.key.startsWith("proof:")) && pe.some((x) => x.key === `run:${U(6)}` && /interrupted/.test(x.text)), JSON.stringify(pe));
+check("problems: exactly 35 days old is not yet over the limit; an interrupted last run is a problem", !pe.some((x) => x.key.startsWith("proof:")) && pe.some((x) => x.key.startsWith(`run:${U(6)}:`) && /interrupted/.test(x.text)), JSON.stringify(pe));
 
 // ---- rtoDepartures
 const depRaw = (rtos: (number | null)[], extra: Record<string, unknown>[] = []) => restoresFacts(raw({ leftovers: [], vms: [{ vm: "lab-a", uuid: U(1), last_ok_at: ago(1),
@@ -98,6 +98,48 @@ check("mcp view: an unreadable VM list says so", restoresMcpView(err).unavailabl
 const many = restoresFacts(raw({ vms: Array.from({ length: 40 }, (_, i) => ({ vm: `lab-${i}`, uuid: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, last_ok_at: ago(1), runs: Array.from({ length: 12 }, (_, k) => run(k + 1)) })) }));
 const big = restoresMcpView(many);
 check("mcp view: capped at 8 KiB, truncated said", JSON.stringify(big, null, 1).length <= 8192 && big.truncated === true && big.vms.length > 0, String(JSON.stringify(big, null, 1).length));
+
+// ---- Fix round 1 (rulings J-N, review M1-M8)
+{
+	const { chainFindings, localTime, restoresConsoleView, proofState, UNAVAILABLE } = await import("../src/restores-view.ts") as any;
+	// M1: the broker's structured next fields win over the sentence.
+	const st = restoresFacts(raw({ next: { vm: "lab-c", due_at: ago(0), reason: "a reworded sentence", state: "card", plan: "p-abcdefghij", plan_status: "pending" } }));
+	check("M1: structured next fields are read (state card, plan, status), not the sentence", st.next.state === "card" && st.next.plan === "p-abcdefghij" && st.next.plan_status === "pending", JSON.stringify(st.next));
+	const st2 = restoresFacts(raw({ next: { vm: "lab-c", due_at: ago(0), reason: "plan p-abcdefghij waits for the owner's Touch ID", state: "scheduled", plan: null, plan_status: null } }));
+	check("M1: with structured fields the sentence is ignored", st2.next.state === "scheduled" && st2.next.plan === null);
+	// L: off.
+	const off = restoresFacts(raw({ off: true }));
+	check("L: off is read; the next test's state is off", off.off === true && off.next.state === "off" && restoresFacts(raw()).off === false, JSON.stringify(off.next));
+	const pOff = restoreProblems(off, NOW, { graceFrom: NOW - 100 * DAY });
+	check("L: while off, no stale or missing proof problem; the failed run and the leftover still are", !pOff.some((x) => x.key.startsWith("proof:")) && pOff.some((x) => x.key.startsWith("run:")) && pOff.some((x) => x.key.startsWith("leftover:")), JSON.stringify(pOff.map((x) => x.key)));
+	check("L: the MCP view says off", restoresMcpView(off).off === true && restoresMcpView(off).next.state === "off");
+	// J: the grace for a missing proof.
+	const keysAt = (g: number | undefined) => restoreProblems(f, NOW, { graceFrom: g }).map((x) => x.key);
+	check("J: no missing-proof problem within 35 days of the feature's first run; a stale proof still is", !keysAt(NOW - 34 * DAY).includes(`proof:${U(3)}`) && keysAt(NOW - 34 * DAY).includes(`proof:${U(2)}`));
+	check("J: after 35 days the missing proof is a problem; without a first-run time it is not", keysAt(NOW - 36 * DAY).includes(`proof:${U(3)}`) && !keysAt(undefined).includes(`proof:${U(3)}`));
+	// M2: a failed run keyed per run.
+	check("M2: the failed-run key names the run's plan", keysAt(NOW).includes(`run:${U(2)}:p-run0000002`), JSON.stringify(keysAt(NOW)));
+	// M3: the broker's error wording.
+	check("M3: an unavailable answer is described neutrally", UNAVAILABLE === "the broker could not give the restore proofs now");
+	// N: chain findings.
+	const ch = restoresFacts(raw({ leftovers: [], vms: [{ vm: "lab-a", uuid: U(1), last_ok_at: ago(1), runs: [run(1, { chain: { points: 6, newest_age_s: 40 * 3600, gaps_7d: 1 } })] },
+		{ vm: "lab-b", uuid: U(2), last_ok_at: ago(1), runs: [run(1, { chain: { points: 7, newest_age_s: 30 * 3600, gaps_7d: 0 } })] },
+		{ vm: "lab-d", uuid: U(4), last_ok_at: ago(1), runs: [run(1, { chain: null })] }] }));
+	const cf = chainFindings(ch);
+	check("N: a gap in the last 7 days or a newest point over 36 h is a chain finding, one per VM; a healthy or unread chain is none",
+		cf.length === 1 && cf[0].key === `chain:${U(1)}` && /1 gap/.test(cf[0].text) && /40 h/.test(cf[0].text), JSON.stringify(cf));
+	// M4: local 24-hour times.
+	process.env.TZ = "Europe/London";
+	check("M4: localTime is the local 24-hour time with no zone letter (summer: 11:00 local is 10:00Z)", localTime("2026-07-01T10:00:00.000Z") === "2026-07-01 11:00" && localTime("2026-12-16T11:00:00.000Z") === "2026-12-16 11:00" && localTime(null) === "?");
+	// M8: the console's view, built here.
+	const cv = restoresConsoleView(f, NOW);
+	check("M8: the console view carries each VM's proof state (ok, stale, none) by the duty's rule, and drops the copy names",
+		cv.vms.map((v: any) => v.proof).join() === "ok,stale,none" && !JSON.stringify(cv).includes("[restore test]") && cv.leftovers[0].source === "lab-b", JSON.stringify(cv.vms.map((v: any) => v.proof)));
+	check("M8: proofState at exactly the limit is ok, a moment later stale", proofState(ago(35), 35, NOW) === "ok" && proofState(new Date(NOW - 35 * DAY - 1000).toISOString(), 35, NOW) === "stale" && proofState(null, 35, NOW) === "none");
+	check("M8: reading the console view again gives the same facts (the CLI reads it)", JSON.stringify(restoresFacts(cv)) === JSON.stringify(f), JSON.stringify(restoresFacts(cv)).slice(0, 200));
+	const cvOff = restoresConsoleView(restoresFacts(raw({ off: true })), NOW);
+	check("M8: the console view keeps off and its next state", cvOff.off === true && cvOff.next.state === "off" && JSON.stringify(restoresFacts(cvOff)) === JSON.stringify(restoresFacts(raw({ off: true }))));
+}
 
 console.log(fails ? `${fails} FAILED` : "all passed");
 process.exit(fails ? 1 : 0);

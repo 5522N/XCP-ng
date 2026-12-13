@@ -32,7 +32,7 @@ import { buildDigest, checkSummary, summaryPrompt, type Capacity, type Digest, t
 import { DECISION_ID_RE, DECISION_SEED, DECISION_TEXT_MAX, isoDateOk, markLines, type Decision, type TrendsSource } from "./digest-extra.ts";
 import type { Report } from "./reports.ts";
 import { localStamp } from "./digest-view.ts";
-import { restoresFacts, vmLabel as restoreLabel } from "./restores-view.ts";
+import { restoresFacts, UNAVAILABLE as RESTORES_UNAVAILABLE, vmLabel as restoreLabel } from "./restores-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types and constants
 
@@ -225,12 +225,12 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 	plansP.catch(() => {}); patchP.catch(() => {}); // each consumer below handles the rejection itself
 	// Roadmap 2.7 (restore proofs): /v1/restores through restores-view.ts (field by field; reasons and file names dropped), read
 	// alongside the others. A broker error keeps its fixed reason (reasonOf); the broker's 200 { error } (it could not read the
-	// VM list) is unreadable with a fixed reason, never an empty rotation.
+	// VM list, or has no restores at all) is unreadable with a fixed reason, never an empty rotation.
 	const restoresP = source(async () => {
 		const raw = await get("restores");
 		let f;
 		try { f = restoresFacts(raw); } catch { throw new Malformed("the answer was malformed"); }
-		if (f.error) throw new Malformed("the broker could not read the VM list");
+		if (f.error) throw new Malformed(RESTORES_UNAVAILABLE); // review M3: neutral words (the broker may have no restores at all)
 		return f;
 	});
 

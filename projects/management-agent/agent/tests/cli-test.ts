@@ -147,13 +147,20 @@ const rsJ = { policy: "owner", proof_max_age_days: 35, next: { vm: "lab-c", due_
 			{ at: "2026-12-12T11:30:00.000Z", outcome: "failed", step: "boot", import_s: 610, boot_s: null, rto_s: null }] },
 		{ vm: "lab-c", uuid: RU(3), last_ok_at: null, last_run: null, runs: [] }],
 	leftovers: [{ uuid: RU(9), name: `[restore test] lab-a (20261212T110000Z)${ESCS}`, since: "2026-12-12T11:40:00.000Z", power_state: "Halted", contained: false, source: "lab-a", source_uuid: RU(1), recorded: true }] };
+// Review M4: local 24-hour times (the test pins the zone: 11:00Z in December is 11:00 in London). Review M8: the CLI reads the
+// console's view (agent-built), which restoresFacts reads like the broker's own answer.
+process.env.TZ = "Europe/London";
 const rsL = formatRestores(rsJ);
 check("cli: restores prints the policy, the next test, a line per VM with RPO and the RTO split, the last run's step, the leftover; no control character or reason text",
-	rsL.length === 5 && /^restore proofs: approval by the owner; each long-lived VM needs a proof under 35 days old$/.test(rsL[0]) && /^next: lab-c at 2026-12-16 11:00Z \(scheduled\)$/.test(rsL[1])
-	&& /^lab-a: proven 2026-12-10 \(3 d ago\)  RPO 8\.3 h  RTO 11 min \(import 10 min, boot 1 min, shutdown 20 s\)  screenshot kept on the Mac  last run failed at step boot 2026-12-12 \(plan p-abcdefghij\)  RTO history \(min\): 11, 11, -$/.test(rsL[2])
-	&& /^lab-c: no proof yet$/.test(rsL[3]) && /^leftover copy 00000009-0000-4000-8000-000000000009 of lab-a, halted, since 2026-12-12 11:40Z$/.test(rsL[4])
+	rsL.length === 5 && /^restore proofs: approval by the owner; each long-lived VM needs a proof under 35 days old$/.test(rsL[0]) && /^next: lab-c at 2026-12-16 11:00 \(scheduled\)$/.test(rsL[1])
+	&& /^lab-a: proven 2026-12-10 \(3 d ago\)  RPO 8\.3 h  RTO 11 min \(import 10 min, boot 1 min, shutdown 20 s\)  boot screenshot: yes \(the console's Backups tab shows it\)  last run failed at step boot 2026-12-12 \(plan p-abcdefghij\)  RTO history \(min\): 11, 11, -$/.test(rsL[2])
+	&& /^lab-c: no proof yet$/.test(rsL[3]) && /^leftover copy 00000009-0000-4000-8000-000000000009 of lab-a, halted, since 2026-12-12 11:40$/.test(rsL[4])
 	&& controlsIn(rsL.join("\n")) === 0 && !/guard alert|\.png|no restore proof yet/.test(rsL.join("\n")), JSON.stringify(rsL));
-check("cli: restores on the broker's error is one line", JSON.stringify(formatRestores({ policy: "owner", next: {}, vms: [], leftovers: [], error: `x${ESCS}` })) === JSON.stringify(["restores: the broker could not read the VM list now"]));
+check("cli: restores on the broker's error is one line (review M3 wording)", JSON.stringify(formatRestores({ policy: "owner", next: {}, vms: [], leftovers: [], error: `x${ESCS}` })) === JSON.stringify(["restores: the broker could not give the restore proofs now"]));
+const rsOff = formatRestores({ ...rsJ, off: true });
+check("cli: restore tests switched off: the next line says so (ruling L)", rsOff[1] === "next: restore tests are switched off (RESTORE_OFF)", JSON.stringify(rsOff.slice(0, 2)));
+const rsNo = formatRestores({ ...rsJ, vms: [{ ...rsJ.vms[0], runs: rsJ.vms[0].runs.map((r: any) => ({ ...r, screenshot: null })) }] });
+check("cli: a proof without a boot screenshot says so", /boot screenshot: none/.test(rsNo[2]), rsNo[2]);
 check("cli: restores on a malformed answer is one line", JSON.stringify(formatRestores({ vms: 3 })) === JSON.stringify(["restores: the answer was malformed"]));
 const gapL = formatArcGaps({ rows: [{ vm: "lab-a", uuid: "u", from: "2026-12-01T00:00:00.000Z", to: "", minutes: 12, cls: "unexplained", cause: "Arc agent not Connected", source: "arc-disconnected" }] });
 check("cli: arc-gaps (JSON) prints one line per row, an open one as still open", gapL.length === 1 && /2026-12-01 00:00Z to still open  lab-a  12 min  unexplained/.test(gapL[0]), JSON.stringify(gapL));

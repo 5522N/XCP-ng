@@ -41,9 +41,11 @@ export type RestoreVm = {
 export type RestoreLeftover = { uuid: string; source: string | null; since: string | null; power_state: string | null; contained: boolean; recorded: boolean };
 /** next.state: card = a rotation plan is in hand (plan_status pending, approved or executing); scheduled = the next slot;
  *  skipped = today's slot was skipped, the next try is due_at; none = no long-lived VM can be proven now (or unknown). */
-export type RestoreNext = { vm: string | null; due_at: string | null; state: "card" | "scheduled" | "skipped" | "none"; plan: string | null; plan_status: "pending" | "approved" | "executing" | null };
+/** off (fix round 1, ruling L): the broker's RESTORE_OFF=1 switch is on: no rotation runs, so there is no next test. */
+export type RestoreNext = { vm: string | null; due_at: string | null; state: "card" | "scheduled" | "skipped" | "none" | "off"; plan: string | null; plan_status: "pending" | "approved" | "executing" | null };
 export type RestoresFacts = {
 	policy: "auto" | "owner"; next: RestoreNext; vms: RestoreVm[]; leftovers: RestoreLeftover[]; max_age_days: number;
+	/** ruling L: restore tests switched off in the broker (RESTORE_OFF=1); the ledger is still served */ off: boolean;
 	/** the broker could not read the VM list: vms and leftovers are empty because UNKNOWN, not because there are none */ error: boolean;
 };
 
@@ -60,13 +62,26 @@ const outcomeOf = (x: unknown): Outcome | null => (x === "ok" || x === "failed" 
 /** A VM's label: its name when safe (trailing spaces trimmed), else its uuid. */
 export const vmLabel = (name: unknown, uuid: string): string => { const n = typeof name === "string" ? name.trim() : ""; return NAME_RE.test(n) ? n : uuid; };
 
-/** The next test's state, from the broker's fixed sentences only (restores.ts view(): "plan <id> waits for the owner's Touch
- *  ID", "plan <id> is <status>", "skipped today (...) ..."). Anything else with a VM is "scheduled"; no VM is "none". */
-function nextOf(n: unknown): RestoreNext {
+/** The broker's 200 answer when it has no restore proofs to give (no restores object, or its VM list unreadable): neutral
+ *  words for every reader (review M3). */
+export const UNAVAILABLE = "the broker could not give the restore proofs now";
+const STATES = new Set(["card", "scheduled", "skipped", "none"]);
+const PLAN_STATUS = new Set(["pending", "approved", "executing"]);
+/** The next test's state. Review M1: the broker's structured fields (state, plan, plan_status) when it sends them; an older
+ *  broker's fixed sentences otherwise ("plan <id> waits for the owner's Touch ID", "plan <id> is <status>", "skipped today (");
+ *  anything else with a VM is "scheduled", no VM is "none". Ruling L: while off there is no next test (state off). */
+function nextOf(n: unknown, off: boolean): RestoreNext {
+	if (off) return { vm: null, due_at: null, state: "off", plan: null, plan_status: null };
 	if (!isObj(n)) return { vm: null, due_at: null, state: "none", plan: null, plan_status: null };
 	const reason = typeof n.reason === "string" ? n.reason : "";
 	const vm = typeof n.vm === "string" && n.vm ? vmLabel(n.vm, "an unnamed VM") : null;
 	const due = iso(n.due_at);
+	if (typeof n.state === "string" && STATES.has(n.state)) {
+		const plan = n.state === "card" ? pick(n.plan, PLAN_RE) : null, ps = n.state === "card" && PLAN_STATUS.has(n.plan_status) ? n.plan_status : null;
+		if (n.state === "card" && plan && ps) return { vm, due_at: due, state: "card", plan, plan_status: ps };
+		if (n.state === "skipped" || n.state === "scheduled") return vm ? { vm, due_at: due, state: n.state, plan: null, plan_status: null } : { vm: null, due_at: due, state: "none", plan: null, plan_status: null };
+		return { vm: null, due_at: due, state: "none", plan: null, plan_status: null };
+	}
 	let m = /^plan (p-[a-z0-9]{6,40}) waits for the owner's Touch ID$/.exec(reason);
 	if (m) return { vm, due_at: due, state: "card", plan: m[1], plan_status: "pending" };
 	m = /^plan (p-[a-z0-9]{6,40}) is (approved|executing)$/.exec(reason);
@@ -81,7 +96,8 @@ function nextOf(n: unknown): RestoreNext {
  */
 export function restoresFacts(raw: unknown): RestoresFacts {
 	if (!isObj(raw)) throw new Error("the restores answer was malformed");
-	const error = typeof raw.error === "string";
+	// A string (the broker's own) or true (the console view built here, read again by the CLI).
+	const error = typeof raw.error === "string" || raw.error === true;
 	if (!error && (!Array.isArray(raw.vms) || !Array.isArray(raw.leftovers))) throw new Error("the restores answer was malformed");
 	const vms: RestoreVm[] = [];
 	for (const v of Array.isArray(raw.vms) ? raw.vms : []) {
@@ -94,7 +110,7 @@ export function restoresFacts(raw: unknown): RestoresFacts {
 			const ch = isObj(r.chain) ? { points: num(r.chain.points), newest_age_s: num(r.chain.newest_age_s), gaps_7d: num(r.chain.gaps_7d) } : null;
 			runs.push({ at, plan: pick(r.plan, PLAN_RE), outcome, step: pick(r.step, STEP_RE), approval: r.approval === "owner" || r.approval === "policy" ? r.approval : null,
 				rpo_s: num(r.rpo_s), import_s: num(r.import_s), boot_s: num(r.boot_s), shutdown_s: num(r.shutdown_s), rto_s: num(r.rto_s), throughput_gib_min: num(r.throughput_gib_min),
-				screenshot: typeof r.screenshot === "string" && r.screenshot.length > 0, chain: ch });
+				screenshot: (typeof r.screenshot === "string" && r.screenshot.length > 0) || r.screenshot === true, chain: ch });
 		}
 		const lr = isObj(v.last_run) ? v.last_run : null;
 		const lrAt = lr ? iso(lr.at) : null, lrOut = lr ? outcomeOf(lr.outcome) : null;
@@ -109,38 +125,81 @@ export function restoresFacts(raw: unknown): RestoresFacts {
 		leftovers.push({ uuid, source: typeof l.source === "string" && l.source ? vmLabel(l.source, su ?? "an unknown VM") : null, since: iso(l.since),
 			power_state: pick(l.power_state, /^[A-Za-z]{1,20}$/), contained: l.contained === true, recorded: l.recorded === true });
 	}
-	const maxAge = num(raw.proof_max_age_days);
-	return { policy: raw.policy === "auto" ? "auto" : "owner", next: nextOf(raw.next), vms, leftovers, max_age_days: maxAge !== null && maxAge > 0 ? maxAge : PROOF_MAX_AGE_DAYS, error };
+	const maxAge = num(raw.proof_max_age_days ?? raw.max_age_days);
+	const off = raw.off === true;
+	return { policy: raw.policy === "auto" ? "auto" : "owner", next: nextOf(raw.next, off), vms, leftovers, max_age_days: maxAge !== null && maxAge > 0 ? maxAge : PROOF_MAX_AGE_DAYS, off, error };
 }
 
 // ------------------------------------------------------------------------------------------------ the duty's findings
 
 /** One standing problem: a fixed key per VM and condition (never a count or a date), the VM it concerns, and its text. */
 export type RestoreProblem = { key: string; vm: string; text: string };
-const day = (t: string | null) => (t ? t.slice(0, 10) : "an unknown day");
+/** A local date and 24-hour time ("2026-12-16 11:00") in the process's zone (the container's TZ; the Mac's for the CLI); "?"
+ *  when absent (review M4: no bare UTC anywhere a person reads it). */
+export function localTime(t: string | null | undefined): string {
+	const ms = typeof t === "string" ? Date.parse(t) : NaN;
+	if (!Number.isFinite(ms)) return "?";
+	const p = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+		.formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+	return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+}
+const day = (t: string | null) => (t ? localTime(t).slice(0, 10) : "an unknown day");
+/** A proof's state by the duty's rule (shared with the console view, review M8): none, ok (at most the limit old), stale. */
+export function proofState(lastOkAt: string | null, maxAgeDays: number, now: number): "ok" | "stale" | "none" {
+	const ok = lastOkAt ? Date.parse(lastOkAt) : NaN;
+	return !Number.isFinite(ok) ? "none" : now - ok > maxAgeDays * 86400_000 ? "stale" : "ok";
+}
 
 /**
- * The duty's findings at `now` (epoch ms): per long-lived VM, "proof:<uuid>" when its newest proof is older than the limit or
- * missing, and "run:<uuid>" when its last run failed or was interrupted; per leftover copy, "leftover:<uuid>". The age is
- * worked out from last_ok_at here (the broker's age_days is floored, and the rule is "older than" the limit).
+ * The duty's findings at `now` (epoch ms): per long-lived VM, "proof:<uuid>" when its newest proof is older than the limit, or
+ * when it has none AND the feature first ran (opts.graceFrom, the duty's persisted first run) more than the limit ago (ruling J:
+ * no "missing" alert before the rotation could have proven it; none at all without a first-run time); "run:<uuid>:<plan>" when
+ * its last run failed or was interrupted (review M2: keyed per run, so a second failure alerts anew); per leftover copy,
+ * "leftover:<uuid>". While the broker's RESTORE_OFF switch is on (ruling L) there are no proof findings at all: failed runs and
+ * leftovers still count.
  */
-export function restoreProblems(f: RestoresFacts, now: number): RestoreProblem[] {
+export function restoreProblems(f: RestoresFacts, now: number, opts: { graceFrom?: number } = {}): RestoreProblem[] {
 	const out: RestoreProblem[] = [];
-	const limitMs = f.max_age_days * 86400_000;
+	const graceOver = typeof opts.graceFrom === "number" && now - opts.graceFrom > f.max_age_days * 86400_000;
 	for (const v of f.vms) {
-		const ok = v.last_ok_at ? Date.parse(v.last_ok_at) : NaN;
-		if (!Number.isFinite(ok)) out.push({ key: `proof:${v.uuid}`, vm: v.vm, text: `restore proof: ${v.vm} has no restore proof yet (each long-lived VM needs one under ${f.max_age_days} days old)` });
-		else if (now - ok > limitMs) out.push({ key: `proof:${v.uuid}`, vm: v.vm, text: `restore proof: ${v.vm}'s newest proof is ${Math.floor((now - ok) / 86400_000)} days old (${day(v.last_ok_at)}; the limit is ${f.max_age_days} days)` });
+		const st = f.off ? "ok" : proofState(v.last_ok_at, f.max_age_days, now);
+		if (st === "none" && graceOver) out.push({ key: `proof:${v.uuid}`, vm: v.vm, text: `restore proof: ${v.vm} has no restore proof yet (each long-lived VM needs one under ${f.max_age_days} days old)` });
+		else if (st === "stale") out.push({ key: `proof:${v.uuid}`, vm: v.vm, text: `restore proof: ${v.vm}'s newest proof is ${Math.floor((now - Date.parse(v.last_ok_at!)) / 86400_000)} days old (${day(v.last_ok_at)}; the limit is ${f.max_age_days} days)` });
 		if (v.last_run && v.last_run.outcome !== "ok")
-			out.push({ key: `run:${v.uuid}`, vm: v.vm, text: `restore proof: the last restore test of ${v.vm} ${v.last_run.outcome === "failed" ? `failed${v.last_run.step ? ` at step ${v.last_run.step}` : ""}` : "was interrupted"} (${day(v.last_run.at)}${v.last_run.plan ? `, plan ${v.last_run.plan}` : ""})` });
+			out.push({ key: `run:${v.uuid}:${v.last_run.plan ?? v.last_run.at}`, vm: v.vm, text: `restore proof: the last restore test of ${v.vm} ${v.last_run.outcome === "failed" ? `failed${v.last_run.step ? ` at step ${v.last_run.step}` : ""}` : "was interrupted"} (${day(v.last_run.at)}${v.last_run.plan ? `, plan ${v.last_run.plan}` : ""})` });
 	}
 	// The broker lists a copy only while no plan works on it (restores.ts leftoversOf skips busy copies), so a copy mid-test is
 	// never reported here. What removes it depends on whether a run recorded it (R2): restore_cleanup accepts only a recorded copy.
 	for (const l of f.leftovers)
 		out.push({ key: `leftover:${l.uuid}`, vm: l.source ?? "host", text: `restore proof: a restore copy was left behind (${l.uuid}${l.source ? `, of ${l.source}` : ""}${l.power_state ? `, ${l.power_state.toLowerCase()}` : ""}${l.contained ? ", contained" : ""}); ${l.recorded
-			? "it is never removed automatically: an owner-approved restore_cleanup plan for its uuid removes it"
+			? "it is never removed automatically: ask the agent for restore_cleanup of its uuid (your Touch ID approves it)"
 			: "no restore run recorded it, so restore_cleanup refuses it: remove it by hand after a look"}` });
 	return out;
+}
+
+/** Ruling N (Ambition 3): the backup chain the latest run read, when it has a gap in the last 7 days or its newest restore point
+ *  was over CHAIN_STALE_H hours old. One finding per VM ("chain:<uuid>"); watch level (the duty reports them as info). */
+export const CHAIN_STALE_H = 36;
+export function chainFindings(f: RestoresFacts): RestoreProblem[] {
+	const out: RestoreProblem[] = [];
+	for (const v of f.vms) {
+		const c = [...v.runs].reverse().find((r) => r.chain)?.chain;
+		if (!c) continue;
+		const bits = [c.gaps_7d !== null && c.gaps_7d > 0 ? `${c.gaps_7d} gap${c.gaps_7d === 1 ? "" : "s"} in the last 7 days` : "",
+			c.newest_age_s !== null && c.newest_age_s > CHAIN_STALE_H * 3600 ? `newest restore point ${Math.round(c.newest_age_s / 3600)} h old (over ${CHAIN_STALE_H} h)` : ""].filter(Boolean);
+		if (bits.length) out.push({ key: `chain:${v.uuid}`, vm: v.vm, text: `restore proof: ${v.vm}'s backup chain: ${bits.join(", ")}` });
+	}
+	return out;
+}
+
+/**
+ * The console's restores view (review M8), served by ui.ts at /api/view/restores: the facts (no reason text, no copy names, a
+ * screenshot flag only) plus each VM's proof state by the duty's rule, so the browser re-implements neither the staleness rule
+ * nor the next-test sentences. restoresFacts reads it again unchanged (the CLI does).
+ */
+export function restoresConsoleView(f: RestoresFacts, now: number) {
+	return { policy: f.policy, off: f.off, error: f.error, max_age_days: f.max_age_days, next: f.next, leftovers: f.leftovers,
+		vms: f.vms.map((v) => ({ ...v, proof: f.error ? "none" : proofState(v.last_ok_at, f.max_age_days, now) })) };
 }
 
 // ------------------------------------------------------------------------------------------------ figures
@@ -194,8 +253,8 @@ const MCP_MAX = 8 * 1024;
  */
 export function restoresMcpView(f: RestoresFacts) {
 	const res: any = {
-		policy: f.policy, proof_max_age_days: f.max_age_days, next: f.next,
-		...(f.error ? { unavailable: true, note: "the broker could not read the VM list: the VMs and leftovers are unknown now" } : {}),
+		policy: f.policy, off: f.off, proof_max_age_days: f.max_age_days, next: f.next,
+		...(f.error ? { unavailable: true, note: `${UNAVAILABLE}: the VMs and leftovers are unknown` } : {}),
 		vms: f.vms.map((v) => ({ ...v, runs: v.runs.map((r) => ({ ...r })) })), leftovers: f.leftovers,
 	};
 	const size = () => JSON.stringify(res, null, 1).length;

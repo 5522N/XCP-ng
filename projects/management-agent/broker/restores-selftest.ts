@@ -3,11 +3,11 @@
 // fake XO list), the job is a STUB restore-test.sh / restore-cleanup.sh written into that world's scripts folder, and the
 // backup and storage facts come from a stub dependency. Nothing here reads the live state folder, XO, dom0 or the Keychain.
 // Called from broker.ts --selftest with the self-test's check().
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	backupListFacts, chooseNext, createRestoreLedger, createRestores, importedUuid, inBackupWindow, longLivedVms, nextSlot, parseProof, parseRestoreEnd,
+	backupListFacts, chooseNext, readRestoreScreenshot, SCREENSHOT_MAX, createRestoreLedger, createRestores, importedUuid, inBackupWindow, longLivedVms, nextSlot, parseProof, parseRestoreEnd,
 	restorePolicy, restoreRefusal, ROTATION_KEY_PREFIX, slotState, weekKey, type GateInput, type RestoreFacts,
 } from "./restores.ts";
 import { lockVmNameOk, RESTORE_SOURCE_NAME_RE, restoreCopyName } from "./vmtags.ts";
@@ -452,6 +452,7 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			const v1 = await R.view();
 			check("rotation: a gate refusal at the slot is a skip with its reason (no card); next try tomorrow 11:00",
 				rotPlans().length === 0 && /3x/.test(String(v1.next.reason)) && v1.next.due_at === new Date(2026, 11, 17, 11, 0).toISOString(), J(v1.next));
+			check("rotation view: a skipped day is state skipped (no plan)", v1.next.state === "skipped" && v1.next.plan === null && v1.next.plan_status === null, J(v1.next));
 			facts = { ...FACTS };
 			clock = WED_11 + 3600_000; await R.tick();
 			check("rotation: one try per day (a fixed problem waits for tomorrow's 11:00)", rotPlans().length === 0);
@@ -462,6 +463,8 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			check("rotation: a card in hand: no second card the next day", rotPlans().length === 1);
 			const v2 = await R.view();
 			check("rotation view: next names the card waiting for Touch ID", /Touch ID/.test(String(v2.next.reason)) && v2.next.vm === "guest a", J(v2.next));
+			// Task 4 review M1: the next test's state as structured fields (the sentence stays for display).
+			check("rotation view: next carries state card, the plan id and its status as fields", v2.next.state === "card" && v2.next.plan === rp[0].id && v2.next.plan_status === "pending", J(v2.next));
 			await x.pp.deny(rp[0].id, "not this week");
 			clock += 86400_000; await R.tick();
 			check("rotation: a card the owner denied is the week's answer (no new card until next Wednesday)", rotPlans().length === 1);
@@ -484,6 +487,35 @@ export async function restoresSelftest(check: Check): Promise<void> {
 			check("/v1/restores view: a copy in XO's list that no run is working on is a leftover {uuid, name, since}",
 				v4.leftovers.length === 1 && v4.leftovers[0].uuid === COPY && v4.leftovers[0].name === COPY_NAME && typeof v4.leftovers[0].since === "string", J(v4.leftovers));
 			check("rotation: a VM with a kept copy is not chosen next", v4.next.vm === "guest b", J(v4.next));
+			check("rotation view: a VM to prove at the next slot is state scheduled", v4.next.state === "scheduled" && v4.next.plan === null, J(v4.next));
+		}
+		// ---- Task 4 review I2 (ruling M): the boot screenshot for GET /v1/restores/<uuid>/screenshot ----
+		{
+			const sd = join(root, "shots"), rdir = join(sd, "restores");
+			const L = createRestoreLedger(sd);
+			const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("rest of a png")]);
+			const entry = (at: string, plan: string, shot: string | null) => ({ v: 1, at, plan, source: "guest a", source_uuid: SRC, outcome: "ok", step: null, reason: null, copy_uuid: null, copy_name: null,
+				approval: "owner", rotation: null, proof: shot === null ? null : { ...PROOF, screenshot: shot } } as any);
+			check("screenshot: none when the VM has no ledger", readRestoreScreenshot(sd, SRC) === null);
+			mkdirSync(rdir, { recursive: true });
+			const n1 = `${SRC}-p-aaaaaaaaaa01.png`, n2 = `${SRC}-p-aaaaaaaaaa02.png`;
+			L.append(SRC, entry("2026-12-09T11:20:00.000Z", "p-aaaaaaaaaa01", n1));
+			L.append(SRC, entry("2026-12-16T11:20:00.000Z", "p-aaaaaaaaaa02", n2));
+			L.append(SRC, entry("2026-12-17T11:20:00.000Z", "p-aaaaaaaaaa03", null));
+			writeFileSync(join(rdir, n1), PNG);
+			check("screenshot: the newest run's file missing: the newest run that has one is served", readRestoreScreenshot(sd, SRC)?.plan === "p-aaaaaaaaaa01");
+			writeFileSync(join(rdir, n2), PNG);
+			const got = readRestoreScreenshot(sd, SRC);
+			check("screenshot: the newest PNG for that VM, with its run's time and plan", got?.plan === "p-aaaaaaaaaa02" && got.at === "2026-12-16T11:20:00.000Z" && got.data.equals(PNG), J(got && { plan: got.plan, at: got.at }));
+			writeFileSync(join(rdir, n2), Buffer.from("not a png at all"));
+			check("screenshot: a file that is not a PNG is not served (falls back to the older one)", readRestoreScreenshot(sd, SRC)?.plan === "p-aaaaaaaaaa01");
+			writeFileSync(join(rdir, n2), Buffer.concat([PNG, Buffer.alloc(SCREENSHOT_MAX)]));
+			check("screenshot: a file over the size cap is not served", readRestoreScreenshot(sd, SRC)?.plan === "p-aaaaaaaaaa01");
+			rmSync(join(rdir, n2)); symlinkSync(join(rdir, n1), join(rdir, n2));
+			check("screenshot: a symbolic link is not followed", readRestoreScreenshot(sd, SRC)?.plan === "p-aaaaaaaaaa01");
+			L.append(SRC_B, entry("2026-12-18T11:20:00.000Z", "p-aaaaaaaaaa04", `${SRC}-p-aaaaaaaaaa01.png`));
+			check("screenshot: a ledger row naming another VM's file is not served", readRestoreScreenshot(sd, SRC_B) === null);
+			check("screenshot: a uuid of the wrong shape reads nothing", readRestoreScreenshot(sd, "../x") === null && readRestoreScreenshot(sd, SRC.toUpperCase()) === null);
 		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });

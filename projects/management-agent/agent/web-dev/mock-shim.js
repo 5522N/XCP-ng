@@ -11,8 +11,9 @@
 // &w=900&issue=security&group=network&sel=web-01,web-02&report=<id> sets the console's stored preferences BEFORE the modules read
 // them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens like the console.
 
-import { setTransport, hooks, $ } from "./core.js";
-import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant, digestDrift, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant } from "./mock-api.js";
+import { setTransport, hooks, $, media } from "./core.js";
+import { MOCK_RESTORE_SHOT } from "./fixtures.js";
+import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant, digestDrift, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant, shotLog } from "./mock-api.js";
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 
 const hash = new URLSearchParams(location.hash.slice(1));
@@ -53,7 +54,9 @@ document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout"))
 // Test hook for the dev interaction test (web-dev/ui-test.mjs): change one VM's fixture so the next refresh has a real
 // difference to apply (in-place update of exactly that row).
 // digestDrift(on) (W0.3): approve-options then answers a digest other than the card's.
-window.__mock = { restoresVariant, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestDrift: (on) => { digestDrift.on = !!on; return true; } };
+// Ruling M: a file:// page has no agent to ask for a boot screenshot: the fixture's placeholder PNG, as a data: URL (img-src allows data:).
+media.restoreShot = (uuid) => { shotLog.push(uuid); return MOCK_RESTORE_SHOT; };
+window.__mock = { restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestDrift: (on) => { digestDrift.on = !!on; return true; } };
 
 // A visible marker in the top bar, and the scripted view once the console has started.
 setTimeout(() => {

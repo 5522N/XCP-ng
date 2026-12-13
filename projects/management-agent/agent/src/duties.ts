@@ -23,7 +23,7 @@ import { clefAsk, ollamaJudge, runSweep, withClefShadow, type ShadowRecord } fro
 import { speedStep } from "./speed.ts";
 import type { Scheduler } from "./scheduler.ts";
 import { Ledger, ledgerItemsOrPlain, type LedgerDoc, type LedgerFeedItem } from "./ledger.ts";
-import { restoreProblems, restoresFacts } from "./restores-view.ts";
+import { chainFindings, localTime, proofState, restoreProblems, restoresFacts, UNAVAILABLE as RESTORES_UNAVAILABLE } from "./restores-view.ts";
 
 /** fp and repeat (roadmap 0.5, ledger.ts): fp = the recurring-alert fingerprint of a ledgered alert; repeat = a repeat
  *  that triage leaves alone (it stays an alert in the feed). Items from before the ledger have neither.
@@ -284,31 +284,49 @@ export const DUTIES: Record<string, Duty> = {
 	// Roadmap 2.7 (restore proofs, design docs/superpowers/specs/2026-12-13-restore-proof-design.md): daily at 09:15, after the
 	// backups duty and before the rotation's 11:00 slot. Reads GET /v1/restores through restores-view.ts (field by field; no
 	// reason text). A standing problem alerts once and recovers once: a long-lived VM whose newest proof is over the limit (35
-	// days) or missing, a last run that failed or was interrupted, a restore copy left behind. Keys are fixed per VM and
-	// condition ("proof:<uuid>", "run:<uuid>", "leftover:<copy uuid>"), so the proof's growing age never alerts again. A broker
-	// that could not read its VM list answers 200 with `error` and empty lists: that is thrown (the runner's could-not-check,
-	// state kept), never read as "every problem cleared". Pushes: none of its own; its alerts take the normal path
-	// (dutyNotices; the broker's PUSH_DUTIES lists "restores"). A passing weekly test is never an event (anti-goal: noise).
+	// days), or missing once 35 days have passed since this duty FIRST ran (ruling J: `first` in its state, kept in the agent's
+	// durable store in its volume; a lost state starts the 35 days again), a failed or interrupted run (keyed per run, review
+	// M2), a restore copy left behind. Keys are fixed per VM and condition, so the proof's growing age never alerts again.
+	// While the broker's RESTORE_OFF switch is on (ruling L): one info line when it goes off and one when it comes back, no proof
+	// alerts, and a standing proof alert is carried quietly (never "recovered" by the switch); failed runs and leftovers still
+	// alert. Ruling N: a gap in the backup chain or a newest point over 36 h is a watch-level info line (never pushed), once.
+	// A broker that has no restore proofs to give answers 200 with `error`: that is thrown (the runner's could-not-check, state
+	// kept), never read as "every problem cleared". Pushes: none of its own; its alerts take the normal path (dutyNotices; the
+	// broker's PUSH_DUTIES lists "restores"). A passing weekly test is never an event (anti-goal: noise).
 	restores: {
 		title: "restore proofs", dailyAt: [9, 15],
 		async check(prev, d) {
 			const f = restoresFacts(await brokerGet(d.broker, "restores"));
-			if (f.error) throw new Error("the broker could not read the VM list for the restore proofs");
+			if (f.error) throw new Error(RESTORES_UNAVAILABLE);
 			const now = d.now?.() ?? Date.now();
-			const problems = restoreProblems(f, now);
+			const first = typeof prev?.first === "number" && Number.isFinite(prev.first) ? prev.first : now;
+			const problems = restoreProblems(f, now, { graceFrom: first });
 			// Prototype-free maps (keys hold uuids only, but the inventory duty's rule costs nothing here: dict above).
 			const was = dict<{ vm: string; text: string }>(prev?.problems), cur = dict<{ vm: string; text: string }>(null);
 			for (const p of problems) cur[p.key] = { vm: p.vm, text: p.text };
+			// While off, a standing proof alert is kept as it is: the switch is not a recovery, and switching back on must not
+			// raise it again.
+			if (f.off) for (const k of Object.keys(was)) if (k.startsWith("proof:") && !Object.hasOwn(cur, k)) cur[k] = was[k];
+			const wasChain = dict<{ vm: string; text: string }>(prev?.chain), curChain = dict<{ vm: string; text: string }>(null);
+			for (const c of chainFindings(f)) curChain[c.key] = { vm: c.vm, text: c.text };
+			const strip = (t: unknown) => String(t ?? "").replace(/^restore proof: /, "");
 			const events: Event[] = [
+				...(f.off && prev?.off !== true ? [{ level: "info" as const, text: "restore proof: restore tests are switched off (RESTORE_OFF): no stale or missing proof alerts until they are back on; failed runs and leftover copies still alert" }] : []),
+				...(!f.off && prev?.off === true ? [{ level: "info" as const, text: "restore proof: restore tests are back on (RESTORE_OFF cleared)" }] : []),
 				...problems.filter((p) => !Object.hasOwn(was, p.key)).map((p) => ({ level: "alert" as const, text: p.text, subject: p.key, scope: p.vm })),
-				...Object.keys(was).filter((k) => !Object.hasOwn(cur, k)).map((k) => ({ level: "recovered" as const, text: `restore proof: resolved: ${String(was[k]?.text ?? k).replace(/^restore proof: /, "")}`,
+				...Object.keys(was).filter((k) => !Object.hasOwn(cur, k)).map((k) => ({ level: "recovered" as const, text: `restore proof: resolved: ${strip(was[k]?.text ?? k)}`,
 					clears: { subject: k, scope: String(was[k]?.vm ?? "host") } })),
+				...Object.keys(curChain).filter((k) => !Object.hasOwn(wasChain, k)).map((k) => ({ level: "info" as const, text: curChain[k].text, scope: curChain[k].vm })),
+				...Object.keys(wasChain).filter((k) => !Object.hasOwn(curChain, k)).map((k) => ({ level: "info" as const, text: `restore proof: resolved: ${strip(wasChain[k]?.text ?? k)}`, scope: String(wasChain[k]?.vm ?? "host") })),
 			];
-			const proven = f.vms.filter((v) => v.last_ok_at && now - Date.parse(v.last_ok_at) <= f.max_age_days * 86400_000).length;
-			const nx = f.next.state === "card" ? `next: ${f.next.vm ?? "?"} (plan ${f.next.plan ?? "?"} ${f.next.plan_status ?? ""})` : f.next.vm ? `next: ${f.next.vm} ${f.next.due_at ? f.next.due_at.slice(0, 16).replace("T", " ") + "Z" : ""}${f.next.state === "skipped" ? " (today's slot skipped)" : ""}` : "next: none can be proven now";
-			return { ok: problems.length === 0,
-				summary: `${proven}/${f.vms.length} long-lived VM${f.vms.length === 1 ? "" : "s"} proven within ${f.max_age_days} days${f.leftovers.length ? `; ${f.leftovers.length} leftover cop${f.leftovers.length === 1 ? "y" : "ies"}` : ""}; ${nx}; approval ${f.policy === "auto" ? "by policy" : "by the owner"}`,
-				state: { problems: cur }, events };
+			const proven = f.vms.filter((v) => proofState(v.last_ok_at, f.max_age_days, now) === "ok").length;
+			const none = f.vms.filter((v) => !v.last_ok_at).length;
+			const n = f.next;
+			const nx = n.state === "off" ? "restore tests switched off (RESTORE_OFF)" : n.state === "card" ? `next: ${n.vm ?? "?"} (plan ${n.plan ?? "?"} ${n.plan_status ?? ""})`
+				: n.vm ? `next: ${n.vm} ${localTime(n.due_at)}${n.state === "skipped" ? " (today's slot skipped)" : ""}` : "next: none can be proven now";
+			return { ok: Object.keys(cur).length === 0,
+				summary: `${proven}/${f.vms.length} long-lived VM${f.vms.length === 1 ? "" : "s"} proven within ${f.max_age_days} days${none ? `; no proof yet: ${none}` : ""}${f.leftovers.length ? `; ${f.leftovers.length} leftover cop${f.leftovers.length === 1 ? "y" : "ies"}` : ""}${Object.keys(curChain).length ? `; backup chain findings: ${Object.keys(curChain).length}` : ""}; ${nx}; approval ${f.policy === "auto" ? "by policy" : "by the owner"}`,
+				state: { first, off: f.off, problems: cur, chain: curChain }, events };
 		},
 	},
 	storage: {

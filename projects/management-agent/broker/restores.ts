@@ -13,7 +13,7 @@
 //      /v1/restores. Neither ever reads XO's backups (no xo-backup.sh): only the VM list, the plans and the ledger.
 //
 // Imports nothing from broker.ts (importing that starts a broker) and nothing from plans.ts (plans.ts imports this file).
-import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsc, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isRestoreCopy, isSandbox, RESTORE_COPY_NAME_RE, RESTORE_SOURCE_NAME_RE } from "./vmtags.ts";
 
@@ -257,6 +257,37 @@ export function createRestoreLedger(stateDir: string) {
 	return { dir, append, read, sources, copyRecord };
 }
 
+/** Task 4 review I2 (ruling M): the largest boot screenshot served (a console capture is a few hundred KiB). */
+export const SCREENSHOT_MAX = 4 * 1024 * 1024;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/**
+ * The newest boot screenshot of one source VM for GET /v1/restores/<uuid>/screenshot (ruling M), or null. Read only from the
+ * ledger folder (STATE_DIR/restores), only a file a run of THIS VM recorded (its ledger, newest run first), only a name of the
+ * job's shape that starts with the VM's own uuid, opened without following a symbolic link (O_NOFOLLOW), a regular file of at
+ * most SCREENSHOT_MAX bytes that starts with the PNG signature. A run whose file is gone, oversize or not a PNG is skipped for
+ * the next older one. The bytes are served as they are and never parsed (R5: the guest drew this picture).
+ */
+export function readRestoreScreenshot(stateDir: string, uuid: string): { data: Buffer; at: string; plan: string } | null {
+	if (!UUID_RE.test(uuid)) return null;
+	const L = createRestoreLedger(stateDir);
+	const nameRe = /^[0-9a-f-]{36}-p-[a-z0-9]{10,40}\.png$/;
+	for (const e of [...L.read(uuid)].reverse()) {
+		const name = (e as any)?.proof?.screenshot;
+		if (typeof name !== "string" || !nameRe.test(name) || !name.startsWith(`${uuid}-p-`)) continue;
+		let fd: number | undefined;
+		try {
+			fd = openSync(join(L.dir, name), fsc.O_RDONLY | fsc.O_NOFOLLOW);
+			const st = fstatSync(fd);
+			if (!st.isFile() || st.size < PNG_MAGIC.length || st.size > SCREENSHOT_MAX) continue;
+			const buf = Buffer.alloc(st.size);
+			let n = 0; while (n < buf.length) { const r = readSync(fd, buf, n, buf.length - n, n); if (r === 0) break; n += r; }
+			if (n !== buf.length || !buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) continue;
+			return { data: buf, at: e.at, plan: e.plan };
+		} catch { continue; } finally { if (fd !== undefined) closeSync(fd); }
+	}
+	return null;
+}
+
 /** RTO (R8): restore import time + time to guest metrics; RPO: the restore point's age at the start. */
 const rtoOf = (p: Proof | null) => (p && p.import_s !== null && p.boot_s !== null ? p.import_s + p.boot_s : null);
 
@@ -386,16 +417,20 @@ export function createRestores(d: RestoresDeps) {
 		// next: a card in hand, else the VM chooseNext would pick and when the rotation next tries.
 		const open = rotationPlans(sl.week).find((p) => ["pending", "approved", "executing"].includes(p.status));
 		const pick = chooseNext(cands, (u) => ledger.read(u), t, blockedOf(vms, cands));
-		let next: { vm: string | null; due_at: string | null; reason: string };
+		// Task 4 review M1: the state as structured fields (state card | skipped | scheduled | none, the plan id and its status);
+		// `reason` stays as the sentence for display. Readers decide by the fields, never by the sentence.
+		let next: { vm: string | null; due_at: string | null; reason: string; state: "card" | "skipped" | "scheduled" | "none"; plan: string | null; plan_status: string | null };
 		if (open) {
 			const vm = String(open.resolved?.vm ?? "");
-			next = { vm, due_at: new Date(t).toISOString(), reason: open.status === "pending" ? `plan ${open.id} waits for the owner's Touch ID` : `plan ${open.id} is ${open.status}` };
+			next = { vm, due_at: new Date(t).toISOString(), reason: open.status === "pending" ? `plan ${open.id} waits for the owner's Touch ID` : `plan ${open.id} is ${open.status}`,
+				state: "card", plan: open.id, plan_status: open.status };
 		} else {
 			const used = weekUsed(sl.week);
 			const today = st.week === sl.week ? st.days[sl.today] : undefined;
 			const due = nextSlot(td, used, !!today);
 			const skip = today?.skipped ? `skipped today (${today.skipped}); tries again ${due.toISOString().slice(0, 10)} ${String(SLOT_HOUR).padStart(2, "0")}:00 local` : null;
-			next = { vm: pick?.vm ?? null, due_at: due.toISOString(), reason: skip ?? (pick ? pick.reason : listError ? `the VM list could not be read: ${listError}` : "no long-lived VM can be proven now") };
+			next = { vm: pick?.vm ?? null, due_at: due.toISOString(), reason: skip ?? (pick ? pick.reason : listError ? `the VM list could not be read: ${listError}` : "no long-lived VM can be proven now"),
+				state: skip ? "skipped" : pick ? "scheduled" : "none", plan: null, plan_status: null };
 		}
 		return { policy: d.policy(), next, vms: rows, leftovers, proof_max_age_days: PROOF_MAX_AGE_DAYS, ...(listError ? { error: listError } : {}) };
 	}

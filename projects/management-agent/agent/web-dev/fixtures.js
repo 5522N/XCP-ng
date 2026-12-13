@@ -290,6 +290,8 @@ export function mockVm(name) {
 	return { ...v, snapshots: Array.from({ length: n }, (_, i) => ({ name: ["pre-schema-change", "agent-2026-11-monthly", "before-upgrade"][i % 3], taken: iso(24 * (2 + i * 5)) })) };
 }
 
+/** Ruling M: the mock-up's boot screenshot (a placeholder console capture, 320x180 grey PNG made for the fixture). */
+export const MOCK_RESTORE_SHOT = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUAAAAC0CAAAAADAj6rNAAAEtElEQVR42u3af0zUdRzH8df35Cg8wMCtcvWHq81aCaytKUNErUhzsHOutag5i5iHq61BN8/m+jF0wnUKpqvAMJ2rP9rCOKo5Qj3A+wNFN8lfzInjj6z+EaJBghf37Y/v9wvnLKu5uZ09X3/d3ef1/X62xz6723f3NtJFbiUuCAAEEEAACYAAAgggARDA5AcM66Yfhf+u9Ne5SfFFTuCtpeyOAExJPC3fPWYGf5HmVnkOtsyqyozVTr6RndLUL5XPz9wXzfanXd02JGVVZ/wkZVhL4ejFrzWrKjNW6/KnXd02FA7PT98fXfWc2XzJrttFq3RPledgi7XR8rRgIOyVwl6FoxcP2a2kBnRf2P3M+vckb/PgnpbK7iMr1qa0nr93s0/ukeoHQ9HKSEexr1bydR5etEzr7KXICamy+8iKtZ5IR7GvNmWkek59dM2a2S89a9ftolVS8+CeFnuj1YGpjSMn3rJbSQ1oRtXlk/Tp0vyZemK7vj/a/IB0tytutOtHj/JC6qyQlLddPXE9aS3FT0pW97OQOivkatfPHh0LtAW/tOt20SqZS/NnTm8kSTKk+MmpVnIDxqWYpHe7W0vlMhQfm7HxmpETV2xUMmU450UyJHtp0pSsrrVsVT/IXf2UU7eLVqmuu7V0eiMZUrpbmjSnWkn9IzJjoZackjSvKzVV/QVaWXG2UAvKJFOSdKpIRX2Szhao0JC9JElW11o2JclTf65u4VTdLvYXaGXFvK7UVGcjw9DYXD1t3Tzxdkl7Aq8tfmF0my6Xte0cGHU3+r1jwbTqksl6Z7nJXzIe0uWyTwKrzsb0ccJSo987FrzLXzIest6P9exyfX7UrjvFRr93LPjHzoFRd8za6PSWTR+982t/TJKuu11SxUj4TyTsvU2b3raNeBJJrhNIOIEAAgggARBAAAEkAAIIIIAEQAABBJAACCCAABIAby+gM9nnqfmwxiOlb2i7ceBvbimA/9h4+Yc3T5dJWy6YN64NfgPg9Mt996nudeVtyng71PCopHU7Gu6XtCCiSL5U0+r0src2bM3O2rxj4wEpLIXL63cXqu7/CpgwG9Obe8j1sHKPO5N/9rRg1pCuZElDU73KSEexz+w8vGiJdYeR6jn10RoA1Vs4cPGhmbnfllujemZUXb5Xcw7ccEleSJ0V8e3qsabRrInA3wFU32uPn5nIcw/bo3pmXIrtlV7JvjJ7OPESQ3KGBCVnIpDvQGliuPDMmef7nFE9Z1rw+DItO5Z4yakiFfVZQ4KSg5fGCZR6V/52PmevM6pnDfFJXwQWjwSnS5fLmvwl46HUwKpz4wnXvh8Q01n/JRu+uvRIZdX1ny1fLrW3A/ivMm/9hHvXIA8izAfyLAwggAASAAEEEEACIIAAAkgABBBAAAmAAAIIIAEQQAABJAACCCCABEAAAQSQAAgggAASAAEEEEACIIAAAgggARBAAAEkAAIIIIAEQAABBJAACCCAABIAAQQQQAIggAACSAAEEEAACYAAAgggARBAAAEkAAIIIIAEQAABBBBAAiCAAAJIAAQQQAAJgAACCCABEEAAASQAAggggARAAAEEkAAIIIAAEgABBBBAAiCAAN4h+ROoSpIatqthowAAAABJRU5ErkJggg==";
 export const MOCK_MISC = {
 	status: { model: "local-llm:27b", llm: "local model on this Mac (fixture)" },
 	host: { name: "lab-host-01", product: "XCP-ng 8.3.0", power_state: "Running", up_since: iso(24 * 23), cpu: { model: "Intel Xeon (fixture)", threads: 24, sockets: 1 }, memory_gib: { total: 128, used: 86.4 } },
@@ -327,21 +329,22 @@ export const MOCK_MISC = {
 		stale: [], pending: [], vm_names: {}, last_tick: iso(0.01), last_complete_tick: iso(0.01), state_lost: false,
 	},
 	"patch-status": { schedule: "second Tuesday, 03:30", launch_agent_loaded: true, patch_run_in_progress: false, latest_log: "logs/patch-2026-11.log", latest_log_summary: ["=== 2026-11-10 03:30 start", "ok: 21 VMs", "failed: dev-01, mail-01", "=== 2026-11-10 04:41 result {\"failed\":[\"dev-01\",\"mail-01\"]}"], next_run_day: "2026-12-09T03:30:00", overdue: false, last_month_done: "2026-11" },
-	// Roadmap 2.7 (restore proofs): GET /v1/restores as the broker's view() sends it (placeholder names and uuids only). web-01
-	// proven 3 days ago with 12 runs (one failed in the middle: a gap in the sparkline), db-01's last run failed at boot and left
-	// a copy behind, and a never-proven VM whose name carries markup (it must stay text). The next test is wide-01.
-	restores: { policy: "owner", proof_max_age_days: 35, next: { vm: "wide-01", due_at: "2026-12-16T11:00:00.000Z", reason: "no restore proof yet" },
+	// Roadmap 2.7 (restore proofs): the agent's /api/view/restores (ui.ts consoleRestores: the broker's GET /v1/restores read by
+	// restores-view.ts, with each VM's proof state). Placeholder names and uuids only. web-01 proven 3 days ago with 12 runs (one
+	// failed in the middle: a gap in the sparkline) and a boot screenshot; db-01's last run failed at boot and left a recorded
+	// copy behind; a never-proven VM whose name carries markup (it must stay text). The next test is wide-01.
+	restores: { policy: "owner", off: false, error: false, max_age_days: 35, next: { vm: "wide-01", due_at: "2026-12-16T11:00:00.000Z", state: "scheduled", plan: null, plan_status: null },
 		vms: [
-			{ vm: "web-01", uuid: "00000011-0000-4000-8000-000000000011", last_ok_at: iso(72), last_run: { at: iso(72), outcome: "ok", plan: "p-mockrst001" }, rpo_s: 30000, rto_s: 720, age_days: 3,
+			{ vm: "web-01", uuid: "00000011-0000-4000-8000-000000000011", last_ok_at: iso(72), age_days: 3, rpo_s: 30000, rto_s: 720, proof: "ok", last_run: { at: iso(72), outcome: "ok", step: null, plan: "p-mockrst001" },
 				runs: Array.from({ length: 12 }, (_, k) => ({ at: iso(72 + (11 - k) * 168), plan: `p-mockrst1${String(k).padStart(2, "0")}`, outcome: k === 5 ? "failed" : "ok", step: k === 5 ? "import" : null, approval: "owner",
 					rpo_s: 30000, import_s: k === 5 ? null : 600 + k * 5, boot_s: k === 5 ? null : 60, shutdown_s: k === 5 ? null : 25, rto_s: k === 5 ? null : 660 + k * 5, throughput_gib_min: 2.4,
-					screenshot: k === 11 ? "00000011-0000-4000-8000-000000000011-p-mockrst111.png" : null, chain: { points: 7, newest_age_s: 30000, gaps_7d: 0 } })) },
-			{ vm: "db-01", uuid: "00000012-0000-4000-8000-000000000012", last_ok_at: iso(24 * 20), last_run: { at: iso(26), outcome: "failed", step: "boot", plan: "p-mockrst002", reason: "boot <b>not</b> markup" }, rpo_s: 28000, rto_s: 900, age_days: 20,
-				runs: [{ at: iso(24 * 20), plan: "p-mockrst020", outcome: "ok", approval: "owner", rpo_s: 28000, import_s: 840, boot_s: 60, shutdown_s: 30, rto_s: 900, throughput_gib_min: 2.1, screenshot: null, chain: { points: 6, newest_age_s: 28000, gaps_7d: 1 } },
-					{ at: iso(26), plan: "p-mockrst002", outcome: "failed", step: "boot", approval: "owner", rpo_s: 27000, import_s: 820, boot_s: null, shutdown_s: null, rto_s: null, throughput_gib_min: 2.2, screenshot: null, chain: null }] },
-			{ vm: "wide-01 <b>x</b>", uuid: "00000013-0000-4000-8000-000000000013", last_ok_at: null, last_run: null, rpo_s: null, rto_s: null, age_days: null, runs: [] },
+					screenshot: k === 11, chain: { points: 7, newest_age_s: 30000, gaps_7d: 0 } })) },
+			{ vm: "db-01", uuid: "00000012-0000-4000-8000-000000000012", last_ok_at: iso(24 * 20), age_days: 20, rpo_s: 28000, rto_s: 900, proof: "ok", last_run: { at: iso(26), outcome: "failed", step: "boot", plan: "p-mockrst002" },
+				runs: [{ at: iso(24 * 20), plan: "p-mockrst020", outcome: "ok", step: null, approval: "owner", rpo_s: 28000, import_s: 840, boot_s: 60, shutdown_s: 30, rto_s: 900, throughput_gib_min: 2.1, screenshot: false, chain: { points: 6, newest_age_s: 28000, gaps_7d: 1 } },
+					{ at: iso(26), plan: "p-mockrst002", outcome: "failed", step: "boot", approval: "owner", rpo_s: 27000, import_s: 820, boot_s: null, shutdown_s: null, rto_s: null, throughput_gib_min: 2.2, screenshot: false, chain: null }] },
+			{ vm: "wide-01 <b>x</b>", uuid: "00000013-0000-4000-8000-000000000013", last_ok_at: null, age_days: null, rpo_s: null, rto_s: null, proof: "none", last_run: null, runs: [] },
 		],
-		leftovers: [{ uuid: "00000099-0000-4000-8000-000000000099", name: "[restore test] db-01 (20261212T110000Z)", since: iso(26), power_state: "Halted", contained: false, source: "db-01", source_uuid: "00000012-0000-4000-8000-000000000012", recorded: true }] },
+		leftovers: [{ uuid: "00000099-0000-4000-8000-000000000099", source: "db-01", since: iso(26), power_state: "Halted", contained: false, recorded: true }] },
 	backups: { jobs: [{ kind: "vm", name: "nightly-vms", mode: "delta" }, { kind: "metadata", name: "pool-metadata", mode: null }], recent_runs: [{ status: "success", job: "nightly-vms", started: iso(20), minutes: 41 }, { status: "success", job: "pool-metadata", started: iso(21), minutes: 1 }, { status: "failure", job: "nightly-vms", started: iso(44), minutes: 12 }] },
 	log: { file: "LOG.md", entries: LOG.slice().reverse() },
 	watch: { status: { autopilot: { ok: true, summary: "4 VMs kept running", last: iso(0.02), next: iso(-0.02) }, backups: { ok: true, summary: "2 jobs ok", last: iso(5), next: iso(-19) }, guard: { ok: false, summary: "sbx-alpha-03 contained", last: iso(0.01), next: iso(-0.01) }, health: { ok: true, summary: "11/11", last: iso(0.5), next: iso(-0.5) }, inventory: { ok: true, summary: "observe mode: 4 findings", last: iso(0.4), next: iso(-0.1) }, logs: { ok: true, summary: "no new kinds", last: iso(0.7), next: iso(-0.3) }, firmware: { ok: true, pending: true, summary: "no firmware check has completed yet", last: iso(0.2), next: iso(-5.8) } }, items: WATCH_ITEMS, incidents: INCIDENTS },

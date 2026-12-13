@@ -14,6 +14,7 @@ import { readFileSync, existsSync, statSync } from "node:fs";
 import { dirname, join, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mockApi, onEvent, transcriptOf } from "./mock-api.js";
+import { MOCK_RESTORE_SHOT } from "./fixtures.js";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
@@ -38,6 +39,14 @@ createServer(async (req, res) => {
 			const send = (type, data, c = conv) => { if (c === conv) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
 			send("entries", transcriptOf(conv)); send("live", { busy: false });
 			const off = onEvent(send); req.on("close", off);
+			return;
+		}
+		// Ruling M: the signed-in boot screenshot route (ui.ts) answers the fixture's placeholder PNG as image/png, so the real
+		// <img src="/api/restores/<uuid>/screenshot"> is loaded under the production CSP.
+		if (/^\/api\/restores\/[0-9a-f-]{36}\/screenshot$/.test(p)) {
+			const png = Buffer.from(MOCK_RESTORE_SHOT.split(",")[1], "base64");
+			res.writeHead(200, { "content-type": "image/png", "content-length": String(png.length), "cache-control": "no-store", ...SECURITY_HEADERS });
+			res.end(png);
 			return;
 		}
 		let body = "";

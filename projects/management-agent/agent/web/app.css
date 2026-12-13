@@ -579,14 +579,15 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 /* values that are system facts (VM names, dates, copy names, step and plan ids) set in mono, as the house style asks */
 .rp-meta .mono, .rp-left, .rp-legend, .rp-failstep { font-family: var(--font-mono); }
 .rp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--sp-4); }
-.rp-card { border: var(--rule); border-radius: var(--r-md); background: var(--surface); padding: var(--sp-3) var(--sp-4); display: grid; gap: var(--sp-3); min-width: 0; }
+.rp-card { align-content: start; border: var(--rule); border-radius: var(--r-md); background: var(--surface); padding: var(--sp-3) var(--sp-4); display: grid; gap: var(--sp-3); min-width: 0; }
 .rp-card.rp-tone-fail { border-left: 2px solid var(--error); }
 .rp-card.rp-tone-warn { border-left: 2px solid var(--warning); }
 .rp-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sp-3); }
 .rp-name { font-size: var(--title-sm-size); overflow-wrap: anywhere; }
 .rp-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 var(--sp-3); }
 .rp-stat { display: grid; gap: var(--sp-1); }
-.rp-stat .value { font-size: 20px; line-height: 1; font-variant-numeric: tabular-nums lining-nums; }
+.rp-stat { align-content: start; }
+.rp-stat .value { font-size: var(--title-sm-size); white-space: nowrap; line-height: 1; font-variant-numeric: tabular-nums lining-nums; }
 .rp-stat .delta { font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); }
 .rp-splitrow { display: grid; gap: var(--sp-1); }
 .rp-split { display: flex; height: 6px; background: var(--surface-strong); border-radius: var(--r-xs); overflow: hidden; }
@@ -597,5 +598,8 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .rp-legend { font-size: var(--mono-sm-size); color: var(--ink-2); }
 .rp-trend { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
 .rp-trend .spark { width: 120px; height: 22px; }
+.rp-trend .label, .rp-since { white-space: nowrap; }
+.rp-shotbox { margin: 0; display: grid; gap: var(--sp-1); }
+.rp-shot { display: block; width: 100%; height: auto; border: var(--rule); border-radius: var(--r-xs); background: var(--inset); }
 .rp-failstep { font-size: var(--mono-sm-size); color: var(--error-text); overflow-wrap: anywhere; }
 .rp-foot { font-size: var(--mono-sm-size); }

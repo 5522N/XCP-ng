@@ -46,7 +46,7 @@ import { execFileSync } from "node:child_process";
 // Task 6b: the decision rules shared with the agent (pure module, imports only types beyond reports-insight; no side effects).
 import { DECISION_ID_RE, DECISION_TEXT_MAX, isoDateOk } from "./src/digest-extra.ts";
 // Roadmap 2.7: the field-by-field reading of /v1/restores shared with the agent (pure module; no side effects).
-import { restoresFacts } from "./src/restores-view.ts";
+import { localTime, restoresFacts, UNAVAILABLE } from "./src/restores-view.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -163,17 +163,19 @@ export function formatAvailability(j: any): string[] {
 export function formatRestores(j: any): string[] {
 	let f: ReturnType<typeof restoresFacts>;
 	try { f = restoresFacts(j); } catch { return ["restores: the answer was malformed"]; }
-	if (f.error) return ["restores: the broker could not read the VM list now"];
+	if (f.error) return [`restores: ${UNAVAILABLE}`];
 	const dur = (s: number | null) => (s === null ? "?" : s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 360) / 10} h`);
-	const t = (iso: string | null) => (iso ? `${iso.slice(0, 16).replace("T", " ")}Z` : "?");
+	// Review M4: local 24-hour times (the Mac's zone), never a bare UTC time.
+	const t = (iso: string | null) => localTime(iso);
 	const lines = [`restore proofs: approval ${f.policy === "auto" ? "by policy (RESTORE_POLICY=auto)" : "by the owner"}; each long-lived VM needs a proof under ${f.max_age_days} days old`];
 	const n = f.next;
-	lines.push(n.state === "card" ? `next: ${n.vm ?? "?"}, plan ${n.plan} ${n.plan_status === "pending" ? "waits for the owner's Touch ID" : `is ${n.plan_status}`}`
+	lines.push(n.state === "off" ? "next: restore tests are switched off (RESTORE_OFF)" : n.state === "card" ? `next: ${n.vm ?? "?"}, plan ${n.plan} ${n.plan_status === "pending" ? "waits for the owner's Touch ID" : `is ${n.plan_status}`}`
 		: n.state === "none" || !n.vm ? "next: no long-lived VM can be proven now" : `next: ${n.vm} at ${t(n.due_at)} (${n.state === "skipped" ? "today's slot was skipped" : "scheduled"})`);
 	for (const v of f.vms) {
 		const ok = [...v.runs].reverse().find((r) => r.outcome === "ok");
-		const parts = [v.last_ok_at ? `proven ${v.last_ok_at.slice(0, 10)} (${v.age_days ?? "?"} d ago)  RPO ${dur(v.rpo_s)}  RTO ${dur(v.rto_s)}${ok ? ` (import ${dur(ok.import_s)}, boot ${dur(ok.boot_s)}, shutdown ${dur(ok.shutdown_s)})` : ""}${ok?.screenshot ? "  screenshot kept on the Mac" : ""}` : "no proof yet"];
-		if (v.last_run && v.last_run.outcome !== "ok") parts.push(`last run ${v.last_run.outcome === "failed" ? `failed${v.last_run.step ? ` at step ${v.last_run.step}` : ""}` : "interrupted"} ${v.last_run.at.slice(0, 10)}${v.last_run.plan ? ` (plan ${v.last_run.plan})` : ""}`);
+		// Ruling M: whether the proving run kept a boot screenshot (the console shows it; the CLI never fetches or prints it).
+		const parts = [v.last_ok_at ? `proven ${t(v.last_ok_at).slice(0, 10)} (${v.age_days ?? "?"} d ago)  RPO ${dur(v.rpo_s)}  RTO ${dur(v.rto_s)}${ok ? ` (import ${dur(ok.import_s)}, boot ${dur(ok.boot_s)}, shutdown ${dur(ok.shutdown_s)})` : ""}  boot screenshot: ${ok?.screenshot ? "yes (the console's Backups tab shows it)" : "none"}` : "no proof yet"];
+		if (v.last_run && v.last_run.outcome !== "ok") parts.push(`last run ${v.last_run.outcome === "failed" ? `failed${v.last_run.step ? ` at step ${v.last_run.step}` : ""}` : "interrupted"} ${t(v.last_run.at).slice(0, 10)}${v.last_run.plan ? ` (plan ${v.last_run.plan})` : ""}`);
 		if (v.runs.length) parts.push(`RTO history (min): ${v.runs.map((r) => (r.outcome === "ok" && r.rto_s !== null ? String(Math.round(r.rto_s / 60)) : "-")).join(", ")}`);
 		lines.push(oneLine(`${v.vm}: ${parts.join("  ")}`));
 	}

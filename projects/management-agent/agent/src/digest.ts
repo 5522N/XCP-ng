@@ -398,6 +398,8 @@ function restoreComingUp(r: unknown): string[] {
 	if (r === undefined) return [];
 	if (isObj(r) && str(r.unreadable)) return [`Could not read the restore tests: ${clean(r.unreadable) || "no reason given"}.`];
 	if (!isObj(r) || !isObj(r.next)) return ["Could not read the restore tests: the answer was malformed."];
+	// Ruling L: the broker's RESTORE_OFF switch: no rotation, so no next test is named (one fixed line instead).
+	if ((r as RestoresFacts).off === true || (r as RestoresFacts).next.state === "off") return ["Restore tests are switched off (RESTORE_OFF)."];
 	const n = (r as RestoresFacts).next, vm = clean(n.vm, 64) || "a VM";
 	if (n.state === "card") return n.plan_status === "pending" ? [] : [`Restore test of ${vm} is ${n.plan_status === "executing" ? "running now" : "approved and starting"} (plan ${clean(n.plan, 44)}).`];
 	if (n.state === "none" || !n.vm) return ["Next restore test: none can be proven now."];

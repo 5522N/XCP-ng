@@ -46,6 +46,7 @@ import { REPORT_ID_RE, reportDetailView, reportsListView, type ReportsSnapshot }
 import { DIGEST_ID_RE, digestConsoleView, digestItemLabel, latestWithId, sinceParam, type DigestsLike } from "./digest-view.ts";
 import { DECISION_ID_RE } from "./digest-extra.ts";
 import { DecisionError } from "./digest-wire.ts";
+import { restoresConsoleView, restoresFacts } from "./restores-view.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -178,6 +179,33 @@ export function viewPath(verb: string, params: URLSearchParams): { path: string 
 		return { path: VM_VIEWS[verb](encodeURIComponent(name)) };
 	}
 	return { path: verb };
+}
+
+/** Roadmap 2.7, review M8: the console's restores view, built here by restores-view.ts from the broker's answer (facts only:
+ *  no reason text, no copy names, a screenshot flag; each VM's proof state by the duty's rule). Throws on a malformed answer. */
+export function consoleRestores(body: unknown, now = Date.now()) { return restoresConsoleView(restoresFacts(body), now); }
+
+/** The largest boot screenshot passed on (the broker's own cap, restores.ts SCREENSHOT_MAX). */
+const SHOT_MAX = 4 * 1024 * 1024;
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/**
+ * Roadmap 2.7, ruling M: the newest boot screenshot of one long-lived VM, fetched from the broker (GET /v1/restores/<uuid>/
+ * screenshot, bearer token) for the signed-in console. Passed on only when it is what it claims: HTTP 200, content type
+ * image/png, at most SHOT_MAX bytes, the PNG signature first. Never parsed or decoded here (R5: a guest drew it).
+ * Returns the status for the console (400 bad uuid, 404 none, 502 broker away or a wrong answer) and, on 200, the bytes.
+ */
+export async function restoreShot(cfg: BrokerConfig, uuid: string, fetchFn: typeof fetch = fetch): Promise<{ status: number; type?: string; body?: Buffer; error?: string }> {
+	if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)) return { status: 400, error: "bad uuid" };
+	let r: Response;
+	try { r = await fetchFn(`${cfg.url}/v1/restores/${uuid}/screenshot`, { headers: { authorization: `Bearer ${cfg.token}` }, signal: AbortSignal.timeout(30_000) }); }
+	catch { return { status: 502, error: "the broker did not answer" }; }
+	if (r.status === 404) return { status: 404, error: "no boot screenshot recorded for this VM" };
+	if (r.status !== 200 || r.headers.get("content-type") !== "image/png") return { status: 502, error: `the broker answered HTTP ${r.status} without a PNG` };
+	const len = Number(r.headers.get("content-length") ?? 0);
+	if (len > SHOT_MAX) return { status: 502, error: "the screenshot is over the size limit" };
+	const body = Buffer.from(await r.arrayBuffer());
+	if (body.length > SHOT_MAX || body.length < PNG_SIG.length || !body.subarray(0, PNG_SIG.length).equals(PNG_SIG)) return { status: 502, error: "the broker's answer is not a PNG of the allowed size" };
+	return { status: 200, type: "image/png", body };
 }
 
 /** True when `text` names the VM `vm` as a whole word, by EXACTLY the broker's rule for /v1/vms/<name>/activity (review
@@ -581,6 +609,16 @@ export function createUi(d: Deps) {
 			json(res, 200, r);
 			return true;
 		}
+		// Roadmap 2.7, ruling M: a long-lived VM's newest boot screenshot for its proof card. Signed in only (this handler runs
+		// after the session or bearer check; the open static paths never reach it). image/png with the console's security
+		// headers, never cached; restoreShot checks type, size and signature. An <img> asks with the session cookie (a GET).
+		if (req.method === "GET" && (m = p.match(/^\/api\/restores\/([0-9a-f-]{36})\/screenshot$/))) {
+			const r = await restoreShot(d.broker, m[1]);
+			if (r.status !== 200 || !r.body) { json(res, r.status, { error: r.error ?? "no screenshot" }); return true; }
+			res.writeHead(200, { "content-type": "image/png", "content-length": String(r.body.length), "cache-control": "no-store", ...SECURITY_HEADERS });
+			res.end(r.body);
+			return true;
+		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/view\/([a-z-]+)$/))) {
 			if (!VIEW_VERBS.has(m[1])) { json(res, 404, { error: "no such view" }); return true; }
 			const target = viewPath(m[1], url.searchParams);
@@ -588,6 +626,7 @@ export function createUi(d: Deps) {
 			const verb = target.path;
 			// vm-activity: only the broker's part is cached; the Watch-feed items are read fresh from the agent's own store.
 			const finish = async (body: unknown) => {
+				if (m![1] === "restores") return consoleRestores(body);
 				if (m![1] !== "vm-activity") return body;
 				const f = ((await harness.snapshot(Feed as any, context)) as any) ?? {};
 				return mergeActivity(body, f.items, url.searchParams.get("name") ?? "");

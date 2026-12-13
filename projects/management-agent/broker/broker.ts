@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 export const BROKER_PHASE = 13;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
-import { backupListFacts, createRestores, restorePolicy, type RestoreFacts } from "./restores.ts";
+import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
 import { restoresSelftest } from "./restores-selftest.ts";
 import { isRestoreCopy, lockVmNameOk } from "./vmtags.ts";
 import { loadIsoCatalogue } from "./isocatalogue.ts";
@@ -1419,6 +1419,8 @@ async function restoreFacts(uuid: string): Promise<RestoreFacts> {
 }
 /** Roadmap 2.7: the restore rotation and GET /v1/restores (restores.ts). Created in main and in the self-test (scratch). */
 let restores: ReturnType<typeof createRestores> | undefined;
+/** The state folder the restore ledger lives under (set where `restores` is created: the live one, or the self-test's scratch). */
+let restoresStateDir = "";
 const restoresDeps = (stateDir: string) => ({ stateDir, vms, keepRunning: () => Object.keys(keepRunning()), xoUuid: SITE.xoUuid ?? "",
 	policy: () => restorePolicy(process.env), plans: { restorePlans: () => P().restorePlans(), createRotation: (vm: string, w: string, n: number) => P().createRotation(vm, w, n), execute: (id: string) => P().execute(id) } as any });
 let plans: ReturnType<typeof createPlans> | undefined;
@@ -2312,6 +2314,17 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 				}
 			}
 			if (req.method !== "GET") { status = 405; return send(res, 405, { error: "no such write verb" }); }
+			// Roadmap 2.7, Task 4 review I2 (ruling M): the newest boot screenshot of one long-lived VM, as image/png. The only
+			// binary route, so it bypasses send() (JSON and its scrubbing): the bytes come from the ledger folder alone
+			// (restores.ts readRestoreScreenshot: the VM's own recorded file, no link followed, size-capped, PNG signature), behind
+			// the same bearer token as every route. The agent serves it to the signed-in console only; nothing parses it (R5).
+			const shotM = url.pathname.match(/^\/v1\/restores\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/screenshot$/);
+			if (shotM) {
+				const shot = restores ? readRestoreScreenshot(restoresStateDir, shotM[1]) : null;
+				if (!shot) { status = 404; return send(res, 404, { error: "no boot screenshot recorded for this VM" }); }
+				res.writeHead(200, { "content-type": "image/png", "content-length": String(shot.data.length), "cache-control": "no-store", "x-content-type-options": "nosniff" });
+				return void res.end(shot.data);
+			}
 			for (const [re, route] of ROUTES) {
 				const m = url.pathname.match(re);
 				if (m) return send(res, 200, await route(url.searchParams, m));
@@ -2601,7 +2614,7 @@ async function selftest(): Promise<number> {
 	KNOWN = fakeKnown;
 	const token = randomBytes(24).toString("hex");
 	plans = createPlans(planDeps(join(dir, "state"), SCRIPTS, 0)); // an empty scratch plans store for the route checks
-	restores = createRestores(restoresDeps(join(dir, "state"))); // and an empty scratch restore ledger (GET /v1/restores)
+	restores = createRestores(restoresDeps(join(dir, "state"))); restoresStateDir = join(dir, "state"); // and an empty scratch restore ledger (GET /v1/restores)
 	// Phase 9: a scratch inventory for the route checks. The VM list is XO's (read-only, as /v1/vms here); guest reads are
 	// FAKE (nothing reaches a guest), the plan records are none (the live plans folder is not read) and the state folder
 	// is the scratch one, so a collection here never touches the live latest.json.
@@ -2687,6 +2700,24 @@ async function selftest(): Promise<number> {
 		let json = true, jsonErr = "";
 		try { JSON.parse(r.text); } catch (e: any) { json = false; jsonErr = leaked.length ? "" : `, not JSON: ${String(e.message).slice(0, 160)}`; }
 		check(`verb ${p} (scrubbing wired on this route)`, r.status === 200 && json && leaked.length === 0, `HTTP ${r.status}, ${r.text.length} bytes${leaked.length ? `, LEAK of ${leaked.join(", ")}` : ""}${jsonErr}`);
+	}
+	{
+		// Task 4 review I2 (ruling M): GET /v1/restores/<uuid>/screenshot end to end on the scratch ledger: 404 JSON with none, the
+		// PNG's bytes as image/png (no JSON, no scrubbing of binary) once a run recorded one, and nothing for a path of the wrong shape.
+		const U = "5a0c0de0-0000-4000-8000-00000000a0f1", rdir = join(dir, "state", "restores"), shot = `${U}-p-shotshot0001.png`;
+		const none = await get(`/v1/restores/${U}/screenshot`);
+		check("restores screenshot route: 404 (JSON) when the VM has no screenshot", none.status === 404 && /no boot screenshot/.test(none.text), `${none.status} ${none.text.slice(0, 120)}`);
+		mkdirSync(rdir, { recursive: true });
+		const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("scratch png")]);
+		writeFileSync(join(rdir, shot), png);
+		writeFileSync(join(rdir, `${U}.jsonl`), `${JSON.stringify({ v: 1, at: "2026-12-16T11:20:00.000Z", plan: "p-shotshot0001", source: "g", source_uuid: U, outcome: "ok", proof: { screenshot: shot } })}\n`);
+		const r = await fetch(`http://127.0.0.1:${port}/v1/restores/${U}/screenshot`, { headers: { authorization: `Bearer ${token}` } });
+		const body = Buffer.from(await r.arrayBuffer());
+		check("restores screenshot route: the PNG as image/png, no-store, nosniff, exact bytes", r.status === 200 && r.headers.get("content-type") === "image/png" && r.headers.get("cache-control") === "no-store"
+			&& r.headers.get("x-content-type-options") === "nosniff" && body.equals(png), `${r.status} ${r.headers.get("content-type")} ${body.length}`);
+		const noTok = await fetch(`http://127.0.0.1:${port}/v1/restores/${U}/screenshot`);
+		check("restores screenshot route: the bearer token is required", noTok.status === 401);
+		check("restores screenshot route: a path of another shape is no verb", (await get(`/v1/restores/..%2F${U}/screenshot`)).status === 404 && (await get(`/v1/restores/${U}/screenshot.png`)).status === 404);
 	}
 	{
 		// Wave 1.1: GET /v1/metrics end to end (the real route, send() and its scrubbing) on a scratch store with a fake VM list:
@@ -3980,7 +4011,7 @@ if (process.argv.includes("--selftest")) {
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	// Roadmap 2.7: the restore rotation (Wednesday 11:00 local, retried daily to Sunday after a skip; R6). Every minute: the
 	// rotation's tick, then a start of its own policy-approved plan left approved by a busy lock (RESTORE_POLICY=auto only).
-	restores = createRestores(restoresDeps(STATE_DIR));
+	restores = createRestores(restoresDeps(STATE_DIR)); restoresStateDir = STATE_DIR;
 	if (!restoresOff()) setInterval(() => { void restores?.tick().then(() => restores?.startApproved()).catch(() => {}); }, 60_000).unref();
 	windows = createDelegations(STATE_DIR);
 	{ const n = windows.endAll("the broker restarted"); if (n) await logmd(`Windows ended** ${n} delegated window(s) closed: the broker restarted (no window survives a restart).`); }

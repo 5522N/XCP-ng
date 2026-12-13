@@ -22,6 +22,7 @@ import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema"
 import { brokerGet, brokerPost, openWindowFor, type BrokerConfig } from "./skills.ts";
 import { scrubShapes } from "./scrub.ts";
 import { SITE } from "./site.ts";
+import { restoresFacts } from "./restores-view.ts";
 
 /** The console's wake-up call to a waiting tool. The value is informational only (see step 3 above). */
 export const Approval = defineSignal({ name: "vmh000.approval", version: 1, schema: obj({ outcome: oneOf(["approved", "denied"]) }) });
@@ -183,6 +184,17 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 			},
 		} as any);
 
+	/** A change tool with a check that runs once, before anything is proposed (no checkpoint yet): `pre` returns a refusal text,
+	 *  or null to go on. The triage conversation's refusal in change() still comes first. Errors in the check refuse too. */
+	const guarded = (t: any, pre: (args: any, api: any) => Promise<string | null>) => ({ ...t,
+		execute: async (args: any, api: any, context: any) => {
+			if (!api.checkpoint && (await opts.ownerOf(api.conversationId)) !== "triage") {
+				let why: string | null;
+				try { why = await pre(args, api); } catch (e: any) { why = `Refused: the restore proofs could not be read (${String(e?.message ?? e).slice(0, 120)}). Nothing was changed.`; }
+				if (why) return text(why, true);
+			}
+			return t.execute(args, api, context);
+		} });
 	const vmName = str({ description: "VM name exactly as vm_list shows it" });
 	const tools = [
 		change("vm_start", "Start a halted VM.", obj({ name: vmName })),
@@ -275,6 +287,18 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				minutes: opt(int({ minimum: 1, maximum: 480, description: "default 120" })),
 				note: opt(str({ description: "what the window is for, in a few words" })),
 			})),
+		// Roadmap 2.7, ruling K: the owner's way to ask for a restore copy's removal. Owner verb (Touch ID always, the broker
+		// refuses any other approval); before proposing, the copy must be one /v1/restores lists as left behind AND recorded by a
+		// restore run (R2: the broker's destroy guard takes only that), so a typo or another VM's uuid never becomes a card.
+		guarded(change("restore_cleanup", "Remove ONE restore-test copy that a failed or interrupted restore test left behind (halted, no network), by its uuid as the restore proofs list it (agent_restores, cli.ts restores, the console's Backups tab). Only when the owner asked to remove that copy. The broker destroys only a copy a restore run recorded, carrying the tag restore-test and the name prefix [restore test], with disks that belong to it alone.",
+			obj({ uuid: str({ description: "the leftover copy's uuid exactly as the restore proofs list it (8-4-4-4-12 hexadecimal)", pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }) })),
+			async (args, api) => {
+				const f = restoresFacts(await brokerGet(cfg, "restores", api.signal));
+				const l = f.leftovers.find((x) => x.uuid === String(args?.uuid ?? ""));
+				if (!l) return "Refused: that uuid is not a restore copy left behind (the restore proofs list none with it). Nothing was changed.";
+				if (!l.recorded) return "Refused: no restore run recorded this copy, so restore_cleanup cannot remove it; the owner removes it by hand after a look. Nothing was changed.";
+				return null;
+			}),
 		change("sandbox_destroy", "Destroy one of THIS conversation's owner's sandboxes (the main conversation, ops, may destroy any owner's): delete it with its disks and snapshots. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "owner", true),
 	];
 	return defineExtension({ name: "vmh000-write", tools });

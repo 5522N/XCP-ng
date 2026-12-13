@@ -348,6 +348,9 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	check("restores: a skipped slot says so, without the broker's reason", texts(sk.sections.coming_up).includes("Next restore test: vm-gamma, 13 Dec 11:00 (today's slot was skipped)."), j(texts(sk.sections.coming_up)));
 	const nn = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: null, due_at: null, state: "none", plan: null, plan_status: null } }) as any }));
 	check("restores: no VM to prove is a filler line (no marker)", texts(nn.sections.coming_up).includes("Next restore test: none can be proven now.") && isFiller("Next restore test: none can be proven now."), j(texts(nn.sections.coming_up)));
+	// Fix round 1, ruling L: restore tests switched off in the broker: a fixed line, never a next test that will not run.
+	const offD = buildDigest("daily", FROM, TO, sources({ restores: RF({ off: true, next: { vm: null, due_at: null, state: "off", plan: null, plan_status: null } }) as any }));
+	check("L: restore tests switched off: coming up says so in fixed words and names no next test", texts(offD.sections.coming_up).includes("Restore tests are switched off (RESTORE_OFF).") && !texts(offD.sections.coming_up).some((l) => /Next restore test/.test(l)), j(texts(offD.sections.coming_up)));
 	const odd = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: "vm\u001b[2J<b>x", due_at: "2026-12-16T11:00:00.000Z", state: "scheduled", plan: null, plan_status: null } }) as any }));
 	check("restores: a VM label's control characters never reach a line", !/\u001b/.test(JSON.stringify(odd.sections.coming_up)), j(texts(odd.sections.coming_up)));
 }

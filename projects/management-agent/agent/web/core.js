@@ -141,4 +141,7 @@ export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table,
 //   currentTab()           the panel tab on show
 //   notify(text)           a short note in the panel's tab bar (e.g. "db-01 is no longer in Xen Orchestra")
 //   openReport(id)         open an incident report's view in the Watch tab (panels.js sets it; the mock-up's &report=)
+/** URLs of signed-in media the console shows as images (an <img> asks with the session cookie). The mock-up replaces these
+ *  with data: URLs, since a file:// page has no agent to ask (mock-shim.js). */
+export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
 export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {}, openReport() {} };

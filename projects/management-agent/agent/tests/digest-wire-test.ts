@@ -648,8 +648,10 @@ async function main() {
 		check("restores: no reason text, no copy name and no screenshot file name ride along", !JSON.stringify(s.restores).includes("IGNORE") && !JSON.stringify(s.restores).includes(".png"));
 		check("restores: a pending restore_test plan's waiting row names its VM (a name with a space is kept)", JSON.stringify(s.waiting) === JSON.stringify({ plans: [{ id: "p-rest00001", verb: "restore_test", vm: "Media server" }] }), JSON.stringify(s.waiting));
 		const e = await readSources(deps(scratch(), { broker: fakeBroker({ restores: () => ({ ...restoresAnswer, vms: [], leftovers: [], error: GUEST_TEXT }) }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
-		check("restores: the broker's error answer is unreadable, with a fixed reason", JSON.stringify(e.restores) === JSON.stringify({ unreadable: "the broker could not read the VM list" }), JSON.stringify(e.restores));
+		check("restores: the broker's error answer is unreadable, with a fixed reason", JSON.stringify(e.restores) === JSON.stringify({ unreadable: "the broker could not give the restore proofs now" }), JSON.stringify(e.restores));
 		const o = await readSources(deps(scratch(), { broker: fakeBroker({ restores: undefined }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		const of = await readSources(deps(scratch(), { broker: fakeBroker({ restores: () => ({ ...restoresAnswer, off: true, next: { ...restoresAnswer.next, state: "scheduled", plan: null, plan_status: null } }) }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("restores: the broker's off flag rides along (next state off)", (of.restores as any)?.off === true && (of.restores as any)?.next?.state === "off", JSON.stringify((of.restores as any)?.next));
 		check("restores: an older broker without the route is unreadable (HTTP 404)", JSON.stringify(o.restores) === JSON.stringify({ unreadable: "the broker answered HTTP 404" }), JSON.stringify(o.restores));
 		const m = await readSources(deps(scratch(), { broker: fakeBroker({ restores: () => ({ vms: "x" }) }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
 		check("restores: a malformed answer is unreadable", JSON.stringify(m.restores) === JSON.stringify({ unreadable: "the answer was malformed" }), JSON.stringify(m.restores));
