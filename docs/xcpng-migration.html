@@ -1083,7 +1083,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
   <div class="chapter-head">
     <div class="section-label accent">08 · running it</div>
     <h2 class="display-md" id="h-run">From a migration to a managed host, the same evening</h2>
-    <p class="body-lg ink-2" style="max-width:72ch">By 18:09 the host was handed over to an agent through a Claude Code skill: access paths, inventory, safety rules and the scripts. The rest of the evening turned one-off work into routine. Where a tab below says "since then", it reports a change made after the day, up to the security deploy of 2026.12.02–03.</p>
+    <p class="body-lg ink-2" style="max-width:72ch">By 18:09 the host was handed over to an agent through a Claude Code skill: access paths, inventory, safety rules and the scripts. The rest of the evening turned one-off work into routine. Where a tab below says "since then", it reports a change made after the day, up to 2026.12.13.</p>
   </div>
   <div class="tabs" role="tablist" aria-label="Operations" id="run-tabs">
     <button class="tab" role="tab" aria-selected="true">credentials</button>
@@ -1116,7 +1116,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
       <div class="stack">
         <div class="prose">
           <p><b>Pre-authorised, monthly, automatic.</b> Guest OS and Azure Arc agent updates need no approval each time (dom0, Xen Orchestra and firmware still do). A LaunchAgent on the Mac starts <code>patch-monthly.sh</code> at 03:30 every day; it does real work once a month, on or after the <b>Wednesday after Patch Tuesday</b>, and only when every host health check passes.</p>
-          <p><b>One VM at a time:</b> snapshot, update, a clean reboot through Xen Orchestra if needed, then checks: no failed units, the guest agent running, nothing pending, the new kernel running, Azure Arc "Connected" (Sentinel watches the guests through it). Then the snapshot is deleted. The last line is a contract: <code>PATCH_OK</code>, or <code>PATCH_FAILED &lt;reason&gt;</code> with the snapshot kept. <i>Since then:</i> each run is unattended, time-limited and bound to the VM's uuid, a VM fails only for units the update newly broke, and the first real monthly run is due on 2026.12.09.</p>
+          <p><b>One VM at a time:</b> snapshot, update, a clean reboot through Xen Orchestra if needed, then checks: no failed units, the guest agent running, nothing pending, the new kernel running, Azure Arc "Connected" (Sentinel watches the guests through it). Then the snapshot is deleted. The last line is a contract: <code>PATCH_OK</code>, or <code>PATCH_FAILED &lt;reason&gt;</code> with the snapshot kept. <i>Since then:</i> each run is unattended, time-limited and bound to the VM's uuid, a VM fails only for units the update newly broke. The first real monthly run, on 2026.12.09, patched the Linux and Windows guests (Windows through its reboot branch) and held the Arch VM until a person had read the Arch news.</p>
           <p><b>Windows</b> goes through OpenSSH and a SYSTEM scheduled task, because Windows Update refuses to install from a remote logon. <b>Arch</b> upgrades stop if the Arch news has an item newer than the last upgrade, until a person has read it.</p>
         </div>
       </div>
@@ -1215,10 +1215,10 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
     <div>
       <div class="section-label" style="margin-bottom:var(--sp-3)">still open</div>
       <ul class="list">
-        <li><span><b>No copy off the host.</b> Nightly backups sit on the host's own RAID 10. They cover mistakes and bad patches, not the loss of the host, until the NAS arrives.</span></li>
+        <li><span><b>No copy off the host.</b> Nightly backups sit on the host's own RAID 10. They cover mistakes and bad patches, not the loss of the host, until the NAS arrives. <i>Since then:</i> a weekly restore test (first run 2026.12.13) proves the newest backup of one long-lived VM restores and boots.</span></li>
         <li><span><b>A UPS.</b> The drive write cache has no battery behind it.</span></li>
-        <li><span><b>Proved only in part:</b> the pool database restore (dry run passed), bond failover (no cable pulled), the Windows patch reboot branch.</span></li>
-        <li><span><b>Housekeeping:</b> a real TLS certificate for Xen Orchestra (it does verify dom0's own certificate since 2026.12.03), stale UEFI boot entries, iLO and BIOS firmware, the RHEL guest's Red Hat registration (it gets no updates until it is renewed).</span></li>
+        <li><span><b>Proved only in part:</b> the pool database restore (dry run passed), bond failover (no cable pulled). <i>Since then:</i> the Windows patch reboot branch ran for real on 2026.12.09.</span></li>
+        <li><span><b>Housekeeping:</b> a real TLS certificate for Xen Orchestra (it does verify dom0's own certificate since 2026.12.03), stale UEFI boot entries. <i>Since then:</i> the H240 controller's firmware went to 7.00 and the iLO to 2.82 (the second through the management agent, with Touch ID, 2026.12.10); the System ROM is not published publicly, so it waits; the RHEL guest is registered again and on RHEL 9.9 (2026.12.09). The agent now also watches the hardware through the iLO and can reboot the host in one approved cycle; its guide tells that part.</span></li>
       </ul>
     </div>
     <div class="prose">
@@ -1233,7 +1233,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
     <ul><li>projects/xcpng-migration/GUIDE.md</li><li>FINDINGS.md · PLAN.md · LOG.md · CHANGES.md</li><li>scripts/ · host/ · installer/ · sdcard/ · xo-vm/</li><li>docs/management-agent.html (the agent)</li></ul>
   </div>
   <div><div class="section-label">this page</div>
-    <p style="margin-top:var(--sp-3)">Written 2026.11.30; "since then" notes added 2026.12.03. One file, no network requests; fonts load from <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside the hero and the steppers. Code excerpts are abridged and show placeholders where the real files hold addresses.</p>
+    <p style="margin-top:var(--sp-3)">Written 2026.11.30; "since then" notes added 2026.12.03 and 2026.12.13. One file, no network requests; fonts load from <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside the hero and the steppers. Code excerpts are abridged and show placeholders where the real files hold addresses.</p>
   </div>
   <div><div class="section-label">colophon</div>
     <p style="margin-top:var(--sp-3)">Set in Instrument Sans and JetBrains Mono (SIL Open Font License) in the Intersect design system. Fig. 0 is an isometric SVG built by <code class="inline-code">docs/figures/hero-migration.mjs</code> with the anatomy drawing kit.</p>
