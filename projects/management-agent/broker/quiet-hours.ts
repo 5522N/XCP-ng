@@ -7,8 +7,9 @@
 // (getHours, new Date(y, m, d, 9, 0)) and never adds a fixed number of hours, so the two DST change nights (a 10 h and a
 // 12 h night from 22:00) come out right.
 //
-// Covered (they would restart or power-cycle the physical host): host_maintenance (reboot and poweroff) and host_firmware
-// unless its catalogue entry is an iLO update that leaves the host running (method "ilo-uri", reboot not "host").
+// Covered (they would restart or power-cycle the physical host): host_maintenance (reboot and poweroff), host_bios (roadmap
+// 2.2: its start; plans.ts adds its latest-start rule) and host_firmware unless its catalogue entry is an iLO update that
+// leaves the host running (method "ilo-uri", reboot not "host").
 // NOT covered: host_firmware ilo-uri, host_guests_up (starts guests only), every VM verb, autopilot runbooks (rb_*), guard
 // containment, and the hardware monitor's A1/A1b (emergency shutdown) and A2 (hung-host NMI then ForceRestart, which the
 // owner ruled an emergency): none of those go through these functions.
@@ -46,7 +47,9 @@ export function nextQuietEnd(now: Date): Date {
  *  hours, or null when the rule does not cover it. Fail closed for host_firmware: only an entry that says exactly ilo-uri
  *  and no host reboot is let through; any other or missing method counts as a host restart. */
 export function quietReason(verb: string, resolved: Record<string, unknown> | null | undefined): string | null {
-	if (verb === "host_maintenance") return QUIET_HOLD_TEXT;
+	// Roadmap 2.2: a BIOS experiment reboots the host (its START only: a back-out inside a running job is the job's and runs
+	// at any hour, Ruling D). Its latest-start rule (it must END before 21:30) is applied in plans.ts quietHold with bios.ts.
+	if (verb === "host_maintenance" || verb === "host_bios") return QUIET_HOLD_TEXT;
 	if (verb === "host_firmware") {
 		const r = resolved && typeof resolved === "object" ? resolved : {};
 		return r.method === "ilo-uri" && r.reboot !== "host" ? null : QUIET_HOLD_TEXT;

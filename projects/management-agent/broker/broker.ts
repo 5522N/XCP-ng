@@ -38,6 +38,7 @@ import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } fr
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
 import { restoresSelftest } from "./restores-selftest.ts";
 import { biosSelftest } from "./bios-selftest.ts";
+import { biosPlansSelftest } from "./bios-plans-selftest.ts";
 import { isRestoreCopy, lockVmNameOk } from "./vmtags.ts";
 import { loadIsoCatalogue } from "./isocatalogue.ts";
 import { loadFirmwareCatalogue } from "./firmwarecatalogue.ts";
@@ -52,7 +53,7 @@ import { causesSelftest } from "./causes-selftest.ts";
 import { availabilitySelftest, availabilityWireSelftest } from "./availability-selftest.ts";
 import { capacityAmbitionsSelftest, capacitySelftest, capacityWireSelftest } from "./capacity-selftest.ts";
 import { openMetrics, type Metrics } from "./metrics.ts";
-import { bootCheck, capacityView, CapacityError, createCapacityCache, createSeen, createVmCollector, criticalLimits, metricsView, MetricsQueryError } from "./metrics-wire.ts";
+import { biosThermal, bootCheck, capacityView, CapacityError, createCapacityCache, createSeen, createVmCollector, criticalLimits, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { logInWindow, parseWindow, WindowError } from "./history-window.ts";
 import { openAvailability, type Availability } from "./availability.ts";
 import { arcGapsView, AvailabilityQueryError, availabilityView, collectorVm, createAvailabilityStep, outagesView, type InvRead, type RouteDeps, type VmSeen } from "./availability-wire.ts";
@@ -1403,7 +1404,30 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// storage facts, and Ruling E's lock naming of the copy.
 	restorePolicy: () => restorePolicy(process.env), restoreFacts, lockAddVms: (h: string, v: string[]) => lockAddVms(h, v), restoreCopyStamp,
 	// Fix round 1: the copy scan drops only the VM list's cache entry; RESTORE_OFF=1 (exactly) refuses both restore verbs.
-	invalidateVms: () => { cache.delete("vms"); }, restoresOff: restoresOff() });
+	invalidateVms: () => { cache.delete("vms"); }, restoresOff: restoresOff(),
+	// Roadmap 2.2 (host_bios, Task 4). read: ThermalConfig ACTIVE (Systems/1/Bios/) and PENDING (Systems/1/bios/Settings/), the
+	// paths bios-apply.sh reads, with the read-only monitor account, never cached (Ruling E); only in a broker that runs the
+	// hardware monitor (the self-test's scratch stores have none, so they never reach the iLO; HARDWARE_OFF=1 refuses the verb,
+	// as host_maintenance's gate does). Set, not tested live: the monitor account reading Bios/Settings (it reads Bios/ for
+	// the bios markers already). lockSetKind: this plan's own lock record, maintenance <-> job in place (Ruling B). metrics:
+	// the metrics store for the experiment report and the card's fan count and inlet (null while the store is off).
+	bios: {
+		read: async () => {
+			if (!hardware) throw new VerbError(503, "the hardware monitor does not run in this broker: no iLO reads");
+			const ilo = monitorIlo();
+			const [a, p] = await Promise.all([ilo.get("Systems/1/Bios/"), ilo.get("Systems/1/bios/Settings/")]);
+			return { active: biosThermal(a), pending: biosThermal(p) };
+		},
+		lockSetKind: (h: string, k: "maintenance" | "job") => lockSetKind(h, k),
+		metrics: () => {
+			const ms = metricsStore;
+			if (!ms) return null;
+			return {
+				query: (series: string, from: number, to: number) => ms.query({ series: [series], from, to, maxPoints: 1000 }).series[0]?.points ?? [],
+				names: (prefix: string) => ms.seriesNames(prefix),
+			};
+		},
+	} });
 /** Roadmap 2.7 (fix round 1): RESTORE_OFF=1 (exactly) in the broker LaunchAgent's environment: no rotation, both restore
  *  verbs refuse, GET /v1/restores still serves the ledger (with off: true). */
 const restoresOff = () => process.env.RESTORE_OFF === "1";
@@ -2163,7 +2187,8 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
 	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason, { pendingOnly: b?.pending_only === true })],
 	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
-	// Roadmap 2.1 (Task 7): the owner's Stop of a running host_maintenance cycle (no passkey: it only ends a cycle at its next
+	// Roadmap 2.1 (Task 7): the owner's Stop of a running host_maintenance cycle, and since roadmap 2.2 of a host_bios
+	// experiment (Ruling C: in the watch it backs out now; the job decides) (no passkey: it only ends a cycle at its next
 	// safe point). Reached through the agent's console route and `cli.ts stop`; never an MCP or model tool. 409 for any other
 	// verb or a plan that is not running. `by` (who pressed it) is cut to one line of 60 characters.
 	[new RegExp(`^/v1/plans/${PLAN}/stop$`), (b, m) => P().stop(m[1], b?.by)],
@@ -2245,6 +2270,9 @@ const ROUTES: [RegExp, Route][] = [
 	// Phase 13: the latest firmware check. ?refresh=1 runs one now, at most once per 10 minutes (else refresh_refused says why).
 	// FIRMWARE_OFF=1 refuses the manual refresh too (firmwareView).
 	[/^\/v1\/firmware$/, (q) => firmwareView(firmware, q.get("refresh") === "1", process.env.FIRMWARE_OFF === "1")],
+	// Roadmap 2.2 (host_bios): the BIOS setting's active and pending values, the catalogue, a running experiment, the last 10
+	// experiments with their reports, the cycle budget and today's latest start (plans.ts biosView). Read-only.
+	[/^\/v1\/bios$/, () => (plans ? plans.bios() : { error: "plans unavailable" })],
 	// Housekeeping: the latest "is XO / Node behind" check on the xo VM (null before the first, 5 min after start).
 	[/^\/v1\/xo-updates$/, () => ({ latest: xoUpdates?.latest() ?? null, schedule: "every 6 h, first 5 min after start" })],
 	// The installer ISOs vm_build_iso may use (iso-catalogue.json, isocatalogue.ts): key, description, minimum size. The
@@ -2268,7 +2296,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores", "/v1/bios"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -3912,6 +3940,8 @@ async function selftest(): Promise<number> {
 		await restoresSelftest(check);
 		// Roadmap 2.2: host_bios (bios-selftest.ts: catalogue, back-out rule, cycle budget, latest start; the lock kind is checked above).
 		await biosSelftest(check);
+		// Roadmap 2.2 (Task 4): the host_bios verb through plans.ts with stub jobs (bios-plans-selftest.ts).
+		await biosPlansSelftest(check);
 		// Task 7: the owner's Stop (console and CLI through the agent; never MCP) is a POST route of its own.
 		check("route: the broker's POST route table matches /v1/plans/p-…/stop",
 			POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abcdefghij12/stop")) && !POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abc/stop")));

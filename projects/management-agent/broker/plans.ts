@@ -32,7 +32,11 @@ import { plansInWindow } from "./history-window.ts";
 import { inQuietHours, nextQuietEnd, QUIET_FROM, QUIET_HOLD_MAX_MS, QUIET_TO, quietReason } from "./quiet-hours.ts";
 import { COPY_PREFIX, createRestoreLedger, importedUuid, parseRestoreEnd, proofFromLog, RESTORE_CLEANUP_SCRIPT, RESTORE_TEST_SCRIPT, restoreRefusal, ROTATION_KEY_PREFIX, SOURCE_NAME_RE, UUID_RE as RESTORE_UUID_RE, type LedgerEntry, type RestoreFacts } from "./restores.ts";
 import { isRestoreCopy, isSandbox, lockVmNameOk, RESTORE_SOURCE_NAME_RULE } from "./vmtags.ts";
-import { cleanReason, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, maintenanceRefusal, maintenanceSummary, readCycleState, resumeDecision, type CycleState, type MaintHw } from "./maintenance.ts";
+import { cleanReason, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, maintenanceRefusal, maintenanceSummary, readCycleState, readCycleStateAt, resumeDecision, type CycleState, type MaintHw } from "./maintenance.ts";
+import {
+	appendBiosLedger, BIOS_FINAL_RE, BIOS_HOLD_MAX_MS, BIOS_PUSH_TITLE, BIOS_SCRIPT, biosBudgetMs, biosCycleTag, biosDir, biosExperiments, biosHistory, biosLatestStartText, biosSummary,
+	buildBiosReport, latestStart, loadBiosCatalogue, lockKindFromLog, parseBiosEnd, readBiosJobState, readCycleDurations, readingsFromLog, type BackoutRule, type BiosCatalogue, type BiosMetrics, type BiosRun, type LedgerReading,
+} from "./bios.ts";
 
 // "resuming" (roadmap 2.1, Task 7): a host_maintenance or host_firmware plan whose job died with the Mac (no exit code) and
 // whose cycle state says it may go on: the broker re-takes the lock and starts the job's resume (see resumeOrInterrupt).
@@ -77,6 +81,9 @@ export type Plan = {
 	/** Roadmap 2.7 (restore_test): the copy the job imported, from its "STEP imported <uuid>" line (uuid as soon as it is
 	 *  printed; name once XO lists the copy, then added to the plan's lock: Ruling E); `tries` counts the name look-ups. */
 	copy?: { uuid: string; at: string; name?: string; locked?: boolean; tries?: number };
+	/** Roadmap 2.2 (host_bios, Task 4): when the first job started (the report's "before" window ends there) and when the
+	 *  job's "STEP backout-begin" was first seen (ISO; the ledger's quiet_hours_backout). */
+	bios?: { started: string; backout_at?: string };
 };
 
 /** W0.3: canonical JSON of a value as the plan FILE holds it: first a JSON round trip (undefined object fields dropped,
@@ -190,6 +197,18 @@ type Deps = {
 	invalidateVms?: () => void;
 	/** Fix round 1: RESTORE_OFF=1 in the broker's environment: both restore verbs refuse ("restores off"). */
 	restoresOff?: boolean;
+	/** Roadmap 2.2 (host_bios, Task 4). Without it host_bios is refused (fail closed).
+	 *  read: the BIOS ACTIVE (Systems/1/Bios/) and PENDING (Systems/1/bios/Settings/) value of the catalogue's setting, read
+	 *  LIVE from the iLO with the read-only monitor account (Ruling E: never cached for a gate); throws or gives null when it
+	 *  cannot be read. lockSetKind: broker.ts lockSetKind (this holder's own lock record, maintenance <-> job, in place:
+	 *  Ruling B); without it a job's watch backs out (the job waits 60 s for the change). metrics: the metrics store for the
+	 *  report and the card's "now" figures (null when the store is off). catalogue: the BIOS catalogue (default the tracked file). */
+	bios?: {
+		read: () => Promise<{ active: string | null; pending: string | null }>;
+		lockSetKind?: (holder: string, kind: "maintenance" | "job") => boolean;
+		metrics?: () => BiosMetrics | null;
+		catalogue?: () => BiosCatalogue;
+	};
 };
 /** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()).
  *  host_reachable (roadmap 2.1, ruling 14): hardware.ts hostReachable(): true only when the last tick's probes are fresh,
@@ -205,7 +224,8 @@ export const FW_HW_FRESH_MS = 10 * 60_000;
 export const FW_HOST_REBOOT_TEXT = "host reboot: every running guest is shut down and restarted (about 25 min; Sentinel heartbeat gaps)";
 /** The host plans (roadmap 2.1): while any of them is executing or resuming, no new host_maintenance or host_firmware plan
  *  starts (fix round 1, M4). */
-const HOST_CYCLE_VERBS: ReadonlySet<string> = new Set(["host_maintenance", "host_firmware", "host_guests_up"]);
+// Roadmap 2.2: host_bios too (its experiment and its back-out are host cycles).
+const HOST_CYCLE_VERBS: ReadonlySet<string> = new Set(["host_maintenance", "host_firmware", "host_guests_up", "host_bios"]);
 /** R8: a firmware job's pushes. firmware-apply.sh's push() prints "PUSH <text>" (normal priority) or "PUSH! <text>"
  *  (emergency: a failure, or a host that did not come back); only lines that START that way count. At most FW_PUSH_MAX per
  *  job (a runaway loop must not flood the owner's phone), at most FW_PUSH_READ bytes of new log read per pass. */
@@ -218,6 +238,8 @@ const FW_PUSH_RE = /^PUSH(!?) (.+)$/;
 export function pushSpec(verb: string): { title: string; max: number } | null {
 	if (verb === "host_firmware") return { title: FW_PUSH_TITLE, max: FW_PUSH_MAX };
 	if (verb === "host_maintenance" || verb === "host_guests_up") return { title: MAINT_PUSH_TITLE, max: MAINT_PUSH_MAX };
+	// Roadmap 2.2: a BIOS experiment's job pushes at its start, a back-out and its end (bios-apply.sh push), under its own title.
+	if (verb === "host_bios") return { title: BIOS_PUSH_TITLE, max: MAINT_PUSH_MAX };
 	return null;
 }
 /** Why the latest VM backup does not allow a host reboot, or null when it does: the newest run of any job of kind "vm"
@@ -257,7 +279,7 @@ export const QUOTA = { total: { vcpus: 16, memory_gib: 64, disk_gib: 600 }, owne
 // owner's sandboxes without a person deciding. create() checks `resolved.by === resolved.owner`.
 const POLICY_APPROVED = new Set(["sandbox_create", "sandbox_reset"]);
 /** Host-wide owner verbs whose unapproved card always lives 24 h (create()), whatever ttl_s asks. */
-const OWNER_DAY_VERBS = new Set(["host_firmware", "host_maintenance", "host_guests_up", "restore_test", "restore_cleanup"]);
+const OWNER_DAY_VERBS = new Set(["host_firmware", "host_maintenance", "host_guests_up", "restore_test", "restore_cleanup", "host_bios"]);
 // F16: the most an administrator's cross-owner sandbox_exec plan may carry (the command and its working directory are
 // shown to the owner in full before Touch ID; the agent runs exactly these, once).
 // B2 (review of 2026-12-02): EXEC_COMMAND_MAX is also what the approval card shows: the whole command, never a cut one.
@@ -532,7 +554,9 @@ export function createPlans(d: Deps) {
 		// is measured from the approval as before.
 		const approvedAt = Date.parse(p.decision?.at ?? ""), heldTo = Date.parse(String(p.held_until ?? ""));
 		const heldAtRaw = Date.parse(String(p.held_at ?? "")), heldAt = Number.isFinite(heldAtRaw) && heldAtRaw >= approvedAt ? heldAtRaw : approvedAt;
-		const runFrom = Number.isFinite(heldTo) && heldTo > approvedAt && heldTo - heldAt <= QUIET_HOLD_MAX_MS ? heldTo : approvedAt;
+		// Roadmap 2.2: a host_bios latest-start hold (set as early as the afternoon) may last longer than a quiet-hours hold.
+		const holdMax = p.verb === "host_bios" ? BIOS_HOLD_MAX_MS : QUIET_HOLD_MAX_MS;
+		const runFrom = Number.isFinite(heldTo) && heldTo > approvedAt && heldTo - heldAt <= holdMax ? heldTo : approvedAt;
 		if (p.status === "approved" && runFrom + RUN_WINDOW_MS < now()) {
 			p.status = "expired"; p.lapsed = new Date().toISOString(); save(p);
 			// Quiet hours (fix round 1, important 1): the owner approved it at night expecting a 09:00 start, and the agent's
@@ -640,20 +664,84 @@ export function createPlans(d: Deps) {
 	 *  state file is readable and of the matching job, then maintenance.ts guestsUpRefusal (lock unless inLock, A1, A2, host
 	 *  reachable, the cycle's plan ended and its state is not done). Returns the state and its guests by name in RECORDED
 	 *  order (the job starts them in its own order from the same file). Never throws. */
-	function guestsUpCheck(cyc: string, inLock: boolean): { ok: true; st: CycleState; guests: string[] } | { ok: false; status: number; why: string } {
+	function guestsUpCheck(cyc: string, inLock: boolean): { ok: true; st: CycleState; guests: string[]; tag?: string } | { ok: false; status: number; why: string } {
 		try {
 			let cp: Plan;
 			try { cp = load(cyc); } catch (x: any) { return { ok: false, status: typeof x?.status === "number" ? x.status : 404, why: clip(x) }; }
-			if (cp.verb !== "host_maintenance" && cp.verb !== "host_firmware") return { ok: false, status: 409, why: `plan ${cyc} is not a host maintenance or firmware cycle` };
-			const r = readCycleState(d.stateDir, cyc);
+			if (cp.verb !== "host_maintenance" && cp.verb !== "host_firmware" && cp.verb !== "host_bios") return { ok: false, status: 409, why: `plan ${cyc} is not a host maintenance, firmware or BIOS experiment cycle` };
+			// Roadmap 2.2 (controller's ruling): a host_bios plan keeps one cycle file per host cycle in STATE_DIR/bios/; the
+			// NEWEST (the last back-out's, else the experiment's) is the one whose guests may be held. `tag` names it for the job.
+			let tag: string | undefined;
+			let r: ReturnType<typeof readCycleState>;
+			if (cp.verb === "host_bios") {
+				tag = biosCycleTag(d.stateDir, cyc) ?? undefined;
+				if (!tag) return { ok: false, status: 409, why: "the BIOS experiment left no cycle state file: nothing proves which guests it took down" };
+				r = readCycleStateAt(biosDir(d.stateDir), `${cyc}.${tag}.json`, cyc, "bios");
+			} else r = readCycleState(d.stateDir, cyc);
 			if (!r.ok) return { ok: false, status: 409, why: `the cycle's state file is ${r.why}${r.detail ? ` (${clip(r.detail)})` : ""}: nothing proves which guests it took down` };
-			const st = r.st, job = cp.verb === "host_maintenance" ? "maintenance" : "firmware";
+			const st = r.st, job = cp.verb === "host_firmware" ? "firmware" : "maintenance";
 			if (st.job !== job) return { ok: false, status: 409, why: `the cycle's state file is a ${st.job} cycle, its plan a ${cp.verb}` };
 			const why = guestsUpRefusal({ lockHeld: inLock ? null : lockHeldNow(), hw: maintHw() }, st, cp.status, inLock);
 			if (why) return { ok: false, status: 409, why: clip(why) };
-			return { ok: true, st, guests: st.guests.map((g) => g.name) };
+			return { ok: true, st, guests: st.guests.map((g) => g.name), ...(tag ? { tag } : {}) };
 		} catch (x) { return { ok: false, status: 409, why: `could not check: ${clip(x)}` }; }
 	}
+
+	/** Roadmap 2.2 (host_bios, Task 4): every refusal of a BIOS experiment, the SAME at proposal (inLock false) and again inside
+	 *  the plan's own lock (inLock true: the lock refusal is skipped; selfId leaves this plan out of "another cycle"). In order:
+	 *  the BIOS reader wired, the catalogue entry, no other host cycle running or resuming, no restore test, no XO backup
+	 *  running (unreadable counts as running), host_maintenance's gate (lock and the patch run, A1/A2, host reachable, no
+	 *  paused or suspended VM, the XO VM identified), then ACTIVE and PENDING read LIVE (Ruling E): unreadable, pending not
+	 *  equal to active (someone is mid-change) or the value already active refuses. Returns the rule, the active value and the
+	 *  running guests (sorted, the XO VM included). Never throws. */
+	async function biosGate(setting: string, value: string, inLock: boolean, selfId?: string): Promise<{ ok: true; rule: BackoutRule; active: string; guests: string[] } | { ok: false; why: string }> {
+		const no = (why: string) => ({ ok: false as const, why });
+		try {
+			if (!d.bios) return no("BIOS changes are not enabled in this broker");
+			let cat: BiosCatalogue;
+			try { cat = (d.bios.catalogue ?? loadBiosCatalogue)(); } catch (x) { return no(`the BIOS catalogue is unreadable: ${clip(x)}`); }
+			const e = Object.prototype.hasOwnProperty.call(cat.entries, setting) ? cat.entries[setting] : undefined;
+			if (!e || !e.values.includes(value)) return no(`${clip(setting)} ${clip(value)} is not in the BIOS catalogue`);
+			const other = all().find((x) => x.id !== selfId && HOST_CYCLE_VERBS.has(x.verb) && (x.status === "executing" || x.status === "resuming"));
+			if (other) return no(`another host cycle is running (${other.id}, ${other.verb}, ${other.status})`);
+			const rst = all().find((x) => (x.verb === "restore_test" || x.verb === "restore_cleanup") && x.status === "executing");
+			if (rst) return no(`a restore test is running (${rst.id})`);
+			if (!d.backupRunning) return no("the XO backup state is not available in this broker");
+			let backup: boolean;
+			try { backup = await d.backupRunning(); } catch { backup = true; }
+			if (backup !== false) return no("an XO backup is running (or its state cannot be read)");
+			const g = await maintGate(inLock);
+			if (!g.ok) return no(g.why);
+			let rd: { active: string | null; pending: string | null } | null;
+			try { rd = await d.bios.read(); } catch (x) { return no(`cannot read the BIOS: ${clip(x)}`); }
+			const active = rd?.active, pending = rd?.pending;
+			if (typeof active !== "string" || !active || typeof pending !== "string" || !pending) return no("cannot read the BIOS (no active or pending value)");
+			if (pending !== active) return no(`a BIOS change is already pending (${clip(pending).slice(0, 40)} while ${clip(active).slice(0, 40)} is active): someone else is mid-change`);
+			if (active === value) return no(`${value} is already the active value`);
+			return { ok: true, rule: e.backout, active, guests: g.guests };
+		} catch (x) { return no(`could not check: ${clip(x)}`); }
+	}
+	/** The card's "now" figures (biosHistory): how many fans (hw.fan.N) gave a value in the last 10 min and the newest inlet
+	 *  reading then, from the metrics store; null when the store is off or holds none. Never throws. */
+	const biosNow = (): { fans: number | null; inlet: number | null } => {
+		try {
+			const m = d.bios?.metrics?.() ?? null;
+			if (!m) return { fans: null, inlet: null };
+			const t = now(), from = t - 10 * 60_000;
+			const vals = (n: string) => (m.query(n, from, t) ?? []).map((x) => x?.[1]).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+			const fans = m.names("hw.fan.").filter((n) => /^hw\.fan\.\d{1,2}$/.test(n)).filter((n) => vals(n).length > 0).length;
+			const inlet = vals("hw.inlet").at(-1);
+			return { fans: fans || null, inlet: typeof inlet === "number" ? inlet : null };
+		} catch { return { fans: null, inlet: null }; }
+	};
+	/** The latest-start rule for a host_bios plan at `t` (bios.ts latestStart): the budget from the maintenance cycles and the
+	 *  ledger, the watch from the approved rule (the catalogue's when the plan carries none). */
+	const biosStartCheck = (p: Plan, t: number) => {
+		const w = Number((p.resolved as any)?.rule?.watch_min);
+		let watch = Number.isInteger(w) && w > 0 ? w : 30;
+		if (!(Number.isInteger(w) && w > 0)) { try { watch = (d.bios?.catalogue ?? loadBiosCatalogue)().entries.ThermalConfig?.backout.watch_min ?? 30; } catch { /* keep 30 */ } }
+		return latestStart(new Date(t), biosBudgetMs(d.stateDir), watch);
+	};
 
 	/** Roadmap 2.7: every refusal of a restore test of `vm` (restores.ts restoreRefusal), the SAME at proposal (inLock false)
 	 *  and again inside the plan's own lock (inLock true: the lock refusal is skipped, the plan holds it). Reads XO's VM list (a
@@ -870,10 +958,31 @@ export function createPlans(d: Deps) {
 				// cycle's state file, never from the caller. Always the owner's Touch ID, card 24 h, checked again in the lock.
 				const extra = a && typeof a === "object" && !Array.isArray(a) ? Object.keys(a).filter((k) => k !== "plan") : ["(not an object)"];
 				const cyc = a?.plan;
-				if (extra.length || typeof cyc !== "string" || !/^p-[a-z0-9]{10,40}$/.test(cyc)) throw bad("host_guests_up takes { plan } only: the id of the host_maintenance (or host_firmware) plan whose guests are down");
+				if (extra.length || typeof cyc !== "string" || !/^p-[a-z0-9]{10,40}$/.test(cyc)) throw bad("host_guests_up takes { plan } only: the id of the host_maintenance (or host_firmware, or host_bios) plan whose guests are down");
 				const c = guestsUpCheck(cyc, false);
 				if (!c.ok) throw new d.VerbError(c.status, `host_guests_up refused: ${c.why}`);
-				return { resolved: { plan: cyc, job: c.st.job, mode: c.st.mode, guests: c.guests }, summary: guestsUpSummary(cyc, c.st) };
+				// Roadmap 2.2: for a BIOS experiment the cycle file (experiment or backout-<n>) is part of the approved content.
+				return { resolved: { plan: cyc, job: c.st.job, mode: c.st.mode, guests: c.guests, ...(c.tag ? { cycle_file: c.tag } : {}) },
+					summary: guestsUpSummary(cyc, c.st, c.tag ? `BIOS experiment (its ${c.tag === "experiment" ? "experiment" : c.tag} cycle)` : undefined) };
+			}
+			case "host_bios": {
+				// Roadmap 2.2 (Task 4): a BIOS cooling experiment (scripts/bios-apply.sh): the value set pending, a clean host
+				// reboot, the value proven active, a watch, and a back-out (a second reboot) by itself when the catalogue's rule
+				// trips. Args exactly { setting, value } (strings; the catalogue's). Always the owner's Touch ID (not in
+				// POLICY_APPROVED, refused at execute otherwise); the card lives 24 h; the gate runs again inside the lock.
+				const extra = a && typeof a === "object" && !Array.isArray(a) ? Object.keys(a).filter((k) => k !== "setting" && k !== "value") : ["(not an object)"];
+				const setting = a?.setting, value = a?.value;
+				if (extra.length || typeof setting !== "string" || typeof value !== "string") throw bad("host_bios takes { setting, value } only: a setting and one of its values from the BIOS catalogue (GET /v1/bios lists them)");
+				let cat: BiosCatalogue;
+				try { cat = (d.bios?.catalogue ?? loadBiosCatalogue)(); } catch (x) { throw new d.VerbError(500, `BIOS catalogue unreadable: ${clip(x)}`); }
+				const e = Object.prototype.hasOwnProperty.call(cat.entries, setting) ? cat.entries[setting] : undefined;
+				if (!e) throw bad(`host_bios: ${clip(setting).slice(0, 40)} is not a setting of the BIOS catalogue (known: ${Object.keys(cat.entries).join(", ")})`);
+				if (!e.values.includes(value)) throw bad(`host_bios: ${clip(value).slice(0, 40)} is not one of ${setting}'s values (${e.values.join(", ")})`);
+				const g = await biosGate(setting, value, false);
+				if (!g.ok) throw new d.VerbError(409, `host_bios refused: ${g.why}`);
+				const h = biosHistory(biosExperiments(d.stateDir), value, biosNow());
+				return { resolved: { setting, value, from: g.active, rule: g.rule, guests: g.guests, history: h ? { line: h.line, plan: h.run.plan } : null },
+					summary: biosSummary({ setting, from: g.active, to: value, rule: g.rule, budgetMs: biosBudgetMs(d.stateDir), now: new Date(now()), history: h?.line ?? null, guests: g.guests }) };
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");
@@ -1110,7 +1219,7 @@ export function createPlans(d: Deps) {
 		vm_contain: "contain a VM", vm_release: "release a VM", vm_start: "start a VM", vm_clean_shutdown: "shut down a VM", vm_clean_reboot: "reboot a VM",
 		snapshot_create: "snapshot a VM", snapshot_delete: "delete a snapshot", patch_vm: "patch a VM", vm_build: "build a VM", vm_build_iso: "build a VM from an ISO", host_firmware: "flash the host firmware",
 		host_maintenance: "maintain the host (all guests go down)", host_guests_up: "start the guests after maintenance",
-		restore_test: "prove a VM's backup restores", restore_cleanup: "remove a restore-test copy",
+		restore_test: "prove a VM's backup restores", restore_cleanup: "remove a restore-test copy", host_bios: "try a BIOS cooling setting (the host reboots)",
 		sandbox_create: "create a sandbox", sandbox_reset: "reset a sandbox", sandbox_destroy: "destroy a sandbox", sandbox_exec: "run a command in a sandbox",
 		vm_setup: "set up a VM", vm_exec: "run a command in a VM", vm_delegate: "open a window on a VM",
 	};
@@ -1318,10 +1427,22 @@ export function createPlans(d: Deps) {
 	function quietHold(p: Plan): boolean {
 		const why = quietReason(p.verb, p.resolved);
 		const t = now();
-		if (!why || quietOff || !inQuietHours(new Date(t))) return false;
+		if (!why || quietOff) return false;
+		// Roadmap 2.2 (Task 4): a host_bios plan also must be able to END before 21:30 in the worst case (latest start, bios.ts
+		// latestStart: the cycle, the watch and a back-out cycle); otherwise it is held to 09:00 like a quiet-hours plan (same
+		// fields, same 09:00 start through startHeld, same lapse push). QUIET_HOURS_OFF=1 (quietOff) switches this off too.
+		let until: Date | null = null, reason = why;
+		if (p.verb === "host_bios") {
+			const ls = biosStartCheck(p, t);
+			if (!ls.ok) {
+				until = ls.holdUntil ?? nextQuietEnd(new Date(t));
+				if (!inQuietHours(new Date(t))) reason = `latest start: two host cycles and the watch could end as late as ${String(ls.endsBy.getHours()).padStart(2, "0")}:${String(ls.endsBy.getMinutes()).padStart(2, "0")}, after ${QUIET_FROM}; starts at ${QUIET_TO}`;
+			}
+		} else if (inQuietHours(new Date(t))) until = nextQuietEnd(new Date(t));
+		if (!until) return false;
 		if (!(Date.parse(String(p.held_until ?? "")) > t)) {
-			p.held_until = nextQuietEnd(new Date(t)).toISOString(); p.hold_reason = why; p.held_at = new Date(t).toISOString(); save(p);
-			note(`plan ${p.id} approved and held: ${why}; the broker starts it itself at ${p.held_until.slice(0, 16)}Z unless the owner withdraws it: ${p.summary}`);
+			p.held_until = until.toISOString(); p.hold_reason = reason; p.held_at = new Date(t).toISOString(); save(p);
+			note(`plan ${p.id} approved and held: ${reason}; the broker starts it itself at ${p.held_until.slice(0, 16)}Z unless the owner withdraws it: ${p.summary}`);
 		}
 		return true;
 	}
@@ -1460,6 +1581,8 @@ export function createPlans(d: Deps) {
 				const c = guestsUpCheck(String(r.plan ?? ""), true);
 				if (!c.ok) why = c.why;
 				else if (c.st.job !== r.job || c.st.mode !== r.mode || JSON.stringify(c.guests) !== JSON.stringify(guests)) why = "the cycle's recorded guests changed since approval: propose it again";
+				// Roadmap 2.2: a BIOS experiment's newest cycle file must still be the one approved (a later back-out is another card).
+				else if ((c.tag ?? null) !== (typeof r.cycle_file === "string" ? r.cycle_file : null)) why = "the BIOS experiment's newest cycle changed since approval: propose it again";
 			}
 		} catch (x) { why = `could not check again: ${clip(x)}`; }
 		// The checks awaited XO: the owner may have withdrawn the approval meanwhile, or it lapsed (as executeFirmware).
@@ -1478,7 +1601,9 @@ export function createPlans(d: Deps) {
 		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
 		try { p.status = "executing"; save(p); }
 		catch (x) { inflight.delete(p.id); d.lockRelease(holder(p)); throw x; }
-		try { startJob(p, "host-maintenance.sh", maint ? [String(r.mode), p.id] : ["guests-up", String(r.plan), p.id]); }
+		// Roadmap 2.2: guests-up of a BIOS experiment's cycle names the cycle file (bios/<cycle plan>.<tag>.json) as a 4th argument.
+		const tag = !maint && typeof r.cycle_file === "string" && /^(experiment|backout-[1-9])$/.test(r.cycle_file) ? [r.cycle_file] : [];
+		try { startJob(p, "host-maintenance.sh", maint ? [String(r.mode), p.id] : ["guests-up", String(r.plan), p.id, ...tag]); }
 		catch (x) {
 			inflight.delete(p.id); d.lockRelease(holder(p));
 			p.status = "failed"; p.result = { error: clip(x) };
@@ -1488,6 +1613,69 @@ export function createPlans(d: Deps) {
 		}
 		// As executeFirmware: the job runs and holds the lock; an unsaved record keeps the plan in `inflight`.
 		try { save(p); } catch (x) { console.error(`${new Date().toISOString()} plans: maintenance job ${p.id} started but its plan could not be saved: ${clip(x)}`); return p; }
+		inflight.delete(p.id);
+		note(`plan ${p.id} executing under a maintenance lock: ${p.summary}`);
+		return p;
+	}
+
+	/** Roadmap 2.2 (Task 4): run an approved host_bios plan, shaped like executeHostCycle. Only an explicit passkey approval
+	 *  runs. One host cycle at a time (otherHostPlan); quiet hours AND the latest start (quietHold) hold it to 09:00. The ops
+	 *  lock is taken FIRST with kind "maintenance" naming the approved guests (the job changes it to "job" for the watch and
+	 *  back through settle's biosScan: Ruling B). Inside the lock biosGate runs again (the BIOS read live again), plus: the
+	 *  active value is still the approved `from`, the catalogue's rule unchanged, no guest running that is not on the card.
+	 *  Then the plan is re-read and its binding checked. Any refusal: lock released, denied, 409. Otherwise
+	 *  `bios-apply.sh <setting> <value> <plan id>` starts at once as a job; settle() calls it done only on exit 0 AND the
+	 *  whole last line `BIOS_OK <setting> <value>`. */
+	async function executeBios(p0: Plan, bound: string): Promise<Plan> {
+		let p = p0;
+		const r = p.resolved as any;
+		if (p.decision?.via !== "passkey" || approvedByPolicy(p)) {
+			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a BIOS experiment needs the owner's Touch ID" }; save(p);
+			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
+			throw new d.VerbError(409, `plan ${p.id}: a BIOS experiment needs the owner's Touch ID`);
+		}
+		const guests = planGuests(p);
+		const busy = otherHostPlan(p);
+		if (busy) throw hostBusyError(busy);
+		if (quietHold(p)) throw heldError(p);
+		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
+		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
+		let why: string | null = null;
+		try {
+			d.invalidate(); // the VM list fresh, not the 10 s cache
+			const g = await biosGate(String(r.setting ?? ""), String(r.value ?? ""), true, p.id);
+			if (!g.ok) why = g.why;
+			else if (g.active !== r.from) why = `the active value is now ${clip(g.active).slice(0, 40)}, not ${clip(r.from).slice(0, 40)} as approved: propose it again`;
+			else if (JSON.stringify(g.rule) !== JSON.stringify(r.rule)) why = "the catalogue's back-out rule changed since approval: propose it again";
+			else {
+				const extra = g.guests.filter((n) => !guests.includes(n));
+				if (extra.length) why = `running now but not on the approved list of guests: ${clip(extra.join(", "))}: propose it again`;
+			}
+		} catch (x) { why = `could not check again: ${clip(x)}`; }
+		let again: Plan;
+		try { again = load(p.id); } catch (x) { d.lockRelease(holder(p)); throw x; }
+		if (again.status !== "approved") { d.lockRelease(holder(p)); return again; }
+		p = again;
+		const nb = bindingRefusal(p, bound);
+		if (nb) refuseBinding(p, nb, true);
+		if (why) {
+			d.lockRelease(holder(p));
+			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
+			throw new d.VerbError(409, `host_bios refused at run time: ${why}`);
+		}
+		inflight.add(p.id);
+		try { p.status = "executing"; p.bios = { started: new Date().toISOString() }; save(p); }
+		catch (x) { inflight.delete(p.id); d.lockRelease(holder(p)); throw x; }
+		try { startJob(p, BIOS_SCRIPT, [String(r.setting), String(r.value), p.id]); }
+		catch (x) {
+			inflight.delete(p.id); d.lockRelease(holder(p));
+			p.status = "failed"; p.result = { error: clip(x) };
+			try { save(p); } catch {}
+			d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The BIOS job could not be started.${howApproved(p)}`).catch(() => {});
+			return p;
+		}
+		try { save(p); } catch (x) { console.error(`${new Date().toISOString()} plans: BIOS job ${p.id} started but its plan could not be saved: ${clip(x)}`); return p; }
 		inflight.delete(p.id);
 		note(`plan ${p.id} executing under a maintenance lock: ${p.summary}`);
 		return p;
@@ -1642,6 +1830,156 @@ export function createPlans(d: Deps) {
 		} catch (x) { console.error(`${new Date().toISOString()} plans: restore ledger for ${p.id} not written: ${clip(x)}`); }
 	}
 
+	// ---- Roadmap 2.2 (host_bios, Task 4): the job's lock kind, its ledger line, its resume, the status view ----
+	/** How much of a BIOS job's log is read at a time (its lines are short: a 30 min watch is about 60 READING lines). */
+	const BIOS_LOG_WINDOW = 1024 * 1024;
+	/** The lock kind last set for each running BIOS plan, as "<log>|<kind>" (a resumed run logs to a new file and starts
+	 *  under a fresh maintenance lock, so its kind is set again). In memory only: after a broker restart it is set once more. */
+	const biosKinds = new Map<string, string>();
+	/** Ruling B: change THIS plan's own lock record (holder broker-plan:<id>) to the kind its job's log asks for (bios.ts
+	 *  lockKindFromLog: job after the last complete "STEP watch-begin", maintenance after "STEP backout-begin"), once per log
+	 *  and kind; the job waits up to 60 s for the change and reads it from owner.json. The first back-out line seen is
+	 *  recorded (bios.backout_at). A failed change is tried again at the next poll and said once. Never throws. */
+	function biosScan(p: Plan) {
+		try {
+			const j = p.job;
+			if (!j || !existsSync(j.log)) return;
+			const kind = lockKindFromLog(readLogTail(j.log, BIOS_LOG_WINDOW).text, false);
+			if (!kind) return;
+			const key = `${j.log}|${kind}`;
+			if (biosKinds.get(p.id) === key) return;
+			if (kind === "maintenance" && !p.bios?.backout_at) { p.bios = { started: p.bios?.started ?? j.started, backout_at: new Date(now()).toISOString() }; save(p); }
+			const ok = d.bios?.lockSetKind ? d.bios.lockSetKind(holder(p), kind) : false;
+			if (ok) { biosKinds.set(p.id, key); note(`plan ${p.id}: the operation lock is now a ${kind} lock (${kind === "job" ? "the watch: the hardware monitor can act" : "the back-out's host cycle"})`); }
+			else noteOnce(`bioskind:${key}`, `plan ${p.id}: the operation lock could NOT be made a ${kind} lock (its record is not this plan's, or lockSetKind is not wired); tried again at every poll`);
+		} catch (e) { noteOnce(`biosscan:${p.id}`, `plan ${p.id}: the BIOS job's log could not be read for its lock kind: ${clip(e)}`); }
+	}
+	/** The logs of every run of a plan's job (the first, then each resume's), oldest first. */
+	const runLogs = (p: Plan) => [p.id, ...Array.from({ length: Math.max(0, p.resumes ?? 0) }, (_, i) => `${p.id}.r${i + 1}`)].map((b) => join(dir, `${b}.log`));
+	/** The ledger line for a host_bios plan that reached a final state: outcome from its final line (ok only when the plan is
+	 *  done), every READING of every run, this plan's clean cycle durations (s), whether its back-out began inside quiet
+	 *  hours, and the report (when the metrics store is wired). Never throws: a failed append is logged; the plan file stays. */
+	function biosRecord(p: Plan) {
+		try {
+			if (p.verb !== "host_bios" || !["done", "failed", "interrupted"].includes(p.status)) return;
+			const r = p.resolved as any;
+			const readings: LedgerReading[] = [];
+			let lastRun: LedgerReading[] = [];
+			for (const f of runLogs(p)) {
+				if (!existsSync(f)) continue;
+				const these = readingsFromLog(readLogTail(f, BIOS_LOG_WINDOW).text).map((x) => [x.at, x.ctrl, x.slot] as LedgerReading);
+				readings.push(...these);
+				if (these.length) lastRun = these;
+			}
+			const end = parseBiosEnd(p.job && existsSync(p.job.log) ? lastLogLine(p.job.log) : "", String(r.setting), String(r.value));
+			const outcome: BiosRun["outcome"] = p.status === "done" ? "ok" : end?.kind === "backed_out" ? "backed_out" : "failed";
+			const reason = p.status === "done" ? undefined : end?.kind === "backed_out" ? end.reason : end?.kind === "failed" ? end.step
+				: p.status === "interrupted" ? "interrupted" : "no final line of this plan";
+			const detail = end?.kind === "failed" ? scrubCut(end.reason, 300, "head", d.scrub) : undefined;
+			const started = p.bios?.started ?? p.job?.started ?? p.created;
+			const run: BiosRun & { detail?: string } = {
+				plan: p.id, setting: String(r.setting), from: typeof r.from === "string" ? r.from : null, to: String(r.value), started, ended: p.job?.finished ?? new Date().toISOString(),
+				outcome, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}),
+				quiet_hours_backout: typeof p.bios?.backout_at === "string" && inQuietHours(new Date(p.bios.backout_at)),
+				readings: readings.slice(-600), cycle_s: readCycleDurations(biosDir(d.stateDir), (n) => n.startsWith(`${p.id}.`)).map((ms) => Math.round(ms / 1000)),
+				report: null, watched_s: lastRun.length > 1 ? lastRun[lastRun.length - 1][0] - lastRun[0][0] : null,
+			};
+			let m: BiosMetrics | null = null;
+			try { m = d.bios?.metrics?.() ?? null; } catch { m = null; }
+			if (m) run.report = buildBiosReport({ started, outcome, readings: run.readings }, m);
+			appendBiosLedger(d.stateDir, run);
+		} catch (x) { console.error(`${new Date().toISOString()} plans: BIOS ledger for ${p.id} not written: ${clip(x)}`); }
+	}
+	/** Fixed push texts (no values, no names) for a BIOS job that died with no final line. */
+	const BIOS_EARLY_TEXT = "BIOS experiment interrupted before any change: nothing to undo";
+	const BIOS_STATE_BAD_TEXT = "BIOS experiment interrupted and its state file is unreadable: look at the host and the BIOS";
+	const BIOS_GIVEUP_TEXT = "BIOS experiment interrupted: could not resume; look at the host and the BIOS";
+	/** A host_bios job that died with no final line (the wrapper gone, or a TERM/HUP/INT exit with none: the Mac shut down).
+	 *  The job's own resume is the SAME command run again (bios-apply.sh reads bios/<plan>.state.json and goes on from its
+	 *  phase: the experiment's cycle, the watch from zero, the back-out; never the experiment again after a back-out began).
+	 *  Order: a live script of this plan (exact command line, ps-proven) → left as it is, the lock re-pointed at it; ps cannot
+	 *  answer → tried again; no state file → the job died at its gates before any change: interrupted, one normal push; an
+	 *  unreadable or invalid state file → interrupted, an emergency push; MAINT_RESUME_MAX resumes used → interrupted, an
+	 *  emergency push; otherwise "resuming" under a NEW maintenance lock naming the approved guests (the job re-reads the kind
+	 *  it needs and asks for it with its STEP lines). Never held by quiet hours (Ruling D: a back-out runs at any hour; the
+	 *  hold applies only to a plan's START). Returns as resumeOrInterrupt. */
+	function resumeBios(p: Plan): "interrupted" | "kept" {
+		const j = p.job!;
+		const interrupted = (error?: string): "interrupted" => { p.status = "interrupted"; j.finished = new Date().toISOString(); if (error) p.result = { error }; return "interrupted"; };
+		const live = scriptSearch(p, p.job?.pidStart);
+		if (live === "unknown") { noteOnce(`ps:${p.id}`, `plan ${p.id}: the job wrapper is gone and the process list could not be read; not resumed, tried again at the next poll`); return "kept"; }
+		if (live !== null) return keepForLiveScript(p, live, planGuests(p));
+		const rs = readBiosJobState(d.stateDir, p.id);
+		if (!rs.ok) {
+			if (rs.why === "missing") { brokerPush(p, 0, BIOS_PUSH_TITLE, BIOS_EARLY_TEXT); return interrupted("the job died before it changed anything (no state file): nothing to resume"); }
+			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_STATE_BAD_TEXT);
+			return interrupted(`the job's state file is ${rs.why}: not resumed; the host may run the trial value unwatched`);
+		}
+		if ((p.resumes ?? 0) >= MAINT_RESUME_MAX) {
+			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_GIVEUP_TEXT);
+			return interrupted(`the job died again after ${MAINT_RESUME_MAX} resumes (phase ${rs.st.phase}): not resumed again`);
+		}
+		const was = p.status;
+		p.status = "resuming";
+		d.lockRelease(holder(p));
+		const guests = planGuests(p);
+		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
+		if (!lock.ok) {
+			if (was !== "resuming") save(p);
+			noteOnce(`lock:${p.id}`, `plan ${p.id} resuming: waiting for the operation lock (${clip(lock.reason)}); tried again at every poll`);
+			return "kept";
+		}
+		notedOnce.delete(`lock:${p.id}`);
+		biosKinds.delete(p.id);
+		p.resumes = (p.resumes ?? 0) + 1;
+		if (p.stop) { p.stop = { at: p.stop.at, by: p.stop.by }; stopRequests.set(p.id, p.stop); }
+		try { save(p); } catch (x) { d.lockRelease(holder(p)); throw x; }
+		const r = p.resolved as any;
+		try { startJob(p, BIOS_SCRIPT, [String(r.setting), String(r.value), p.id], {}, p.resumes); }
+		catch (x) {
+			d.lockRelease(holder(p));
+			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_GIVEUP_TEXT);
+			return interrupted(`the resumed job could not be started: ${clip(x)}`);
+		}
+		resumeInflight.set(p.id, { job: p.job!, resumes: p.resumes, pushes: p.pushes });
+		try { save(p); resumeInflight.delete(p.id); }
+		catch (x) { console.error(`${new Date().toISOString()} plans: resumed job ${p.id} started but its plan could not be saved (kept in memory): ${clip(x)}`); }
+		note(`plan ${p.id} resuming (run ${p.resumes} of at most ${MAINT_RESUME_MAX}) in phase ${rs.st.phase}: ${p.summary}`);
+		d.logmd(`Plan resuming** \`${p.id}\`: ${p.summary}. The job died with no final line (the Mac restarted?); resumed in phase ${rs.st.phase} (run ${p.resumes} of at most ${MAINT_RESUME_MAX}) under the maintenance lock; job log \`~/.local/share/vmh000-xcpng/plans/${basename(p.job!.log)}\`.`).catch(() => {});
+		return "kept";
+	}
+	/** GET /v1/bios: the setting's active and pending values (read through d.bios.read at most once a minute for this view;
+	 *  the gates always read live), the catalogue, a running experiment (plan, status, the job's phase, its last 20
+	 *  readings), the last 10 experiments newest first (the hand-run seed once, the ledger), the cycle budget and today's
+	 *  latest start. Figures that cannot be read are null with the reason (read_error), never guessed. */
+	let biosReadCache: { at: number; active: string; pending: string } | null = null;
+	async function biosView() {
+		let catalogue: Record<string, { values: string[]; backout: BackoutRule }> | null = null, catalogue_error: string | undefined;
+		try { const c = (d.bios?.catalogue ?? loadBiosCatalogue)(); catalogue = Object.fromEntries(Object.entries(c.entries).map(([k, e]) => [k, { values: [...e.values], backout: { ...e.backout } }])); }
+		catch (x) { catalogue_error = clip(x); }
+		let active: string | null = null, pending: string | null = null, read_error: string | undefined;
+		if (!d.bios) read_error = "BIOS reads are not enabled in this broker";
+		else if (biosReadCache && now() - biosReadCache.at >= 0 && now() - biosReadCache.at < 60_000) ({ active, pending } = biosReadCache);
+		else {
+			try {
+				const rd = await d.bios.read();
+				if (typeof rd?.active === "string" && rd.active && typeof rd?.pending === "string" && rd.pending) { active = rd.active; pending = rd.pending; biosReadCache = { at: now(), active, pending }; }
+				else read_error = "cannot read the BIOS (no active or pending value)";
+			} catch (x) { read_error = `cannot read the BIOS: ${clip(x)}`; }
+		}
+		const run = all().find((x) => x.verb === "host_bios" && (x.status === "executing" || x.status === "resuming"));
+		let running: Record<string, unknown> | null = null;
+		if (run) {
+			const st = readBiosJobState(d.stateDir, run.id);
+			const tail = run.job && existsSync(run.job.log) ? readingsFromLog(readLogTail(run.job.log, BIOS_LOG_WINDOW).text).slice(-20).map((x) => [x.at, x.ctrl, x.slot]) : [];
+			running = { plan: run.id, status: run.status, setting: (run.resolved as any)?.setting ?? null, value: (run.resolved as any)?.value ?? null, phase: st.ok ? st.st.phase : null, readings_tail: tail };
+		}
+		const budget = biosBudgetMs(d.stateDir);
+		const watch = catalogue?.ThermalConfig?.backout.watch_min ?? 30;
+		return { active, pending, ...(read_error ? { read_error } : {}), catalogue, ...(catalogue_error ? { catalogue_error } : {}), running,
+			experiments: biosExperiments(d.stateDir).slice(-10).reverse(), budget_ms: budget, latest_start_today: biosLatestStartText(new Date(now()), budget, watch) };
+	}
+
 	async function execute(id: string): Promise<Plan> {
 		let p = load(id);
 		if (["executing", "resuming", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
@@ -1653,6 +1991,7 @@ export function createPlans(d: Deps) {
 		const bound = p.approved_digest as string;
 		if (p.verb === "host_firmware") return executeFirmware(p, bound);
 		if (p.verb === "host_maintenance" || p.verb === "host_guests_up") return executeHostCycle(p, bound);
+		if (p.verb === "host_bios") return executeBios(p, bound);
 		if (p.verb === "restore_test" || p.verb === "restore_cleanup") return executeRestore(p, bound);
 		// W0.6: snapshot_delete is the owner's alone. No policy, window or autopilot path creates an approved one, but a plan
 		// file says how it was approved, so anything but an explicit passkey approval is refused here as well (as host_firmware).
@@ -2002,7 +2341,9 @@ export function createPlans(d: Deps) {
 				// Roadmap 2.7: the restore copy's uuid (and, while the job runs, its real name into the lock: Ruling E).
 				if (p.verb === "restore_test") await restoreScan(p, /^\d+$/.test(code) || !alive);
 				// Task 7: a Stop that found no script to signal (pressed in the job's first instant) is tried again while it runs.
-				if (alive && !/^\d+$/.test(code) && p.verb === "host_maintenance" && p.stop && p.stop.pid === undefined) { if (sendStop(p)) save(p); }
+				if (alive && !/^\d+$/.test(code) && (p.verb === "host_maintenance" || p.verb === "host_bios") && p.stop && p.stop.pid === undefined) { if (sendStop(p)) save(p); }
+				// Roadmap 2.2: a running BIOS job's lock kind follows its STEP lines (Ruling B), at every poll until it has ended.
+				if (p.verb === "host_bios" && !/^\d+$/.test(code)) biosScan(p);
 				// R8: a firmware or maintenance job's PUSH lines (pushSpec), while it runs and once more at its end (the whole
 				// rest, the last line too).
 				if (pushSpec(p.verb)) {
@@ -2018,7 +2359,9 @@ export function createPlans(d: Deps) {
 				// SIGTERM 143: a clean Mac shutdown) writes no final state line and stays resumable, even when its wrapper lived
 				// long enough to write the exit code. It is settled through resumeOrInterrupt like a dead wrapper, not as failed.
 				let external = false;
-				if (RESUME_VERBS.has(p.verb) && ["129", "130", "143"].includes(code)) {
+				// Roadmap 2.2: a BIOS job ended by a signal with no final line of its own is resumed (the same command again).
+				if (p.verb === "host_bios" && ["129", "130", "143"].includes(code)) external = !BIOS_FINAL_RE.test(existsSync(j.log) ? lastLogLine(j.log) : "");
+				else if (RESUME_VERBS.has(p.verb) && ["129", "130", "143"].includes(code)) {
 					const rs = readCycleState(d.stateDir, p.id);
 					external = rs.ok && !rs.st.ended;
 				}
@@ -2042,6 +2385,8 @@ export function createPlans(d: Deps) {
 						? typeof rf?.key === "string" && typeof rf?.to === "string" && tail === `FIRMWARE_OK ${rf.key} ${rf.to}`
 						: p.verb === "host_maintenance" ? (rf?.mode === "reboot" || rf?.mode === "poweroff") && tail === `MAINT_OK ${rf.mode}`
 						: p.verb === "host_guests_up" ? tail === "MAINT_OK guests-up"
+						// Roadmap 2.2: only the WHOLE line "BIOS_OK <this plan's setting> <its value>"; a back-out or a failure is failed.
+						: p.verb === "host_bios" ? typeof rf?.setting === "string" && typeof rf?.value === "string" && tail === `BIOS_OK ${rf.setting} ${rf.value}`
 						// Roadmap 2.7: only the WHOLE line "RESTORE_OK <this plan's source> <the copy uuid STEP imported gave>";
 						// RESTORE_DRYRUN never settles done. restore_cleanup: "RESTORE_CLEANED <this plan's copy uuid>".
 						: p.verb === "restore_test" ? typeof rf?.vm === "string" && typeof p.copy?.uuid === "string" && tail === `RESTORE_OK ${rf.vm} ${p.copy.uuid}`
@@ -2057,7 +2402,7 @@ export function createPlans(d: Deps) {
 					else { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 				}
 				else continue;
-				d.lockRelease(holder(p)); d.invalidate(); save(p); flushPushes(p); record(p); restoreRecord(p);
+				d.lockRelease(holder(p)); d.invalidate(); save(p); flushPushes(p); record(p); restoreRecord(p); biosRecord(p);
 				const stopped = p.stop ? ` Stop requested by ${p.stop.by} at ${p.stop.at}.` : "";
 				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${basename(j.log)}\`.${stopped}${howApproved(p)}`);
 			} catch (e) { queuedPushes.delete(p0.id); errors.push(e); }
@@ -2104,7 +2449,7 @@ export function createPlans(d: Deps) {
 	}
 	// ---- Task 7 (roadmap 2.1): resume after a Mac restart, the owner's Stop, the auto-proposed "start guests" card ----
 	/** Verbs whose dead job may be resumed from the cycle's state file (host_guests_up never is: one tap again is the owner's). */
-	const RESUME_VERBS = new Set(["host_maintenance", "host_firmware"]);
+	const RESUME_VERBS = new Set(["host_maintenance", "host_firmware", "host_bios"]);
 	/** Stops asked for in this process, by plan id: merged into a copy of the plan that settle() read before the Stop was
 	 *  saved, so a save of that older copy can never drop it. */
 	const stopRequests = new Map<string, NonNullable<Plan["stop"]>>();
@@ -2169,9 +2514,12 @@ export function createPlans(d: Deps) {
 			const pid = Number(m[1]);
 			if (pid === process.pid || pid === p.job?.pid) continue;
 			const t = m[3].trim().split(/\s+/);
-			if (t.length !== 4 || basename(t[0]) !== "zsh") continue;
+			// Roadmap 2.2: `zsh <…>/bios-apply.sh <setting> <value> <plan id>` has five tokens.
+			if (t.length !== (p.verb === "host_bios" ? 5 : 4) || basename(t[0]) !== "zsh") continue;
 			const ok = p.verb === "host_maintenance"
 				? basename(t[1]) === "host-maintenance.sh" && ["reboot", "poweroff", "resume"].includes(t[2]) && t[3] === p.id
+				: p.verb === "host_bios"
+				? basename(t[1]) === BIOS_SCRIPT && t[2] === String(rv?.setting) && t[3] === String(rv?.value) && t[4] === p.id
 				: basename(t[1]) === "firmware-apply.sh" && t[2] === String(rv?.key) && t[3] === String(rv?.sha256);
 			if (!ok) continue;
 			if (!Number.isNaN(nb) && !(lstartMs(m[2]) >= nb)) continue;
@@ -2208,6 +2556,7 @@ export function createPlans(d: Deps) {
 		if (d.lockSetPid(holder(p), pid)) return true;
 		const a = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
 		if (!a.ok) return false;
+		biosKinds.delete(p.id); // a BIOS job's lock taken anew is a maintenance lock: its kind is set again from the log
 		if (d.lockSetPid(holder(p), pid)) return true;
 		d.lockRelease(holder(p));
 		return false;
@@ -2218,7 +2567,7 @@ export function createPlans(d: Deps) {
 	 *  proven to be this plan's script (liveScript: the run line's pid with its start time, or an exact-token process match
 	 *  started after the wrapper), never a wrapper; the plan is saved when the Stop was sent. */
 	function keepForLiveScript(p: Plan, pid: number, guests: string[]): "kept" {
-		if (p.verb === "host_maintenance" && p.stop && p.stop.pid === undefined && sendStop(p, pid)) save(p);
+		if ((p.verb === "host_maintenance" || p.verb === "host_bios") && p.stop && p.stop.pid === undefined && sendStop(p, pid)) save(p);
 		if (holdLockFor(p, pid, guests)) noteOnce(`live-ok:${p.id}:${pid}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${pid}); not resumed, left as it is; the lock now names the script`);
 		else noteOnce(`live-unprotected:${p.id}:${pid}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${pid}); not resumed; the operation lock could NOT be moved to it: the cycle runs unprotected (tried again at every poll)`);
 		return "kept";
@@ -2244,6 +2593,7 @@ export function createPlans(d: Deps) {
 	 *  (status and finish time set; the caller releases the lock, saves and logs) or "kept" (saved here when changed).
 	 *  Synchronous from the lock to the save, so no other settle can act in between. */
 	function resumeOrInterrupt(p: Plan): "interrupted" | "kept" {
+		if (p.verb === "host_bios") return resumeBios(p);
 		const j = p.job!;
 		const interrupted = (error?: string): "interrupted" => { p.status = "interrupted"; j.finished = new Date().toISOString(); if (error) p.result = { error }; return "interrupted"; };
 		const rs = readCycleState(d.stateDir, p.id);
@@ -2333,6 +2683,9 @@ export function createPlans(d: Deps) {
 		// earlier than the current wrapper (parsed as UTC) and whose pid is alive with that start time. Never the wrapper,
 		// never an earlier run's pid (dead, or reused by another process). Until that line appears, nothing is sent and
 		// settle() tries again at the next poll.
+		// Roadmap 2.2: a resumed BIOS job has no run line of its own: its script is the process with exactly its command line
+		// started after the current wrapper (scriptSearch: ps-proven, the plan id among the tokens).
+		if ((p.resumes ?? 0) > 0 && p.verb === "host_bios") { const s = scriptSearch(p, j?.pidStart); return typeof s === "number" ? s : null; }
 		if ((p.resumes ?? 0) > 0) {
 			const rs = readCycleState(d.stateDir, p.id);
 			const run = rs.ok ? rs.st.run : null;
@@ -2344,10 +2697,11 @@ export function createPlans(d: Deps) {
 			if (r.status === 0) {
 				for (const line of String(r.stdout ?? "").split("\n")) {
 					const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-					if (m && Number(m[2]) === j.pid && Number(m[1]) !== j.pid && m[3].includes("host-maintenance.sh")) return Number(m[1]);
+					if (m && Number(m[2]) === j.pid && Number(m[1]) !== j.pid && m[3].includes(p.verb === "host_bios" ? BIOS_SCRIPT : "host-maintenance.sh")) return Number(m[1]);
 				}
 			}
 		}
+		if (p.verb === "host_bios") return null; // no run line of its own (its cycle files' run lines are the same pid, read above)
 		const rs = readCycleState(d.stateDir, p.id);
 		if (rs.ok && rs.st.run && pidProven(rs.st.run.pid, rs.st.run.start)) return rs.st.run.pid;
 		return null;
@@ -2389,7 +2743,9 @@ export function createPlans(d: Deps) {
 	 *  call never signals again (stop.pid is set). Returns the plan's view. */
 	function stop(id: string, by: unknown): ReturnType<typeof view> {
 		const p = load(id);
-		if (p.verb !== "host_maintenance") throw new d.VerbError(409, `plan ${id} is ${clip(p.verb)}: only a host_maintenance cycle can be stopped`);
+		// Roadmap 2.2 (Ruling C): a BIOS experiment too: in the watch the job backs out at once, in a cycle it acts as
+		// host-maintenance.sh does, in the back-out it refuses (the job decides; the broker only delivers SIGUSR1).
+		if (p.verb !== "host_maintenance" && p.verb !== "host_bios") throw new d.VerbError(409, `plan ${id} is ${clip(p.verb)}: only a host_maintenance cycle or a host_bios experiment can be stopped`);
 		if (p.status !== "executing" && p.status !== "resuming") throw new d.VerbError(409, `plan ${id} is ${p.status}: only a running cycle can be stopped`);
 		if (!p.stop) {
 			const who = (typeof by === "string" ? by : "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60).trim() || "owner";
@@ -2416,7 +2772,8 @@ export function createPlans(d: Deps) {
 	const GUESTS_UP_EVERY_MS = 86400_000, GUESTS_UP_MAX = 7;
 	async function proposeHeldGuests(): Promise<void> {
 		let cycles: Plan[];
-		try { cycles = all().filter((x) => x.verb === "host_maintenance" && ["done", "failed", "interrupted"].includes(x.status)); } catch { return; }
+		// Roadmap 2.2 (controller's ruling): a BIOS experiment's cycle too (its newest cycle file in STATE_DIR/bios/).
+		try { cycles = all().filter((x) => (x.verb === "host_maintenance" || x.verb === "host_bios") && ["done", "failed", "interrupted"].includes(x.status)); } catch { return; }
 		for (const c of cycles) {
 			try {
 				const base = `console-guests-up-${c.id}`;
@@ -2434,7 +2791,12 @@ export function createPlans(d: Deps) {
 					n = (m?.[1] ? Number(m[1]) : 1) + 1;
 					if (n > GUESTS_UP_MAX) continue;
 				}
-				const rs = readCycleState(d.stateDir, c.id);
+				let rs: ReturnType<typeof readCycleState>;
+				if (c.verb === "host_bios") {
+					const tag = biosCycleTag(d.stateDir, c.id);
+					if (!tag) continue; // the job never began a cycle: no guest went down
+					rs = readCycleStateAt(biosDir(d.stateDir), `${c.id}.${tag}.json`, c.id, "bios");
+				} else rs = readCycleState(d.stateDir, c.id);
 				if (!rs.ok) continue;
 				const st = rs.st;
 				if (st.job !== "maintenance" || guestsUpEligible(st, c.status) !== null) continue;
@@ -2506,7 +2868,9 @@ export function createPlans(d: Deps) {
 	const quietView = (p: Plan): { held?: string; starts?: string } => {
 		if (p.status === "approved" && typeof p.held_until === "string") return { held: `held until ${QUIET_TO} (quiet hours)` };
 		if (p.status === "pending" && quietReason(p.verb, p.resolved)) {
-			return { starts: !quietOff && inQuietHours(new Date(now())) ? `at ${QUIET_TO} if approved now (quiet hours ${QUIET_FROM}-${QUIET_TO})` : `at once if approved now (quiet hours ${QUIET_FROM}-${QUIET_TO} would hold it)` };
+			// Roadmap 2.2: a host_bios card also says when the latest start would hold it.
+			const later = p.verb === "host_bios" ? !biosStartCheck(p, now()).ok : inQuietHours(new Date(now()));
+			return { starts: !quietOff && later ? `at ${QUIET_TO} if approved now (quiet hours ${QUIET_FROM}-${QUIET_TO}${p.verb === "host_bios" ? ", or too late to end before them" : ""})` : `at once if approved now (quiet hours ${QUIET_FROM}-${QUIET_TO} would hold it)` };
 		}
 		return {};
 	};
@@ -2516,6 +2880,8 @@ export function createPlans(d: Deps) {
 	poll().catch(pollLogged);
 	if (d.pollMs !== 0) setInterval(() => { poll().catch(pollLogged); }, d.pollMs ?? 5000).unref();
 	return { create, createInternal, createRotation, approveOptions, approve, deny, execute, stop, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
+		// Roadmap 2.2: GET /v1/bios (biosView).
+		bios: biosView,
 		// Roadmap 2.7: every restore_test and restore_cleanup plan (views), for the rotation and GET /v1/restores.
 		restorePlans: () => all().filter((p) => p.verb === "restore_test" || p.verb === "restore_cleanup").map(view),
 		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50),

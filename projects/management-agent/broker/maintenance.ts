@@ -98,17 +98,26 @@ type ReadResult = { ok: true; st: CycleState } | { ok: false; why: "missing" | "
  *  swapped in between is not caught; the file's own owner and mode checks still apply. */
 export function readCycleState(stateDir: string, planId: string): ReadResult {
 	if (!PLAN_RE.test(planId)) return { ok: false, why: "invalid", detail: "bad plan id" };
+	return readCycleStateAt(join(stateDir, "maintenance"), `${planId}.json`, planId, "maintenance");
+}
+/** Roadmap 2.2 (host_bios, Task 4): the same reader for a cycle state file elsewhere: a host_bios job keeps one cycle file
+ *  per host cycle in STATE_DIR/bios/ (`<plan>.experiment.json`, `<plan>.backout-<n>.json`, written by the same
+ *  lib/cycle-state.py, job maintenance, mode reboot). `folder` gets the same checks as the maintenance folder (a real
+ *  directory of this user, mode 700; `label` names it in a refusal); `name` must be a plain file name (no path). */
+export function readCycleStateAt(folder: string, name: string, planId: string, label: string): ReadResult {
+	if (!PLAN_RE.test(planId)) return { ok: false, why: "invalid", detail: "bad plan id" };
+	if (!/^p-[a-z0-9]{10,40}(\.[a-z0-9-]{1,20})?\.json$/.test(name)) return { ok: false, why: "invalid", detail: "bad file name" };
 	try {
-		const d = lstatSync(join(stateDir, "maintenance"));
-		if (d.isSymbolicLink() || !d.isDirectory()) return { ok: false, why: "unreadable", detail: "the maintenance folder is not a real directory" };
+		const d = lstatSync(folder);
+		if (d.isSymbolicLink() || !d.isDirectory()) return { ok: false, why: "unreadable", detail: `the ${label} folder is not a real directory` };
 		const uid = typeof process.getuid === "function" ? process.getuid() : -1;
-		if (d.uid !== uid) return { ok: false, why: "unreadable", detail: "the maintenance folder is not owned by this user" };
-		if ((d.mode & 0o077) !== 0) return { ok: false, why: "unreadable", detail: `maintenance folder mode ${(d.mode & 0o777).toString(8)} (expected 700)` };
+		if (d.uid !== uid) return { ok: false, why: "unreadable", detail: `the ${label} folder is not owned by this user` };
+		if ((d.mode & 0o077) !== 0) return { ok: false, why: "unreadable", detail: `${label} folder mode ${(d.mode & 0o777).toString(8)} (expected 700)` };
 	} catch (e: any) {
 		return e?.code === "ENOENT" ? { ok: false, why: "missing" } : { ok: false, why: "unreadable", detail: flat(e?.code ?? e, 60) };
 	}
 	let fd: number;
-	try { fd = openSync(cycleStatePath(stateDir, planId), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK); } catch (e: any) {
+	try { fd = openSync(join(folder, name), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK); } catch (e: any) {
 		return e?.code === "ENOENT" ? { ok: false, why: "missing" } : { ok: false, why: "unreadable", detail: flat(e?.code ?? e, 60) };
 	}
 	let text: string;
@@ -343,7 +352,8 @@ function guestsUpWarning(st: CycleState): string {
 }
 
 /** The host_guests_up plan card: starts the recorded guests of one held cycle; touches nothing else. */
-export function guestsUpSummary(cyclePlanId: string, st: CycleState): string {
-	const what = st.job === "firmware" ? `firmware update${st.key ? ` ${flat(st.key, 60)}` : ""}` : `host maintenance (${st.mode === "poweroff" ? "power off" : "reboot"})`;
+export function guestsUpSummary(cyclePlanId: string, st: CycleState, label?: string): string {
+	// Task 4 (host_bios): a BIOS experiment's cycle is a maintenance-shaped file; the caller names it ("BIOS experiment …").
+	const what = label ? flat(label, 80) : st.job === "firmware" ? `firmware update${st.key ? ` ${flat(st.key, 60)}` : ""}` : `host maintenance (${st.mode === "poweroff" ? "power off" : "reboot"})`;
 	return `START GUESTS after ${what}, plan ${flat(cyclePlanId, 50)} (last step: ${flat(st.last ?? "none", 20)}): every recorded guest that is not running is started (the XO VM first, then the agent gateway, then the others), then their addresses and Azure Arc are checked and the autopilot is put back as it was before the cycle. Nothing is shut down and the host is not touched; no host-health check is run.${guestsUpWarning(st)} Approval starts it at once. Guests: ${names(st.guests.map((g) => g.name))}`;
 }

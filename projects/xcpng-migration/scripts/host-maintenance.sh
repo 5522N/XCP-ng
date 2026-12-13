@@ -5,7 +5,7 @@
 #
 # Usage: host-maintenance.sh <reboot|poweroff> <plan id>
 #        host-maintenance.sh resume <plan id>                      (the broker, after the job died: see "Resume" below)
-#        host-maintenance.sh guests-up <cycle plan id> <plan id>   (the owner's 'start guests' plan: see "guests-up")
+#        host-maintenance.sh guests-up <cycle plan id> <plan id> [<bios cycle>]   (the owner's 'start guests' plan: see "guests-up")
 #   Run by the broker as the job of an approved host_maintenance plan (owner's Touch ID only). The broker holds the
 #   operation lock with kind "maintenance" for the job's whole life (the hardware monitor then refuses to act and does
 #   not count the host's silence) and releases it when this script exits: this script never takes a lock itself.
@@ -113,6 +113,10 @@
 #   autopilot switched on when the recorded prior state was on. Pushes "maintenance done: all guests up" or PUSH!
 #   "maintenance FAILED: <code>". Last line MAINT_OK guests-up / MAINT_FAILED guests-up <code>: … . No Stop handling
 #   (the broker refuses a Stop of this verb); a TERM exits 143 with no final state line.
+#   <bios cycle> (roadmap 2.2, host_bios): "experiment" or "backout-<1-9>": the cycle is a BIOS experiment's, whose state
+#   file is ~/.local/share/vmh000-xcpng/bios/<cycle plan id>.<bios cycle>.json (written by bios-apply.sh through the same
+#   lib/cycle-state.py, job maintenance, mode reboot) instead of maintenance/<cycle plan id>.json; everything else is the
+#   same. The broker passes it only for a host_bios cycle plan (the newest cycle file, named on the approved card).
 #
 # Final-line codes: args lock site xo guests-state prepare autopilot guest-halt running-vm stopped reboot dom0-timeout
 #   not-off health addresses arc state resumed host-off aborted (resumed: a resume that backed out or could not reach
@@ -180,6 +184,7 @@ reached_down=0          # 1 = the guests_down step was written (a CHANGES.md row
 rem_next=0 rem_sent=0   # the next reminder slot (epoch) and the reminders sent or skipped so far
 kind=first              # first (reboot | poweroff) | resume | guests-up
 cycle_id=""             # guests-up: the cycle plan whose state file is read and appended to
+cycle_tag=""            # guests-up of a BIOS experiment's cycle: experiment | backout-<n> (its file is in bios/, not maintenance/)
 resumed=0               # 1 = this run resumes a cycle (the autopilot gate of resume_ap_gate applies)
 rec_epoch=""            # resume: the recorded line's time (seconds since 1970 UTC), for the autopilot gate
 in_exit=0               # on_exit has begun (a TERM in its back-out still prints a last line)
@@ -725,7 +730,9 @@ maint_resume_inflight() {
 maint_guests_up() {
   local f=$HOME/.local/share/vmh000-xcpng/maintenance/$cycle_id.json pk o b
   local -a w
-  [[ -e $f || -L $f ]] || maint_finish failed state "no state file for the cycle $cycle_id: nothing to start"
+  # Roadmap 2.2: a BIOS experiment's cycle file (the 4th argument was checked against its fixed shape at the start)
+  [[ -n $cycle_tag ]] && f=$HOME/.local/share/vmh000-xcpng/bios/$cycle_id.$cycle_tag.json
+  [[ -e $f || -L $f ]] || maint_finish failed state "no state file for the cycle $cycle_id${cycle_tag:+ ($cycle_tag)}: nothing to start"
   pk=$(state_peek $f); w=(${=pk})
   [[ $w[1] == ok && ${#w} == 5 ]] || maint_finish failed state "the cycle's state file cannot be read (cut or damaged): nothing was started"
   [[ $w[4] == done ]] && maint_finish failed state "the cycle already ended done (its guests are up): nothing to start"
@@ -757,8 +764,12 @@ case ${1-} in
     # mode stays "resume" until the state file names the cycle's own mode (reboot or poweroff)
     kind=resume mode=resume plan_id=$2 ;;
   guests-up)
-    (( $# == 3 )) && [[ $2 =~ $PLAN_RE && $3 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh guests-up <cycle plan id> <plan id>"
+    (( $# == 3 || $# == 4 )) && [[ $2 =~ $PLAN_RE && $3 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh guests-up <cycle plan id> <plan id> [experiment|backout-<1-9>]"
     [[ $2 != $3 ]] || refuse args "the cycle plan id and this plan's id must differ"
+    if (( $# == 4 )); then
+      [[ $4 =~ '^(experiment|backout-[1-9])$' ]] || refuse args "the BIOS cycle must be experiment or backout-<1-9>"
+      cycle_tag=$4
+    fi
     kind=guests-up mode=guests-up cycle_id=$2 plan_id=$3 ;;
   *) refuse args "unknown mode (want reboot, poweroff, resume or guests-up)" ;;
 esac
@@ -779,7 +790,7 @@ if (( DRY )) && [[ $kind == resume ]]; then
   exit 0
 fi
 if (( DRY )) && [[ $kind == guests-up ]]; then
-  say "DRY start guests of cycle $cycle_id for plan $plan_id: nothing below is done, nothing is read"
+  say "DRY start guests of cycle $cycle_id${cycle_tag:+ (BIOS experiment, its $cycle_tag cycle)} for plan $plan_id: nothing below is done, nothing is read"
   say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
   say "DRY would read the cycle's state file (refused if unreadable or done) and ask dom0 for its boot id (refused if it does not answer)"
   say "DRY would start the recorded guests (XO first if halted, then the agent gateway, then the rest; a running one is not started again), wait for their addresses (${T_ADDR} s) and check Azure Arc (${T_ARC} s); no host-health"

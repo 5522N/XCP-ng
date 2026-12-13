@@ -267,7 +267,8 @@ chmod +x $B/* $X/scripts/*.sh
 run_scn() {
   local name=$1 mode=$2; shift 2
   local -a jargs=($mode $PLAN); local lp=$PLAN
-  [[ $mode == guests-up ]] && { jargs=(guests-up $PLAN $GPLAN); lp=$GPLAN; }
+  # BIOSTAG=<experiment|backout-n> (roadmap 2.2): guests-up of a BIOS experiment's cycle (the 4th argument)
+  [[ $mode == guests-up ]] && { jargs=(guests-up $PLAN $GPLAN ${BIOSTAG-}); lp=$GPLAN; }
   [[ -n ${LOCKPLAN-} ]] && lp=$LOCKPLAN
   command rm -rf -- $S $H/.local/share/vmh000-xcpng/maintenance; mkdir -p $S/pw
   print -r -- "$GA guest-a
@@ -822,6 +823,15 @@ PRESTATE=$(fx g4 poweroff on guests_down host_off host_back held_unhealthy:guest
 # ---------------- G3 a cycle that never reached guests_down: nothing to start ----------------
 PRESTATE=$(fx g3 reboot on failed:guests_held=0) run_scn g3 guests-up
 [[ $rc == 0 && $last == "MAINT_OK guests-up" ]] && none_started && ok "G3 never went down: no vm-start, MAINT_OK guests-up" || bad "G3: rc $rc last '$last'"
+
+# ---------------- G5 (roadmap 2.2) guests-up of a BIOS experiment's cycle: its file in bios/, named by the 4th argument ----------------
+SF0=$SF; SF=$H/.local/share/vmh000-xcpng/bios/$PLAN.backout-1.json
+command rm -rf -- $H/.local/share/vmh000-xcpng/bios
+PRESTATE=$(fx g5 reboot on guests_down host_rebooting host_back failed:guests_held=1) BIOSTAG=backout-1 run_scn g5 guests-up all-halted rebooted ap=off
+[[ $rc == 0 && $last == "MAINT_OK guests-up" && $steps == "recorded,guests_down,host_rebooting,host_back,failed,guests_up,checks_ok,done" && ! -e $SF0 ]] &&
+  ok "G5 a BIOS cycle (bios/<plan>.backout-1.json): MAINT_OK guests-up, the steps appended to that file, no maintenance/ file" || bad "G5: rc $rc last '$last' steps $steps"
+SF=$SF0
+command rm -rf -- $H/.local/share/vmh000-xcpng/bios
 
 # ---------------- the broker's reader accepts what the job wrote ----------------
 # maintenance.ts readCycleState (Task 5) on the state files of M1, M2, M5, M8, M12b and M12, and Task 3's resumed R1,

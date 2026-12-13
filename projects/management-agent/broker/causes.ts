@@ -21,7 +21,8 @@ export type CauseChange = { at: number; snap: Snapshot };
 const NO_VM_VERBS = new Set(["vm_build", "vm_build_iso", "sandbox_create"]);
 // Verbs that act on the whole host: every VM may be down because of them. Exported for the backfill (availability.ts),
 // which can match a plan marker ("<verb> <status>", no VM named) to an outage only through a host-wide verb.
-export const HOST_VERBS = new Set(["host_maintenance", "host_firmware", "host_guests_up"]);
+// Roadmap 2.2: host_bios (its experiment and back-out reboot the host: a guest outage during one is planned).
+export const HOST_VERBS = new Set(["host_maintenance", "host_firmware", "host_guests_up", "host_bios"]);
 
 /** One line, at most 120 characters, control characters replaced (guest-influenced words never reach here, but plan
  *  and lock text is free text). */

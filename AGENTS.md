@@ -84,7 +84,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   origin), record SHA-256, size and `signature_checked`. The broker's check (`GET /v1/firmware`, daily) only reports.
   Never run `firmware-apply.sh` live by hand: only `FWAPPLY_DRYRUN=1` (exactly 1) runs it outside the broker, and a live
   run refuses unless the ops lock is the broker plan's maintenance lock held by its own parent process.
-- **Host cycles** (`host_maintenance`, `host_firmware`, `host_guests_up`): one at a time (a second, `host_guests_up`
+- **Host cycles** (`host_maintenance`, `host_firmware`, `host_guests_up`, `host_bios`): one at a time (a second, `host_guests_up`
   included, gets 423 while another runs or is resuming). A job that ends with guests held down (the host did not come
   back, or failed host-health after a power-off) leaves the autopilot OFF and its last line says so; the owner's 'start
   guests' plan switches it back on. The broker offers that card while the cycle's guests stay held (at most 7 cards, 24 h
@@ -93,7 +93,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   the lock only once an answering `ps` proves it: its pid with the recorded start time, or (no usable run line) the
   plan's exact script command line; a `ps` that cannot answer means "try again at the next poll".
   **Quiet hours** (owner's rule, `broker/quiet-hours.ts`): no START of a plan that restarts the physical host between 21:30 and
-  09:00 local (`host_maintenance`, and `host_firmware` unless it is the iLO's `ilo-uri` update). Approved then, it is held (still
+  09:00 local (`host_maintenance`, `host_bios`, and `host_firmware` unless it is the iLO's `ilo-uri` update). Approved then, it is held (still
   approved, no lock, `held_until`) and the broker starts it at 09:00 with every check again (one push if it then lapses or
   is refused). A held plan queues only another covered plan (423 "queued"); `host_guests_up` and the iLO update still run at
   night. A running or resuming cycle is never stopped, and VMs, containment and the hardware monitor's A1/A1b/A2 emergencies
@@ -130,6 +130,7 @@ that defines them.
 | `broker/maintenance.ts`, the `host_maintenance` / `host_guests_up` code and the Stop in `broker/plans.ts` | the broker self-test (it runs `maintenance-selftest.ts`: the gates, resume, Stop and the "start guests" card, with stub scripts) |
 | `broker/availability*.ts`, `broker/causes.ts` (VM outage history, availability, Arc gap ledger) | the broker self-test |
 | `broker/restores*.ts`, `broker/vmtags.ts`, the `restore_test` / `restore_cleanup` code in `broker/plans.ts` (restore proof, roadmap 2.7) | the broker self-test (it runs `restores-selftest.ts`: gates, slot, rotation, ledger, both verbs with stub jobs) |
+| `broker/bios.ts`, the `host_bios` code in `broker/plans.ts` (its gate, latest-start hold, lock kind, resume, Stop, ledger, start-guests card, `GET /v1/bios`), `bios-catalogue.json` (roadmap 2.2) | the broker self-test (it runs `bios-selftest.ts`: catalogue, rule, budget, latest start, the job's lines, state file, ledger, report and card; and `bios-plans-selftest.ts`: the verb end to end with stub jobs) |
 | `scripts/availability-ctl.sh` | `zsh -n` plus a stub run with `AVAILABILITY_STATE_DIR` set to a scratch folder (`mark` writes one request line there; `status` only with `BROKER_URL` pointing at a stub server and `BROKER_TOKEN` set, never against the live broker) |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
@@ -177,6 +178,45 @@ The broker proves that each long-lived VM's newest XO backup restores and boots,
 - `RESTORE_OFF=1` (exactly) in the broker's environment stops the rotation and makes both verbs refuse ("restores off");
   `GET /v1/restores` still serves the ledger. A source name must start with a letter or digit, with single spaces only between
   characters, at most 63 characters (so its copy's name fits the lock's name rule).
+
+## BIOS cooling experiments (roadmap 2.2)
+
+One owner Touch ID tries a BIOS value and undoes it by itself when the host runs hot (design
+`docs/superpowers/specs/2026-12-13-host-bios-design.md`, rulings A-H):
+
+- `host_bios { setting, value }` (owner's Touch ID only, card 24 h): only a setting and value of
+  `projects/xcpng-migration/bios-catalogue.json` (reviewed commits; the back-out rule is pinned there per setting). It runs
+  `scripts/bios-apply.sh <setting> <value> <plan id>` as the plan's job.
+- Gates, the SAME at proposal and again inside the plan's lock (`plans.ts biosGate`): the BIOS reader wired, no other host cycle
+  running or resuming, no restore test, no XO backup running (unreadable counts as running), host_maintenance's gate (lock and
+  patch run, A1/A2, host reachable, no paused or suspended VM, the XO VM identified), then ACTIVE and PENDING read LIVE from the
+  iLO with the read-only monitor account (Ruling E): unreadable, pending different from active, or the value already active
+  refuses. In the lock the active value must still be the card's `from`, the catalogue's rule unchanged, and no guest running
+  that is not on the card.
+- The card says the current and new value, the back-out rule in words, that a back-out is a second host reboot WITHOUT
+  asking at any hour (owner's Ruling D), the latest start today, and the last run of the same value ("Last time …", from
+  the ledger; the two hand runs of 2026-12-10 are a fixed seed, `bios.ts HAND_RUNS`, figures that were never recorded are
+  said so, never invented).
+- Quiet hours cover its START only. Latest start: the job must be able to END before 21:30 in the worst case (two host
+  cycles and the watch, `bios.ts latestStart`; the cycle budget is the p90 of clean reboot cycles in `maintenance/` plus the
+  ledger's measured `cycle_s`); approved later, it is held to 09:00 like a quiet-hours plan (same lapse push). A back-out
+  inside a running job is the job's and is never held.
+- Lock (Ruling B): the job starts under a maintenance lock; when its log shows `STEP watch-begin` the broker changes THIS
+  plan's own lock record to kind job in place (`broker.ts lockSetKind`), and back to maintenance on `STEP backout-begin`,
+  derived from the whole log at each poll (never from an offset). The job waits 60 s for each change.
+- Settle: done only on exit 0 and the whole last line `BIOS_OK <setting> <value>`; `BIOS_BACKED_OUT …` and `BIOS_FAILED …`
+  are failed. A job ended by a signal with no final line (exit 129/130/143) or a dead wrapper is resumed with the same
+  command under a new maintenance lock (at most 3 times; the job's state file `bios/<plan>.state.json` says where it goes
+  on); no state file = it died at its gates, nothing changed (interrupted, one push); an unreadable one = interrupted with an
+  emergency push. The owner's Stop is SIGUSR1 as for host_maintenance (the job backs out in the watch, refuses in the back-out).
+- Each finished run is one line of `~/.local/share/vmh000-xcpng/bios/experiments.jsonl` (outcome ok, backed_out or failed, the
+  job's READING lines, this plan's clean cycle durations, whether a back-out began in quiet hours, and the report: watch vs
+  the same-length window before the start vs the same clock window over the last 7 days; the verdict is fixed words built
+  in code). `GET /v1/bios` serves active and pending, the catalogue, a running experiment, the last 10 runs, the budget and
+  today's latest start.
+- A bios cycle that ended with its guests held down gets the same "start guests" card as a maintenance cycle; it names the
+  newest cycle file (`bios/<plan>.experiment.json` or `.backout-<n>.json`), which `host-maintenance.sh guests-up` takes as
+  its 4th argument.
 
 ## VMs from installer ISOs
 

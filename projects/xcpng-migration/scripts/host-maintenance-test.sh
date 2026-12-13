@@ -53,7 +53,7 @@ print -r -- "$out" | grep -q '^PUSH' && bad "dry run poweroff: a PUSH line was p
 [[ -z $(find $t/home -type f 2>/dev/null) ]] && ok "dry run poweroff: no file written under HOME" || bad "dry run poweroff: files under HOME"
 
 # resume and guests-up dry runs (Task 3): their own last line, nothing read or written, no PUSH
-for dm in "resume p-drytest00001" "guests-up p-drytest00001 p-drytest00002"; do
+for dm in "resume p-drytest00001" "guests-up p-drytest00001 p-drytest00002" "guests-up p-drytest00001 p-drytest00002 backout-1"; do
   w=(${=dm})
   out=$(env -u HOSTMAINT_DRYRUN HOSTMAINT_DRYRUN=1 HOME=$t/home zsh $S $w 2>&1); rc=$?
   lines=("${(@f)out}")
@@ -91,6 +91,11 @@ argcase "guests-up with no lock" "MAINT_FAILED guests-up lock: " guests-up p-dry
 argcase "guests-up with the same id twice" "MAINT_FAILED guests-up args: " guests-up p-drytest00001 p-drytest00001
 argcase "resume with a malformed plan id" "MAINT_FAILED resume args: " resume nope
 argcase "guests-up with one plan id" "MAINT_FAILED guests-up args: " guests-up p-drytest00001
+# Roadmap 2.2: the optional 4th argument names a BIOS experiment's cycle file; only its fixed shapes are accepted.
+argcase "guests-up with a BIOS cycle and no lock" "MAINT_FAILED guests-up lock: " guests-up p-drytest00001 p-drytest00002 experiment
+argcase "guests-up with a malformed BIOS cycle" "MAINT_FAILED guests-up args: " guests-up p-drytest00001 p-drytest00002 backout-0
+argcase "guests-up with a BIOS cycle that is a path" "MAINT_FAILED guests-up args: " guests-up p-drytest00001 p-drytest00002 ../x
+argcase "guests-up with five arguments" "MAINT_FAILED guests-up args: " guests-up p-drytest00001 p-drytest00002 experiment extra
 
 # ---- a live run refuses unless the broker started it for THIS plan ----
 # A copy of the scripts with the fixture site.conf (the firmware stub test's, RFC 5737), so a run that passes the lock
