@@ -1,0 +1,24 @@
+{
+  "_about": "Cases for the host_bios back-out rule (broker/bios.ts evalBackout; scripts/bios-apply.sh runs a zsh version over the same file). Times are epoch seconds, temperatures numbers or null. expect: {trip:false} or {trip:true, reason: ctrl|slot|blind}. A reading is valid only when finite and 5-125 C; consecutive counts readings of ONE source that carry a valid value (a null between them neither resets nor counts); blind: no valid reading from either source for blind_min minutes, measured from the last valid reading or, if none, from startedAt.",
+  "rule": { "watch_min": 30, "ctrl_c": 70, "slot_c": 67, "consecutive": 2, "blind_min": 5 },
+  "cases": [
+    { "name": "no readings, 1 min in: not blind yet", "startedAt": 1000, "now": 1060, "readings": [], "expect": { "trip": false } },
+    { "name": "no readings, 4 min 59 s in: not blind yet", "startedAt": 1000, "now": 1299, "readings": [], "expect": { "trip": false } },
+    { "name": "no readings, exactly 5 min in: blind", "startedAt": 1000, "now": 1300, "readings": [], "expect": { "trip": true, "reason": "blind" } },
+    { "name": "one hot controller reading does not trip", "startedAt": 1000, "now": 1100, "readings": [ { "at": 1090, "ctrl": 72, "slot": 60 } ], "expect": { "trip": false } },
+    { "name": "two consecutive controller readings at the limit trip", "startedAt": 1000, "now": 1200, "readings": [ { "at": 1100, "ctrl": 70, "slot": 60 }, { "at": 1160, "ctrl": 70, "slot": 60 } ], "expect": { "trip": true, "reason": "ctrl" } },
+    { "name": "hot, cool, hot: not consecutive", "startedAt": 1000, "now": 1300, "readings": [ { "at": 1100, "ctrl": 71, "slot": 60 }, { "at": 1160, "ctrl": 69, "slot": 60 }, { "at": 1220, "ctrl": 71, "slot": 60 } ], "expect": { "trip": false } },
+    { "name": "slot sensor alone trips", "startedAt": 1000, "now": 1200, "readings": [ { "at": 1100, "ctrl": 50, "slot": 67 }, { "at": 1160, "ctrl": 50, "slot": 68 } ], "expect": { "trip": true, "reason": "slot" } },
+    { "name": "controller hot, null, hot: the null neither resets nor counts, so it trips", "startedAt": 1000, "now": 1300, "readings": [ { "at": 1100, "ctrl": 71, "slot": null }, { "at": 1160, "ctrl": null, "slot": 60 }, { "at": 1220, "ctrl": 72, "slot": null } ], "expect": { "trip": true, "reason": "ctrl" } },
+    { "name": "hot, null, cool: no trip", "startedAt": 1000, "now": 1300, "readings": [ { "at": 1100, "ctrl": 71, "slot": 60 }, { "at": 1160, "ctrl": null, "slot": 60 }, { "at": 1220, "ctrl": 60, "slot": 60 } ], "expect": { "trip": false } },
+    { "name": "controller hot once and slot hot once: the sources do not add up", "startedAt": 1000, "now": 1200, "readings": [ { "at": 1100, "ctrl": 71, "slot": 60 }, { "at": 1160, "ctrl": 60, "slot": 68 } ], "expect": { "trip": false } },
+    { "name": "255 and 0 are not readings (fall to blind after 5 min)", "startedAt": 1000, "now": 1300, "readings": [ { "at": 1100, "ctrl": 255, "slot": 0 }, { "at": 1160, "ctrl": 255, "slot": 0 } ], "expect": { "trip": true, "reason": "blind" } },
+    { "name": "255 twice does not trip ctrl (still inside the blind window)", "startedAt": 1000, "now": 1200, "readings": [ { "at": 1100, "ctrl": 255, "slot": null }, { "at": 1160, "ctrl": 255, "slot": null } ], "expect": { "trip": false } },
+    { "name": "130 C is out of range", "startedAt": 1000, "now": 1200, "readings": [ { "at": 1100, "ctrl": 130, "slot": null }, { "at": 1160, "ctrl": 130, "slot": null } ], "expect": { "trip": false } },
+    { "name": "4 C is out of range, 5 C is valid and keeps the watch sighted", "startedAt": 1000, "now": 1450, "readings": [ { "at": 1100, "ctrl": 4, "slot": null }, { "at": 1200, "ctrl": 5, "slot": null } ], "expect": { "trip": false } },
+    { "name": "blind is measured from the last valid reading of either source", "startedAt": 1000, "now": 1490, "readings": [ { "at": 1190, "ctrl": 50, "slot": null }, { "at": 1250, "ctrl": null, "slot": 50 } ], "expect": { "trip": false } },
+    { "name": "blind exactly 5 min after the last valid reading", "startedAt": 1000, "now": 1550, "readings": [ { "at": 1190, "ctrl": 50, "slot": null }, { "at": 1250, "ctrl": null, "slot": 50 } ], "expect": { "trip": true, "reason": "blind" } },
+    { "name": "one source still reading keeps the watch sighted", "startedAt": 1000, "now": 1600, "readings": [ { "at": 1300, "ctrl": null, "slot": 60 }, { "at": 1400, "ctrl": null, "slot": 60 }, { "at": 1500, "ctrl": null, "slot": 60 } ], "expect": { "trip": false } },
+    { "name": "a trip beats blindness", "startedAt": 1000, "now": 2000, "readings": [ { "at": 1100, "ctrl": 75, "slot": null }, { "at": 1160, "ctrl": 75, "slot": null } ], "expect": { "trip": true, "reason": "ctrl" } }
+  ]
+}

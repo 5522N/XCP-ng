@@ -37,6 +37,7 @@ import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
 import { restoresSelftest } from "./restores-selftest.ts";
+import { biosSelftest } from "./bios-selftest.ts";
 import { isRestoreCopy, lockVmNameOk } from "./vmtags.ts";
 import { loadIsoCatalogue } from "./isocatalogue.ts";
 import { loadFirmwareCatalogue } from "./firmwarecatalogue.ts";
@@ -359,7 +360,7 @@ const PATCH_LOCK = join(STATE_DIR, "patch.lock");
 // busy check reads it (lockTargets). It is part of the record only: the takeover rule compares the raw text as before.
 // kind (phase 12): "maintenance" when the holder started with with-ops-lock.sh --maintenance (hardware monitor: A1 refuses
 // and A2 waits while the owner works on the host by hand). Absent = an ordinary job lock. Part of the record only.
-type LockInfo = { holder: string; op: string; pid: number; since: string; vms?: string[]; kind?: "maintenance" };
+type LockInfo = { holder: string; op: string; pid: number; since: string; vms?: string[]; kind?: "maintenance" | "job" };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
 
 type LockJudgement = { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean; raw?: string | null; ino?: number };
@@ -501,6 +502,22 @@ export function lockAddVms(holder: string, vms: string[], dir = LOCK_DIR): boole
 		const before = statSync(dir);
 		const have = Array.isArray(info.vms) ? info.vms.filter((v) => typeof v === "string") : [];
 		writeOwner(dir, { ...info, vms: [...new Set([...have, ...add])] });
+		utimesSync(dir, before.atime, before.mtime);
+		return true;
+	} catch { return false; }
+}
+/** Roadmap 2.2 (host_bios, Ruling B): change this holder's OWN lock record from maintenance to job and back, in place, so a
+ *  watch can let the hardware monitor act (a job lock) without the lock ever being released and re-taken (a gap another job
+ *  could fill). Same contract as lockAddVms: only the current holder; the record is rewritten whole (writeOwner) and the
+ *  directory's mtime put back (the 6 h rule reads it). "job" is written as an explicit kind "job" (every reader treats
+ *  anything but "maintenance" as a job lock). True when the record was this holder's and was rewritten. */
+export function lockSetKind(holder: string, kind: "maintenance" | "job", dir = LOCK_DIR): boolean {
+	try {
+		if (kind !== "maintenance" && kind !== "job") return false;
+		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
+		if (info.holder !== holder) return false;
+		const before = statSync(dir);
+		writeOwner(dir, { ...info, kind });
 		utimesSync(dir, before.atime, before.mtime);
 		return true;
 	} catch { return false; }
@@ -3048,6 +3065,26 @@ async function selftest(): Promise<number> {
 		lockRelease("broker-plan:p-rstselftest01", rd);
 	}
 	{
+		// Roadmap 2.2 (Ruling B): a host_bios job's lock changes kind IN PLACE (maintenance for the cycles, job for the watch):
+		// only the holder may, the kind is written, the other fields and the mtime stay, nothing else can change it.
+		const kd = join(dir, "lock-kind");
+		lockAcquire("broker-plan:p-biosselftest01", "bios", kd, pl, () => "", undefined, { kind: "maintenance", vms: ["guest-a"] });
+		const k0 = statSync(kd).mtimeMs, before = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
+		const refused = lockSetKind("someone-else", "job", kd);
+		const afterRefused = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
+		const toJob = lockSetKind("broker-plan:p-biosselftest01", "job", kd);
+		const recJob = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
+		const toMaint = lockSetKind("broker-plan:p-biosselftest01", "maintenance", kd);
+		const recMaint = JSON.parse(readFileSync(join(kd, "owner.json"), "utf8"));
+		check("lock (2.2): lockSetKind refuses another holder and a bad kind, changes the holder's kind both ways in place, keeps holder, pid, since, vms and the mtime",
+			!refused && JSON.stringify(afterRefused) === JSON.stringify(before) && !lockSetKind("broker-plan:p-biosselftest01", "bogus" as any, kd) && toJob && recJob.kind === "job" && toMaint && recMaint.kind === "maintenance"
+			&& recJob.holder === before.holder && recJob.pid === before.pid && recJob.since === before.since && JSON.stringify(recJob.vms) === JSON.stringify(before.vms) && Math.abs(statSync(kd).mtimeMs - k0) < 1,
+			`${refused} ${toJob} ${toMaint} ${JSON.stringify(recJob)}`);
+		check("lock (2.2): lockSetKind on a missing lock is false, and a job-kind lock is not the hardware monitor's maintenance lock",
+			!lockSetKind("x", "job", join(dir, "lock-kind-none")) && (lockSetKind("broker-plan:p-biosselftest01", "job", kd), hardwareLock(kd, pl, () => "")?.kind !== "maintenance"));
+		lockRelease("broker-plan:p-biosselftest01", kd);
+	}
+	{
 		// hardwareLock (phase 12): the hardware monitor's view. A maintenance lock lasts while its holder lives, whatever its age.
 		const hd = join(dir, "hw.lock");
 		mkdirSync(hd);
@@ -3871,6 +3908,8 @@ async function selftest(): Promise<number> {
 		await maintenanceSelftest(check);
 		// Roadmap 2.7: the restore proof (restores-selftest.ts: gates, slot, rotation, ledger, the two verbs with stub jobs).
 		await restoresSelftest(check);
+		// Roadmap 2.2: host_bios (bios-selftest.ts: catalogue, back-out rule, cycle budget, latest start; the lock kind is checked above).
+		await biosSelftest(check);
 		// Task 7: the owner's Stop (console and CLI through the agent; never MCP) is a POST route of its own.
 		check("route: the broker's POST route table matches /v1/plans/p-…/stop",
 			POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abcdefghij12/stop")) && !POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abc/stop")));

@@ -1,0 +1,17 @@
+{
+  "_about": "BIOS settings the agent may change with host_bios (roadmap 2.2). Reviewed commits only; no site values. Read by broker/bios.ts, and again by scripts/bios-apply.sh at run time.",
+  "entries": {
+    "ThermalConfig": {
+      "setting": "ThermalConfig",
+      "values": ["OptimalCooling", "IncreasedCooling", "MaxCooling"],
+      "backout": {
+        "watch_min": 30,
+        "ctrl_c": 70,
+        "slot_c": 67,
+        "consecutive": 2,
+        "blind_min": 5
+      },
+      "_why": "ctrl_c 70: the H240 as ssacli reports it (hw.ctrl); 80 C is its own limit. slot_c 67: the iLO PCI slot sensor (hw.ctrl.slot, 27-PCI 4). On 2026-12-10 under OptimalCooling the slot sensor read 64 C at 12:29 (the quiet baseline of that experiment) and 67 C at 12:31, when the controller reached 70 C and the experiment was backed out by hand; under IncreasedCooling it reads about 46 C. 67 would therefore have tripped by 12:31 (two readings at or over it) and does not fire on 64 C, the level that run started from. Margin over that start is only 3 C: it is a deliberately tight, reviewable pin, never read from the iLO at run time (design ruling H)."
+    }
+  }
+}
