@@ -31,7 +31,9 @@
 #   RESTORE_FAILED cleanup <reason>             exit 1 (the reason says what became of the copy and of any disk)
 # RESTORE_DRYRUN=1: the reads only (identity, power state, VIFs), the planned xe steps as "STEP plan …", last line
 #   "RESTORE_DRYRUN cleanup <copy-uuid> …" (exit 0; never RESTORE_CLEANED), no record, nothing changed.
-# TERM/HUP/INT: acted on at the next checkpoint: "STEP stopped …", exit 143, no final line, nothing destroyed.
+# TERM/HUP/INT: acted on at the next checkpoint: "STEP stopped …" with the copy's TRUE state, exit 143, no final line,
+#   nothing destroyed. A copy this run unpaused is paused again first (on a failure too), so a stop never undoes a
+#   containment. During the shutdown wait, a VIF count above the one seen before (or unreadable) pauses the copy at once.
 # Records (live): one LOG.md entry; a CHANGES.md row when the copy was removed, or when disks were left.
 set -u
 umask 077
@@ -47,7 +49,7 @@ UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 PLAN_RE='^p-[a-z0-9]{10,40}$'
 copy=${1-} src=${2-} stamp=${3-} plan_id=${4-}
 DRY=0; [[ ${RESTORE_DRYRUN-} == 1 ]] && DRY=1
-final_done=0 stop_req=0 copy_gone=0
+final_done=0 stop_req=0 copy_gone=0 unpaused=0 vif0=0
 copy_safe=${${copy//[^0-9a-f-]/?}[1,36]}
 
 step() { local s=$1; shift; local m="$*"; print -r -- "STEP $s ${m//[[:cntrl:]]/ }"; }
@@ -65,21 +67,8 @@ lib_ok=0
 # The live guard, as restore-test.sh: the ops lock is exactly broker-plan:<plan-id> and its pid is this script's parent
 # (re-read for up to 5 s: the broker's lockSetPid runs just after the spawn). A hand run is refused before any read.
 if (( ! DRY )); then
-  lock_ok=0 lock_why="no ops lock record"
-  t_lock=$SECONDS
-  while (( SECONDS - t_lock < 5 )); do
-    lock_why=$(/usr/bin/python3 -I -c 'import json,sys
-try:
-    r = json.load(open(sys.argv[1]))
-except Exception:
-    print("no readable ops lock record"); sys.exit()
-pid = r.get("pid")
-if str(r.get("holder", "")) != "broker-plan:" + sys.argv[3]: print("the ops lock is not held by this plan")
-elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
-else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID "$plan_id" 2>/dev/null)
-    [[ $lock_why == ok ]] && { lock_ok=1; break; }
-    sleep 0.5
-  done
+  # The shared rule: ops_lock_mine in lib/host-cycle.zsh (holder, kind, parent pid; re-read for up to 5 s).
+  lock_ok=0; lock_why=$(ops_lock_mine "$plan_id" $PPID) && lock_ok=1
   (( lock_ok )) || refuse "${lock_why:-ops lock unreadable}: a live cleanup runs only as the broker's job of an approved restore_cleanup plan (use RESTORE_DRYRUN=1 for a dry run); nothing was changed"
 fi
 source $here/site.sh >/dev/null 2>&1 || refuse "site.conf could not be read (scripts/site.sh); nothing was run"
@@ -107,11 +96,34 @@ changes_row() {   # changes_row <what> <undo>
     step warn "could not append to CHANGES.md"
 }
 
-# fail <reason>: the failing ending. Nothing is destroyed here; the reason names what became of the copy and its disks.
+# repause: a copy THIS run unpaused (it was paused, e.g. by the guard's containment) and that still runs is paused again
+# (restore-dom0.sh pause: tag and prefix checked; xe vm-pause, not a hard action), so a stop or a failure never undoes a
+# containment (review Important 1). Prints the copy's power state afterwards (empty when unknown).
+repause() {
+  local st=$(copy_power)
+  if (( unpaused )) && [[ $st == running ]]; then
+    rd $T_CALL pause $copy >/dev/null
+    st=$(copy_power)
+  fi
+  print -r -- "$st"
+}
+# state_note <state>: the true state word for the ending's text
+state_note() {
+  case $1 in
+    halted)  print -r -- "halted" ;;
+    paused)  (( unpaused )) && print -r -- "paused (this run had unpaused it and paused it again)" || print -r -- "paused" ;;
+    running) (( unpaused )) && print -r -- "RUNNING (this run unpaused it and could not pause it again; zero VIFs)" || print -r -- "running" ;;
+    *)       print -r -- "${1:-in an unknown state}" ;;
+  esac
+}
+
+# fail <reason>: the failing ending. Nothing is destroyed here; a copy this run unpaused is paused again; the reason ends
+# with the copy's true state.
 fail() {
   (( stop_req )) && term_exit
-  local r=${1//[[:cntrl:]]/ }
+  local r=${1//[[:cntrl:]]/ } st
   exec 1>&${job_out:-1} 2>&1
+  if (( unpaused && ! copy_gone )); then st=$(repause); r+="; copy now $(state_note $st)"; fi
   records failed "${r[1,300]}"
   final_done=1
   print -r -- "RESTORE_FAILED cleanup ${r[1,400]}"
@@ -120,7 +132,14 @@ fail() {
 term_exit() {
   final_done=1
   exec 1>&${job_out:-1} 2>&1
-  step stopped "terminated: copy ${copy_safe} kept as it was; nothing destroyed by this run$( (( copy_gone )) && print ' (the VM itself was already uninstalled)')"
+  local st
+  if (( copy_gone )); then
+    step stopped "terminated: the copy VM ${copy_safe} was already uninstalled; its disks are as the last lines say"
+  else
+    # The TRUE state (review Important 1): a copy this run unpaused is paused again first.
+    st=$(repause)
+    step stopped "terminated: copy ${copy_safe} kept, $(state_note $st); nothing destroyed by this run"
+  fi
   exit 143
 }
 chk_stop() { (( stop_req )) && term_exit; return 0; }
@@ -137,12 +156,22 @@ TRAPHUP()  { stop_req=1; return 0; }
 TRAPINT()  { stop_req=1; return 0; }
 
 # shutdown_wait: a clean shutdown request, then halted within T_SHUTDOWN (never forced). Status 0 = halted.
+#   An ERROR answer to the request fails at once with its own reason (review minor 2). No answer (the call reached its
+#   limit while xe waited) goes on to the polls. Every poll also counts the VIFs (review minor 1): a count above the one
+#   seen before the shutdown (vif0; 0 for a copy this run unpaused), or an unreadable one, pauses the copy at once and fails.
 shutdown_wait() {
-  local t0=$SECONDS st
-  rd $(( T_SHUTDOWN + 30 )) shutdown $copy >/dev/null
+  local t0=$SECONDS o st v
+  o=$(rd $(( T_SHUTDOWN + 30 )) shutdown $copy)
+  [[ -n $(print -r -- "$o" | sed -n 's/^ERROR //p') ]] && fail "the clean shutdown request was refused: $(errline "$o"); nothing destroyed"
   while :; do
-    st=$(copy_power)
+    o=$(rd $T_CALL state $copy)
+    st=$(kv "$o" POWER) v=$(kv "$o" VIFS)
     [[ $st == halted ]] && return 0
+    if [[ $st == running ]] && ! { [[ $v =~ '^[0-9]+$' ]] && (( v <= vif0 )); }; then
+      chk_stop
+      rd $T_CALL pause $copy >/dev/null
+      fail "${v:-an unknown number of} VIF(s) on the copy during its shutdown (before: $vif0): paused at once; copy now $(copy_power), nothing destroyed"
+    fi
     (( SECONDS - t0 >= T_SHUTDOWN )) && return 1
     sleep $T_POLL
     chk_stop
@@ -175,12 +204,14 @@ if [[ $st == paused ]]; then
   step halt "unpausing the paused copy (zero VIFs) so it can be shut down cleanly"
   o=$(rd $T_CALL unpause $copy $src $stamp)
   [[ -n $(print -r -- "$o" | grep -x UNPAUSED) ]] || fail "the paused copy was not unpaused: $(errline "$o"); left $(copy_power || true), nothing destroyed"
+  unpaused=1 vif0=0
   chk_stop
   st=running
 fi
 if [[ $st == running ]]; then
+  (( unpaused )) || { [[ $vifs =~ '^[0-9]+$' ]] && vif0=$vifs; }
   step halt "clean shutdown of the copy (limit ${T_SHUTDOWN} s; never forced)"
-  shutdown_wait || fail "the copy did not halt within ${T_SHUTDOWN} s of a clean shutdown; left $(copy_power), nothing destroyed (never forced)"
+  shutdown_wait || fail "the copy did not halt within ${T_SHUTDOWN} s of a clean shutdown; nothing destroyed (never forced)$( (( unpaused )) || print -r -- "; left $(copy_power)")"
   step halt "halted"
 fi
 chk_stop

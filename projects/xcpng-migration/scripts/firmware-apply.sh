@@ -311,24 +311,8 @@ refuse() { final_done=1; local d=${2//[[:cntrl:]]/ }; print -r -- "FIRMWARE_FAIL
 # record may still carry the broker's own pid for a moment: it is read again for up to 5 s. A hand run, from any session,
 # is refused here before anything is read, downloaded or changed; a dry run (FWAPPLY_DRYRUN=1) needs no lock.
 if (( ! DRY )); then
-  lock_ok=0 lock_why="no ops lock record"
-  t_lock=$SECONDS
-  while (( SECONDS - t_lock < 5 )); do
-    lock_why=$(/usr/bin/python3 -I -c 'import json,sys
-try:
-    r = json.load(open(sys.argv[1]))
-except Exception:
-    print("no readable ops lock record"); sys.exit()
-pid = r.get("pid")
-holder = str(r.get("holder", ""))
-if not holder.startswith("broker-plan:"): print("the ops lock is not held by a broker plan")
-elif sys.argv[3] and holder != "broker-plan:" + sys.argv[3]: print("the ops lock is held by another plan than FWAPPLY_PLAN_ID")
-elif r.get("kind") != "maintenance": print("the ops lock is not a maintenance lock")
-elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
-else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID "$PLAN_ID" 2>/dev/null)
-    [[ $lock_why == ok ]] && { lock_ok=1; break; }
-    sleep 0.5
-  done
+  # The shared rule: ops_lock_mine in lib/host-cycle.zsh (holder, kind, parent pid; re-read for up to 5 s).
+  lock_ok=0; lock_why=$(ops_lock_mine "$PLAN_ID" $PPID maintenance) && lock_ok=1
   (( lock_ok )) || refuse lock "${lock_why:-ops lock unreadable}: a live firmware update runs only as the broker's job of an owner-approved host_firmware plan (use FWAPPLY_DRYRUN=1 for a dry run); nothing was changed"
 fi
 source $here/site.sh >/dev/null 2>&1 || fail args "site.conf could not be read (scripts/site.sh)"

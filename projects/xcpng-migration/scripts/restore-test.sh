@@ -221,21 +221,8 @@ why=$(valid_args "$src_name" "$src_uuid" "$plan_id") || refuse args "$why; nothi
 # just after the spawn, so the record is read again for up to 5 s). The lock's kind is not checked: a restore touches
 # VMs only, so its lock is a plain one naming the VMs. A hand run is refused here before anything is read.
 if (( ! DRY )); then
-  lock_ok=0 lock_why="no ops lock record"
-  t_lock=$SECONDS
-  while (( SECONDS - t_lock < 5 )); do
-    lock_why=$(/usr/bin/python3 -I -c 'import json,sys
-try:
-    r = json.load(open(sys.argv[1]))
-except Exception:
-    print("no readable ops lock record"); sys.exit()
-pid = r.get("pid")
-if str(r.get("holder", "")) != "broker-plan:" + sys.argv[3]: print("the ops lock is not held by this plan")
-elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
-else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID "$plan_id" 2>/dev/null)
-    [[ $lock_why == ok ]] && { lock_ok=1; break; }
-    sleep 0.5
-  done
+  # The shared rule: ops_lock_mine in lib/host-cycle.zsh (holder, kind, parent pid; re-read for up to 5 s).
+  lock_ok=0; lock_why=$(ops_lock_mine "$plan_id" $PPID) && lock_ok=1
   (( lock_ok )) || refuse lock "${lock_why:-ops lock unreadable}: a live restore test runs only as the broker's job of an approved restore_test plan (use RESTORE_DRYRUN=1 for a dry run); nothing was changed"
 fi
 source $here/site.sh >/dev/null 2>&1 || refuse args "site.conf could not be read (scripts/site.sh); nothing was run"

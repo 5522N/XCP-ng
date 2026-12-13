@@ -170,6 +170,7 @@ inv C6
 new_host contained
 run_live $COPY $SRC $STAMP
 [[ $rc == 0 && $last == "RESTORE_CLEANED $COPY" ]] && ! copy_exists && ok "C7: contained-tagged copy -> removed" || bad "C7: rc $rc last '$last'"
+inv "C7 halted"
 new_host contained paused
 run_live $COPY $SRC $STAMP
 [[ $rc == 0 && $last == "RESTORE_CLEANED $COPY" ]] && ! copy_exists && ok "C7: contained and paused (no VIF) -> removed" || bad "C7 paused: rc $rc last '$last'"
@@ -211,6 +212,7 @@ done
 new_host suspended
 run_live $COPY $SRC $STAMP
 [[ $rc == 1 && $last == "RESTORE_FAILED cleanup "*suspended* && -z $(writes) ]] && ok "C11: suspended copy -> refused, nothing written" || bad "C11: rc $rc last '$last'"
+inv C11
 
 # C12 the live guard
 new_host
@@ -227,6 +229,46 @@ out=$(env $ENVS zsh -c 'L=~/.local/share/vmh000-xcpng/ops.lock; mkdir -p $L; pri
 new_host paused term-at-unpause
 run_live $COPY $SRC $STAMP
 [[ $rc == 143 ]] && ! print -r -- "$out" | grep -qE '^RESTORE_' && copy_exists && ! has vm-uninstall && ok "C13: TERM -> exit 143, no final line, copy kept" || bad "C13: rc $rc last '$last'"
+# review Important 1: the copy was unpaused by this run, so the stop pauses it again, and the message says so truly
+[[ $(copy_power) == paused ]] && has "xe vm-pause uuid=$COPY" && print -r -- "$out" | grep -q '^STEP stopped .*paused' && ok "C13: unpaused copy paused again on the stop; STEP stopped says paused" || bad "C13: power $(copy_power); $(print -r -- "$out" | grep '^STEP stopped')"
+inv C13
+# C13b TERM during the shutdown wait of a copy this run unpaused: paused again, true state reported
+new_host paused term-at-shutdown
+run_live $COPY $SRC $STAMP
+[[ $rc == 143 && $(copy_power) == paused ]] && ! print -r -- "$out" | grep -qE '^RESTORE_' && print -r -- "$out" | grep -q '^STEP stopped .*paused' && ! has vm-uninstall &&
+  ok "C13b: TERM in the shutdown wait after an unpause -> paused again, exit 143, says paused" || bad "C13b: rc $rc power $(copy_power) $(print -r -- "$out" | grep '^STEP stopped')"
+inv C13b
+# C13c TERM during the shutdown wait of a copy that was running already: left running, and the message says running
+new_host running term-at-shutdown
+run_live $COPY $SRC $STAMP
+[[ $rc == 143 && $(copy_power) == running ]] && ! has "xe vm-pause" && print -r -- "$out" | grep -q '^STEP stopped .*running' &&
+  ok "C13c: TERM in the shutdown wait of a running copy -> left running (not paused by this run), says running" || bad "C13c: rc $rc power $(copy_power) $(print -r -- "$out" | grep '^STEP stopped')"
+inv C13c
+
+# C15 (minor 1) a VIF appears during the shutdown wait: paused at once, failed, kept paused
+new_host paused vif-at-shutdown
+run_live $COPY $SRC $STAMP
+[[ $rc == 1 && $last == "RESTORE_FAILED cleanup "*VIF*paused* && $(copy_power) == paused ]] && has "xe vm-pause uuid=$COPY" && ! has vm-uninstall &&
+  ok "C15: VIF during the shutdown wait -> paused at once, RESTORE_FAILED, kept" || bad "C15: rc $rc last '$last' power $(copy_power)"
+inv C15
+# C16 (minor 2) the shutdown request refused: fails at once with the real reason (no 300 s wait)
+new_host running shutdown-fail
+run_live $COPY $SRC $STAMP
+[[ $rc == 1 && $last == "RESTORE_FAILED cleanup "*"xe vm-shutdown"* && $last != *"did not halt"* ]] && ! has vm-uninstall &&
+  ok "C16: refused shutdown request -> RESTORE_FAILED with the request's own reason" || bad "C16: rc $rc last '$last'"
+inv C16
+# C17 (gap) a VIF appears between the Mac's read and dom0's unpause: dom0's same-call count refuses the unpause
+new_host paused vif-before-unpause
+run_live $COPY $SRC $STAMP
+[[ $rc == 1 && $last == "RESTORE_FAILED cleanup "*"never unpaused"* && $(copy_power) == paused ]] && ! has "xe vm-unpause" && ! has vm-uninstall &&
+  ok "C17: VIF added before the unpause -> dom0 refuses in the same call, left paused" || bad "C17: rc $rc last '$last'"
+inv C17
+# C18 (gap) a RUNNING copy that already has a VIF: clean shutdown (not paused: its VIF count does not rise), then removed
+new_host running vif
+run_live $COPY $SRC $STAMP
+[[ $rc == 0 && $last == "RESTORE_CLEANED $COPY" ]] && has "xe vm-shutdown uuid=$COPY" && ! has "xe vm-pause" && ! copy_exists &&
+  ok "C18: running copy with a VIF -> clean shutdown, removed" || bad "C18: rc $rc last '$last'"
+inv C18
 
 # C14 dry run: reads only, plans printed
 new_host running

@@ -50,6 +50,35 @@ lim() {
     alarm $n; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
 }
 
+# ops_lock_mine <plan id or ""> <pid> [kind]: the live guard shared by the broker's jobs (firmware-apply.sh,
+# host-maintenance.sh, restore-test.sh, restore-cleanup.sh; one rule, kept in step here). The ops lock record
+# (~/.local/share/vmh000-xcpng/ops.lock/owner.json; HOME is the only override) must be a broker plan's (holder
+# broker-plan:…), exactly broker-plan:<plan id> when a plan id is given, of <kind> when one is given (e.g. maintenance), and
+# its pid must be <pid> (the caller passes $PPID: plans.ts startJob runs `zsh -c '…; zsh <script> …; …'` and lockSetPid
+# records that wrapper's pid). lockSetPid runs just after the spawn, so the record is read again for up to 5 s.
+# Prints "ok" (status 0) or the reason (status 1). Reads only.
+ops_lock_mine() {
+  local plan=$1 pid=$2 kind=${3-} why="no ops lock record" t0=$SECONDS
+  while (( SECONDS - t0 < 5 )); do
+    why=$(/usr/bin/python3 -I -c 'import json,sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception:
+    print("no readable ops lock record"); sys.exit()
+pid, plan, kind = r.get("pid"), sys.argv[3], sys.argv[4]
+holder = str(r.get("holder", ""))
+if not holder.startswith("broker-plan:"): print("the ops lock is not held by a broker plan")
+elif plan and holder != "broker-plan:" + plan: print("the ops lock is held by another plan than this one")
+elif kind and r.get("kind") != kind: print("the ops lock is not a " + kind + " lock")
+elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
+else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json "$pid" "$plan" "$kind" 2>/dev/null)
+    [[ $why == ok ]] && { print ok; return 0; }
+    sleep 0.5
+  done
+  print -r -- "${why:-ops lock unreadable}"
+  return 1
+}
+
 # ----- autopilot (the switch file is read directly: autopilot-ctl.sh status needs the live broker) -----
 AP_FILE=~/.local/share/vmh000-xcpng/autopilot.json
 # ap_read: prints on | off | unreadable (reads AP_FILE; changes nothing)
