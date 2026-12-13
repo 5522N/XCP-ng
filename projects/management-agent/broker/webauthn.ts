@@ -6,10 +6,15 @@
 // signatures are verified with node:crypto (ES256 and RS256).
 //
 // Rules:
-//   - RP ID "localhost", origin exactly ORIGIN (default http://localhost:8470; an IP cannot be an RP ID).
-//   - Challenges are random, single-use, bound to a purpose (register, register-extra, assert-test,
-//     approve:<planId>) and expire after 2 minutes. Replay protection comes from these, NOT from the
-//     signature counter (passkeys often report 0).
+//   - RP ID "localhost" (an IP cannot be an RP ID). Every options and verify call names its origin (roadmap 3.2, Rulings B
+//     and C): ORIGIN_BROKER (http://localhost:8471, the broker's own approval page) or, until stage 2 removes the console
+//     path, ORIGIN_CONSOLE (default http://localhost:8470, WEBAUTHN_ORIGIN overrides it) on the console's own routes only.
+//     A challenge is accepted only at the origin it was issued for.
+//   - Challenges are DERIVABLE (roadmap 3.2, Ruling A): challenge = base64url(SHA-256(purpose + "\n" + nonce)) with a random
+//     32-byte nonce. The purpose names what is signed (register, register-extra, assert-test, approve:<planId>:<digest>), so
+//     a kept assertion plus its purpose and nonce PROVES what the authenticator signed: verifyStoredAssertion() re-checks it
+//     later with no server state. The server keeps nonce -> {purpose, origin, expires} (single use, 2 minutes). Replay
+//     protection comes from these, NOT from the signature counter (passkeys often report 0).
 //   - Every ceremony requires user presence AND user verification (flags UP and UV: Touch ID / PIN).
 //   - Registration is trust-on-first-use: the first credential needs nothing more; every later one needs
 //     an assertion from an already registered credential (purpose register-extra).
@@ -20,10 +25,17 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { dirname } from "node:path";
 
 export const RP_ID = "localhost";
-export const ORIGIN = process.env.WEBAUTHN_ORIGIN ?? "http://localhost:8470";
+/** The broker's own approval page (roadmap 3.2): the one origin left once stage 2 is deployed. */
+export const ORIGIN_BROKER = "http://localhost:8471";
+/** The console's origin (stage 1 only; removed in stage 2). WEBAUTHN_ORIGIN still overrides it, as before. */
+export const ORIGIN_CONSOLE = process.env.WEBAUTHN_ORIGIN ?? "http://localhost:8470";
 const CHALLENGE_TTL_MS = 120_000;
 
 export type Credential = { id: string; spki: string; alg: number; created: string; label: string; fingerprint: string };
+/** The three fields of an assertion the audit chain keeps (base64url, exactly as the browser sent them). */
+export type RawAssertion = { authenticatorData: string; clientDataJSON: string; signature: string };
+/** What a verified assertion proves: which credential signed which purpose, with the nonce and raw fields to re-check it. */
+export type VerifiedAssertion = { credential: Credential; purpose: string; nonce: string; raw: RawAssertion };
 type Store = { credentials: Credential[] };
 export class WebAuthnError extends Error {}
 
@@ -34,8 +46,71 @@ const fromB64u = (s: unknown, what: string) => {
 };
 const sha256 = (b: Buffer | string) => createHash("sha256").update(b).digest();
 
+/** The challenge for one purpose and nonce: base64url(SHA-256(purpose + "\n" + nonce)). Deterministic, so anyone holding
+ *  the purpose and nonce can recompute it (the audit verifier does). The nonce is the base64url text the broker issued. */
+export function challengeFor(purpose: string, nonce: string): string {
+	return b64u(sha256(`${purpose}\n${nonce}`));
+}
+
+/** Parse clientDataJSON and check type, origin and cross-origin (not the challenge: the caller decides how to match it).
+ *  Returns the challenge it names. Throws WebAuthnError for anything wrong. */
+function checkClientData(clientDataJSON: Buffer, type: "webauthn.create" | "webauthn.get", origin: string): string {
+	let cd: any;
+	try { cd = JSON.parse(clientDataJSON.toString("utf8")); } catch { throw new WebAuthnError("clientDataJSON is not JSON"); }
+	// JSON such as null, 1 or [] parses too; reading its fields then threw a TypeError (HTTP 500) (E106).
+	if (!cd || typeof cd !== "object" || Array.isArray(cd) || typeof cd.challenge !== "string") throw new WebAuthnError("clientDataJSON is not an object with a challenge");
+	if (cd.type !== type) throw new WebAuthnError(`wrong ceremony type ${cd.type}`);
+	if (cd.origin !== origin) throw new WebAuthnError(`wrong origin ${cd.origin}`);
+	if (cd.crossOrigin === true) throw new WebAuthnError("cross-origin ceremony refused");
+	return cd.challenge;
+}
+/** RP ID hash, user present, user verified. Returns the flags byte. */
+function checkAuthData(authData: Buffer): number {
+	if (authData.length < 37) throw new WebAuthnError("authenticator data too short");
+	if (!authData.subarray(0, 32).equals(sha256(RP_ID))) throw new WebAuthnError("authenticator data is for another RP ID");
+	const flags = authData[32];
+	if (!(flags & 0x01)) throw new WebAuthnError("user presence flag not set");
+	if (!(flags & 0x04)) throw new WebAuthnError("user verification flag not set (Touch ID / PIN required)");
+	return flags;
+}
+/** The signature over authenticatorData | SHA-256(clientDataJSON) with the credential's stored key. Throws if it fails. */
+function checkSignature(cred: Credential, authData: Buffer, clientDataJSON: Buffer, sig: Buffer) {
+	// A stored key the verifier cannot use (one enrolled before the check in register(), E107) made verify() throw
+	// ("invalid digest"), an HTTP 500. It is a refusal: such a key can never approve anything.
+	let ok = false;
+	try { ok = verify("sha256", Buffer.concat([authData, sha256(clientDataJSON)]), createPublicKey({ key: Buffer.from(cred.spki, "base64url"), format: "der", type: "spki" }), sig); }
+	catch { throw new WebAuthnError("this passkey's stored key cannot verify signatures; register a new passkey"); }
+	if (!ok) throw new WebAuthnError("signature does not verify");
+}
+/** Every check of a webauthn.get assertion except the server's challenge bookkeeping: clientData (type, the expected
+ *  challenge, origin, not cross-origin), authenticator data (RP ID hash, UP, UV) and the signature. Shared by the live
+ *  verify and verifyStoredAssertion, so the two can never drift apart. Throws WebAuthnError. */
+function checkAssertion(raw: RawAssertion, cred: Credential, expectedChallenge: string, origin: string) {
+	const clientDataJSON = fromB64u(raw?.clientDataJSON, "clientDataJSON");
+	const authData = fromB64u(raw?.authenticatorData, "authenticatorData");
+	const sig = fromB64u(raw?.signature, "signature");
+	if (checkClientData(clientDataJSON, "webauthn.get", origin) !== expectedChallenge) throw new WebAuthnError("challenge was issued for something else");
+	checkAuthData(authData);
+	checkSignature(cred, authData, clientDataJSON, sig);
+}
+
+/** PURE re-verification of a kept assertion (no challenge map, no clock, no store): recompute the challenge from purpose
+ *  and nonce, then run exactly the live checks. True only if all pass; never throws (malformed input is false). The audit
+ *  verifier uses it to prove that the owner's authenticator signed a plan's digest. Single use and expiry are NOT checked
+ *  here: they were the live verify's job at approval time. */
+export function verifyStoredAssertion(raw: RawAssertion, credential: Credential, purpose: string, nonce: string, origin: string): boolean {
+	try {
+		if (!raw || typeof raw !== "object" || !credential || typeof credential.spki !== "string") return false;
+		if (typeof purpose !== "string" || typeof nonce !== "string" || typeof origin !== "string") return false;
+		checkAssertion(raw, credential, challengeFor(purpose, nonce), origin);
+		return true;
+	} catch { return false; }
+}
+
 export function createWebAuthn(storeFile: string) {
-	const challenges = new Map<string, { purpose: string; expires: number }>();
+	// nonce -> what it was issued for. Single use: an entry is removed when an assertion names its challenge, whatever the
+	// outcome, and expired entries are swept whenever a new one is issued.
+	const challenges = new Map<string, { purpose: string; origin: string; expires: number }>();
 	// The store is the trust anchor (E034). A damaged one is a clear, logged refusal, NEVER an empty store: an empty
 	// store would mean trust on first use, so anyone could register the "first" passkey. Only a missing file is empty.
 	const load = (): Store => {
@@ -59,45 +134,36 @@ export function createWebAuthn(storeFile: string) {
 		renameSync(tmp, storeFile);
 	};
 
-	/** A new single-use challenge for one purpose. */
-	function challenge(purpose: string): string {
-		for (const [c, v] of challenges) if (v.expires < Date.now()) challenges.delete(c);
-		const c = b64u(randomBytes(32));
-		challenges.set(c, { purpose, expires: Date.now() + CHALLENGE_TTL_MS });
-		return c;
+	/** A new single-use nonce for one purpose at one origin; returns the nonce and its derived challenge. */
+	function issue(purpose: string, origin: string): { nonce: string; challenge: string } {
+		for (const [n, v] of challenges) if (v.expires < Date.now()) challenges.delete(n);
+		const nonce = b64u(randomBytes(32));
+		challenges.set(nonce, { purpose, origin, expires: Date.now() + CHALLENGE_TTL_MS });
+		return { nonce, challenge: challengeFor(purpose, nonce) };
 	}
-	/** Consume the challenge named in clientDataJSON; it must exist, be unexpired and match the purpose. */
-	function consumeClientData(clientDataJSON: Buffer, type: "webauthn.create" | "webauthn.get", purpose: string) {
-		let cd: any;
-		try { cd = JSON.parse(clientDataJSON.toString("utf8")); } catch { throw new WebAuthnError("clientDataJSON is not JSON"); }
-		// JSON such as null, 1 or [] parses too; reading its fields then threw a TypeError (HTTP 500) (E106).
-		if (!cd || typeof cd !== "object" || Array.isArray(cd) || typeof cd.challenge !== "string") throw new WebAuthnError("clientDataJSON is not an object with a challenge");
-		if (cd.type !== type) throw new WebAuthnError(`wrong ceremony type ${cd.type}`);
-		if (cd.origin !== ORIGIN) throw new WebAuthnError(`wrong origin ${cd.origin}`);
-		if (cd.crossOrigin === true) throw new WebAuthnError("cross-origin ceremony refused");
-		const entry = challenges.get(cd.challenge);
-		challenges.delete(cd.challenge); // single use, whatever the outcome
-		if (!entry || entry.expires < Date.now()) throw new WebAuthnError("unknown, used or expired challenge");
+	/** Find and consume the nonce whose derived challenge clientDataJSON names; it must exist, be unexpired, have been
+	 *  issued at this origin and for this purpose. The map is small (2-minute entries), so a scan is cheap. */
+	function consume(challenge: string, purpose: string, origin: string): string {
+		let found: string | undefined;
+		for (const [n, v] of challenges) if (challengeFor(v.purpose, n) === challenge) { found = n; break; }
+		const entry = found === undefined ? undefined : challenges.get(found);
+		if (found !== undefined) challenges.delete(found); // single use, whatever the outcome
+		if (!entry || found === undefined || entry.expires < Date.now()) throw new WebAuthnError("unknown, used or expired challenge");
+		if (entry.origin !== origin) throw new WebAuthnError("challenge was issued for another origin");
 		if (entry.purpose !== purpose) throw new WebAuthnError("challenge was issued for something else");
-	}
-	/** RP ID hash, user present, user verified. Returns the flags byte. */
-	function checkAuthData(authData: Buffer): number {
-		if (authData.length < 37) throw new WebAuthnError("authenticator data too short");
-		if (!authData.subarray(0, 32).equals(sha256(RP_ID))) throw new WebAuthnError("authenticator data is for another RP ID");
-		const flags = authData[32];
-		if (!(flags & 0x01)) throw new WebAuthnError("user presence flag not set");
-		if (!(flags & 0x04)) throw new WebAuthnError("user verification flag not set (Touch ID / PIN required)");
-		return flags;
+		return found;
 	}
 	const fingerprint = (spki: Buffer) => sha256(spki).toString("hex").slice(0, 16).replace(/(.{4})(?=.)/g, "$1:");
 
-	/** Options for navigator.credentials.create(). With credentials already registered, it also returns an
-	 *  assertion challenge that one of them must sign (purpose register-extra). */
-	function registrationOptions() {
+	/** Options for navigator.credentials.create() at one origin. With credentials already registered, it also returns an
+	 *  assertion challenge that one of them must sign (purpose register-extra, same origin). */
+	function registrationOptions(origin: string) {
 		const s = load();
+		const { nonce, challenge } = issue("register", origin);
 		return {
+			nonce,
 			publicKey: {
-				challenge: challenge("register"),
+				challenge,
 				rp: { id: RP_ID, name: "vmh000 broker" },
 				user: { id: b64u(Buffer.from("vmh000-owner")), name: "vmh000 owner", displayName: "vmh000 owner" },
 				pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
@@ -106,36 +172,33 @@ export function createWebAuthn(storeFile: string) {
 				excludeCredentials: s.credentials.map((c) => ({ type: "public-key", id: c.id })),
 			},
 			existing_assertion_required: s.credentials.length > 0,
-			existing: s.credentials.length > 0 ? assertionOptions("register-extra") : undefined,
+			existing: s.credentials.length > 0 ? assertionOptions("register-extra", origin) : undefined,
 		};
 	}
 
-	/** Verify an assertion for one purpose; returns the credential that signed it. */
-	function verifyAssertion(a: any, purpose: string): Credential {
+	/** Verify a live assertion for one purpose at one origin (consuming its challenge); returns the credential that signed
+	 *  it, the purpose and nonce, and the raw fields, which together let verifyStoredAssertion() re-check it later. */
+	function verifyAssertion(a: any, purpose: string, origin: string): VerifiedAssertion {
 		const s = load();
 		const cred = s.credentials.find((c) => c.id === a?.id);
 		if (!cred) throw new WebAuthnError("unknown credential");
-		const clientDataJSON = fromB64u(a.clientDataJSON, "clientDataJSON");
-		const authData = fromB64u(a.authenticatorData, "authenticatorData");
-		const sig = fromB64u(a.signature, "signature");
-		consumeClientData(clientDataJSON, "webauthn.get", purpose);
-		checkAuthData(authData);
-		// A stored key the verifier cannot use (one enrolled before the check in register(), E107) made verify() throw
-		// ("invalid digest"), an HTTP 500. It is a refusal: such a key can never approve anything.
-		let ok = false;
-		try { ok = verify("sha256", Buffer.concat([authData, sha256(clientDataJSON)]), createPublicKey({ key: Buffer.from(cred.spki, "base64url"), format: "der", type: "spki" }), sig); }
-		catch { throw new WebAuthnError("this passkey's stored key cannot verify signatures; register a new passkey"); }
-		if (!ok) throw new WebAuthnError("signature does not verify");
-		return cred;
+		const raw: RawAssertion = { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature };
+		const clientDataJSON = fromB64u(raw.clientDataJSON, "clientDataJSON");
+		fromB64u(raw.authenticatorData, "authenticatorData");
+		fromB64u(raw.signature, "signature");
+		const challenge = checkClientData(clientDataJSON, "webauthn.get", origin);
+		const nonce = consume(challenge, purpose, origin);
+		checkAssertion(raw, cred, challengeFor(purpose, nonce), origin);
+		return { credential: cred, purpose, nonce, raw };
 	}
 
-	/** Register a credential (navigator.credentials.create() response, flattened by the page). */
-	function register(r: any): Credential {
+	/** Register a credential (navigator.credentials.create() response, flattened by the page) at one origin. */
+	function register(r: any, origin: string): Credential {
 		const s = load();
 		if (s.credentials.length > 0) {
 			// Trust on first use: later credentials need an existing one's assertion first.
 			if (!r?.existing_assertion) throw new WebAuthnError("a passkey is already registered: sign with it to add another");
-			verifyAssertion(r.existing_assertion, "register-extra");
+			verifyAssertion(r.existing_assertion, "register-extra", origin);
 		}
 		const clientDataJSON = fromB64u(r?.clientDataJSON, "clientDataJSON");
 		const authData = fromB64u(r?.authenticatorData, "authenticatorData");
@@ -143,7 +206,7 @@ export function createWebAuthn(storeFile: string) {
 		const credId = fromB64u(r?.id, "credential id");
 		const alg = Number(r?.publicKeyAlgorithm);
 		if (alg !== -7 && alg !== -257) throw new WebAuthnError(`unsupported algorithm ${alg}`);
-		consumeClientData(clientDataJSON, "webauthn.create", "register");
+		consume(checkClientData(clientDataJSON, "webauthn.create", origin), "register", origin);
 		const flags = checkAuthData(authData);
 		if (!(flags & 0x40)) throw new WebAuthnError("no attested credential data");
 		// Attested credential data: aaguid (16) | credIdLen (2) | credId | publicKey (COSE, not parsed)
@@ -168,11 +231,13 @@ export function createWebAuthn(storeFile: string) {
 		return c;
 	}
 
-	/** Options for navigator.credentials.get() for one purpose. */
-	function assertionOptions(purpose: string) {
+	/** Options for navigator.credentials.get() for one purpose at one origin: { publicKey, nonce }. The nonce is not secret
+	 *  (the challenge is derived from it and the purpose); the page need not send it back. */
+	function assertionOptions(purpose: string, origin: string) {
 		const s = load();
 		if (!s.credentials.length) throw new WebAuthnError("no passkey registered yet");
-		return { publicKey: { challenge: challenge(purpose), rpId: RP_ID, userVerification: "required", timeout: CHALLENGE_TTL_MS,
+		const { nonce, challenge } = issue(purpose, origin);
+		return { nonce, publicKey: { challenge, rpId: RP_ID, userVerification: "required", timeout: CHALLENGE_TTL_MS,
 			allowCredentials: s.credentials.map((c) => ({ type: "public-key", id: c.id })) } };
 	}
 

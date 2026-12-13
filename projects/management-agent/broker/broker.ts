@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 13;
-import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createWebAuthn, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
 import { restoresSelftest } from "./restores-selftest.ts";
@@ -65,6 +65,7 @@ import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATC
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
+import { webauthnSelftest } from "./webauthn-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
 import { reportsSelftest } from "./reports-selftest.ts";
 import { createReportsGate, createReportsLog, notifyTitleKind, REPORT_PUSH_BODY, reportLogLine, ReportsError } from "./reports-log.ts";
@@ -1364,8 +1365,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, undefined, undefined, undefined, undefined, opts),
 	lockRelease: (h: string) => lockRelease(h),
 	// Task 7 fix round 2 (I-A): the result is passed on: true only when OUR record was re-pointed (plans.ts relies on it).
-	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
-	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
+	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose, ORIGIN_CONSOLE).credential,
+	approvalOptions: (purpose: string) => wa.assertionOptions(purpose, ORIGIN_CONSOLE), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans
 	// are held until 09:00. QUIET_HOURS_OFF=1 (exactly) in the broker LaunchAgent's environment switches the hold off (owner only).
 	quietOff: quietHoursOff(process.env),
@@ -2164,14 +2165,15 @@ const P = () => { if (!plans) throw new VerbError(503, "plans are not available"
 const PLAN = "(p-[a-z0-9]{10,40})";
 type PostRoute = (body: any, m: RegExpMatchArray) => Promise<unknown> | unknown;
 const POST_ROUTES: [RegExp, PostRoute][] = [
-	[/^\/v1\/webauthn\/register-options$/, () => wa.registrationOptions()],
+	// The console's passkey routes (stage 1 of roadmap 3.2): every ceremony here is at ORIGIN_CONSOLE. Stage 2 removes them.
+	[/^\/v1\/webauthn\/register-options$/, () => wa.registrationOptions(ORIGIN_CONSOLE)],
 	[/^\/v1\/webauthn\/register$/, async (b) => {
-		const c = wa.register(b);
+		const c = wa.register(b, ORIGIN_CONSOLE);
 		await logmd(`Passkey registered** (broker, PHASE5.md): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${wa.count()} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
 		return { ok: true, fingerprint: c.fingerprint, label: c.label, created: c.created, registered: wa.count() };
 	}],
-	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test")],
-	[/^\/v1\/webauthn\/test$/, (b) => { const c = wa.verifyAssertion(b, "assert-test"); return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
+	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test", ORIGIN_CONSOLE)],
+	[/^\/v1\/webauthn\/test$/, (b) => { const c = wa.verifyAssertion(b, "assert-test", ORIGIN_CONSOLE).credential; return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
 	// An event from the agent's standing duties (phase 4b): a macOS notification AND (W0.4) a Pushover push for alert level and
 	// the triage diagnosis only (fix I3), see notifyAlert().
 	[/^\/v1\/notify$/, (b) => notifyAlert(b?.title, b?.text, b?.duty, b?.level)],
@@ -2208,7 +2210,7 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 ];
 
 const ROUTES: [RegExp, Route][] = [
-	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN, credentials: wa.list() })],
+	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN_CONSOLE, credentials: wa.list() })],
 	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: BROKER_PHASE, writes: "plans approved by passkey only",
 		// H26 (plans E004): when the plan poll (settling finished jobs every 5 s) last succeeded and its last error, so a
 		// stuck poll is visible without reading the broker log. null before the plans are loaded.
@@ -3369,20 +3371,20 @@ async function selftest(): Promise<number> {
 		const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
 		const authData = (flags: number, attested: boolean, rp = RP_ID) => Buffer.concat([H(rp), Buffer.from([flags]), Buffer.alloc(4),
 			...(attested ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
-		const cd = (type: string, challenge: string, origin = ORIGIN) => Buffer.from(JSON.stringify({ type, challenge, origin }));
-		const regOpts = scratch.registrationOptions();
+		const cd = (type: string, challenge: string, origin = ORIGIN_CONSOLE) => Buffer.from(JSON.stringify({ type, challenge, origin }));
+		const regOpts = scratch.registrationOptions(ORIGIN_CONSOLE);
 		const reg = (over: any = {}) => ({ id: credId.toString("base64url"), publicKey: spki.toString("base64url"), publicKeyAlgorithm: -7, label: "selftest",
 			clientDataJSON: cd("webauthn.create", over.challenge ?? regOpts.publicKey.challenge).toString("base64url"),
 			authenticatorData: authData(over.flags ?? 0x45, true).toString("base64url") });
 		const tryIt = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e instanceof WebAuthnError ? `refused: ${e.message}` : `crash: ${e}`; } };
-		check("passkey: registration without UV refused", tryIt(() => scratch.register(reg({ flags: 0x41, challenge: scratch.registrationOptions().publicKey.challenge }))).startsWith("refused"));
-		check("passkey: first registration accepted (trust on first use)", tryIt(() => scratch.register(reg())) === "ok");
-		check("passkey: same registration replayed refused", tryIt(() => scratch.register(reg())).startsWith("refused"));
-		const second = scratch.registrationOptions();
+		check("passkey: registration without UV refused", tryIt(() => scratch.register(reg({ flags: 0x41, challenge: scratch.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge }), ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: first registration accepted (trust on first use)", tryIt(() => scratch.register(reg(), ORIGIN_CONSOLE)) === "ok");
+		check("passkey: same registration replayed refused", tryIt(() => scratch.register(reg(), ORIGIN_CONSOLE)).startsWith("refused"));
+		const second = scratch.registrationOptions(ORIGIN_CONSOLE);
 		check("passkey: a second passkey needs an existing one's assertion", second.existing_assertion_required &&
-			tryIt(() => scratch.register({ ...reg({ challenge: second.publicKey.challenge }), id: randomBytes(16).toString("base64url") })).startsWith("refused"));
+			tryIt(() => scratch.register({ ...reg({ challenge: second.publicKey.challenge }), id: randomBytes(16).toString("base64url") }, ORIGIN_CONSOLE)).startsWith("refused"));
 		const assertion = (over: any = {}) => {
-			const ch = over.challenge ?? scratch.assertionOptions(over.purpose ?? "assert-test").publicKey.challenge;
+			const ch = over.challenge ?? scratch.assertionOptions(over.purpose ?? "assert-test", ORIGIN_CONSOLE).publicKey.challenge;
 			const ad = authData(over.flags ?? 0x05, false, over.rp);
 			const c = cd("webauthn.get", ch, over.origin);
 			const sig = sign("sha256", Buffer.concat([ad, H(c)]), privateKey);
@@ -3390,14 +3392,16 @@ async function selftest(): Promise<number> {
 				signature: (over.badSig ? Buffer.concat([sig.subarray(0, sig.length - 1), Buffer.from([sig[sig.length - 1] ^ 1])]) : sig).toString("base64url") };
 		};
 		const good = assertion();
-		check("passkey: valid assertion verifies", tryIt(() => scratch.verifyAssertion(good, "assert-test")) === "ok");
-		check("passkey: the same assertion replayed is refused (single-use challenge)", tryIt(() => scratch.verifyAssertion(good, "assert-test")).startsWith("refused"));
-		check("passkey: wrong origin refused", tryIt(() => scratch.verifyAssertion(assertion({ origin: "http://127.0.0.1:8470" }), "assert-test")).startsWith("refused"));
-		check("passkey: other RP ID refused", tryIt(() => scratch.verifyAssertion(assertion({ rp: "evil.example" }), "assert-test")).startsWith("refused"));
-		check("passkey: no user verification refused", tryIt(() => scratch.verifyAssertion(assertion({ flags: 0x01 }), "assert-test")).startsWith("refused"));
-		check("passkey: bad signature refused", tryIt(() => scratch.verifyAssertion(assertion({ badSig: true }), "assert-test")).startsWith("refused"));
-		check("passkey: challenge for another purpose refused", tryIt(() => scratch.verifyAssertion(assertion({ purpose: "approve:plan-x" }), "assert-test")).startsWith("refused"));
-		check("passkey: unknown challenge refused", tryIt(() => scratch.verifyAssertion(assertion({ challenge: randomBytes(32).toString("base64url") }), "assert-test")).startsWith("refused"));
+		check("passkey: valid assertion verifies", tryIt(() => scratch.verifyAssertion(good, "assert-test", ORIGIN_CONSOLE)) === "ok");
+		check("passkey: the same assertion replayed is refused (single-use challenge)", tryIt(() => scratch.verifyAssertion(good, "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: wrong origin refused", tryIt(() => scratch.verifyAssertion(assertion({ origin: "http://127.0.0.1:8470" }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: other RP ID refused", tryIt(() => scratch.verifyAssertion(assertion({ rp: "evil.example" }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: no user verification refused", tryIt(() => scratch.verifyAssertion(assertion({ flags: 0x01 }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: bad signature refused", tryIt(() => scratch.verifyAssertion(assertion({ badSig: true }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: challenge for another purpose refused", tryIt(() => scratch.verifyAssertion(assertion({ purpose: "approve:plan-x" }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: unknown challenge refused", tryIt(() => scratch.verifyAssertion(assertion({ challenge: randomBytes(32).toString("base64url") }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		// Roadmap 3.2 Task 1 (webauthn-selftest.ts): derivable challenges, per-route origins, the pure stored-assertion check.
+		webauthnSelftest(check);
 
 	// 5. Plans (the write path) with FAKE VMs, a fake XO, stand-in scripts and a scratch lock: nothing
 	//    here can reach vmh000. Approvals are signed by the software passkey from section 4.
@@ -3447,7 +3451,7 @@ async function selftest(): Promise<number> {
 			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
 			lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, pld, ppl, undefined, undefined, opts), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => lockSetPid(h, pid, pld),
-			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
+			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose, ORIGIN_CONSOLE).credential, approvalOptions: (purpose: string) => scratch.assertionOptions(purpose, ORIGIN_CONSOLE) });
 		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };
 		const signFor = (id: string) => assertion({ challenge: (pp.approveOptions(id) as any).publicKey.challenge });
 		const waitJob = async (id: string) => { for (let i = 0; i < 100 && !existsSync(join(pd, "plans", `${id}.exit`)); i++) await new Promise((r) => setTimeout(r, 100)); await pp.poll(); return pp.get(id); };
