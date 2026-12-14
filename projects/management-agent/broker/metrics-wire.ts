@@ -565,14 +565,20 @@ const VM_KINDS: [string, string][] = [["cpu", "CPU"], ["mem_used_mib", "memory"]
 
 /** The longest judged window of /v1/metrics?unusual=1: 31 days (a 30-day stretch key plus a spare day); a longer request is clipped. */
 const ROUTE_UNUSUAL_MAX_HOURS = 31 * 24;
-/** readHourly over a span longer than one read allows: chunks of 500 hours (one read is capped at 1,000), merged in time order. */
+/** readHourly over a span longer than one read allows: chunks of at most 500 hours, merged in time order. Chunks are cut from the
+ *  END backwards, so the short one is the OLDEST: Metrics.query answers from its RAW tier whenever a read's `from` is within 48 h of
+ *  now, and readHourly drops such an answer (step "raw"), so no chunk may start that close to now. The newest chunk starts 500 h
+ *  (more than 48 h) before `hTo`, or at `hFrom` when the whole span is one chunk; callers' spans are at least 745 h (look-back and
+ *  baseline), and `hTo` is the end of a complete hour at or before now. A `hTo` more than 452 h in the future would break this. */
 function readHourlyChunked(m: Pick<Metrics, "query">, names: string[], hFrom: number, hTo: number): { points: Map<string, Series>; failed: boolean } {
-	const points = new Map<string, Series>();
-	for (let a = hFrom; a < hTo; a += 500) {
-		const r = readHourly(m, names, a, Math.min(hTo, a + 500));
+	const chunks: Map<string, Series>[] = [];
+	for (let b = hTo; b > hFrom; b -= 500) {
+		const r = readHourly(m, names, Math.max(hFrom, b - 500), b);
 		if (r.failed) return { points: new Map(), failed: true };
-		for (const [k, v] of r.points) points.set(k, [...(points.get(k) ?? []), ...v]);
+		chunks.unshift(r.points);
 	}
+	const points = new Map<string, Series>();
+	for (const c of chunks) for (const [k, v] of c) points.set(k, [...(points.get(k) ?? []), ...v]);
 	return { points, failed: false };
 }
 

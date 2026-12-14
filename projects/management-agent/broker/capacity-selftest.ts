@@ -505,16 +505,22 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 			try {
 				const start3 = hEnd - 80 * 24 * H, dep = hEnd - 20 * 24 * H; // 80 days of hours; a 3-hour departure 20 days back
 				const rows3: { series: string; at: number; value: number }[] = [];
-				for (let h = start3; h < hEnd; h += H) rows3.push({ series: "hw.inlet", at: h + 60e3, value: h >= dep && h < dep + 3 * H ? 50 : 40 + [-2, 0, 2][Math.floor((h - start3) / D) % 3] });
+				for (let h = start3; h < hEnd; h += H) rows3.push({ series: "hw.inlet", at: h + 60e3, value: (h >= dep && h < dep + 3 * H) || h >= hEnd - 3 * H ? 50 : 40 + [-2, 0, 2][Math.floor((h - start3) / D) % 3] });
 				store3.add(rows3); store3.rollup();
 				const mv3 = (qs: string) => metricsView(new URLSearchParams(qs), { metrics: store3, off: false, vmNames: async () => new Map(), now: () => clock });
 				const iso3 = (ms: number) => encodeURIComponent(new Date(ms).toISOString());
 				const w30: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 30 * D)}&to=${iso3(T)}&unusual=1`);
 				check("metrics route unusual=1: from = 30 days back returns the run 20 days back (the judged window is not capped at 7 days)",
-					w30.unusual?.runs?.length === 1 && w30.unusual.runs[0].since === dep && w30.unusual.runs[0].until === dep + 3 * H && w30.unusual.from === hEnd - 30 * D && w30.unusual.to === hEnd && w30.unusual.hours === 720, j(w30.unusual));
+					w30.unusual?.runs?.length === 2 && w30.unusual.runs[0].since === dep && w30.unusual.runs[0].until === dep + 3 * H && w30.unusual.from === hEnd - 30 * D && w30.unusual.to === hEnd && w30.unusual.hours === 720, j(w30.unusual));
 				const w40: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 40 * D)}&to=${iso3(T)}&unusual=1`);
 				check("metrics route unusual=1: from = 40 days back is clipped to the last 31 days, and from/to/hours say so",
-					w40.unusual?.from === hEnd - 31 * D && w40.unusual.to === hEnd && w40.unusual.hours === 744 && w40.unusual.runs.length === 1, j(w40.unusual));
+					w40.unusual?.from === hEnd - 31 * D && w40.unusual.to === hEnd && w40.unusual.hours === 744 && w40.unusual.runs.length === 2, j(w40.unusual));
+				// Fix round 2: a 12-day window is read in chunks; the chunk nearest now must not fall in the store's raw tier (a start within
+				// 48 h of now), or its hours (here the run in the last 3 hours) are silently lost.
+				const w12: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 12 * D)}&to=${iso3(T)}&unusual=1`);
+				const last12 = w12.unusual?.runs?.[w12.unusual.runs.length - 1];
+				check("metrics route unusual=1: a 12-day window returns the run in its last hours (no chunk starts within 48 h of now)",
+					w12.unusual?.runs?.length === 1 && last12?.since === hEnd - 3 * H && last12.until === hEnd && w12.unusual.hours === 288, j(w12.unusual));
 			} finally { store3.close(); rmSync(dir3, { recursive: true, force: true }); }
 			const offU: any = await mv(`series=hw.inlet&${win}&unusual=1`, { off: true });
 			check("metrics route unusual=1: metrics off still answers {off:true}", j(offU) === '{"off":true}', j(offU));
