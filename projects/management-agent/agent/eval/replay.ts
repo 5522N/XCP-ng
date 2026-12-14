@@ -58,9 +58,10 @@ export const NO_RECORDING = "no recorded result for this call (replay)";
 /** A tool's public face: what the model is offered. Taken from createSkills(...).tools; their execute is never called. */
 export type ToolDef = { name: string; description: string; parameters: unknown };
 
-/** sandbox_list as the live agent offers it (src/sandbox.ts), copied as plain data: that module's factory sets up ssh,
- *  so it is never imported here. The triage prompt names this tool, so replay must offer it. Keep the description in
- *  step with sandbox.ts (tests/eval-replay-test.ts compares them). */
+/** sandbox_list's definition as the live agent offers it (src/sandbox.ts), as plain data: run.ts offers it without building
+ *  the sandbox tools. (Since RSI R0 replay does build sandbox_list's real tool to answer from a world snapshot, with a
+ *  placeholder ssh so the factory sets up nothing: see realTool.) The triage prompt names this tool, so replay must offer it.
+ *  Keep the description in step with sandbox.ts (tests/eval-replay-test.ts compares them). */
 export const SANDBOX_LIST_DEF: ToolDef = {
 	name: "sandbox_list",
 	description: "List THIS conversation's owner's sandbox VMs (name, owner, state, address, size) and the quota use against the limits (all owners' totals included). In the main conversation (ops, the administrator) it lists every owner's sandboxes.",

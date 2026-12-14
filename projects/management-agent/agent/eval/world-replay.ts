@@ -55,11 +55,17 @@ export function loadWorld(file: string): WorldSnapshot | null {
 	}
 }
 
-/** A case's snapshot and its class (spec section 2): "world" when the case names a world id and that file loads, else
- *  "tape" (no id, a missing file, or a corrupt one: loadWorld's warning names it). */
+/** A case's snapshot and its class (spec section 2): "world" when the case names a world id and that file loads AND belongs
+ *  to it (its `submission` is the case's world id and, when the case knows its conversation, its `conversation` is that
+ *  one: submission ids restart if the agent's store is ever rebuilt, and a stranger's snapshot must never be served),
+ *  else "tape" (no id, a missing file, a corrupt one, or one of another run: one warning line names it). */
 export function loadCaseWorld(c: Case, dir: string): { world: WorldSnapshot | null; cls: "world" | "tape" } {
 	if (typeof c.world !== "string" || !WORLD_ID_RE.test(c.world)) return { world: null, cls: "tape" };
 	const world = loadWorld(path.join(dir, `${c.world}.json.gz`));
+	if (world && (String(world.submission) !== c.world || (c.meta?.conversation !== undefined && world.conversation !== c.meta.conversation))) {
+		say(`eval: world snapshot ${c.world}.json.gz belongs to another run (submission or conversation differs); case ${c.id} replays as tape only`);
+		return { world: null, cls: "tape" };
+	}
 	return { world, cls: world ? "world" : "tape" };
 }
 

@@ -501,7 +501,9 @@ async function main(): Promise<number> {
 		// RSI R0: the case's world snapshot (class "world" or "tape") and its as-of readers, closed when the case ends.
 		const { world, cls } = loadCaseWorld(c, a.world);
 		const at = caseAt(c, world);
-		const asof = at ? asOfReaders({ logFile, metricsFile, memory: a.memory !== undefined ? memEntries : null, at, vmNames: worldVmNames(world) }) : null;
+		// memory_search as of the case reads the --memory copy only in a unit that runs the "with" variant: the "without" variant
+		// must not see memory through a tool either. (A shared unit, whose two prompts are identical, runs once for both.)
+		const asof = at ? asOfReaders({ logFile, metricsFile, memory: a.memory !== undefined && u.variants.includes("with") ? memEntries : null, at, vmNames: worldVmNames(world) }) : null;
 		let r: Awaited<ReturnType<typeof runCase>>;
 		try { r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w, { world, asof }); }
 		finally { asof?.close(); }

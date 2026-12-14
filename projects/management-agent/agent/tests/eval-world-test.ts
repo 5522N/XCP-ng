@@ -110,6 +110,16 @@ const triageCase = (calls: Case["calls"] = [], extra: Partial<Case> = {}): Case 
 	const ok = loadCaseWorld(triageCase(), worldDir);
 	check("loadCaseWorld: a case whose world file loads is class world; no world id is class tape",
 		ok.cls === "world" && ok.world?.submission === "4242" && loadCaseWorld(triageCase([], { world: undefined }), worldDir).cls === "tape");
+	// A snapshot must belong to the case: its submission is the case's world id and its conversation the case's (when known).
+	fs.copyFileSync(path.join(worldDir, "4242.json.gz"), path.join(worldDir, "4243.json.gz"));
+	const warned: string[] = [];
+	(process.stderr as any).write = (s: string) => { warned.push(String(s)); return true; };
+	const other = loadCaseWorld(triageCase([], { id: "t-4243", world: "4243" }), worldDir);
+	const otherConv = loadCaseWorld(triageCase([], { meta: { conversation: "incident-guard-9" } }), worldDir);
+	const sameConv = loadCaseWorld(triageCase([], { meta: { conversation: "incident-hardware-1" } }), worldDir);
+	(process.stderr as any).write = orig;
+	check("loadCaseWorld: a snapshot of another submission or another conversation is never served (tape, one warning each)",
+		other.cls === "tape" && other.world === null && otherConv.cls === "tape" && sameConv.cls === "world" && warned.length === 2 && warned.every((l) => /belongs to another run/.test(l)), J(warned));
 
 	const g = worldGetter(SNAP);
 	const cfg = { url: "x", token: "y" };

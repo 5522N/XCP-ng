@@ -24,7 +24,10 @@ absent" and carries on. Then:
 
 It opens the copy read-only and writes one `t-<submission id>.json` per finished submission of the `triage`
 conversation and of every per-incident `incident-*` conversation (since Wave 1.3, each investigation has its own),
-all as triage cases; with `--conv` it reads only the conversations named (`incident-*` ones still count as triage). It prints one line:
+all as triage cases, and (since RSI R0) of every `explain-*` conversation, as `explain` cases; with `--conv` it reads only
+the conversations named (`incident-*` ones still count as triage, `explain-*` ones as explain). Cases of `incident-*` and
+`explain-*` conversations carry `world` (their submission id, the name of the world snapshot their run saved), and every
+case carries `meta.conversation`. It prints one line:
 `cases N, skipped compacted M, skipped unfinished K`.
 
 - Compacted: the investigation's raw entries were replaced by a summary, so its tool results are gone. Skipped, counted.
