@@ -798,6 +798,11 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		&& s0.last === Math.round(vals[vals.length - 1] * 10) / 10 && s0.points.length <= 24 && s0.points.length >= 2 && s0.step === "raw" && s0.name === "hw.inlet" && s0.label === "hw.inlet"
 		&& s0.points.every((p: any) => typeof p[0] === "string" && typeof p[1] === "number" && Math.abs(p[1] * 10 - Math.round(p[1] * 10)) < 1e-6), JSON.stringify(s0).slice(0, 300));
 	check("compactMetrics labels a VM series from labels and handles an empty series", c.series[1].label === "guest-a" && c.series[1].n === 0 && c.series[1].min === null && c.series[1].points.length === 0, JSON.stringify(c.series[1]));
+	// The broker's real shape (2026-12-14 fix): labels keyed `vm.<uuid>`, series `vm.<uuid>.<metric>`.
+	const vmc: any = compactMetrics({ series: [{ name: "vm.u-1.cpu", step: "5m", points: [] }, { name: "vm.u-2.net_rx_bps", step: "5m", points: [] }, { name: "vm.u-3.cpu", step: "5m", points: [] }],
+		labels: { "vm.u-1": "guest-a", "vm.u-2": "guest\u0007-b" } });
+	check("compactMetrics labels vm.<uuid>.<metric> series from the broker's vm.<uuid> labels (unknown uuid keeps its name)",
+		vmc.series[0].label === "guest-a.cpu" && vmc.series[1].label === "guest -b.net_rx_bps" && vmc.series[2].label === "vm.u-3.cpu" && vmc.series[0].name === "vm.u-1.cpu", JSON.stringify(vmc.series.map((s: any) => s.label)));
 	check("compactMetrics drops anything but numbers and the fixed fields",
 		!/secret|IGNORE|planted|extra/.test(JSON.stringify(c)) && Object.keys(c).sort().join() === "markers,series"
 		&& Object.keys(s0).sort().join() === "first_at,label,last,last_at,max,min,n,name,points,step"

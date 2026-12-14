@@ -305,11 +305,11 @@ const triageCase = (calls: Case["calls"] = [], extra: Partial<Case> = {}): Case 
 	const b2 = JSON.parse(textOf(await run(mq2, { series: "hw.inlet", hours: 1 })));
 	check("as-of metrics: a recent case reads the raw tier, labelled asof", r2.records[0]?.source === "asof" && b2.series[0].step === "raw" && b2.series[0].n > 30, J(b2.series[0]).slice(0, 200));
 	const b3 = JSON.parse(textOf(await run(mq2, { series: "vm.*", hours: 1 })));
-	// The route labels `vm.<uuid>` (broker metrics-wire.ts); the tool's compactMetrics looks a label up by the FULL series name,
-	// so live and replay both show the series name as its label. The reader's own body carries the route's labels.
+	// The route labels `vm.<uuid>` (broker metrics-wire.ts); the tool's compactMetrics labels `vm.<uuid>.<metric>` from that prefix
+	// (fixed 2026-12-14), so live and replay both show "<vm name>.<metric>". The reader's own body carries the route's labels.
 	const raw3: any = await recent.metrics(new URLSearchParams(`series=vm.*&from=${new Date(now - 2 * H).toISOString()}&to=${new Date(now).toISOString()}`));
 	check("as-of metrics: prefix expansion and VM labels are the broker route's (labels from the world's VM list)",
-		b3.series[0]?.name === `vm.${UUID_A}.cpu` && raw3?.body?.labels?.[`vm.${UUID_A}`] === "web-01", J([b3.series[0]?.name, raw3?.body?.labels]));
+		b3.series[0]?.name === `vm.${UUID_A}.cpu` && b3.series[0]?.label === "web-01.cpu" && raw3?.body?.labels?.[`vm.${UUID_A}`] === "web-01", J([b3.series[0]?.name, b3.series[0]?.label, raw3?.body?.labels]));
 	const bad: any = await run(mq2, { series: "Bad Name" });
 	check("as-of metrics: metrics_query's series check is the tool's own error, answered without data (code)", typeof bad.thrown === "string" && /series must be/.test(bad.thrown) && r2.records[2]?.source === "code", J([bad, r2.records]));
 	recent.close();

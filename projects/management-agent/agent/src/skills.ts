@@ -283,7 +283,12 @@ export function compactMetrics(raw: any): { series: any[]; markers: any[]; trunc
 		const real: [number, number][] = (Array.isArray(s?.points) ? s.points : []).filter((p: any) => Array.isArray(p) && typeof p[0] === "number" && typeof p[1] === "number" && Number.isFinite(p[1]));
 		const m = real.length;
 		const picked = m <= 24 ? real : Array.from({ length: 24 }, (_, i) => real[Math.round((i * (m - 1)) / 23)]);
-		const lab = Object.hasOwn(labels, name) ? mxClean(labels[name], 80) : "";
+		// The broker labels a VM by its prefix `vm.<uuid>` (metrics-wire.ts), while the series are `vm.<uuid>.<metric>`: look the
+		// full name up first, then the two-part VM prefix, and label the series "<vm name>.<metric>" (bug found 2026-12-14: the
+		// full-name look-up alone never matched, so VM series reached the model as bare uuids).
+		const vmKey = /^vm\.[^.]+(?=\.)/.exec(name)?.[0];
+		const lab = Object.hasOwn(labels, name) ? mxClean(labels[name], 80)
+			: vmKey && Object.hasOwn(labels, vmKey) ? mxClean(`${labels[vmKey]}${name.slice(vmKey.length)}`, 80) : "";
 		return { name, label: lab || name, step: ["raw", "5m", "1h"].includes(s?.step) ? s.step : null, n: m,
 			min: m ? mxRound(Math.min(...real.map((p) => p[1]))) : null, max: m ? mxRound(Math.max(...real.map((p) => p[1]))) : null, last: m ? mxRound(real[m - 1][1]) : null,
 			first_at: m ? mxIso(real[0][0]) : null, last_at: m ? mxIso(real[m - 1][0]) : null,
