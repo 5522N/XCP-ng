@@ -692,7 +692,12 @@ export const MOCK_EXPLAIN = {
 		[`unusual:hw.ctrl.slot:up:${MOCK_MARKS.slot.since}`]: exBase({ kind: "unusual", at: iso(1.2), verdict: "watch", conv: "explain-c0c1c2c3c4",
 			snapshot: { series: "hw.ctrl.slot", direction: "up", since: MOCK_MARKS.slot.since, until: MOCK_MARKS.slot.until - 2 * 3600_000 },
 			cause: "probably the fans ran slower in the afternoon", evidence: [{ text: "the slot sensor ran 4 C over its usual", ref: `hw.ctrl.slot@${hmOf(MOCK_MARKS.slot.since + 3600_000)}`, ok: true },
-				{ text: "the fast rise came first", ref: `marker@${hmOf(MOCK_MARKS.riseAt)}`, ok: true }, { text: "the room was steady", ref: `hw.inlet@${hmOf(MOCK_MARKS.slot.since + 1800_000)}`, ok: true }],
+				{ text: "the fast rise came first", ref: `marker@${hmOf(MOCK_MARKS.riseAt)}`, ok: true }, { text: "the room was steady", ref: `hw.inlet@${hmOf(MOCK_MARKS.slot.until - 900_000)}`, ok: true }],
+			// The inlet reading is cited at slot.until - 15 min (build hour - 1 h 15 min), NOT inside the stretch's first hour:
+			// mock-api.js mockMetrics gives hw.inlet a gap over the middle 10 % of the asked window (page time - 3.3 h to - 2.7 h),
+			// and "build hour - 2.5 h" fell into it whenever the test reached the chart 12 to 48 minutes past the build's hour, so
+			// the chart had no reading to dot and two ui-test checks failed by the clock (final fix wave, fx). - 1 h 15 min stays
+			// after the gap's end for up to about 1 h 25 min past the build's hour.
 			stale: "the stretch has grown since: explain again" }),
 		[`unusual:hw.inlet:down:${MOCK_MARKS.inlet.since}`]: exBase({ kind: "unusual", at: iso(1), verdict: "nothing", conv: "explain-d0d1d2d3d4", queue: true,
 			snapshot: { series: "hw.inlet", direction: "down", since: MOCK_MARKS.inlet.since, until: MOCK_MARKS.inlet.until }, cause: "probably the room cooled with the window open" }),
