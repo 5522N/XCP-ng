@@ -829,6 +829,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("viewPath metrics drops a loose from/to and any other parameter", drop.path === "metrics?series=hw.inlet&points=50", JSON.stringify(drop));
 	check("viewPath metrics list passes only list=1", (vp("metrics", q("list=1")) as any).path === "metrics?list=1" && !/list/.test((vp("metrics", q("series=hw.inlet&list=yes")) as any).path), JSON.stringify(vp("metrics", q("list=1"))));
 	check("viewPath metrics with nothing is the broker default", (vp("metrics", q("")) as any).path === "metrics");
+	// Roadmap 3.6 (Explain this): the console's chart bands need the broker's unusual runs: exactly unusual=1 passes, anything else is dropped.
+	check("viewPath metrics passes unusual=1 (exactly) and drops any other unusual value", (vp("metrics", q("series=hw.inlet&points=50&unusual=1")) as any).path === "metrics?series=hw.inlet&points=50&unusual=1"
+		&& (vp("metrics", q("series=hw.inlet&unusual=yes")) as any).path === "metrics?series=hw.inlet" && (vp("metrics", q("series=hw.inlet&unusual=1&unusual=1x")) as any).path === "metrics?series=hw.inlet&unusual=1");
 	// The tool
 	const mt = ((csM({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[]).find((t: any) => t.name === "metrics_query");
 	check("metrics_query exists and is replay-safe", !!mt && mt.replay === "safe");

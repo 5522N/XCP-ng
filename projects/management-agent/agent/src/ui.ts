@@ -117,7 +117,8 @@ export function validVmName(name: unknown): name is string {
 
 /** The console's metrics view (Wave 1.1): only series, from, to, points and list reach the broker, each validated, everything
  *  else is dropped. A bad series is refused (it would otherwise be a path or query injection); a loose from/to is dropped (the
- *  broker then uses its default range); points is an integer clamped to 10..1000; list is passed only when it is exactly "1". */
+ *  broker then uses its default range); points is an integer clamped to 10..1000; list is passed only when it is exactly "1", and
+ *  unusual (roadmap 3.6: the chart's bands) likewise. */
 const METRIC_SERIES = /^[a-z0-9._-]{1,80}\*?(,[a-z0-9._-]{1,80}\*?){0,79}$/;
 const ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
 function metricsViewPath(params: URLSearchParams): { path: string } | { error: string } {
@@ -134,6 +135,8 @@ function metricsViewPath(params: URLSearchParams): { path: string } | { error: s
 	}
 	const pt = params.get("points");
 	if (pt !== null && /^\d{1,9}$/.test(pt)) parts.push(`points=${Math.min(Math.max(Number(pt), 10), 1000)}`);
+	// Roadmap 3.6 (Explain this): the Trends chart's bands are the broker's unusual runs, served only with exactly unusual=1.
+	if (params.get("unusual") === "1") parts.push("unusual=1");
 	return { path: parts.length ? `metrics?${parts.join("&")}` : "metrics" };
 }
 

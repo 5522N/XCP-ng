@@ -354,6 +354,16 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 	const n = (prompt.match(/cause number/g) ?? []).length;
 	check("last time: at most 3 earlier answers of the same fp, newest first", n === 3 && prompt.indexOf("cause number 1") < prompt.indexOf("cause number 2") && !prompt.includes("cause number 4") && !prompt.includes("unrelated cause"), `n=${n}`);
 	check("last time: a wrong rating's note is given as the owner's words", prompt.includes("the owner said: it was the backup"));
+	// Roadmap 3.6 console (Task 6): the panel lists the same earlier answers, so a kept status carries them as `last`
+	// (key, time, verdict, cause, rating and note; the same matcher as the prompt's, never the item text).
+	w.calls[0]?.resolve({ ok: true, text: ANSWER });
+	await flush();
+	const st: any = w.engine.get(fkA);
+	check("last time: a kept status lists the same 3 earlier answers for the panel, newest first, with rating and note",
+		Array.isArray(st.last) && st.last.length === 3 && st.last[0].cause === "cause number 1" && st.last[0].rating === "wrong" && st.last[0].rating_note === "it was the backup"
+		&& st.last[2].cause === "cause number 3" && st.last.every((e: any) => /^feed:/.test(e.key) && e.verdict === "nothing" && typeof e.at === "string" && !("snapshot" in e)), J(st.last));
+	const other: any = w.engine.list().find((r: any) => r.key === "feed:999999999999");
+	check("last time: an answer with no earlier one of its kind has an empty `last`", other && J((w.engine.get("feed:999999999999") as any).last) === "[]");
 }
 // --- the queue (step 2)
 {

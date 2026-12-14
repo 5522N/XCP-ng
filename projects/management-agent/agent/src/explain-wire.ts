@@ -97,7 +97,10 @@ export type Record_ = Explanation & { status?: "queued" | "working" | "failed"; 
 	pre?: true; pre_at?: string;
 	/** A follow-up: `pending` while unanswered, `late` (computed on read) after 15 minutes. */
 	asks: (Explanation["asks"][number] & { pending?: boolean; late?: boolean })[] };
-export type Status = { key: string; status: "kept" | "queued" | "working" | "late" | "failed"; position?: number; waiting?: number; started?: string; reason?: string; by?: "owner" | "pre"; explanation?: Record_ };
+/** An earlier answer of the same kind, as the console's "last time" lists it (no snapshot: never the item's text). */
+export type LastRow = { key: string; at: string; verdict: string | null; cause: string; rating?: "right" | "wrong"; rating_note?: string };
+export type Status = { key: string; status: "kept" | "queued" | "working" | "late" | "failed"; position?: number; waiting?: number; started?: string; reason?: string; by?: "owner" | "pre"; explanation?: Record_;
+	/** With an explanation: the earlier answers of the same kind (earlierOf), for the panel's "last time". */ last?: LastRow[] };
 export type ListRow = { key: string; kind: string; status: Status["status"]; verdict: string | null; at: string; by?: "owner" | "pre"; rating?: string; flags: string[]; pre?: true; stale?: string };
 
 /** A refusal with its HTTP status and a fixed one-line text (main.ts maps it to its own HttpError). */
@@ -274,7 +277,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 
 	function statusOf(key: string): Status | undefined {
 		const r = store[key];
-		const prev = hasAnswer(r) ? { explanation: view(r) } : {};
+		const prev = hasAnswer(r) ? { explanation: view(r), last: lastRows(r) } : {};
 		if (running?.key === key) {
 			const late = running.started !== undefined && deps.now() - running.started >= LATE_MS;
 			return { key, status: late ? "late" : "working", by: running.by, ...(running.started !== undefined ? { started: iso(running.started) } : {}), ...prev };
@@ -284,7 +287,12 @@ export function createExplainEngine(deps: ExplainDeps) {
 		if (!r) return undefined;
 		if (r.status === "failed") return { key, status: "failed", reason: r.reason ?? "explain again", ...prev };
 		if (r.status === "queued" || r.status === "working") return { key, status: "failed", reason: "not running: explain again", ...prev };
-		return { key, status: "kept", explanation: view(r) };
+		return { key, status: "kept", explanation: view(r), last: lastRows(r) };
+	}
+	/** The panel's "last time" rows of a record (Task 6): cut like the prompt's, the rating's note only with a rating. */
+	function lastRows(r: Record_): LastRow[] {
+		return earlierOf(r).map((e) => ({ key: e.key, at: e.at, verdict: e.verdict ?? null, cause: oneLine(e.cause, FIELD_CUT),
+			...(e.rating ? { rating: e.rating } : {}), ...(e.rating && e.rating_note ? { rating_note: oneLine(e.rating_note, 200) } : {}) }));
 	}
 
 	// ---- resolution: key → item, rebuilt by code ----
@@ -365,8 +373,9 @@ export function createExplainEngine(deps: ExplainDeps) {
 		out.lines.push(...section("SERIES (readings around the item, local HH:MM=value; series names usable in refs)", lines));
 		return out;
 	}
-	/** "Last time": up to 3 earlier KEPT answers of the same fingerprint, series and direction, or trend; newest first. */
-	function lastTime(r: Resolved): string[] {
+	/** The earlier KEPT answers of the same fingerprint, series and direction, or trend (up to 3, newest first): the prompt's
+	 *  "last time" and the console panel's (`Status.last`) use this one matcher, so the two always list the same answers. */
+	function earlierOf(r: { key: string; kind: Resolved["kind"]; snapshot: Record<string, unknown> }): Record_[] {
 		const same = (e: Record_) => {
 			if (e.key === r.key || !hasAnswer(e) || e.status) return false;
 			const a = e.snapshot ?? {}, b = r.snapshot;
@@ -374,8 +383,11 @@ export function createExplainEngine(deps: ExplainDeps) {
 			if (r.kind === "unusual") return e.kind === "unusual" && a.series === b.series && a.direction === b.direction;
 			return e.kind === "rise" && a.trend === b.trend;
 		};
-		return Object.values(store).filter(same).sort((x, y) => Date.parse(y.at) - Date.parse(x.at)).slice(0, LAST_TIME_MAX)
-			.map((e) => `${localStamp(Date.parse(e.at))} verdict ${e.verdict ?? "unparsed"}: ${oneLine(e.cause, FIELD_CUT)}${e.rating === "wrong" && e.rating_note ? ` (the owner said: ${oneLine(e.rating_note, 200)})` : e.rating ? ` (rated ${e.rating})` : ""}`);
+		return Object.values(store).filter(same).sort((x, y) => Date.parse(y.at) - Date.parse(x.at)).slice(0, LAST_TIME_MAX);
+	}
+	/** "Last time" for the prompt: verdict and cause only, with a wrong rating's note in the owner's words. */
+	function lastTime(r: Resolved): string[] {
+		return earlierOf(r).map((e) => `${localStamp(Date.parse(e.at))} verdict ${e.verdict ?? "unparsed"}: ${oneLine(e.cause, FIELD_CUT)}${e.rating === "wrong" && e.rating_note ? ` (the owner said: ${oneLine(e.rating_note, 200)})` : e.rating ? ` (rated ${e.rating})` : ""}`);
 	}
 	async function buildPrompt(r: Resolved): Promise<{ prompt: string; given: Given }> {
 		const s = r.snapshot;
