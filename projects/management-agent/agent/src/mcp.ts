@@ -29,6 +29,9 @@ import { biosFacts, biosMcpView } from "./bios-view.ts";
 import { auditFacts, auditMcpView } from "./audit-view.ts";
 // Roadmap 3.3: the incident memory, read field by field (pure; facts only for MCP: ids, authors, dates, lengths).
 import { memoryFacts, memoryMcpView } from "./memory-view.ts";
+// Roadmap 3.6 (Explain this): the kept explanations, facts only (explain-view.ts); parseKey is the one judge of a key's shape.
+import { explainMcpList, explainMcpOne } from "./explain-view.ts";
+import { parseKey } from "./explain.ts";
 
 type Deps = {
 	ask: (conv: string, text: string, waitS: number, requestId?: string) => Promise<any>;
@@ -52,6 +55,9 @@ type Deps = {
 	 *  A READ: drafting, confirming and retracting are not here (the owner's Touch ID on the broker page; Claude Code's own
 	 *  entries go through scripts/memory-ctl.sh on the Mac). */
 	memory?: () => Promise<any>;
+	/** Roadmap 3.6 (Explain this, Ruling O): the kept explanations. READS only: `list` is the engine's list (ListRow[]), `get` its
+	 *  GET (Status). There is deliberately no request, rate, ask or lesson dependency here: this module can never start a run. */
+	explain?: { list(since?: string): unknown | Promise<unknown>; get(key: string): unknown | Promise<unknown> };
 	/** Phase 11: the broker's sandboxes view (GET /v1/sandboxes) and a sandbox plan for one owner (POST /v1/plans). */
 	sandboxes?: () => Promise<any>;
 	sandboxPlan?: (owner: string, verb: string, args: Record<string, unknown>) => Promise<any>;
@@ -105,6 +111,11 @@ const TOOLS = [
 	// pattern, refs) as lengths; drafts as a count with the broker page where the owner confirms them.
 	{ name: "agent_memory", description: "The confirmed incident memory (roadmap 3.3): what the owner (Touch ID) or Claude Code recorded about earlier alerts, which triage reads and cites as \"matches memory m<id>\". Facts only: per current entry its id, kind (entry or supersede, with the entry it replaces), author (owner or claude-code), date, the match's fingerprints and duty, the plan ids, and the LENGTHS of its title, cause, fix, pattern and refs (never their text); plus how many drafts wait for the owner and the broker page where the owner confirms them. Read only: Claude Code writes entries with scripts/memory-ctl.sh on the Mac; drafts are confirmed only with the owner's Touch ID.",
 		inputSchema: { type: "object", properties: {} } },
+	// Roadmap 3.6 (explain-view.ts): read only. Verdict, flags, refs, times and the owner's rating as facts; every free-text field
+	// (cause, evidence text, next, follow-ups, rating notes, a failed run's reason) as its length only; the item's text never.
+	{ name: "agent_explain", description: "Kept \"Explain this\" answers (roadmap 3.6): without a key, the list (newest first: key, kind feed/unusual/rise, status, verdict nothing/watch/act, time, whether explained before the owner asked, the owner's rating right/wrong, code-written flags, whether it may be out of date); with a key (feed:<12 hex>, unusual:<series>:<up|down>:<start ms>, rise:<ms>:<trend:ctrl|trend:inlet>, as the list gives it), one answer: verdict, flags, each evidence line's ref (a series@HH:MM, marker@HH:MM, plan, memory or report reference) and whether it resolved, the cited memory ids, the rating, follow-ups with times, and earlier answers of the same kind. The cause, evidence text, NEXT step, follow-up questions and answers, rating notes and a failed run's reason are given as LENGTHS only (the model wrote them from item and guest text: the owner reads them in the console or with cli.ts explain KEY), and the item's own text is not given. Read only: it never starts an explanation; the owner asks for one in the console or with cli.ts explain.",
+		inputSchema: { type: "object", properties: { key: { type: "string", maxLength: 120, description: "an explanation key from the list (omit for the list)" },
+			since: { type: "string", maxLength: 40, description: "list only: kept since this ISO time" } } } },
 	// Incident reports (roadmap 2.3, Task 6; reports-view.ts reportsMcpView): read only. Guest-derived text and cause lines (ruling R) as lengths only.
 	{ name: "agent_reports", description: "Incident reports (one per episode of alerts, written by the agent itself): without an id, the list (newest first, open ones first: kind, status, scope, opened, closed, minutes, alert count, guests down, a one-sentence spoken summary, known pattern); with an id, one report: the facts built in code (plans with id, verb and status; autopilot, guard and hardware actions and iLO lines with their times and text LENGTHS only; temperature min and max; VM outages and guests down with minutes), the episode memory, the next step with its track record, and the cause: at most three model lines, labelled probably, fact-checked against the facts, given as their LENGTHS only (line_chars; a past episode's cause as cause_chars), with dropped lines counted and the reasons given. Alert texts and cause lines are given as lengths only: the owner reads them in the console or with cli.ts reports ID. Read only.",
 		inputSchema: { type: "object", properties: { id: { type: "string", pattern: "^r-[a-z0-9]{6,24}$", description: "a report id from the list (omit for the list)" } } } },
@@ -295,6 +306,19 @@ export function createMcp(d: Deps) {
 				if (!d.memory) throw new RpcError(-32601, "the memory tool is not available here");
 				// memoryFacts never throws: an answer of another shape becomes { error: UNAVAILABLE } (a fixed message).
 				return memoryMcpView(memoryFacts(await d.memory()));
+			}
+			case "agent_explain": {
+				if (!d.explain) throw new RpcError(-32601, "the explain tool is not available here");
+				if (a?.key === undefined) {
+					const since = typeof a?.since === "string" ? a.since : undefined;
+					if (since !== undefined && (since.length > 40 || Number.isNaN(Date.parse(since)))) throw new RpcError(-32602, "since: an ISO time such as 2026-12-11T09:00:00Z");
+					return explainMcpList(await d.explain.list(since));
+				}
+				// parseKey is the engine's own judge: a key of another shape never reaches the store lookup.
+				if (typeof a.key !== "string" || parseKey(a.key) === null) throw new RpcError(-32602, "key: not an explanation key (see the list)");
+				try { return explainMcpOne(await d.explain.get(a.key)); }
+				// The engine's refusals (404 for a key with no kept answer) are fixed one-line texts, but are not echoed: one fixed word.
+				catch { throw new RpcError(-32602, "no explanation is kept for that key"); }
 			}
 			case "agent_bios": {
 				if (!d.bios) throw new RpcError(-32601, "the BIOS tool is not available here");

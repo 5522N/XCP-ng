@@ -663,6 +663,25 @@ async function main() {
 		check("restores: a malformed answer is unreadable", JSON.stringify(m.restores) === JSON.stringify({ unreadable: "the answer was malformed" }), JSON.stringify(m.restores));
 	}
 
+	// Roadmap 3.6 (Explain this, Task 7): the kept explanations are read in-process through deps.explained, copied field by
+	// field into rows (key, kind, status, verdict word, time, rating); no cause, evidence, note or item text is read or kept.
+	{
+		const HOSTILE = "CAUSE-TEXT-from-the-model-192.0.2.7";
+		const listed = [{ key: "feed:0123456789ab", kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T08:00:00.000Z", rating: "right", flags: ["cause_unproven"], cause: HOSTILE, snapshot: { text: HOSTILE }, rating_note: HOSTILE },
+			{ key: "rise:1765700000000:trend:ctrl", kind: "rise", status: "kept", verdict: null, at: "2026-12-14T07:00:00.000Z", flags: [] }, "junk", { key: 5 }];
+		const seen: number[] = [];
+		const s: any = await readSources(deps(scratch(), { explained: (since: number) => { seen.push(since); return listed; } }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("explain: the rows are copied field by field (no cause, snapshot, note or flags), junk rows are dropped, and the window's start is asked for",
+			JSON.stringify(s.explain) === JSON.stringify({ rows: [{ key: "feed:0123456789ab", kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T08:00:00.000Z", rating: "right" }, { key: "rise:1765700000000:trend:ctrl", kind: "rise", status: "kept", verdict: null, at: "2026-12-14T07:00:00.000Z" }] })
+			&& seen[0] === at("2026-12-13T09:00:00Z") && !JSON.stringify(s).includes(HOSTILE), JSON.stringify(s.explain));
+		const none: any = await readSources(deps(scratch()).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("explain: without the dependency there is no source (an older wiring has no section)", !("explain" in none));
+		const bad: any = await readSources(deps(scratch(), { explained: () => { throw new Error(`broken ${HOSTILE}`); } }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("explain: a throwing dependency is one fixed 'could not be read' reason, never its message", JSON.stringify(bad.explain) === JSON.stringify({ unreadable: "the explanations could not be read" }), JSON.stringify(bad.explain));
+		const wrong: any = await readSources(deps(scratch(), { explained: () => "nope" as any }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("explain: an answer that is not a list is unreadable", typeof wrong.explain?.unreadable === "string");
+	}
+
 	for (const d of dirs) rmSync(d, { recursive: true, force: true });
 	// Roadmap 2.2 (host_bios, Task 5): /v1/bios is read once, through bios-view.ts (no notes, no read_error); the digest's
 	// source keeps the plan runs only (hand runs and restores are not experiments the system ran), each as fixed facts with the

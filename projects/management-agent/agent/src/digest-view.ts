@@ -25,9 +25,9 @@ export type ViewSection = { key: string; label: string; lines: ViewLine[]; note?
 /** Section order and labels: the spec's seven, then Task 6b's (start_here is a session list, never a section here). */
 // Roadmap 3.2: the audit trail's anchor last (a stored digest from before it has no such section: it is simply not shown).
 // Roadmap 3.3 Task 5: the incident memory's section after it (ids and counts only).
-const ORDER = ["incidents", "changes", "waiting", "guests", "backups", "capacity", "coming_up", "unusual", "runway", "handled", "trends", "decisions", "audit", "memory"];
+const ORDER = ["incidents", "changes", "waiting", "guests", "backups", "capacity", "coming_up", "unusual", "runway", "handled", "trends", "decisions", "audit", "memory", "explanations"];
 const LABELS: Record<string, string> = { incidents: "Incidents", changes: "Changes", waiting: "Waiting for you", guests: "Guests", backups: "Backups", capacity: "Capacity",
-	coming_up: "Coming up", unusual: "Unusual", runway: "Runway", handled: "Handled without you", trends: "Trends", decisions: "Decisions due", audit: "Audit trail", memory: "Incident memory" };
+	coming_up: "Coming up", unusual: "Unusual", runway: "Runway", handled: "Handled without you", trends: "Trends", decisions: "Decisions due", audit: "Audit trail", memory: "Incident memory", explanations: "Explanations" };
 /** Lines and notes are cut here (digest.ts already cleans and cuts them; this only bounds a hand-edited file). */
 const LINE_MAX = 400, LINES_MAX = 60;
 /** Stored digest ids (digest-wire.ts ID_RE). */

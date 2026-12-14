@@ -1884,5 +1884,52 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("3.6: the owner may write follow-ups to an explain-* conversation (askRefusal allows it; incident-* stays refused)", askRefusal("explain-0123456789") === undefined && askRefusal("incident-x-1") !== undefined);
 }
 
+// ---- agent_explain (roadmap 3.6, Task 7, Ruling O): kept explanations, facts only, never a run ---------------------------------
+{
+	const FK = "feed:0123456789ab";
+	// Every free-text field carries a marker; none of them may appear in any answer.
+	const M = { cause: "CAUSEMARK-the-fan-ate-192.0.2.7", ev: "EVMARK-journal-said-oom", next: "NEXTMARK-restart-vm", note: "NOTEMARK-it-was-backup", ask: "ASKMARK-why-so", ans: "ANSMARK-because", snap: "SNAPMARK-guest-text", reason: "REASONMARK-failed-here", raw: "RAWMARK-unparsed", last: "LASTMARK-old-cause", lastNote: "LASTNOTEMARK" };
+	const status = { key: FK, status: "kept", reason: M.reason, explanation: { key: FK, kind: "feed", snapshot: { text: M.snap }, at: "2026-12-14T10:00:00.000Z", verdict: "act", cause: M.cause,
+		evidence: [{ text: M.ev, ref: "hw.ctrl@10:05", ok: true }, { text: M.ev, ref: `injected ${M.ev}`, ok: false }], memory_cited: ["m3", M.ev], flags: ["cause_unproven", `bad ${M.ev}`], conv: "explain-0123456789", model: "qwen3", prompt_version: "explain-1",
+		rating: "wrong", rating_note: M.note, asks: [{ at: "2026-12-14T10:30:00.000Z", text: M.ask, answer: M.ans }], next: M.next, raw: M.raw, stale: "a memory entry it cited (m3) has since been superseded", lesson: { status: "filed" } },
+		last: [{ key: "feed:aaaaaaaaaaaa", at: "2026-12-13T10:00:00.000Z", verdict: "watch", cause: M.last, rating: "right", rating_note: M.lastNote }] };
+	const rows = [{ key: FK, kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T10:00:00.000Z", rating: "wrong", flags: ["cause_unproven", `bad ${M.cause}`], by: "owner", stale: "x" }, { key: `unusual:hw.ctrl:up:1765700000000`, kind: "unusual", status: "working", verdict: null, at: "2026-12-14T09:00:00.000Z", flags: [] }];
+	const sent: string[] = [];
+	const mcpE = createMcp({ log: () => {}, ask: async () => ({}), submission: async () => ({}), status: async () => ({}), approvals: async () => ({}), watch: async () => ({}), entries: async () => ({}), activity: async () => ({}),
+		explain: { list: (since?: string) => { sent.push(`list ${since}`); return rows; }, get: (key: string) => { sent.push(`get ${key}`); if (key !== FK) throw new Error(`404 ${M.cause}`); return status; } } } as any);
+	const callE = async (args: any) => { const req = fakeReq("POST"), res = fakeRes(); const done = mcpE.handle(req, res);
+		req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agent_explain", arguments: args } })); req.emit("end"); await done; return JSON.parse(res.body); };
+	const lst = await callE({ since: "2026-12-14T00:00:00Z" }), one = await callE({ key: FK });
+	const lt = toolText(lst), ot = toolText(one);
+	check("agent_explain: the list gives key, kind, status, verdict, time, rating, flags and what was asked (since passed on)", JSON.parse(lt).count === 2 && JSON.parse(lt).explanations[0].verdict === "act" && JSON.parse(lt).explanations[0].rating === "wrong" && JSON.parse(lt).explanations[0].by === "owner"
+		&& JSON.parse(lt).explanations[0].flags.length === 1 && sent[0] === "list 2026-12-14T00:00:00Z", lt.slice(0, 300));
+	const oj = JSON.parse(ot);
+	check("agent_explain: one answer gives verdict, flags, refs that resolved, the rating, follow-up times and earlier answers",
+		oj.explanation.verdict === "act" && oj.explanation.evidence[0].ref === "hw.ctrl@10:05" && oj.explanation.evidence[0].ok === true && oj.explanation.rating === "wrong" && oj.explanation.asks[0].at === "2026-12-14T10:30:00.000Z"
+		&& oj.last[0].verdict === "watch" && oj.last[0].rating === "right" && oj.explanation.memory_cited.length === 1 && oj.explanation.stale === true && oj.explanation.lesson_filed === true, ot.slice(0, 600));
+	check("agent_explain: every free-text field is its length only (cause, evidence, next, notes, follow-ups, reason, unparsed reply, earlier causes)",
+		oj.explanation.cause_chars === M.cause.length && oj.explanation.evidence[0].text_chars === M.ev.length && oj.explanation.next_chars === M.next.length && oj.explanation.rating_note_chars === M.note.length
+		&& oj.explanation.asks[0].text_chars === M.ask.length && oj.explanation.asks[0].answer_chars === M.ans.length && oj.reason_chars === M.reason.length && oj.explanation.raw_chars === M.raw.length
+		&& oj.last[0].cause_chars === M.last.length && oj.last[0].rating_note_chars === M.lastNote.length, ot.slice(0, 800));
+	check("agent_explain: none of a fixture's text strings appear anywhere in either answer (not even a ref or flag that carries one)",
+		Object.values(M).every((m) => !lt.includes(m) && !ot.includes(m)) && !ot.includes("192.0.2.7") && !lt.includes("192.0.2.7"), `${lt}\n${ot}`.match(/[A-Z]+MARK[-a-z0-9.]*/g)?.join(",") ?? "");
+	check("agent_explain: the item's own snapshot is not given at all (its length only)", !ot.includes("snapshot\"") && oj.explanation.snapshot_chars > 0 && !ot.includes(M.snap));
+	const bad1 = await callE({ key: "../etc/passwd" }), bad2 = await callE({ key: "feed:ZZZ" }), bad3 = await callE({ key: `unusual:hw.fan1:up:1` }), bad4 = await callE({ since: "not a time" }), nf = await callE({ key: "feed:ffffffffffff" });
+	check("agent_explain: a key of another shape, a series that is not judged and a bad since are refused before any lookup; an unknown key says so in fixed words",
+		[bad1, bad2, bad3, bad4].every((b) => !!b.error) && sent.filter((x) => x.startsWith("get")).length === 2 && !!nf.error && !JSON.stringify(nf).includes(M.cause), JSON.stringify([bad1.error, bad4.error, nf.error]));
+	// Ruling O: the tool can only read. Its dependency object has no request, rate, ask or lesson, and the module has no POST path.
+	const mcpSrc = readFileSync(new URL("../src/mcp.ts", import.meta.url), "utf8");
+	const block = mcpSrc.slice(mcpSrc.indexOf('case "agent_explain"'), mcpSrc.indexOf('case "agent_bios"'));
+	check("agent_explain: the case body calls only explain.list and explain.get (no request, rate, ask or lesson, no fetch)", /d\.explain\.list\(/.test(block) && /d\.explain\.get\(/.test(block) && !/\.(request|rate|ask|lesson)\(|fetch|POST/.test(block));
+	const mainSrcE = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	const wire = mainSrcE.slice(mainSrcE.indexOf("explain: { list: async (since)"), mainSrcE.indexOf("explain: { list: async (since)") + 500);
+	check("main.ts: the MCP endpoint is handed explain list and get only (the engine's request, rate, ask and lesson stay out of reach)", /explainEngine\.list\(since\)/.test(wire) && /explainEngine\.get\(key\)/.test(wire) && !/\.(request|rate|ask|lesson)\(/.test(wire));
+	const tools = (await (async () => { const req = fakeReq("POST"), res = fakeRes(); const done = mcpE.handle(req, res); req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })); req.emit("end"); await done; return JSON.parse(res.body); })()).result?.tools ?? [];
+	check("agent_explain: listed, with no required argument", tools.some((t: any) => t.name === "agent_explain" && !(t.inputSchema.required ?? []).length && t.inputSchema.properties.key && t.inputSchema.properties.since));
+	const mcpNoE = createMcp({ log: () => {}, ask: async () => ({}), submission: async () => ({}), status: async () => ({}), approvals: async () => ({}), watch: async () => ({}), entries: async () => ({}), activity: async () => ({}) } as any);
+	{ const req = fakeReq("POST"), res = fakeRes(); const done = mcpNoE.handle(req, res); req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agent_explain", arguments: {} } })); req.emit("end"); await done;
+		check("agent_explain: without the wiring it says the tool is not available here", !!JSON.parse(res.body).error, res.body.slice(0, 200)); }
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

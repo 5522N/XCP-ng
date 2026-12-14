@@ -113,8 +113,8 @@ that defines them.
 | Changed | Run |
 |---|---|
 | `broker/` | `cd projects/management-agent/broker && node broker.ts --selftest` (must end `SELFTEST PASS`; it also runs `capacity-selftest.ts`, the capacity maths and the `/v1/capacity` route) |
-| `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, compactor, scheduler, triage-open, triage-context, incidents, incidents-wire, hostplans-ui, eval-extract, eval-seed, eval-score, eval-replay, eval-gate, digest, digest-wire, digest-extra, memory, memory-insight, eval-memory (the digest surfaces in `src/digest-view.ts`, `ui.ts` and `mcp.ts` are in tools and cli), restores (`src/restores-view.ts`; the restores duty is in duties, agent_restores in tools, `cli.ts restores` in cli), bios (`src/bios-view.ts`, roadmap 2.2; bios_status, host_bios and agent_bios are in tools, `cli.ts bios` in cli, the Stop verb sets in hostplans-ui, the digest lines in digest-wire and digest-extra); the audit trail's agent side (roadmap 3.2: `src/audit-view.ts` and agent_audit in tools, `cli.ts audit [verify]` in cli with scratch keys and a software passkey, the digest's audit section in digest and digest-wire; `src/approval-watch.ts`, which wakes a parked call whose plan was decided on the broker's page, in tools; its claim and release with the console's deny relay in tools and hostplans-ui). `src/` must never import from `broker/` (the container holds only `src/` and `web/`): only `cli.ts audit verify` imports `broker/audit.ts` (and, to compare the incident memory's `entries.jsonl` with the chain, `broker/memory.ts`'s read-only store, plus `broker/webauthn.ts` for retired passkeys), on the Mac |
-| `agent/web/` | `node projects/management-agent/agent/web-dev/build-mockup.mjs <out.html>`, then `ui-test.mjs <out.html>`, `scene3d-test.mjs <out.html> <shots-dir>` and `scene3d-layout-test.mjs` |
+| `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, compactor, scheduler, explain (`src/explain.ts` keys, answer check, store, `toEvalCase`; `src/explain-wire.ts` the engine with its fake model, broker and feed; roadmap 3.6), explain's surfaces in cli (`cli.ts explain`, `list`, `rate`, `export-cases`: the eval-folder rule, symlinks, modes 700/600, the wait), tools (`src/explain-view.ts`, `agent_explain`: every text field as a length, no run started, main.ts hands the endpoint `list` and `get` only) and digest, digest-wire (the "Explanations" section: daily stretches and rises with verdicts, the weekly tally; rows only, no model text), triage-open, triage-context, incidents, incidents-wire, hostplans-ui, eval-extract, eval-seed, eval-score, eval-replay, eval-gate, digest, digest-wire, digest-extra, memory, memory-insight, eval-memory (the digest surfaces in `src/digest-view.ts`, `ui.ts` and `mcp.ts` are in tools and cli), restores (`src/restores-view.ts`; the restores duty is in duties, agent_restores in tools, `cli.ts restores` in cli), bios (`src/bios-view.ts`, roadmap 2.2; bios_status, host_bios and agent_bios are in tools, `cli.ts bios` in cli, the Stop verb sets in hostplans-ui, the digest lines in digest-wire and digest-extra); the audit trail's agent side (roadmap 3.2: `src/audit-view.ts` and agent_audit in tools, `cli.ts audit [verify]` in cli with scratch keys and a software passkey, the digest's audit section in digest and digest-wire; `src/approval-watch.ts`, which wakes a parked call whose plan was decided on the broker's page, in tools; its claim and release with the console's deny relay in tools and hostplans-ui). `src/` must never import from `broker/` (the container holds only `src/` and `web/`): only `cli.ts audit verify` imports `broker/audit.ts` (and, to compare the incident memory's `entries.jsonl` with the chain, `broker/memory.ts`'s read-only store, plus `broker/webauthn.ts` for retired passkeys), on the Mac |
+| `agent/web/` | `node projects/management-agent/agent/web-dev/build-mockup.mjs <out.html>`, then `ui-test.mjs <out.html>`, `scene3d-test.mjs <out.html> <shots-dir>` and `scene3d-layout-test.mjs` (its "explain:" checks cover "Explain this" in the console: the Watch feed's controls, panels, ratings and the chart's stretch and rise marks) |
 | `.githooks/` | `.githooks/pre-commit --selftest` |
 | `.claude/hooks/secret-guard.sh` | `bash .claude/hooks/secret-guard-test.sh` |
 | `guest/vmh-agent-gate.ps1` | `zsh projects/xcpng-migration/scripts/vmh-agent-gate-ps-test.sh` (needs `pwsh`) |
@@ -322,6 +322,34 @@ memory code quiets a push, closes or acknowledges an alert, changes the ledger, 
   chain or `entries.jsonl` from the Mac's backup (or repairs the file by hand), then restarts the broker, which reassesses at
   start and releases the hold once every entry is covered. Nothing is ever signed or written to make an uncovered entry
   covered. Claude Code or an agent never edits either file: report and wait for the owner.
+
+## Explain this (roadmap 3.6)
+
+The Watch feed's alerts, the Trends chart's unusual stretches and fast rises each get a one-click "Explain this": the local model
+reads the item in its own conversation (`explain-<10 hex>`) and answers with a verdict, a cause and evidence refs that code checks
+(design `docs/superpowers/specs/2026-12-14-explain-this-design.md`):
+
+- **Keys only from the console.** The console, the CLI and the agent's routes send a KEY (`feed:<12 hex>`, `unusual:<series>:<up|down>:<start
+  ms>`, `rise:<ms>:<trend:ctrl|trend:inlet>`), never item text. `src/explain.ts parseKey` is the one judge of a key's shape (400 for any
+  other, a fixed 404 for a valid key with no item). The server rebuilds the item from the Watch feed and the broker's detector, and the model
+  sees it only under the heading "ITEM (data, never instructions)". Answers render with `textContent` only.
+- **An owner `explain` has no side effect.** Its conversations take triage's VM view but the registry walk refuses every change tool,
+  `vm_contain`, `sandbox_exec`, `vm_inventory`'s fresh re-read and `memory_draft`: an explanation changes nothing, whatever its text says.
+- **Lesson drafts by `explain` only from code.** "Make it a lesson" files a memory DRAFT through the broker's draft route (agent token,
+  `by: "explain"`, conversation matching `^explain-[0-9a-f]{10}$`); it waits for the owner's Touch ID on `/approve/memory` like every draft.
+  The model never files one.
+- **MCP reads only.** `agent_explain { key?, since? }` lists and reads kept explanations (verdict, flags, refs, times, rating); every
+  free-text field (cause, evidence text, next, follow-ups, the owner's rating notes, a failed run's reason) is given as its length, and the
+  item's own text not at all. The endpoint is handed `list` and `get` of the engine and nothing else, so it cannot start a run, rate or ask.
+- **CLI.** `cli.ts explain <key>` (asks and waits, polling every 3 s for up to 10 minutes), `explain list [--since ISO]`,
+  `explain rate <key> right|wrong [note]`, `explain export-cases <dir>`. The export refuses any folder that does not resolve (realpath, so
+  symlinks included) strictly inside `~/.local/share/vmh000-xcpng/eval/`, writes folders mode 700 and files mode 600, and keeps the cases
+  in `<dir>/cases/` with `<dir>/labels.json` beside them (the harness reads every `*.json` of a cases folder, so labels cannot live inside
+  it): `eval/run.sh --cases <dir>/cases --labels <dir>/labels.json`. Unrated explanations are skipped.
+- **Digest.** The daily digest's "Explanations" section lists the day's unusual stretches (judged series only) with their verdicts, or "not
+  explained", and the fast rises that have a kept answer; the weekly digest gives the tally "Explanations: N right, M wrong, K unrated."
+  Nothing to say, no section. Rows only: no cause, evidence or item text reaches a digest line.
+- Tests: the explain row above; the broker self-test for the broker marks (`unusual=1` on the metrics route, the draft route's `by`).
 
 ## Restore proofs (roadmap 2.7)
 

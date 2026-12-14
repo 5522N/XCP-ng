@@ -39,6 +39,14 @@
 //        node cli.ts decision add DATE TEXT | done ID | list   the owner's dated decisions (digest ambition 5): written ONLY here,
 //                                          into decisions.json in the agent's volume (DATE an ISO date such as 2026-12-15); the
 //                                          digest lists those overdue and due within 7 days
+//        node cli.ts explain KEY           "Explain this" (roadmap 3.6): asks the agent to explain an item by its key (feed:<12 hex>,
+//                                          unusual:<series>:<up|down>:<start ms>, rise:<ms>:<trend:ctrl|trend:inlet>; the keys the console
+//                                          and `explain list` show) and waits (every 3 s, up to 10 minutes), then prints verdict, cause and
+//                                          evidence as plain text; a run still going after 10 minutes is left running and exits 0 with a note
+//        node cli.ts explain list [--since ISO]      the kept and running explanations (key, status, verdict, time, rating)
+//        node cli.ts explain rate KEY right|wrong [NOTE]   the owner's judgement of an answer (the console's Right / Wrong)
+//        node cli.ts explain export-cases DIR   the rated explanations as an eval case set of their own (roadmap 3.4); DIR must be a
+//                                          folder inside ~/.local/share/vmh000-xcpng/eval/ (anything else, symlinks included, is refused)
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
 //                                          agent's store (a repeat stays quiet / a return is investigated again),
 //                                          never a change on the host
@@ -67,9 +75,13 @@ import { biosFacts, outcomeWords, PHASE_WORDS, UNAVAILABLE as BIOS_UNAVAILABLE }
 // Roadmap 3.3: the incident memory's view shared with the agent (pure module; no side effects).
 import { MEMORY_APPROVE, MEMORY_ID_RE, memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE, type MemoryEntryView } from "./src/memory-view.ts";
 import { approvalFailureWords, auditFacts, BROKER_APPROVE, howText, INTACT_WORDS, memoryWhat, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
-import { existsSync, readFileSync } from "node:fs";
+// Roadmap 3.6: the key judge, the eval-case shape of a rated explanation, and the eval harness's own case writer (all pure of
+// side effects on import: explain.ts and eval/cases.ts only define functions).
+import { parseKey, toEvalCase, type Explanation } from "./src/explain.ts";
+import { saveCase, type Case, type Label } from "./eval/cases.ts";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // localhost, not 127.0.0.1: passkeys (WebAuthn) need a domain RP ID, and the session cookie is per host.
@@ -133,6 +145,102 @@ export function formatWatch(j: any): string[] {
 	if (j.items.length) lines.push("reports (newest first):", ...j.items.map(item));
 	return lines;
 }
+// ---- explain (roadmap 3.6) ------------------------------------------------------------------------------------
+// Everything in an explanation was written by the local model from an item that may quote a guest's journal: every string goes
+// through oneLine() (one record per line) or block() (the cause may span lines), never raw (finding F03).
+/** `explain KEY` / one answer: verdict, cause and evidence as plain text. The first line names the key and the status. */
+export function formatExplain(st: any): string[] {
+	const head = oneLine(`${st?.key ?? "?"}  ${st?.status ?? "unknown"}${st?.by === "pre" ? "  (explained before you asked)" : ""}`);
+	const lines = [head];
+	if (st?.status === "queued") lines.push(oneLine(`waiting: position ${st.position ?? "?"} of ${st.waiting ?? "?"}`));
+	if (st?.status === "failed") lines.push(oneLine(`failed: ${st.reason ?? "explain again"}`));
+	if (st?.status === "late") lines.push(oneLine("still working: late (over 15 minutes); it is given up at 45"));
+	const e = st?.explanation;
+	if (e) {
+		if (st.status !== "kept") lines.push(oneLine(`an earlier answer, from ${e.at ?? "?"}:`));
+		lines.push(oneLine(`verdict: ${e.verdict ?? "none (the reply had no verdict word)"}`));
+		if (e.stale) lines.push(oneLine(`may be out of date: ${e.stale}`));
+		if (Array.isArray(e.flags) && e.flags.length) lines.push(oneLine(`flags: ${e.flags.join(", ")}`));
+		lines.push(...block(`cause: ${e.cause || "not given"}`).split("\n").map((l, i) => (i === 0 ? l : `  ${l}`)));
+		if (Array.isArray(e.evidence) && e.evidence.length) {
+			lines.push("evidence:");
+			for (const v of e.evidence) lines.push(oneLine(`  - ${v.text}${v.ref ? ` [${v.ref}]` : ""}${v.ref && !v.ok ? " (not found in what the agent was given)" : ""}`));
+		}
+		if (e.next) lines.push(oneLine(`next: ${e.next}`));
+		if (e.rating) lines.push(oneLine(`your rating: ${e.rating}${e.rating_note ? ` (${e.rating_note})` : ""}`));
+		if (e.verdict === null && e.raw) lines.push(...block(`unparsed reply: ${e.raw}`).split("\n").map((l, i) => (i === 0 ? l : `  ${l}`)));
+	}
+	return lines;
+}
+/** `explain list`: one line per explanation. */
+export function formatExplainList(j: any): string[] {
+	const rows: any[] = Array.isArray(j?.explanations) ? j.explanations : [];
+	if (!rows.length) return ["no explanations kept"];
+	return rows.map((r) => oneLine(`${r.key}  ${String(r.status).padEnd(7)} ${String(r.verdict ?? "-").padEnd(7)} ${String(r.at ?? "").slice(0, 16).replace("T", " ")}Z${r.rating ? `  rated ${r.rating}` : ""}${r.pre ? "  (before asked)" : ""}${r.stale ? "  (may be out of date)" : ""}${Array.isArray(r.flags) && r.flags.length ? `  [${r.flags.join(", ")}]` : ""}`));
+}
+/** Poll seconds and the overall wait for `explain KEY`: every 3 s, up to 10 minutes. */
+export const EXPLAIN_POLL_MS = 3000, EXPLAIN_WAIT_MS = 600_000;
+/** Wait for an explanation: `first` is the reply to the request; while it is queued, working or late it is polled with `get`
+ *  every EXPLAIN_POLL_MS (an injected `sleep`, so the test needs no clock) until `waitMs` has been spent in polls. Returns the
+ *  last status and whether the wait ran out. One progress line per poll through `progress`. */
+export async function pollExplain(first: any, get: () => Promise<any>, sleep: (ms: number) => Promise<void>, progress: (line: string) => void, waitMs = EXPLAIN_WAIT_MS, pollMs = EXPLAIN_POLL_MS): Promise<{ status: any; timedOut: boolean }> {
+	let st = first, spent = 0;
+	const running = (s: any) => s?.status === "queued" || s?.status === "working" || s?.status === "late";
+	while (running(st)) {
+		if (spent >= waitMs) return { status: st, timedOut: true };
+		progress(oneLine(st.status === "queued" ? `… waiting (position ${st.position ?? "?"} of ${st.waiting ?? "?"})` : `… still working (${Math.round(spent / 1000)} s)`));
+		await sleep(pollMs); spent += pollMs;
+		st = await get();
+	}
+	return { status: st, timedOut: false };
+}
+/** The only folder `export-cases` may write below (the eval harness's own, mode 700: cases hold site data). */
+export const EVAL_BASE = join(homedir(), ".local", "share", "vmh000-xcpng", "eval");
+/** Resolve `p` as realpath would, but for a path that does not exist yet: the longest existing ancestor is resolved through its
+ *  symlinks and the rest appended. A path that exists as a SYMLINK is followed by realpath, so a link out of the eval folder
+ *  shows its true target here. */
+function realResolve(p: string): string {
+	let cur = resolve(p); const rest: string[] = [];
+	while (true) {
+		let present = true;
+		try { lstatSync(cur); } catch { present = false; }
+		if (present) return join(realpathSync(cur), ...rest.reverse());
+		const up = dirname(cur);
+		if (up === cur) return join(cur, ...rest.reverse());
+		rest.push(basename(cur)); cur = up;
+	}
+}
+/** The export folder's real path when it is strictly inside the eval folder, else a refusal line. Both sides are resolved through
+ *  symlinks (a link inside the folder that points out is refused, and so is one that points in from outside, since the path as
+ *  typed must lie inside after resolving). Not race-free (a link made between this check and the write); the folder is the
+ *  owner's own and the command is theirs. */
+export function exportDirCheck(dir: string | undefined, base = EVAL_BASE): { ok: true; dir: string } | { ok: false; why: string } {
+	if (!dir || /[\u0000-\u001f\u007f]/.test(dir)) return { ok: false, why: "a folder is needed" };
+	const real = realResolve(isAbsolute(dir) ? dir : resolve(dir)), root = realResolve(base);
+	const rel = relative(root, real);
+	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return { ok: false, why: `refused: the folder must be inside ${base} (a folder of its own, not that folder itself)` };
+	return { ok: true, dir: real };
+}
+/** Write the rated explanations as a case set: one `<dir>/cases/<conversation>.json` per case through the eval harness's own
+ *  saveCase (folders 700, files 600), and `<dir>/labels.json` (the harness's label file, a JSON array, mode 600) holding this
+ *  export's labels. The labels file sits BESIDE the cases folder, never inside it: loadCases reads every *.json of a cases
+ *  folder and would refuse labels.json as "not a valid case". Run it with `eval/run.sh --cases <dir>/cases --labels
+ *  <dir>/labels.json`. Returns how many cases were written. `explanations` are kept answers (the caller fetched them); unrated ones are skipped. */
+export function exportCases(dir: string, explanations: Explanation[]): { written: number; skipped: number } {
+	const cases: Case[] = [], labels: Label[] = []; let skipped = 0;
+	for (const e of explanations) {
+		if (e?.rating !== "right" && e?.rating !== "wrong") { skipped++; continue; }
+		try { const t = toEvalCase(e); cases.push(t.case as Case); labels.push(t.label as Label); } catch { skipped++; }
+	}
+	for (const c of cases) saveCase(join(dir, "cases"), c);
+	// The harness reads labels.json as a hand-edited array (eval/cases.ts loadLabels); there is no writer for it, so it is written
+	// here in the same shape. A fresh set each time: the folder is this export's own.
+	mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
+	const file = join(dir, "labels.json");
+	writeFileSync(file, `${JSON.stringify(labels, null, 2)}\n`, { mode: 0o600 }); chmodSync(file, 0o600);
+	return { written: cases.length, skipped };
+}
+
 /** `approvals`: one line per plan (the summary is the broker's text, which quotes agent-supplied arguments). */
 export function formatApprovals(j: any): string[] {
 	// Quiet hours: the broker's `starts` (pending host card) and `held` (approved, held until 09:00) texts, when present.
@@ -741,6 +849,42 @@ async function main(args: string[]) {
 		if (!names.length) { err(`usage: cli.ts ${cmd} NAME [NAME…]`); process.exit(2); }
 		const j = await call("POST", "/api/conversations/archive", { action: cmd, names });
 		out(oneLine(j.changed.length ? `${cmd === "archive" ? "archived" : "restored"}: ${j.changed.join(", ")}` : `nothing to ${cmd} (already ${cmd === "archive" ? "archived" : "open"})`));
+	} else if (cmd === "explain") {
+		// Roadmap 3.6 (Explain this). Keys are checked here and again by the agent (explain.ts parseKey is the one judge).
+		const keyArg = (v: string | undefined) => { if (v !== undefined && parseKey(v) !== null) return v; err(oneLine(`cli.ts: explanation key ${v === undefined ? "is missing" : `"${v.slice(0, 60)}" is not valid`} (feed:<12 hex>, unusual:<series>:<up|down>:<ms> or rise:<ms>:<trend:ctrl|trend:inlet>; see cli.ts explain list)`)); process.exit(2); };
+		const sub = args[0];
+		if (sub === "list") {
+			args.shift();
+			const since = opt("since");
+			if (args.length || (since !== undefined && (since.length > 40 || Number.isNaN(Date.parse(since))))) { err("usage: cli.ts explain list [--since ISO]"); process.exit(2); }
+			for (const line of formatExplainList(await call("GET", `/api/explain${since ? `?since=${encodeURIComponent(since)}` : ""}`))) out(line);
+		} else if (sub === "rate") {
+			args.shift();
+			const key = keyArg(args.shift()), rating = args.shift();
+			if (rating !== "right" && rating !== "wrong") { err("usage: cli.ts explain rate KEY right|wrong [NOTE]"); process.exit(2); }
+			const j = await call("POST", `/api/explain/${encodeURIComponent(key)}/rate`, { rating, ...(args.length ? { note: args.join(" ") } : {}) });
+			for (const line of formatExplain(j)) out(line);
+		} else if (sub === "export-cases") {
+			args.shift();
+			const dir = args.shift();
+			if (args.length) { err("usage: cli.ts explain export-cases DIR"); process.exit(2); }
+			const chk = exportDirCheck(dir);
+			if (!chk.ok) { err(oneLine(`cli.ts: ${chk.why}`)); process.exit(2); }
+			// The list gives the rated rows; each answer is read whole (GET /api/explain/<key>) for its evidence and note.
+			const rows: any[] = ((await call("GET", "/api/explain"))?.explanations ?? []).filter((r: any) => (r?.rating === "right" || r?.rating === "wrong") && r.status === "kept" && parseKey(String(r.key)) !== null);
+			const got: Explanation[] = [];
+			for (const r of rows) { const st = await call("GET", `/api/explain/${encodeURIComponent(r.key)}`); if (st?.explanation) got.push(st.explanation as Explanation); }
+			const r = exportCases(chk.dir, got);
+			out(oneLine(`wrote ${r.written} case${r.written === 1 ? "" : "s"} (cases/) and labels.json to ${chk.dir}${r.skipped ? ` (${r.skipped} skipped: not rated or not readable)` : ""}`));
+		} else {
+			const key = keyArg(args.shift());
+			if (args.length) { err("usage: cli.ts explain KEY | list [--since ISO] | rate KEY right|wrong [NOTE] | export-cases DIR"); process.exit(2); }
+			const first = await call("POST", "/api/explain", { key }, REQUEST_LIMIT_MS);
+			const { status, timedOut } = await pollExplain(first, () => call("GET", `/api/explain/${encodeURIComponent(key)}`, undefined, REQUEST_LIMIT_MS), (ms) => new Promise((r) => setTimeout(r, ms)), err);
+			for (const line of formatExplain(status)) out(line);
+			if (timedOut) out(oneLine(`still running after ${EXPLAIN_WAIT_MS / 60_000} minutes: it keeps running in the agent; read it later with cli.ts explain ${key}`));
+			else if (status?.status === "failed") process.exitCode = 1;
+		}
 	} else if (cmd === "ledger") {
 		// Roadmap 0.5: list the ledger, or note a fingerprint as acknowledged or fixed (in the agent's store only).
 		const act = args.shift();
@@ -780,7 +924,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | memory [list|show ID|drafts] | audit [verify] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | memory [list|show ID|drafts] | audit [verify] | conversations | archive NAME… | restore NAME… | explain KEY|list|rate|export-cases | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

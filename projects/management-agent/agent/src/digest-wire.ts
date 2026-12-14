@@ -83,6 +83,10 @@ export type DigestDeps = {
 	/** When the agent process started (epoch ms); default deps.now() when createDigests is called (main.ts calls it once at
 	 *  start). The first-run rule (final review Important 1) compares due windows with it. */
 	startedAt?: number; // Ruling O: the first-start marker takes this value on a fresh store
+	/** Roadmap 3.6 (Explain this): the kept explanations since an epoch-ms time, as explain-wire.ts list() gives them (rows with a
+	 *  key, kind, status, verdict word, time and rating, never item or answer text). Absent: the digest has no explanations section;
+	 *  a throw makes the section's one "could not read" line. */
+	explained?(since: number): Maybe<unknown[]>;
 };
 
 /** The model summary's time limit (spec: "If the model is unavailable or slow (limit 60 s), the digest is complete without"). */
@@ -484,6 +488,14 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 	const bios = await biosP;
 	const audit = await auditP;
 	const memory = await memoryP;
+	// Roadmap 3.6: the kept explanations (in-process), copied field by field into rows the digest builder reads; nothing the
+	// model wrote (cause, evidence, notes) is read here, and the item's text is not in a list row.
+	const explain = deps.explained ? await source(async () => {
+		const rows = await deps.explained!(Math.min(from, to - 1));
+		if (!Array.isArray(rows)) throw new Malformed("the answer was malformed");
+		return { rows: rows.filter(isObj).map((r) => ({ key: str(r.key) ? r.key : "", kind: str(r.kind) ? r.kind : "", status: str(r.status) ? r.status : "", verdict: str(r.verdict) ? r.verdict : null,
+			at: str(r.at) ? r.at : "", ...(str(r.rating) ? { rating: r.rating } : {}) })).filter((r) => r.key && r.at) };
+	}, () => "the explanations could not be read") : undefined;
 	// Task 6b, ambition 5: the owner's decisions (in-process, from decisions.json).
 	const decisions = await source(async () => {
 		if (!deps.decisions) throw new Malformed("decisions are not wired in");
@@ -509,7 +521,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		return { weeks, outages, ...(b.outages.length >= OUTAGES_ROUTE_MAX ? { truncated: true } : {}) };
 	}) : undefined;
 	return { reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
-		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, audit, memory, ...(trends ? { trends } : {}) } as DigestSources;
+		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, audit, memory, ...(explain !== undefined ? { explain } : {}), ...(trends ? { trends } : {}) } as DigestSources;
 }
 
 /** Roadmap 2.2: a host_bios plan's { setting, value } from its resolved fields, only when both are of the catalogue's word

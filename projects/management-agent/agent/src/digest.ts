@@ -34,6 +34,8 @@ import { SKIP_TEXT, type RestoresFacts } from "./restores-view.ts";
 import { approvalFailureWords, INTACT_WORDS, type AuditDigest } from "./audit-view.ts";
 // Roadmap 3.3 Task 5: the incident memory's digest facts (a type only: digest.ts stays free of the memory modules at run time).
 import type { MemoryDigest } from "./memory-insight.ts";
+// Roadmap 3.6 (Explain this): which series get unusual marks (so which departures can have an explanation key).
+import { JUDGED_SERIES } from "./explain.ts";
 
 // ------------------------------------------------------------------------------------------------ types
 
@@ -127,7 +129,14 @@ export type DigestSources = {
 	 *  entry ids and counts only (never title, cause, fix or reason text). Absent (older wiring, pure tests) gives no section;
 	 *  unreadable gives ONE line in the memory section. */
 	memory?: Src<MemoryDigest>;
+	/** Roadmap 3.6 (Explain this): the kept explanations in the period, rows only (explain-wire.ts list(): key, kind, status,
+	 *  verdict word, time, the owner's rating; never a cause, evidence or item text). Absent (older wiring, pure tests) gives no
+	 *  section; unreadable gives ONE line in the explanations section. */
+	explain?: Src<ExplainDigest>;
 };
+/** One kept explanation as the digest reads it (a subset of explain-wire.ts ListRow). `at` is the answer's time (ISO). */
+export type ExplainRowFact = { key: string; kind: string; status: string; verdict: string | null; at: string; rating?: string };
+export type ExplainDigest = { rows: ExplainRowFact[] };
 /** Roadmap 2.2: a host_bios plan's setting and value (bios-view.ts word shape). */
 export type BiosTarget = { setting: string; value: string };
 /** Roadmap 2.2: one finished experiment as the digest keeps it (fixed facts; the verdict is the broker's, verbatim, or null). */
@@ -145,7 +154,10 @@ export type Digest = {
 		/** Roadmap 3.2: the audit trail's anchor (head seq and 16 hex) and the period's record count; absent without the source. */
 		audit?: Section;
 		/** Roadmap 3.3 Task 5: the incident memory (ids and counts only); absent without the source. */
-		memory?: Section };
+		memory?: Section;
+		/** Roadmap 3.6: the day's unusual stretches and fast rises with their verdicts (daily and since), the weekly rating tally;
+		 *  absent without the source or when there is nothing to say. */
+		explanations?: Section };
 	spoken: string;
 	summary: { lines: string[]; dropped: { count: number; reasons: string[] } } | null;
 	/** Ambition 7 (kind since only): the session's "start here" list, code-built (digest-extra.ts startHere). */
@@ -532,7 +544,8 @@ export function buildDigest(kind: DigestKind, from: number, to: number, src: Dig
 		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section,
 			unusual: unusual.section, runway: runwaySection(s.capacity, s.restores), handled: handledSection(handledWithoutYou(s, from, to)), ...(trends ? { trends: trends.section } : {}),
 			decisions: decisionsSection(s.decisions, to), ...(s.audit !== undefined ? { audit: auditSection(s.audit) } : {}),
-			...(s.memory !== undefined ? { memory: memorySection(s.memory) } : {}) },
+			...(s.memory !== undefined ? { memory: memorySection(s.memory) } : {}),
+			...explanationsPart(s.explain, kind, from, to, unusual.list) },
 		spoken: spokenOf(kind, inc, w, g, bk, cap),
 		summary: null,
 		...(unusual.list.length ? { unusual_list: unusual.list } : {}),
@@ -600,6 +613,48 @@ function memorySection(m: unknown): Section {
 	if (Array.isArray(x.may_not_hold) && x.may_not_hold.length) lines.push(`Fixes that may not hold (computed from the kept reports): ${memCount(x.may_not_hold, "entry", "entries")}.`);
 	if (Array.isArray(x.obsolete) && x.obsolete.length) lines.push(`Possibly obsolete (at least 180 days old, every plan older, no match in the kept history: reports 90 days, ledger 30 days; never retracted by itself): ${memCount(x.obsolete, "entry", "entries")}.`);
 	return { lines };
+}
+
+/** The verdict words as a line says them. */
+const VERDICT_WORDS: Record<string, string> = { nothing: "verdict nothing to do", watch: "verdict watch", act: "verdict act" };
+const ALL_JUDGED = new Set<string>(JUDGED_SERIES);
+/**
+ * Roadmap 3.6 (Explain this): "Explanations" in the digest, in fixed words from keys, verdict words, times and counts only (the
+ * lines pass whole to MCP, so no cause, evidence, note or item text can reach one).
+ *   daily / since: each unusual stretch of the period (the departures list, judged series only) with its verdict, or "not
+ *     explained"; and each fast rise whose marker falls in the period and that has a kept answer, with its verdict. A rise
+ *     nobody explained cannot be listed here (the digest has no list of markers: only a kept answer names one).
+ *   weekly: the tally "Explanations: N right, M wrong, K unrated." over the answers kept in the period.
+ * Nothing to say (no source, no stretch, no rise, no kept answer) gives no section at all; an unreadable source gives one line.
+ * Not one of the model's facts (SECTION_KEYS): verdict words are noise to its summary and it must not restate them.
+ */
+function explanationsPart(src: unknown, kind: DigestKind, from: number, to: number, stretches: { series: string; label: string; direction: "up" | "down"; since: number; hours: number; since_clamped?: true }[]): { explanations?: Section } {
+	if (src === undefined) return {};
+	const bad = problem(src, "object", "rows");
+	if (bad) return { explanations: { lines: [unreadableLine("the explanations", bad)] } };
+	const kept = ((src as ExplainDigest).rows).filter((r): r is ExplainRowFact => isObj(r) && str(r.key) && str(r.at) && r.status === "kept");
+	const word = (r: ExplainRowFact | undefined) => (!r ? "not explained" : (r.verdict && VERDICT_WORDS[r.verdict]) || "explained, no clear verdict");
+	const lines: string[] = [];
+	if (kind === "weekly") {
+		const mine = kept.filter((r) => inWindow(ms(r.at), from, to));
+		if (!mine.length) return {};
+		const right = mine.filter((r) => r.rating === "right").length, wrong = mine.filter((r) => r.rating === "wrong").length;
+		return { explanations: { lines: [`Explanations: ${right} right, ${wrong} wrong, ${mine.length - right - wrong} unrated.`] } };
+	}
+	// A stretch's key is unusual:<series>:<up|down>:<start hour ms>; a departure that began before the broker's look-back
+	// (since_clamped) has a true start that is not known here, so any kept answer of the same series and direction that starts at
+	// or before it (and not more than 30 days earlier) is taken.
+	const unusualRows = kept.map((r) => ({ r, m: /^unusual:([a-z0-9.]+):(up|down):(\d{1,15})$/.exec(r.key) })).filter((x) => x.m !== null);
+	for (const u of stretches) {
+		if (!ALL_JUDGED.has(u.series)) continue;
+		const exact = unusualRows.find((x) => x.m![1] === u.series && x.m![2] === u.direction && Number(x.m![3]) === u.since);
+		const clamped = u.since_clamped ? unusualRows.find((x) => x.m![1] === u.series && x.m![2] === u.direction && Number(x.m![3]) <= u.since && u.since - Number(x.m![3]) <= 30 * DAY) : undefined;
+		lines.push(`${clean(u.label, 64)}: ${u.direction === "up" ? "high" : "low"} since ${u.since_clamped ? "at least " : ""}${when(u.since)} (${u.hours} h${u.since_clamped ? " or more" : ""}): ${word((exact ?? clamped)?.r)}.`);
+	}
+	const rises = kept.map((r) => ({ r, m: /^rise:(\d{1,15}):trend:(ctrl|inlet)$/.exec(r.key) })).filter((x) => x.m !== null && inWindow(Number(x.m[1]), from, to))
+		.sort((a, b) => Number(a.m![1]) - Number(b.m![1]));
+	for (const x of rises) lines.push(`Fast rise of the ${x.m![2] === "ctrl" ? "controller" : "inlet"} temperature at ${when(Number(x.m![1]))}: ${word(x.r)}.`);
+	return lines.length ? { explanations: { lines: capLines(lines, "explanations") } } : {};
 }
 
 /** The stored spoken line (code only; the model never writes it). */

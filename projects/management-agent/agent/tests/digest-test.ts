@@ -7,6 +7,7 @@ process.env.TZ = "Europe/London";
 import { buildDigest, checkSummary, type DigestSources, spokenDigestLine, summaryPrompt } from "../src/digest.ts";
 import { basicLineProblem, DUTY_WORDS, DUTIES_DISTINCT, dutyMatchers } from "../src/reports-insight.ts";
 import type { Report } from "../src/reports.ts";
+import { digestConsoleView, digestMcpView } from "../src/digest-view.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -275,6 +276,44 @@ check("a non-finite built or window does not throw; built is then empty ('unknow
 	check("audit: no audit key says nothing is recorded", /^Audit trail: the broker holds no audit key, so nothing is recorded \(no audit key\)\.$/.test(al(withA({ ...base, key: false, note: "no audit key", head: null, verify: null }))[0] ?? ""));
 	check("audit: an unreadable source is one line naming it", /^Could not read audit trail: the broker answered HTTP 404\.$/.test(al(withA({ unreadable: "the broker answered HTTP 404" }))[0] ?? ""));
 	check("audit: the section is not in the model's facts (summary prompt holds no head hash)", !summaryPrompt(ok).includes(AH) && !/Audit trail/.test(summaryPrompt(ok)));
+}
+
+// ---- Explanations section (roadmap 3.6, Task 7) -----------------------------------------------------------------------------
+{
+	const SINCE = Date.parse("2026-12-12T03:00:00Z");
+	const dep = (extra: Record<string, unknown> = {}) => ({ since: SINCE, label: "controller temperature", z: 5.1, direction: "up", hours: 6, series: "hw.ctrl", ...extra });
+	const row = (key: string, over: Record<string, unknown> = {}) => ({ key, kind: key.split(":")[0], status: "kept", verdict: "watch", at: "2026-12-12T04:00:00.000Z", ...over });
+	const build = (kind: "daily" | "weekly" | "since", explain: unknown, unusual: unknown[] = []) => buildDigest(kind, FROM, TO, { ...quiet(), capacity: { ...(quiet().capacity as object), unusual, unusual_status: { state: "judged", judged: 6 } }, ...(explain === undefined ? {} : { explain }) } as DigestSources);
+	const xl = (d: ReturnType<typeof build>) => ((d.sections as any).explanations?.lines ?? []).map((l: any) => (typeof l === "string" ? l : l.text));
+	check("explanations: no source means no section", (build("daily", undefined, [dep()]).sections as any).explanations === undefined);
+	check("explanations: a source with nothing to say (no stretch, no rise, no kept answer) gives no section", (build("daily", { rows: [] }).sections as any).explanations === undefined && (build("weekly", { rows: [] }).sections as any).explanations === undefined);
+	const k1 = `unusual:hw.ctrl:up:${SINCE}`;
+	const d1 = build("daily", { rows: [row(k1, { verdict: "act" }), row("unusual:hw.cpu1:up:1", { verdict: "nothing" })] }, [dep()]);
+	check("explanations (daily): a stretch of the day with its verdict in fixed words", xl(d1).length === 1 && /^controller temperature: high since 12 Dec 03:00 \(6 h\): verdict act\.$/.test(xl(d1)[0]), JSON.stringify(xl(d1)));
+	const d2 = build("daily", { rows: [] }, [dep(), dep({ series: "hw.inlet", label: "inlet temperature", direction: "down", since: SINCE + 3600_000 })]);
+	check("explanations (daily): a stretch nobody explained says 'not explained'", xl(d2).length === 2 && xl(d2).every((l: string) => /: not explained\.$/.test(l)), JSON.stringify(xl(d2)));
+	check("explanations (daily): a series the explainer does not judge (a VM series) gets no line", xl(build("daily", { rows: [] }, [dep({ series: "vm.00000000-0000-4000-8000-0000000000aa.cpu", label: "vm-alpha CPU" })])).length === 0);
+	const riseAt = Date.parse("2026-12-12T05:20:00Z");
+	const d3 = build("daily", { rows: [row(`rise:${riseAt}:trend:ctrl`, { verdict: "watch" }), row(`rise:${Date.parse("2026-12-01T05:20:00Z")}:trend:inlet`, { verdict: "act" }), row(`rise:${riseAt + 1}:trend:inlet`, { status: "working", verdict: null })] });
+	check("explanations (daily): a fast rise in the period with its kept verdict; rises outside it and unfinished ones are left out", xl(d3).length === 1 && /^Fast rise of the controller temperature at 12 Dec 05:20: verdict watch\.$/.test(xl(d3)[0]), JSON.stringify(xl(d3)));
+	check("explanations (daily): a kept answer with no verdict word says so", /explained, no clear verdict/.test(xl(build("daily", { rows: [row(k1, { verdict: null })] }, [dep()]))[0]));
+	check("explanations (daily): a clamped stretch takes the kept answer of the same series and direction that starts at or before it", /verdict act/.test(xl(build("daily", { rows: [row(`unusual:hw.ctrl:up:${SINCE - 5 * 24 * 3600_000}`, { verdict: "act" })] }, [dep({ since_clamped: true })]))[0]) && /not explained/.test(xl(build("daily", { rows: [row(`unusual:hw.ctrl:up:${SINCE - 5 * 24 * 3600_000}`, { verdict: "act" })] }, [dep()]))[0]));
+	check("explanations (since): the live view lists them as the daily does", xl(build("since", { rows: [row(k1)] }, [dep()])).length === 1);
+	const wk = build("weekly", { rows: [row("feed:aaaaaaaaaaaa", { rating: "right" }), row("feed:bbbbbbbbbbbb", { rating: "right" }), row("feed:cccccccccccc", { rating: "wrong" }), row("feed:dddddddddddd"), row("feed:eeeeeeeeeeee", { at: "2026-11-01T00:00:00.000Z", rating: "right" }), row("feed:ffffffffffff", { status: "failed" })] }, [dep()]);
+	check("explanations (weekly): the tally of the period's kept answers, no stretch lines", JSON.stringify(xl(wk)) === JSON.stringify(["Explanations: 2 right, 1 wrong, 1 unrated."]), JSON.stringify(xl(wk)));
+	check("explanations (weekly): no kept answer in the period gives no section", (build("weekly", { rows: [row("feed:eeeeeeeeeeee", { at: "2026-11-01T00:00:00.000Z" })] }).sections as any).explanations === undefined);
+	const dx = build("daily", { unreadable: "the explanations could not be read" });
+	check("explanations: an unreadable source is one line naming it", JSON.stringify(xl(dx)) === JSON.stringify(["Could not read the explanations: the explanations could not be read."]), JSON.stringify(xl(dx)));
+	check("explanations: a malformed source is one line too, not a throw", xl(build("daily", { rows: "no" })).length === 1 && xl(build("daily", "x")).length === 1);
+	{
+		const dv: any = buildDigest("daily", FROM, TO, { ...quiet(), explain: { rows: [row(k1, { verdict: "act" })] }, capacity: { ...(quiet().capacity as object), unusual: [dep()], unusual_status: { state: "judged", judged: 6 } } } as DigestSources);
+		const cv: any = digestConsoleView({ ...dv, id: "2026-12-12" }), mv: any = digestMcpView({ ...dv, id: "2026-12-12" }, "2026-12-12");
+		const vsec = (cv.sections ?? []).find((x: any) => x.key === "explanations");
+		check("explanations: the console view shows the section last, labelled Explanations, and the MCP view carries its fixed-word lines whole",
+			!!vsec && vsec.label === "Explanations" && cv.sections[cv.sections.length - 1].key === "explanations" && /verdict act/.test(JSON.stringify(mv)), JSON.stringify(cv.sections?.map((x: any) => x.key)));
+	}
+	check("explanations: the section is not in the model's facts (the summary prompt has no verdict line)", !/Explanations/.test(summaryPrompt(d1)) && !/verdict act/.test(summaryPrompt(d1)));
+	check("explanations: no model text can reach a line (rows carry no cause; a hostile label is cleaned)", !/\u001b/.test(xl(build("daily", { rows: [] }, [dep({ label: "ctrl\u001b[31m hot" })])).join("")));
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

@@ -526,6 +526,9 @@ const digests = createDigests({
 	mode: DIGEST,
 	// Roadmap 3.3 Task 5 fix round 1: the memory section's fix checks use the same coverage floor and plan cache as the tick.
 	reportsSince: () => reportsCoveredFrom(), planCache: memoryPlanCache,
+	// Roadmap 3.6: the kept explanations for the digest's "Explanations" section (rows only: key, kind, verdict, time, rating; the
+	// engine is created further down, so this reads it lazily and says "not wired in" while it is missing).
+	explained: (since) => { if (!explainEngine) throw new Error("not wired in"); return explainEngine.list(since); },
 });
 // Roadmap 3.2: a plan approved (or denied) on the broker's page gets no console relay (since stage 2 every approval is made
 // there), so this watcher wakes its parked call with the same signal (every 5 s while an agent plan waits, once a minute
@@ -626,6 +629,10 @@ const mcp = createMcp({
 	audit: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "audit?verify=1"),
 	// Roadmap 3.3: agent_memory (memory-view.ts memoryMcpView: ids, authors, dates and lengths, never the text).
 	memory: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "memory"),
+	// Roadmap 3.6 (Ruling O): agent_explain READS the kept explanations (explain-view.ts keeps every text field as a length). Only
+	// list() and get() of the engine are handed over: no request, rate, ask or lesson, so the MCP endpoint can never start a run.
+	explain: { list: async (since) => { await explainEngine?.refresh(); return explainEngine ? explainEngine.list(since) : []; },
+		get: async (key) => { if (!explainEngine) throw new Error("not ready"); await explainEngine.refresh(); return explainEngine.get(key); } },
 	// Phase 11: sandbox tools for harnesses (mcp.ts sandboxView keeps guest text out). A policy-approved plan is executed at
 	// once, as the agent's own tools do; a held operation lock (423) leaves it approved for the harness to retry.
 	sandboxes: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "sandboxes"),

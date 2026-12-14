@@ -11,15 +11,16 @@
 //     reply to the bytes written on stdout and stderr is tested, and a mistake in the stubs cannot reach the
 //     Keychain or the agent (AGENT_URL also points at a .invalid name that never resolves).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { auditPaths, block, formatActivity, formatApprovals, formatAudit, verifyAuditFiles, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatBios, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { auditPaths, block, formatActivity, formatApprovals, formatAudit, verifyAuditFiles, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatBios, formatExplain, formatExplainList, pollExplain, exportDirCheck, exportCases, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 // Incident reports Task 6: the console views feed `cli.ts reports [ID]` (the same /api/view routes).
 import { fixtureState, GUEST_MARKERS, REPORT_A, REPORT_B } from "./reports-view-fixture.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView } from "../src/reports-view.ts";
+import { loadCases, loadLabels } from "../eval/cases.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -685,6 +686,84 @@ try {
 	check("audit: no key says so with the broker's note", /^audit trail: no records yet; 0 records; NO audit key \(no audit key\)$/.test(fk[0]), JSON.stringify(fk));
 	const ea = run(["audit"], { status: 200, body: JSON.stringify(view) });
 	check("e2e audit: GET /api/view/audit (no verify asked), printed", ea.code === 0 && ea.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/audit") && !ea.stderr.includes("verify=1") && /^audit trail: head seq 7/.test(ea.stdout), JSON.stringify(ea));
+}
+
+// ---- 5. Explain this (roadmap 3.6, Task 7): the formatters, the wait, the export folder rule, and the commands end to end -------
+{
+	const FK = "feed:0123456789ab", RK = "rise:1765700000000:trend:ctrl";
+	const mk = (key: string, over: Record<string, unknown> = {}) => ({ key, kind: key.split(":")[0], snapshot: { text: "controller hot 192.0.2.7" }, at: "2026-12-14T10:00:00.000Z", verdict: "act", cause: `probably the fan${ESCS}\n${FORGED}`,
+		evidence: [{ text: `temp rose${ESCS}`, ref: "hw.ctrl@10:05", ok: true }, { text: "no ref given", ref: null, ok: false }, { text: "bad ref", ref: "memory m99", ok: false }], memory_cited: [], flags: ["cause_unproven"], conv: `explain-${createHash("sha256").update(key).digest("hex").slice(0, 10)}`,
+		model: "m", prompt_version: "explain-1", asks: [], next: "check the fan", ...over });
+	const kept = { key: FK, status: "kept", explanation: mk(FK, { rating: "wrong", rating_note: `it was the backup${ESCS}` }) };
+	const fe = formatExplain(kept).join("\n");
+	check("explain: verdict, cause, evidence with refs, next and the owner's rating are printed as plain text",
+		/^feed:0123456789ab {2}kept/.test(fe) && /\nverdict: act\n/.test(fe) && /cause: probably the fan/.test(fe) && fe.includes("  - no ref given\n") && fe.includes("[hw.ctrl@10:05]")
+		&& /\[memory m99\] \(not found in what the agent was given\)/.test(fe) && fe.includes("next: check the fan") && fe.includes("your rating: wrong (it was the backup"), fe);
+	check("explain: control characters in the model's text are escaped and a forged line cannot start a record", controlsIn(fe.replace(/\n/g, "")) === 0 && !fe.split("\n").some((l) => l.startsWith("2026-01-01")) && fe.split("\n").some((l) => l.startsWith("  2026-01-01")), JSON.stringify(fe));
+	check("explain: a failed, a queued and a late status say so in one line each",
+		/failed: not running/.test(formatExplain({ key: FK, status: "failed", reason: "not running: explain again" }).join("\n")) && /position 2 of 3/.test(formatExplain({ key: FK, status: "queued", position: 2, waiting: 3 }).join("\n")) && /late/.test(formatExplain({ key: FK, status: "late" }).join("\n")));
+	const lst = formatExplainList({ explanations: [{ key: FK, kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T10:00:00.000Z", rating: "right", flags: [], pre: true }, { key: RK, kind: "rise", status: "working", verdict: null, at: "2026-12-14T09:00:00.000Z", flags: [], stale: `x${ESCS}` }] });
+	check("explain list: one line per explanation with key, status, verdict, time, rating", lst.length === 2 && /^feed:0123456789ab {2}kept {4}act {5}2026-12-14 10:00Z {2}rated right {2}\(before asked\)$/.test(lst[0]) && controlsIn(lst.join("")) === 0 && formatExplainList({ explanations: [] })[0] === "no explanations kept", JSON.stringify(lst));
+
+	// the wait: every poll sleeps 3 s (a fake sleep), queued -> working -> kept; and a wait that runs out
+	const slept: number[] = [], prog: string[] = [];
+	const seq = [{ status: "working", key: FK }, { status: "kept", key: FK, explanation: mk(FK) }];
+	let n = 0;
+	const r1 = await pollExplain({ status: "queued", key: FK, position: 1, waiting: 1 }, async () => seq[n++], async (ms) => { slept.push(ms); }, (l) => prog.push(l));
+	check("explain wait: polls every 3 s until the answer is kept, one progress line per poll", r1.status.status === "kept" && !r1.timedOut && JSON.stringify(slept) === "[3000,3000]" && prog.length === 2 && /waiting/.test(prog[0]), JSON.stringify([slept, prog]));
+	let polls = 0;
+	const r2 = await pollExplain({ status: "working", key: FK }, async () => { polls++; return { status: "working", key: FK }; }, async () => {}, () => {});
+	check("explain wait: gives up after 10 minutes (200 polls of 3 s) and says it timed out, with the status", r2.timedOut && polls === 200 && r2.status.status === "working", String(polls));
+	const r3 = await pollExplain({ status: "kept", key: FK }, async () => { throw new Error("no poll"); }, async () => {}, () => {});
+	check("explain wait: an already kept answer is not polled", r3.status.status === "kept" && !r3.timedOut);
+
+	// the export folder rule (a scratch base; the real one is ~/.local/share/vmh000-xcpng/eval/)
+	const base = join(tmp, "evalbase"), outside = join(tmp, "outside");
+	mkdirSync(base, { recursive: true }); mkdirSync(outside, { recursive: true });
+	symlinkSync(outside, join(base, "link-out")); symlinkSync(join(base, "inner"), join(base, "link-in"));
+	mkdirSync(join(base, "inner"));
+	check("export-cases: a folder inside the eval folder is accepted, also one that does not exist yet", exportDirCheck(join(base, "set1"), base).ok === true && exportDirCheck(join(base, "a", "b"), base).ok === true);
+	check("export-cases: /tmp/x, the eval folder itself, a sibling and .. are refused",
+		["/tmp/x", base, join(tmp, "outside"), join(base, "..", "outside"), join(base, "set", "..", "..", "evalbase2")].every((d) => exportDirCheck(d, base).ok === false) && exportDirCheck(undefined, base).ok === false && exportDirCheck("", base).ok === false);
+	check("export-cases: a symlink inside the eval folder that points out is refused, one that points in is fine", exportDirCheck(join(base, "link-out"), base).ok === false && exportDirCheck(join(base, "link-out", "sub"), base).ok === false && exportDirCheck(join(base, "link-in"), base).ok === true);
+	check("export-cases: a control character in the folder name is refused", exportDirCheck(join(base, "a\nb"), base).ok === false);
+
+	// the export itself: through toEvalCase and the eval harness's own writer, read back by the real reader
+	const out1 = join(base, "set-direct");
+	const wr = exportCases(out1, [mk(FK, { rating: "right" }) as any, mk(RK, { rating: "wrong", rating_note: "it was the backup" }) as any, mk("feed:aaaaaaaaaaaa") as any]);
+	const cs = loadCases(join(out1, "cases")), lb = loadLabels(join(out1, "labels.json"));
+	check("export-cases: rated explanations become cases and labels the real eval reader loads; the unrated one is skipped", wr.written === 2 && wr.skipped === 1 && cs.length === 2 && lb.size === 2 && [...lb.values()].some((l) => l.verdict === "fault" && l.note === "it was the backup") && [...lb.values()].some((l) => l.verdict === "expected"), JSON.stringify(wr));
+	const modeOf = (f: string) => (statSync(f).mode & 0o777).toString(8);
+	check("export-cases: the folder is mode 700 and every file mode 600", modeOf(out1) === "700" && modeOf(join(out1, "cases")) === "700" && readdirSync(join(out1, "cases")).every((f) => modeOf(join(out1, "cases", f)) === "600") && modeOf(join(out1, "labels.json")) === "600", JSON.stringify([modeOf(out1), modeOf(join(out1, "cases"))]));
+
+	// end to end
+	const e1 = run(["explain", FK], { status: 200, body: JSON.stringify(kept) });
+	check("e2e explain KEY: POSTs only the key, prints verdict, cause and evidence, exits 0, no control byte",
+		e1.code === 0 && e1.stderr.includes(`STUB fetch POST http://agent.invalid:8470/api/explain BODY {"key":"${FK}"}`) && /verdict: act/.test(e1.stdout) && /cause: probably the fan/.test(e1.stdout) && e1.stdout.includes("[hw.ctrl@10:05]") && controlsIn(e1.stdout.replace(/\n/g, "")) === 0, JSON.stringify(e1));
+	const e2 = run(["explain", "feed:not-a-key"], "none"), e3 = run(["explain"], "none");
+	check("e2e explain: a malformed or missing key is a usage error (exit 2) and no request is made", e2.code === 2 && e3.code === 2 && !e2.stderr.includes("STUB fetch") && !e3.stderr.includes("STUB fetch"), JSON.stringify([e2, e3]));
+	const ef = run(["explain", FK], { status: 200, body: JSON.stringify({ key: FK, status: "failed", reason: "not running: explain again" }) });
+	check("e2e explain: a failed run prints its reason and exits 1", ef.code === 1 && /failed: not running/.test(ef.stdout), JSON.stringify(ef));
+	const el = run(["explain", "list", "--since", "2026-12-14T00:00:00Z"], { status: 200, body: JSON.stringify({ explanations: [{ key: FK, kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T10:00:00.000Z", flags: [] }] }) });
+	check("e2e explain list: GET /api/explain?since=, one line", el.code === 0 && el.stderr.includes("GET http://agent.invalid:8470/api/explain?since=2026-12-14T00%3A00%3A00Z") && /^feed:0123456789ab/.test(el.stdout), JSON.stringify(el));
+	const elb = run(["explain", "list", "--since", "yesterday"], "none");
+	check("e2e explain list: a --since that is not a time is a usage error", elb.code === 2 && !elb.stderr.includes("STUB fetch"), JSON.stringify(elb));
+	const er = run(["explain", "rate", FK, "wrong", "it", "was", "the", "backup"], { status: 200, body: JSON.stringify(kept) });
+	check("e2e explain rate: POSTs the rating and the note to the key's rate route", er.code === 0 && er.stderr.includes(`POST http://agent.invalid:8470/api/explain/${encodeURIComponent(FK)}/rate BODY {"rating":"wrong","note":"it was the backup"}`), JSON.stringify(er));
+	const erb = run(["explain", "rate", FK, "maybe"], "none");
+	check("e2e explain rate: a rating other than right or wrong is a usage error", erb.code === 2 && !erb.stderr.includes("STUB fetch"), JSON.stringify(erb));
+	// export-cases: HOME is the scratch folder, so the eval folder is <tmp>/.local/share/vmh000-xcpng/eval
+	const evalDir = join(tmp, ".local", "share", "vmh000-xcpng", "eval");
+	mkdirSync(evalDir, { recursive: true });
+	const x1 = run(["explain", "export-cases", "/tmp/x"], "none");
+	check("e2e export-cases /tmp/x: refused with exit 2 and no request made", x1.code === 2 && /must be inside/.test(x1.stderr) && !x1.stderr.includes("STUB fetch") && !existsSync("/tmp/x/labels.json"), JSON.stringify(x1));
+	symlinkSync(outside, join(evalDir, "escape"));
+	const x2 = run(["explain", "export-cases", join(evalDir, "escape")], "none");
+	check("e2e export-cases: a symlink inside the eval folder that points outside is refused", x2.code === 2 && !x2.stderr.includes("STUB fetch") && readdirSync(outside).length === 0, JSON.stringify(x2));
+	const listBody = { explanations: [{ key: FK, kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T10:00:00.000Z", rating: "right", flags: [] }, { key: RK, kind: "rise", status: "kept", verdict: "watch", at: "2026-12-14T09:00:00.000Z", flags: [] }] };
+	const x3 = run(["explain", "export-cases", join(evalDir, "set-e2e")], { seq: [{ status: 200, body: JSON.stringify(listBody) }, { status: 200, body: JSON.stringify({ key: FK, status: "kept", explanation: mk(FK, { rating: "right" }) }) }] });
+	check("e2e export-cases: lists, reads each rated answer, writes the case set (only the rated one) and says how many",
+		x3.code === 0 && /^wrote 1 case \(cases\/\) and labels.json to /.test(x3.stdout) && existsSync(join(evalDir, "set-e2e", "labels.json")) && loadCases(join(evalDir, "set-e2e", "cases")).length === 1 && (statSync(join(evalDir, "set-e2e")).mode & 0o777) === 0o700, JSON.stringify(x3));
 }
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 
