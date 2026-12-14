@@ -589,8 +589,8 @@ check("audit: the broker's check verifies, with every count, and refused, unprov
 	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count")].map((c) => c.dataset.k + "=" + c.querySelector(".num").textContent).join()`)) === "records=42,passkey=19,policy=15,none=4,refused=1,unproven=1,genesis=1,gap=1,late=1,retired=0" // F3: retired (approvals on retired passkeys)
 	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count.au-flag")].map((c) => c.dataset.k).join()`)) === "refused,unproven,gap", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
 check("audit: one row per record, newest first, with outcome and how it was approved (passkey, refused, policy with its rule, unproven, none, gap, genesis)",
-	(await ev(`[...document.querySelectorAll("#audit tr.au-row")].map((r) => r.dataset.seq).join()`)) === "41,40,39,38,37,36,35,0"
-	&& (await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`)) === "passkey Zm9vYmFy|refused at run time after passkey Zm9vYmFy|policy sandbox-quota (within the owner's quota)|passkey Zm9vYmFy|unproven (approved before the trail began)|none|none|none"
+	(await ev(`[...document.querySelectorAll("#audit tr.au-row")].map((r) => r.dataset.seq).join()`)) === "41,40,39,38,37,36,35,34,33,0"
+	&& (await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`)) === "passkey Zm9vYmFy|refused at run time after passkey Zm9vYmFy|policy sandbox-quota (within the owner's quota)|passkey Zm9vYmFy|unproven (approved before the trail began)|none|none|Claude Code (admin token)|passkey Zm9vYmFy|none"
 	&& /^denied/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="40"] .status').textContent`)) && /late/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="38"] .status').textContent`))
 	&& /genesis/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="0"]').textContent`)), await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`));
 // Review M6: audit.js howOf is a copy of src/audit-view.ts howText; the tab's words must equal howText over the same records
@@ -601,6 +601,15 @@ check("audit: one row per record, newest first, with outcome and how it was appr
 	const want = af(ma("ok")).records.map(ht).join("|");
 	const got = await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`);
 	check("audit: the tab's 'approved' words equal src/audit-view.ts howText over the fixture records (howOf is its copy)", got === want, `${got} vs ${want}`);
+	// Final review I3: memory records read "memory write …" (memoryWhatOf is a copy of memoryWhat), a Claude Code write's
+	// approval is "Claude Code (admin token)" (never "unknown"), and the verify block names the memory counts.
+	const { memoryWhat: mw } = await import("../src/audit-view.ts");
+	const memRows = af(ma("ok")).records.filter((r) => r.outcome === "memory");
+	const gotM = await ev(`[...document.querySelectorAll('#audit tr.au-row[data-seq="34"] td, #audit tr.au-row[data-seq="33"] td')].filter((t, i) => i % 6 === 2).map((t) => t.querySelector(".mono").textContent).join("|")`);
+	check("audit (I3): memory records read 'memory write m<first>-m<last> (N entries) by …' (the copy equals memoryWhat), never approval 'unknown'; the memory counts and the entries.jsonl check are shown",
+		gotM === memRows.map(mw).join("|") && gotM === "memory write m3 (1 entry) by Claude Code|memory write m1-m2 (2 entries) by the owner"
+		&& !/unknown/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="34"] td.au-how').textContent`))
+		&& (await ev(`document.querySelector("#au-memory")?.textContent ?? ""`)) === "memory 2 (owner 1, Claude Code 1) · entries.jsonl checked", `${gotM} | ${await ev(`document.querySelector("#au-memory")?.textContent ?? "none"`)}`);
 }
 check("audit: everything is text (a <b> in a summary stays text), and the tab has no button (read only)",
 	(await ev(`document.querySelectorAll("#audit b, #audit script, #audit img, #audit button, #audit form").length`)) === 0 && /<b>planted<\/b>/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="40"]').textContent`)));

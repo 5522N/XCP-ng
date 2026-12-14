@@ -33,6 +33,13 @@
 //     approvalOf() gives a plain denial `via: "none"`, so a DENIED record whose approval is passkey or policy is a refused one.
 //   * rule_id: the policy path's id (sandbox-quota, window, containment, restore-rotation, autopilot), kept when it has that
 //     shape; without it only the rule's text is shown.
+//
+// Roadmap 3.3, final review I3: incident memory records (outcome "memory", verb "memory", no plan). An owner's batch is a
+// passkey approval (the owner's Touch ID on the broker page); a Claude Code write is approval via "claude-code" (the Mac-only
+// admin token; the broker's signature is its proof), named "Claude Code (admin token)", never "unknown". The broker's light
+// record carries `memory: { author, first, last, count }` (no entry text); each surface says "memory write m<first>-m<last>
+// (N entries) by …". The verify counts gain memory, memory_owner and claude_code, and the broker says whether it compared
+// entries.jsonl with the records (memory_file "checked" or "not checked").
 
 /** The broker's words when it has no audit view to give (an answer of another shape): neutral, for every reader. */
 export const UNAVAILABLE = "the broker could not give the audit trail now";
@@ -45,7 +52,9 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
 export const VIEW_RECORDS = 20;
 
 /** How a plan was approved, as each surface names it. `refused`: an approval the broker refused to run on (nothing ran). */
-export type AuditVia = "passkey" | "policy" | "none" | "unproven" | "unknown";
+export type AuditVia = "passkey" | "policy" | "none" | "unproven" | "claude-code" | "unknown";
+/** A memory record's facts (final review I3): who wrote it, the first and last entry id, how many entries. */
+export type AuditMemory = { author: "owner" | "claude-code"; first: string; last: string; count: number };
 export type AuditRow = {
 	seq: number; at: string | null; plan: string | null; verb: string | null; outcome: string; exit: number | null;
 	finished_at: string | null; late: boolean; via: AuditVia; refused: boolean;
@@ -55,9 +64,11 @@ export type AuditRow = {
 	/** The first 8 hex of the plan's content digest (what the owner's Touch ID was bound to), or null. */
 	digest: string | null;
 	summary: string; final_line: string;
+	/** Final review I3: an incident memory record's facts (outcome "memory"), else null. */
+	memory: AuditMemory | null;
 };
 /** The verifier's counts (broker audit.ts verifyChain). */
-export const COUNT_KEYS = ["records", "passkey", "policy", "none", "refused", "unproven", "late", "genesis", "gap", "retired"] as const;
+export const COUNT_KEYS = ["records", "passkey", "policy", "none", "refused", "unproven", "late", "genesis", "gap", "retired", "memory", "memory_owner", "claude_code"] as const;
 /** Approval follow-up F1: the fixed words every surface uses (web/audit.js and broker approve-web/common.js hold copies). */
 export const PROOF_FAILED_WORDS = "NOT proven: looks like a rewrite by someone holding the broker's audit key";
 export const KEY_MISSING_WORDS = "cannot be checked: signed by a passkey that is no longer registered or retired";
@@ -66,7 +77,9 @@ export const INTACT_WORDS = "hash links, broker signatures and anchors are intac
 export const LEGACY_APPROVAL_WORDS = "cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key)";
 export type ApprovalKind = "proof-failed" | "key-missing" | "approval";
 export type AuditCounts = Record<(typeof COUNT_KEYS)[number], number>;
-export type AuditVerify = { ok: true; head: { seq: number; hash: string } | null; counts: AuditCounts; anchors: number; retired_error?: string }
+export type AuditVerify = { ok: true; head: { seq: number; hash: string } | null; counts: AuditCounts; anchors: number; retired_error?: string;
+		/** Final review I3: whether the broker compared entries.jsonl with the memory records (absent from an older broker). */
+		memory_file?: "checked" | "not checked" }
 	// `kind` and the approval failures (count, first seqs, and per kind since F1) only from a broker that sends them.
 	| { ok: false; seq: number; why: string; kind?: "integrity" | ApprovalKind; approval_failures?: { count: number; seqs: number[]; key_missing?: number; proof_failed?: number }; retired_error?: string };
 export type AuditFacts = {
@@ -106,7 +119,16 @@ const PASSKEY_RE = /^([A-Za-z0-9_-]{1,8})…?$/;
 const ORIGINS = new Set(["http://localhost:8470", "http://localhost:8471"]);
 /** A policy rule id (broker audit.ts POLICY_RULES keys: lower-case words joined by hyphens). */
 const RULE_ID_RE = /^[a-z][a-z-]{0,30}$/;
-const VIAS = new Set<AuditVia>(["passkey", "policy", "none", "unproven"]);
+const VIAS = new Set<AuditVia>(["passkey", "policy", "none", "unproven", "claude-code"]);
+/** An entry id as the broker writes them (memory.ts: m1, m2, …). */
+const MEM_ID_RE = /^m[1-9]\d{0,8}$/;
+/** A memory record's facts read field by field (the broker's light `memory`, or this module's own row's), else null. */
+function memoryOf(x: unknown): AuditMemory | null {
+	if (!isObj(x)) return null;
+	const author = x.author === "owner" || x.author === "claude-code" ? x.author : null;
+	const first = pick(x.first, MEM_ID_RE), last = pick(x.last, MEM_ID_RE), count = nat(x.count);
+	return author && first && last && count !== null && count >= 1 && count <= 1000 ? { author, first, last, count } : null;
+}
 
 const headOf = (x: unknown): { seq: number; hash: string } | null => {
 	if (!isObj(x)) return null;
@@ -123,7 +145,8 @@ function verifyOf(x: unknown): AuditVerify | null {
 	// F3: the retired file's error, cleaned (the broker's own words naming the file).
 	const re = clean(x.retired_error, 200);
 	const retired = re ? { retired_error: re } : {};
-	if (x.ok) return { ok: true, head: headOf(x.head), counts: countsOf(x.counts), anchors: nat(x.anchors) ?? 0, ...retired };
+	const mf = x.memory_file === "checked" || x.memory_file === "not checked" ? { memory_file: x.memory_file as "checked" | "not checked" } : {};
+	if (x.ok) return { ok: true, head: headOf(x.head), counts: countsOf(x.counts), anchors: nat(x.anchors) ?? 0, ...retired, ...mf };
 	// seq -1: the broker could not even start (key.pub unreadable); kept as -1 so every reader can say "before any record".
 	const seq = typeof x.seq === "number" && Number.isInteger(x.seq) && x.seq >= -1 ? x.seq : -1;
 	const out: AuditVerify = { ok: false, seq, why: clean(x.why, 300) || "no reason given" };
@@ -168,6 +191,7 @@ function rowOf(r: unknown): AuditRow | null {
 		origin: via === "passkey" && typeof origin === "string" && ORIGINS.has(origin) ? origin : null,
 		digest: (pick(r.digest, HEX_RE) ?? "").slice(0, 8) || null,
 		summary: clean(r.summary, 200), final_line: clean(r.final_line, 300),
+		memory: outcome === "memory" ? memoryOf(r.memory) : null,
 	};
 }
 
@@ -196,10 +220,19 @@ export function howText(r: AuditRow): string {
 	const base = r.via === "passkey" ? `passkey${r.passkey ? ` ${r.passkey}` : ""}`
 		: r.via === "policy" ? `policy${r.rule_id ? ` ${r.rule_id}` : ""}${r.rule ? ` (${r.rule})` : ""}`
 		: r.via === "unproven" ? "unproven (approved before the trail began)"
+		: r.via === "claude-code" ? "Claude Code (admin token)"
 		: r.via === "none" ? "none" : "unknown";
 	return r.refused ? `refused at run time after ${base}` : base;
 }
-/** The one-word kind of approval (MCP and tests): passkey, policy, none, unproven, refused or unknown. */
+/** Final review I3: what a memory record wrote, in words: "memory write m3 (1 entry) by Claude Code", "memory write m5-m6
+ *  (2 entries) by the owner"; "memory write" alone when the broker gave no facts. web/audit.js memoryWhatOf is a COPY: change
+ *  both together (ui-test.mjs compares them over the mock-up's records). */
+export function memoryWhat(r: AuditRow): string {
+	const m = r.memory;
+	if (!m) return "memory write";
+	return `memory write ${m.first === m.last ? m.first : `${m.first}-${m.last}`} (${m.count} entr${m.count === 1 ? "y" : "ies"}) by ${m.author === "owner" ? "the owner" : "Claude Code"}`;
+}
+/** The one-word kind of approval (MCP and tests): passkey, policy, none, unproven, claude-code, refused or unknown. */
 export const howWord = (r: AuditRow): string => (r.refused ? "refused" : r.via);
 
 /** F1: the approval failures in words: "N approvals NOT proven: …" and/or "M approvals cannot be checked: …" (the per-kind
@@ -230,7 +263,9 @@ export function verifyText(v: AuditVerify | null): string | null {
 		return `${base}${rf}`;
 	}
 	const c = v.counts;
-	return `verifies: head ${v.head ? `seq ${v.head.seq} hash ${v.head.hash}` : "none"}; ${c.records} records: passkey ${c.passkey}, policy ${c.policy}, none ${c.none}, refused ${c.refused}, unproven ${c.unproven}, genesis ${c.genesis}, gap ${c.gap}, late ${c.late}; ${v.anchors} anchor${v.anchors === 1 ? "" : "s"} checked`
+	// Final review I3: the memory records' counts, and whether the broker compared entries.jsonl with them.
+	const mem = `; memory ${c.memory} (owner ${c.memory_owner}, Claude Code ${c.claude_code})${v.memory_file ? `, entries.jsonl ${v.memory_file}` : ""}`;
+	return `verifies: head ${v.head ? `seq ${v.head.seq} hash ${v.head.hash}` : "none"}; ${c.records} records: passkey ${c.passkey}, policy ${c.policy}, none ${c.none}, refused ${c.refused}, unproven ${c.unproven}, genesis ${c.genesis}, gap ${c.gap}, late ${c.late}${mem}; ${v.anchors} anchor${v.anchors === 1 ? "" : "s"} checked`
 		+ `${c.retired ? `; ${c.retired} approval${c.retired === 1 ? " rests" : "s rest"} on retired passkeys` : ""}${rf}`;
 }
 
@@ -246,7 +281,7 @@ export function auditMcpView(f: AuditFacts) {
 		key: f.key, appending: f.appending, note: f.note, notes: f.notes, head: f.head, count: f.count, torn: f.torn,
 		verify: f.verify,
 		records: f.records.map((r) => ({ seq: r.seq, at: r.at, plan: r.plan, verb: r.verb, outcome: r.outcome, exit: r.exit, finished_at: r.finished_at,
-			late: r.late, approved: howWord(r), ...(r.rule ? { rule: r.rule } : {}), ...(r.rule_id ? { rule_id: r.rule_id } : {}), ...(r.passkey ? { passkey: r.passkey } : {}), digest: r.digest,
+			late: r.late, approved: howWord(r), ...(r.memory ? { memory: r.memory } : {}), ...(r.rule ? { rule: r.rule } : {}), ...(r.rule_id ? { rule_id: r.rule_id } : {}), ...(r.passkey ? { passkey: r.passkey } : {}), digest: r.digest,
 			summary: r.summary.slice(0, 120), final_line_chars: r.final_line.length })),
 		approve_at: BROKER_APPROVE,
 	};

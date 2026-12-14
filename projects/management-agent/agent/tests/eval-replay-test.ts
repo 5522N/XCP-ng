@@ -567,6 +567,12 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	check("vmNamesOf keeps only uuid-bearing records' names (VMs, snapshots, vm_uuid entries), never packages, sensors, fans, components or series",
 		JSON.stringify(names) === JSON.stringify(["before-patch", "guest-a", "guest-b", "guest-d"]), JSON.stringify(names));
 	check("SCORER_VERSION is 12 hex digits", /^[0-9a-f]{12}$/.test(SCORER_VERSION));
+	{
+		// Final fix wave M9: memory-asof.ts (which entries a with_memory case is served) is part of the scorer version.
+		const { createHash } = await import("node:crypto");
+		const src = ["score.ts", "replay.ts", "memory-asof.ts"].map((f) => fs.readFileSync(new URL(`../eval/${f}`, import.meta.url), "utf8")).join("\0");
+		check("SCORER_VERSION (M9) covers score.ts, replay.ts AND memory-asof.ts", SCORER_VERSION === createHash("sha256").update(src).digest("hex").slice(0, 12), SCORER_VERSION);
+	}
 	// A line scored by another scorer version is stale: --resume runs the case again.
 	const out = path.join(tmp, "results-scorer");
 	const r1 = await runRunner(mPort, aPort, ["--out", out]);

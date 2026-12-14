@@ -66,7 +66,7 @@ import { biosFacts, outcomeWords, PHASE_WORDS, UNAVAILABLE as BIOS_UNAVAILABLE }
 // Roadmap 3.2: the audit trail's view shared with the agent (pure module; imports nothing from broker/).
 // Roadmap 3.3: the incident memory's view shared with the agent (pure module; no side effects).
 import { MEMORY_APPROVE, MEMORY_ID_RE, memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE, type MemoryEntryView } from "./src/memory-view.ts";
-import { approvalFailureWords, auditFacts, BROKER_APPROVE, howText, INTACT_WORDS, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
+import { approvalFailureWords, auditFacts, BROKER_APPROVE, howText, INTACT_WORDS, memoryWhat, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -487,7 +487,7 @@ export function formatAudit(j: any): string[] {
 	if (v) lines.push(`the broker's check: ${v}`);
 	if (f.records.length) lines.push("last records (newest first):");
 	for (const r of f.records) {
-		const what = r.plan ? `${r.plan} ${r.verb ?? "?"}` : r.outcome === "genesis" ? "genesis (the trail begins)" : r.outcome === "gap" ? "gap (a plan file was gone)" : "-";
+		const what = r.plan ? `${r.plan} ${r.verb ?? "?"}` : r.outcome === "genesis" ? "genesis (the trail begins)" : r.outcome === "gap" ? "gap (a plan file was gone)" : r.outcome === "memory" ? memoryWhat(r) : "-";
 		lines.push(`  seq ${r.seq}  ${localTime(r.at)}  ${what}  ${r.outcome}${r.exit !== null ? ` (exit ${r.exit})` : ""}${r.late ? " late" : ""}  approved: ${howText(r)}${r.digest ? `  digest ${r.digest}` : ""}`
 			+ `${r.summary ? `  ${r.summary}` : ""}${r.final_line ? `  | ${r.final_line}` : ""}`);
 	}
@@ -502,7 +502,8 @@ export function auditPaths(env: Record<string, string | undefined> = process.env
 	const state = join(homedir(), ".local/share/vmh000-xcpng");
 	const passkeys = env.PASSKEY_FILE ?? join(state, "passkeys.json");
 	// Final review I2a: the retired passkeys next to the store (broker/webauthn.ts retiredFileOf: <store>-retired.json).
-	return { chain: join(state, "audit", "chain.jsonl"), pub: join(state, "audit", "key.pub"), passkeys, retired: `${passkeys.replace(/\.json$/, "")}-retired.json`,
+	// Final review I2: the incident memory's folder (entries.jsonl), compared with the chain's memory records.
+	return { chain: join(state, "audit", "chain.jsonl"), pub: join(state, "audit", "key.pub"), passkeys, retired: `${passkeys.replace(/\.json$/, "")}-retired.json`, memory: join(state, "memory"),
 		logmd: env.AUDIT_LOG_MD ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "xcpng-migration", "LOG.md") };
 }
 /**
@@ -512,8 +513,13 @@ export function auditPaths(env: Record<string, string | undefined> = process.env
  * when: the chain file is missing or empty (nothing is proven), its last line is cut short or a line is not a record (the
  * records before it could pass, so it fails first), key.pub or the passkey store or LOG.md cannot be read (an anchor-less
  * pass would look complete), or verifyChain names a failing seq. Returns the printed lines and the exit code.
+ * Final review I2: with `p.memory` (the memory folder) the incident memory's entries.jsonl is compared with the chain's memory
+ * records exactly as the broker's own /v1/audit?verify=1 does (audit.ts memoryFileViewOf over broker/memory.ts's reader:
+ * createMemory, verifyFile and allEntries only, which write nothing and create no folder; memory.ts imports only node built-ins
+ * and canonical.ts). A rewritten or appended entries file is then an integrity failure. The OK line says whether the file was
+ * checked, and the memory records' counts.
  */
-export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys: string; logmd: string; retired?: string }): Promise<{ code: number; lines: string[] }> {
+export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys: string; logmd: string; retired?: string; memory?: string }): Promise<{ code: number; lines: string[] }> {
 	const fail = (why: string) => ({ code: 1, lines: [oneLine(`audit chain NOT verified: ${why}`)] });
 	const audit = await import("../broker/audit.ts");
 	if (!existsSync(p.chain)) return fail(`there is no chain file (${p.chain}): the broker has not recorded anything yet, or the file is gone`);
@@ -546,7 +552,17 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 	let logText: string;
 	try { logText = readFileSync(p.logmd, "utf8"); } catch { return fail(`LOG.md cannot be read (${p.logmd}): the anchors cannot be checked`); }
 	const anchors = audit.parseAnchors(logText);
-	const r = audit.verifyChain(c.records, pubText, credentials, anchors, { retiredError });
+	// Final review I2: the memory file through the store's own reader (read only; a missing folder is an empty file, never made).
+	let memView: import("../broker/audit.ts").MemoryFileView | null = null, memNot = "no memory folder was given";
+	if (p.memory) {
+		try {
+			const { createMemory } = await import("../broker/memory.ts");
+			const store = createMemory(p.memory, { now: () => new Date(), scrub: (t: string) => t, planExists: () => true });
+			memView = audit.memoryFileViewOf(store);
+		} catch (e: any) { memView = null; memNot = `the memory file could not be read (${String(e?.code ?? e?.message ?? e).slice(0, 80)})`; }
+	}
+	const r = audit.verifyChain(c.records, pubText, credentials, anchors, { retiredError, memory: memView });
+	const memWords = (k: Record<string, number>, mf: string) => `memory ${k.memory ?? 0} (owner ${k.memory_owner ?? 0}, Claude Code ${k.claude_code ?? 0}), entries.jsonl ${mf === "checked" ? "checked" : `not checked: ${memNot}`}`;
 	const rfLine = retiredError ? [oneLine(`note: ${retiredError}`)] : [];
 	if (!r.ok) {
 		// Final review I2b, approval follow-up F1: integrity apart from the two approval kinds, each said in its own words
@@ -562,7 +578,7 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 			...(af.count ? [oneLine(`also before it: ${approvalFailureWords(undefined, af)}${listed}`), ...each] : []), ...rfLine] };
 	}
 	const k = r.counts;
-	const lines = [`audit chain OK: head seq ${r.head!.seq} hash ${r.head!.hash.slice(0, 16)}; ${k.records} records: passkey ${k.passkey}, policy ${k.policy}, none ${k.none}, refused ${k.refused}, unproven ${k.unproven}, genesis ${k.genesis}, gap ${k.gap}, late ${k.late}; ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked`];
+	const lines = [`audit chain OK: head seq ${r.head!.seq} hash ${r.head!.hash.slice(0, 16)}; ${k.records} records: passkey ${k.passkey}, policy ${k.policy}, none ${k.none}, refused ${k.refused}, unproven ${k.unproven}, genesis ${k.genesis}, gap ${k.gap}, late ${k.late}; ${memWords(k, r.memory_file)}; ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked`];
 	if (!existsSync(p.passkeys)) lines.push("note: no passkey store was found; the chain holds no owner passkey approval to check");
 	lines.push(...rfLine);
 	if (retiredN) lines.push(`note: ${retiredN} retired passkey${retiredN === 1 ? "" : "s"} (removed from the store) checked too`);

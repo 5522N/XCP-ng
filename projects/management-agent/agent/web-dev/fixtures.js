@@ -593,6 +593,10 @@ export function mockAudit(variant = "ok") {
 		auditRec(37, 9, { plan: "p-mockaud0037", verb: "patch_vm", outcome: "failed", exit: 1, via: "unproven", summary: "Patch dev-01 (dnf upgrade).", final_line: "PATCH_FAILED dev-01 (exit 1)" }),
 		auditRec(36, 20, { plan: "p-mockaud0036", verb: "vm_start", outcome: "expired", exit: null, summary: "Start legacy-app-01." }),
 		auditRec(35, 30, { outcome: "gap", exit: null, digest: null }),
+		// Final review I3: incident memory records (outcome memory, no plan): a Claude Code write (admin token) and an owner's
+		// batch (Touch ID on the broker page), each with the light view's memory facts.
+		auditRec(34, 40, { verb: "memory", outcome: "memory", exit: null, via: "claude-code", summary: "memory: m3 written by Claude Code", memory: { author: "claude-code", first: "m3", last: "m3", count: 1 } }),
+		auditRec(33, 50, { verb: "memory", outcome: "memory", exit: null, via: "passkey", passkey: "Zm9vYmFy", origin: "http://localhost:8471", summary: "memory: m1-m2 written by the owner (Touch ID)", memory: { author: "owner", first: "m1", last: "m2", count: 2 } }),
 		auditRec(0, 200, { outcome: "genesis", exit: null, digest: null }),
 	];
 	// "approval" and "integrity" (final review I2b): the broker's failure kinds, as audit-view.ts reads them.
@@ -602,7 +606,7 @@ export function mockAudit(variant = "ok") {
 		: variant === "proof-failed" ? { ok: false, kind: "proof-failed", seq: 41, why: "the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)", approval_failures: { count: 2, seqs: [38, 41], key_missing: 1, proof_failed: 1 } }
 		: variant === "key-missing" ? { ok: false, kind: "key-missing", seq: 38, why: "the approving passkey is not registered and not in the retired file", approval_failures: { count: 1, seqs: [38], key_missing: 1, proof_failed: 0 } }
 		: variant === "retired" ? { ok: true, head: { seq: 41, hash: AH("9c") }, counts: { records: 42, passkey: 19, policy: 15, none: 4, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 1, retired: 2 }, anchors: 12, retired_error: "the retired passkey file (passkeys-retired.json) is unreadable or damaged" }
-		: { ok: true, head: { seq: 41, hash: AH("9c") }, counts: { records: 42, passkey: 19, policy: 15, none: 4, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 1 }, anchors: 12 };
+		: { ok: true, head: { seq: 41, hash: AH("9c") }, counts: { records: 42, passkey: 19, policy: 15, none: 4, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 1, memory: 2, memory_owner: 1, claude_code: 1 }, anchors: 12, memory_file: "checked" };
 	return { error: false, key: true, appending: true, note: null, notes: ["late replay at start: 1 record(s) for plans that ended without one"], head: { seq: 41, hash: AH("9c") }, count: 42, torn: null, verify, records, approve_at: "http://localhost:8471/approve/" };
 }
 

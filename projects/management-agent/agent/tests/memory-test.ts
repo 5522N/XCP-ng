@@ -171,7 +171,19 @@ try {
 	const r409 = await draft.execute(args, { conversationId: 5 });
 	check("memory_draft: 409 maps to a short fixed refusal (no broker text)", r409.isError === true && /^not drafted: the broker refused it/.test(textOf(r409)) && !textOf(r409).includes("<b>"), textOf(r409));
 	reply = { status: 503, body: { error: "no audit key" } };
-	check("memory_draft: 503 says memory writes are off", /memory writes are off/.test(textOf(await draft.execute(args, { conversationId: 5 }))));
+	{
+		// Final fix wave M1: neutral words for every 503 (no audit key, memory withheld, no store): never "(no audit key)".
+		const t503 = textOf(await draft.execute(args, { conversationId: 5 }));
+		check("memory_draft (M1): 503 says memory writes are refused at the broker now, without naming a cause", t503 === "not drafted: memory writes are refused at the broker now; nothing was stored", t503);
+	}
+	{
+		// Final fix wave M5: brokerPost puts the broker's machine reason on the error (shape-checked), so callers key on it.
+		const { brokerPost } = await import("../src/skills.ts");
+		const got = async (body: unknown) => { reply = { status: 409, body }; try { await brokerPost({ url: "http://broker.invalid", token: "t" }, "memory/drafts", {}); return null; } catch (e: any) { return { status: e.status, reason: e.reason }; } };
+		const a = await got({ error: "draft d4 is already open for this fingerprint", reason: "fingerprint_open" }), b = await got({ error: "x", reason: "Not A Reason <b>" }), c = await got({ error: "x" });
+		check("brokerPost (M5): a 409's reason rides on the error when it has the shape (lower-case words), else none",
+			J(a) === J({ status: 409, reason: "fingerprint_open" }) && J(b) === J({ status: 409 }) && J(c) === J({ status: 409 }), J([a, b, c]));
+	}
 	calls.length = 0;
 	const fromOps = await draft.execute(args, { conversationId: 1 }), unknown = await draft.execute(args, { conversationId: 99 });
 	const noName = await (createMemoryTools({ url: "http://broker.invalid", token: "t" }) as any).tools[0].execute(args, { conversationId: 5 });

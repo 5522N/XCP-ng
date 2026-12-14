@@ -530,18 +530,23 @@ export function memoryDraftKeys(): DraftKeys {
 
 /** At most this many drafts may be open at the broker (its DRAFTS_OPEN_MAX). */
 export const DRAFTS_OPEN_MAX = 20;
-export type FileOutcome = "skipped" | "full" | "filed" | "covered" | "refused" | "failed";
+export type FileOutcome = "skipped" | "full" | "filed" | "covered" | "clash" | "refused" | "failed";
 export type FileCtx = { keys: DraftKeys; post: (body: DraftBody) => Promise<unknown>; log: (m: string) => void; now: number;
 	/** the open drafts now (from GET /v1/memory), counted up after each filed draft (minor 3); null = unknown */ open: { count: number | null } };
 
 /**
  * File one code-raised draft once (fix round 1, I2 and minors 2-3). Outcomes:
  *   skipped   its key is already filed (and not expired): nothing sent
- *   full      20 drafts are open (counted locally, or the broker's 409 "N drafts are already open"): NOT marked, tried later
+ *   full      20 drafts are open (counted locally, or the broker's 409 reason open_limit): NOT marked, tried later
  *   filed     the broker accepted it: key marked, the open count goes up
- *   covered   409 "... is already open" (a supersede draft for this target, or one for its fingerprint): key marked
+ *   covered   409 reason target_open (a supersede draft for this same target already waits for the owner): key marked
+ *   clash     409 reason fingerprint_open (an UNRELATED open draft shares a fingerprint): NOT marked and NOT "a supersede draft
+ *             waits" (final fix wave M5: the old text match counted it as covered and spent the fix-hold key); tried later,
+ *             once that draft is confirmed, dismissed or expired
  *   refused   400/404/422 (its content or target is refused; it would be every time): key marked, one log line
  *   failed    anything else (503 writes off, unreachable): NOT marked, tried later
+ * Final fix wave M5: the 409s are told apart by the broker's machine `reason` (brokerPost puts it on the error), never by its
+ * words; a 409 without a known reason (an older broker) counts as "no room now" (full), never as filed or covered.
  */
 export async function fileDraft(body: DraftBody, key: string, ctx: FileCtx, ttlMs?: number): Promise<FileOutcome> {
 	if (ctx.keys.has(key, ctx.now)) return "skipped";
@@ -552,9 +557,10 @@ export async function fileDraft(body: DraftBody, key: string, ctx: FileCtx, ttlM
 		if (ctx.open.count !== null) ctx.open.count++;
 		return "filed";
 	} catch (e: any) {
-		const st = Number(e?.status), msg = String(e?.message ?? "");
-		if (st === 409 && /\d+ drafts are already open/.test(msg)) { ctx.open.count = DRAFTS_OPEN_MAX; return "full"; }
-		if (st === 409 && /is already open/.test(msg)) { ctx.keys.add(key, ctx.now, ttlMs); return "covered"; }
+		const st = Number(e?.status), reason = typeof e?.reason === "string" ? e.reason : "";
+		if (st === 409 && reason === "open_limit") { ctx.open.count = DRAFTS_OPEN_MAX; return "full"; }
+		if (st === 409 && reason === "target_open") { ctx.keys.add(key, ctx.now, ttlMs); return "covered"; }
+		if (st === 409 && reason === "fingerprint_open") return "clash";
 		if (st === 400 || st === 404 || st === 422) { ctx.keys.add(key, ctx.now, ttlMs); ctx.log(`memory: a draft (${key}) was refused by the broker (HTTP ${st}); not tried again`); return "refused"; }
 		if (st === 409) return "full"; // another 409: counted as "no room now", never as filed
 		return "failed";

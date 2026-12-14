@@ -11,7 +11,7 @@
 //     reply to the bytes written on stdout and stderr is tested, and a mistake in the stubs cannot reach the
 //     Keychain or the agent (AGENT_URL also points at a .invalid name that never resolves).
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -555,7 +555,7 @@ try {
 		const paths = { chain: chainFile, pub: join(adir, "key.pub"), passkeys: join(state, "passkeys.json"), logmd };
 		const ok = await verifyAuditFiles(paths);
 		check("audit verify: a good chain (genesis, a passkey approval, a policy approval) with its anchor is OK, exit 0, head and every count named",
-			ok.code === 0 && ok.lines[0] === `audit chain OK: head seq 2 hash ${recs[2].hash.slice(0, 16)}; 3 records: passkey 1, policy 1, none 0, refused 0, unproven 0, genesis 1, gap 0, late 0; 1 LOG.md anchor checked`, JSON.stringify(ok));
+			ok.code === 0 && ok.lines[0] === `audit chain OK: head seq 2 hash ${recs[2].hash.slice(0, 16)}; 3 records: passkey 1, policy 1, none 0, refused 0, unproven 0, genesis 1, gap 0, late 0; memory 0 (owner 0, Claude Code 0), entries.jsonl not checked: no memory folder was given; 1 LOG.md anchor checked`, JSON.stringify(ok));
 		// An edited record (the summary changed after sealing): the hash no longer matches.
 		const edited = recs.map((r) => ({ ...r })); edited[1].summary = "Start lab-b";
 		writeChain(edited);
@@ -609,6 +609,52 @@ try {
 		writeFileSync(join(adir, "other.pub"), audit.publicPem(generateKeyPairSync("ed25519").privateKey));
 		const e10 = await verifyAuditFiles({ ...paths, pub: join(adir, "other.pub") });
 		check("audit verify: a chain signed by another key fails at seq 0", e10.code === 1 && /at seq 0: the broker's signature does not verify/.test(e10.lines[0]), JSON.stringify(e10));
+		// ---- final review I2: entries.jsonl against the chain's memory records, as the broker's own verify does ----
+		{
+			const mem = await import("../../broker/memory.ts");
+			const deps = { now: () => new Date("2026-12-13T10:03:00.000Z"), scrub: (t: string) => t, planExists: () => true };
+			const content = (n: number) => ({ match: { duty: "health", pattern: `cli memory ${n}` }, title: `CLI lesson ${n}`, cause: `Cause ${n}.`, fix: `Fix ${n}.`, plans: [], refs: [] });
+			const mdir = join(home, "memory-good");
+			const ms = mem.createMemory(mdir, deps);
+			const e1 = ms.append("entry", content(1), { author: "claude-code" });
+			const memRec = audit.buildMemoryRecord({ ids: [e1.id], entry_hashes: [e1.hash], content_hash: mem.batchHash([e1]), author: "claude-code" }, "", 0, new Date("2026-12-13T10:03:00.000Z"));
+			const recsM = [...recs];
+			const addM = (u: any) => { recsM.push(audit.sealRecord({ ...u, seq: recsM.length, prev: recsM[recsM.length - 1].hash }, key)); };
+			addM(memRec);
+			writeChain(recsM);
+			writeFileSync(logmd, anchorLine(3, recsM[3].hash));
+			const listing = (d: string) => (existsSync(d) ? readdirSync(d).sort().join() : "absent");
+			const before = listing(mdir);
+			const m1 = await verifyAuditFiles({ ...paths, memory: mdir });
+			check("audit verify (I2): a chain with a Claude Code memory record and the matching entries.jsonl is OK; the line names the memory counts and that entries.jsonl was checked; the folder is untouched",
+				m1.code === 0 && /; memory 1 \(owner 0, Claude Code 1\), entries\.jsonl checked; 1 LOG\.md anchor checked$/.test(m1.lines[0]) && listing(mdir) === before, JSON.stringify(m1));
+			// A rewritten entries.jsonl whose OWN hash chain is valid (a fresh store with other text under the same id m1): only the
+			// comparison with the audit trail can catch it.
+			const rdir = join(home, "memory-rewritten");
+			const rs = mem.createMemory(rdir, deps);
+			rs.append("entry", { ...content(1), cause: "A different cause, written without the broker." }, { author: "claude-code" });
+			check("audit verify (I2): the rewritten file verifies on its own (its hash chain is valid)", rs.verifyFile().ok === true);
+			const m2 = await verifyAuditFiles({ ...paths, memory: rdir });
+			check("audit verify (I2): a rewritten entries.jsonl (own chain valid) is an integrity failure at the memory record's seq, exit 1",
+				m2.code === 1 && /^audit chain does NOT verify at seq 3: .*entr/.test(m2.lines[0]), JSON.stringify(m2));
+			// An entry appended without the broker (no record covers it).
+			const adir2 = join(home, "memory-appended");
+			const as2 = mem.createMemory(adir2, deps);
+			as2.append("entry", content(1), { author: "claude-code" }); // same content and clock: the same line as e1
+			as2.append("entry", content(2), { author: "claude-code" });
+			const m3 = await verifyAuditFiles({ ...paths, memory: adir2 });
+			check("audit verify (I2): an entry appended without the broker (no record covers m2) fails, exit 1", m3.code === 1 && /does NOT verify/.test(m3.lines[0]), JSON.stringify(m3));
+			// The memory folder missing while the chain names m1: fails; and the folder is NOT created by the check.
+			const gone = join(home, "memory-missing");
+			const m4 = await verifyAuditFiles({ ...paths, memory: gone });
+			check("audit verify (I2): no entries.jsonl while the chain names m1 fails (exit 1), and the check creates no folder", m4.code === 1 && !existsSync(gone), JSON.stringify(m4));
+			// Without a memory folder the line says plainly it was not checked (the broker's file is the only proof then).
+			const m5 = await verifyAuditFiles(paths);
+			check("audit verify (I2): without the memory folder the OK line says entries.jsonl was not checked", m5.code === 0 && /entries\.jsonl not checked: no memory folder was given/.test(m5.lines[0]), JSON.stringify(m5));
+			check("auditPaths (I2): the memory folder is the state folder's memory/", auditPaths({}).memory.endsWith(".local/share/vmh000-xcpng/memory"));
+			writeChain(recs);
+			writeFileSync(logmd, anchorLine(2, recs[2].hash));
+		}
 		check("auditPaths: the broker's state folder under HOME, PASSKEY_FILE and AUDIT_LOG_MD honoured, LOG.md in the host project by default",
 			auditPaths({}).chain.endsWith(".local/share/vmh000-xcpng/audit/chain.jsonl") && auditPaths({ PASSKEY_FILE: "/x/p.json" }).passkeys === "/x/p.json"
 			&& auditPaths({ PASSKEY_FILE: "/x/p.json" }).retired === "/x/p-retired.json" && auditPaths({}).retired.endsWith(".local/share/vmh000-xcpng/passkeys-retired.json")

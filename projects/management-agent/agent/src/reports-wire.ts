@@ -412,8 +412,8 @@ async function applyCitations(r: Wired, cited: Citation[], src: { conversation: 
 /**
  * Fix round 1 (I1, I2): file the waiting contradictions as SUPERSEDE drafts (memory-insight.ts contradictionDraft: kind,
  * target, reason at the top level; the report's fitting alert lines as evidence), once per entry while a draft may be open
- * (key contra:<entry>, 14 days; fileDraft's rules: a 409 "already open" counts as done, "20 open" or any other failure stays
- * waiting for a later tick). An entry no longer current is dropped. The report records the entry in insight.memoryDrafted
+ * (key contra:<entry>, 14 days; fileDraft's rules: a 409 target_open counts as done; open_limit, fingerprint_open or any other
+ * failure stays waiting for a later tick). An entry no longer current is dropped. The report records the entry in insight.memoryDrafted
  * only when the broker accepted the draft or already held one (the console says "a supersede draft waits" from it).
  */
 async function fileContradictions(state: ReportsState, deps: ReportsDeps, now: number) {
@@ -427,7 +427,8 @@ async function fileContradictions(state: ReportsState, deps: ReportsDeps, now: n
 		const entry = f.entries.find((e) => e.id === id);
 		if (!entry) { pending.delete(id); continue; }
 		const res = await fileDraft(contradictionDraft(entry, p.reason, p.source, p.alerts), contradictionKey(id), ctx, CONTRA_KEY_MS);
-		if (res === "full" || res === "failed") { deps.log(`reports: the supersede draft for ${id} (contradicted) waits: ${res === "full" ? "20 drafts are open" : "the broker could not take it now"}`); if (res === "full") break; continue; }
+		// Final fix wave M5: a fingerprint clash (another open draft shares a fingerprint) waits too, and is never recorded as filed.
+		if (res === "full" || res === "failed" || res === "clash") { deps.log(`reports: the supersede draft for ${id} (contradicted) waits: ${res === "full" ? "20 drafts are open" : res === "clash" ? "another open draft holds one of its fingerprints" : "the broker could not take it now"}`); if (res === "full") break; continue; }
 		pending.delete(id);
 		if (res === "filed" || res === "covered") {
 			const r = (state.reports as Wired[]).find((x) => x.id === p.report);

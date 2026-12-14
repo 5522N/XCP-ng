@@ -94,10 +94,11 @@ const say = (m: string) => process.stderr.write(m.replace(/[\u0000-\u001f\u007f-
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
-/** The scorer version: 12 hex digits over the source of score.ts and replay.ts (what decides a line's score and what
- *  the model was served). A change to either makes every earlier line stale for --resume and the summary, so a run
- *  never mixes scores from two scorer versions; the summary carries it and the gate compares it like the settings. */
-export const SCORER_VERSION = sha(["./score.ts", "./replay.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
+/** The scorer version: 12 hex digits over the source of score.ts, replay.ts and memory-asof.ts (what decides a line's score
+ *  and what the model was served; memory-asof.ts decides which memory entries a with_memory case is served, final fix wave M9).
+ *  A change to any of them makes every earlier line stale for --resume and the summary, so a run never mixes scores from two
+ *  scorer versions; the summary carries it and the gate compares it like the settings. */
+export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
 
 /** The hash of a case's content (what it asks and what replay serves). Any edit to the case gives a new hash. */
 export function caseHash(c: Case): string { return sha(JSON.stringify(c)).slice(0, 16); }

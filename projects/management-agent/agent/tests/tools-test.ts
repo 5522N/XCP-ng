@@ -1509,7 +1509,31 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const fj = JSON.stringify(f);
 	check("audit-view: no assertion blob survives the reading (authenticatorData, clientDataJSON, signature, credential)", !/AUTH-BLOB|CDJ-BLOB|SIG-BLOB|authenticatorData|clientDataJSON|"signature"|"credential"/.test(fj), fj.slice(0, 300));
 	check("audit-view: auditFacts is a fixed point (the CLI reads the console's view again)", JSON.stringify(auditFacts(auditConsoleView(f))) === JSON.stringify(f));
-	check("audit-view: the verify line names every count, including refused and unproven", verifyText(f.verify) === `verifies: head seq 7 hash ${H64.slice(0, 16)}; 8 records: passkey 2, policy 1, none 1, refused 1, unproven 1, genesis 1, gap 0, late 1; 2 anchors checked`, String(verifyText(f.verify)));
+	check("audit-view: the verify line names every count, including refused and unproven", verifyText(f.verify) === `verifies: head seq 7 hash ${H64.slice(0, 16)}; 8 records: passkey 2, policy 1, none 1, refused 1, unproven 1, genesis 1, gap 0, late 1; memory 0 (owner 0, Claude Code 0); 2 anchors checked`, String(verifyText(f.verify)));
+	{
+		// Final review I3: memory records (the reviewer's probe): a Claude Code write reads "Claude Code (admin token)", never
+		// "unknown"; an owner batch is a passkey approval; both carry the light view's memory facts; the memory counts and the
+		// broker's entries.jsonl check reach the verify line; a malformed memory field is dropped; the reading is a fixed point.
+		const { memoryWhat } = await import("../src/audit-view.ts");
+		const fm = auditFacts({ ...raw, records: [
+			{ seq: 9, at: "2026-12-13T11:00:00.000Z", plan: null, verb: "memory", digest: D64, summary: "memory: m3 written by Claude Code", outcome: "memory", exit: null, final_line: "", finished_at: null, late: false,
+				approval: { via: "claude-code" }, memory: { author: "claude-code", first: "m3", last: "m3", count: 1 }, hash: H64 },
+			{ seq: 8, at: "2026-12-13T10:30:00.000Z", plan: null, verb: "memory", digest: D64, summary: "memory: m1-m2 written by the owner (Touch ID)", outcome: "memory", exit: null, final_line: "", finished_at: null, late: false,
+				approval: { via: "passkey", origin: "http://localhost:8471", passkey_id: "AbCd_-12…" }, memory: { author: "owner", first: "m1", last: "m2", count: 2 }, hash: H64 },
+			{ seq: 7, at: "2026-12-13T10:00:00.000Z", plan: null, verb: "memory", digest: D64, summary: "x", outcome: "memory", exit: null, final_line: "", finished_at: null, late: false,
+				approval: { via: "claude-code" }, memory: { author: "someone", first: "<b>", last: "m9", count: -1 }, hash: H64 }],
+			verify: { ok: true, head: { seq: 9, hash: H64 }, counts: { records: 10, passkey: 2, policy: 1, none: 1, refused: 0, unproven: 0, late: 0, genesis: 1, gap: 0, memory: 2, memory_owner: 1, claude_code: 1 }, anchors: 2, memory_file: "checked" } });
+		const [m9, m8, m7] = fm.records;
+		check("audit-view (I3): a Claude Code memory record's approval is 'Claude Code (admin token)' (via claude-code), never unknown; an owner batch is a passkey approval",
+			fm.error === false && m9.via === "claude-code" && howText(m9) === "Claude Code (admin token)" && howWord(m9) === "claude-code" && m8.via === "passkey" && howText(m8) === "passkey AbCd_-12", JSON.stringify([m9, m8]));
+		check("audit-view (I3): memory records say what they wrote (author, ids, count); a malformed memory field is dropped to 'memory write'",
+			memoryWhat(m9) === "memory write m3 (1 entry) by Claude Code" && memoryWhat(m8) === "memory write m1-m2 (2 entries) by the owner" && m7.memory === null && memoryWhat(m7) === "memory write", JSON.stringify([m9.memory, m8.memory, m7.memory]));
+		check("audit-view (I3): the verify line names the memory counts and that the broker checked entries.jsonl; the counts are kept",
+			verifyText(fm.verify) === `verifies: head seq 9 hash ${H64.slice(0, 16)}; 10 records: passkey 2, policy 1, none 1, refused 0, unproven 0, genesis 1, gap 0, late 0; memory 2 (owner 1, Claude Code 1), entries.jsonl checked; 2 anchors checked`
+				&& fm.verify?.ok === true && (fm.verify as any).counts.claude_code === 1, String(verifyText(fm.verify)));
+		check("audit-view (I3): the memory reading is a fixed point (console -> CLI) and MCP carries the facts (no text)",
+			JSON.stringify(auditFacts(auditConsoleView(fm))) === JSON.stringify(fm) && JSON.stringify(auditMcpView(fm).records[0].memory) === JSON.stringify({ author: "claude-code", first: "m3", last: "m3", count: 1 }) && auditMcpView(fm).records[0].approved === "claude-code");
+	}
 	const bad = auditFacts({ ...raw, verify: { ok: false, seq: 4, why: `the hash does not match${ESC}` } });
 	check("audit-view: a failed verify names the seq and why, one line with no control character", /^does NOT verify at seq 4: the hash does not match/.test(String(verifyText(bad.verify))) && !/[\u0000-\u001f]/.test(String(verifyText(bad.verify))), String(verifyText(bad.verify)));
 	// Final review I2b: the broker's failure kind and its approval failures, read field by field (fixed words, at most five seqs).

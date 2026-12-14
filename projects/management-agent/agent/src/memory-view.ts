@@ -282,10 +282,12 @@ export function draftBody(a: any, conversation: string | undefined, submission?:
 	} };
 }
 
-/** The broker's refusal of a draft in fixed words (no broker text reaches the model): 409 the limits, 503 writes off. */
+/** The broker's refusal of a draft in fixed words (no broker text reaches the model): 409 the limits, 503 writes refused. */
 export function draftRefusal(status: unknown): string {
 	if (status === 409) return "not drafted: the broker refused it (an open draft already covers this alert, or 20 drafts are open); nothing was stored";
-	if (status === 503) return "not drafted: memory writes are off at the broker now (no audit key); nothing was stored";
+	// Final fix wave M1: neutral words. A 503 is no audit key, memory withheld (the trail not intact) or no memory store: the
+	// model is not told which (the broker's LOG.md line and push tell the owner).
+	if (status === 503) return "not drafted: memory writes are refused at the broker now; nothing was stored";
 	if (status === 400 || status === 422) return "not drafted: the broker refused the draft's content (a limit, an unknown plan id or a URL in refs); nothing was stored";
 	return "not drafted: the broker could not be asked; nothing was stored";
 }

@@ -63,7 +63,10 @@ export async function brokerPost(cfg: BrokerConfig, verb: string, body: unknown,
 	const text = await r.text();
 	let parsed: any;
 	try { parsed = JSON.parse(text); } catch { throw new Error(`broker answered HTTP ${r.status} with something that is not JSON`); }
-	if (!r.ok) throw Object.assign(new Error(`broker: ${parsed?.error ?? `HTTP ${r.status}`}`), { status: r.status });
+	// Final fix wave M5: the broker's machine `reason` (memory 409s: open_limit, target_open, fingerprint_open, owner_entry) rides
+	// on the error when it has that shape, so callers key on it and never on the broker's words.
+	const reason = typeof parsed?.reason === "string" && /^[a-z_]{1,40}$/.test(parsed.reason) ? { reason: parsed.reason } : {};
+	if (!r.ok) throw Object.assign(new Error(`broker: ${parsed?.error ?? `HTTP ${r.status}`}`), { status: r.status, ...reason });
 	return parsed;
 }
 
@@ -446,10 +449,11 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
  * to replay as the read tools). Nothing else changes: a draft is never memory until the owner confirms it, never reaches
  * triage before that, quiets nothing and changes no threshold.
  * The source conversation is decided by code (`nameOf`, from the calling conversation's id), never by the model; only the
- * per-incident triage conversations (and the old shared "triage" one) may draft: a draft from any other conversation would
- * carry a false `by: "triage"`; the old shared "triage" conversation is refused too (fix round 1: it takes typed messages). Without `nameOf` (tests that build the tools alone) every draft is refused.
+ * per-incident triage conversations may draft: a draft from any other conversation would carry a false `by: "triage"`; the
+ * old shared "triage" conversation is refused too (fix round 1: it takes typed messages). Without `nameOf` (tests that build
+ * the tools alone) every draft is refused.
  * replay "unsafe": a draft POST is not idempotent, so after a crash mid-call the harness does not send it again.
- * Broker refusals become fixed short texts (memory-view.ts draftRefusal): 409 limits, 503 writes off.
+ * Broker refusals become fixed short texts (memory-view.ts draftRefusal): 409 limits, 503 writes refused at the broker.
  */
 export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversationId: unknown) => Promise<string | undefined>; submissionOf?: (conversation: string) => number | undefined;
 	/** Task 5 (ambition 3, grounded drafts): the alerts of the investigation open in this conversation (main.ts keeps them from

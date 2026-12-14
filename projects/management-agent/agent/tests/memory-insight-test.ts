@@ -273,17 +273,23 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 
 // ---- fileDraft and the fix-hold suggestions (fix round 1: the filing logic, unit-tested) ------------------------------------
 {
-	const err = (status: number, message: string) => Object.assign(new Error(message), { status });
+	// Final fix wave M5: the broker's 409s carry a machine reason (brokerPost puts it on the error); fileDraft keys on it.
+	const err = (status: number, message: string, reason?: string) => Object.assign(new Error(message), { status, ...(reason ? { reason } : {}) });
 	const run = async (fail: unknown, open: number | null = 3) => {
 		const keys = MI.memoryDraftKeys(), logs: string[] = [], ctx = { keys, post: async () => { if (fail) throw fail; return { id: "d1" }; }, log: (m: string) => logs.push(m), now: 1000, open: { count: open } };
 		const r = await MI.fileDraft({} as any, "k", ctx);
 		return { r, marked: keys.has("k", 1000), open: ctx.open.count, logs };
 	};
-	const ok = await run(null), full = await run(err(409, "broker: 20 drafts are already open (at most 20)")), covered = await run(err(409, "broker: a supersede draft for m3 is already open"));
-	const fp = await run(err(409, "broker: draft d4 is already open for this fingerprint")), bad = await run(err(400, "broker: no plan p-x")), down = await run(err(503, "broker: memory writes are refused"));
+	const ok = await run(null), full = await run(err(409, "broker: 20 drafts are already open (at most 20)", "open_limit")), covered = await run(err(409, "broker: a supersede draft for m3 is already open", "target_open"));
+	const fp = await run(err(409, "broker: draft d4 is already open for this fingerprint", "fingerprint_open")), bad = await run(err(400, "broker: no plan p-x")), down = await run(err(503, "broker: memory writes are refused"));
 	const local = await run(null, 20);
-	check("fileDraft: accepted = filed, marked, the open count goes up; '20 open' = full, NOT marked; 'already open' (target or fingerprint) = covered, marked",
-		ok.r === "filed" && ok.marked && ok.open === 4 && full.r === "full" && !full.marked && full.open === 20 && covered.r === "covered" && covered.marked && fp.r === "covered", J([ok, full, covered, fp]));
+	// The words alone no longer decide (an older broker without a reason, or a reworded text): a 409 without a known reason is
+	// "no room now", never filed or covered.
+	const wordsOnly = await run(err(409, "broker: a supersede draft for m3 is already open")), oddReason = await run(err(409, "broker: x", "something_new"));
+	check("fileDraft (M5): accepted = filed, marked, the open count goes up; open_limit = full, NOT marked; target_open = covered, marked; fingerprint_open = clash, NOT marked (never 'a supersede draft waits')",
+		ok.r === "filed" && ok.marked && ok.open === 4 && full.r === "full" && !full.marked && full.open === 20 && covered.r === "covered" && covered.marked && fp.r === "clash" && !fp.marked && fp.open === 3, J([ok, full, covered, fp]));
+	check("fileDraft (M5): a 409 is told apart by its reason, never its words: the same text without a reason, or an unknown reason, is full and NOT marked",
+		wordsOnly.r === "full" && !wordsOnly.marked && oddReason.r === "full" && !oddReason.marked, J([wordsOnly, oddReason]));
 	check("fileDraft: 400 = refused, marked, one log line; 503 = failed, NOT marked; 20 open counted locally = full, nothing sent", bad.r === "refused" && bad.marked && bad.logs.length === 1 && down.r === "failed" && !down.marked && local.r === "full" && !local.marked);
 	// The suggestions loop: two entries may not hold; the broker has room for one more draft.
 	const now = Date.parse("2026-12-13T12:00:00Z");
@@ -292,7 +298,7 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 	const byId = MI.entryInsights([e1, e2], { ledger: { byId: {} }, reports: reps, plans: plansDone, now, coveredFrom: FIX - 30 * DAY });
 	const posts: any[] = [];
 	const keys = MI.memoryDraftKeys();
-	const ctx = { keys, post: async (b: any) => { if (posts.length >= 1) throw err(409, "broker: 20 drafts are already open (at most 20)"); posts.push(b); return {}; }, log: () => {}, now, open: { count: 19 } };
+	const ctx = { keys, post: async (b: any) => { if (posts.length >= 1) throw err(409, "broker: 20 drafts are already open (at most 20)", "open_limit"); posts.push(b); return {}; }, log: () => {}, now, open: { count: 19 } };
 	const out = await MI.fileFixHoldSuggestions([e1, e2], byId, reps, ctx);
 	check("fileFixHoldSuggestions: one supersede per entry whose fix may not hold; at 20 open (counted locally) the rest waits unmarked",
 		J(out) === J({ m1: "filed", m2: "full" }) && posts.length === 1 && posts[0].target === "m1" && keys.has(MI.fixHoldKey(e1, byId.m1.hold), now) && !keys.has(MI.fixHoldKey(e2, byId.m2.hold), now), J(out));
