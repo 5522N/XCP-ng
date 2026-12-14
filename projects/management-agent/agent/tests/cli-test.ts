@@ -764,6 +764,19 @@ try {
 	const x3 = run(["explain", "export-cases", join(evalDir, "set-e2e")], { seq: [{ status: 200, body: JSON.stringify(listBody) }, { status: 200, body: JSON.stringify({ key: FK, status: "kept", explanation: mk(FK, { rating: "right" }) }) }] });
 	check("e2e export-cases: lists, reads each rated answer, writes the case set (only the rated one) and says how many",
 		x3.code === 0 && /^wrote 1 case \(cases\/\) and labels.json to /.test(x3.stdout) && existsSync(join(evalDir, "set-e2e", "labels.json")) && loadCases(join(evalDir, "set-e2e", "cases")).length === 1 && (statSync(join(evalDir, "set-e2e")).mode & 0o777) === 0o700, JSON.stringify(x3));
+	// I9 (final fix wave): a second export into a folder whose cases/ already holds cases is refused (old cases would stay with no
+	// label); --replace removes only cases/*.json first, then writes.
+	const x4 = run(["explain", "export-cases", join(evalDir, "set-e2e")], "none");
+	check("I9: export-cases into a folder with cases already in it is refused (exit 2, no request), naming --replace", x4.code === 2 && /--replace/.test(x4.stderr) && !x4.stderr.includes("STUB fetch"), JSON.stringify(x4));
+	writeFileSync(join(evalDir, "set-e2e", "cases", "keep-me.txt"), "not a case");
+	writeFileSync(join(evalDir, "set-e2e", "cases", "explain-oldoldoldo.json"), "{}");
+	const x5 = run(["explain", "export-cases", join(evalDir, "set-e2e"), "--replace"], { seq: [{ status: 200, body: JSON.stringify(listBody) }, { status: 200, body: JSON.stringify({ key: FK, status: "kept", explanation: mk(FK, { rating: "right" }) }) }] });
+	const after5 = readdirSync(join(evalDir, "set-e2e", "cases")).sort();
+	check("I9: --replace removes only the old cases/*.json, then writes the new set", x5.code === 0 && !after5.includes("explain-oldoldoldo.json") && after5.includes("keep-me.txt") && after5.filter((f) => f.endsWith(".json")).length === 1, JSON.stringify({ x5, after5 }));
+	// I7 (final fix wave): `explain KEY` polls the key the agent returned (a trend line's answer is kept under its rise: key).
+	const RISEK = "rise:1765700000000:trend:ctrl";
+	const x6 = run(["explain", FK], { seq: [{ status: 200, body: JSON.stringify({ key: RISEK, status: "queued", position: 1, waiting: 1 }) }, { status: 200, body: JSON.stringify({ ...kept, key: RISEK }) }] });  // one real 3 s poll
+	check("I7: explain KEY polls the key the first answer names (rise:…), not the key typed", x6.code === 0 && x6.stderr.includes(`GET http://agent.invalid:8470/api/explain/${encodeURIComponent(RISEK)}`) && !x6.stderr.includes(`GET http://agent.invalid:8470/api/explain/${encodeURIComponent(FK)}`), JSON.stringify(x6));
 }
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 

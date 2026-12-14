@@ -45,8 +45,9 @@
 //                                          evidence as plain text; a run still going after 10 minutes is left running and exits 0 with a note
 //        node cli.ts explain list [--since ISO]      the kept and running explanations (key, status, verdict, time, rating)
 //        node cli.ts explain rate KEY right|wrong [NOTE]   the owner's judgement of an answer (the console's Right / Wrong)
-//        node cli.ts explain export-cases DIR   the rated explanations as an eval case set of their own (roadmap 3.4); DIR must be a
-//                                          folder inside ~/.local/share/vmh000-xcpng/eval/ (anything else, symlinks included, is refused)
+//        node cli.ts explain export-cases DIR [--replace]   the rated explanations as an eval case set of their own (roadmap 3.4); DIR must be a
+//                                          folder inside ~/.local/share/vmh000-xcpng/eval/ (anything else, symlinks included, is refused);
+//                                          a folder whose cases/ already holds cases is refused unless --replace (removes cases/*.json first)
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
 //                                          agent's store (a repeat stays quiet / a return is investigated again),
 //                                          never a change on the host
@@ -79,7 +80,7 @@ import { approvalFailureWords, auditFacts, BROKER_APPROVE, howText, INTACT_WORDS
 // side effects on import: explain.ts and eval/cases.ts only define functions).
 import { parseKey, toEvalCase, type Explanation } from "./src/explain.ts";
 import { saveCase, type Case, type Label } from "./eval/cases.ts";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -221,12 +222,21 @@ export function exportDirCheck(dir: string | undefined, base = EVAL_BASE): { ok:
 	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return { ok: false, why: `refused: the folder must be inside ${base} (a folder of its own, not that folder itself)` };
 	return { ok: true, dir: real };
 }
+/** How many *.json files `<dir>/cases` holds (0 when it does not exist): an earlier export's cases. */
+export function casesHeld(dir: string): number {
+	try { return readdirSync(join(dir, "cases")).filter((f) => f.endsWith(".json")).length; } catch { return 0; }
+}
 /** Write the rated explanations as a case set: one `<dir>/cases/<conversation>.json` per case through the eval harness's own
  *  saveCase (folders 700, files 600), and `<dir>/labels.json` (the harness's label file, a JSON array, mode 600) holding this
  *  export's labels. The labels file sits BESIDE the cases folder, never inside it: loadCases reads every *.json of a cases
  *  folder and would refuse labels.json as "not a valid case". Run it with `eval/run.sh --cases <dir>/cases --labels
  *  <dir>/labels.json`. Returns how many cases were written. `explanations` are kept answers (the caller fetched them); unrated ones are skipped. */
-export function exportCases(dir: string, explanations: Explanation[]): { written: number; skipped: number } {
+export function exportCases(dir: string, explanations: Explanation[], opts: { replace?: boolean } = {}): { written: number; skipped: number } {
+	// I9 (final fix wave): a folder whose cases/ already holds cases is refused (the old cases would stay with no label, and the
+	// harness would read them as unlabelled); `replace` removes only cases/*.json first (nothing else in the folder).
+	const held = casesHeld(dir);
+	if (held && !opts.replace) throw new Error(`${dir}/cases already holds ${held} case file(s): export with --replace, or into a new folder`);
+	if (held) for (const f of readdirSync(join(dir, "cases"))) if (f.endsWith(".json")) rmSync(join(dir, "cases", f), { force: true });
 	const cases: Case[] = [], labels: Label[] = []; let skipped = 0;
 	for (const e of explanations) {
 		if (e?.rating !== "right" && e?.rating !== "wrong") { skipped++; continue; }
@@ -867,22 +877,31 @@ async function main(args: string[]) {
 		} else if (sub === "export-cases") {
 			args.shift();
 			const dir = args.shift();
-			if (args.length) { err("usage: cli.ts explain export-cases DIR"); process.exit(2); }
+			// I9: --replace (after DIR) lets an export overwrite a folder that already holds cases.
+			const replace = args[0] === "--replace";
+			if (replace) args.shift();
+			if (args.length) { err("usage: cli.ts explain export-cases DIR [--replace]"); process.exit(2); }
 			const chk = exportDirCheck(dir);
 			if (!chk.ok) { err(oneLine(`cli.ts: ${chk.why}`)); process.exit(2); }
+			// Checked before any request: a refusal costs nothing.
+			const held = casesHeld(chk.dir);
+			if (held && !replace) { err(oneLine(`cli.ts: ${chk.dir}/cases already holds ${held} case file(s); a new export would leave them with no label: add --replace to remove cases/*.json first, or use a new folder`)); process.exit(2); }
 			// The list gives the rated rows; each answer is read whole (GET /api/explain/<key>) for its evidence and note.
 			const rows: any[] = ((await call("GET", "/api/explain"))?.explanations ?? []).filter((r: any) => (r?.rating === "right" || r?.rating === "wrong") && r.status === "kept" && parseKey(String(r.key)) !== null);
 			const got: Explanation[] = [];
 			for (const r of rows) { const st = await call("GET", `/api/explain/${encodeURIComponent(r.key)}`); if (st?.explanation) got.push(st.explanation as Explanation); }
-			const r = exportCases(chk.dir, got);
+			const r = exportCases(chk.dir, got, { replace });
 			out(oneLine(`wrote ${r.written} case${r.written === 1 ? "" : "s"} (cases/) and labels.json to ${chk.dir}${r.skipped ? ` (${r.skipped} skipped: not rated or not readable)` : ""}`));
 		} else {
 			const key = keyArg(args.shift());
-			if (args.length) { err("usage: cli.ts explain KEY | list [--since ISO] | rate KEY right|wrong [NOTE] | export-cases DIR"); process.exit(2); }
+			if (args.length) { err("usage: cli.ts explain KEY | list [--since ISO] | rate KEY right|wrong [NOTE] | export-cases DIR [--replace]"); process.exit(2); }
 			const first = await call("POST", "/api/explain", { key }, REQUEST_LIMIT_MS);
-			const { status, timedOut } = await pollExplain(first, () => call("GET", `/api/explain/${encodeURIComponent(key)}`, undefined, REQUEST_LIMIT_MS), (ms) => new Promise((r) => setTimeout(r, ms)), err);
+			// I7: poll the key the agent answered under (a hardware watch trend line is kept under its rise: key, Ruling L); the
+			// typed key would be 404 there. Only a key of the known shapes is taken from the reply.
+			const polled = typeof first?.key === "string" && parseKey(first.key) !== null ? first.key : key;
+			const { status, timedOut } = await pollExplain(first, () => call("GET", `/api/explain/${encodeURIComponent(polled)}`, undefined, REQUEST_LIMIT_MS), (ms) => new Promise((r) => setTimeout(r, ms)), err);
 			for (const line of formatExplain(status)) out(line);
-			if (timedOut) out(oneLine(`still running after ${EXPLAIN_WAIT_MS / 60_000} minutes: it keeps running in the agent; read it later with cli.ts explain ${key}`));
+			if (timedOut) out(oneLine(`still running after ${EXPLAIN_WAIT_MS / 60_000} minutes: it keeps running in the agent; read it later with cli.ts explain ${polled}`));
 			else if (status?.status === "failed") process.exitCode = 1;
 		}
 	} else if (cmd === "ledger") {
