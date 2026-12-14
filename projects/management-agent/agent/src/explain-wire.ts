@@ -50,8 +50,11 @@ export const OWNER_QUEUE_MAX = 5;
 export const PRE_QUEUE_MAX = 30;
 export const LATE_MS = 15 * 60_000;
 export const GIVE_UP_MS = 45 * 60_000;
-/** A fast-rise feed line and its marker are one item when they are at most this far apart (Ruling L). */
-export const RISE_MATCH_MS = 2 * 60_000;
+/** A fast-rise feed line and its marker are one item (Ruling L) when the marker is at most RISE_BEFORE_MS before the line or
+ *  RISE_AFTER_MS after it, the nearest taken (final fix wave I6): the broker writes the marker at the rule's transition, and the
+ *  hardware duty's feed line follows up to 120 s later plus scheduling, so the window is lopsided. web/explain.js answerOf
+ *  uses the same two numbers. */
+export const RISE_BEFORE_MS = 5 * 60_000, RISE_AFTER_MS = 30_000;
 /** Final fix wave C1 (overturns Ruling J's fixed 30 days): the broker judges unusual runs per LOCAL DAY, each day against the
  *  30 days before it, so any window that covers a run's days gives the same run. A stretch's key is resolved over the days from
  *  its own start hour to now; the broker judges at most the newest 31 days, so a key older than this is not looked up. */
@@ -313,12 +316,13 @@ export function createExplainEngine(deps: ExplainDeps) {
 		const f = await deps.feed();
 		return Array.isArray(f) ? f : [];
 	}
-	/** The rise marker of a trend at `at`, within `within` ms, nearest first; undefined when there is none or the read fails. */
-	async function riseMarker(trend: "trend:ctrl" | "trend:inlet", at: number, within: number, exact: boolean) {
+	/** The rise marker of a trend in [at - before, at + after], nearest first (`exact`: at exactly `at`); undefined when there is
+	 *  none or the read fails. */
+	async function riseMarker(trend: "trend:ctrl" | "trend:inlet", at: number, before: number, after: number, exact: boolean) {
 		let body: any;
-		try { body = await deps.brokerGet(metricsPath([TREND_SERIES[trend]], at - within - 1000, at + within + 1000, 10)); } catch { return undefined; }
+		try { body = await deps.brokerGet(metricsPath([TREND_SERIES[trend]], at - before - 1000, at + after + 1000, 10)); } catch { return undefined; }
 		const ms = (Array.isArray(body?.markers) ? body.markers : []).filter(isMarker)
-			.filter((m: any) => m.kind === "trend" && typeof m.label === "string" && m.label.startsWith(TREND_LABEL[trend]) && (exact ? m.at === at : Math.abs(m.at - at) <= within));
+			.filter((m: any) => m.kind === "trend" && typeof m.label === "string" && m.label.startsWith(TREND_LABEL[trend]) && (exact ? m.at === at : m.at >= at - before && m.at <= at + after));
 		ms.sort((a: any, b: any) => Math.abs(a.at - at) - Math.abs(b.at - at));
 		return ms[0] as { at: number; kind: string; label: string } | undefined;
 	}
@@ -326,18 +330,19 @@ export function createExplainEngine(deps: ExplainDeps) {
 		if (p.kind === "feed") {
 			const item = (await feedItems()).find((i) => i && typeof i.at === "string" && feedKey(i) === key);
 			if (!item || !explainableRow(item)) return undefined;
-			// Ruling L: the fast-rise line and its marker are one item: the rise's key, when its marker is within 2 minutes.
+			// Ruling L: the fast-rise line and its marker are one item: the rise's key, when its marker is 5 min before the line to
+			// 30 s after it (I6).
 			const trend = trendOfLine(item.text);
 			const at = Date.parse(item.at);
 			if (trend && Number.isFinite(at)) {
-				const m = await riseMarker(trend, at, RISE_MATCH_MS, false);
+				const m = await riseMarker(trend, at, RISE_BEFORE_MS, RISE_AFTER_MS, false);
 				if (m) return { key: `rise:${m.at}:${trend}`, kind: "rise", snapshot: { at: m.at, trend, label: oneLine(m.label, FIELD_CUT), series: TREND_SERIES[trend] } };
 			}
 			return { key, kind: "feed", item, snapshot: { at: item.at, duty: oneLine(item.duty, 40), level: oneLine(item.level, 20), text: oneLine(item.text, TEXT_CUT),
 				...(typeof item.fp === "string" ? { fp: item.fp } : {}), ...(typeof item.scope === "string" ? { scope: oneLine(item.scope, 80) } : {}) } };
 		}
 		if (p.kind === "rise") {
-			const m = await riseMarker(p.trend, p.at, 60_000, true);
+			const m = await riseMarker(p.trend, p.at, 60_000, 60_000, true);
 			return m ? { key, kind: "rise", snapshot: { at: m.at, trend: p.trend, label: oneLine(m.label, FIELD_CUT), series: TREND_SERIES[p.trend] } } : undefined;
 		}
 		// unusual (C1): ask the per-day detector for the days from the key's start hour to now; only a run it produces, with this

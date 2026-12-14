@@ -304,19 +304,25 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 	check("engine: a key of another shape is 400 with no broker read", (await status(w.engine.request("feed:XYZ", "owner"))).error === 400 && (await status(w.engine.request("../etc/passwd", "owner"))).error === 400);
 	check("engine: get of an unknown valid key is 404, of a bad key 400", (await status(Promise.resolve().then(() => w.engine.get("feed:0123456789ab")))).error === 404 && (await status(Promise.resolve().then(() => w.engine.get("nope")))).error === 400);
 }
-// --- a hardware watch trend line resolves to the rise: key of its marker within 2 minutes (Ruling L)
+// --- a hardware watch trend line resolves to the rise: key of its marker (Ruling L). I6 (final fix wave): the duty's feed line
+// can lag the broker's marker by up to 120 s plus scheduling, so the window is [line - 5 min, line + 30 s], nearest first.
 {
 	const tAt = Date.parse(trendLine.at);
-	const near = { at: tAt + 90_000, kind: "trend", label: "controller +11 C in 14 min (peak 71 C)" };
-	const far = { at: tAt + 180_000, kind: "trend", label: "controller +12 C in 15 min (peak 72 C)" };
+	const near = { at: tAt - 4 * MIN, kind: "trend", label: "controller +11 C in 14 min (peak 71 C)" };
+	const far = { at: tAt - 6 * MIN, kind: "trend", label: "controller +12 C in 15 min (peak 72 C)" };
 	const w = world({ markers: [near, far] });
 	const st = await w.engine.request(X.feedKey(trendLine), "owner");
 	await flush();
-	check("rise: the trend line resolves to the rise key of the marker 90 s away", st.key === `rise:${near.at}:trend:ctrl` && w.calls[0]?.conv === X.convName(`rise:${near.at}:trend:ctrl`), J(st));
+	check("I6: the trend line resolves to the rise key of the marker 4 min before it", st.key === `rise:${near.at}:trend:ctrl` && w.calls[0]?.conv === X.convName(`rise:${near.at}:trend:ctrl`), J(st));
 	const w2 = world({ markers: [far] });
 	const st2 = await w2.engine.request(X.feedKey(trendLine), "owner");
-	check("rise: a marker 3 min away is not taken (the line is explained as itself)", st2.key === X.feedKey(trendLine), J(st2));
-	const w3 = world({ markers: [near, { at: tAt + 30_000, kind: "trend", label: "inlet +5 C in 10 min (peak 30 C)" }] });
+	check("I6: a marker 6 min before is not taken (the line is explained as itself)", st2.key === X.feedKey(trendLine), J(st2));
+	const after20 = { at: tAt + 20_000, kind: "trend", label: "controller +11 C in 14 min (peak 71 C)" };
+	const w2b = world({ markers: [after20] });
+	check("I6: a marker 20 s after the line is taken", (await w2b.engine.request(X.feedKey(trendLine), "owner")).key === `rise:${after20.at}:trend:ctrl`);
+	const w2c = world({ markers: [{ ...after20, at: tAt + 90_000 }] });
+	check("I6: a marker 90 s after the line is not taken (the line never comes before its marker by that much)", (await w2c.engine.request(X.feedKey(trendLine), "owner")).key === X.feedKey(trendLine));
+	const w3 = world({ markers: [near, { at: tAt + 10_000, kind: "trend", label: "inlet +5 C in 10 min (peak 30 C)" }] });
 	const st3 = await w3.engine.request(X.feedKey(trendLine), "owner");
 	check("rise: only a marker of the same trend (controller for trend:ctrl) is taken", st3.key === `rise:${near.at}:trend:ctrl`, J(st3));
 	const w4 = world({ markers: [near] });
