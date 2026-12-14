@@ -166,6 +166,10 @@ entriesReply = { conversation: "lab", entries: [
 	await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agent_ask", arguments: { text: "hi", conversation: "incidental" } } });
 	check("3b: only the incident- prefix is reserved (incidental is asked as usual)", seen.length === 1 && seen[0][0] === "incidental");
 	check("3b: askRefusal: incident-* refused, every other name allowed", askRefusal("incident-x-1") === INCIDENT_READ_ONLY && askRefusal("ops") === undefined && askRefusal("triage") === undefined);
+	// I4 (final fix wave): explain-* is read-only for every caller too (MCP agent_ask would return the model's text to Claude Code).
+	const { EXPLAIN_READ_ONLY } = await import("../src/archive.ts");
+	const rx = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "agent_ask", arguments: { text: "why?", conversation: "explain-0123456789" } } });
+	check("I4: agent_ask to explain-* is refused with its read-only line, and nothing is submitted", seen.length === 1 && JSON.stringify(rx).includes(EXPLAIN_READ_ONLY), JSON.stringify(rx).slice(0, 300));
 	const src = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
 	check("3b: main.ts refuses incident-* on the MCP ask and on POST /api/conversations/<name>/messages (console, CLI)",
 		(src.match(/const refused = askRefusal\((name|m\[1\])\);[^\n]*\n\t*if \(refused\) throw new HttpError\(403, refused\);/g) ?? []).length === 2);
@@ -1881,7 +1885,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const nonGet = brokerCalls.filter((c) => c.method !== "GET" || /\/diag\b|refresh/.test(c.url));
 	check("3.6 K: the read tools make only GET calls to the broker as explain, none to a guest's /diag or a refresh", nonGet.length === 0, nonGet.map((c) => `${c.method} ${c.url}`).join(", "));
 	check("3.6 K: ADMIN_VIEWERS contains explain (triage's view of other owners' sandboxes, without their guest fields)", ADMIN_VIEWERS.has("explain") && ADMIN_VIEWERS.has("triage"));
-	check("3.6: the owner may write follow-ups to an explain-* conversation (askRefusal allows it; incident-* stays refused)", askRefusal("explain-0123456789") === undefined && askRefusal("incident-x-1") !== undefined);
+	// I4 (final fix wave): explain-* takes no input from any caller (composer, messages route, MCP agent_ask); the engine's own
+	// follow-ups (ask) submit straight to the conversation and are unaffected.
+	check("I4: explain-* conversations are read-only to every caller (askRefusal refuses them, as incident-*)", typeof askRefusal("explain-0123456789") === "string" && askRefusal("incident-x-1") !== undefined && askRefusal("explainer") === undefined);
 }
 
 // ---- agent_explain (roadmap 3.6, Task 7, Ruling O): kept explanations, facts only, never a run ---------------------------------
@@ -1890,7 +1896,7 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	// Every free-text field carries a marker; none of them may appear in any answer.
 	const M = { cause: "CAUSEMARK-the-fan-ate-192.0.2.7", ev: "EVMARK-journal-said-oom", next: "NEXTMARK-restart-vm", note: "NOTEMARK-it-was-backup", ask: "ASKMARK-why-so", ans: "ANSMARK-because", snap: "SNAPMARK-guest-text", reason: "REASONMARK-failed-here", raw: "RAWMARK-unparsed", last: "LASTMARK-old-cause", lastNote: "LASTNOTEMARK" };
 	const status = { key: FK, status: "kept", reason: M.reason, explanation: { key: FK, kind: "feed", snapshot: { text: M.snap }, at: "2026-12-14T10:00:00.000Z", verdict: "act", cause: M.cause,
-		evidence: [{ text: M.ev, ref: "hw.ctrl@10:05", ok: true }, { text: M.ev, ref: `injected ${M.ev}`, ok: false }], memory_cited: ["m3", M.ev], flags: ["cause_unproven", `bad ${M.ev}`], conv: "explain-0123456789", model: "qwen3", prompt_version: "explain-1",
+		evidence: [{ text: M.ev, ref: "hw.ctrl@10:05", ok: true }, { text: M.ev, ref: `injected ${M.ev}`, ok: false }, { text: M.ev, ref: "PLANTEDxREFxwithxfortyxcharsxmodelxchose@10:05", ok: false }], memory_cited: ["m3", M.ev], flags: ["cause_unproven", `bad ${M.ev}`], conv: "explain-0123456789", model: "qwen3", prompt_version: "explain-1",
 		rating: "wrong", rating_note: M.note, asks: [{ at: "2026-12-14T10:30:00.000Z", text: M.ask, answer: M.ans }], next: M.next, raw: M.raw, stale: "a memory entry it cited (m3) has since been superseded", lesson: { status: "filed" } },
 		last: [{ key: "feed:aaaaaaaaaaaa", at: "2026-12-13T10:00:00.000Z", verdict: "watch", cause: M.last, rating: "right", rating_note: M.lastNote }] };
 	const rows = [{ key: FK, kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T10:00:00.000Z", rating: "wrong", flags: ["cause_unproven", `bad ${M.cause}`], by: "owner", stale: "x" }, { key: `unusual:hw.ctrl:up:1765700000000`, kind: "unusual", status: "working", verdict: null, at: "2026-12-14T09:00:00.000Z", flags: [] }];
@@ -1913,6 +1919,10 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		&& oj.last[0].cause_chars === M.last.length && oj.last[0].rating_note_chars === M.lastNote.length, ot.slice(0, 800));
 	check("agent_explain: none of a fixture's text strings appear anywhere in either answer (not even a ref or flag that carries one)",
 		Object.values(M).every((m) => !lt.includes(m) && !ot.includes(m)) && !ot.includes("192.0.2.7") && !lt.includes("192.0.2.7"), `${lt}\n${ot}`.match(/[A-Z]+MARK[-a-z0-9.]*/g)?.join(",") ?? "");
+	// I5 (final fix wave): a ref that did not resolve is the model's own token (the grammar allows a 40-character name): only its
+	// length is given, even when it has the grammar's shape.
+	check("I5: a ref that did not resolve is given as ref_chars only, even when it fits the grammar", oj.explanation.evidence[2].ref === null && oj.explanation.evidence[2].ref_chars === "PLANTEDxREFxwithxfortyxcharsxmodelxchose@10:05".length
+		&& !ot.includes("PLANTEDxREF") && oj.explanation.evidence[0].ref === "hw.ctrl@10:05", JSON.stringify(oj.explanation.evidence));
 	check("agent_explain: the item's own snapshot is not given at all (its length only)", !ot.includes("snapshot\"") && oj.explanation.snapshot_chars > 0 && !ot.includes(M.snap));
 	const bad1 = await callE({ key: "../etc/passwd" }), bad2 = await callE({ key: "feed:ZZZ" }), bad3 = await callE({ key: `unusual:hw.fan1:up:1` }), bad4 = await callE({ since: "not a time" }), nf = await callE({ key: "feed:ffffffffffff" });
 	check("agent_explain: a key of another shape, a series that is not judged and a bad since are refused before any lookup; an unknown key says so in fixed words",

@@ -2,7 +2,7 @@
 // explanations. PURE: no clock, no I/O, no store; importing it starts nothing.
 //
 // The rule: an explanation is the local model's text about an item that may quote a guest's journal, so an MCP client gets
-// FACTS only: the verdict, the flags, the refs that have the fixed grammar, times, the owner's rating (right/wrong) and,
+// FACTS only: the verdict, the flags, the refs that resolved (and have the fixed grammar), times, the owner's rating (right/wrong) and,
 // for every free-text field (the cause, an evidence line's text, NEXT, a follow-up question and its answer, the owner's
 // rating notes, a failed run's reason, the item snapshot), its LENGTH only, as the other MCP views do (reports-view.ts,
 // memory-view.ts). The item snapshot itself (the alert line or the stretch's figures) is not given at all.
@@ -55,7 +55,10 @@ export function explainMcpOne(st: unknown): Record<string, unknown> {
 			kind: shaped(e.kind, KIND_RE), at: shaped(e.at, ISO_RE), verdict: shaped(e.verdict, VERDICT_RE), flags: flagsOf(e.flags),
 			cause_chars: len(e.cause), next_chars: len(e.next), raw_chars: len(e.raw),
 			evidence: (Array.isArray(e.evidence) ? e.evidence : []).slice(0, 30).filter(isObj).map((l) => {
-				const ref = shaped(l.ref, REF_RE);
+				// I5 (final fix wave): a ref is given only when it RESOLVED (ok true: code matched it to something the model was
+				// given). One that did not is the model's own token (the grammar lets a series name be 40 characters of its choosing),
+				// so it is its length only, whatever its shape.
+				const ref = l.ok === true ? shaped(l.ref, REF_RE) : null;
 				return { text_chars: len(l.text), ref, ...(l.ref != null && ref === null ? { ref_chars: len(l.ref) } : {}), ok: l.ok === true };
 			}),
 			memory_cited: (Array.isArray(e.memory_cited) ? e.memory_cited : []).map((m) => shaped(m, /^m[0-9]{1,6}$/)).filter((m): m is string => m !== null).slice(0, 20),
