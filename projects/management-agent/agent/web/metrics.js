@@ -54,8 +54,16 @@ export function sparkline(points, opts = {}) {
 	if (hi - lo < 1e-9) { lo -= 1; hi += 1; } // a flat series sits mid-height, not on the floor
 	const x = (t) => pad + ((t - t0) / Math.max(1, t1 - t0)) * (w - 2 * pad);
 	const y = (v) => hgt - pad - ((v - lo) / (hi - lo)) * (hgt - 2 * pad);
+	// Roadmap 3.6: this series' unusual stretches as faint bands behind the line (no controls at this size: the Trends chart
+	// has them). opts.bands: the broker's runs of THIS series ({ since, until, direction }).
+	for (const b of bandsIn(opts.bands, t0, t1)) svg.append(s("rect", { class: `spark-band ${b.direction}`, x: r1(x(b.a)), y: 0, width: Math.max(1, r1(x(b.b) - x(b.a))), height: hgt }));
 	svg.append(s("path", { class: "spark-line", d: pathData(points, x, y) }));
 	return svg;
+}
+/** The unusual runs that overlap [from, to], clipped to it: { a, b, direction, run }. Anything not shaped like a run is skipped. */
+function bandsIn(runs, from, to) {
+	return (Array.isArray(runs) ? runs : []).filter((r) => r && fin(r.since) && fin(r.until) && (r.direction === "up" || r.direction === "down") && r.until > from && r.since < to)
+		.map((r) => ({ a: Math.max(r.since, from), b: Math.min(r.until, to), direction: r.direction, run: r }));
 }
 
 // ---- units ---------------------------------------------------------------------------------------------------------
@@ -104,7 +112,9 @@ export function seriesClass(i, n) {
 	return `d${(i % 6) + 1}`;
 }
 
-const MARKER_KINDS = new Set(["plan", "boot", "firmware", "bios", "broker", "hardware"]);
+// "trend" (roadmap 3.6): a fast rise stored by the hardware monitor; drawn solid in the warning colour, with a [?] at its top
+// instead of a label (its words are in the <title>).
+const MARKER_KINDS = new Set(["plan", "boot", "firmware", "bios", "broker", "hardware", "trend"]);
 const clipText = (v, n) => { const t = String(v ?? ""); return t.length > n ? `${t.slice(0, n)}…` : t; };
 /** At most two units are drawn per chart (left and right axis); the rest are returned so the caller can say so. */
 export function chooseUnits(series) {
@@ -115,10 +125,22 @@ export function chooseUnits(series) {
 
 /** Draw the trends chart into `container` (its children are replaced). series: the broker's [{ name, step, points }]; markers:
  *  [{ at, kind, label }]; range: { from, to } in ms.
- *  Returns { drawn: [series names], skipped: [units not drawn] }. One path per drawn series; each unit gets its own y scale
- *  (the first on the left axis, the second on the right); markers are vertical lines with a short label and the class
- *  mk-<kind>. */
-export function chart(container, series, markers, range) {
+ *  Returns { drawn: [series names], skipped: [units not drawn], highlight(h) }. One path per drawn series; each unit gets its
+ *  own y scale (the first on the left axis, the second on the right); markers are vertical lines with a short label and the
+ *  class mk-<kind>.
+ *  opts (roadmap 3.6, Explain this):
+ *    bands      the broker's unusual runs ({ series, label, since, until, direction, z, hours, since_clamped? }): one
+ *               translucent band each (class ch-band up|down, the status colours in app.css), behind the lines; a click or
+ *               focus selects it (onSelect).
+ *    onExplain  (key, mark) called by the [?] at the top edge of each band (key unusual:<series>:<direction>:<since>) and
+ *               of each fast-rise marker (kind trend; key rise:<at>:<trend key>, from the label's first word).
+ *    onSelect   (key, mark) called when a band or a rise is selected (click, or keyboard focus).
+ *    selected   the key drawn as selected.
+ *    trendKey   (label) -> "trend:ctrl" | "trend:inlet" | null: a rise whose label gives none gets no [?].
+ *    highlight  { series?: names, markers?: ms, points?: [{ series, at }] } applied at once; highlight(h) on the result
+ *               re-applies another (null clears): named series bold (is-hl) and the others dimmed (is-dim), markers in the same
+ *               minute thicker (is-hl), and a dot on each named series at each point's time. */
+export function chart(container, series, markers, range, opts = {}) {
 	const W = 640, H = 274, L = 58, R = 58, T = 48, B = 26; // T: room above the frame for two rows of marker labels and the unit titles
 	const { drawn: units, skipped } = chooseUnits(series);
 	const shown = series.filter((sr) => units.includes(unitOf(sr.name)));
@@ -150,10 +172,25 @@ export function chart(container, series, markers, range) {
 		}
 		return { u, y };
 	});
+	// Unusual stretches (roadmap 3.6): bands behind the lines, over the whole plot height. Each is a focusable button-like rect
+	// (select it, then [X] opens it); its [?] is drawn later, above the lines, at the band's top edge.
+	const marks = [];
+	const pick = (key, mark) => () => { svg.querySelectorAll(".is-sel").forEach((e) => e.classList.remove("is-sel")); svg.querySelectorAll(`[data-key="${CSS.escape(key)}"]`).forEach((e) => e.classList.add("is-sel")); opts.onSelect?.(key, mark); };
+	for (const b of bandsIn(opts.bands, from, to)) {
+		const key = `unusual:${b.run.series}:${b.direction}:${b.run.since}`, x0 = x(b.a), w = Math.max(2, x(b.b) - x0);
+		const words = `${b.run.label ?? b.run.series} ${b.direction === "up" ? "higher" : "lower"} than usual, ${fmtTime(b.run.since, 0)} to ${fmtTime(b.run.until, 0)}`;
+		const rect = s("rect", { class: `ch-band ${b.direction}${opts.selected === key ? " is-sel" : ""}`, x: r1(x0), y: T, width: r1(w), height: H - T - B, "data-key": key, "data-series": b.run.series,
+			tabindex: 0, role: "button", "aria-label": `${clipText(words, 80)}: select` }, s("title", { text: words }));
+		const mark = { key, kind: "unusual", run: b.run, x: x0 + w / 2 };
+		rect.addEventListener("click", pick(key, mark)); rect.addEventListener("focus", pick(key, mark));
+		svg.append(rect); marks.push(mark);
+	}
 	// Series paths: the colour class follows the position in the chart's own list (seriesClass: grey plus one lime highlight
-	// for up to two series, the categorical --data-1..6 for more).
+	// for up to two series, the categorical --data-1..6 for more). seriesY keeps each drawn series' scale for the highlight dots.
+	const seriesY = new Map();
 	shown.forEach((sr, i) => {
 		const sc = scales.find((q) => q.u === unitOf(sr.name));
+		seriesY.set(sr.name, { points: sr.points, y: sc.y });
 		svg.append(s("path", { class: `ch-line ${seriesClass(i, shown.length)}`, "data-series": sr.name, d: pathData(sr.points, x, sc.y) }));
 	});
 	// Markers: a vertical line through the plot; the label sits ABOVE the frame (never over the curves), clipped to 12 characters,
@@ -168,18 +205,67 @@ export function chart(container, series, markers, range) {
 	const newest = (xs) => xs.sort((a, b) => b.at - a.at);
 	[...newest(inRange.filter((m) => m.kind !== "plan")), ...newest(inRange.filter((m) => m.kind === "plan"))].slice(0, 60).forEach((m) => {
 		const kind = MARKER_KINDS.has(m.kind) ? m.kind : "other", px = x(m.at), full = String(m.label ?? kind), txt = clipText(full, MAXC);
+		// A fast rise takes no label row: its [?] (when its label names a trend) sits at the plot's top edge beside the line.
+		if (kind === "trend") {
+			const trend = opts.trendKey?.(full) ?? null, key = trend ? `rise:${m.at}:${trend}` : null;
+			const g = s("g", { class: `ch-marker mk-trend${key && opts.selected === key ? " is-sel" : ""}`, "data-at": m.at, ...(key ? { "data-key": key, tabindex: 0, role: "button", "aria-label": `fast rise: ${clipText(full, 80)}: select` } : {}) },
+				s("title", { text: full }), s("line", { x1: px, x2: px, y1: T, y2: H - B }));
+			if (key) { const mark = { key, kind: "rise", marker: m, x: px }; g.addEventListener("click", pick(key, mark)); g.addEventListener("focus", pick(key, mark)); marks.push(mark); }
+			svg.append(g);
+			return;
+		}
 		const w = txt.length * CH, end = px + 3 + w > W - 4, x0 = end ? px - 3 - w : px + 3; // right-aligned near the right edge
 		const row = rows.findIndex((spans) => spans.every(([a, b]) => x0 + w + GAP <= a || x0 >= b + GAP));
 		if (row >= 0) rows[row].push([x0, x0 + w]);
-		svg.append(s("g", { class: `ch-marker mk-${kind}` },
+		svg.append(s("g", { class: `ch-marker mk-${kind}`, "data-at": m.at },
 			s("title", { text: full }),
 			s("line", { x1: px, x2: px, y1: row >= 0 ? 14 + row * 13 : T, y2: H - B }),
 			row >= 0 ? s("text", { class: "ch-mk-label", x: end ? px - 3 : px + 3, y: 11 + row * 13, "text-anchor": end ? "end" : "start", text: txt }) : null));
 	});
 	// The unit names above the axes.
 	units.forEach((u, ui) => svg.append(s("text", { class: "ch-unit", x: ui === 0 ? L : W - R, y: T - 8, "text-anchor": ui === 0 ? "start" : "end", text: u || "value" })));
+	// One [?] per band and rise, at the top edge INSIDE the frame (the label rows above belong to the markers), over the lines.
+	// It is its own focusable button: Enter or a click explains; a [?] that would touch an earlier one moves down a row.
+	if (opts.onExplain) {
+		const placed = [];
+		for (const mk of marks) {
+			const w = 22, x0 = Math.min(Math.max(mk.x - w / 2, L + 1), W - R - w - 1);
+			let row = 0; while (placed.some(([a, r]) => r === row && Math.abs(a - x0) < w + 2)) row++;
+			placed.push([x0, row]);
+			const g = s("g", { class: "ch-ex", "data-key": mk.key, tabindex: 0, role: "button", "aria-label": mk.kind === "rise" ? "explain this fast rise" : "explain this stretch" },
+				s("title", { text: mk.kind === "rise" ? "Explain this fast rise" : "Explain this stretch" }),
+				s("rect", { class: "ch-ex-box", x: r1(x0), y: T + 2 + row * 14, width: w, height: 12, rx: 2 }),
+				s("text", { class: "ch-ex-text", x: r1(x0 + w / 2), y: T + 11 + row * 14, "text-anchor": "middle", text: "[?]" }));
+			const go = (ev) => { ev.stopPropagation(); opts.onExplain(mk.key, mk); };
+			g.addEventListener("click", go);
+			g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(ev); } });
+			svg.append(g);
+		}
+	}
+	// The highlight layer (evidence on the chart): dots go in their own group, last, so they sit over everything.
+	const dots = s("g", { class: "ch-hl-dots" });
+	svg.append(dots);
+	const minute = (t) => Math.floor(t / 60_000);
+	const highlight = (hl) => {
+		svg.querySelectorAll(".ch-line.is-hl, .ch-line.is-dim, .ch-marker.is-hl").forEach((e) => e.classList.remove("is-hl", "is-dim"));
+		dots.replaceChildren();
+		if (!hl) return;
+		const names = new Set((hl.series ?? []).filter((n) => seriesY.has(n)));
+		if (names.size) svg.querySelectorAll(".ch-line").forEach((p) => p.classList.add(names.has(p.dataset.series) ? "is-hl" : "is-dim"));
+		const mins = new Set((hl.markers ?? []).filter(fin).map(minute));
+		svg.querySelectorAll(".ch-marker[data-at]").forEach((g) => { if (mins.has(minute(Number(g.dataset.at)))) g.classList.add("is-hl"); });
+		for (const p of hl.points ?? []) {
+			const sy = seriesY.get(p?.series);
+			if (!sy || !fin(p.at) || p.at < from || p.at > to) continue;
+			// The value at the nearest reading (a gap has none: no dot then).
+			let best = null;
+			for (const q of sy.points ?? []) if (Array.isArray(q) && fin(q[0]) && fin(q[1]) && (best === null || Math.abs(q[0] - p.at) < Math.abs(best[0] - p.at))) best = q;
+			if (best) dots.append(s("circle", { class: "ch-hl-dot", cx: r1(x(p.at)), cy: r1(sy.y(best[1])), r: 3.5 }));
+		}
+	};
+	if (opts.highlight) highlight(opts.highlight);
 	container.replaceChildren(svg);
-	return { drawn: shown.map((sr) => sr.name), skipped };
+	return { drawn: shown.map((sr) => sr.name), skipped, highlight };
 }
 
 // ---- the BIOS experiment chart (roadmap 2.2, host_bios; web/bios.js draws the card around it) --------------------------

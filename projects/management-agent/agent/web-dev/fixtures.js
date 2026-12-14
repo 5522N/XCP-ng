@@ -195,8 +195,19 @@ const HOST_RUNNING = [
 	{ id: "p-hm9run0002", verb: "host_firmware", status: "executing", summary: "Firmware: System ROM update.", created: iso(1990), finished: null, key: "agent-ops-91" },
 ];
 export const MOCK_JOB_OUTPUT = { "p-hm9run0001": "host_off at 2026-12-11T10:00:00Z\nwaiting for the iLO to read On <img src=x onerror=\"window.__xss=1\"> power-on needed", "p-hm9run0002": "flashing component" };
+// Roadmap 3.6 (Explain this, Task 6): fixed times for the chart's marks and the feed lines that go with them. Unusual runs
+// start and end on whole hours (the broker's detector judges hourly means); the fast rise is a trend marker 100 minutes ago and
+// its "hardware watch trend:ctrl" feed line 30 s later (Ruling L: the line resolves to the marker within 2 minutes).
+const H0 = Math.floor(NOW / 3600_000) * 3600_000;
+export const MOCK_MARKS = { slot: { since: H0 - 3 * 3600_000, until: H0 - 3600_000 }, inlet: { since: H0 - 5 * 3600_000, until: H0 - 3 * 3600_000 }, riseAt: Math.floor(NOW / 60_000) * 60_000 - 100 * 60_000 };
 const WATCH_ITEMS = [
 	{ at: iso(0.4), duty: "inventory", level: "info", text: "observe: db-01 has a reboot pending for 2 d; would alert after 3 d" },
+	// Explain this: an alert with no answer yet ([?], queued then answered), a recovery (no control), the fast-rise line (its
+	// answer is kept under the rise: key) and another hardware watch line whose kept answer is stale.
+	{ at: iso(1.9), duty: "backups", level: "recovered", text: "backups: the nightly job ran again and succeeded" },
+	{ at: iso(2.0), duty: "backups", level: "alert", text: "backup job nightly-vms failed: 1 of 6 VMs not backed up" },
+	{ at: new Date(MOCK_MARKS.riseAt + 30_000).toISOString(), duty: "hardware", level: "info", text: "hardware watch trend:ctrl: controller +11 C in 14 min (peak 71 C)" },
+	{ at: iso(2.6), duty: "hardware", level: "info", text: "hardware watch ctrl.slot: 66 C, over the watch line (65 C)" },
 	{ at: iso(1.1), duty: "inventory", level: "info", text: "observe: web-03 watched unit nginx.service is failed" },
 	{ at: iso(1.2), duty: "inventory", level: "info", text: "observe: log-01 unreachable at the last collection (1 of 2 before an alert)" },
 	{ at: iso(3.1), duty: "guard", level: "alert", text: "sbx-alpha-03 probed 14 ports on the backend network; contained (paused)" },
@@ -651,3 +662,48 @@ export function mockMemory(variant = "ok") {
 	];
 	return { entries, drafts_open: 2, error: false, approve_at: "http://localhost:8471/approve/memory", insight_at: day(0.2) };
 }
+
+// ---- Explain this (roadmap 3.6, Task 6): kept answers as the agent's /api/explain routes give them -----------------------
+// web-dev/mock-api.js serves these. Feed answers are keyed by the item's TEXT here (mock-api computes the feed: key from the
+// item, as the agent does); stretches and rises by their key. Placeholder text only. The guard alert's answer carries markup
+// and a markdown link in its cause and evidence: the console must show them as literal text (no element, no script).
+const hmOf = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+const exBase = (o) => ({ snapshot: {}, verdict: null, cause: "", evidence: [], memory_cited: [], flags: [], model: "mock", prompt_version: "explain-1", asks: [], ...o });
+export const MOCK_EXPLAIN = {
+	byText: {
+		"sbx-alpha-03 probed 14 ports on the backend network; contained (paused)": exBase({ kind: "feed", at: iso(3.05), verdict: "act", conv: "explain-0a1b2c3d4e",
+			snapshot: { duty: "guard", level: "alert", fp: "0a1b2c3d4e5f6071", scope: "sbx-alpha-03" },
+			cause: "probably a port scanner left running in the sandbox <img src=x onerror=alert(1)> see [the guide](http://example.invalid/x)",
+			evidence: [{ text: "14 ports probed in 30 s <img src=x onerror=\"window.__xss=3\"> [click](http://example.invalid/y)", ref: `hw.inlet@${hmOf(NOW - 3.1 * 3600_000)}`, ok: true },
+				{ text: "the same drill as last week", ref: "memory m3", ok: true }, { text: "an entry it was never given", ref: "memory m9", ok: false },
+				{ text: "the containment plan ran", ref: "plan p-mockexpl0001", ok: true }],
+			memory_cited: ["m3"], flags: ["memory_struck:1"], pre: true, pre_at: iso(3.04), next: "Release sbx-alpha-03 once the scanner is removed",
+			asks: [{ at: iso(2.9), text: "was anything on the backend reached?", answer: "probably not: no backend VM logged a connection <b>then</b>" }] }),
+		"hardware watch ctrl.slot: 66 C, over the watch line (65 C)": exBase({ kind: "feed", at: iso(2.55), verdict: "watch", conv: "explain-5566778899",
+			snapshot: { duty: "hardware", level: "info" }, cause: "probably the afternoon load on the backup target", evidence: [{ text: "a memory entry on the slot sensor", ref: "memory m2", ok: true }],
+			memory_cited: ["m2"], stale: "a memory entry it cited (m2) has since been superseded" }),
+		// No kept answer: queued (2 ahead) until the test says it is ready (window.__mock.explainReady), then this answer.
+		"backup job nightly-vms failed: 1 of 6 VMs not backed up": exBase({ kind: "feed", at: iso(1.95), verdict: "watch", conv: "explain-a1a2a3a4a5", queue: true,
+			snapshot: { duty: "backups", level: "alert" }, cause: "probably the backup target was full for one VM", evidence: [{ text: "the target's free space fell under 5 %", ref: `hw.inlet@${hmOf(NOW - 2 * 3600_000)}`, ok: true }] }),
+	},
+	byKey: {
+		[`rise:${MOCK_MARKS.riseAt}:trend:ctrl`]: exBase({ kind: "rise", at: iso(1.6), verdict: "nothing", conv: "explain-77aa88bb99",
+			snapshot: { at: MOCK_MARKS.riseAt, trend: "trend:ctrl", series: "hw.ctrl.slot" }, cause: "probably the nightly backup's disk load", evidence: [{ text: "the slot sensor rose with the backup", ref: `hw.ctrl.slot@${hmOf(MOCK_MARKS.riseAt)}`, ok: true }] }),
+		[`unusual:hw.ctrl.slot:up:${MOCK_MARKS.slot.since}`]: exBase({ kind: "unusual", at: iso(1.2), verdict: "watch", conv: "explain-c0c1c2c3c4",
+			snapshot: { series: "hw.ctrl.slot", direction: "up", since: MOCK_MARKS.slot.since, until: MOCK_MARKS.slot.until - 2 * 3600_000 },
+			cause: "probably the fans ran slower in the afternoon", evidence: [{ text: "the slot sensor ran 4 C over its usual", ref: `hw.ctrl.slot@${hmOf(MOCK_MARKS.slot.since + 3600_000)}`, ok: true },
+				{ text: "the fast rise came first", ref: `marker@${hmOf(MOCK_MARKS.riseAt)}`, ok: true }, { text: "the room was steady", ref: `hw.inlet@${hmOf(MOCK_MARKS.slot.since + 1800_000)}`, ok: true }],
+			stale: "the stretch has grown since: explain again" }),
+		[`unusual:hw.inlet:down:${MOCK_MARKS.inlet.since}`]: exBase({ kind: "unusual", at: iso(1), verdict: "nothing", conv: "explain-d0d1d2d3d4", queue: true,
+			snapshot: { series: "hw.inlet", direction: "down", since: MOCK_MARKS.inlet.since, until: MOCK_MARKS.inlet.until }, cause: "probably the room cooled with the window open" }),
+	},
+	// The guard answer's "last time" (Status.last): earlier answers of the same fingerprint.
+	last: { "sbx-alpha-03 probed 14 ports on the backend network; contained (paused)": [
+		{ key: "feed:aaaaaaaaaaaa", at: iso(80), verdict: "act", cause: "probably the same scanner test", rating: "right" },
+		{ key: "feed:bbbbbbbbbbbb", at: iso(200), verdict: "nothing", cause: "probably a planned drill", rating: "wrong", rating_note: "it was not planned <i>at all</i>" }] },
+	// Unusual runs served with &unusual=1 (Task 1's shape); hw.ctrl is judged but not scored ("not enough history").
+	runs: [{ series: "hw.inlet", label: "Inlet", since: MOCK_MARKS.inlet.since, until: MOCK_MARKS.inlet.until, direction: "down", z: -3.6, hours: 2 },
+		{ series: "hw.ctrl.slot", label: "Controller slot", since: MOCK_MARKS.slot.since, until: MOCK_MARKS.slot.until, direction: "up", z: 4.2, hours: 2 }],
+	scored: ["hw.inlet", "hw.ctrl.slot", "hw.cpu1", "hw.cpu2", "hw.pcizone.max"],
+	rise: { at: MOCK_MARKS.riseAt, kind: "trend", label: "controller +11 C in 14 min (peak 71 C)" },
+};

@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, mockBios, mockAudit, mockMemory, mockMemoryHistory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
+import { MOCK_VMS, mockBios, mockAudit, mockMemory, mockMemoryHistory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST, MOCK_EXPLAIN } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -106,8 +106,109 @@ function mockMetrics(url) {
 		return json({ series, markers: many, labels: {} });
 	}
 	const markers = [{ at: at(0.2), kind: "plan", label: "plan p-41" }, { at: at(0.35), kind: "boot", label: "web-01 boot" }, { at: at(0.5), kind: "firmware", label: "iLO 2.99 <b>x</b>" }, { at: at(0.65), kind: "bios", label: "BIOS" }, { at: at(0.8), kind: "broker", label: "broker start" }, { at: at(0.9), kind: "hardware", label: "fan 6" }];
-	return json({ series, markers, labels: Object.fromEntries(MOCK_METRIC_UUIDS.map((u, i) => [`vm.${u}`, MOCK_METRIC_VM_NAMES[i]])) });
+	// Roadmap 3.6: the fast rise (a trend marker at a FIXED time, so its rise: key is the same in every range) when in range.
+	if (metricsVariant.v !== "empty" && MOCK_EXPLAIN.rise.at >= from && MOCK_EXPLAIN.rise.at <= to) markers.push({ ...MOCK_EXPLAIN.rise });
+	const body = { series, markers, labels: Object.fromEntries(MOCK_METRIC_UUIDS.map((u, i) => [`vm.${u}`, MOCK_METRIC_VM_NAMES[i]])) };
+	// &unusual=1 (Task 1's shape): the runs of the judged series asked for that overlap the window (a run that began before the
+	// window starts at its first whole hour, since_clamped), which series were scored, and the window judged.
+	if (url.searchParams.get("unusual") === "1") {
+		const H = 3600_000, judged = names.filter((n) => JUDGED.includes(n)), hStart = Math.ceil(from / H) * H, hEnd = Math.floor(to / H) * H;
+		const runs = metricsVariant.v === "empty" ? [] : MOCK_EXPLAIN.runs.filter((r) => judged.includes(r.series) && r.until > hStart && r.since < hEnd)
+			.map((r) => (r.since < hStart ? { ...r, since: hStart, since_clamped: true } : { ...r }));
+		body.unusual = { runs, scored: judged.filter((n) => MOCK_EXPLAIN.scored.includes(n)), judged, hours: Math.max(0, (hEnd - hStart) / H), from: hStart, to: hEnd };
+	}
+	return json(body);
 }
+const JUDGED = ["hw.inlet", "hw.cpu1", "hw.cpu2", "hw.ctrl", "hw.ctrl.slot", "hw.pcizone.max"];
+
+// ---- Explain this (roadmap 3.6, Task 6): the agent's /api/explain routes on fixtures (MOCK_EXPLAIN). A feed key is computed
+// from the item exactly as the agent's explain.ts feedKey does (first 12 hex of SHA-256 over at, duty, level and text joined
+// by newlines), so the console's own key must match it. A hardware watch trend line resolves to its rise: key (Ruling L).
+// A fixture marked `queue` answers "queued, position 2" until window.__mock.explainReady(key) is called; then it is kept.
+// explainLog keeps every POST (path and body) for the UI test.
+export const explainLog = [];
+const exState = new Map(); // key -> { rec, status, ready, ask }
+const exReady = new Set();
+export function explainReady(key) { exReady.add(key); return true; }
+async function sha12(t) { const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t)); return [...new Uint8Array(b)].slice(0, 6).map((x) => x.toString(16).padStart(2, "0")).join(""); }
+const feedItemKey = async (i) => `feed:${await sha12(`${i.at}\n${i.duty}\n${i.level}\n${i.text}`)}`;
+const EX_KEY = /^(feed:[0-9a-f]{12}|unusual:[a-z0-9.]+:(up|down):[0-9]{1,15}|rise:[0-9]{1,15}:trend:(ctrl|inlet))$/;
+/** The fixture a key resolves to: { key (the key it is stored under), rec, last } or null. */
+async function exResolve(key) {
+	if (key.startsWith("feed:")) {
+		for (const i of MOCK_MISC.watch.items) {
+			if (await feedItemKey(i) !== key) continue;
+			const explainable = (i.level === "alert" && i.duty !== "triage") || (i.level === "info" && i.duty === "hardware" && i.text.startsWith("hardware watch "));
+			if (!explainable) return null;
+			if (/^hardware watch trend:ctrl:/.test(i.text)) return exResolve(`rise:${MOCK_EXPLAIN.rise.at}:trend:ctrl`);
+			const rec = MOCK_EXPLAIN.byText[i.text];
+			return rec ? { key, rec: { ...rec, snapshot: { at: i.at, text: i.text, ...rec.snapshot } }, last: MOCK_EXPLAIN.last[i.text] ?? [] } : null;
+		}
+		return null;
+	}
+	return Object.hasOwn(MOCK_EXPLAIN.byKey, key) ? { key, rec: MOCK_EXPLAIN.byKey[key], last: [] } : null;
+}
+function exStatus(key) {
+	const st = exState.get(key);
+	if (!st) return null;
+	const { queue, ...rec } = st.rec;
+	const explanation = { key, ...rec, asks: st.rec.asks.map((a) => ({ ...a })) };
+	if (st.status === "queued" && exReady.has(key)) st.status = "kept";
+	if (st.status === "working" && Date.now() - st.started > 1500) { st.status = "kept"; delete st.rec.stale; delete explanation.stale; }
+	// A follow-up is answered on the first read after it was asked.
+	for (const a of st.rec.asks) if (a.pending && Date.now() - Date.parse(a.at) > 1000) { delete a.pending; a.answer = "This is the mock-up: the agent would answer here, from the item's own conversation."; }
+	if (st.status === "queued") return { key, status: "queued", position: 2, waiting: 3, by: "owner" };
+	if (st.status === "working") return { key, status: "working", by: "owner", started: new Date(st.started).toISOString(), ...(st.had ? { explanation, last: st.last } : {}) };
+	return { key, status: "kept", explanation, last: st.last };
+}
+async function mockExplain(p, method, body, url) {
+	if (p === "/api/explain" && method === "GET") {
+		// Kept answers only (the agent's list also has queued and working rows; the console keys its tags on kept ones).
+		const rows = [];
+		for (const i of MOCK_MISC.watch.items) { const r = await exResolve(await feedItemKey(i)).catch(() => null); if (r && !r.rec.queue && !rows.some((x) => x.key === r.key)) rows.push({ key: r.key, kind: r.rec.kind, status: "kept", verdict: r.rec.verdict, at: r.rec.at, flags: r.rec.flags, ...(r.rec.stale ? { stale: r.rec.stale } : {}) }); }
+		for (const [k, rec] of Object.entries(MOCK_EXPLAIN.byKey)) if (!rec.queue && !rows.some((x) => x.key === k)) rows.push({ key: k, kind: rec.kind, status: "kept", verdict: rec.verdict, at: rec.at, flags: rec.flags });
+		for (const [k, st] of exState) { const s = exStatus(k); const row = rows.find((x) => x.key === k); if (row) Object.assign(row, { status: s.status, verdict: s.explanation?.verdict ?? null }); else if (s.status === "kept") rows.push({ key: k, kind: st.rec.kind, status: "kept", verdict: st.rec.verdict, at: st.rec.at, flags: st.rec.flags }); }
+		return json({ explanations: rows });
+	}
+	if (p === "/api/explain" && method === "POST") {
+		explainLog.push({ path: p, body });
+		const key = typeof body.key === "string" ? body.key : "";
+		if (!EX_KEY.test(key)) return json({ error: "not an explainable key" }, 400);
+		const r = await exResolve(key);
+		if (!r) return json({ error: "nothing to explain under this key" }, 404);
+		let st = exState.get(r.key);
+		if (!st) { st = { rec: structuredClone(r.rec), last: r.last, status: r.rec.queue ? "queued" : "kept" }; exState.set(r.key, st); }
+		if (body.again === true && st.status === "kept") Object.assign(st, { status: "working", started: Date.now(), had: true });
+		return json(exStatus(r.key));
+	}
+	const m = p.match(/^\/api\/explain\/([^/]+)(?:\/(rate|ask|lesson))?$/);
+	if (!m) return json({ error: "not found" }, 404);
+	const key = decodeURIComponent(m[1]);
+	if (!EX_KEY.test(key)) return json({ error: "not an explainable key" }, 400);
+	if (!exState.has(key)) return json({ error: "not explained" }, 404);
+	if (!m[2] && method === "GET") return json(exStatus(key));
+	if (method !== "POST") return json({ error: "method not allowed" }, 405);
+	explainLog.push({ path: p, body });
+	const st = exState.get(key);
+	if (m[2] === "rate") {
+		if (body.rating !== "right" && body.rating !== "wrong") return json({ error: "rating must be right or wrong" }, 400);
+		st.rec.rating = body.rating; if (body.note) st.rec.rating_note = String(body.note).slice(0, 200); else delete st.rec.rating_note;
+		return json(exStatus(key));
+	}
+	if (m[2] === "ask") {
+		const q = String(body.text ?? "").trim();
+		if (!q) return json({ error: "a question is required" }, 400);
+		if (st.rec.asks.some((a) => a.pending)) return json({ error: "a question is already waiting" }, 409);
+		st.rec.asks.push({ at: new Date().toISOString(), text: q.slice(0, 500), answer: "", pending: true });
+		return json(exStatus(key));
+	}
+	// lesson: the guard alert already has an open draft at the broker (its 409 reason, in the agent's fixed words).
+	if (st.rec.kind !== "feed") return json({ error: "lessons come from alerts" }, 400);
+	if (st.rec.snapshot?.fp) return json({ error: "a draft for this alert is already open (fingerprint_open)" }, 409);
+	st.rec.lesson = { at: new Date().toISOString(), draft: "d7" };
+	return json({ draft: "d7" });
+}
+
 const refresh = { runningUntil: 0, last: new Map() };
 /** Digest tab (Task 5): "on", "off" (AGENT_DIGEST=off: { mode: "off" }) or "capoff" (the capacity view fails as with METRICS_OFF).
  *  `log` keeps every /api/view/digest query string (the ui-test checks a repaint passes the window's start back). */
@@ -138,6 +239,7 @@ export async function mockApi(path, opts = {}) {
 	const p = url.pathname, method = opts.method ?? "GET", body = opts.body ? JSON.parse(opts.body) : {};
 	const name = url.searchParams.get("name");
 	await delay(60 + Math.random() * 120);
+	if (p === "/api/explain" || p.startsWith("/api/explain/")) return mockExplain(p, method, body, url);
 	if (method === "GET") {
 		if (p === "/api/conversations") return json(Object.fromEntries([...transcripts.keys()].map((k) => [k, MOCK_MISC.conversations[k] ?? transcripts.get(k).length])));
 		if (p === "/api/conversations/list") return json({ auto_days: 3, protected: PROTECTED, conversations: convRows() });

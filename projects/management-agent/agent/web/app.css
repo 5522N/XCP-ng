@@ -486,7 +486,24 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .ch-marker .ch-mk-label { fill: var(--ink-2); }
 /* halo: the canvas colour round each marker label's glyphs, so a label stays legible over a gridline or a curve */
 .ch-mk-label { paint-order: stroke; stroke: var(--canvas); stroke-width: 3px; stroke-linejoin: round; }
-/* every marker kind is a grey dashed line (status colours stay out of charts); its label and <title> name the kind */
+/* every marker kind is a grey dashed line; its label and <title> name the kind. Status colours stay out of the lines, with one
+   exception (roadmap 3.6, the controller's ruling): the Explain-this marks below, unusual stretches as translucent bands in the
+   warning (higher) and info (lower) colours, and the fast-rise marker as a solid warning line. */
+.ch-band { stroke: none; cursor: pointer; outline: none; }
+.ch-band.up { fill: var(--warning); fill-opacity: 0.14; } .ch-band.down { fill: var(--info); fill-opacity: 0.14; }
+.ch-band.is-sel, .ch-band:focus-visible { fill-opacity: 0.28; stroke: var(--ink-2); stroke-width: 1; stroke-dasharray: 2 2; }
+.ch-marker.mk-trend line { stroke: var(--warning); stroke-dasharray: none; stroke-width: 1.5; }
+.ch-marker.mk-trend[data-key] { cursor: pointer; outline: none; }
+.ch-marker.mk-trend.is-sel line, .ch-marker.mk-trend:focus-visible line { stroke-width: 3; }
+.ch-marker.is-hl line { stroke: var(--ink); stroke-width: 2.5; stroke-dasharray: none; }
+.ch-ex { cursor: pointer; outline: none; }
+.ch-ex-box { fill: var(--canvas); stroke: var(--hairline); stroke-width: 1; }
+.ch-ex-text { font-family: var(--font-mono); font-size: 9px; fill: var(--ink); }
+.ch-ex:hover .ch-ex-box, .ch-ex:focus-visible .ch-ex-box { stroke: var(--ink); }
+/* evidence on the chart: the cited series bold, the others dimmed, a dot at each cited reading */
+.ch-line.is-hl { stroke-width: 3; } .ch-line.is-dim { opacity: 0.3; }
+.ch-hl-dot { fill: var(--canvas); stroke: var(--ink); stroke-width: 2; }
+.spark-band.up { fill: var(--warning); fill-opacity: 0.2; } .spark-band.down { fill: var(--info); fill-opacity: 0.2; }
 .trend-legend { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); margin: 0; padding: 0; list-style: none; font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); }
 .trend-legend .sw { display: inline-block; width: 10px; height: 2px; vertical-align: middle; background: var(--data-1); }
 .trend-legend .d2 .sw { background: var(--data-2); } .trend-legend .d3 .sw { background: var(--data-3); } .trend-legend .d4 .sw { background: var(--data-4); }
@@ -703,3 +720,35 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .mem-gone { border: var(--rule); border-radius: var(--r-sm); padding: var(--sp-3); margin-bottom: var(--sp-3); background: var(--surface); }
 .rep-cited { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); }
 .rep-cited .mem-cite { height: 24px; padding: 0 var(--sp-2); font-family: var(--font-mono); }
+
+/* ---- Explain this (roadmap 3.6, web/explain.js): the feed row's [?] or verdict tag, and the inline panel ------------------
+   Mono labels and controls, status colours only on the verdict tags (NOTHING muted, WATCH warning, ACT error: the .tag.muted,
+   .tag.warn and .tag.bad looks), no shadows, no new colours. Every word of an answer is set as text (textContent). */
+.ex-q { font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); background: transparent; border: var(--rule); border-radius: var(--r-xs); padding: 0 4px; cursor: pointer; vertical-align: baseline; }
+.ex-q:hover, .ex-q:focus-visible { color: var(--ink); border-color: var(--ink); }
+button.ex-tag { cursor: pointer; padding: 1px 6px; vertical-align: baseline; }
+.ex-panel { display: grid; gap: var(--sp-3); margin: 0 0 var(--sp-3); padding: var(--sp-3) var(--sp-4); border: var(--rule); border-left: 2px solid var(--ink-2); border-radius: var(--r-md); background: var(--surface); max-width: 78ch; font-size: var(--body-sm-size); color: var(--ink-2); }
+.ex-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.ex-head .ex-key { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.ex-head .ex-close { margin-left: auto; }
+.ex-sec { display: grid; gap: var(--sp-1); }
+.ex-label { color: var(--muted); }
+.ex-state, .ex-cause-text, .ex-next, .ex-raw, .ex-a-text { color: var(--ink); }
+.ex-state.err { color: var(--error-text); }
+.ex-raw { white-space: pre-wrap; font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
+.ex-stale { color: var(--warning-text); display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.ex-evidence, .ex-last, .ex-asks { margin: 0; padding: 0 0 0 var(--sp-4); display: grid; gap: var(--sp-1); }
+.ex-ev { overflow-wrap: anywhere; }
+.ex-ev .ex-ref { font-size: 11px; color: var(--muted); border-bottom: 1px dotted var(--hairline); }
+.ex-ev.is-hl .ex-claim { color: var(--ink); }
+.ex-ev .ex-ref.is-hl { color: var(--ink); border-bottom: 2px solid var(--accent); }
+.ex-ev.ex-struck .ex-claim, .ex-ev.ex-struck .ex-ref { text-decoration-line: line-through; }
+.ex-memory { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.ex-ask-row .ex-ask-input { flex: 1 1 24ch; min-width: 0; }
+.ex-rate .ex-note { flex: 1 1 18ch; min-width: 0; }
+.ex-rate button[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
+.ex-q-text { color: var(--ink-2); }
+.ex-conv { font-size: 11px; }
+.ex-xhint { font-family: var(--font-mono); font-size: 11px; min-height: 1em; }
+.trend-unusual { overflow-wrap: anywhere; }
+.ex-memory .mem-cite { height: 24px; padding: 0 var(--sp-2); font-family: var(--font-mono); }

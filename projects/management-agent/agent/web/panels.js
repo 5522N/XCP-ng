@@ -3,10 +3,11 @@
 // host tab), and the host, backups, log and watch tabs.
 
 import { $, $$, h, api, view, fmtDate, fmtMonth, kv, bar, md, hooks, media } from "./core.js";
-import { sparkline, chart, seriesClass } from "./metrics.js";
+import { sparkline, chart, seriesClass, fmtTime } from "./metrics.js";
 import { renderApprovals } from "./approvals.js";
 import { timelineSvg } from "./timeline.js";
 import { biosBlock } from "./bios.js";
+import { feedKey, explainableRow, keptAnswers, rowControl, openPanel, restorePanel, keepChartPanel, setChartContext, setXTarget, trendOfLabel } from "./explain.js";
 
 export const panelCache = {};
 
@@ -177,14 +178,17 @@ export async function fillSparklines(root) {
 	if (!slots.length) return;
 	const to = Date.now(), from = to - 6 * 3600_000;
 	let ans = null;
-	try { ans = goodAnswer(await view("metrics", metricsQuery([...new Set(slots.map((e) => e.dataset.series))], from, to, 120))); } catch { ans = null; }
+	// Roadmap 3.6: &unusual=1 brings the judged temperature series' unusual stretches, drawn as faint bands in their sparkline.
+	try { ans = goodAnswer(await view("metrics", `${metricsQuery([...new Set(slots.map((e) => e.dataset.series))], from, to, 120)}&unusual=1`)); } catch { ans = null; }
 	if (!ans) return;
 	const by = new Map(ans.series.map((sr) => [sr.name, sr]));
-	for (const e of slots) e.replaceChildren(sparkline(by.get(e.dataset.series)?.points ?? [], { from, to, label: `${e.dataset.series}, last 6 hours` }));
+	const runs = Array.isArray(ans.unusual?.runs) ? ans.unusual.runs : [];
+	for (const e of slots) e.replaceChildren(sparkline(by.get(e.dataset.series)?.points ?? [], { from, to, label: `${e.dataset.series}, last 6 hours`, bands: runs.filter((r) => r?.series === e.dataset.series) }));
 }
 
 const RANGES = [["6h", "6 h", 6 * 3600_000], ["48h", "48 h", 48 * 3600_000], ["30d", "30 d", 30 * 86_400_000], ["400d", "400 d", 400 * 86_400_000]];
-const trendState = { range: "6h", target: "hw", token: 0, labels: {} };
+// sel: the key of the selected band or rise (roadmap 3.6), kept across repaints; X opens it.
+const trendState = { range: "6h", target: "hw", token: 0, labels: {}, sel: null };
 // The Hardware chart draws four lines only (Inlet, Controller slot, Controller, Fans average): CPU, PCI zone and the single fans
 // stay sparklines. The fans are fetched in the same request and averaged here (FAN_AVG is a console-only series name).
 const HW_TREND_SERIES = ["hw.inlet", "hw.ctrl.slot", "hw.ctrl"];
@@ -212,6 +216,15 @@ export function fanAverage(fans) {
 	return [...by.entries()].sort((a, b) => a[0] - b[0]).map(([at, a]) => [at, a.n ? Math.round((a.sum / a.n) * 100) / 100 : null]);
 }
 
+/** A drawn mark's record (for X and the panel's time) from the answer: a band's run or a rise's marker, by its key. */
+function markOf(key, u, markers) {
+	let m = /^unusual:([a-z0-9.]+):(up|down):(\d+)$/.exec(key);
+	if (m) { const run = (u?.runs ?? []).find((r) => r?.series === m[1] && r.direction === m[2] && r.since === Number(m[3])); return run ? { key, kind: "unusual", run } : null; }
+	m = /^rise:(\d+):/.exec(key);
+	const marker = m ? (Array.isArray(markers) ? markers : []).find((x) => x?.kind === "trend" && x.at === Number(m[1])) : null;
+	return marker ? { key, kind: "rise", marker } : null;
+}
+
 /** The #hw-trends section: range buttons (6 h, 48 h, 30 d, 400 d), a picker (Hardware, or one VM) and the chart. The choice is
  *  kept while the host tab is re-drawn. `fanSeriesNames` are the fans of the latest reading (hw.fan.<n>). */
 function trendsSection(fanSeriesNames) {
@@ -227,7 +240,20 @@ function trendsSection(fanSeriesNames) {
 	const card = h("figure", { class: "window trend-card" },
 		h("figcaption", { class: "window-bar" }, h("span", { text: "[>_] trends" }), h("span", { text: "[ FIG. 1 ]" }), rangeTxt),
 		h("div", { class: "window-body" }, view_, legend));
-	const sec = h("div", { id: "hw-trends", class: "hw-trends" }, head, h("div", { class: "trend-controls" }, btns, picker), card, steps, note);
+	// Roadmap 3.6: the card is the anchor of a band's or rise's explanation panel (opened under it), and a line under the
+	// chart says which judged series could not be scored yet and which mark is selected ([X] EXPLAIN).
+	card.dataset.exId = "trends";
+	const unusualNote = h("div", { class: "hint trend-unusual" });
+	const xhint = h("div", { class: "hint ex-xhint" });
+	const sec = h("div", { id: "hw-trends", class: "hw-trends", "data-ex-root": "chart" }, head, h("div", { class: "trend-controls" }, btns, picker), card, xhint, steps, unusualNote, note);
+	const markWords = (mark) => (mark.kind === "rise" ? `fast rise at ${fmtTime(mark.marker.at, 0)}` : `${seriesText(mark.run.series)} ${mark.run.direction === "up" ? "higher" : "lower"} than usual`);
+	/** Open a mark's explanation under the chart. A stretch clamped at the view's start has a start the 30-day scan does not
+	 *  know (Ruling J): no request then, a fixed line says to widen the range. */
+	const explainMark = (key, mark) => openPanel(card, key, { chart: true, anchorMs: mark.kind === "rise" ? mark.marker.at : (mark.run.since + mark.run.until) / 2,
+		...(mark.run?.since_clamped ? { unavailable: "this stretch began before the chart's range: widen to 30 d to explain it" } : {}) });
+	let marksByKey = new Map();
+	const selectMark = (key, mark) => { trendState.sel = key; xhint.textContent = `[X] EXPLAIN · ${markWords(mark)}`; };
+	setXTarget(() => { const m = trendState.sel && marksByKey.get(trendState.sel); if (!m || !card.isConnected) return false; explainMark(m.key, m); return true; });
 
 	async function draw() {
 		const token = ++trendState.token;
@@ -236,9 +262,11 @@ function trendsSection(fanSeriesNames) {
 		const to = Date.now(), from = to - ms;
 		const names = trendState.target === "hw" ? [...HW_TREND_SERIES, ...fanSeriesNames] : vmSeries(trendState.target);
 		let ans = null;
-		try { ans = goodAnswer(await view("metrics", metricsQuery(names, from, to, 300))); } catch { ans = null; }
+		// Roadmap 3.6: the Hardware view asks for the unusual stretches too (only judged temperature series have them).
+		try { ans = goodAnswer(await view("metrics", `${metricsQuery(names, from, to, 300)}${trendState.target === "hw" ? "&unusual=1" : ""}`)); } catch { ans = null; }
 		if (token !== trendState.token) return; // a newer choice is on its way
-		legend.replaceChildren(); note.textContent = ""; steps.textContent = "";
+		legend.replaceChildren(); note.textContent = ""; steps.textContent = ""; unusualNote.textContent = ""; xhint.textContent = "";
+		setChartContext(null); marksByKey = new Map();
 		// The Hardware view: the three temperature lines, then the average of the fans that are present (null where none is).
 		let all = ans ? ans.series : [];
 		if (ans && trendState.target === "hw") {
@@ -246,9 +274,22 @@ function trendsSection(fanSeriesNames) {
 			all = [...HW_TREND_SERIES.map((n) => ans.series.find((sr) => sr.name === n)).filter(Boolean), ...(fans.length ? [{ name: FAN_AVG, step: fans[0].step, points: fanAverage(fans) }] : [])];
 		}
 		const withData = all.filter((sr) => (sr.points ?? []).some((p) => Array.isArray(p) && typeof p[1] === "number"));
-		if (!ans || !withData.length) { view_.replaceChildren(h("div", { class: "hint trend-empty", text: !ans ? "no history" : "no history in this range" })); return; }
+		if (!ans || !withData.length) { view_.replaceChildren(h("div", { class: "hint trend-empty", text: !ans ? "no history" : "no history in this range" })); keepChartPanel(new Set()); return; }
 		Object.assign(trendState.labels, ans.labels && typeof ans.labels === "object" ? ans.labels : {});
-		const res = chart(view_, withData, ans.markers, { from, to });
+		const u = trendState.target === "hw" && ans.unusual && typeof ans.unusual === "object" ? ans.unusual : null;
+		// The explain marks belong to the Hardware view only (bands, and the [?] on fast rises): a VM's chart draws a rise as a plain line.
+		const res = chart(view_, withData, ans.markers, { from, to }, {
+			...(u ? { bands: Array.isArray(u.runs) ? u.runs : [], trendKey: trendOfLabel, onExplain: explainMark, onSelect: selectMark, selected: trendState.sel } : {}) });
+		// The marks drawn this time (the X key and a kept selection look them up); a selection that is no longer drawn is dropped.
+		marksByKey = new Map([...view_.querySelectorAll(".ch-ex")].map((e) => [e.dataset.key, markOf(e.dataset.key, u, ans.markers)]).filter(([, m]) => m));
+		if (trendState.sel && marksByKey.get(trendState.sel)) selectMark(trendState.sel, marksByKey.get(trendState.sel)); else trendState.sel = null;
+		setChartContext({ highlight: res.highlight, from, to, markers: Array.isArray(ans.markers) ? ans.markers : [] });
+		// A repaint of the host tab built a new section: the open panel goes back under the card; a panel whose mark this
+		// drawing no longer has (another range, a VM's chart) closes.
+		restorePanel(sec);
+		keepChartPanel(new Set(marksByKey.keys()));
+		// "Not enough history": judged series the detector could not score yet (less than a week of same-hour history).
+		if (u) { const missing = (Array.isArray(u.judged) ? u.judged : []).filter((n) => !(Array.isArray(u.scored) ? u.scored : []).includes(n)); if (missing.length) unusualNote.textContent = `${missing.map(seriesText).join(", ")}: not enough history to judge unusual stretches`; }
 		const shown = withData.filter((sr) => res.drawn.includes(sr.name));
 		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: seriesClass(i, shown.length) }, h("span", { class: "sw" }), " ", seriesText(sr.name))));
 		// One note on the step: a single sentence when every series has the same, otherwise each series with its own.
@@ -647,6 +688,17 @@ export async function renderWatch() {
 	}
 	// An older agent (or a failed read) has no reports view: the section is left out, the rest of the tab still draws.
 	const rl = await view("reports").catch(() => null);
+	// Roadmap 3.6: each explainable row's key (computed here, as the agent does) and the kept answers (one list read): a row
+	// with a kept answer shows its verdict tag, the others [?]. A failed list read leaves [?] everywhere.
+	const [keys, kept] = await Promise.all([Promise.all(w.items.map((i) => (explainableRow(i) ? feedKey(i).catch(() => null) : null))), keptAnswers()]);
+	if (reportState.open) return; // a report was opened while the keys were computed
+	const feedRow = (i, n) => {
+		const row = h("div", { class: "log-entry", "data-level": i.level, "data-duty": i.duty, ...(keys[n] ? { "data-ex-id": keys[n] } : {}) });
+		// W0.6: a triage report keeps its lines (class feed-lines: pre-wrap); still set as text, never as HTML.
+		row.append(h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.duty}` }), h("div", {}, h("span", { class: `tag ${i.level === "alert" ? "bad" : "muted"}`, text: i.level }), " ",
+			h("span", { class: i.duty === "triage" ? "feed-text feed-lines" : "feed-text", text: i.text }), keys[n] ? " " : null, keys[n] ? rowControl(row, i, keys[n], kept) : null));
+		return row;
+	};
 	$("#tab-watch").replaceChildren(
 		h("div", { class: "section-label", text: "standing duties" }),
 		names.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "duty" }), h("th", { text: "state" }), h("th", { text: "last" }), h("th", { text: "next" }))),
@@ -658,8 +710,7 @@ export async function renderWatch() {
 		...[incidentsBlock(w.incidents), reportsBlock(rl)].filter(Boolean),
 		// The feed (alerts, recoveries and triage reports), labelled "feed" since the incident reports took "reports" (Task 6).
 		h("div", { class: "section-label", text: `feed · ${w.items.length}` }),
-		w.items.length ? h("div", { class: "stack" }, w.items.map((i) => h("div", { class: "log-entry" },
-			// W0.6: a triage report keeps its lines (class feed-lines: pre-wrap); still set as text, never as HTML.
-			h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.duty}` }), h("div", {}, h("span", { class: `tag ${i.level === "alert" ? "bad" : "muted"}`, text: i.level }), " ", h("span", { ...(i.duty === "triage" ? { class: "feed-lines" } : {}), text: i.text }))))) :
+		w.items.length ? h("div", { class: "stack", "data-ex-root": "watch" }, w.items.map(feedRow)) :
 			h("div", { class: "hint", text: "Nothing to report yet. Alerts and recoveries appear here and as macOS notifications." }));
+	restorePanel($("#tab-watch"));
 }

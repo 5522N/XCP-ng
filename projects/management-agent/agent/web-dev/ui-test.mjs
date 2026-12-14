@@ -41,7 +41,10 @@ ws.addEventListener("message", (m) => {
 	if (msg.method === "Runtime.exceptionThrown") problems.push(`exception: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`.slice(0, 300));
 	if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") problems.push(`console.error: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`.slice(0, 300));
 	if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error" && !/favicon/.test(msg.params.entry.url ?? "")) problems.push(`log: ${msg.params.entry.text}`.slice(0, 300));
+	// Roadmap 3.6: a fixture carries onerror=alert(1); a dialog would block every later evaluate, so it is dismissed and recorded.
+	if (msg.method === "Page.javascriptDialogOpening") { dialogs.push(msg.params.message); ws.send(JSON.stringify({ id: ++seq, method: "Page.handleJavaScriptDialog", params: { accept: true } })); }
 });
+const dialogs = [];
 const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
 const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
 const KEYS = { Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""] };
@@ -367,7 +370,7 @@ check("metrics: the sparkline path breaks at the gap (two M commands for the inl
 check("metrics: the Hardware chart has exactly 4 paths (Inlet, Controller slot, Controller, Fans average) with 4 distinct stroke classes and colours", (await ev(`(() => { const ps = [...document.querySelectorAll("#hw-trends path.ch-line")]; const cls = ps.map((p) => [...p.classList].find((c) => /^d\\d$/.test(c))); const col = ps.map((p) => getComputedStyle(p).stroke); return ps.length === 4 && new Set(cls).size === 4 && new Set(col).size === 4 && ps.map((p) => p.dataset.series).join(",") === "hw.inlet,hw.ctrl.slot,hw.ctrl,hw.fan.avg"; })()`)) === true);
 check("metrics: the path breaks at a gap (two M commands for hw.inlet) and the fan average is null where no fan is present (two M too); the others have one", (await ev(`(() => { const m = (s) => document.querySelector('#hw-trends path[data-series="' + s + '"]').getAttribute("d").split("M").length - 1; return m("hw.inlet") === 2 && m("hw.fan.avg") === 2 && m("hw.ctrl.slot") === 1 && m("hw.ctrl") === 1; })()`)) === true);
 check("metrics: the chart draws two units at most (deg C on the left, % on the right) and lists the legend", (await ev(`[...document.querySelectorAll("#hw-trends .ch-unit")].map((e) => e.textContent).join("|")`)) === "\u00B0C|%" && (await ev(`document.querySelectorAll("#hw-trends .trend-legend li").length`)) === 4 && (await ev(`document.querySelector("#hw-trends .trend-note").textContent`)) === "");
-check("metrics: markers render as labelled lines above the plot; labels are clipped text (12 characters), the full label is the <title>; kind as class; markup stays text", (await ev(`(() => { const g = [...document.querySelectorAll("#hw-trends .ch-marker")]; const fw = g.find((e) => e.classList.contains("mk-firmware")); const frame = document.querySelector("#hw-trends .ch-frame").getBBox(); return g.length === 6 && ["plan", "boot", "firmware", "bios", "broker", "hardware"].every((k) => g.some((e) => e.classList.contains("mk-" + k))) && g.every((e) => e.querySelector("line") && e.querySelector("text.ch-mk-label") && e.querySelector("text").getBBox().y + e.querySelector("text").getBBox().height <= frame.y + 1 && e.querySelector("text").textContent.length <= 13) && fw.querySelector("title").textContent === "iLO 2.99 <b>x</b>" && fw.querySelector("text").textContent === "iLO 2.99 <b>\u2026" && document.querySelectorAll("#hw-trends b, #hw b").length === 0; })()`)) === true);
+check("metrics: markers render as labelled lines above the plot; labels are clipped text (12 characters), the full label is the <title>; kind as class; markup stays text (a fast rise, kind trend, has its [?] instead of a label)", (await ev(`(() => { const all = [...document.querySelectorAll("#hw-trends .ch-marker")]; const g = all.filter((e) => !e.classList.contains("mk-trend")); const fw = g.find((e) => e.classList.contains("mk-firmware")); const frame = document.querySelector("#hw-trends .ch-frame").getBBox(); return all.length === 7 && all.filter((e) => e.classList.contains("mk-trend")).length === 1 && g.length === 6 && ["plan", "boot", "firmware", "bios", "broker", "hardware"].every((k) => g.some((e) => e.classList.contains("mk-" + k))) && g.every((e) => e.querySelector("line") && e.querySelector("text.ch-mk-label") && e.querySelector("text").getBBox().y + e.querySelector("text").getBBox().height <= frame.y + 1 && e.querySelector("text").textContent.length <= 13) && fw.querySelector("title").textContent === "iLO 2.99 <b>x</b>" && fw.querySelector("text").textContent === "iLO 2.99 <b>\u2026" && document.querySelectorAll("#hw-trends b, #hw b").length === 0; })()`)) === true);
 check("metrics: no marker label's box overlaps another's (getBBox)", (await ev(`(() => { const b = [...document.querySelectorAll("#hw-trends .ch-mk-label")].map((e) => e.getBBox()); for (let i = 0; i < b.length; i++) for (let j = i + 1; j < b.length; j++) if (b[i].x < b[j].x + b[j].width && b[j].x < b[i].x + b[i].width && b[i].y < b[j].y + b[j].height && b[j].y < b[i].y + b[i].height) return false; return b.length === 6; })()`)) === true);
 check("metrics: the legend uses friendly names (no text starting hw. or vm.) and one note gives the step", (await ev(`[...document.querySelectorAll("#hw-trends .trend-legend li")].map((e) => e.textContent.trim()).join("|")`)) === "Inlet|Controller slot|Controller|Fans (average)" && (await ev(`[...document.querySelectorAll("#hw-trends .trend-legend li")].every((e) => !/^(hw|vm)\\./.test(e.textContent.trim()))`)) === true && (await ev(`document.querySelector("#hw-trends .trend-steps").textContent`)) === "30-second readings");
 check("metrics: axis labels use tabular figures", /tabular-nums/.test(await ev(`getComputedStyle(document.querySelector("#hw-trends .ch-tick")).fontVariantNumeric`)));
@@ -781,6 +784,148 @@ check("report view: no 'propose' button when the next step names no verb; incomp
 	(await ev(`document.querySelectorAll("#report-propose").length`)) === 0 && /facts incomplete: availability/.test(await ev(`document.querySelector("#report-view").textContent`)), await ev(`document.querySelector("#report-view")?.textContent.slice(0, 300) ?? ""`));
 await ev(`document.querySelector("#report-back").click(), true`); await wait(500);
 
+// ---- Explain this (roadmap 3.6, Task 6; web/explain.js): the Watch feed's [?] controls and verdict tags, the inline panel
+// (verdict, cause, evidence, memory, last time, follow-up, ratings, lesson, propose), text-only rendering of the model's words,
+// the waiting states, stale and pre-explained answers, and on the Trends chart the unusual bands, the fast-rise marker, their
+// [?], "not enough history", evidence highlights and the X key. Fixtures: web-dev/fixtures.js MOCK_EXPLAIN.
+await go(`file://${MOCK}#theme=dark&tab=watch`, 2600);
+const exRows = () => ev(`[...document.querySelectorAll("#tab-watch .log-entry")].map((r) => ({ level: r.dataset.level, duty: r.dataset.duty, text: r.querySelector(".feed-text")?.textContent ?? "", key: r.dataset.exId ?? null, q: !!r.querySelector(".ex-q"), tag: r.querySelector(".ex-tag")?.textContent ?? null }))`);
+{
+	const rows = await exRows();
+	const want = (r) => (r.level === "alert" && r.duty !== "triage") || (r.level === "info" && r.duty === "hardware" && r.text.startsWith("hardware watch "));
+	check("explain: alert rows and hardware watch rows have a control; recovered, other info and triage rows have none",
+		rows.length > 8 && rows.every((r) => (r.q || r.tag !== null) === want(r)) && rows.filter((r) => r.q || r.tag !== null).length === 4 && rows.some((r) => r.level === "recovered") && rows.some((r) => r.duty === "triage"),
+		JSON.stringify(rows.map((r) => [r.level, r.duty, r.q, r.tag])));
+	const tagOf = (start) => rows.find((r) => r.text.startsWith(start))?.tag ?? null;
+	check("explain: a row with a kept answer shows its verdict tag (ACT, WATCH; the fast-rise line's NOTHING from its rise: key); the unanswered alert keeps [?]",
+		tagOf("sbx-alpha-03 probed") === "ACT" && tagOf("hardware watch ctrl.slot") === "WATCH" && tagOf("hardware watch trend:ctrl") === "NOTHING" && rows.find((r) => r.text.startsWith("backup job nightly-vms"))?.q === true
+		&& (await ev(`(() => { const c = (s) => getComputedStyle(document.querySelector(s)).color; const p = (v) => { const e = document.createElement("span"); e.style.color = v; document.body.append(e); const x = getComputedStyle(e).color; e.remove(); return x; }; return c(".ex-tag.ex-act") === p("var(--error-text)") && c(".ex-tag.ex-watch") === p("var(--warning-text)") && c(".ex-tag.ex-nothing") === p("var(--muted)"); })()`)) === true,
+		JSON.stringify(rows.filter((r) => r.tag || r.q).map((r) => [r.text.slice(0, 24), r.tag, r.q])));
+	// The console computes feed keys itself (crypto.subtle); they must equal the agent's explain.ts feedKey for the same items.
+	const { feedKey } = await import("../src/explain.ts");
+	const items = await ev(`window.__mock.watchItems.map((i) => ({ at: i.at, duty: i.duty, level: i.level, text: i.text }))`);
+	const ours = rows.filter((r) => r.key).map((r) => r.key).sort().join();
+	const theirs = items.filter((i) => (i.level === "alert" && i.duty !== "triage") || (i.level === "info" && i.duty === "hardware" && i.text.startsWith("hardware watch "))).map((i) => feedKey(i)).sort().join();
+	check("explain: the console's feed keys equal the agent's explain.ts feedKey for the same items", ours === theirs && ours.split(",").length === 4, `${ours} vs ${theirs}`);
+}
+const exRow = (start) => `[...document.querySelectorAll("#tab-watch .log-entry")].find((r) => r.querySelector(".feed-text")?.textContent.startsWith(${JSON.stringify(start)}))`;
+const exPanel = (sel) => ev(`document.querySelector("#ex-panel ${sel}")?.textContent ?? null`);
+await ev(`${exRow("sbx-alpha-03 probed")}.querySelector(".ex-tag").click(), true`); await wait(900);
+check("explain: the panel opens under its row (the row's next sibling) with verdict, cause, evidence, memory, last time, follow-up box, rating buttons, lesson and propose",
+	(await ev(`${exRow("sbx-alpha-03 probed")}.nextElementSibling?.id`)) === "ex-panel" && (await exPanel(".ex-verdict")) === "ACT" && /^probably a port scanner/.test(await exPanel(".ex-cause-text") ?? "")
+	&& (await ev(`document.querySelectorAll("#ex-panel .ex-evidence li.ex-ev").length`)) === 4 && (await ev(`[...document.querySelectorAll("#ex-panel .ex-memory .mem-cite")].map((b) => b.textContent).join()`)) === "m3"
+	&& (await ev(`document.querySelectorAll("#ex-panel .ex-last li").length`)) === 2 && !!(await ev(`document.querySelector("#ex-panel input#ex-ask-text") ? "y" : null`))
+	&& (await ev(`[...document.querySelectorAll("#ex-panel .ex-rate button")].map((b) => b.dataset.rating).join()`)) === "right,wrong" && (await ev(`!!document.querySelector("#ex-lesson") && !!document.querySelector("#ex-propose")`)) === true,
+	await ev(`document.querySelector("#ex-panel")?.textContent.slice(0, 400) ?? "no panel"`));
+check("explain: markup and a markdown link in the cause and the evidence render as literal text (no element made, no script ran)",
+	(await ev(`document.querySelectorAll("#ex-panel img, #ex-panel a, #ex-panel b, #ex-panel i").length`)) === 0 && (await exPanel(".ex-cause-text")).includes("<img src=x onerror=alert(1)> see [the guide](http://example.invalid/x)")
+	&& (await ev(`document.querySelector("#ex-panel .ex-evidence").textContent.includes('[click](http://example.invalid/y)')`)) === true && (await ev(`window.__xss === undefined`)) === true && dialogs.length === 0);
+check("explain: a memory ref the model was not given is struck through and counted",
+	(await ev(`(() => { const li = [...document.querySelectorAll("#ex-panel li.ex-ev")].find((l) => l.querySelector(".ex-ref")?.textContent === "memory m9"); return !!li && li.classList.contains("ex-struck") && /line-through/.test(getComputedStyle(li.querySelector(".ex-claim")).textDecorationLine); })()`)) === true
+	&& (await exPanel(".ex-struck-count")) === "1 memory citation struck: the model was not given it");
+check("explain: a pre-explained answer says so with its time (24-hour)", /^explained before you asked, \d\d:\d\d$/.test(await exPanel(".ex-pre") ?? ""), await exPanel(".ex-pre"));
+check("explain: last time lists the earlier answers (date, verdict, cause, rating and the owner's note as text)",
+	/^\d{4}\.\d\d\.\d\d \d\d:\d\d · ACT · probably the same scanner test · rated right$/.test(await ev(`document.querySelector("#ex-panel .ex-last li").textContent`))
+	&& (await ev(`document.querySelectorAll("#ex-panel .ex-last li")[1].textContent`)).endsWith("rated wrong: it was not planned <i>at all</i>"), await ev(`document.querySelector("#ex-panel .ex-last")?.textContent`));
+check("explain: the earlier follow-up and its answer are shown as text", /was anything on the backend reached\?/.test(await exPanel(".ex-asks")) && (await exPanel(".ex-asks")).includes("<b>then</b>"));
+await ev(`document.querySelector("#ex-lesson").click(), true`); await wait(600);
+check("explain: 'make it a lesson' shows the broker's 409 reason in fixed words", (await exPanel(".ex-out")) === "a draft for this alert is already open (fingerprint_open)", await exPanel(".ex-out"));
+const sentBefore = await ev(`document.querySelectorAll("#transcript .msg").length`);
+await ev(`document.querySelector("#ex-propose").click(), true`); await wait(300);
+check("explain: 'propose next step' pre-fills the composer (through hooks.askAbout) with the answer's step and sends nothing",
+	/^Propose the next step for the explained item feed:[0-9a-f]{12}: Release sbx-alpha-03 once the scanner is removed\./.test(await ev(`document.querySelector("#prompt").value`)) && (await ev(`document.querySelectorAll("#transcript .msg").length`)) === sentBefore,
+	await ev(`document.querySelector("#prompt").value`));
+await ev(`(document.querySelector("#prompt").value = "", true)`);
+await ev(`(() => { const n = document.querySelector("#ex-panel .ex-note"); n.value = "it was a drill"; return true; })()`);
+await ev(`document.querySelector('#ex-panel .ex-rate button[data-rating="wrong"]').click(), true`); await wait(600);
+check("explain: rating 'wrong' with a note is sent (rate {rating, note}) and the button shows pressed",
+	(await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/rate")).map((x) => x.body))`)) === JSON.stringify([{ rating: "wrong", note: "it was a drill" }])
+	&& (await ev(`document.querySelector('#ex-panel .ex-rate button[data-rating="wrong"]').getAttribute("aria-pressed")`)) === "true");
+await ev(`(document.querySelector("#ex-ask-text").focus(), true)`); await send("Input.insertText", { text: "draft kept over a repaint" });
+await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(500);
+await ev(`document.querySelector('.tabs [data-tab="watch"]').click(), true`); await wait(1200);
+check("explain: the open panel, its answer and the follow-up draft survive a repaint of the Watch tab",
+	(await ev(`${exRow("sbx-alpha-03 probed")}.nextElementSibling?.id`)) === "ex-panel" && (await ev(`document.querySelector("#ex-ask-text")?.value`)) === "draft kept over a repaint" && (await exPanel(".ex-verdict")) === "ACT");
+await ev(`document.querySelector("#ex-ask").click(), true`); await wait(400);
+check("explain: a follow-up question is sent to the item's route (ask {text}) and shows as waiting", (await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/ask")).map((x) => x.body))`)) === JSON.stringify([{ text: "draft kept over a repaint" }])
+	&& /waiting for an answer/.test(await exPanel(".ex-asks")) && (await ev(`document.querySelector("#ex-ask-text").value`)) === "");
+for (let t0 = Date.now(); Date.now() - t0 < 6000 && !/the agent would answer here/.test(await exPanel(".ex-asks") ?? ""); ) await wait(300);
+check("explain: the follow-up's answer arrives by polling (every 3 s while one waits)", /the agent would answer here/.test(await exPanel(".ex-asks") ?? ""));
+await ev(`document.querySelector("#ex-close").click(), true`); await wait(300);
+check("explain: close removes the panel", (await ev(`document.querySelectorAll("#ex-panel").length`)) === 0);
+// The fast-rise line opens the answer kept under the rise: key (Status.key), and the stale hardware watch line says why.
+await ev(`${exRow("hardware watch trend:ctrl")}.querySelector(".ex-tag").click(), true`); await wait(900);
+check("explain: the fast-rise feed line opens the answer kept under its rise: key (the key Status returned)", /^rise:\d+:trend:ctrl$/.test(await ev(`document.querySelector("#ex-panel")?.dataset.key ?? ""`)) && (await exPanel(".ex-verdict")) === "NOTHING");
+await ev(`${exRow("hardware watch ctrl.slot")}.querySelector(".ex-tag").click(), true`); await wait(900);
+check("explain: a stale answer says 'may be out of date' with its reason and offers 'explain again'; no lesson (not an alert) and no propose (not act)",
+	(await exPanel(".ex-stale-text")) === "may be out of date: a memory entry it cited (m2) has since been superseded" && (await ev(`!!document.querySelector("#ex-again")`)) === true
+	&& (await ev(`document.querySelectorAll("#ex-lesson, #ex-propose").length`)) === 0 && (await ev(`document.querySelectorAll("#ex-panel").length`)) === 1);
+await ev(`document.querySelector("#ex-again").click(), true`); await wait(500);
+check("explain: 'explain again' sends again: true and shows the working state", (await ev(`window.__mock.explainLog.some((x) => x.path === "/api/explain" && x.body.again === true)`)) === true && /^working \(\d+ min\)$/.test(await exPanel(".ex-state") ?? ""), await exPanel(".ex-state"));
+for (let t0 = Date.now(); Date.now() - t0 < 6000 && (await ev(`!!document.querySelector("#ex-panel .ex-stale-text")`)); ) await wait(300);
+check("explain: the re-run's answer replaces the stale one by polling", (await ev(`!document.querySelector("#ex-panel .ex-stale-text") && !document.querySelector("#ex-panel .ex-state")`)) === true && (await exPanel(".ex-verdict")) === "WATCH");
+// The waiting states: an alert with no answer is queued (2 ahead), then answered once the fixture route changes.
+await ev(`${exRow("backup job nightly-vms")}.querySelector(".ex-q").click(), true`); await wait(900);
+check("explain: a click on [?] queues it and the panel shows 'queued (2 ahead)'", (await exPanel(".ex-state")) === "queued (2 ahead)", await exPanel(".ex-state"));
+const nightlyKey = await ev(`document.querySelector("#ex-panel").dataset.key`);
+await ev(`window.__mock.explainReady(${JSON.stringify(nightlyKey)})`);
+for (let t0 = Date.now(); Date.now() - t0 < 6000 && (await exPanel(".ex-verdict")) !== "WATCH"; ) await wait(300);
+check("explain: the panel shows the answer once the route answers it (polled every 3 s)", (await exPanel(".ex-verdict")) === "WATCH" && /^probably the backup target/.test(await exPanel(".ex-cause-text") ?? "") && (await ev(`!document.querySelector("#ex-panel .ex-state")`)) === true);
+await ev(`document.querySelector("#ex-close").click(), true`); await wait(200);
+
+// The Trends chart: bands, the rise marker, their [?], "not enough history", highlights and the X key.
+await go(`file://${MOCK}#theme=dark&tab=host`, 2600);
+check("explain chart: one band per unusual run (up and down told apart by class and colour) and a trend marker; each band and rise has its [?]",
+	(await ev(`document.querySelectorAll("#hw-trends rect.ch-band").length`)) === 2 && (await ev(`document.querySelectorAll("#hw-trends rect.ch-band.up").length`)) === 1 && (await ev(`document.querySelectorAll("#hw-trends rect.ch-band.down").length`)) === 1
+	&& (await ev(`getComputedStyle(document.querySelector("#hw-trends rect.ch-band.up")).fill !== getComputedStyle(document.querySelector("#hw-trends rect.ch-band.down")).fill`)) === true
+	&& (await ev(`document.querySelectorAll("#hw-trends .ch-marker.mk-trend").length`)) === 1 && (await ev(`document.querySelectorAll("#hw-trends .ch-ex").length`)) === 3
+	&& (await ev(`[...document.querySelectorAll("#hw-trends .ch-ex")].every((e) => e.querySelector(".ch-ex-text")?.textContent === "[?]" && e.getAttribute("role") === "button" && e.getAttribute("tabindex") === "0")`)) === true,
+	await ev(`[...document.querySelectorAll("#hw-trends .ch-ex")].map((e) => e.dataset.key).join()`));
+check("explain chart: the [?] keys are unusual:<series>:<direction>:<since> and rise:<at>:trend:ctrl", (await ev(`[...document.querySelectorAll("#hw-trends .ch-ex")].map((e) => e.dataset.key)`)).map((k) => k.replace(/\d{6,}/g, "N")).sort().join() === "rise:N:trend:ctrl,unusual:hw.ctrl.slot:up:N,unusual:hw.inlet:down:N");
+check("explain chart: a judged series the detector could not score says 'not enough history'", (await ev(`document.querySelector("#hw-trends .trend-unusual")?.textContent ?? ""`)) === "Controller: not enough history to judge unusual stretches");
+check("explain chart: the hardware sparklines draw the bands too (no controls there)", (await ev(`document.querySelectorAll("#hw .hw-spark rect.spark-band").length`)) >= 2 && (await ev(`document.querySelectorAll("#hw .hw-spark .ch-ex").length`)) === 0);
+await ev(`document.querySelector('#hw-trends .ch-ex[data-key^="unusual:hw.ctrl.slot"]').dispatchEvent(new MouseEvent("click", { bubbles: true })), true`); await wait(900);
+check("explain chart: the band's [?] opens its panel under the chart, with the stretch's stale reason and 'explain again'",
+	(await ev(`document.querySelector("#hw-trends .trend-card").nextElementSibling?.id`)) === "ex-panel" && (await exPanel(".ex-stale-text")) === "the stretch has grown since: explain again" && (await ev(`!!document.querySelector("#ex-again")`)) === true);
+check("explain chart: the answer's evidence is highlighted on the chart (its series bold, the others dimmed, the cited marker, a dot per reading)",
+	(await ev(`(() => { const p = (s) => document.querySelector('#hw-trends path.ch-line[data-series="' + s + '"]').classList; return p("hw.ctrl.slot").contains("is-hl") && p("hw.inlet").contains("is-hl") && p("hw.ctrl").contains("is-dim") && document.querySelector("#hw-trends .ch-marker.mk-trend").classList.contains("is-hl") && document.querySelectorAll("#hw-trends .ch-hl-dot").length === 2; })()`)) === true);
+await ev(`(() => { const li = [...document.querySelectorAll("#ex-panel li.ex-ev")].find((l) => /^hw\.inlet@/.test(l.querySelector(".ex-ref").textContent)); li.dispatchEvent(new MouseEvent("mouseenter")); return true; })()`); await wait(150);
+check("explain chart: hovering an evidence line adds the highlight class to its ref (the line's ref, and on the chart only that series)",
+	(await ev(`(() => { const li = [...document.querySelectorAll("#ex-panel li.ex-ev")].find((l) => /^hw\.inlet@/.test(l.querySelector(".ex-ref").textContent)); const p = (s) => document.querySelector('#hw-trends path.ch-line[data-series="' + s + '"]').classList; return li.querySelector(".ex-ref").classList.contains("is-hl") && p("hw.inlet").contains("is-hl") && !p("hw.ctrl.slot").contains("is-hl") && document.querySelectorAll("#hw-trends .ch-hl-dot").length === 1; })()`)) === true);
+await ev(`[...document.querySelectorAll("#ex-panel li.ex-ev")].forEach((l) => l.dispatchEvent(new MouseEvent("mouseleave"))), true`);
+await ev(`document.querySelector("#ex-close").click(), true`); await wait(200);
+check("explain chart: closing the panel clears the highlights", (await ev(`document.querySelectorAll("#hw-trends .is-hl, #hw-trends .is-dim, #hw-trends .ch-hl-dot").length`)) === 0);
+await ev(`document.querySelector("#hw-trends rect.ch-band.down").dispatchEvent(new MouseEvent("click", { bubbles: true })), true`); await wait(200);
+check("explain chart: clicking a band selects it and shows the [X] EXPLAIN hint", (await ev(`document.querySelector("#hw-trends rect.ch-band.down").classList.contains("is-sel")`)) === true && /^\[X\] EXPLAIN/.test(await ev(`document.querySelector("#hw-trends .ex-xhint")?.textContent ?? ""`)));
+await ev(`document.activeElement?.blur(), true`);
+await key("x"); await wait(900);
+check("explain chart: key X opens the selected band's explanation", /^unusual:hw\.inlet:down:\d+$/.test(await ev(`document.querySelector("#ex-panel")?.dataset.key ?? ""`)) && (await exPanel(".ex-state")) === "queued (2 ahead)", await ev(`document.querySelector("#ex-panel")?.dataset.key ?? "none"`));
+await ev(`document.querySelector("#ex-close").click(), true`); await wait(200);
+await ev(`document.querySelector('#hw-trends .ch-ex[data-key^="rise:"]').dispatchEvent(new MouseEvent("click", { bubbles: true })), true`); await wait(900);
+check("explain chart: the rise's [?] opens the same answer as its feed line (NOTHING)", /^rise:/.test(await ev(`document.querySelector("#ex-panel")?.dataset.key ?? ""`)) && (await exPanel(".ex-verdict")) === "NOTHING");
+await ev(`(() => { const s = document.querySelector("#hw-trends .trend-pick"); s.value = s.options[1].value; s.dispatchEvent(new Event("change")); return true; })()`); await wait(900);
+check("explain chart: a VM's chart has no bands, no [?] and no stale panel", (await ev(`document.querySelectorAll("#hw-trends rect.ch-band, #hw-trends .ch-ex, #ex-panel").length`)) === 0);
+await ev(`(() => { const s = document.querySelector("#hw-trends .trend-pick"); s.value = "hw"; s.dispatchEvent(new Event("change")); return true; })()`); await wait(900);
+if (process.env.UI_SHOT_DIR) {
+	const { writeFileSync, mkdirSync } = await import("node:fs");
+	mkdirSync(process.env.UI_SHOT_DIR, { recursive: true });
+	for (const theme of ["dark", "light"]) {
+		await go(`file://${MOCK}#theme=${theme}&tab=host`, 2600);
+		await ev(`document.querySelector('#hw-trends .ch-ex[data-key^="unusual:hw.ctrl.slot"]').dispatchEvent(new MouseEvent("click", { bubbles: true })), true`); await wait(900);
+		for (const [name, sel] of [["explain-trends", "#hw-trends"]]) {
+			await ev(`(document.querySelector("${sel}").scrollIntoView({ block: "start" }), true)`); await wait(200);
+			const b = await ev(`(() => { const r = document.querySelector("${sel}").getBoundingClientRect(); return { x: r.x, y: Math.max(0, r.y), w: r.width, h: Math.min(r.height, innerHeight - Math.max(0, r.y)) }; })()`);
+			const r = await send("Page.captureScreenshot", { format: "png", clip: { x: b.x, y: b.y, width: b.w, height: b.h, scale: 1 } });
+			writeFileSync(join(process.env.UI_SHOT_DIR, `${name}-${theme}.png`), Buffer.from(r.result.data, "base64"));
+		}
+		await go(`file://${MOCK}#theme=${theme}&tab=watch`, 2600);
+		await ev(`${exRow("sbx-alpha-03 probed")}.querySelector(".ex-tag").click(), true`); await wait(900);
+		await ev(`(document.querySelector("#ex-panel").scrollIntoView({ block: "start" }), true)`); await wait(200);
+		const r = await send("Page.captureScreenshot", { format: "png" });
+		writeFileSync(join(process.env.UI_SHOT_DIR, `explain-panel-${theme}.png`), Buffer.from(r.result.data, "base64"));
+	}
+}
+
 // ---- Digest tab (roadmap 2.4 + 2.8, Task 5; web/digest.js): key D; the live view since the last look by default, the stored
 // daily and weekly digests with a picker, headline tiles (null as "unknown"), | SECTION blocks of plain text, the capacity
 // tables for the digest's own window, and "digest off". Fixtures: web-dev/fixtures.js MOCK_DIGEST.
@@ -1105,6 +1250,12 @@ check("served: an entry's history opens under the CSP (m1, then m4 superseding i
 	await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] details.mem-hist')?.textContent ?? "none"`));
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
+check("served: the Trends chart's bands, the rise marker and their [?] draw under the CSP", (await ev(`document.querySelectorAll("#hw-trends rect.ch-band").length`)) === 2 && (await ev(`document.querySelectorAll("#hw-trends .ch-ex").length`)) === 3);
+await key("w"); await wait(1200);
+await ev(`[...document.querySelectorAll("#tab-watch .log-entry")].find((r) => r.querySelector(".feed-text")?.textContent.startsWith("sbx-alpha-03 probed")).querySelector(".ex-tag").click(), true`); await wait(1200);
+check("served: the Watch feed's explain controls and a kept answer's panel work under the CSP (fetch branch, real modules)", (await ev(`document.querySelectorAll("#tab-watch .ex-q, #tab-watch .ex-tag").length`)) === 4 && (await ev(`document.querySelector("#ex-panel .ex-verdict")?.textContent ?? null`)) === "ACT");
+await ev(`document.querySelector("#ex-close")?.click(), true`);
+await key("h"); await wait(900);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");
 // Task 7: the fonts must really LOAD from /fonts/ under the CSP (a computed font-family names the family even when the
 // file never arrived, and the Google Fonts @import of the upstream bundle would be refused by the CSP), on the console
