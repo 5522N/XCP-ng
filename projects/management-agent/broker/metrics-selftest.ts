@@ -1,10 +1,11 @@
 // metrics-selftest.ts: the metrics store (metrics.ts, Wave 1.1) on a temporary SQLite file with an injected clock.
 // Called from broker.ts --selftest; prints through its check(). Never touches the live store (it uses os.tmpdir()).
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { openMetrics, type Marker, type Metrics } from "./metrics.ts";
+import { openMetrics, openMetricsReadOnly, type Marker, type Metrics } from "./metrics.ts";
+import { logInWindow, recentEntries } from "./logmd.ts";
 import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { createFirmware } from "./firmware.ts";
 
@@ -511,4 +512,62 @@ async function wiringSelftest(check: (name: string, ok: boolean, detail?: string
 	check("metrics wiring: a firmware change adds one marker per component change (old -> null -> new counts once); an unchanged value or a restart adds none",
 		firstTwo === 0 && JSON.stringify(fmarks) === JSON.stringify(["ilo4 2.70 -> 2.82", "h240 7.00 -> 7.20"]), JSON.stringify(fmarks));
 	store.close();
+}
+
+/** RSI R0 Task 2: the import-safe helpers the as-of reader uses (logmd.ts, openMetricsReadOnly). Scratch files only. */
+export async function asOfHelpersSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
+	const dir = mkdtempSync(join(tmpdir(), "vmh000-asof-"));
+	const H = 3600e3, D = 86400e3, T0 = Date.UTC(2026, 11, 1, 0, 0, 0);
+	const clock = T0 + 3 * D;
+	try {
+		// logmd.ts: node built-ins only (no import line at all except history-window.ts, which itself imports nothing), so a Mac-side
+		// reader can load it without starting a broker.
+		const here = new URL(".", import.meta.url).pathname;
+		const specs = (f: string) => [...readFileSync(join(here, f), "utf8").matchAll(/^\s*(?:import|export)\b[^;\n]*?\bfrom\s+"([^"]+)"/gm)].map((m) => m[1]);
+		const logmdSpecs = specs("logmd.ts"), windowSpecs = specs("history-window.ts");
+		check("logmd: imports nothing but history-window.ts, which imports nothing (broker.ts is never loaded)",
+			logmdSpecs.length === 1 && logmdSpecs[0] === "./history-window.ts" && windowSpecs.length === 0, JSON.stringify([logmdSpecs, windowSpecs]));
+		const text = "# LOG\n\npreamble\n\n## 2026-12-10\n\n**09:00 One** (me): a\n\n**10:30 Two** (me): b\n\n### reference\n\nhash table\n\n## 2026-12-11\n\n**08:00 Three** (me): c\n";
+		const ents = recentEntries(text, 10);
+		check("logmd: recentEntries keeps the dated entries, drops the preamble and reference blocks, and takes the newest n",
+			ents.length === 3 && ents[0].day === "2026-12-10" && ents[2].text.startsWith("**08:00 Three") && recentEntries(text, 1).length === 1 && recentEntries(text, 1)[0].text.includes("Three"), JSON.stringify(ents));
+		const from = new Date(2026, 11, 10, 10, 0).getTime(), to = new Date(2026, 11, 11, 12, 0).getTime();
+		const w = logInWindow(ents, from, to);
+		check("logmd: logInWindow (re-exported) selects the entries inside the local-time window", w.entries.length === 2 && w.entries[0].text.startsWith("**10:30 Two"), JSON.stringify(w));
+
+		// openMetricsReadOnly on a store written by openMetrics: same answers for a raw window, a rollup window and the series list.
+		const file = join(dir, "m.db");
+		const rw = openMetrics(file, { now: () => clock });
+		const rows = [];
+		for (let i = 0; i < 120; i++) rows.push({ series: "hw.inlet", at: clock - 2 * H + i * 60e3, value: 20 + (i % 7) });
+		for (let d = 0; d < 3; d++) for (let i = 0; i < 288; i++) rows.push({ series: "hw.cpu1", at: T0 + d * D + i * 300e3, value: 40 + (i % 11) });
+		rw.add(rows);
+		rw.mark({ at: clock - H, kind: "plan", label: "patch web-01" });
+		rw.rollup();
+		const ro = openMetricsReadOnly(file, { now: () => clock });
+		const qs = [
+			{ series: ["hw.inlet"], from: clock - 2 * H, to: clock },          // raw tier
+			{ series: ["hw.cpu1", "hw.inlet"], from: T0, to: T0 + 2 * D },     // older than the raw floor: rollups
+			{ series: ["hw.cpu1", "nope"], from: T0, to: clock, maxPoints: 20 }, // capped, plus an unknown series
+		];
+		const same = qs.map((q) => JSON.stringify(ro.query(q)) === JSON.stringify(rw.query(q)));
+		check("metrics read-only: query answers exactly as openMetrics for a raw window, a rollup window and a capped one",
+			same.every(Boolean) && ro.query(qs[0]).series[0].points.length > 100 && ro.query(qs[1]).series[0].step !== "raw", JSON.stringify(same));
+		check("metrics read-only: the series list (?list=1) matches, and markers come back",
+			JSON.stringify(ro.seriesNames()) === JSON.stringify(rw.seriesNames()) && ro.seriesNames().length === 2 && ro.query(qs[0]).markers.length === 1);
+		check("metrics read-only: the handle has no write method (no add, mark, rollup or prune)",
+			["add", "mark", "rollup", "prune"].every((k) => !(k in ro)) && ["add", "mark", "rollup", "prune"].every((k) => k in rw));
+		ro.close();
+		check("metrics read-only: after close a query answers an error, never a throw", ro.query(qs[0]).error !== undefined);
+		rw.close();
+		// A missing file throws and creates nothing; a non-store file answers an error and is not given a schema.
+		const missing = join(dir, "missing.db");
+		let threw = false;
+		try { openMetricsReadOnly(missing); } catch { threw = true; }
+		check("metrics read-only: a missing file throws and no file is created", threw && !existsSync(missing));
+		const sizeBefore = statSync(file).size;
+		const ro2 = openMetricsReadOnly(file, { now: () => clock });
+		ro2.query(qs[0]); ro2.close();
+		check("metrics read-only: reading leaves the file untouched", statSync(file).size === sizeBefore);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 }

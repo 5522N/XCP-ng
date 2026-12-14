@@ -7,7 +7,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileS
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { contentHash, createMemory, entryHash, globMatch, MemoryError, ZERO_HASH, type MemoryContent } from "./memory.ts";
+import { contentHash, createMemory, entryHash, globMatch, MemoryError, searchEntries, ZERO_HASH, type MemoryContent } from "./memory.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const J = JSON.stringify;
@@ -32,6 +32,19 @@ export async function memorySelftest(check: Check): Promise<void> {
 			match: { duty: "hardware", pattern: `sensor ${n} reads high` }, title: `Lesson ${n}`, cause: `Cause ${n}`, fix: `Fix ${n}`, plans: [], refs: [], ...extra,
 		});
 		const cc = { author: "claude-code" as const };
+
+		// ---- RSI R0 Task 2: searchEntries is the one filter (the store's search and the as-of reader use it) --------------
+		{
+			const sx = createMemory(join(dir, "memory-search"), deps);
+			const a = sx.append("entry", content(1, { match: { duty: "hardware", pattern: "alpha", fingerprints: ["0123456789abcdef"] }, refs: ["abcdef0123"] }), cc);
+			const b = sx.append("entry", content(2, { match: { duty: "logs", pattern: "beta", subject: "Web-01 subject" } }), cc);
+			const cur = sx.current();
+			const ids = (l: { id: string }[]) => l.map((e) => e.id).join();
+			const qs2 = [{}, { text: "LESSON 2" }, { search: "lesson 2" }, { duty: "LOGS" }, { fingerprint: "0123456789abcdef" }, { fingerprint: "ffffffffffffffff" }, { text: "abcdef0123" }, { text: "web-01" }, { text: "   " }, { duty: "logs", text: "lesson 1" }];
+			check("searchEntries: gives exactly what the store's search gives for ten filter shapes (text, search alias, duty case, fingerprint, ref, subject, blank, combined)",
+				qs2.every((q) => ids(searchEntries(cur, q)) === ids(sx.search(q))) && ids(searchEntries(cur, { search: "lesson 2" })) === b.id && ids(searchEntries(cur, { fingerprint: "0123456789abcdef" })) === a.id
+				&& searchEntries(cur, { duty: "logs", text: "lesson 1" }).length === 0 && searchEntries(cur, {}).length === 2, qs2.map((q) => ids(searchEntries(cur, q))).join("|"));
+		}
 
 		// ---- chain: ids, prev links, modes ---------------------------------------------------------------------------
 		const m1 = store.append("entry", content(1), cc);

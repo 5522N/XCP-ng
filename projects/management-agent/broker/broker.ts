@@ -53,13 +53,15 @@ import { sbxSelftest } from "./sbx-selftest.ts";
 import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
-import { metricsSelftest } from "./metrics-selftest.ts";
+import { asOfHelpersSelftest, metricsSelftest } from "./metrics-selftest.ts";
 import { causesSelftest } from "./causes-selftest.ts";
 import { availabilitySelftest, availabilityWireSelftest } from "./availability-selftest.ts";
 import { capacityAmbitionsSelftest, capacitySelftest, capacityWireSelftest } from "./capacity-selftest.ts";
 import { openMetrics, type Metrics } from "./metrics.ts";
 import { biosThermal, bootCheck, capacityView, CapacityError, createCapacityCache, createSeen, createVmCollector, criticalLimits, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { logInWindow, parseWindow, WindowError } from "./history-window.ts";
+import { recentEntries } from "./logmd.ts";
+export { recentEntries };
 import { openAvailability, type Availability } from "./availability.ts";
 import { arcGapsView, AvailabilityQueryError, availabilityView, collectorVm, createAvailabilityStep, outagesView, type InvRead, type RouteDeps, type VmSeen } from "./availability-wire.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
@@ -1263,25 +1265,6 @@ async function patchStatus() {
 		launch_agent_loaded: launchd.code === 0, latest_log: latest ? `logs/${latest}` : null, latest_log_summary: summaries.slice(-6),
 		patch_run_in_progress: patchLockHeld(PATCH_LOCK) };
 }
-/** The most recent LOG.md entries, read the way scripts/log-append.py writes them: the file is grouped
- *  under "## YYYY-MM-DD" headings, and a day may end with reference material under "### " sub-headings
- *  (the hash table under 2026-11-29), which is skipped. An entry is a paragraph block. */
-export function recentEntries(text: string, n: number): { day: string | null; text: string }[] {
-	const out: { day: string | null; text: string }[] = [];
-	let day: string | null = null, inRef = false, block: string[] = [];
-	const flush = () => { if (block.length && !inRef) out.push({ day, text: block.join("\n") }); block = []; };
-	for (const line of text.split("\n")) {
-		if (line.startsWith("## ")) { flush(); day = line.slice(3).trim(); inRef = false; continue; }
-		if (line.startsWith("### ")) { flush(); inRef = true; continue; }
-		if (line.startsWith("# ")) { flush(); continue; }                 // the file title
-		if (line.trim() === "") { flush(); continue; }
-		block.push(line);
-	}
-	flush();
-	// Preamble paragraphs before the first day heading are not entries (unless there are no headings).
-	const dated = out.filter((e) => e.day !== null);
-	return (dated.length ? dated : out).slice(-n);
-}
 /** GET /v1/log?from&to: the LOG.md entries in the window (local times), at most 500, with truncated_before. */
 function logWindow(from: number, to: number) {
 	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
@@ -2306,7 +2289,7 @@ function memoryRead(q: URLSearchParams) {
 		} else if (q.has("search") || q.has("duty") || q.has("fingerprint")) {
 			const text = q.get("search");
 			if (text !== null && text.length > MEMORY_SEARCH_MAX) throw new VerbError(400, `search is longer than ${MEMORY_SEARCH_MAX} characters`);
-			list = m.search({ text: text ?? undefined, duty: q.get("duty") ?? undefined, fingerprint: q.get("fingerprint") ?? undefined });
+			list = m.search({ text: text ?? undefined, duty: q.get("duty") ?? undefined, fingerprint: q.get("fingerprint") ?? undefined });  // memory.ts searchEntries, via the store
 		} else list = m.current();
 		// Final fix wave M12: a broken drafts file (torn or hand-edited) never takes the confirmed entries down with it: they are
 		// served with drafts_open null (the agent reads "unknown") and the broken file is reported once (memoryDraftsCount).
@@ -5432,6 +5415,7 @@ async function selftest(): Promise<number> {
 		// Phase 12: the hardware monitor's parsers and rules (hw-rules.ts) on fixtures.
 		await hardwareSelftest(check);
 		await metricsSelftest(check);
+		await asOfHelpersSelftest(check);   // RSI R0 Task 2: logmd.ts and the read-only metrics reader
 		await causesSelftest(check);
 		// Roadmap 2.5/2.6: the outage store, detector and figures (availability-selftest.ts; scratch files only).
 		await availabilitySelftest(check);

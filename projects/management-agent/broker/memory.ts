@@ -279,6 +279,24 @@ function readLines(file: string): { lines: Record<string, unknown>[]; torn: stri
 
 export type MemoryStore = ReturnType<typeof createMemory>;
 
+/** The ?search / ?duty / ?fingerprint filter of GET /v1/memory as a pure function (RSI R0: the Mac-side as-of reader applies
+ *  the SAME filter to entries it read from a copy, with no broker). Current entries only is the caller's job. Every given
+ *  filter applies (text: case-insensitive substring of title, cause, fix, pattern, subject or a ref; duty: exact, compared
+ *  lower-case; fingerprint: one of the entry's). No filter returns them all. Import-safe: no I/O. */
+export function searchEntries(entries: readonly MemoryEntry[], q: { search?: string; text?: string; duty?: string; fingerprint?: string } = {}): MemoryEntry[] {
+	const raw = q.search ?? q.text;
+	const t = typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : undefined;
+	return entries.filter((e) => {
+		if (q.duty !== undefined && e.match.duty !== String(q.duty).toLowerCase()) return false;
+		if (q.fingerprint !== undefined && !e.match.fingerprints?.includes(q.fingerprint)) return false;
+		if (t !== undefined) {
+			const hay = [e.title, e.cause, e.fix, e.match.pattern ?? "", e.match.subject ?? "", ...e.refs].join("\n").toLowerCase();
+			if (!hay.includes(t)) return false;
+		}
+		return true;
+	});
+}
+
 /** The store over `dir`. deps.now gives every time stamp and the draft expiry clock; deps.scrub is the broker's secret
  *  scrubber, run over every text field before storage; deps.planExists says whether a plan id names a plan file. `io` is a
  *  test seam for the append. */
@@ -639,18 +657,7 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 
 	/** Current entries only, every given filter applied (text: case-insensitive substring of title, cause, fix, pattern,
 	 *  subject or a ref; duty: exact; fingerprint: one of the entry's). No filter lists them all. */
-	const search = (q: { text?: string; duty?: string; fingerprint?: string } = {}): MemoryEntry[] => {
-		const t = typeof q.text === "string" && q.text.trim() ? q.text.trim().toLowerCase() : undefined;
-		return current().filter((e) => {
-			if (q.duty !== undefined && e.match.duty !== String(q.duty).toLowerCase()) return false;
-			if (q.fingerprint !== undefined && !e.match.fingerprints?.includes(q.fingerprint)) return false;
-			if (t !== undefined) {
-				const hay = [e.title, e.cause, e.fix, e.match.pattern ?? "", e.match.subject ?? "", ...e.refs].join("\n").toLowerCase();
-				if (!hay.includes(t)) return false;
-			}
-			return true;
-		});
-	};
+	const search = (q: { text?: string; duty?: string; fingerprint?: string } = {}): MemoryEntry[] => searchEntries(current(), q);
 
 	/** The entries file checked line by line: ok, or the first fault; count = the good entries (before the fault). */
 	const verifyFile = (): { ok: boolean; why?: string; count: number } => {

@@ -43,6 +43,7 @@
 // Marker kinds: plan ("<verb> <final status>"), boot ("host booted"), firmware ("<component> <old> -> <new>"),
 // bios ("ThermalConfig <old> -> <new>"), broker ("broker started"), hardware (A1 / A2 record opened),
 // trend ("controller +<n> C in <m> min (peak <p> C)", roadmap 3.6: a fast-rise finding first appeared).
+import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 export type Sample = { series: string; at: number; value: number };
@@ -100,6 +101,109 @@ function bucketPoints(rows: { b: number; v: number }[], from: number, width: num
 		prev = b;
 	}
 	return out;
+}
+
+/** Look a series name up to its id (never creating one); undefined when the store has no such series. */
+type IdLookup = (d: DatabaseSync, name: string) => number | undefined;
+
+/** The one query implementation, shared by openMetrics (the broker's read-write store) and openMetricsReadOnly (the
+ *  Mac-side as-of reader, RSI R0): the tier choice, capping, gaps and markers are identical because it is the same code.
+ *  It only reads; any failure throws and the caller decides what an error looks like. `nowMs` is the clock the retention
+ *  floors are measured from (the broker's injected clock; the read-only reader's own clock). */
+function runQuery(d: DatabaseSync, nowMs: number, q: MetricsQuery, idOf: IdLookup): MetricsResult {
+	let from = Math.trunc(Number(q.from)), to = Math.trunc(Number(q.to));
+	if (!Number.isFinite(from) || !Number.isFinite(to)) return { series: [], markers: [], error: "bad range" };
+	if (from > to) [from, to] = [to, from];
+	const t = nowMs;
+	from = Math.max(from, t - ROLLUP_KEEP_MS);
+	const max = Math.min(MAX_POINTS, Math.max(1, Math.trunc(q.maxPoints ?? MAX_POINTS)));
+	// Final-review M13: raw when `from` is at or after the raw tier's prune floor (rounded down to the 5-minute bucket,
+	// as prune() cuts), not after now - 48 h: a caller's "now - 48 h" arrives a few ms early by the broker's clock.
+	// Limit: within the first ms after a bucket boundary the floor gives no slack, and a 48 h query falls to rollups.
+	const raw = from >= Math.floor((t - RAW_KEEP_MS) / BUCKET_MS) * BUCKET_MS;
+	const width = Math.max(1, Math.ceil((to - from + 1) / max)); // ms per output bucket when capped
+	// Bucket ranges start at the first bucket that begins at or after `from`, so no row before `from` can fall into bucket 0.
+	const lo = Math.ceil(from / BUCKET_MS), hi = Math.floor(to / BUCKET_MS);
+	const loH = Math.ceil(from / HOUR_MS), hiH = Math.floor(to / HOUR_MS);
+	const outSeries: SeriesOut[] = [];
+	for (const name of [...new Set(q.series)].slice(0, 100)) {
+		// vm.* series keep 5-minute rollups for 90 days only: older ranges (and any hour-wide output) use the hourly tier.
+		const old = !raw && name.startsWith(VM_PREFIX) && from < t - VM_FINE_KEEP_MS;
+		const tier: "raw" | "5m" | "1h" = raw ? "raw" : (old || width >= HOUR_MS) ? "1h" : "5m";
+		const step = tier === "1h" ? "1h" : tier;
+		const sid = idOf(d, name);
+		if (sid === undefined) { outSeries.push({ name, step, points: [] }); continue; }
+		const unit = tier === "1h" ? HOUR_MS : BUCKET_MS;
+		const tbl = tier === "1h" ? "rollups1h" : "rollups", key = tier === "1h" ? "hour" : "bucket";
+		const a0 = tier === "1h" ? loH : lo, a1 = tier === "1h" ? hiH : hi;
+		// How many rows would answer this? Stop counting at max + 1: that alone says "capped".
+		const cr = (tier === "raw"
+			? d.prepare("SELECT COUNT(*) c FROM (SELECT 1 FROM samples WHERE sid = ? AND at >= ? AND at <= ? LIMIT ?)").get(sid, from, to, max + 1)
+			: d.prepare(`SELECT COUNT(*) c FROM (SELECT 1 FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? LIMIT ?)`).get(sid, a0, a1, max + 1)) as { c: number };
+		const cnt = Number(cr.c);
+		if (cnt <= max) {
+			const rows = (tier === "raw"
+				? d.prepare("SELECT at AS x, value AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? ORDER BY at").all(sid, from, to)
+				: d.prepare(`SELECT ${key} * ${unit} AS x, avg AS v FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? ORDER BY ${key}`).all(sid, a0, a1)
+			) as { x: number; v: number }[];
+			const pairs = rows.map((r) => [Number(r.x), Number(r.v)] as [number, number]);
+			if (tier === "raw") {
+				const gaps: number[] = [];
+				for (let i = 1; i < pairs.length; i++) gaps.push(pairs[i][0] - pairs[i - 1][0]);
+				const med = median(gaps);
+				outSeries.push({ name, step, points: withGaps(pairs, med * GAP_FACTOR, med) });
+			} else outSeries.push({ name, step, points: withGaps(pairs, GAP_FACTOR * unit, unit) });
+		} else {
+			// Capped: aggregate in SQL (integer division of the time offset by the bucket width), so at most `max` rows
+			// come back. CAST keeps the division integer whatever way the driver binds a JS number.
+			const rows = (tier === "raw"
+				? d.prepare(`SELECT (at - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(value) AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? GROUP BY b ORDER BY b`).all(from, width, sid, from, to)
+				: d.prepare(`SELECT (${key} * ${unit} - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(avg) AS v FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? GROUP BY b ORDER BY b`).all(from, width, sid, a0, a1)
+			) as { b: number; v: number }[];
+			outSeries.push({ name, step, points: bucketPoints(rows, from, width) });
+		}
+	}
+	// Final-review I2: every non-plan marker first (bios, firmware, boot, hardware, broker: the ones a chart exists for),
+	// newest first, then the newest plan markers up to MAX_MARKERS in all. A plain ORDER BY at LIMIT kept the OLDEST.
+	const rare = d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? AND kind <> 'plan' ORDER BY at DESC LIMIT ?").all(from, to, MAX_MARKERS) as unknown as Marker[];
+	const plans = d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? AND kind = 'plan' ORDER BY at DESC LIMIT ?").all(from, to, Math.max(0, MAX_MARKERS - rare.length)) as unknown as Marker[];
+	const markers = [...rare, ...plans].map((m) => ({ at: Number(m.at), kind: m.kind, label: m.label }));
+	return { series: outSeries, markers };
+}
+
+/** The series names starting with `prefix` (LIKE wildcards escaped), shared by both stores. */
+function listSeries(d: DatabaseSync, prefix: string): string[] {
+	const like = prefix.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+	const rows = d.prepare("SELECT name FROM series WHERE name LIKE ? ESCAPE '\\' ORDER BY name").all(like) as { name: string }[];
+	return rows.map((r) => r.name);
+}
+
+/** The query side of the store for a reader that must never write (RSI R0's as-of replay on the Mac, spec "as-of reading").
+ *  Opens `file` with `{ readOnly: true }` (node:sqlite's option name in this Node), creates no schema, no WAL switch and
+ *  no series, and throws when the file is missing or is not a metrics store. Same answers as openMetrics(...).query for the
+ *  same file and clock, because both run runQuery. `now` defaults to the wall clock: it decides only which tier a window
+ *  falls in and the 400-day floor. The returned handle has no add, mark, rollup or prune: a write through it is impossible. */
+export function openMetricsReadOnly(file: string, opts: { now?: () => number } = {}): { query(q: MetricsQuery): MetricsResult; seriesNames(prefix?: string): string[]; close(): void } {
+	const now = opts.now ?? Date.now;
+	if (!existsSync(file)) throw new Error("metrics store missing");
+	const d = new DatabaseSync(file, { readOnly: true });
+	let open = true;
+	const ids = new Map<string, number>();
+	const idOf: IdLookup = (dd, name) => {
+		let id = ids.get(name);
+		if (id !== undefined) return id;
+		const r = dd.prepare("SELECT id FROM series WHERE name = ?").get(name) as { id: number } | undefined;
+		if (r) { id = Number(r.id); ids.set(name, id); }
+		return id;
+	};
+	return {
+		query(q) {
+			if (!open) return { series: [], markers: [], error: UNAVAILABLE };
+			try { return runQuery(d, now(), q, idOf); } catch { return { series: [], markers: [], error: UNAVAILABLE }; }
+		},
+		seriesNames(prefix = "") { return open ? listSeries(d, prefix) : []; },
+		close() { if (open) { open = false; try { d.close(); } catch { /* ignore */ } } },
+	};
 }
 
 export function openMetrics(file: string, opts: { now?: () => number; log?: (m: string) => void } = {}): Metrics {
@@ -236,76 +340,18 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 			try {
 				const d = handle();
 				if (!d) return { series: [], markers: [], error: UNAVAILABLE };
-				let from = Math.trunc(Number(q.from)), to = Math.trunc(Number(q.to));
-				if (!Number.isFinite(from) || !Number.isFinite(to)) return { series: [], markers: [], error: "bad range" };
-				if (from > to) [from, to] = [to, from];
-				const t = now();
-				from = Math.max(from, t - ROLLUP_KEEP_MS);
-				const max = Math.min(MAX_POINTS, Math.max(1, Math.trunc(q.maxPoints ?? MAX_POINTS)));
-				// Final-review M13: raw when `from` is at or after the raw tier's prune floor (rounded down to the 5-minute bucket,
-				// as prune() cuts), not after now - 48 h: a caller's "now - 48 h" arrives a few ms early by the broker's clock.
-				// Limit: within the first ms after a bucket boundary the floor gives no slack, and a 48 h query falls to rollups.
-				const raw = from >= Math.floor((t - RAW_KEEP_MS) / BUCKET_MS) * BUCKET_MS;
-				const width = Math.max(1, Math.ceil((to - from + 1) / max)); // ms per output bucket when capped
-				// Bucket ranges start at the first bucket that begins at or after `from`, so no row before `from` can fall into bucket 0.
-				const lo = Math.ceil(from / BUCKET_MS), hi = Math.floor(to / BUCKET_MS);
-				const loH = Math.ceil(from / HOUR_MS), hiH = Math.floor(to / HOUR_MS);
-				const outSeries: SeriesOut[] = [];
-				for (const name of [...new Set(q.series)].slice(0, 100)) {
-					// vm.* series keep 5-minute rollups for 90 days only: older ranges (and any hour-wide output) use the hourly tier.
-					const old = !raw && name.startsWith(VM_PREFIX) && from < t - VM_FINE_KEEP_MS;
-					const tier: "raw" | "5m" | "1h" = raw ? "raw" : (old || width >= HOUR_MS) ? "1h" : "5m";
-					const step = tier === "1h" ? "1h" : tier;
-					const sid = idOf(d, name, false);
-					if (sid === undefined) { outSeries.push({ name, step, points: [] }); continue; }
-					const unit = tier === "1h" ? HOUR_MS : BUCKET_MS;
-					const tbl = tier === "1h" ? "rollups1h" : "rollups", key = tier === "1h" ? "hour" : "bucket";
-					const a0 = tier === "1h" ? loH : lo, a1 = tier === "1h" ? hiH : hi;
-					// How many rows would answer this? Stop counting at max + 1: that alone says "capped".
-					const cr = (tier === "raw"
-						? d.prepare("SELECT COUNT(*) c FROM (SELECT 1 FROM samples WHERE sid = ? AND at >= ? AND at <= ? LIMIT ?)").get(sid, from, to, max + 1)
-						: d.prepare(`SELECT COUNT(*) c FROM (SELECT 1 FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? LIMIT ?)`).get(sid, a0, a1, max + 1)) as { c: number };
-					const cnt = Number(cr.c);
-					if (cnt <= max) {
-						const rows = (tier === "raw"
-							? d.prepare("SELECT at AS x, value AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? ORDER BY at").all(sid, from, to)
-							: d.prepare(`SELECT ${key} * ${unit} AS x, avg AS v FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? ORDER BY ${key}`).all(sid, a0, a1)
-						) as { x: number; v: number }[];
-						const pairs = rows.map((r) => [Number(r.x), Number(r.v)] as [number, number]);
-						if (tier === "raw") {
-							const gaps: number[] = [];
-							for (let i = 1; i < pairs.length; i++) gaps.push(pairs[i][0] - pairs[i - 1][0]);
-							const med = median(gaps);
-							outSeries.push({ name, step, points: withGaps(pairs, med * GAP_FACTOR, med) });
-						} else outSeries.push({ name, step, points: withGaps(pairs, GAP_FACTOR * unit, unit) });
-					} else {
-						// Capped: aggregate in SQL (integer division of the time offset by the bucket width), so at most `max` rows
-						// come back. CAST keeps the division integer whatever way the driver binds a JS number.
-						const rows = (tier === "raw"
-							? d.prepare(`SELECT (at - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(value) AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? GROUP BY b ORDER BY b`).all(from, width, sid, from, to)
-							: d.prepare(`SELECT (${key} * ${unit} - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(avg) AS v FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? GROUP BY b ORDER BY b`).all(from, width, sid, a0, a1)
-						) as { b: number; v: number }[];
-						outSeries.push({ name, step, points: bucketPoints(rows, from, width) });
-					}
-				}
-				// Final-review I2: every non-plan marker first (bios, firmware, boot, hardware, broker: the ones a chart exists for),
-				// newest first, then the newest plan markers up to MAX_MARKERS in all. A plain ORDER BY at LIMIT kept the OLDEST.
-				const rare = d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? AND kind <> 'plan' ORDER BY at DESC LIMIT ?").all(from, to, MAX_MARKERS) as unknown as Marker[];
-				const plans = d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? AND kind = 'plan' ORDER BY at DESC LIMIT ?").all(from, to, Math.max(0, MAX_MARKERS - rare.length)) as unknown as Marker[];
-				const markers = [...rare, ...plans].map((m) => ({ at: Number(m.at), kind: m.kind, label: m.label }));
+				const r = runQuery(d, now(), q, (dd, name) => idOf(dd, name, false));
 				good();
-				return { series: outSeries, markers };
+				return r;
 			} catch (e) { fail("query", e); return { series: [], markers: [], error: UNAVAILABLE }; }
 		},
 		seriesNames(prefix = "") {
 			try {
 				const d = handle();
 				if (!d) return [];
-				// Escape LIKE wildcards so a prefix is matched literally.
-				const like = prefix.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
-				const rows = d.prepare("SELECT name FROM series WHERE name LIKE ? ESCAPE '\\' ORDER BY name").all(like) as { name: string }[];
+				const names = listSeries(d, prefix);
 				good();
-				return rows.map((r) => r.name);
+				return names;
 			} catch (e) { fail("seriesNames", e); return []; }
 		},
 		ok() { return healthy; },
