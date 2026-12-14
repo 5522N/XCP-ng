@@ -201,6 +201,9 @@ process.env.TZ = "UTC";
 // (RFC 5737 and the self-test range), as tools-test sets them.
 Object.assign(process.env, { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" });
 const W = await import("../src/explain-wire.ts");
+// C1 (final fix wave): the fake broker can judge unusual runs with the REAL per-local-day detector (broker/anomaly.ts is pure:
+// it imports types only, so importing it starts nothing), over whatever window the engine asks for.
+const A = await import("../../broker/anomaly.ts");
 const { ORDER } = await import("../src/scheduler.ts");
 const T0 = Date.UTC(2026, 11, 10, 9, 0, 0); // 2026-12-10 09:00 UTC
 const MIN = 60_000;
@@ -211,7 +214,7 @@ const infoItem = { at: new Date(T0 + 6 * MIN).toISOString(), duty: "inventory", 
 const trendLine = { at: new Date(T0 + 10 * MIN).toISOString(), duty: "hardware", level: "info", text: "hardware watch trend:ctrl: controller +11 C in 14 min" };
 const triageRow = { at: new Date(T0 + 7 * MIN).toISOString(), duty: "triage", level: "alert", text: "SUMMARY: something" };
 type Call = { conv: string; text: string; cls: string; resolve: (o: any) => void; aborted: boolean };
-function world(o: { feed?: any[]; runs?: any[]; markers?: any[]; storeFile?: string; seed?: Record<string, any>; ledger?: any; memoryCurrent?: Set<string> | undefined | "none"; postError?: any; start?: number } = {}) {
+function world(o: { hourly?: Record<string, { at: number; value: number }[]>; feed?: any[]; runs?: any[]; markers?: any[]; storeFile?: string; seed?: Record<string, any>; ledger?: any; memoryCurrent?: Set<string> | undefined | "none"; postError?: any; start?: number } = {}) {
 	const dir = mkdtempSync(join(scratch, "eng-"));
 	const store = o.storeFile ?? join(dir, "explanations.json");
 	if (o.seed) writeFileSync(store, J(o.seed));
@@ -230,7 +233,13 @@ function world(o: { feed?: any[]; runs?: any[]; markers?: any[]; storeFile?: str
 			const from = Date.parse(q.get("from") ?? ""), to = Date.parse(q.get("to") ?? "");
 			const markers = (o.markers ?? []).filter((m: any) => m.at >= from && m.at <= to);
 			const body: any = { series: series.filter((n) => !n.endsWith("*")).map((name) => ({ name, step: "5m", points: [[from + MIN, 40], [to - MIN, 50]] })), markers, labels: {} };
-			if (q.get("unusual") === "1") body.unusual = { runs: o.runs ?? [], scored: series, judged: series, hours: 720, from, to };
+			if (q.get("unusual") === "1") {
+				if (o.hourly) {
+					const judged = series.filter((n) => Object.hasOwn(o.hourly!, n));
+					const r = A.dayRuns({ series: judged.map((n) => ({ name: n, label: n, points: o.hourly![n] })), from, to, now: clock });
+					body.unusual = { runs: r.runs, scored: r.scored, judged, hours: r.hours, from: r.from, to: r.to };
+				} else body.unusual = { runs: o.runs ?? [], scored: series, judged: series, hours: 720, from, to };
+			}
 			return body;
 		}
 		if (path === "memory") return { entries: [] };
@@ -325,7 +334,8 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 		&& (await status(w.engine.request(`unusual:hw.ctrl.slot:down:${since}`, "owner"))).error === 404 && w.calls.length === 0);
 	const unusualGet = w.gets.find((g) => g.includes("unusual=1")) ?? "";
 	const q = new URLSearchParams(unusualGet.slice(8));
-	check("unusual: resolved over the fixed 30 days to now (strict ISO times)", Date.parse(q.get("to")!) === w.getClock() && w.getClock() - Date.parse(q.get("from")!) === 30 * 24 * H && /Z$/.test(q.get("from")!), unusualGet);
+	// C1: the key is resolved over the local days from its own start hour to now (the broker judges each day the same way).
+	check("unusual: resolved over the days from the key's start hour to now (strict ISO times)", Date.parse(q.get("to")!) === w.getClock() && Date.parse(q.get("from")!) === since + H && /Z$/.test(q.get("from")!), unusualGet);
 	const st = await w.engine.request(`unusual:hw.ctrl.slot:up:${since}`, "owner");
 	await flush();
 	const prompt = w.calls[0]?.text ?? "";
@@ -337,6 +347,32 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 	await flush();
 	const kept = w.engine.get(`unusual:hw.ctrl.slot:up:${since}`);
 	check("unusual: the kept snapshot carries the stretch's until (the growth rule reads it)", kept.explanation?.snapshot?.until === until && kept.explanation?.evidence[0]?.ok === true, J(kept.explanation?.snapshot));
+}
+// --- C1: the REAL per-day detector behind the fake broker. A key taken from a 6 h chart view (a spike over 12 days of history,
+// and a stretch over a day long, whose since is clamped at its day's look-back) resolves; the pre tick finds the same keys.
+{
+	const now = Date.UTC(2026, 11, 14, 9, 20);
+	const hEnd = Math.floor(now / H) * H;
+	const pts = (f: (h: number) => number, days: number) => { const out: { at: number; value: number }[] = []; for (let h = hEnd - days * 24 * H; h < hEnd; h += H) out.push({ at: h, value: f(h) }); return out; };
+	const base = (h: number) => 40 + [-2, 0, 2][Math.floor(h / (24 * H)) % 3];
+	const hourly = {
+		"hw.inlet": pts((h) => (h >= hEnd - 4 * H ? 55 : base(h)), 12),                 // a 4 h spike over 12 days of history
+		"hw.ctrl.slot": pts((h) => (h >= hEnd - 40 * H ? 70 : base(h) + 20), 60),      // 40 h high: longer than a day
+	};
+	const view = A.dayRuns({ series: Object.entries(hourly).map(([name, points]) => ({ name, label: name, points })), from: now - 6 * H, to: now, now });
+	const spike = view.runs.find((r) => r.series === "hw.inlet"), long = view.runs.find((r) => r.series === "hw.ctrl.slot");
+	check("C1 fixture: the 6 h view shows the spike and a clamped long stretch", !!spike && spike.since === hEnd - 4 * H && !!long && long.since_clamped === true, J(view.runs));
+	const w = world({ hourly, feed: [], start: now });
+	const s1 = await status(w.engine.request(`unusual:hw.inlet:up:${spike!.since}`, "owner"));
+	const s2 = await status(w.engine.request(`unusual:hw.ctrl.slot:up:${long!.since}`, "owner"));
+	check("unusual (C1): a spike key from a 6 h view resolves through the real per-day detector", s1.key === `unusual:hw.inlet:up:${spike!.since}` && !s1.error, J(s1));
+	check("unusual (C1): a clamped stretch key (over a day long) resolves too", s2.key === `unusual:hw.ctrl.slot:up:${long!.since}` && !s2.error, J(s2));
+	check("unusual (C1): a start the detector does not produce is still 404", (await status(w.engine.request(`unusual:hw.inlet:up:${spike!.since - H}`, "owner"))).error === 404);
+	const w2 = world({ hourly, feed: [], start: now });
+	const pre = await w2.engine.preExplainTick(now);
+	check("pre (C1): the pre tick asks the detector for the last 12 hours and queues the same keys the chart offers",
+		pre.includes(`unusual:hw.inlet:up:${spike!.since}`) && pre.includes(`unusual:hw.ctrl.slot:up:${long!.since}`)
+		&& ((g) => now - Date.parse(new URLSearchParams(g.slice(8)).get("from")!) === 12 * H)(w2.gets.find((g) => g.includes("unusual=1") && g.includes("hw.cpu1")) ?? ""), J({ pre, gets: w2.gets.filter((g) => g.includes("unusual=1")) }));
 }
 // --- "last time": at most 3 earlier answers of the same fp, verdict and cause only, with a wrong rating's note
 {

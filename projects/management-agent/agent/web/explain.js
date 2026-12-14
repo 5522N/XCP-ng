@@ -111,12 +111,13 @@ export async function openPanel(anchor, key, opts = {}) {
 	await ask(me);
 }
 /** The first request (and "try again" after a refusal such as 429 "busy, N waiting"). The answer is taken only by the panel
- *  that asked (closed or replaced meanwhile: dropped). A 404 on a stretch: the 30-day scan does not know this start (Ruling J). */
+ *  that asked (closed or replaced meanwhile: dropped). A 404 on a stretch: the broker's per-day detector (final fix wave C1)
+ *  no longer produces a run with this start (it is judged the same way in every view, so no other range would help). */
 async function ask(me) {
 	const key = cur.reqKey;
 	cur.failed = false;
 	try { const st = await api("/api/explain", { method: "POST", body: JSON.stringify({ key }) }); if (cur?.token === me) { cur.out = ""; take(st); } }
-	catch (e) { if (cur?.token === me) { cur.failed = true; cur.out = e?.status === 404 && key.startsWith("unusual:") ? "explain unavailable for this stretch in this view; widen to 30 d" : clip(e?.message ?? "no answer", 160); render(); } }
+	catch (e) { if (cur?.token === me) { cur.failed = true; cur.out = e?.status === 404 && key.startsWith("unusual:") ? "this stretch is no longer flagged" : clip(e?.message ?? "no answer", 160); render(); } }
 }
 function retry() { if (cur) { cur.out = ""; render(); ask(cur.token); } }
 /** Close the open panel (and stop its polling, clear the chart's highlights). */

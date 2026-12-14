@@ -247,10 +247,9 @@ function trendsSection(fanSeriesNames) {
 	const xhint = h("div", { class: "hint ex-xhint" });
 	const sec = h("div", { id: "hw-trends", class: "hw-trends", "data-ex-root": "chart" }, head, h("div", { class: "trend-controls" }, btns, picker), card, xhint, steps, unusualNote, note);
 	const markWords = (mark) => (mark.kind === "rise" ? `fast rise at ${fmtTime(mark.marker.at, 0)}` : `${seriesText(mark.run.series)} ${mark.run.direction === "up" ? "higher" : "lower"} than usual`);
-	/** Open a mark's explanation under the chart. A stretch clamped at the view's start has a start the 30-day scan does not
-	 *  know (Ruling J): no request then, a fixed line says to widen the range. */
-	const explainMark = (key, mark) => openPanel(card, key, { chart: true, anchorMs: mark.kind === "rise" ? mark.marker.at : (mark.run.since + mark.run.until) / 2,
-		...(mark.run?.since_clamped ? { unavailable: "this stretch began before the chart's range: widen to 30 d to explain it" } : {}) });
+	/** Open a mark's explanation under the chart. Every band is explainable: the broker judges each local day the same way in every
+	 *  view (final fix wave C1), so even a clamped stretch's since is a key the agent resolves. */
+	const explainMark = (key, mark) => openPanel(card, key, { chart: true, anchorMs: mark.kind === "rise" ? mark.marker.at : (mark.run.since + mark.run.until) / 2 });
 	let marksByKey = new Map();
 	const selectMark = (key, mark) => { trendState.sel = key; xhint.textContent = `[X] EXPLAIN · ${markWords(mark)}`; };
 	setXTarget(() => { const m = trendState.sel && marksByKey.get(trendState.sel); if (!m || !card.isConnected) return false; explainMark(m.key, m); return true; });

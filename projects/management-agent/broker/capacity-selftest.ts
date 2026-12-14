@@ -447,6 +447,13 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 		check("capacity route unusual: VM series labelled by the broker's VM name, strongest first, the sandbox left out, the open hour not judged",
 			u.length === 2 && u[0].series === `vm.${A}.cpu` && u[0].label === "guest-a CPU" && u[0].z === 4 && u[0].since === hEnd - 3 * H && u[0].hours === 2
 			&& u[1].series === "hw.inlet" && u[1].z === 3.4 && u[1].since === hEnd - 4 * H && u[1].hours === 3 && !j(u).includes(S), j(u));
+		// C1: the digest's departure and the chart's band are the same run (same since): the capacity view and the metrics route
+		// both judge per local day, so the digest's "explained" line finds the key the chart offered.
+		const band: any = await metricsView(new URLSearchParams(`series=hw.inlet&from=${encodeURIComponent(new Date(T - 6 * H).toISOString())}&to=${encodeURIComponent(new Date(T).toISOString())}&unusual=1`),
+			{ metrics: store, off: false, vmNames: async () => new Map(), now: () => clock });
+		const dIn = u.find((x: any) => x.series === "hw.inlet"), bIn = band?.unusual?.runs?.find((x: any) => x.series === "hw.inlet");
+		check("capacity route unusual (C1): the digest's departure has the same since as the metrics route's band",
+			!!dIn && !!bIn && dIn.since === bIn.since && dIn.direction === bIn.direction, j({ dIn, bIn }));
 		const hourly1 = seen.filter((s) => s.maxPoints !== undefined && s.maxPoints < 1000 && s.steps.length);
 		check("capacity route unusual: the baseline is read from the hourly tier (every such read answered at step 1h)",
 			hourly1.length > 0 && hourly1.every((s) => s.steps.every((x) => x === "1h")), j(seen));

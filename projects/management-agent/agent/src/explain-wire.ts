@@ -52,8 +52,10 @@ export const LATE_MS = 15 * 60_000;
 export const GIVE_UP_MS = 45 * 60_000;
 /** A fast-rise feed line and its marker are one item when they are at most this far apart (Ruling L). */
 export const RISE_MATCH_MS = 2 * 60_000;
-/** A stretch's key is checked against the detector over this fixed window to now (Ruling J). */
-export const STRETCH_WINDOW_MS = 30 * 24 * 3600_000;
+/** Final fix wave C1 (overturns Ruling J's fixed 30 days): the broker judges unusual runs per LOCAL DAY, each day against the
+ *  30 days before it, so any window that covers a run's days gives the same run. A stretch's key is resolved over the days from
+ *  its own start hour to now; the broker judges at most the newest 31 days, so a key older than this is not looked up. */
+export const STRETCH_LOOKUP_MAX_MS = 31 * 24 * 3600_000;
 /** Markers and metrics around an item: this much either side of it. */
 export const AROUND_MS = 2 * 3600_000;
 /** Pre-explaining (spec section 4): at most this many a local day; never from 00:30 up to (not including) 03:00 local (the
@@ -240,12 +242,18 @@ export function createExplainEngine(deps: ExplainDeps) {
 		try { const led: any = await deps.ledger(); for (const [id, e] of Object.entries<any>(led?.byId ?? {})) if (e?.state === "fixed" && typeof e.state_at === "string" && Number.isFinite(Date.parse(e.state_at))) next.fixedAt.set(id, Date.parse(e.state_at)); }
 		catch { next.fixedAt = facts.fixedAt; }
 		if (deps.memoryCurrent) { try { next.memoryCurrent = await deps.memoryCurrent(); } catch { /* keep the last facts */ } }
-		// A stretch's current end: one detector read per series that has a kept stretch answer, over the fixed 30 days.
-		const series = [...new Set(Object.values(store).filter((r) => r?.kind === "unusual" && hasAnswer(r) && !r.status && typeof r.snapshot?.series === "string").map((r) => String(r.snapshot.series)))];
+		// A stretch's current end: one detector read per series that has a kept stretch answer, over the days from the earliest
+		// kept stretch's start (at most 31 days back) to now (C1: the days judged are the same whichever window asks).
 		const now = deps.now();
-		for (const sr of series) {
+		const earliest = new Map<string, number>();
+		for (const r of Object.values(store)) {
+			if (r?.kind !== "unusual" || !hasAnswer(r) || r.status || typeof r.snapshot?.series !== "string" || !Number.isFinite(Number(r.snapshot.since))) continue;
+			const sr = String(r.snapshot.series), t = Math.max(Number(r.snapshot.since), now - STRETCH_LOOKUP_MAX_MS);
+			earliest.set(sr, Math.min(earliest.get(sr) ?? Infinity, t));
+		}
+		for (const [sr, from] of earliest) {
 			try {
-				const runs = (await deps.brokerGet(metricsPath([sr], now - STRETCH_WINDOW_MS, now, 10, true)) as any)?.unusual?.runs;
+				const runs = (await deps.brokerGet(metricsPath([sr], from, now, 10, true)) as any)?.unusual?.runs;
 				for (const x of Array.isArray(runs) ? runs : []) if (x && typeof x.until === "number") next.until.set(stretchId(x.series, x.direction, x.since), x.until);
 			} catch { for (const [k, v] of facts.until) if (k.startsWith(`${sr}|`)) next.until.set(k, v); }
 		}
@@ -328,10 +336,12 @@ export function createExplainEngine(deps: ExplainDeps) {
 			const m = await riseMarker(p.trend, p.at, 60_000, true);
 			return m ? { key, kind: "rise", snapshot: { at: m.at, trend: p.trend, label: oneLine(m.label, FIELD_CUT), series: TREND_SERIES[p.trend] } } : undefined;
 		}
-		// unusual: re-run the detector over the fixed 30 days to now; only a run it produces, with this exact start, counts.
+		// unusual (C1): ask the per-day detector for the days from the key's start hour to now; only a run it produces, with this
+		// exact series, direction and start, counts. A key older than the broker's 31 judged days is not looked up (404).
 		const now = deps.now();
+		if (now - p.start > STRETCH_LOOKUP_MAX_MS) return undefined;
 		let body: any;
-		try { body = await deps.brokerGet(metricsPath([p.series], now - STRETCH_WINDOW_MS, now, 10, true)); } catch { return undefined; }
+		try { body = await deps.brokerGet(metricsPath([p.series], p.start, now, 10, true)); } catch { return undefined; }
 		const u = body?.unusual;
 		const runs = Array.isArray(u?.runs) ? u.runs : [];
 		const r = runs.find((x: any) => x && x.series === p.series && x.direction === p.direction && x.since === p.start);
@@ -717,7 +727,9 @@ export function createExplainEngine(deps: ExplainDeps) {
 				}
 			} catch { /* no feed: the metrics below may still give candidates */ }
 			try {
-				const body: any = await deps.brokerGet(metricsPath([...JUDGED_SERIES], now - STRETCH_WINDOW_MS, now, 10, true));
+				// C1: the last 12 hours only: the broker judges the local days they touch (each day the same way for every window), so
+				// the runs reaching into them carry the same since as the chart's bands and a resolved key.
+				const body: any = await deps.brokerGet(metricsPath([...JUDGED_SERIES], since, now, 10, true));
 				for (const r of Array.isArray(body?.unusual?.runs) ? body.unusual.runs : [])
 					if (r && (JUDGED_SERIES as readonly string[]).includes(r.series) && (r.direction === "up" || r.direction === "down") && Number.isSafeInteger(r.since) && typeof r.until === "number" && r.until >= since && r.since <= now)
 						cands.push({ key: `unusual:${r.series}:${r.direction}:${r.since}`, t: r.since });
