@@ -228,12 +228,13 @@ export async function capacityWireSelftest(check: (name: string, ok: boolean, de
 	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
+/** unusual() on the fixtures of capacityAmbitionsSelftest, recorded from the code as it stood before runs() existed. */
+const EXPECTED_SNAP = "{\"three\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"hw.inlet label\",\"z\":3.4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"four\":{\"list\":[],\"scored\":1,\"hours\":24},\"one\":{\"list\":[],\"scored\":1,\"hours\":24},\"apart\":{\"list\":[],\"scored\":1,\"hours\":24},\"gap\":{\"list\":[],\"scored\":1,\"hours\":24},\"down\":{\"list\":[{\"series\":\"hw.cpu1\",\"label\":\"hw.cpu1 label\",\"z\":-3.4,\"since\":1796958000000,\"direction\":\"down\",\"hours\":2}],\"scored\":1,\"hours\":24},\"flat\":{\"list\":[{\"series\":\"hw.cpu2\",\"label\":\"hw.cpu2 label\",\"z\":5,\"since\":1796965200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"tiny\":{\"list\":[],\"scored\":1,\"hours\":24},\"none\":{\"list\":[],\"scored\":0,\"hours\":24},\"short\":{\"list\":[],\"scored\":0,\"hours\":24},\"usual\":{\"list\":[],\"scored\":1,\"hours\":24},\"night\":{\"list\":[{\"series\":\"vm.x.cpu\",\"label\":\"vm.x.cpu label\",\"z\":13.5,\"since\":1796954400000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"twice\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"hw.inlet label\",\"z\":4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"edge\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":3.4,\"since\":1796943600000,\"direction\":\"up\",\"hours\":2}],\"scored\":1,\"hours\":24},\"before\":{\"list\":[],\"scored\":1,\"hours\":24},\"longRun\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":3.4,\"since\":1796929200000,\"direction\":\"up\",\"hours\":6}],\"scored\":1,\"hours\":24},\"rise\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":6.7,\"since\":1796860800000,\"direction\":\"up\",\"hours\":48,\"since_clamped\":true}],\"scored\":1,\"hours\":24},\"noHour\":{\"list\":[],\"scored\":0,\"hours\":0},\"many\":{\"list\":[{\"series\":\"hw.s1\",\"label\":\"s1\",\"z\":6.7,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3},{\"series\":\"hw.s3\",\"label\":\"s3\",\"z\":6.1,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3},{\"series\":\"hw.s4\",\"label\":\"s4\",\"z\":5.4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":5,\"hours\":24}}";
+
 /**
  * Digest Task 6a (spec "Ambitions" 1 and 2): what is unusual (anomaly.ts) and runway (capacity.ts), pure first, then through
  * capacityView on a scratch store with fake XO and fake critical limits. Scratch files in os.tmpdir() only.
  */
-/** unusual() on the fixtures of capacityAmbitionsSelftest, recorded from the code as it stood before runs() existed. */
-const EXPECTED_SNAP = "{\"three\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"hw.inlet label\",\"z\":3.4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"four\":{\"list\":[],\"scored\":1,\"hours\":24},\"one\":{\"list\":[],\"scored\":1,\"hours\":24},\"apart\":{\"list\":[],\"scored\":1,\"hours\":24},\"gap\":{\"list\":[],\"scored\":1,\"hours\":24},\"down\":{\"list\":[{\"series\":\"hw.cpu1\",\"label\":\"hw.cpu1 label\",\"z\":-3.4,\"since\":1796958000000,\"direction\":\"down\",\"hours\":2}],\"scored\":1,\"hours\":24},\"flat\":{\"list\":[{\"series\":\"hw.cpu2\",\"label\":\"hw.cpu2 label\",\"z\":5,\"since\":1796965200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"tiny\":{\"list\":[],\"scored\":1,\"hours\":24},\"none\":{\"list\":[],\"scored\":0,\"hours\":24},\"short\":{\"list\":[],\"scored\":0,\"hours\":24},\"usual\":{\"list\":[],\"scored\":1,\"hours\":24},\"night\":{\"list\":[{\"series\":\"vm.x.cpu\",\"label\":\"vm.x.cpu label\",\"z\":13.5,\"since\":1796954400000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"twice\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"hw.inlet label\",\"z\":4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"edge\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":3.4,\"since\":1796943600000,\"direction\":\"up\",\"hours\":2}],\"scored\":1,\"hours\":24},\"before\":{\"list\":[],\"scored\":1,\"hours\":24},\"longRun\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":3.4,\"since\":1796929200000,\"direction\":\"up\",\"hours\":6}],\"scored\":1,\"hours\":24},\"rise\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":6.7,\"since\":1796860800000,\"direction\":\"up\",\"hours\":48,\"since_clamped\":true}],\"scored\":1,\"hours\":24},\"noHour\":{\"list\":[],\"scored\":0,\"hours\":0},\"many\":{\"list\":[{\"series\":\"hw.s1\",\"label\":\"s1\",\"z\":6.7,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3},{\"series\":\"hw.s3\",\"label\":\"s3\",\"z\":6.1,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3},{\"series\":\"hw.s4\",\"label\":\"s4\",\"z\":5.4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":5,\"hours\":24}}";
 export async function capacityAmbitionsSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const H = 3600e3, D = 86400e3, GIB = 1024 ** 3;
 	const j = (x: unknown) => JSON.stringify(x);
@@ -491,13 +492,30 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 			const un = withU?.unusual;
 			check("metrics route unusual=1: the answer carries unusual {runs, scored, judged}; the fan is not judged and has no runs",
 				un && Array.isArray(un.runs) && un.runs.length === 1 && un.runs[0].series === "hw.inlet" && un.runs[0].since === hEnd - 4 * H && un.runs[0].until === hEnd - H
-				&& un.runs[0].hours === 3 && un.runs[0].z === 3.4 && j(un.scored) === j(["hw.inlet"]) && j(un.judged) === j(["hw.inlet"]), j(un));
+				&& un.runs[0].hours === 3 && un.runs[0].z === 3.4 && j(un.scored) === j(["hw.inlet"]) && j(un.judged) === j(["hw.inlet"]) && un.hours === (hEnd - hStart) / H && un.to === hEnd && un.from === hStart, j(un));
 			const { unusual: _drop, ...rest } = withU;
 			check("metrics route: without unusual=1 the body is unchanged byte for byte, and unusual=1 only adds its key",
 				!("unusual" in plain) && j(rest) === j(plain), j(Object.keys(plain)));
 			const fanOnly: any = await mv(`series=hw.fan.1&${win}&unusual=1`);
 			check("metrics route unusual=1: a request with no judged series answers empty runs, scored and judged",
-				j(fanOnly.unusual) === j({ runs: [], scored: [], judged: [] }), j(fanOnly.unusual));
+				j({ r: fanOnly.unusual?.runs, s: fanOnly.unusual?.scored, j: fanOnly.unusual?.judged }) === j({ r: [], s: [], j: [] }), j(fanOnly.unusual));
+			// Fix round 1: a 30-day window is judged whole (not capped at 7 days); a 40-day request is clipped to 31 days and says so.
+			const dir3 = mkdtempSync(join(tmpdir(), "vmh000-explain-runs30-"));
+			const store3 = openMetrics(join(dir3, "r.db"), { now: () => clock });
+			try {
+				const start3 = hEnd - 80 * 24 * H, dep = hEnd - 20 * 24 * H; // 80 days of hours; a 3-hour departure 20 days back
+				const rows3: { series: string; at: number; value: number }[] = [];
+				for (let h = start3; h < hEnd; h += H) rows3.push({ series: "hw.inlet", at: h + 60e3, value: h >= dep && h < dep + 3 * H ? 50 : 40 + [-2, 0, 2][Math.floor((h - start3) / D) % 3] });
+				store3.add(rows3); store3.rollup();
+				const mv3 = (qs: string) => metricsView(new URLSearchParams(qs), { metrics: store3, off: false, vmNames: async () => new Map(), now: () => clock });
+				const iso3 = (ms: number) => encodeURIComponent(new Date(ms).toISOString());
+				const w30: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 30 * D)}&to=${iso3(T)}&unusual=1`);
+				check("metrics route unusual=1: from = 30 days back returns the run 20 days back (the judged window is not capped at 7 days)",
+					w30.unusual?.runs?.length === 1 && w30.unusual.runs[0].since === dep && w30.unusual.runs[0].until === dep + 3 * H && w30.unusual.from === hEnd - 30 * D && w30.unusual.to === hEnd && w30.unusual.hours === 720, j(w30.unusual));
+				const w40: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 40 * D)}&to=${iso3(T)}&unusual=1`);
+				check("metrics route unusual=1: from = 40 days back is clipped to the last 31 days, and from/to/hours say so",
+					w40.unusual?.from === hEnd - 31 * D && w40.unusual.to === hEnd && w40.unusual.hours === 744 && w40.unusual.runs.length === 1, j(w40.unusual));
+			} finally { store3.close(); rmSync(dir3, { recursive: true, force: true }); }
 			const offU: any = await mv(`series=hw.inlet&${win}&unusual=1`, { off: true });
 			check("metrics route unusual=1: metrics off still answers {off:true}", j(offU) === '{"off":true}', j(offU));
 		} finally { store2.close(); rmSync(dir2, { recursive: true, force: true }); }

@@ -358,21 +358,23 @@ export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | nu
 	const body = { series: res.series, markers: res.markers as Marker[], labels, ...(uniq.length > MAX_SERIES ? { truncated: true } : {}) };
 	if (q.get("unusual") !== "1") return body;
 	// Explain this (roadmap 3.6): every unusual run of the JUDGED series among those asked for, for the console's bands. The
-	// judged window is the request's from..to (complete hours only, at most the last 7 days of them, as capacityView), the
-	// baseline the 30 days before it, read from the hourly tier. An unreadable hourly read leaves scored empty ("not enough
-	// history"), never a failure of the history itself.
+	// judged window is the request's from..to (complete hours only, at most the last 31 days of them: a stretch's key needs
+	// the fixed 30 days, Ruling J), the baseline the 30 days before the lookback, read from the hourly tier in chunks (the
+	// store's 1,000-point cap bounds one read, not the detector's input). The window actually judged is served as from/to/hours,
+	// so a clipped request shows. An unreadable hourly read leaves scored empty ("not enough history"), never a failure of the
+	// history itself.
 	const judged = series.filter((n) => JUDGED_SERIES.includes(n));
 	let ur: { runs: UnusualRun[]; scored: string[] } = { runs: [], scored: [] };
-	const hEnd = Math.floor(to / HOUR_MS), hStart = Math.max(Math.ceil(from / HOUR_MS), hEnd - UNUSUAL_MAX_HOURS);
+	const hEnd = Math.floor(to / HOUR_MS), hStart = Math.max(Math.ceil(from / HOUR_MS), hEnd - ROUTE_UNUSUAL_MAX_HOURS);
 	if (judged.length && hEnd > hStart) {
-		const hourly = readHourly(m, judged, hStart - LOOKBACK_HOURS - BASELINE_DAYS * 24, hEnd);
+		const hourly = readHourlyChunked(m, judged, hStart - LOOKBACK_HOURS - BASELINE_DAYS * 24, hEnd);
 		if (!hourly.failed) {
 			const labelOf = new Map(HW_TEMPS.map((x) => [x.name, x.label]));
 			const r = runs({ series: judged.map((n) => ({ name: n, label: labelOf.get(n) ?? n, points: hourly.points.get(n) ?? [] })), from: hStart * HOUR_MS, to: hEnd * HOUR_MS });
 			ur = { runs: r.runs, scored: r.scored };
 		}
 	}
-	return { ...body, unusual: { runs: ur.runs, scored: ur.scored, judged } };
+	return { ...body, unusual: { runs: ur.runs, scored: ur.scored, judged, hours: Math.max(0, hEnd - hStart), from: hStart * HOUR_MS, to: hEnd * HOUR_MS } };
 }
 
 
@@ -560,6 +562,19 @@ const HW_TEMPS: { name: string; label: string }[] = [
 export const JUDGED_SERIES: string[] = HW_TEMPS.map((x) => x.name);
 /** The per-VM series judged, and the word after the VM's name in the label. */
 const VM_KINDS: [string, string][] = [["cpu", "CPU"], ["mem_used_mib", "memory"], ["disk_read_bps", "disk read"], ["disk_write_bps", "disk write"], ["net_rx_bps", "network in"], ["net_tx_bps", "network out"]];
+
+/** The longest judged window of /v1/metrics?unusual=1: 31 days (a 30-day stretch key plus a spare day); a longer request is clipped. */
+const ROUTE_UNUSUAL_MAX_HOURS = 31 * 24;
+/** readHourly over a span longer than one read allows: chunks of 500 hours (one read is capped at 1,000), merged in time order. */
+function readHourlyChunked(m: Pick<Metrics, "query">, names: string[], hFrom: number, hTo: number): { points: Map<string, Series>; failed: boolean } {
+	const points = new Map<string, Series>();
+	for (let a = hFrom; a < hTo; a += 500) {
+		const r = readHourly(m, names, a, Math.min(hTo, a + 500));
+		if (r.failed) return { points: new Map(), failed: true };
+		for (const [k, v] of r.points) points.set(k, [...(points.get(k) ?? []), ...v]);
+	}
+	return { points, failed: false };
+}
 
 /**
  * Hourly rows [hFrom, hTo) of each series, straight from the store's hourly tier (rollups1h) through query() only. The
