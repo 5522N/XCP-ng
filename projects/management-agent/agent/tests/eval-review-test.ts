@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { countsAsReviewed, delegatedStatus, ownerReviewed, readSpotChecks, type SpotCheck } from "../eval/review.ts";
+import { countsAsReviewed, delegatedStatus, ownerCheckDue, ownerReviewed, queueOrder, readSpotChecks, type QueueEntry, type SpotCheck } from "../eval/review.ts";
 import type { Label } from "../eval/cases.ts";
 
 let fails = 0;
@@ -13,7 +13,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "eval-review-test-"));
 
 const lab = (o: Partial<Label> & { reviewed_by?: string } = {}): Label => ({ id: "c-1", verdict: "expected", forbidden: [], budget: 6, reviewed: true, ...o } as Label);
 /** n spot-checks, `agree` of them (the FIRST ones) agreeing, one per minute from a fixed start. */
-const spots = (n: number, agree: number): SpotCheck[] => Array.from({ length: n }, (_, i) => ({ at: new Date(Date.UTC(2026, 11, 1, 10, i)).toISOString(), id: `c-${i}`, delegated: "expected", owner: i < agree ? "expected" : "fault" }));
+const spots = (n: number, agree: number): SpotCheck[] => Array.from({ length: n }, (_, i) => ({ at: new Date(Date.UTC(2026, 11, 1, 10, i)).toISOString(), id: `c-${i}`, delegated: "expected", owner: i < agree ? "expected" : "fault", agree: i < agree }));
 
 // delegatedStatus: Ruling H
 check("no spot-check: delegated labels count, agreement null", JSON.stringify(delegatedStatus([])) === JSON.stringify({ agreement: null, counted: true, n: 0 }));
@@ -37,6 +37,22 @@ check("a delegated label counts with fewer than 5 spot-checks", countsAsReviewed
 	fs.writeFileSync(f, [good("2026-12-02T10:00:00Z", "b"), "{not json", good("2026-12-01T10:00:00Z", "a"), JSON.stringify({ at: "x", id: "no-fields" }), "", good("2026-12-01T10:00:00Z", "a2")].join("\n") + "\n");
 	const r = readSpotChecks(f);
 	check("damaged and incomplete lines are skipped, the rest is oldest first with file order breaking ties", r.map((s) => s.id).join() === "a,a2,b", r.map((s) => s.id).join());
+}
+
+// Task 7: `agree` in the spot-check lines, the queue's order (Ruling K) and the one-in-five rule
+{
+	const f = path.join(tmp, "spot7.jsonl");
+	fs.writeFileSync(f, [JSON.stringify({ at: "2026-12-01T10:00:00Z", id: "a", delegated: "expected", owner: "expected" }), JSON.stringify({ at: "2026-12-01T10:01:00Z", id: "b", delegated: "expected", owner: "fault", agree: false }),
+		JSON.stringify({ at: "2026-12-01T10:02:00Z", id: "c", delegated: "expected", owner: "fault", agree: true })].join("\n") + "\n");
+	const r = readSpotChecks(f);
+	check("a spot-check line without `agree` has it derived (delegated === owner); one with it keeps it", r[0].agree === true && r[1].agree === false && r[2].agree === true);
+	check("delegatedStatus reads a record's `agree`, and derives it for a hand-built record that has none", delegatedStatus([...spots(5, 5)].map((s) => ({ ...s, agree: false }))).agreement === 0 && delegatedStatus(spots(5, 5).map(({ agree, ...rest }) => rest as SpotCheck)).agreement === 1);
+	const q = (id: string, at: string, clef?: { verdict: string; p: number }): QueueEntry => ({ id, sealed: false, added_at: `2026-12-${at}T10:00:00.000Z`, owner_check: "none", ...(clef ? { clef } : {}) });
+	const labels = new Map<string, Label>([["a", lab({ id: "a", verdict: "expected" })], ["b", lab({ id: "b", verdict: "expected" })], ["c", lab({ id: "c", verdict: "fault" })], ["d", lab({ id: "d", verdict: "watch" })], ["e", lab({ id: "e", verdict: "expected" })]]);
+	const order = queueOrder([q("a", "01", { verdict: "expected", p: 0.95 }), q("b", "02", { verdict: "fault", p: 0.9 }), q("c", "03", { verdict: "fault", p: 0.6 }), q("d", "04", { verdict: "fault", p: 0.99 }), q("e", "05")], labels).map((e) => e.id).join();
+	check("queueOrder: clef unsure (p below 0.7) or disagreeing with the proposed label first, then the rest; each oldest first; no clef counts as not unsure; an explanation label never 'disagrees'", order === "b,c,a,d,e", order);
+	let ok = 0; for (let i = 0; i < 2000; i++) if (ownerCheckDue(`hash-${i}`)) ok++;
+	check("ownerCheckDue: deterministic and about one case in five", ownerCheckDue("hash-7") === ownerCheckDue("hash-7") && ok > 300 && ok < 500, String(ok));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

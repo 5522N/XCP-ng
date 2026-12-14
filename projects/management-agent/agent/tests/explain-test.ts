@@ -173,25 +173,19 @@ check("staleReason: growth of more than 2 h counts", typeof X.staleReason(stretc
 check("staleReason: no grownUntil fact is null", X.staleReason(stretch, none) === null);
 check("staleReason: a stretch with no recorded end ignores growth", X.staleReason(ex(1, { snapshot: {} }), { ...none, grownUntil: 99 * H }) === null);
 
-// ---- toEvalCase (through the real eval reader) -----------------------------------------------------------------------
-const rated = ex(7, { key: fk, kind: "feed", snapshot: { at: item.at, duty: "hardware", level: "alert", text: "controller hot 192.0.2.7" }, verdict: "act", cause: "probably the fan", evidence: [{ text: "temp rose", ref: "hw.ctrl@01:05", ok: true }], rating: "right" });
-const right = X.toEvalCase(rated) as { case: any; label: any };
-const wrong = X.toEvalCase({ ...rated, key: X.feedKey({ ...item, text: "w" }), conv: "explain-aaaaaaaaaa", rating: "wrong", rating_note: "it was the backup" }) as { case: any; label: any };
-const cdir = join(scratch, "cases");
-saveCase(cdir, right.case); saveCase(cdir, wrong.case);
-const back = loadCases(cdir);
-check("toEvalCase: both cases load through the real reader as kind owner", back.length === 2 && back.every((c) => c.kind === "owner"), J(back.map((c) => c.kind)));
-check("toEvalCase: case id is the conversation name and source the key", right.case.id === "explain-0123456789" && right.case.source === fk);
-check("toEvalCase: the prompt carries the item as data and no instruction", right.case.prompt.includes("controller hot") && /data/i.test(right.case.prompt));
-check("toEvalCase: the reference is the answer in the fixed format", /^VERDICT: act$/m.test(right.case.reference) && /^CAUSE: probably the fan$/m.test(right.case.reference) && right.case.reference.includes("- temp rose [hw.ctrl@01:05]"));
-check("toEvalCase: the reference round-trips through parseAnswer", J(X.parseAnswer(right.case.reference).evidence.map((e) => e.ref)) === J(["hw.ctrl@01:05"]));
+// ---- toEvalLabel (through the real eval reader; RSI R0: the case itself now comes from the agent's store) ------------------
+const rated = ex(7, { key: fk, kind: "feed", snapshot: { at: item.at, duty: "hardware", level: "alert", text: "controller hot 192.0.2.7" }, verdict: "act", cause: "probably the fan", evidence: [{ text: "temp rose", ref: "hw.ctrl@01:05", ok: true }], rating: "right", submission: "4711" });
+const right = X.toEvalLabel(rated) as any;
+const wrong = X.toEvalLabel({ ...rated, key: X.feedKey({ ...item, text: "w" }), conv: "explain-aaaaaaaaaa", rating: "wrong", rating_note: "it was the backup", submission: "4712" }) as any;
+check("toEvalLabel: the label id is the extracted case's id, t-<submission id>", right.id === "t-4711" && wrong.id === "t-4712");
 const lf = join(scratch, "labels.json");
-writeFileSync(lf, J([right.label, wrong.label]));
+writeFileSync(lf, J([right, wrong]));
 const labels = loadLabels(lf);
-check("toEvalCase: right gives an expected label the real reader accepts", labels.get(right.case.id)?.verdict === "expected" && labels.get(right.case.id)?.reviewed === true);
-check("toEvalCase: wrong gives a fault label carrying the owner's note", labels.get("explain-aaaaaaaaaa")?.verdict === "fault" && labels.get("explain-aaaaaaaaaa")?.note === "it was the backup");
-let ut = false; try { X.toEvalCase(ex(1)); } catch { ut = true; }
-check("toEvalCase refuses an unrated explanation", ut);
+check("toEvalLabel: right is the answer's own verdict, reviewed by the owner, and the real reader accepts it", labels.get("t-4711")?.verdict === "act" && labels.get("t-4711")?.reviewed === true && (labels.get("t-4711") as any)?.reviewed_by === "owner");
+check("toEvalLabel: wrong is a correction: verdict unclear, NOT reviewed (never counts), carrying the owner's note", labels.get("t-4712")?.verdict === "unclear" && labels.get("t-4712")?.reviewed === false && labels.get("t-4712")?.note === "it was the backup");
+check("toEvalLabel: a right answer with no readable verdict is unclear and unreviewed", (X.toEvalLabel({ ...rated, verdict: null } as any) as any)?.reviewed === false);
+check("toEvalLabel: an unrated answer, and one made before R0 recorded its run's submission id, give null", X.toEvalLabel(ex(1)) === null && X.toEvalLabel({ ...rated, submission: undefined } as any) === null);
+check("answerText still builds the fixed answer format that parseAnswer reads back", J(X.parseAnswer(X.answerText(rated)).evidence.map((e) => e.ref)) === J(["hw.ctrl@01:05"]));
 
 // =====================================================================================================================
 // ---- the engine (Task 4: src/explain-wire.ts), with a fake model, a fake broker and a fake feed -------------------------
@@ -799,8 +793,7 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 		q.length === 1 && e.rating === undefined && e.rating_note === undefined && (e as any).rated_at === undefined && e.lesson?.draft === "d4" && e.asks.length === 1 && e.pre === true
 		&& J((e as any).prior) === J([{ verdict: "watch", cause: "probably x", at: new Date(T0 - 30 * MIN).toISOString(), rating: "wrong", rating_note: "it was the backup" }]), J(e));
 	check("I1: the re-run's prompt has 'last time (this item)' with the owner's words", /LAST TIME \(this item/.test(w.calls[0].text) && /the owner said: it was the backup/.test(w.calls[0].text), w.calls[0].text.slice(-600));
-	let threw = false; try { X.toEvalCase(e as any); } catch { threw = true; }
-	check("I1: the re-run answer is not exported (its rating was the old answer's)", threw);
+	check("I1: the re-run answer is not exported (its rating was the old answer's)", X.toEvalLabel(e as any) === null);
 	// I2 (final fix wave): alert rows never carry `conv`, so "untriaged" is read from the ledger (a fingerprint triaged at or
 	// before the item) and from triage reports that name the fingerprint. Repeats ARE pre-explained, one per fingerprint a day.
 	const fpA = "1111111111111111", fpB = "2222222222222222", fpC = "3333333333333333";

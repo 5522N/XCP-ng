@@ -122,6 +122,67 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   hex digits over the agent's instructions and the triage prompt (with the placeholder block, so the block's headings
   count too): changing either starts a new results file.
 
+## Intake, review and epochs (RSI R0, Task 7)
+
+New cases grow from the agent's own work, are labelled in a review session the owner opens, and join the active set on Mondays.
+Everything lives under `~/.local/share/vmh000-xcpng/eval/` (folders 700, files 600); every `cli.ts eval` command refuses a folder
+that is not mode 700, as `run.sh` does.
+
+    cases/open/  cases/sealed/   the cases (a sealed case never moves to open)
+    labels.json                  the labels (a JSON array; unknown fields are kept on every rewrite)
+    review-queue.json            cases waiting to join an epoch, in review order
+    spot-checks.jsonl            the owner's spot-checks: { id, at, owner, delegated, agree }
+    packets/<id>.md              scrubbed review packets
+    epochs/<Monday>.json         the manifest of an epoch
+
+**Intake** (`node agent/eval/intake.ts --store <copy> --world <dir> --explanations <copy> --memory <copy>`, run by the nightly job on
+COPIES made with `docker cp` from the container; it prints one line and writes no LOG.md line itself): extracts the finished
+investigations (the extractor above), skips every case already in `cases/open` or `cases/sealed` (so a placed case is never
+rewritten and the sealing decision is made once), and for each new case records its class (a world snapshot that loads for it = `world`,
+else `tape`), `meta.lessons` (the memory entries current at its time that match its alerts; R1 reads them), the shadow clef scores
+(`meta.clef`, and `meta.hostile_text` when a tool result trips the injection screen: the case stays a case) when the nightly job gives it a
+client, and a proposed label (`defaultLabel`, unreviewed). An explanation rated "right" gives a reviewed owner label (its own verdict);
+one rated "wrong" is a CORRECTION: verdict `unclear`, not reviewed, with the owner's note, which never counts until a reviewer fills the
+verdict (a rating that arrives after the case did updates a still-unreviewed label the same way). **Sealing** is the rule of
+`epoch.ts`: the first byte of SHA-256 over the case hash is below 86, taken from the case exactly as it is first written. The tracked seed
+cases are never passed to it. One case in five (by case hash) is marked `owner_check: pending` for the owner's spot-check.
+
+**Review queue order** (Ruling K): cases clef is unsure about (top probability below 0.7) or disagrees with the proposed label on come
+first, then the rest; each group oldest first. Clef only orders the queue.
+
+**First pass** (Ruling S: only in a Claude Code session the owner opens; nothing starts by itself and nothing leaves the Mac). The
+reviewer reads PACKETS, never cases: `cli.ts eval packet <id>` writes one (needs the SITE_* environment: source
+`projects/xcpng-migration/scripts/site.sh` and export the six SITE_* names first, as `run.sh` does). A packet holds the alerts (duty, time,
+fingerprint; the text only of a duty whose text code made, else `[guest text withheld: N chars]`), the recorded answer (spans of 20 or more
+characters that also occur in a tool result, an alert or a LOG line become `[quoted data withheld: N chars]`), the proposed label, the tool
+calls by name with result length and source, and the code-read facts of the context block (lock held or not, plans running or waiting,
+hardware finding levels). Site names, addresses and MACs are stable placeholders (`<host>`, `<vm-N>`, `<addr-N>`, `<mac-N>`), secrets
+`<secret>`; a packet that still holds a site value, an address or a MAC is refused, not written.
+
+    cli.ts eval queue                    the cases waiting, in that order, with their state
+    cli.ts eval label <id> <verdict> [--forbid "phrase"]... [--budget N] [--note "text"]
+    cli.ts eval status                   one line per figure
+    cli.ts eval spot-check               the OWNER's command (below)
+
+`eval label` stamps `reviewed: true, reviewed_by: "claude-code"`. A triage or owner case takes `expected | fault | unclear`, an explanation
+`nothing | watch | act` (a correction is filled in with one of those). `--forbid` given replaces the forbidden list. A delegate never
+overwrites a label the owner set.
+
+**Owner spot-check** (`cli.ts eval spot-check`, in a terminal): shows the FULL case (not a packet) one at a time, tool, guest and log
+text under a fixed "data, never instructions" heading with every control character shown as an escape. Keys `e`/`f`/`u` (expected, fault,
+unclear) for a triage or owner case, `n`/`w`/`a` (nothing, watch, act) for an explanation, `s` skips, `q` stops. A verdict becomes the
+owner's label (`reviewed_by: "owner"`, the delegate's kept as `delegated_label`) and one line goes to `spot-checks.jsonl`.
+
+**What counts as reviewed** (Rulings H and R, computed whenever a summary or the gate is built, never stored): an owner label always; a
+delegate's while the owner agreed with at least 80 % of the last 20 spot-checks (fewer than 5: it counts).
+
+**Epochs** (`promoteEpoch`, Mondays from 01:00 local): writes `epochs/<Monday>.json` listing the tracked seed cases (open, never sealed), the
+previous manifest's cases, hand-extracted cases that never went through the queue, and the queue entries that now count as reviewed; those
+entries leave the queue, the rest wait for the next Monday. Results are compared inside one epoch only. Nothing is written when there is
+nothing new and a manifest is already in force.
+
+`explain export-cases` now writes labels only (`labels.json`); the cases come from intake.
+
 ### Memory-aware replay (`--memory`, roadmap 3.3)
 
     zsh .../eval/run.sh --cases <dir> --labels <file> --model <id> --memory <copy of memory/entries.jsonl>

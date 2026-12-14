@@ -51,6 +51,14 @@
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
 //                                          agent's store (a repeat stays quiet / a return is investigated again),
 //                                          never a change on the host
+//        node cli.ts eval status|queue|label|spot-check|packet   (RSI R0, Task 7; local files only, no agent and no Keychain; each refuses an
+//                                          eval folder that is not mode 700)
+//                                          status: one line per figure; queue: the cases waiting to join an epoch, uncertain ones first;
+//                                          label ID VERDICT [--forbid PHRASE]... [--budget N] [--note TEXT]: Claude Code's first-pass label
+//                                          (stamped reviewed_by claude-code; a triage or owner case takes expected|fault|unclear, an
+//                                          explanation nothing|watch|act; never over the owner's label); spot-check: the OWNER reviews
+//                                          the cases marked for them, one at a time, on the full case; packet ID: write the scrubbed
+//                                          review packet (needs the SITE_* environment)
 // Env:   AGENT_URL (default http://localhost:8470)
 //
 // Terminal safety (audit finding F03, 2026-12-01): much of what this tool prints was written by someone else:
@@ -78,8 +86,10 @@ import { MEMORY_APPROVE, MEMORY_ID_RE, memoryFacts, UNAVAILABLE as MEMORY_UNAVAI
 import { approvalFailureWords, auditFacts, BROKER_APPROVE, howText, INTACT_WORDS, memoryWhat, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
 // Roadmap 3.6: the key judge, the eval-case shape of a rated explanation, and the eval harness's own case writer (all pure of
 // side effects on import: explain.ts and eval/cases.ts only define functions).
-import { parseKey, toEvalCase, type Explanation } from "./src/explain.ts";
-import { saveCase, type Case, type Label } from "./eval/cases.ts";
+import { parseKey, toEvalLabel, type Explanation } from "./src/explain.ts";
+// RSI R0 Task 7: the eval review commands read and write local files only (never the agent, never the Keychain).
+import { evalDirCheck, findCase, labelCase, oneLineText, queueLines, readLabels, runSpotCheck, statusLines } from "./eval/review.ts";
+import { createInterface } from "node:readline";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -226,29 +236,29 @@ export function exportDirCheck(dir: string | undefined, base = EVAL_BASE): { ok:
 export function casesHeld(dir: string): number {
 	try { return readdirSync(join(dir, "cases")).filter((f) => f.endsWith(".json")).length; } catch { return 0; }
 }
-/** Write the rated explanations as a case set: one `<dir>/cases/<conversation>.json` per case through the eval harness's own
- *  saveCase (folders 700, files 600), and `<dir>/labels.json` (the harness's label file, a JSON array, mode 600) holding this
- *  export's labels. The labels file sits BESIDE the cases folder, never inside it: loadCases reads every *.json of a cases
- *  folder and would refuse labels.json as "not a valid case". Run it with `eval/run.sh --cases <dir>/cases --labels
- *  <dir>/labels.json`. Returns how many cases were written. `explanations` are kept answers (the caller fetched them); unrated ones are skipped. */
+/** Write the owner's ratings of explanations as eval LABELS (RSI R0, Ruling N): `<dir>/labels.json`, the harness's label file (a JSON
+ *  array, mode 600, folder 700). Since R0 an explanation's CASE is no longer built here: it is extracted from the agent's store
+ *  (`eval/extract.ts`, kind "explain", id `t-<submission id>`) and brought in by `eval/intake.ts`, which applies the same
+ *  `toEvalLabel` to the explanations file it is given. This export is what remains for a hand-made label set: "right" gives
+ *  the answer's own verdict as a reviewed owner label, "wrong" a correction (verdict `unclear`, not reviewed, never counts until a
+ *  reviewer fills it). Unrated answers and answers with no recorded submission id are skipped. `cases/` is no longer written:
+ *  a folder whose cases/ still holds earlier cases is refused unless `replace` (which removes only cases/*.json), as before.
+ *  Returns how many labels were written. `explanations` are kept answers (the caller fetched them). */
 export function exportCases(dir: string, explanations: Explanation[], opts: { replace?: boolean } = {}): { written: number; skipped: number } {
 	// I9 (final fix wave): a folder whose cases/ already holds cases is refused (the old cases would stay with no label, and the
 	// harness would read them as unlabelled); `replace` removes only cases/*.json first (nothing else in the folder).
 	const held = casesHeld(dir);
 	if (held && !opts.replace) throw new Error(`${dir}/cases already holds ${held} case file(s): export with --replace, or into a new folder`);
 	if (held) for (const f of readdirSync(join(dir, "cases"))) if (f.endsWith(".json")) rmSync(join(dir, "cases", f), { force: true });
-	const cases: Case[] = [], labels: Label[] = []; let skipped = 0;
+	const labels: object[] = []; let skipped = 0;
 	for (const e of explanations) {
-		if (e?.rating !== "right" && e?.rating !== "wrong") { skipped++; continue; }
-		try { const t = toEvalCase(e); cases.push(t.case as Case); labels.push(t.label as Label); } catch { skipped++; }
+		const l = e ? toEvalLabel(e) : null;
+		if (l) labels.push(l); else skipped++;
 	}
-	for (const c of cases) saveCase(join(dir, "cases"), c);
-	// The harness reads labels.json as a hand-edited array (eval/cases.ts loadLabels); there is no writer for it, so it is written
-	// here in the same shape. A fresh set each time: the folder is this export's own.
 	mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
 	const file = join(dir, "labels.json");
 	writeFileSync(file, `${JSON.stringify(labels, null, 2)}\n`, { mode: 0o600 }); chmodSync(file, 0o600);
-	return { written: cases.length, skipped };
+	return { written: labels.length, skipped };
 }
 
 /** `approvals`: one line per plan (the summary is the broker's text, which quotes agent-supplied arguments). */
@@ -752,6 +762,47 @@ const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr 
  *  the only characters that can leave the literal. Pure: the unit test checks the exact text. */
 export const openLocationScript = (href: string) => `open location "${href.replace(/[\\"]/g, (c) => `\\${c}`)}"\n`;
 
+/** `cli.ts eval ...` (RSI R0 Task 7): the review commands over the local eval folder. Returns the exit code; prints through `write`
+ *  and `fail` (one line each, control characters replaced). `lines` is where spot-check reads the owner's keys. Never touches the
+ *  agent, the network or the Keychain. */
+export async function evalCommand(args: string[], base: string = EVAL_BASE, lines: AsyncIterable<string> | Iterable<string> = [], write: (s: string) => void = out, fail: (s: string) => void = err, now: () => Date = () => new Date()): Promise<number> {
+	const usage = "usage: cli.ts eval status | queue | label ID VERDICT [--forbid PHRASE]... [--budget N] [--note TEXT] | spot-check | packet ID";
+	const sub = args.shift();
+	if (!["status", "queue", "label", "spot-check", "packet"].includes(sub ?? "")) { fail(usage); return 2; }
+	const chk = evalDirCheck(base);
+	if (!chk.ok) { fail(oneLineText(`cli.ts: ${chk.why}`)); return 1; }
+	try {
+		if (sub === "status" || sub === "queue") {
+			if (args.length) { fail(usage); return 2; }
+			for (const l of sub === "status" ? statusLines(base, now()) : queueLines(base)) write(l);
+		} else if (sub === "label") {
+			const id = args.shift(), verdict = args.shift(), forbid: string[] = [];
+			let budget: number | undefined, note: string | undefined;
+			while (args.length) {
+				const k = args.shift(), v = args.shift();
+				if (v === undefined) { fail(usage); return 2; }
+				if (k === "--forbid") forbid.push(v); else if (k === "--budget") budget = /^\d{1,3}$/.test(v) ? Number(v) : NaN; else if (k === "--note") note = v; else { fail(usage); return 2; }
+			}
+			if (!id || !verdict) { fail(usage); return 2; }
+			write(oneLine(labelCase(base, id, verdict, { forbid, budget, note })));
+		} else if (sub === "spot-check") {
+			if (args.length) { fail(usage); return 2; }
+			await runSpotCheck(base, lines, (s) => write(s), now);
+		} else {
+			const id = args.shift();
+			if (!id || args.length) { fail(usage); return 2; }
+			const found = findCase(base, id);
+			if (!found) { fail(oneLine(`cli.ts: no case ${id.slice(0, 60)} in cases/open or cases/sealed`)); return 1; }
+			// The packet module loads the agent stack, which needs the SITE_* environment: imported only here.
+			let mod: typeof import("./eval/packet.ts");
+			try { mod = await import("./eval/packet.ts"); } catch (e: any) { fail(oneLine(`cli.ts: packets need the SITE_* environment (source scripts/site.sh and export the SITE_* names first): ${String(e?.message ?? e).slice(0, 100)}`)); return 1; }
+			const label = readLabels(base).get(id) ?? (await import("./eval/cases.ts")).defaultLabel(found.case);
+			write(oneLine(`packet written: ${mod.writePacket(base, found.case, label, mod.siteFromEnv())}`));
+		}
+	} catch (e: any) { fail(oneLine(`cli.ts: ${String(e?.message ?? e).slice(0, 200)}`)); return 1; }
+	return 0;
+}
+
 async function main(args: string[]) {
 	const cmd = args.shift();
 	const opt = (name: string, d?: string) => { const i = args.indexOf(`--${name}`); if (i < 0) return d; const v = args[i + 1]; args.splice(i, 2); return v; };
@@ -786,7 +837,12 @@ async function main(args: string[]) {
 		const id = valid("submission id", args.shift(), SUBMISSION_RE, "digits"), wait = count("--wait", opt("wait", "0"));
 		show(await pollSubmission(undefined, Number(wait), id, (sid, w) => call("GET", `/api/submissions/${sid}?wait_s=${w}`, undefined, REQUEST_LIMIT_MS), err));
 	}
-	else if (cmd === "entries") {
+	else if (cmd === "eval") {
+		// RSI R0 Task 7: local files only. stdin is read by spot-check alone (the owner's keys, one line each).
+		const rl = args[0] === "spot-check" ? createInterface({ input: process.stdin }) : undefined;
+		process.exitCode = await evalCommand(args, EVAL_BASE, rl ?? [], out, err);
+		rl?.close();
+	} else if (cmd === "entries") {
 		const conv = convName(opt("conv", "ops")), after = count("--after", opt("after", "0")), limit = count("--limit", opt("limit", "50"));
 		const j = await call("GET", `/api/conversations/${conv}/entries?after=${after}&limit=${limit}`);
 		for (const line of formatEntries(j.entries)) out(line);
@@ -891,7 +947,7 @@ async function main(args: string[]) {
 			const got: Explanation[] = [];
 			for (const r of rows) { const st = await call("GET", `/api/explain/${encodeURIComponent(r.key)}`); if (st?.explanation) got.push(st.explanation as Explanation); }
 			const r = exportCases(chk.dir, got, { replace });
-			out(oneLine(`wrote ${r.written} case${r.written === 1 ? "" : "s"} (cases/) and labels.json to ${chk.dir}${r.skipped ? ` (${r.skipped} skipped: not rated or not readable)` : ""}`));
+			out(oneLine(`wrote ${r.written} label${r.written === 1 ? "" : "s"} (labels.json) to ${chk.dir}${r.skipped ? ` (${r.skipped} skipped: not rated, or answered before R0 recorded its run)` : ""}; the cases come from eval intake`));
 		} else {
 			const key = keyArg(args.shift());
 			if (args.length) { err("usage: cli.ts explain KEY | list [--since ISO] | rate KEY right|wrong [NOTE] | export-cases DIR [--replace]"); process.exit(2); }
@@ -943,7 +999,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | memory [list|show ID|drafts] | audit [verify] | conversations | archive NAME… | restore NAME… | explain KEY|list|rate|export-cases | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | memory [list|show ID|drafts] | audit [verify] | conversations | archive NAME… | restore NAME… | explain KEY|list|rate|export-cases | eval status|queue|label|spot-check|packet | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

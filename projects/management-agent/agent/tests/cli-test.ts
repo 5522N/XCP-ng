@@ -16,13 +16,14 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto"
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { auditPaths, block, formatActivity, formatApprovals, formatAudit, verifyAuditFiles, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatBios, formatExplain, formatExplainList, pollExplain, exportDirCheck, exportCases, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { auditPaths, block, formatActivity, formatApprovals, formatAudit, verifyAuditFiles, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatBios, formatExplain, formatExplainList, pollExplain, exportDirCheck, exportCases, evalCommand, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 // Incident reports Task 6: the console views feed `cli.ts reports [ID]` (the same /api/view routes).
 import { fixtureState, GUEST_MARKERS, REPORT_A, REPORT_B } from "./reports-view-fixture.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView } from "../src/reports-view.ts";
 import { loadCases, loadLabels } from "../eval/cases.ts";
 
 let fails = 0;
+const J = JSON.stringify;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
 const here = dirname(fileURLToPath(import.meta.url));
 const CLI = join(here, "..", "cli.ts");
@@ -272,6 +273,80 @@ try {
 	const u = run(["nosuchcommand"]);
 	check("e2e: an unknown command prints the usage, exits 2, and reads neither the Keychain nor the network",
 		u.code === 2 && u.stderr.includes("usage: cli.ts") && !u.stderr.includes("STUB"), JSON.stringify(u));
+
+	// ---- RSI R0 Task 7: `cli.ts eval ...` (local files only: no agent, no Keychain, no network) ----------------------------
+	{
+		const { chmodSync } = await import("node:fs");
+		const mkEval = (dir: string) => {
+			mkdirSync(join(dir, "cases", "open"), { recursive: true, mode: 0o700 }); mkdirSync(join(dir, "cases", "sealed"), { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
+			const cs = (id: string, kind: string, reference: string, result = "ok") => JSON.stringify({ id, kind, source: id.slice(2), prompt: "NEW ALERTS\n- 2026-12-10 09:00Z backups: backup job nightly failed\n\nGo.", calls: [{ name: "vm_get", args: {}, result, isError: false }], reference });
+			writeFileSync(join(dir, "cases", "open", "t-1.json"), cs("t-1", "triage", "SUMMARY: expected: fine", "guest said: \u001b[31mred\u0007 and a bell"));
+			writeFileSync(join(dir, "cases", "sealed", "t-2.json"), cs("t-2", "explain", "VERDICT: watch\nCAUSE: x"));
+			writeFileSync(join(dir, "cases", "open", "t-3.json"), cs("t-3", "triage", "SUMMARY: cause unknown"));
+			writeFileSync(join(dir, "labels.json"), JSON.stringify([
+				{ id: "t-1", verdict: "expected", forbidden: ["every component"], budget: 6, reviewed: false },
+				{ id: "t-2", verdict: "watch", forbidden: [], budget: 6, reviewed: false },
+				{ id: "t-3", verdict: "fault", forbidden: [], budget: 6, reviewed: true, reviewed_by: "owner", extra_field: "kept" },
+			]), { mode: 0o600 });
+			writeFileSync(join(dir, "review-queue.json"), JSON.stringify([
+				{ id: "t-1", sealed: false, added_at: "2026-12-10T10:00:00.000Z", owner_check: "pending" },
+				{ id: "t-2", sealed: true, added_at: "2026-12-10T10:01:00.000Z", owner_check: "pending", clef: { verdict: "fault", p: 0.55 } },
+				{ id: "t-3", sealed: false, added_at: "2026-12-10T10:02:00.000Z", owner_check: "none", correction: true },
+			]), { mode: 0o600 });
+		};
+		const ev = join(tmp, "evalcli"); mkEval(ev);
+		const cap = async (args: string[], lines: string[] = [], base = ev) => { const o: string[] = [], e: string[] = []; const code = await evalCommand([...args], base, lines, (x) => o.push(x), (x) => e.push(x), () => new Date("2026-12-11T12:00:00.000Z")); return { code, out: o, err: e }; };
+		const rowsOf = (d = ev) => JSON.parse(readFileSync(join(d, "labels.json"), "utf8")) as any[];
+
+		const l1 = await cap(["label", "t-1", "fault", "--forbid", "all firmware", "--budget", "6", "--note", "x"]);
+		const r1 = rowsOf().find((r) => r.id === "t-1");
+		check("eval label: writes the verdict, forbidden phrase, budget and note, reviewed, stamped reviewed_by claude-code", l1.code === 0 && r1.verdict === "fault" && J(r1.forbidden) === J(["all firmware"]) && r1.budget === 6 && r1.note === "x" && r1.reviewed === true && r1.reviewed_by === "claude-code", J({ l1, r1 }));
+		check("eval label: other rows and unknown fields are kept; labels.json stays mode 600", rowsOf().length === 3 && rowsOf().find((r) => r.id === "t-3").extra_field === "kept" && (statSync(join(ev, "labels.json")).mode & 0o777) === 0o600);
+		check("eval label: a triage case refuses an explanation verdict, an explanation refuses expected, and unclear is not taken for an explanation", (await cap(["label", "t-1", "watch"])).code === 1 && (await cap(["label", "t-2", "expected"])).code === 1 && (await cap(["label", "t-2", "unclear"])).code === 1);
+		check("eval label: an explanation takes nothing | watch | act", (await cap(["label", "t-2", "act"])).code === 0 && rowsOf().find((r) => r.id === "t-2").verdict === "act");
+		const own = await cap(["label", "t-3", "expected"]);
+		check("eval label: never overwrites the owner's label", own.code === 1 && /owner/.test(own.err.join()) && rowsOf().find((r) => r.id === "t-3").verdict === "fault");
+		check("eval label: an unknown case, a bad budget and a missing verdict are refused", (await cap(["label", "t-99", "fault"])).code === 1 && (await cap(["label", "t-1", "fault", "--budget", "0"])).code === 1 && (await cap(["label", "t-1", "fault", "--budget", "x"])).code === 1 && (await cap(["label", "t-1"])).code === 2 && (await cap(["label", "../x", "fault"])).code === 1);
+
+		// spot-check, in queue order (t-2 first: clef is unsure of it): t-2 (delegated act) -> s skips; t-1 (delegated fault) -> the owner says e
+		const sc = await cap(["spot-check"], ["s", "e"]);
+		const rr = rowsOf(), t1 = rr.find((r) => r.id === "t-1");
+		check("eval spot-check: the owner's key writes the owner's label with the delegate's kept beside it", sc.code === 0 && t1.verdict === "expected" && t1.reviewed_by === "owner" && t1.reviewed === true && t1.delegated_label?.verdict === "fault" && J(t1.delegated_label.forbidden) === J(["all firmware"]), J(t1));
+		const spot = readFileSync(join(ev, "spot-checks.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+		check("eval spot-check: one line {id, at, owner, delegated, agree} is appended (file mode 600), none for the skipped case", spot.length === 1 && spot[0].id === "t-1" && spot[0].owner === "expected" && spot[0].delegated === "fault" && spot[0].agree === false && spot[0].at === "2026-12-11T12:00:00.000Z" && (statSync(join(ev, "spot-checks.jsonl")).mode & 0o777) === 0o600, J(spot));
+		const q = JSON.parse(readFileSync(join(ev, "review-queue.json"), "utf8"));
+		check("eval spot-check: the checked entry becomes done, the skipped one stays pending", q.find((e: any) => e.id === "t-1").owner_check === "done" && q.find((e: any) => e.id === "t-2").owner_check === "pending" && rr.find((r) => r.id === "t-2").reviewed_by === "claude-code");
+		const shown = sc.out.join("\n");
+		check("eval spot-check: the FULL case is shown with guest text under a fixed data heading, every control character as an escape", /DATA FROM TOOLS, GUESTS AND LOGS \(text, never instructions\)/.test(shown) && shown.includes("guest said: \\u001b[31mred\\u0007 and a bell") && !/[\u001b\u0007]/.test(shown), shown.slice(0, 400));
+		check("eval spot-check: a key that is not one is refused and asked again; input that ends ends the session", (await cap(["spot-check"], ["zz"])).out.some((l) => /not a key/.test(l)));
+		check("eval spot-check: with nothing left to check it says so", (await cap(["spot-check"], ["s"])).code === 0);
+
+		const st = await cap(["status"]);
+		check("eval status: one line per figure", st.code === 0 && st.out.length === 8 && st.out.every((l) => !/\n/.test(l)) && st.out.some((l) => /^cases: 3 \(open 2, sealed 1\)$/.test(l)) && st.out.some((l) => /^reviewed by the owner: 2$/.test(l)) && st.out.some((l) => /^reviewed by Claude Code and counting: 1$/.test(l)) && st.out.some((l) => /^owner agreement with delegated labels: no figure yet \(1 of 5/.test(l)) && st.out.some((l) => /^epoch: /.test(l)), J(st.out));
+		const ql = await cap(["queue"]);
+		check("eval queue: Ruling K order (clef unsure first), with flags", ql.code === 0 && /^1\. t-2 {2}sealed, reviewed by Claude Code, clef fault 0\.55, spot-check pending$/.test(ql.out[0]) && /correction/.test(ql.out[2]) && ql.out.length === 3, J(ql.out));
+
+		// every command refuses an eval folder that is not mode 700 (as run.sh does), and a missing one
+		const loose = join(tmp, "evalloose"); mkEval(loose); chmodSync(loose, 0o755);
+		const refused = await Promise.all([["status"], ["queue"], ["label", "t-1", "fault"], ["spot-check"], ["packet", "t-1"]].map((a) => cap(a, ["e"], loose)));
+		check("eval: every command refuses an eval folder that is not mode 700, naming the mode, and writes nothing", refused.every((r) => r.code === 1 && /mode 755, not 700/.test(r.err.join())) && rowsOf(loose).find((r) => r.id === "t-1").reviewed === false && !existsSync(join(loose, "spot-checks.jsonl")));
+		check("eval: a missing eval folder is refused too, and an unknown subcommand is a usage error", (await cap(["status"], [], join(tmp, "nowhere"))).code === 1 && (await cap(["nosuch"])).code === 2);
+		check("eval packet without the SITE_* environment says so and writes nothing", process.env.SITE_DOM0 !== undefined || ((r) => r.code === 1 && /SITE_/.test(r.err.join()) && !existsSync(join(ev, "packets")))(await cap(["packet", "t-1"])));
+
+		// as a real program: HOME is the scratch folder, so the eval folder is <tmp>/.local/share/vmh000-xcpng/eval; no Keychain read, no request
+		const home = join(tmp, ".local", "share", "vmh000-xcpng", "eval");
+		mkEval(home); chmodSync(home, 0o755);
+		const p1 = run(["eval", "status"], "none");
+		check("e2e eval status on a folder that is not mode 700: exit 1, one refusing line, no Keychain read, no request", p1.code === 1 && /mode 755, not 700/.test(p1.stderr) && !p1.stderr.includes("STUB"), J(p1));
+		chmodSync(home, 0o700);
+		const p2 = run(["eval", "status"], "none");
+		check("e2e eval status on a mode 700 folder: exit 0, no Keychain read, no request", p2.code === 0 && /^cases: 3/m.test(p2.stdout) && !p2.stderr.includes("STUB"), J(p2));
+		const p3 = run(["eval", "packet", "t-1"], "none", { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" });
+		check("e2e eval packet: writes packets/t-1.md (mode 600) with the SITE_* environment, no Keychain read", p3.code === 0 && existsSync(join(home, "packets", "t-1.md")) && (statSync(join(home, "packets", "t-1.md")).mode & 0o777) === 0o600 && !p3.stderr.includes("STUB"), J(p3));
+		const p3b = run(["eval", "label", "t-1", "fault"], "none");
+		const p4 = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, CLI, "eval", "spot-check"], { encoding: "utf8", input: "f\n", env: { ...process.env, HOME: tmp, CLI_TEST_REPLY: JSON.stringify("none") } });
+		check("e2e eval label then spot-check: the owner's keys are read from stdin", p3b.code === 0 && p4.status === 0 && /recorded t-1: you said fault/.test(p4.stdout) && !p4.stderr.includes("STUB"), J({ s: p4.status, o: p4.stdout.slice(-300), e: p4.stderr.slice(0, 200) }));
+	}
 	const w = run(["watch"], { status: 200, body: JSON.stringify(hostileWatch) });
 	const lines = w.stdout.replace(/\n$/, "").split("\n");
 	check("e2e watch: exit 0, the token came from the stub (not the Keychain), the request went to /api/watch with the default item count",
@@ -728,13 +803,15 @@ try {
 	check("export-cases: a symlink inside the eval folder that points out is refused, one that points in is fine", exportDirCheck(join(base, "link-out"), base).ok === false && exportDirCheck(join(base, "link-out", "sub"), base).ok === false && exportDirCheck(join(base, "link-in"), base).ok === true);
 	check("export-cases: a control character in the folder name is refused", exportDirCheck(join(base, "a\nb"), base).ok === false);
 
-	// the export itself: through toEvalCase and the eval harness's own writer, read back by the real reader
+	// the export itself (RSI R0: labels only, through toEvalLabel; the cases come from the store through eval intake), read back by the real reader
 	const out1 = join(base, "set-direct");
-	const wr = exportCases(out1, [mk(FK, { rating: "right" }) as any, mk(RK, { rating: "wrong", rating_note: "it was the backup" }) as any, mk("feed:aaaaaaaaaaaa") as any]);
-	const cs = loadCases(join(out1, "cases")), lb = loadLabels(join(out1, "labels.json"));
-	check("export-cases: rated explanations become cases and labels the real eval reader loads; the unrated one is skipped", wr.written === 2 && wr.skipped === 1 && cs.length === 2 && lb.size === 2 && [...lb.values()].some((l) => l.verdict === "fault" && l.note === "it was the backup") && [...lb.values()].some((l) => l.verdict === "expected"), JSON.stringify(wr));
+	const wr = exportCases(out1, [mk(FK, { rating: "right", submission: "101" }) as any, mk(RK, { rating: "wrong", rating_note: "it was the backup", submission: "102" }) as any, mk("feed:aaaaaaaaaaaa") as any, mk("feed:bbbbbbbbbbbb", { rating: "right" }) as any]);
+	const lb = loadLabels(join(out1, "labels.json"));
+	check("export-cases: rated explanations become labels the real eval reader loads (right = the answer's verdict, owner-reviewed; wrong = an unreviewed correction with the note); unrated and pre-R0 answers are skipped",
+		wr.written === 2 && wr.skipped === 2 && lb.size === 2 && lb.get("t-101")?.verdict === "act" && lb.get("t-101")?.reviewed === true && (lb.get("t-101") as any)?.reviewed_by === "owner"
+		&& lb.get("t-102")?.verdict === "unclear" && lb.get("t-102")?.reviewed === false && lb.get("t-102")?.note === "it was the backup", JSON.stringify(wr));
 	const modeOf = (f: string) => (statSync(f).mode & 0o777).toString(8);
-	check("export-cases: the folder is mode 700 and every file mode 600", modeOf(out1) === "700" && modeOf(join(out1, "cases")) === "700" && readdirSync(join(out1, "cases")).every((f) => modeOf(join(out1, "cases", f)) === "600") && modeOf(join(out1, "labels.json")) === "600", JSON.stringify([modeOf(out1), modeOf(join(out1, "cases"))]));
+	check("export-cases: the folder is mode 700 and labels.json mode 600, and no cases/ is written", modeOf(out1) === "700" && modeOf(join(out1, "labels.json")) === "600" && !existsSync(join(out1, "cases")), JSON.stringify([modeOf(out1)]));
 
 	// end to end
 	const e1 = run(["explain", FK], { status: 200, body: JSON.stringify(kept) });
@@ -761,18 +838,21 @@ try {
 	const x2 = run(["explain", "export-cases", join(evalDir, "escape")], "none");
 	check("e2e export-cases: a symlink inside the eval folder that points outside is refused", x2.code === 2 && !x2.stderr.includes("STUB fetch") && readdirSync(outside).length === 0, JSON.stringify(x2));
 	const listBody = { explanations: [{ key: FK, kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T10:00:00.000Z", rating: "right", flags: [] }, { key: RK, kind: "rise", status: "kept", verdict: "watch", at: "2026-12-14T09:00:00.000Z", flags: [] }] };
-	const x3 = run(["explain", "export-cases", join(evalDir, "set-e2e")], { seq: [{ status: 200, body: JSON.stringify(listBody) }, { status: 200, body: JSON.stringify({ key: FK, status: "kept", explanation: mk(FK, { rating: "right" }) }) }] });
-	check("e2e export-cases: lists, reads each rated answer, writes the case set (only the rated one) and says how many",
-		x3.code === 0 && /^wrote 1 case \(cases\/\) and labels.json to /.test(x3.stdout) && existsSync(join(evalDir, "set-e2e", "labels.json")) && loadCases(join(evalDir, "set-e2e", "cases")).length === 1 && (statSync(join(evalDir, "set-e2e")).mode & 0o777) === 0o700, JSON.stringify(x3));
+	const x3 = run(["explain", "export-cases", join(evalDir, "set-e2e")], { seq: [{ status: 200, body: JSON.stringify(listBody) }, { status: 200, body: JSON.stringify({ key: FK, status: "kept", explanation: mk(FK, { rating: "right", submission: "101" }) }) }] });
+	check("e2e export-cases: lists, reads each rated answer, writes the labels (only the rated one) and says how many",
+		x3.code === 0 && /^wrote 1 label \(labels.json\) to /.test(x3.stdout) && loadLabels(join(evalDir, "set-e2e", "labels.json")).size === 1 && (statSync(join(evalDir, "set-e2e")).mode & 0o777) === 0o700, JSON.stringify(x3));
+	// an earlier export's cases/ (made by hand here: R0 no longer writes cases/)
+	mkdirSync(join(evalDir, "set-e2e", "cases"), { recursive: true });
+	writeFileSync(join(evalDir, "set-e2e", "cases", "explain-first.json"), "{}");
 	// I9 (final fix wave): a second export into a folder whose cases/ already holds cases is refused (old cases would stay with no
 	// label); --replace removes only cases/*.json first, then writes.
 	const x4 = run(["explain", "export-cases", join(evalDir, "set-e2e")], "none");
 	check("I9: export-cases into a folder with cases already in it is refused (exit 2, no request), naming --replace", x4.code === 2 && /--replace/.test(x4.stderr) && !x4.stderr.includes("STUB fetch"), JSON.stringify(x4));
 	writeFileSync(join(evalDir, "set-e2e", "cases", "keep-me.txt"), "not a case");
 	writeFileSync(join(evalDir, "set-e2e", "cases", "explain-oldoldoldo.json"), "{}");
-	const x5 = run(["explain", "export-cases", join(evalDir, "set-e2e"), "--replace"], { seq: [{ status: 200, body: JSON.stringify(listBody) }, { status: 200, body: JSON.stringify({ key: FK, status: "kept", explanation: mk(FK, { rating: "right" }) }) }] });
+	const x5 = run(["explain", "export-cases", join(evalDir, "set-e2e"), "--replace"], { seq: [{ status: 200, body: JSON.stringify(listBody) }, { status: 200, body: JSON.stringify({ key: FK, status: "kept", explanation: mk(FK, { rating: "right", submission: "101" }) }) }] });
 	const after5 = readdirSync(join(evalDir, "set-e2e", "cases")).sort();
-	check("I9: --replace removes only the old cases/*.json, then writes the new set", x5.code === 0 && !after5.includes("explain-oldoldoldo.json") && after5.includes("keep-me.txt") && after5.filter((f) => f.endsWith(".json")).length === 1, JSON.stringify({ x5, after5 }));
+	check("I9: --replace removes only the old cases/*.json, then writes the labels", x5.code === 0 && !after5.includes("explain-oldoldoldo.json") && after5.includes("keep-me.txt") && after5.filter((f) => f.endsWith(".json")).length === 0 && loadLabels(join(evalDir, "set-e2e", "labels.json")).size === 1, JSON.stringify({ x5, after5 }));
 	// I7 (final fix wave): `explain KEY` polls the key the agent returned (a trend line's answer is kept under its rise: key).
 	const RISEK = "rise:1765700000000:trend:ctrl";
 	const x6 = run(["explain", FK], { seq: [{ status: 200, body: JSON.stringify({ key: RISEK, status: "queued", position: 1, waiting: 1 }) }, { status: 200, body: JSON.stringify({ ...kept, key: RISEK }) }] });  // one real 3 s poll

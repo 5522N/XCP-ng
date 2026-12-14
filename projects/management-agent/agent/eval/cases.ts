@@ -32,7 +32,9 @@ export type Case = {
 	calls: RecordedCall[];
 	reference: string;
 	world?: string;
-	meta?: { conversation?: string; /** the clef review-queue score (RSI R0 section 8), copied onto result lines; never read by the scorer */ clef?: unknown };
+	meta?: { conversation?: string; /** the clef review-queue score (RSI R0 section 8), copied onto result lines; never read by the scorer */ clef?: unknown;
+		/** RSI R0 intake (Task 7): the ids of the memory entries current at the case's time that match its alerts (R1 reads them) */ lessons?: string[];
+		/** RSI R0 intake: a tool result of the case tripped clef's injection screen; the case stays valuable and is marked, nothing more */ hostile_text?: true };
 };
 /** The case kinds checkCase accepts. */
 export const CASE_KINDS: readonly Case["kind"][] = ["triage", "owner", "explain"];
@@ -49,6 +51,12 @@ export type Label = {
 	budget: number;
 	reviewed: boolean;
 	note?: string;
+	/** RSI R0 review (Task 7, Rulings H and R): who set `reviewed`. Absent or "owner" is the owner (the hand-edited labels of
+	 *  before R0 are the owner's); "claude-code" is a delegate whose label counts only while the owner agrees with it (review.ts).
+	 *  Deliberately NOT part of labelHash, so the label's hash does not move when agreement crosses the line. */
+	reviewed_by?: "claude-code" | "owner";
+	/** The delegate's label kept beside the owner's after a spot-check (the agreement count reads it); not part of labelHash. */
+	delegated_label?: { verdict: Label["verdict"]; forbidden: string[]; budget: number; note?: string };
 };
 
 /** Tool result text is cut to this many characters when a case is extracted. */
@@ -83,6 +91,12 @@ function checkCase(v: any, file: string): Case {
 		&& v.calls.every((k: any) => k && typeof k.name === "string" && typeof k.result === "string" && typeof k.isError === "boolean");
 	if (!ok) throw new Error(`${file}: not a valid case`);
 	return v as Case;
+}
+
+/** One case file (RSI R0 review tooling: look a case up by id). A missing file is null; a malformed one is an error naming the file. */
+export function loadCase(file: string): Case | null {
+	if (!fs.existsSync(file)) return null;
+	return checkCase(JSON.parse(fs.readFileSync(file, "utf8")), path.basename(file));
 }
 
 /** Every `*.json` case in `dir`, sorted by file name. A missing folder gives no cases. */
