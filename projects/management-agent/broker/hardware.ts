@@ -691,6 +691,9 @@ export function createHardware(d: HardwareDeps) {
 			const ctrl = pick("hw.ctrl.slot"), inlet = pick("hw.inlet");
 			// Roadmap 3.6: a fast rise is kept as a marker so a chart can show it after the finding is gone. One marker per
 			// episode: written only when the key is NEW in the hysteresis state (absent -> present); clearing writes none.
+			// Known limit (Task 2 minor, kept): the hysteresis lives in memory, so a broker restart in the middle of a rise
+			// writes a SECOND marker for the same episode at the first tick after the start. Both are real rise keys; the
+			// agent's feed-line match takes the nearest marker in its window (Ruling L, I6), so the feed line still maps to one.
 			const had = new Set(Object.keys(trendState));
 			const out = trendFindings({ ctrl, inlet }, t, trendState);
 			for (const f of out) {

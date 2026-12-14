@@ -564,6 +564,23 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 				check("metrics route unusual=1 (C1): a slow drift of 0.12 C a day is not flagged in the 30 d view (but is judged)",
 					Array.isArray(d30.unusual?.runs) && d30.unusual.runs.length === 0 && j(d30.unusual.scored) === j(["hw.inlet"]), j({ n: d30.unusual?.runs?.length, first: d30.unusual?.runs?.[0], s: d30.unusual?.scored }));
 			} finally { store5.close(); rmSync(dir5, { recursive: true, force: true }); }
+			// C1: a run that straddles local midnight (22:00-02:00) is ONE run: seen from a view covering both days, and from a view
+			// that covers only the second day (its look-back carries the true start across the edge), with the same since and until.
+			const dir6 = mkdtempSync(join(tmpdir(), "vmh000-explain-midnight-"));
+			const store6 = openMetrics(join(dir6, "r.db"), { now: () => clock });
+			try {
+				const mid = localDayStart(hEnd), start6 = hEnd - 60 * D;
+				const rows6: { series: string; at: number; value: number }[] = [];
+				for (let h = start6; h < hEnd; h += H) rows6.push({ series: "hw.inlet", at: h + 60e3, value: h >= mid - 2 * H && h < mid + 2 * H ? 55 : 40 + [-2, 0, 2][Math.floor((h - start6) / D) % 3] });
+				store6.add(rows6); store6.rollup();
+				const v6 = (a: number) => metricsView(new URLSearchParams(`series=hw.inlet&from=${encodeURIComponent(new Date(a).toISOString())}&to=${encodeURIComponent(new Date(T).toISOString())}&unusual=1`),
+					{ metrics: store6, off: false, vmNames: async () => new Map(), now: () => clock });
+				const both: any = await v6(mid - 6 * H), second: any = await v6(mid + 1 * H);
+				const pick = (u: any) => (u?.unusual?.runs ?? []).filter((r: any) => r.since === mid - 2 * H);
+				check("metrics route unusual=1 (C1): a run across local midnight is one run with its true since, from a two-day view and from a view of the second day only",
+					pick(both).length === 1 && j(pick(both)) === j(pick(second)) && pick(both)[0].until === mid + 2 * H && pick(both)[0].hours === 4 && (both.unusual.runs.length === 1),
+					j({ both: both.unusual?.runs, second: second.unusual?.runs }));
+			} finally { store6.close(); rmSync(dir6, { recursive: true, force: true }); }
 			const offU: any = await mv(`series=hw.inlet&${win}&unusual=1`, { off: true });
 			check("metrics route unusual=1: metrics off still answers {off:true}", j(offU) === '{"off":true}', j(offU));
 		} finally { store2.close(); rmSync(dir2, { recursive: true, force: true }); }
