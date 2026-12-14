@@ -58,6 +58,7 @@ import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson, scrubShapes } from "./scrub.ts";
 import { createUi, runsAfterApproval, startApprovedHarnessPlans, startHarnessPlan } from "./ui.ts";
 import { speedView } from "./speed.ts";
+import { pruneWorld, startWorldRecord, WORLD_DIR, worldFailureCount } from "./world.ts";
 import { createConversationClassifier, createScheduler, runBackground, setSharedScheduler } from "./scheduler.ts";
 import { createDigests, digestLine, digestMode, ollamaDigestModel } from "./digest-wire.ts";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
@@ -231,7 +232,7 @@ registry.install(Skills);
 const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
 registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S, ownerOf: ownerOfConversation }));
 // Phase 4b: standing duties (read-only checks on a schedule, reported to the watch feed; duties.ts).
-const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, ollamaToken: LLM_TOKEN, scheduler, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1", logWinAlerts: env("LOGSWEEP_WIN_ALERTS", "0") === "1",
+const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, ollamaToken: LLM_TOKEN, scheduler, worldFailures: () => worldFailureCount(), modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1", logWinAlerts: env("LOGSWEEP_WIN_ALERTS", "0") === "1",
 	// Phase 9: inventory findings as alerts only when the owner set AGENT_INVENTORY_ALERTS=1 in model.conf (observe mode by default).
 	inventoryAlerts: env("INVENTORY_ALERTS", "0") === "1", log: (m: string) => log(m), dbFile: DB,
 	...(SHADOW_JUDGE_MODEL ? { shadowJudge: { model: SHADOW_JUDGE_MODEL, record: recordShadow, keepLoaded: SHADOW_KEEP } } : {}),
@@ -651,7 +652,15 @@ const mcp = createMcp({
 // and the broker, and runs ONE explanation at a time in the item's own conversation "explain-<10 hex>" (owner "explain": no
 // change tool, no sandbox_exec, no memory_draft, no inventory refresh). The answer is checked by code and kept in
 // /data/explanations.json. Owner clicks take the scheduler's explain class, pre-explaining (Task 5) the background class.
+/** RSI R0 (world.ts): start recording the world for a conversation (an incident-* investigation or an explain-* run) beside its
+ *  context read; the caller calls `.attach(submission id)` after the submit. Reads go through the agent's own broker token with
+ *  a short limit; the speed figures are the scheduler's own (no broker call). Never throws, never awaited by a run. */
+const worldFor = (conversation: string) => startWorldRecord(conversation, {
+	get: (verb) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, verb),
+	speed: () => speedView(scheduler, Date.now()), dir: WORLD_DIR, log,
+});
 explainEngine = createExplainEngine({
+	world: worldFor,
 	feed: async () => ((((await harness.snapshot(Feed as any, context)) as any)?.items ?? []) as any[]),
 	ledger: async () => ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} },
 	brokerGet: (p) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, p),
@@ -672,7 +681,7 @@ explainEngine = createExplainEngine({
 			return { ok: false as const, reason: `${String(st?.status ?? "ended")}${st?.reason ? `: ${st.reason}` : ""}` };
 		})();
 		// pi-durable's public Conversation.abort(), bounded as triage's give-up is.
-		return { done, abort: async () => { await withTimeLimit(conv.abort(context), 60_000, "abort"); } };
+		return { done, id: String(sub.id), abort: async () => { await withTimeLimit(conv.abort(context), 60_000, "abort"); } };
 	},
 	abortConversation: async (name) => {
 		const conv: any = await conversationByName(name, false);
@@ -914,6 +923,8 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	// section reads "unavailable" (R7) rather than triage being skipped. scrubShapes as every read tool's output is.
 	// timeoutMs (M7): a hung broker read becomes "unavailable" after 15 s instead of holding the tick for 4 minutes.
 	let ctx: string;
+	// RSI R0: the world record starts beside the context read and is never awaited; attached to the submission below.
+	const world = worldFor(name);
 	// Roadmap 3.3: the context also gets each item's ledger fingerprint and scope (the CONFIRMED MEMORY section's match).
 	const ctxAlerts = batch.map((i) => ({ at: String(i.at), duty: String(i.duty), text: String(i.text), ...(typeof i.fp === "string" ? { fp: i.fp } : {}), ...(typeof i.scope === "string" ? { scope: i.scope } : {}) }));
 	// Task 5: the alerts of this investigation, for memory_draft's grounding (bounded: the oldest names go first).
@@ -935,6 +946,7 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	// Before the first model call, or its calls are classed "owner" until the classifier's names cache refreshes.
 	classOfCall.register(name, Number(conv.id));
 	const sub = await conv.submit({ type: "input", content: prompt } as any, context);
+	world.attach(String(sub.id));
 	// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
 	// same alerts are taken again at the next tick instead of being marked seen and lost.
 	const now = new Date().toISOString();
@@ -1442,6 +1454,11 @@ if (DIGEST === "on") setTimeout(() => { const go = () => { digests.tick().catch(
 
 // The archive sweep: first 2 minutes after start (the store is settled by then), then hourly.
 setTimeout(() => { archiveSweep(); setInterval(archiveSweep, 60 * 60_000); }, 2 * 60_000);
+// RSI R0: world snapshots older than 180 days, or beyond 2 GiB (oldest first), are pruned hourly (world.ts pruneWorld).
+setTimeout(() => {
+	const prune = () => { pruneWorld(WORLD_DIR).then((n) => { if (n) log(`world: pruned ${n} old snapshot(s)`); }, (e: any) => log(`world: prune failed: ${String(e?.message ?? e).slice(0, 120)}`)); };
+	prune(); setInterval(prune, 60 * 60_000);
+}, 3 * 60_000);
 
 // The idle compactor (compactor.ts; Wave 1 speed task 2). Candidates: "ops" and the named conversations that are the
 // owner's (isIdleCompactName: never watch, triage or incident-*) and not archived, with their last use and newest summary

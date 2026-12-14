@@ -772,6 +772,11 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("self reports the speed line from stats", /owner p50 10 s, p90 10 s; triage p50 40 s; uncached p50 8\.0k; queue 3/.test(r1.summary), r1.summary);
 	const r2 = await run([], { down: [] });
 	check("self says 'no calls' rather than 0 s for an empty window", /owner no calls; triage no calls; uncached p50 no calls; queue 3/.test(r2.summary) && !/ 0 s/.test(r2.summary), r2.summary);
+	// RSI R0 (Task 3): world-snapshot failures show in the status line only when non-zero
+	const wf = (n: number | (() => number)) => DUTIES.self.check(deepFreeze({ down: [] }), sdeps(undefined, { worldFailures: typeof n === "function" ? n : () => n }));
+	const w0 = await wf(0), w3 = await wf(3), wnone = await DUTIES.self.check(deepFreeze({ down: [] }), sdeps(undefined)), wboom = await wf(() => { throw new Error("x"); });
+	check("self: snapshot_failures is shown only when non-zero", /, snapshot_failures 3$/.test(w3.summary) && !/snapshot_failures/.test(w0.summary) && !/snapshot_failures/.test(wnone.summary), JSON.stringify([w0.summary, w3.summary]));
+	check("self: snapshot failures never make it not ok, and a throwing counter is ignored", w3.ok === true && w3.events.length === 0 && wboom.ok === true && !/snapshot_failures/.test(wboom.summary), JSON.stringify([w3, wboom.summary]));
 	const r3 = await run(undefined, { down: [] });
 	check("self omits the speed line without a scheduler, and does not fail", !/owner|queue/.test(r3.summary) && Array.isArray(r3.state.down), r3.summary);
 

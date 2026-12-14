@@ -77,7 +77,9 @@ const TEXT_CUT = 600, FIELD_CUT = 200, ANSWER_CUT = 4000, ASK_MAX = 1000, NOTE_M
 export type FeedItem = { at: string; duty: string; level: string; text: string; fp?: string; scope?: string; conv?: string; repeat?: boolean };
 /** How a run ended: the answer's text, or why there is none (one line). */
 export type RunOutcome = { ok: true; text: string } | { ok: false; reason: string };
-export type Submitted = { done: Promise<RunOutcome>; abort(): Promise<void> };
+/** `id`: the submission id the run has (main.ts: pi-durable's), used as the world snapshot's name and kept on the answer
+ *  (Explanation.submission); a test double may leave it out, then nothing is recorded or kept. */
+export type Submitted = { done: Promise<RunOutcome>; abort(): Promise<void>; id?: string };
 export type ExplainDeps = {
 	/** The Watch feed's items (oldest first, as the document holds them). */ feed(): Promise<FeedItem[]> | FeedItem[];
 	/** The ids of the memory entries that are CURRENT now (a cited id missing from it was superseded or retracted); undefined
@@ -91,6 +93,10 @@ export type ExplainDeps = {
 	submit(conv: string, text: string): Promise<Submitted>;
 	/** Best effort: stop whatever a conversation is running (a run cut off by a restart). Optional. */ abortConversation?(conv: string): Promise<void>;
 	/** The triage CONTEXT block for these alerts (triage-context.ts triageContext; never throws: "unavailable" sections). */ triageContext(alerts: ContextAlert[]): Promise<string>;
+	/** RSI R0 (spec section 1): start recording the world (the raw broker bodies the read tools would answer) for this run's
+	 *  conversation, concurrently with the context read; `attach(id)` is called once the run is submitted. It must never throw
+	 *  and the run never waits for it (world.ts startWorldRecord). Absent: nothing is recorded. */
+	world?(conversation: string): { attach(submission: string): void };
 	/** The store file (/data/explanations.json in the agent's volume). */ store: string;
 	now(): number;
 	/** The model id recorded with each answer. */ model?: string;
@@ -168,7 +174,7 @@ export { explainInstructions };
 
 // ---- the engine ------------------------------------------------------------------------------------------------------
 
-type Job = { key: string; by: "owner" | "pre"; resolved: Resolved; conv: string; started?: number; gaveUp?: boolean; abort?: () => Promise<void> };
+type Job = { key: string; by: "owner" | "pre"; resolved: Resolved; conv: string; started?: number; gaveUp?: boolean; submission?: string; abort?: () => Promise<void> };
 
 export function createExplainEngine(deps: ExplainDeps) {
 	const log = deps.log ?? (() => undefined);
@@ -481,12 +487,22 @@ export function createExplainEngine(deps: ExplainDeps) {
 		save();
 		let outcome: RunOutcome;
 		let given: Given;
+		// RSI R0: the world record starts now, beside the context read in buildPrompt, and is never awaited (a capture that never
+		// ends costs the run nothing). A throw from the hook is swallowed: recording must not fail an explanation.
+		let worldRec: { attach(submission: string): void } | undefined;
+		try { worldRec = deps.world?.(job.conv); } catch { worldRec = undefined; }
 		try {
 			const built = await buildPrompt(job.resolved);
 			given = built.given;
 			if (job.gaveUp) return;
 			const sub = await deps.submit(job.conv, built.prompt);
 			job.abort = () => sub.abort();
+			if (typeof sub.id === "string" && sub.id) {
+				// Remember which submission this run is, on the stored record (so a failed run keeps it too) and for the kept answer.
+				job.submission = sub.id;
+				if (store[job.key]) { store[job.key] = { ...store[job.key], submission: sub.id }; save(); }
+				try { worldRec?.attach(sub.id); } catch { /* recording never fails the run */ }
+			}
 			outcome = await sub.done;
 		} catch (e: any) {
 			outcome = { ok: false, reason: `could not start: ${oneLine(e?.message ?? e, 160)}` };
@@ -509,7 +525,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 		const keep: Record_ = { key: job.key, kind: job.resolved.kind, snapshot: job.resolved.snapshot, at: iso(deps.now()), verdict: answer.verdict,
 			cause: oneLine(answer.cause, 1000), evidence: answer.evidence.slice(0, 20).map((e) => ({ text: oneLine(e.text, 400), ref: e.ref === null ? null : oneLine(e.ref, 80), ok: e.ok })),
 			memory_cited: memoryCited, flags: [...flags, ...(late ? ["late"] : []), ...(job.by === "pre" ? ["pre"] : [])], conv: job.conv, model: deps.model ?? "", prompt_version: PROMPT_VERSION,
-			asks: old?.asks ?? [], by: job.by,
+			asks: old?.asks ?? [], by: job.by, ...(job.submission ? { submission: job.submission } : {}),
 			// I1 (final fix wave): a re-run (the owner's "explain again", or the pre tick) moves the answer it replaces into prior[]
 			// with the owner's rating and note of THAT answer (newest first, at most 3); the new answer starts unrated, so an
 			// export never labels an answer the owner did not judge. The lesson link and the follow-ups stay with the item.

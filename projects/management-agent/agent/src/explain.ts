@@ -161,6 +161,9 @@ export type Explanation = {
 	asks: { at: string; text: string; answer: string }[];
 	stale?: string;
 	lesson?: Record<string, unknown>;
+	/** RSI R0: the submission id of the run that made this answer (the name of its world snapshot, /data/world/<id>.json.gz); absent
+	 *  on answers made before R0 and when the run's submission had no id. */
+	submission?: string;
 };
 export type Store = Record<string, Explanation>;
 /** One replaced answer of the same item (Explanation.prior). */

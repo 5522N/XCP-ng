@@ -68,6 +68,7 @@ type Event = { level: FeedItem["level"]; text: string; scope?: string; subject?:
 	clears?: { subject?: string; scope?: string; text?: string } };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any; pending?: boolean };
 type Deps = { /** Wave 1.6: the agent's scheduler; the self duty reads its speed from it (absent in older tests: no speed line) */ scheduler?: Scheduler;
+	/** RSI R0: how many world snapshots failed in the last 24 h (world.ts worldFailureCount); the self duty shows it only when non-zero. */ worldFailures?: () => number;
 	broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
 	/** F23 (2026-12-02): the bearer token the LLM proxy in front of the agent's Ollama requires (Compose secret llm_token);
 	 *  undefined when none is mounted (then no Authorization header is sent). */ ollamaToken?: string;
@@ -687,7 +688,10 @@ export const DUTIES: Record<string, Duty> = {
 			if (size !== undefined && size > 2 * 2 ** 30) down.push("store over 2 GiB");
 			// Wave 1.6: the agent's speed (speed.ts). Omitted without a scheduler; the owner-p90 alert is an ordinary alert of this duty.
 			const sp = speedStep(d.scheduler, prev, (d.now ?? Date.now)());
-			return { ok: !down.length && !sp.alerting, summary: `broker ${down.includes("broker") ? "DOWN" : "ok"}, LLM ${down.includes("LLM") ? "DOWN" : down.includes(`model ${d.modelId}`) ? `up, but ${d.modelId} is MISSING` : `ok (${d.modelId})`}, store ${mb} MiB${sp.line ? `, ${sp.line}` : ""}`,
+			// RSI R0: world-snapshot failures of the last 24 h, in the status line only when there are some (never an alert: the record is best effort).
+			let snapFails = 0;
+			try { snapFails = d.worldFailures?.() ?? 0; } catch { snapFails = 0; }
+			return { ok: !down.length && !sp.alerting, summary: `broker ${down.includes("broker") ? "DOWN" : "ok"}, LLM ${down.includes("LLM") ? "DOWN" : down.includes(`model ${d.modelId}`) ? `up, but ${d.modelId} is MISSING` : `ok (${d.modelId})`}, store ${mb} MiB${sp.line ? `, ${sp.line}` : ""}${snapFails ? `, snapshot_failures ${snapFails}` : ""}`,
 				state: { down, ...sp.state }, events: [...diff(prev?.down, down, (n) => `agent: ${n} is down or unreachable`, (n) => `agent: ${n} is back`, "subject"), ...(sp.event ? [sp.event] : [])] };
 		},
 	},

@@ -840,6 +840,76 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	check("fix1: a failed pre run is logged as not retried until the owner asks", logs.some((m) => /did not finish/.test(m) && /does not retry/.test(m)), J(logs));
 }
 
+// --- RSI R0 (Task 3): the world record at the start of an explanation run
+{
+	const mk = (o: { world?: any; id?: string | null; neverCapture?: boolean }) => {
+		const attached: string[] = [];
+		const started: string[] = [];
+		const calls: any[] = [];
+		const storeFile = join(mkdtempSync(join(scratch, "wr-")), "e.json");
+		const eng = W.createExplainEngine({
+			feed: async () => [alertItem], ledger: async () => ({ byId: {} }) as any, brokerGet: async () => { throw new Error("x"); },
+			...(o.world === false ? {} : { world: o.world ?? ((c: string) => { started.push(c); return { attach: (id: string) => { attached.push(id); } }; }) }),
+			submit: async (conv: string) => {
+				let resolve!: (r: any) => void;
+				const done = new Promise<any>((r) => { resolve = r; });
+				calls.push({ conv, resolve });
+				return { done, abort: async () => {}, ...(o.id === null ? {} : { id: o.id ?? "4242" }) };
+			},
+			triageContext: async () => "CONTEXT", store: storeFile, now: () => T0 + 20 * MIN, log: () => {} });
+		return { eng, attached, started, calls, storeFile };
+	};
+	const key = X.feedKey(alertItem);
+	{
+		const r = mk({});
+		await r.eng.request(key, "owner"); await flush();
+		check("R0 world: the record starts for the run's own conversation, before the model is called", r.started.join() === X.convName(key) && r.calls.length === 1, J(r.started));
+		check("R0 world: attach is called with the submission id once submitted", r.attached.join() === "4242", J(r.attached));
+		check("R0 world: the stored working record carries the submission", X.loadStore(r.storeFile)[key]?.submission === "4242");
+		r.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+		const kept = r.eng.get(key);
+		check("R0 world: the kept answer carries `submission`", kept.status === "kept" && kept.explanation?.submission === "4242", J(kept).slice(0, 300));
+	}
+	{
+		const r = mk({ id: null });
+		await r.eng.request(key, "owner"); await flush();
+		r.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+		check("R0 world: a submission without an id records nothing and the run still ends kept", r.attached.length === 0 && r.eng.get(key).status === "kept" && !("submission" in (r.eng.get(key).explanation ?? {})));
+	}
+	{
+		// a capture that NEVER resolves: the world hook returns at once, the run is not held by it
+		const r = mk({ world: () => ({ attach: () => {} }) });
+		await r.eng.request(key, "owner"); await flush();
+		r.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+		check("R0 world: the run finishes whatever the record does (the hook is never awaited)", r.eng.get(key).status === "kept");
+	}
+	{
+		// hooks that throw (at start, at attach) never fail the run
+		const r = mk({ world: () => { throw new Error("world boom"); } });
+		await r.eng.request(key, "owner"); await flush();
+		r.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+		check("R0 world: a world hook that throws does not fail the run", r.calls.length === 1 && r.eng.get(key).status === "kept" && r.eng.get(key).explanation?.submission === "4242");
+		const r2 = mk({ world: () => ({ attach: () => { throw new Error("attach boom"); } }) });
+		await r2.eng.request(key, "owner"); await flush();
+		r2.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+		check("R0 world: an attach that throws does not fail the run", r2.eng.get(key).status === "kept");
+	}
+	{
+		// the real recorder with a capture that never resolves and a broker that never answers: the engine run still completes
+		const WR = await import("../src/world.ts");
+		const r = mk({ world: (c: string) => WR.startWorldRecord(c, { get: () => new Promise(() => {}), dir: join(scratch, "never"), capture: () => new Promise(() => {}), log: () => {} }) });
+		await r.eng.request(key, "owner"); await flush();
+		r.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+		check("R0 world: with a capture that never resolves the explanation is still kept", r.eng.get(key).status === "kept" && WR.worldFailureCount() === 0);
+	}
+	{
+		const r = mk({ world: false });
+		await r.eng.request(key, "owner"); await flush();
+		r.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+		check("R0 world: with no world hook nothing changes", r.eng.get(key).status === "kept");
+	}
+}
+
 rmSync(scratch, { recursive: true, force: true });
 console.log(`\n${total - fails}/${total} checks passed`);
 process.exit(fails ? 1 : 0);
