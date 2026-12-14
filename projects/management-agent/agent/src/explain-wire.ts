@@ -265,6 +265,9 @@ export function createExplainEngine(deps: ExplainDeps) {
 		refreshing ??= doRefresh().catch(() => undefined).finally(() => { refreshing = undefined; });
 		return refreshing;
 	}
+	/** I3: whether the PRE tick re-runs a kept answer: for a superseded memory entry or a fixed alert only, never for growth (a
+	 *  grown stretch only offers the owner "explain again"). */
+	function preStale(r: Record_): boolean { return !!staleOf(r); }
 	/** Why a KEPT answer may be out of date, or undefined. A cited memory entry that is no longer current counts as superseded
 	 *  or retracted; an alert counts as fixed only when the ledger's `fixed` was set AFTER the answer. */
 	function staleOf(r: Record_): string | undefined {
@@ -737,11 +740,27 @@ export function createExplainEngine(deps: ExplainDeps) {
 			if (room <= 0) return [];
 			await refresh();
 			const since = now - PRE_RECENT_MS;
-			const cands: { key: string; t: number }[] = [];
+			const cands: { key: string; t: number; fp?: string }[] = [];
 			try {
-				for (const i of await feedItems()) {
+				// I2 (final fix wave): alert rows never carry `conv` (only the triage report rows do), so whether triage covered an
+				// item is read from the ledger (its fingerprint's entry was triaged at least once, first at or before the item: the
+				// item started that triage or is a repeat it covered) and from the triage reports (a report row naming the
+				// fingerprint). Repeats are candidates too; preFps below allows one pre run per fingerprint per local day.
+				const items = await feedItems();
+				let led: any;
+				try { led = await deps.ledger(); } catch { led = undefined; }
+				const reported = new Set<string>();
+				for (const i of items) if (i?.duty === "triage" && typeof i.text === "string") for (const m of i.text.matchAll(/\b[0-9a-f]{16}\b/g)) reported.add(m[0]);
+				const triaged = (fp: unknown, t: number): boolean => {
+					if (typeof fp !== "string") return false;
+					if (reported.has(fp)) return true;
+					const e = led?.byId && Object.hasOwn(led.byId, fp) ? led.byId[fp] : undefined;
+					const first = typeof e?.first_seen === "string" ? Date.parse(e.first_seen) : NaN;
+					return !!e && Number(e.triaged) > 0 && Number.isFinite(first) && first <= t;
+				};
+				for (const i of items) {
 					const t = typeof i?.at === "string" ? Date.parse(i.at) : NaN;
-					if (i && Number.isFinite(t) && t >= since && t <= now && i.level === "alert" && i.duty !== "triage" && !i.conv && i.repeat !== true) cands.push({ key: feedKey(i), t });
+					if (i && Number.isFinite(t) && t >= since && t <= now && i.level === "alert" && i.duty !== "triage" && !triaged(i.fp, t)) cands.push({ key: feedKey(i), t, ...(typeof i.fp === "string" ? { fp: i.fp } : {}) });
 				}
 			} catch { /* no feed: the metrics below may still give candidates */ }
 			try {
@@ -757,12 +776,18 @@ export function createExplainEngine(deps: ExplainDeps) {
 						if (trend) cands.push({ key: `rise:${m.at}:${trend}`, t: m.at });
 					}
 			} catch { /* the detector is down: feed items still go */ }
-			const todo = new Map<string, { t: number; again: boolean }>();
+			// I2: one pre run per fingerprint per local day, counted from the store (so a restart does not reset it); within this
+			// tick the NEWEST item of a fingerprint is the one kept.
+			const preFps = new Set(Object.values(store).filter((r) => r?.by === "pre" && typeof r.snapshot?.fp === "string" && dayOf(Date.parse(r.pre_at ?? r.at)) === day).map((r) => String(r.snapshot.fp)));
+			const todo = new Map<string, { t: number; again: boolean; fp?: string }>();
 			for (const c of cands) {
+				if (c.fp && preFps.has(c.fp)) continue;
 				const rec = store[c.key];
-				if (rec) { if (rec.status || !hasAnswer(rec) || !staleOf(rec)) continue; todo.set(c.key, { t: c.t, again: true }); }
-				else todo.set(c.key, { t: c.t, again: false });
+				if (rec) { if (rec.status || !hasAnswer(rec) || !preStale(rec)) continue; todo.set(c.key, { t: c.t, again: true, fp: c.fp }); }
+				else todo.set(c.key, { t: c.t, again: false, fp: c.fp });
 			}
+			const newestOfFp = new Map<string, string>();
+			for (const [k, v] of [...todo.entries()].sort((a, b) => a[1].t - b[1].t)) if (v.fp) { const was = newestOfFp.get(v.fp); if (was) todo.delete(was); newestOfFp.set(v.fp, k); }
 			const picked = [...todo.entries()].sort((a, b) => a[1].t - b[1].t).slice(-room);
 			const queued: string[] = [];
 			for (const [key, v] of picked) {

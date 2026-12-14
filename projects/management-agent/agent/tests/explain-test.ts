@@ -599,10 +599,11 @@ const alertAt = (n: number, o: any = {}) => ({ at: new Date(Date.UTC(2026, 11, 1
 const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (let i = 0; i < 60; i++) { await flush(); const c = w.calls.find((x) => !(x as any).done); if (!c) break; (c as any).done = true; c.resolve({ ok: true, text }); } await flush(); };
 // pre: picks untriaged alerts only, in the background class, behind a click, marked "explained before you asked"
 {
-	const covered = alertAt(1, { conv: "incident-abc-1" });
+	// I2: a covered item is one whose fingerprint the ledger shows triaged at or before it (alert rows never carry conv).
+	const covered = alertAt(1, { fp: "abcdef0123456789" });
 	const w = world({ feed: [alertAt(0), covered, alertAt(2, { duty: "triage" }), alertAt(3, { level: "info" }), alertAt(4)] });
 	const got = await w.engine.preExplainTick(T0 + 30 * MIN);
-	check("pre: only alert items with no triage report and not duty triage are queued", J(got) === J([X.feedKey(alertAt(0)), X.feedKey(alertAt(4))]), J(got));
+	check("pre: only alert items no triage covered and not duty triage are queued", J(got) === J([X.feedKey(alertAt(0)), X.feedKey(alertAt(4))]), J(got));
 	await flush();
 	check("pre: the first runs in the background class", w.calls.length === 1 && w.calls[0].cls === "background" && w.engine.classOf(w.calls[0].conv) === "background", J(w.calls.map((c) => c.cls)));
 	const click = await w.engine.request(X.feedKey(alertAt(4)), "owner");
@@ -684,7 +685,7 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	const wg2 = world({ seed: seedU, runs: [u(7200000 + 2 * H - 1)] }); await wg2.engine.refresh();
 	check("stale: a stretch grown by less than 2 h is not stale", wg2.engine.get(ku).explanation?.stale === undefined);
 	// a stale answer is pre-explained again; a fresh one is not
-	const wp = world({ feed: [alertAt(0, { fp: "abcdef0123456789" })], seed: { [kf]: a({ at: new Date(T0 - 30 * MIN).toISOString() }) }, memoryCurrent: new Set() });
+	const wp = world({ feed: [alertAt(0, { fp: "abcdef0123456789" })], seed: { [kf]: a({ at: new Date(T0 - 30 * MIN).toISOString() }) }, memoryCurrent: new Set(), ledger: { byId: {} } });
 	const again = await wp.engine.preExplainTick(T0 + 30 * MIN);
 	check("pre: a stale kept answer is explained again, unasked", J(again) === J([kf]), J(again));
 }
@@ -762,7 +763,7 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	const kf = X.feedKey(alertAt(0, { fp: "abcdef0123456789" }));
 	const seed = { [kf]: { ...ex(1), key: kf, kind: "feed", snapshot: { fp: "abcdef0123456789", text: "x" }, at: new Date(T0 - 30 * MIN).toISOString(), verdict: "watch", cause: "probably x", memory_cited: ["m3"],
 		rating: "wrong", rating_note: "it was the backup", lesson: { at: "2026-12-10T08:00:00.000Z", draft: "d4" }, asks: [{ at: "2026-12-10T08:10:00.000Z", text: "q", answer: "a" }] } };
-	const w = world({ feed: [alertAt(0, { fp: "abcdef0123456789" })], seed, memoryCurrent: new Set() });
+	const w = world({ feed: [alertAt(0, { fp: "abcdef0123456789" })], seed, memoryCurrent: new Set(), ledger: { byId: {} } });
 	const q = await w.engine.preExplainTick(T0 + 30 * MIN); await flush();
 	w.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
 	const e = w.engine.get(kf).explanation!;
@@ -774,8 +775,26 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	check("I1: the re-run's prompt has 'last time (this item)' with the owner's words", /LAST TIME \(this item/.test(w.calls[0].text) && /the owner said: it was the backup/.test(w.calls[0].text), w.calls[0].text.slice(-600));
 	let threw = false; try { X.toEvalCase(e as any); } catch { threw = true; }
 	check("I1: the re-run answer is not exported (its rating was the old answer's)", threw);
-	const wr = world({ feed: [alertAt(0, { repeat: true }), alertAt(1)] });
-	check("fix1: a feed item marked repeat is not pre-explained", J(await wr.engine.preExplainTick(T0 + 30 * MIN)) === J([X.feedKey(alertAt(1))]));
+	// I2 (final fix wave): alert rows never carry `conv`, so "untriaged" is read from the ledger (a fingerprint triaged at or
+	// before the item) and from triage reports that name the fingerprint. Repeats ARE pre-explained, one per fingerprint a day.
+	const fpA = "1111111111111111", fpB = "2222222222222222", fpC = "3333333333333333";
+	const ledgerI2 = { byId: { [fpA]: { id: fpA, duty: "health", scope: "lab-a", pattern: "p", first_seen: new Date(T0 - H).toISOString(), last_seen: new Date(T0).toISOString(), count: 4, hours: {}, base_rate: 1, state: "open", triaged: 1 },
+		[fpC]: { id: fpC, duty: "health", scope: "lab-a", pattern: "p", first_seen: new Date(T0 + 3 * MIN).toISOString(), last_seen: new Date(T0 + 3 * MIN).toISOString(), count: 1, hours: {}, base_rate: 1, state: "open", triaged: 1 } } };
+	const report = { at: new Date(T0 + 8 * MIN).toISOString(), duty: "triage", level: "info", text: `SUMMARY: looked at it\nfingerprint ${fpB}`, conv: "incident-x-1" };
+	const fi = [alertAt(0, { fp: fpA }), alertAt(1, { fp: fpB }), alertAt(2, { fp: fpC }), alertAt(4, { fp: "4444444444444444", repeat: true }), alertAt(5, { fp: "4444444444444444", repeat: true }), report];
+	const wr = world({ feed: fi, ledger: ledgerI2 });
+	const got2 = await wr.engine.preExplainTick(T0 + 30 * MIN);
+	check("I2: a fingerprint the ledger shows triaged at or before the item, or one a triage report names, is not pre-explained; one triaged only after it is",
+		got2.includes(X.feedKey(alertAt(2, { fp: fpC }))) && !got2.includes(X.feedKey(alertAt(0, { fp: fpA }))) && !got2.includes(X.feedKey(alertAt(1, { fp: fpB }))), J(got2));
+	check("I2: repeats are pre-explained, at most one per fingerprint (the newest) in a tick",
+		got2.includes(X.feedKey(alertAt(5, { fp: "4444444444444444", repeat: true }))) && !got2.includes(X.feedKey(alertAt(4, { fp: "4444444444444444", repeat: true }))) && got2.length === 2, J(got2));
+	const dirI2 = mkdtempSync(join(scratch, "i2-"));
+	const wr2 = world({ feed: [alertAt(4, { fp: "4444444444444444", repeat: true })], ledger: { byId: {} }, storeFile: join(dirI2, "e.json") });
+	await wr2.engine.preExplainTick(T0 + 30 * MIN);
+	const wr3 = world({ feed: [alertAt(4, { fp: "4444444444444444", repeat: true }), alertAt(40, { fp: "4444444444444444", repeat: true })], ledger: { byId: {} }, storeFile: join(dirI2, "e.json") });
+	check("I2: a second item of the same fingerprint the same local day is not pre-explained (also after a restart)", (await wr3.engine.preExplainTick(T0 + 50 * MIN)).length === 0);
+	const wr4 = world({ feed: [alertAt(24 * 60 + 5, { fp: "4444444444444444", repeat: true })], ledger: { byId: {} }, storeFile: join(dirI2, "e.json") });
+	check("I2: the next local day it may be pre-explained again", (await wr4.engine.preExplainTick(T0 + 24 * H + 30 * MIN)).length === 1);
 	const logs: string[] = [];
 	const wl = W.createExplainEngine({ feed: async () => [alertAt(0)], ledger: async () => ({ byId: {} }) as any, brokerGet: async () => { throw new Error("x"); },
 		submit: async () => ({ done: Promise.resolve({ ok: false as const, reason: "model unreachable" }), abort: async () => {} }), triageContext: async () => "",
