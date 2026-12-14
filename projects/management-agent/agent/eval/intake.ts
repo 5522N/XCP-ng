@@ -199,7 +199,11 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 			const id = `t-${sub}`, l = labels.get(id), r = toEvalLabel(e);
 			if (!l || !r || r.id !== id || added.some((a) => a.id === id)) continue;
 			if (!fs.existsSync(path.join(o.evalDir, "cases", "open", `${id}.json`)) && !fs.existsSync(path.join(o.evalDir, "cases", "sealed", `${id}.json`))) continue;
-			const q = queueNow.find((x) => x.id === id);
+			// The case may have left the queue (promoted): a correction must reach a reviewer, so a missing entry is made.
+			const sealedHere = fs.existsSync(path.join(o.evalDir, "cases", "sealed", `${id}.json`));
+			const existing = queueNow.find((x) => x.id === id);
+			const ensureQ = (): QueueEntry => existing ?? (queueNow.push({ id, sealed: sealedHere, added_at: at, owner_check: "none" }), queueNow[queueNow.length - 1]);
+			const q = existing;
 			// (a label that already carries `delegated_label` was overridden once: a reviewer who then fills a correction is not overridden again)
 			if (l.reviewed_by === "claude-code" && l.reviewed && !l.delegated_label) {
 				const kept = { verdict: l.verdict, forbidden: l.forbidden, budget: l.budget, ...(l.note ? { note: l.note } : {}) };
@@ -210,10 +214,11 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 					// "Wrong" names no verdict: the label becomes the correction (unclear, not reviewed), and the delegate's verdict stands as disagreed with.
 					upsertLabel(o.evalDir, { ...l, verdict: "unclear", reviewed: false, reviewed_by: undefined, delegated_label: kept, ...(r.note ? { note: r.note } : {}) });
 					appendSpotCheck(o.evalDir, { id, at, owner: "unclear", delegated: l.verdict, agree: false });
-					if (q) q.correction = true;
+					ensureQ().correction = true;
 					res.corrections++;
 				} else continue;
-				if (q) q.owner_check = "done";
+				const qe = queueNow.find((x) => x.id === id);
+				if (qe) qe.owner_check = "done";
 				res.rated++;
 				continue;
 			}
@@ -221,7 +226,8 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 			if (e.rating === "right" && r.reviewed) { upsertLabel(o.evalDir, { ...l, verdict: r.verdict, reviewed: true, reviewed_by: "owner" }); res.rated++; }
 			else if (e.rating === "wrong") {
 				if (r.note && r.note !== l.note) upsertLabel(o.evalDir, { ...l, note: r.note });
-				if (q && !q.correction) { q.correction = true; q.owner_check = "none"; res.corrections++; res.rated++; }
+				const qq = q ?? ensureQ();
+				if (!qq.correction) { qq.correction = true; qq.owner_check = "none"; res.corrections++; res.rated++; }
 			}
 		}
 
@@ -284,7 +290,7 @@ export function promoteEpoch(evalDir: string, now: Date, seed: { dir: string; la
 		try { names = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort(); } catch { /* none */ }
 		for (const n of names) {
 			const id = n.slice(0, -5);
-			if (inQueue.has(id) && !promotedIds.has(id)) continue; // queued and not yet reviewed: waits for a later Monday
+			if (inQueue.has(id) && !promotedIds.has(id) && !inPrev.has(id)) continue; // queued and not yet reviewed: waits for a later Monday (a case already in force stays, even if a correction re-opened it)
 			const c = loadCase(path.join(dir, n));
 			if (c) addCase(c, sealed, labels.get(id)); // reviewed, or in the previous manifest, or never queued (hand-extracted)
 		}

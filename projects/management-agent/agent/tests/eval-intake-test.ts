@@ -294,6 +294,32 @@ function fakeClef(over: Partial<ClefClient> = {}, log: string[] = []): ClefClien
 	check("I2: a later Monday with nothing new changes nothing (null)", promoteEpoch(d2, MON3, { dir: seed2, labels: path.join(seed2, "none.json") }) === null);
 }
 
+// ---- fix round 2: a "wrong" rating on a case that was already promoted ----------------------------------------------------------
+{
+	const noMem = path.join(tmp, "nomem.jsonl"), d = path.join(tmp, "r2-3"), exf = path.join(tmp, "r2-3.json");
+	exFile(exf, []);
+	await intake({ evalDir: d, storeCopy: storeFile, worldDir: world, explanations: exf, memoryCopy: noMem, now: NOW });
+	const rows = JSON.parse(fs.readFileSync(path.join(d, "labels.json"), "utf8"));
+	for (const r of rows) if (r.id === "t-200") Object.assign(r, { reviewed: true, reviewed_by: "claude-code" });
+	fs.writeFileSync(path.join(d, "labels.json"), J(rows));
+	const q0 = readQueue(d); q0.find((e) => e.id === "t-200")!.owner_check = "none"; fs.writeFileSync(path.join(d, "review-queue.json"), J(q0));
+	const seed = path.join(tmp, "seed3"); fs.mkdirSync(seed);
+	promoteEpoch(d, new Date("2026-12-14T02:00:00.000Z"), { dir: seed, labels: path.join(seed, "none.json") });
+	check("setup: the delegated case was promoted and left the queue", readEpoch(d, "2026-12-14")!.cases.some((c) => c.id === "t-200") && !readQueue(d).some((e) => e.id === "t-200"));
+	exFile(exf, [{ sub: "200", rating: "wrong", note: "no" }]);
+	const r = await intake({ evalDir: d, storeCopy: storeFile, worldDir: world, explanations: exf, memoryCopy: noMem, now: new Date("2026-12-15T10:00:00.000Z") });
+	const qe = readQueue(d).find((e) => e.id === "t-200");
+	check("a 'wrong' rating on a promoted case makes a queue entry flagged correction (sealed flag from its folder), so a reviewer is asked to fill it in",
+		r.corrections === 1 && !!qe && qe.correction === true && qe.sealed === fs.existsSync(path.join(d, "cases", "sealed", "t-200.json")) && loadLabels(path.join(d, "labels.json")).get("t-200")!.reviewed === false, J({ r, qe }));
+	const { queueLines } = await import("../eval/review.ts");
+	check("`eval queue` lists it as a correction awaiting a first review", queueLines(d).some((l) => /t-200/.test(l) && /correction/.test(l) && /awaiting first review/.test(l)), J(queueLines(d)));
+	const r2 = await intake({ evalDir: d, storeCopy: storeFile, worldDir: world, explanations: exf, memoryCopy: noMem, now: new Date("2026-12-15T11:00:00.000Z") });
+	check("a rerun adds nothing and counts no second correction", r2.corrections === 0 && readQueue(d).filter((e) => e.id === "t-200").length === 1);
+	promoteEpoch(d, new Date("2026-12-21T02:00:00.000Z"), { dir: seed, labels: path.join(seed, "none.json") });
+	const ep = readEpoch(d, "2026-12-21");
+	check("a later Monday keeps the re-opened case in force (it is in the previous manifest) and the correction stays queued", (ep === null ? readEpoch(d, "2026-12-14")! : ep).cases.some((c) => c.id === "t-200") && readQueue(d).some((e) => e.id === "t-200" && e.correction));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

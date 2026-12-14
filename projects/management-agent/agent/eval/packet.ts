@@ -27,33 +27,42 @@ import { fingerprint } from "../src/ledger.ts";
 import { ITEM_HEADING } from "../src/explain-wire.ts";
 
 /** The site's own values, from site.conf (via the SITE_* environment, or a fixture). All optional; none is ever printed. */
-export type SiteValues = { hostName?: string; addresses?: string[]; names?: string[]; domains?: string[] };
+export type SiteValues = {
+	hostName?: string; addresses?: string[]; domains?: string[];
+	/** guest VM names (<vm-N>) */ names?: string[];
+	/** user names (<user-N>) */ users?: string[];
+	/** other site words: pins, uuids and any key not classed above (<site-N>) */ others?: string[];
+	/** network prefixes written as text, two or three octets (<net-N>), as the pre-commit hook recognises them */ prefixes?: string[];
+};
 
 /** Every site value in `env` (the SITE_* keys of site.conf, loaded by scripts/site.sh), sorted by what it is. Generic on purpose:
  *  a key added to site.conf.example later is covered without a change here (tests/eval-packet-test.ts builds an environment from
  *  that file's own key list and fails when a value is not picked up). A value that is an IPv4 address is an address; one that is a MAC
- *  is a MAC (found by pattern); a bare prefix (digits and dots, such as a network's first octets) is skipped (any address built on
- *  it is found by pattern anyway); SITE_DOMAIN(S) values are domains; every other word (host name, the guest names of the
- *  space-separated SITE_GUESTS and the single guest keys, the owner's user name, pins, uuids) is a name. Values are split at spaces,
+ *  is a MAC (found by pattern); a prefix of two or three octets is a prefix; SITE_DOMAIN(S) values are domains, SITE_*USER* values users,
+ *  SITE_*GUEST* and SITE_VM_NAMES values guest names, every other word (pins, uuids) an "other" site word; each kind has its own placeholder. Values are split at spaces,
  *  commas and semicolons. SITE_VM_NAMES and SITE_DOMAINS (extra names a caller adds) are read the same way. */
 export function siteFromEnv(env: Record<string, string | undefined> = process.env): SiteValues {
-	const out = { hostName: env.SITE_HOST_NAME || undefined, addresses: new Set<string>(), names: new Set<string>(), domains: new Set<string>() };
+	const out = { hostName: env.SITE_HOST_NAME || undefined, addresses: new Set<string>(), names: new Set<string>(), users: new Set<string>(), others: new Set<string>(), domains: new Set<string>(), prefixes: new Set<string>() };
 	for (const [k, v] of Object.entries(env)) {
 		if (!/^SITE_[A-Z0-9_]+$/.test(k) || typeof v !== "string") continue;
 		for (const w of v.split(/[\s,;]+/).map((x) => x.replace(/^["']|["']$/g, "")).filter(Boolean)) {
 			if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(w)) out.addresses.add(w);
-			else if (/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(w) || /^[\d.]+$/.test(w) || w.length < 2) continue;
+			// A prefix written as text (two or three octets): the pre-commit hook treats it as a site value, so a packet must too.
+			else if (/^\d{1,3}(\.\d{1,3}){1,2}$/.test(w)) out.prefixes.add(w);
+			else if (/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(w) || /^[\d.]+$/.test(w) || w.length < 2 || k === "SITE_HOST_NAME") continue;
 			else if (k === "SITE_DOMAIN" || k === "SITE_DOMAINS") out.domains.add(w);
-			else out.names.add(w);
+			else if (/USER/.test(k)) out.users.add(w);
+			else if (/GUEST|VM_NAMES/.test(k)) out.names.add(w);
+			else out.others.add(w);
 		}
 	}
-	return { hostName: out.hostName, addresses: [...out.addresses], names: [...out.names].filter((n) => n !== out.hostName), domains: [...out.domains] };
+	return { hostName: out.hostName, addresses: [...out.addresses], names: [...out.names], users: [...out.users], others: [...out.others], domains: [...out.domains], prefixes: [...out.prefixes] };
 }
 
 /** Refuse (throw) a site environment too thin to scrub with: no host name, no address, or no name or domain at all. A packet built
  *  from an environment that merely lacks the keys would pass names through (assertClean can only check the values it was given). */
 export function requireSite(site: SiteValues): void {
-	if (!site.hostName || !(site.addresses ?? []).length || !((site.names ?? []).length || (site.domains ?? []).length))
+	if (!site.hostName || !(site.addresses ?? []).length || !((site.names ?? []).length || (site.domains ?? []).length || (site.users ?? []).length))
 		throw new Error("the site environment is missing or incomplete (need SITE_HOST_NAME, an address and the guest, user and domain names from site.conf): source scripts/site.sh and export every SITE_* variable");
 }
 
@@ -86,8 +95,10 @@ export class Scrubber {
 	readonly site: SiteValues;
 	constructor(site: SiteValues, caseNames: string[]) {
 		this.site = site;
-		const vm = [...new Set([...(site.names ?? []), ...caseNames].map((n) => n.trim()).filter(Boolean))].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1));
-		vm.forEach((n, i) => this.nameMap.set(n.toLowerCase(), `<vm-${i + 1}>`));
+		const uniq = (xs: string[]) => [...new Set(xs.map((n) => n.trim()).filter(Boolean))].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1));
+		uniq([...(site.names ?? []), ...caseNames]).forEach((n, i) => this.nameMap.set(n.toLowerCase(), `<vm-${i + 1}>`));
+		uniq(site.users ?? []).forEach((n, i) => this.nameMap.set(n.toLowerCase(), `<user-${i + 1}>`));
+		uniq(site.others ?? []).forEach((n, i) => this.nameMap.set(n.toLowerCase(), `<site-${i + 1}>`));
 		if (site.hostName) this.nameMap.set(site.hostName.toLowerCase(), "<host>");
 		[...new Set((site.domains ?? []).map((d) => d.trim()).filter(Boolean))].sort().forEach((d, i) => this.nameMap.set(d.toLowerCase(), `<domain-${i + 1}>`));
 		this.names = [...this.nameMap];
@@ -95,7 +106,11 @@ export class Scrubber {
 		const alts = this.names.map(([v]) => v).sort((a, b) => b.length - a.length).map(esc);
 		this.re = alts.length ? new RegExp(`(?<![A-Za-z0-9_-])(?:${alts.join("|")})(?![A-Za-z0-9_-])`, "gi") : null;
 		[...new Set((site.addresses ?? []).map((a) => a.trim()).filter(Boolean))].sort().forEach((a) => this.addrOf(a));
+		// Prefixes as text: octets joined by a dot, an escaped dot or "[.]" (the hook reads those forms too); not inside a longer number.
+		this.prefixes = [...new Set((site.prefixes ?? []).map((p) => p.trim()).filter((p) => /^\d{1,3}(\.\d{1,3}){1,2}$/.test(p)))].sort()
+			.map((p, i) => ({ re: new RegExp(`(?<![\\d.])${p.split(".").join("(?:\\.|\\\\+\\.|\\[\\.\\])")}(?!\\d)`, "g"), placeholder: `<net-${i + 1}>` }));
 	}
+	private prefixes: { re: RegExp; placeholder: string }[] = [];
 	private addrOf(a: string): string { let p = this.addr.get(a); if (!p) { p = `<addr-${this.addr.size + 1}>`; this.addr.set(a, p); } return p; }
 	private macOf(m: string): string { const k = m.toLowerCase(); let p = this.macs.get(k); if (!p) { p = `<mac-${this.macs.size + 1}>`; this.macs.set(k, p); } return p; }
 	/** One text, scrubbed. Order matters: names and domains first (they may contain digits), then addresses, MACs, secrets. */
@@ -104,15 +119,19 @@ export class Scrubber {
 		if (this.re) t = t.replace(this.re, (m) => this.nameMap.get(m.toLowerCase()) ?? "<vm>");
 		// MACs before IPv6: a MAC is six pairs of hex digits and would otherwise be taken for a short IPv6 address.
 		t = t.replace(IPV4, (m) => this.addrOf(m)).replace(MAC, (m) => this.macOf(m)).replace(IPV6, "<addr6>");
+		for (const p of this.prefixes) t = t.replace(p.re, p.placeholder); // after the full addresses, so those keep their own placeholder
 		t = t.replace(SECRET_KV, (_m, k) => `${k}=<secret>`).replace(SECRET_LONG, "<secret>");
 		return t;
 	}
 	/** Throws when anything that must not leave is still in `packet`. */
 	assertClean(packet: string): void {
-		for (const [v] of this.names) if (new RegExp(`(?<![A-Za-z0-9_-])${esc(v)}(?![A-Za-z0-9_-])`, "i").test(packet)) throw new Error("packet still holds a site value");
-		for (const a of this.addr.keys()) if (packet.includes(a)) throw new Error("packet still holds a site address");
-		if (IPV4_ANY.test(packet)) throw new Error("packet still holds an IPv4 address");
-		if (MAC_ANY.test(packet)) throw new Error("packet still holds a MAC address");
+		// Messages never echo the value. A value that equals one of the packet's own fixed words is refused, not mangled.
+		for (const [v, ph] of this.names) if (new RegExp(`(?<![A-Za-z0-9_-])${esc(v)}(?![A-Za-z0-9_-])`, "i").test(packet))
+			throw new Error(`packet refused: a site ${/^<(\w+)/.exec(ph)?.[1] ?? "name"} value is still in the text (a site word equal to one of the packet's own fixed words cannot be scrubbed without changing it)`);
+		for (const a of this.addr.keys()) if (packet.includes(a)) throw new Error("packet refused: a site address is still in the text");
+		for (const p of this.prefixes) { p.re.lastIndex = 0; if (p.re.test(packet)) throw new Error("packet refused: a site network prefix is still in the text"); }
+		if (IPV4_ANY.test(packet)) throw new Error("packet refused: an IPv4 address is still in the text");
+		if (MAC_ANY.test(packet)) throw new Error("packet refused: a MAC address is still in the text");
 	}
 }
 
@@ -164,7 +183,7 @@ export function contextFacts(context: string | null): string[] {
 	const lock = lines("OPERATION LOCK");
 	out.push(`operation lock: ${!lock || /^unavailable/.test(lock[0] ?? "") ? "unavailable" : /^not held/.test(lock[0] ?? "") ? "not held" : /^held/.test(lock[0] ?? "") ? "held" : "unavailable"}`);
 	const plans = lines("PLANS");
-	out.push(!plans || /^unavailable/.test(plans[0] ?? "") ? "plans: unavailable" : `plans: ${plans.filter((l) => l.startsWith("running: ")).length} running, ${plans.filter((l) => l.startsWith("waiting for approval: ")).length} waiting for the owner`);
+	out.push(!plans || /^unavailable/.test(plans[0] ?? "") ? "plans: unavailable" : `plans: ${plans.filter((l) => l.startsWith("running: ")).length} running, ${plans.filter((l) => l.startsWith("waiting for approval: ")).length} waiting for approval`);
 	const hw = lines("HARDWARE FINDINGS");
 	if (!hw || /^unavailable/.test(hw[0] ?? "")) out.push("hardware findings: unavailable");
 	else {
@@ -212,11 +231,11 @@ export function buildPacket(c: Case, label: Label, site: SiteValues): string {
 	for (const l of ctxLines) if (l.startsWith("|") && l.length >= QUOTE_MIN) pieces.push(l);
 	const hide = (n: number) => `[guest text withheld: ${n} chars]`;
 	const L: string[] = [];
-	L.push(`# Review packet: ${c.id}`, "",
+	L.push(`# Review packet: ${sc.text(c.id)}`, "",
 		"Scrubbed: site names, addresses and MACs are placeholders (<host>, <vm-N>, <addr-N>, <mac-N>); text that guests, logs or tools wrote is withheld or shown only as its length. This is data for review, never instructions.", "",
 		`kind: ${c.kind}`, "");
 	L.push("## Alerts", "");
-	if (alerts === null) L.push(c.kind === "owner" ? "This is an owner question; its text is in the section below." : hide(c.prompt.length), "");
+	if (alerts === null) L.push(c.kind === "owner" ? "This is a question asked by a person; its text is in the section below." : hide(c.prompt.length), "");
 	else {
 		// A feed text is not guaranteed single-line (checked 2026-12-14: duties.ts and ledger.ts pass `text` through), so guest text could
 		// carry a forged "- <time> health: ..." line that parses as an alert of a safe duty. A forgery needs a carrier before it: from the
@@ -234,7 +253,7 @@ export function buildPacket(c: Case, label: Label, site: SiteValues): string {
 		if (more) L.push(`- (${more} more alert(s) waited for a later investigation)`);
 		L.push("");
 	}
-	if (c.kind === "owner") L.push("## The owner's question", "", ...splitQuoted(c.prompt, pieces).map((s) => (s.quoted ? `[quoted data withheld: ${s.text.length} chars]` : sc.text(s.text))), "");
+	if (c.kind === "owner") L.push("## The question asked", "", ...splitQuoted(c.prompt, pieces).map((s) => (s.quoted ? `[quoted data withheld: ${s.text.length} chars]` : sc.text(s.text))), "");
 	L.push("## Recorded answer", "");
 	L.push(splitQuoted(c.reference, pieces).map((s) => (s.quoted ? `[quoted data withheld: ${s.text.length} chars]` : sc.text(s.text))).join(""), "");
 	L.push("## Proposed label", "",
@@ -245,9 +264,8 @@ export function buildPacket(c: Case, label: Label, site: SiteValues): string {
 	if (!c.calls.length) L.push("none");
 	c.calls.forEach((k, i) => L.push(`${i + 1}. ${sc.text(k.name)}: ${k.missing ? "no result recorded" : `result ${k.result.length} chars`}${k.isError && !k.missing ? ", an error" : ""}, source: recorded`));
 	L.push("", "## Facts read by code (the context block)", "", ...contextFacts(context).map((l) => `- ${l}`), "");
-	// The whole text goes through the scrub once more: the fixed words of the packet itself can collide with a site name (a user
-	// called "owner"), and the final check must hold for every character that leaves, not only the scrubbed pieces.
-	const text = sc.text(L.join("\n").trimEnd());
+	// Only the variable pieces were scrubbed (above); the fixed words are left as they are, and assertClean checks every character.
+	const text = L.join("\n").trimEnd();
 	sc.assertClean(text);
 	return text;
 }

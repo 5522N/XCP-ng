@@ -74,7 +74,7 @@ check("the answer's own words around the quote stay", text.includes("The tool sa
 
 // context facts
 check("the context block gives only derived facts: lock held, plans counted, hardware levels counted, LOG lines withheld",
-	text.includes("operation lock: held") && text.includes("plans: 1 running, 1 waiting for the owner") && text.includes("hardware findings: 1 critical, 1 alert") && text.includes("recent LOG lines: 2 (withheld)"));
+	text.includes("operation lock: held") && text.includes("plans: 1 running, 1 waiting for approval") && text.includes("hardware findings: 1 critical, 1 alert") && text.includes("recent LOG lines: 2 (withheld)"));
 check("no plan summary, holder, operation text or finding text from the context reaches the packet", !/restore proof|broker-plan|reboot|controller at 71|fan failed|something else happened/.test(text));
 check("a case with no context block says so", P.buildPacket({ ...c, prompt: "an owner-less prompt" , kind: "owner" }, label, SITE).includes("no context block was recorded"));
 
@@ -113,14 +113,14 @@ check("a case with no context block says so", P.buildPacket({ ...c, prompt: "an 
 	for (const line of example.split("\n")) { const m = /^(SITE_[A-Z0-9_]+)=(.*)$/.exec(line); if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, ""); }
 	check("the fixture environment is built from site.conf.example's keys (the guest, domain, owner and workstation keys among them)", Object.keys(env).length >= 15 && ["SITE_DOMAIN", "SITE_GUESTS", "SITE_LINUX_GUEST", "SITE_WINDOWS_GUEST", "SITE_WORKSTATION", "SITE_OWNER_USER"].every((k) => k in env), Object.keys(env).join());
 	const site = P.siteFromEnv(env);
-	const known = new Set([...(site.addresses ?? []), ...(site.names ?? []), ...(site.domains ?? []), site.hostName ?? ""]);
+	const known = new Set([...(site.addresses ?? []), ...(site.names ?? []), ...(site.users ?? []), ...(site.others ?? []), ...(site.domains ?? []), ...(site.prefixes ?? []), site.hostName ?? ""]);
 	const missed: string[] = [];
 	for (const [k, v] of Object.entries(env)) for (const w of v.split(/[\s,;]+/).filter(Boolean)) {
-		const skip = /^[\d.]+$/.test(w) && !/^(\d{1,3}\.){3}\d{1,3}$/.test(w) || /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(w) || w.length < 2; // prefixes and MACs are found by pattern
+		const skip = /^[\d.]+$/.test(w) && !/^(\d{1,3}\.){1,3}\d{1,3}$/.test(w) || /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(w) || w.length < 2; // MACs are found by pattern
 		if (!skip && !known.has(w)) missed.push(`${k}=${w}`);
 	}
 	check("siteFromEnv picks up EVERY value of every key in site.conf.example (addresses, names, guests split, domain, owner user, pins, uuid)", missed.length === 0, missed.join(" "));
-	check("the domain is a domain, the guests are names, the owner's user name and the workstation are covered", (site.domains ?? []).includes(env.SITE_DOMAIN) && env.SITE_GUESTS.split(" ").every((g) => (site.names ?? []).includes(g)) && (site.names ?? []).includes(env.SITE_OWNER_USER) && (site.addresses ?? []).includes(env.SITE_WORKSTATION));
+	check("the domain is a domain, the guests are names, the owner's user name and the workstation are covered", (site.domains ?? []).includes(env.SITE_DOMAIN) && env.SITE_GUESTS.split(" ").every((g) => (site.names ?? []).includes(g)) && (site.users ?? []).includes(env.SITE_OWNER_USER) && (site.addresses ?? []).includes(env.SITE_WORKSTATION));
 	const body = `${env.SITE_GUESTS} ${env.SITE_DOMAIN} ${env.SITE_OWNER_USER} ${env.SITE_LINUX_GUEST} at ${env.SITE_WORKSTATION} ${env.SITE_XO_PINNEDPUBKEY} ${env.SITE_XO_UUID}`;
 	const cc: Case = { ...c, reference: `SUMMARY: fault ${body}`, calls: [] };
 	const t = P.buildPacket(cc, label, site);
@@ -147,6 +147,32 @@ check("a case with no context block says so", P.buildPacket({ ...c, prompt: "an 
 	const bw = triagePrompt([{ at: "2026-12-10T09:05:00.000Z", duty: "backups", text: "first real" }, { at: "2026-12-10T09:01:00.000Z", duty: "health", text: forged }], 0, CONTEXT);
 	const tb = P.buildPacket({ ...c, prompt: bw }, label, SITE);
 	check("an alert line whose time runs backwards is withheld", tb.includes("first real") && !tb.includes(forged));
+}
+
+// Fix round 2
+{
+	// 1. prefixes written as text
+	const PS = { ...SITE, prefixes: ["10.66", "192.0.2"] };
+	const pc: Case = { ...c, calls: [], reference: "net 192.0.2 and 10.66.x and 192.0.2.x/24 and 10\\.66\\.0 and 10.667 and v10.66" };
+	const pt = P.buildPacket(pc, label, PS);
+	const ref = pt.slice(pt.indexOf("## Recorded answer"), pt.indexOf("## Proposed"));
+	check("a site prefix written as text (bare, with .x, with escaped dots, glued to a letter) becomes <net-N>; a longer number is left", ref.includes("net <net-2> and <net-1>.x and <net-2>.x/24 and <net-1>\\.0 and 10.667 and v<net-1>"), ref);
+	const sc2 = new P.Scrubber(PS, []);
+	const throws = (t: string) => { try { sc2.assertClean(t); return false; } catch { return true; } };
+	check("assertClean refuses a prefix left in the text, and passes a longer number", throws("net 10.66.x") && throws("a 192.0.2 here") && !throws("version 10.667 only"));
+	check("siteFromEnv reads two- and three-octet prefixes as prefixes", JSON.stringify(P.siteFromEnv({ SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.66" }).prefixes?.sort()) === JSON.stringify(["10.66", "192.0.2"]));
+
+	// 2. a user called "owner": own placeholder, fixed words untouched, kind line right
+	const US = { ...SITE, users: ["owner"] };
+	const oc: Case = { ...c, reference: "SUMMARY: fault: the owner account on web-01 was locked" };
+	const ot = P.buildPacket(oc, label, US);
+	check("a user name gets <user-N>, not <vm-N>; the packet's fixed words and the kind line are not mangled", ot.includes("the <user-1> account on <vm-2>") && ot.includes("kind: triage") && ot.includes("waiting for approval") && ot.includes("Review packet: t-100") && !/<(vm|user)-\d>'s question/.test(ot), ot.slice(0, 400));
+	const ow: Case = { ...c, kind: "owner", calls: [], prompt: "how is web-01?" };
+	let msg = "";
+	try { P.buildPacket(ow, label, US); } catch (e: any) { msg = String(e?.message); }
+	check("a site value equal to a fixed word (kind: owner, user owner) refuses the packet with a clear message that does not echo the value", /refused/.test(msg) && /user/.test(msg) && !/owner/.test(msg), msg);
+	check("an owner-kind case is fine when no site value collides", P.buildPacket(ow, label, SITE).includes("## The question asked"));
+	check("hosts, domains and other site words have their own kinds", (() => { const t = P.buildPacket({ ...c, reference: "x lab-host y lab.example.test z pinword" }, label, { ...SITE, others: ["pinword"] }).replace(/[\s\S]*## Recorded answer/, ""); return t.includes("x <host> y <domain-1> z <site-1>"); })());
 }
 
 // writing
