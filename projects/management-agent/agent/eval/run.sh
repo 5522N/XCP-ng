@@ -8,7 +8,7 @@
 #   accumulate across invocations (night 1 runs 1-5, night 2 runs 6-10); --sealed adds ~/.local/share/vmh000-xcpng/eval/cases/sealed
 #   (their results stay in <out>/sealed/); --until HH:MM (24-hour, local) stops cleanly before the next case (exit 6, no summary:
 #   the next run fills the block); --epoch defaults to the active epoch; --fresh drops the lines of the cases about to run and
-#   runs them again (the quick `--only x` rerun). --resume never starts a new block. Exit codes: 0 summary written, 2 cases left
+#   runs them again (the quick `--only x` rerun). --resume finishes a started block, else starts the next. Exit codes: 0 summary written, 2 cases left
 #   unscored, 3 or 5 agent busy or unreadable, 6 --until reached, 64 and 65 bad arguments or inputs.
 #   --out defaults to ~/.local/share/vmh000-xcpng/eval/results. --cases and --labels may be repeated.
 #   --memory: a COPY of the broker's memory/entries.jsonl (never the live file; `cp ~/.local/share/vmh000-xcpng/memory/entries.jsonl <scratch>`):
