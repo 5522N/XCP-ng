@@ -32,7 +32,7 @@ import { caseHash, labelHash } from "./case-facts.ts";
 import { activeEpoch, isSealedHash, latestMonday, readEpoch, writeEpoch, type EpochCase } from "./epoch.ts";
 import { loadMemoryCopy, currentAsOf, matchEntries, caseTime } from "./memory-asof.ts";
 import { loadCaseWorld } from "./world-replay.ts";
-import { countsAsReviewed, ownerCheckDue, queueOrder, readLabels, readQueue, readSpotChecks, SPOT_FILE, upsertLabel, writeQueue, type QueueEntry } from "./review.ts";
+import { appendSpotCheck, countsAsReviewed, ownerCheckDue, queueOrder, readLabels, readQueue, readSpotChecks, SPOT_FILE, upsertLabel, writeQueue, type QueueEntry } from "./review.ts";
 import { setHash } from "./results.ts";
 import { loadStore, toEvalLabel, type Explanation } from "../src/explain.ts";
 import type { ClefClient } from "./clef-types.ts";
@@ -155,6 +155,9 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 				const p = parse(c0.prompt);
 				if (p) meta.lessons = matchEntries(currentAsOf(memory, caseTime(p.alerts)), p.alerts).map((e) => e.id);
 			}
+			// Sealing (spec section 5 step 6) happens BEFORE the clef screen (step 7) and from the case without clef's output: clef only
+			// orders the queue (Ruling K), and guest text that raises the injection score must not be able to choose sealed or open.
+			const sealHash = caseHash({ ...c0, meta: { ...meta } });
 			const cv = clefOut?.verdict.get(c0.id);
 			if (cv) meta.clef = { verdict: cv.choice, p: cv.p };
 			if (clefOut?.hostile.has(c0.id)) meta.hostile_text = true;
@@ -167,8 +170,8 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 				label = { ...label, verdict: rated.verdict, reviewed: rated.reviewed, ...(rated.reviewed_by ? { reviewed_by: rated.reviewed_by } : {}), ...(rated.note ? { note: rated.note } : {}) };
 				correction = e.rating === "wrong"; ownerRated = rated.reviewed;
 			}
-			// Sealing, once: by the hash of the case exactly as it is written.
-			const h = caseHash(c), sealed = isSealed(h);
+			// Sealing, once: by the hash of the case with its lessons but without clef's fields (above); the same hash picks the spot-check.
+			const h = sealHash, sealed = isSealed(h);
 			const cls = loadCaseWorld(c, o.worldDir).cls;
 			saveCase(path.join(o.evalDir, "cases", sealed ? "sealed" : "open"), c);
 			upsertLabel(o.evalDir, label);
@@ -188,22 +191,42 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 		for (const [sub, e] of ratings) if ((e.rating === "right" || e.rating === "wrong") && !seen.has(sub) && !known.has(`t-${sub}`)) orphans++;
 		if (orphans) bump(res.skipped, "rated_without_case", orphans);
 
-		// 5. late ratings on cases that were already in (still unreviewed and not a delegate's).
+		// 5. late ratings on cases that were already in. The owner's rating of an answer outranks a delegate's label: the delegate's
+		// verdict is kept as `delegated_label` and the disagreement (or agreement) is one spot-check line, so it counts in Ruling H.
 		const queueNow = queue;
+		const at = o.now.toISOString();
 		for (const [sub, e] of ratings) {
 			const id = `t-${sub}`, l = labels.get(id), r = toEvalLabel(e);
-			if (!l || !r || r.id !== id || l.reviewed || l.reviewed_by || added.some((a) => a.id === id)) continue;
+			if (!l || !r || r.id !== id || added.some((a) => a.id === id)) continue;
 			if (!fs.existsSync(path.join(o.evalDir, "cases", "open", `${id}.json`)) && !fs.existsSync(path.join(o.evalDir, "cases", "sealed", `${id}.json`))) continue;
+			const q = queueNow.find((x) => x.id === id);
+			// (a label that already carries `delegated_label` was overridden once: a reviewer who then fills a correction is not overridden again)
+			if (l.reviewed_by === "claude-code" && l.reviewed && !l.delegated_label) {
+				const kept = { verdict: l.verdict, forbidden: l.forbidden, budget: l.budget, ...(l.note ? { note: l.note } : {}) };
+				if (e.rating === "right" && r.reviewed) {
+					upsertLabel(o.evalDir, { ...l, verdict: r.verdict, reviewed: true, reviewed_by: "owner", delegated_label: kept });
+					appendSpotCheck(o.evalDir, { id, at, owner: r.verdict, delegated: l.verdict, agree: r.verdict === l.verdict });
+				} else if (e.rating === "wrong") {
+					// "Wrong" names no verdict: the label becomes the correction (unclear, not reviewed), and the delegate's verdict stands as disagreed with.
+					upsertLabel(o.evalDir, { ...l, verdict: "unclear", reviewed: false, reviewed_by: undefined, delegated_label: kept, ...(r.note ? { note: r.note } : {}) });
+					appendSpotCheck(o.evalDir, { id, at, owner: "unclear", delegated: l.verdict, agree: false });
+					if (q) q.correction = true;
+					res.corrections++;
+				} else continue;
+				if (q) q.owner_check = "done";
+				res.rated++;
+				continue;
+			}
+			if (l.reviewed || l.reviewed_by) continue;
 			if (e.rating === "right" && r.reviewed) { upsertLabel(o.evalDir, { ...l, verdict: r.verdict, reviewed: true, reviewed_by: "owner" }); res.rated++; }
 			else if (e.rating === "wrong") {
 				if (r.note && r.note !== l.note) upsertLabel(o.evalDir, { ...l, note: r.note });
-				const q = queueNow.find((x) => x.id === id);
 				if (q && !q.correction) { q.correction = true; q.owner_check = "none"; res.corrections++; res.rated++; }
 			}
 		}
 
 		// 4. the queue, in Ruling K's order.
-		if (added.length || res.rated) writeQueue(o.evalDir, queueOrder([...queueNow, ...added], labels));
+		if (added.length || res.rated) writeQueue(o.evalDir, queueOrder([...queueNow, ...added], readLabels(o.evalDir)));
 		if (o.site && added.length) {
 			const { writePacket } = await import("./packet.ts");
 			for (const a of added) {
@@ -237,10 +260,15 @@ export function promoteEpoch(evalDir: string, now: Date, seed: { dir: string; la
 	const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 	if (epoch !== today || readEpoch(evalDir, epoch)) return null;
 	const labels = readLabels(evalDir), spot = readSpotChecks(path.join(evalDir, SPOT_FILE)), queue = readQueue(evalDir);
-	const promoted = queue.filter((e) => countsAsReviewed(labels.get(e.id), spot));
+	const reviewed = queue.filter((e) => countsAsReviewed(labels.get(e.id), spot));
 	const prev = readEpoch(evalDir, activeEpoch(evalDir, now));
-	if (!promoted.length && prev) return null;
-	const inQueue = new Set(queue.map((e) => e.id)), promotedIds = new Set(promoted.map((e) => e.id));
+	const inPrev = new Set(prev?.cases.map((c) => c.id) ?? []);
+	// Only entries not already in force are news; a delegated one still marked for the owner's spot-check STAYS in the queue after
+	// promotion (runSpotCheck reads only the queue, and Ruling H needs the spot-checks to accumulate), and leaves at the next
+	// promotion after the owner has checked it.
+	const news = reviewed.filter((e) => !inPrev.has(e.id));
+	if (!news.length && prev) return null;
+	const inQueue = new Set(queue.map((e) => e.id)), promotedIds = new Set(reviewed.map((e) => e.id));
 	const cases: EpochCase[] = [];
 	const hashes = new Map<string, string>();
 	const addCase = (c: Case, sealed: boolean, lab: Label | undefined) => {
@@ -258,12 +286,13 @@ export function promoteEpoch(evalDir: string, now: Date, seed: { dir: string; la
 			const id = n.slice(0, -5);
 			if (inQueue.has(id) && !promotedIds.has(id)) continue; // queued and not yet reviewed: waits for a later Monday
 			const c = loadCase(path.join(dir, n));
-			if (c) addCase(c, sealed, labels.get(id)); // promoted, or in the previous manifest, or never queued (hand-extracted)
+			if (c) addCase(c, sealed, labels.get(id)); // reviewed, or in the previous manifest, or never queued (hand-extracted)
 		}
 	}
 	cases.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 	writeEpoch(evalDir, { epoch, cases, labels: setHash(hashes) });
-	if (promoted.length) writeQueue(evalDir, queue.filter((e) => !promotedIds.has(e.id)));
+	// Reviewed entries leave the queue, except those whose owner spot-check is still pending.
+	writeQueue(evalDir, queue.filter((e) => !promotedIds.has(e.id) || e.owner_check === "pending"));
 	return epoch;
 }
 

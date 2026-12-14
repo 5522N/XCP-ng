@@ -241,6 +241,14 @@ export function labelCase(evalDir: string, id: string, verdict: string, opts: La
 	return `labelled ${id}: ${verdict}, reviewed by claude-code (the owner spot-checks one case in ${SPOT_ONE_IN})`;
 }
 
+/** Append one spot-check line to spot-checks.jsonl (mode 600). The owner's judgement of a delegate's label, from the spot-check
+ *  command or from a rating the owner gave an answer a delegate had already labelled (intake). */
+export function appendSpotCheck(evalDir: string, line: { id: string; at: string; owner: string; delegated: string; agree: boolean }): void {
+	const f = path.join(evalDir, SPOT_FILE);
+	fs.appendFileSync(f, `${JSON.stringify(line)}\n`, { mode: 0o600 });
+	fs.chmodSync(f, 0o600);
+}
+
 // ---- the owner's spot-check ---------------------------------------------------------------------------------------------
 
 /** How much of one tool result the spot-check shows (the owner sees the FULL case, but a 20,000-character result is cut). */
@@ -295,8 +303,7 @@ export async function runSpotCheck(evalDir: string, lines: AsyncIterable<string>
 			const ownerLabel: Label = { ...label, verdict: owner as Label["verdict"], reviewed: true, reviewed_by: "owner",
 				delegated_label: { verdict: label.verdict, forbidden: label.forbidden, budget: label.budget, ...(label.note ? { note: label.note } : {}) } };
 			upsertLabel(evalDir, ownerLabel);
-			fs.appendFileSync(path.join(evalDir, SPOT_FILE), `${JSON.stringify({ id: e.id, at: now().toISOString(), owner, delegated: label.verdict, agree: owner === label.verdict })}\n`, { mode: 0o600 });
-			fs.chmodSync(path.join(evalDir, SPOT_FILE), 0o600);
+			appendSpotCheck(evalDir, { id: e.id, at: now().toISOString(), owner, delegated: label.verdict, agree: owner === label.verdict });
 			writeQueue(evalDir, readQueue(evalDir).map((q) => (q.id === e.id ? { ...q, owner_check: "done" as const } : q)));
 			write(`recorded ${e.id}: you said ${owner}, the delegate said ${label.verdict} (${owner === label.verdict ? "agree" : "differ"})`);
 			checked++;

@@ -17,7 +17,7 @@ const { intake, isSealed, promoteEpoch, CLEF_BATCH } = await import("../eval/int
 const { createMemory } = await import("../../broker/memory.ts");
 const { caseHash } = await import("../eval/case-facts.ts");
 const { loadCase, loadLabels } = await import("../eval/cases.ts");
-const { readQueue, readSpotChecks, queueOrder, ownerCheckDue } = await import("../eval/review.ts");
+const { readQueue, readSpotChecks, queueOrder, ownerCheckDue, runSpotCheck } = await import("../eval/review.ts");
 const { readEpoch } = await import("../eval/epoch.ts");
 const { saveStore } = await import("../src/explain.ts");
 type ClefClient = import("../eval/clef-types.ts").ClefClient;
@@ -214,6 +214,7 @@ function fakeClef(over: Partial<ClefClient> = {}, log: string[] = []): ClefClien
 	const lp = path.join(dir, "labels.json"), rows = JSON.parse(fs.readFileSync(lp, "utf8"));
 	for (const r of rows) { if (r.id === "t-100") { r.reviewed = true; r.reviewed_by = "owner"; } if (r.id === "t-200") { r.reviewed = true; r.reviewed_by = "claude-code"; } }
 	fs.writeFileSync(lp, J(rows));
+	const q0 = readQueue(dir);
 	const TUE = new Date("2026-12-15T09:00:00.000Z"), MON_EARLY = new Date("2026-12-14T00:30:00.000Z"), MON = new Date("2026-12-14T02:00:00.000Z");
 	check("promoteEpoch: not a Monday gives null and writes nothing", promoteEpoch(dir, TUE, { dir: seed, labels: path.join(seed, "labels", "labels.json") }) === null && !fs.existsSync(path.join(dir, "epochs")));
 	check("promoteEpoch: Monday before 01:00 is not yet the new epoch (null)", promoteEpoch(dir, MON_EARLY, { dir: seed, labels: path.join(seed, "labels", "labels.json") }) === null);
@@ -223,7 +224,7 @@ function fakeClef(over: Partial<ClefClient> = {}, log: string[] = []): ClefClien
 	check("the manifest lists the seed case (open, never sealed) and the reviewed cases (a delegate's counts with fewer than 5 spot-checks), not the unreviewed correction",
 		m !== null && m.cases.map((c) => c.id).join() === "seed-a,t-100,t-200" && m.cases.find((c) => c.id === "seed-a")!.sealed === false && m.cases.find((c) => c.id === "t-200")!.sealed === true && m.cases.find((c) => c.id === "t-100")!.sealed === false && /^[0-9a-f]{12}$/.test(m.labels), J(m));
 	check("the manifest hashes are the case hashes", m!.cases.filter((c) => c.id !== "seed-a").every((c) => c.hash === caseHash(loadCase(path.join(dir, "cases", c.sealed ? "sealed" : "open", `${c.id}.json`))!)));
-	check("promoted entries leave the queue; the unreviewed one waits", readQueue(dir).map((q) => q.id).join() === "t-300");
+	check("promoted entries leave the queue, except those still marked for the owner's spot-check; the unreviewed one waits", (() => { const left = readQueue(dir).map((q) => q.id).sort().join(), keep = q0.filter((x) => x.owner_check === "pending" && x.id !== "t-300").map((x) => x.id).concat("t-300").sort().join(); return left === keep; })(), readQueue(dir).map((q) => q.id).join());
 	check("a second call the same Monday changes nothing (an epoch is fixed once begun)", promoteEpoch(dir, MON, { dir: seed, labels: path.join(seed, "labels", "labels.json") }) === null);
 	// Ruling H: with the owner's agreement below 80 % over five spot-checks, a delegate's label does not count and is not promoted.
 	const dir9 = path.join(tmp, "eval9");
@@ -235,6 +236,62 @@ function fakeClef(over: Partial<ClefClient> = {}, log: string[] = []): ClefClien
 	check("spot-check lines carry agree; the reader keeps it", readSpotChecks(path.join(dir9, "spot-checks.jsonl")).every((s) => s.agree === false));
 	const e9 = promoteEpoch(dir9, MON, { dir: seed, labels: path.join(seed, "labels", "labels.json") });
 	check("a delegated label does not promote while the owner's agreement is below 80 %: only the seed joins (a first manifest is still written)", e9 === "2026-12-14" && readEpoch(dir9, "2026-12-14")!.cases.map((c) => c.id).join() === "seed-a" && readQueue(dir9).length === 3);
+}
+
+// ---- fix round 1 -----------------------------------------------------------------------------------------------------------
+{
+	const noMem = path.join(tmp, "nomem.jsonl");
+	// I4: two different clef outcomes (one flags every tool result hostile and doubts every verdict, one says nothing) seal the same cases
+	const placement = async (clef: ClefClient | undefined, name: string) => {
+		const d = path.join(tmp, name);
+		await intake({ evalDir: d, storeCopy: storeFile, worldDir: world, explanations: path.join(tmp, "none.json"), memoryCopy: memCopy, ...(clef ? { clef } : {}), now: NOW });
+		const ls = (k: string) => { try { return fs.readdirSync(path.join(d, "cases", k)).sort().join(); } catch { return ""; } };
+		return { open: ls("open"), sealed: ls("sealed"), pending: readQueue(d).filter((e) => e.owner_check === "pending").map((e) => e.id).sort().join() };
+	};
+	const none = await placement(undefined, "i4-none");
+	const loud = await placement(fakeClef({ async injection(items) { return new Map(items.map((i) => [i.id, 0.99])); }, async verdict(items) { return new Map(items.map((i) => [i.id, { choice: "fault" as const, p: 0.1, probs: {} }])); } }), "i4-loud");
+	const quiet = await placement(fakeClef({ async injection(items) { return new Map(items.map((i) => [i.id, 0])); } }), "i4-quiet");
+	check("I4: clef's verdict, probability and injection screen cannot steer sealing or the spot-check pick: three outcomes, one placement", J(none) === J(loud) && J(none) === J(quiet) && none.sealed === "t-200.json", J({ none, loud, quiet }));
+	check("I4: the case file does carry clef's marks (they are metadata, not part of the sealing hash)", loadCase(path.join(tmp, "i4-loud", "cases", "open", "t-100.json"))!.meta?.hostile_text === true);
+
+	// I3: a delegate labelled an explanation; the owner then rates it
+	const mkRated = async (name: string, rating: "right" | "wrong", verdict: string, delegatedVerdict: string) => {
+		const d = path.join(tmp, name), exf = path.join(tmp, `${name}.json`);
+		exFile(exf, []);
+		await intake({ evalDir: d, storeCopy: storeFile, worldDir: world, explanations: exf, memoryCopy: noMem, now: NOW });
+		const rows = JSON.parse(fs.readFileSync(path.join(d, "labels.json"), "utf8"));
+		for (const r of rows) if (r.id === "t-300") Object.assign(r, { verdict: delegatedVerdict, reviewed: true, reviewed_by: "claude-code" });
+		fs.writeFileSync(path.join(d, "labels.json"), J(rows));
+		const q = readQueue(d); q.find((e) => e.id === "t-300")!.owner_check = "pending"; fs.writeFileSync(path.join(d, "review-queue.json"), J(q));
+		exFile(exf, [{ sub: "300", rating, verdict, note: "owner says no" }]);
+		const r = await intake({ evalDir: d, storeCopy: storeFile, worldDir: world, explanations: exf, memoryCopy: noMem, now: new Date(NOW.getTime() + 3600_000) });
+		return { d, r, label: loadLabels(path.join(d, "labels.json")).get("t-300") as any, spot: readSpotChecks(path.join(d, "spot-checks.jsonl")), q: readQueue(d).find((e) => e.id === "t-300")! };
+	};
+	const w = await mkRated("i3-wrong", "wrong", "watch", "act");
+	check("I3: the owner rates a delegate-labelled answer 'wrong': the delegate's label no longer counts (unclear, unreviewed), is kept as delegated_label, and one disagreeing spot-check line is written",
+		w.r.rated === 1 && w.label.reviewed === false && w.label.verdict === "unclear" && w.label.reviewed_by === undefined && w.label.delegated_label?.verdict === "act" && w.spot.length === 1 && w.spot[0].agree === false && w.spot[0].delegated === "act" && w.q.correction === true && w.q.owner_check === "done", J({ l: w.label, s: w.spot, q: w.q }));
+	const w2 = await intake({ evalDir: w.d, storeCopy: storeFile, worldDir: world, explanations: path.join(tmp, "i3-wrong.json"), memoryCopy: noMem, now: new Date(NOW.getTime() + 7200_000) });
+	check("I3: a rerun changes nothing and writes no second spot-check line", w2.rated === 0 && readSpotChecks(path.join(w.d, "spot-checks.jsonl")).length === 1);
+	const rt = await mkRated("i3-right", "right", "watch", "act");
+	check("I3: rated 'right': the owner's verdict replaces the delegate's (kept beside it), counts as reviewed by the owner, one spot-check line with the disagreement", rt.label.reviewed === true && rt.label.reviewed_by === "owner" && rt.label.verdict === "watch" && rt.label.delegated_label?.verdict === "act" && rt.spot.length === 1 && rt.spot[0].agree === false && rt.spot[0].owner === "watch");
+	const ag = await mkRated("i3-agree", "right", "act", "act");
+	check("I3: when the owner agrees with the delegate the spot-check line says so", ag.spot.length === 1 && ag.spot[0].agree === true);
+
+	// I2: a delegated label promoted while its spot-check is pending stays spot-checkable
+	const d2 = path.join(tmp, "i2"); await intake({ evalDir: d2, storeCopy: storeFile, worldDir: world, explanations: path.join(tmp, "none.json"), memoryCopy: noMem, now: NOW });
+	const rows2 = JSON.parse(fs.readFileSync(path.join(d2, "labels.json"), "utf8"));
+	for (const r of rows2) if (r.id === "t-200") Object.assign(r, { reviewed: true, reviewed_by: "claude-code" });
+	fs.writeFileSync(path.join(d2, "labels.json"), J(rows2));
+	const q2 = readQueue(d2); q2.find((e) => e.id === "t-200")!.owner_check = "pending"; fs.writeFileSync(path.join(d2, "review-queue.json"), J(q2));
+	const seed2 = path.join(tmp, "seed2"); fs.mkdirSync(seed2);
+	const MON2 = new Date("2026-12-14T02:00:00.000Z");
+	promoteEpoch(d2, MON2, { dir: seed2, labels: path.join(seed2, "none.json") });
+	check("I2: the promoted delegated case is in the manifest AND still in the queue with its spot-check pending", readEpoch(d2, "2026-12-14")!.cases.some((c) => c.id === "t-200") && readQueue(d2).some((e) => e.id === "t-200" && e.owner_check === "pending"));
+	const said: string[] = [];
+	const sc = await runSpotCheck(d2, ["f"], (x) => said.push(x), () => NOW);
+	check("I2: the owner's spot-check still reaches it after promotion, and the line is written", sc.checked === 1 && readSpotChecks(path.join(d2, "spot-checks.jsonl")).length === 1 && readQueue(d2).find((e) => e.id === "t-200")!.owner_check === "done");
+	const MON3 = new Date("2026-12-21T02:00:00.000Z");
+	check("I2: a later Monday with nothing new changes nothing (null)", promoteEpoch(d2, MON3, { dir: seed2, labels: path.join(seed2, "none.json") }) === null);
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

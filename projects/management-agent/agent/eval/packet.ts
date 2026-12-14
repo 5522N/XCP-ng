@@ -29,15 +29,32 @@ import { ITEM_HEADING } from "../src/explain-wire.ts";
 /** The site's own values, from site.conf (via the SITE_* environment, or a fixture). All optional; none is ever printed. */
 export type SiteValues = { hostName?: string; addresses?: string[]; names?: string[]; domains?: string[] };
 
-/** The SITE_* values run.sh and up.sh pass on (src/site.ts): host name and the four addresses, plus VM names when the caller lists
- *  them in SITE_VM_NAMES (comma separated). Prefixes are not addresses; unlisted addresses in text are caught by pattern anyway. */
+/** Every site value in `env` (the SITE_* keys of site.conf, loaded by scripts/site.sh), sorted by what it is. Generic on purpose:
+ *  a key added to site.conf.example later is covered without a change here (tests/eval-packet-test.ts builds an environment from
+ *  that file's own key list and fails when a value is not picked up). A value that is an IPv4 address is an address; one that is a MAC
+ *  is a MAC (found by pattern); a bare prefix (digits and dots, such as a network's first octets) is skipped (any address built on
+ *  it is found by pattern anyway); SITE_DOMAIN(S) values are domains; every other word (host name, the guest names of the
+ *  space-separated SITE_GUESTS and the single guest keys, the owner's user name, pins, uuids) is a name. Values are split at spaces,
+ *  commas and semicolons. SITE_VM_NAMES and SITE_DOMAINS (extra names a caller adds) are read the same way. */
 export function siteFromEnv(env: Record<string, string | undefined> = process.env): SiteValues {
-	const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-	return {
-		hostName: env.SITE_HOST_NAME || undefined,
-		addresses: ["SITE_DOM0", "SITE_XO", "SITE_AGW"].map((k) => env[k] ?? "").filter(Boolean),
-		names: list(env.SITE_VM_NAMES), domains: list(env.SITE_DOMAINS),
-	};
+	const out = { hostName: env.SITE_HOST_NAME || undefined, addresses: new Set<string>(), names: new Set<string>(), domains: new Set<string>() };
+	for (const [k, v] of Object.entries(env)) {
+		if (!/^SITE_[A-Z0-9_]+$/.test(k) || typeof v !== "string") continue;
+		for (const w of v.split(/[\s,;]+/).map((x) => x.replace(/^["']|["']$/g, "")).filter(Boolean)) {
+			if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(w)) out.addresses.add(w);
+			else if (/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(w) || /^[\d.]+$/.test(w) || w.length < 2) continue;
+			else if (k === "SITE_DOMAIN" || k === "SITE_DOMAINS") out.domains.add(w);
+			else out.names.add(w);
+		}
+	}
+	return { hostName: out.hostName, addresses: [...out.addresses], names: [...out.names].filter((n) => n !== out.hostName), domains: [...out.domains] };
+}
+
+/** Refuse (throw) a site environment too thin to scrub with: no host name, no address, or no name or domain at all. A packet built
+ *  from an environment that merely lacks the keys would pass names through (assertClean can only check the values it was given). */
+export function requireSite(site: SiteValues): void {
+	if (!site.hostName || !(site.addresses ?? []).length || !((site.names ?? []).length || (site.domains ?? []).length))
+		throw new Error("the site environment is missing or incomplete (need SITE_HOST_NAME, an address and the guest, user and domain names from site.conf): source scripts/site.sh and export every SITE_* variable");
 }
 
 /** Duties whose alert text code makes (no guest or log text quoted). Everything else, an unknown duty included, is withheld. */
@@ -201,8 +218,16 @@ export function buildPacket(c: Case, label: Label, site: SiteValues): string {
 	L.push("## Alerts", "");
 	if (alerts === null) L.push(c.kind === "owner" ? "This is an owner question; its text is in the section below." : hide(c.prompt.length), "");
 	else {
+		// A feed text is not guaranteed single-line (checked 2026-12-14: duties.ts and ledger.ts pass `text` through), so guest text could
+		// carry a forged "- <time> health: ..." line that parses as an alert of a safe duty. A forgery needs a carrier before it: from the
+		// first alert whose text is withheld (a guest-quoting or unknown duty) every later alert's text is withheld too, and so is one
+		// whose time runs backwards (a batch is in time order).
+		let tainted = false, prevAt = "";
 		for (const a of alerts) {
-			const safe = SAFE_TEXT_DUTIES.includes(a.duty);
+			const backwards = !!prevAt && a.at < prevAt;
+			const safe = SAFE_TEXT_DUTIES.includes(a.duty) && !tainted && !backwards;
+			if (!SAFE_TEXT_DUTIES.includes(a.duty) || backwards) tainted = true;
+			if (a.at > prevAt) prevAt = a.at;
 			L.push(`- time ${a.at ? `${a.at.slice(0, 16).replace("T", " ")}Z` : "not recorded"}, duty ${sc.text(a.duty)}, level ${a.level ? sc.text(a.level) : "not recorded"}, fingerprint ${fingerprint(a.duty, a.text)}`);
 			L.push(`  text: ${safe ? sc.text(a.text.replace(/\s+/g, " ")) : hide(a.text.length)}`);
 		}
@@ -220,13 +245,16 @@ export function buildPacket(c: Case, label: Label, site: SiteValues): string {
 	if (!c.calls.length) L.push("none");
 	c.calls.forEach((k, i) => L.push(`${i + 1}. ${sc.text(k.name)}: ${k.missing ? "no result recorded" : `result ${k.result.length} chars`}${k.isError && !k.missing ? ", an error" : ""}, source: recorded`));
 	L.push("", "## Facts read by code (the context block)", "", ...contextFacts(context).map((l) => `- ${l}`), "");
-	const text = L.join("\n").trimEnd();
+	// The whole text goes through the scrub once more: the fixed words of the packet itself can collide with a site name (a user
+	// called "owner"), and the final check must hold for every character that leaves, not only the scrubbed pieces.
+	const text = sc.text(L.join("\n").trimEnd());
 	sc.assertClean(text);
 	return text;
 }
 
 /** Write one packet to `<eval dir>/packets/<id>.md` (folder 700, file 600). Returns the path. */
 export function writePacket(evalDir: string, c: Case, label: Label, site: SiteValues): string {
+	requireSite(site); // fail closed: no packet from an environment that cannot name the site's values
 	const text = buildPacket(c, label, site);
 	const dir = packetsDir(evalDir);
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); fs.chmodSync(dir, 0o700);

@@ -147,12 +147,14 @@ verdict (a rating that arrives after the case did updates a still-unreviewed lab
 `epoch.ts`: the first byte of SHA-256 over the case hash is below 86, taken from the case exactly as it is first written. The tracked seed
 cases are never passed to it. One case in five (by case hash) is marked `owner_check: pending` for the owner's spot-check.
 
+A delegate's label that is promoted while its owner spot-check is still pending stays in the queue until the owner has checked it. An owner's rating of an explanation that a delegate had already labelled replaces the delegate's label (kept as `delegated_label`) and is written as one spot-check line. Sealing is decided from the case with its lessons but without clef's output.
+
 **Review queue order** (Ruling K): cases clef is unsure about (top probability below 0.7) or disagrees with the proposed label on come
 first, then the rest; each group oldest first. Clef only orders the queue.
 
 **First pass** (Ruling S: only in a Claude Code session the owner opens; nothing starts by itself and nothing leaves the Mac). The
 reviewer reads PACKETS, never cases: `cli.ts eval packet <id>` writes one (needs the SITE_* environment: source
-`projects/xcpng-migration/scripts/site.sh` and export the six SITE_* names first, as `run.sh` does). A packet holds the alerts (duty, time,
+`projects/xcpng-migration/scripts/site.sh` and export EVERY SITE_* variable it set, e.g. `export ${(k)parameters[(I)SITE_*]}` in zsh: the guest, domain, user and workstation values are scrubbed from what the environment holds, and a packet is refused when the environment lacks them). A packet holds the alerts (duty, time,
 fingerprint; the text only of a duty whose text code made, else `[guest text withheld: N chars]`), the recorded answer (spans of 20 or more
 characters that also occur in a tool result, an alert or a LOG line become `[quoted data withheld: N chars]`), the proposed label, the tool
 calls by name with result length and source, and the code-read facts of the context block (lock held or not, plans running or waiting,

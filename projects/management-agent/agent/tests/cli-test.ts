@@ -341,8 +341,11 @@ try {
 		chmodSync(home, 0o700);
 		const p2 = run(["eval", "status"], "none");
 		check("e2e eval status on a mode 700 folder: exit 0, no Keychain read, no request", p2.code === 0 && /^cases: 3/m.test(p2.stdout) && !p2.stderr.includes("STUB"), J(p2));
-		const p3 = run(["eval", "packet", "t-1"], "none", { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" });
-		check("e2e eval packet: writes packets/t-1.md (mode 600) with the SITE_* environment, no Keychain read", p3.code === 0 && existsSync(join(home, "packets", "t-1.md")) && (statSync(join(home, "packets", "t-1.md")).mode & 0o777) === 0o600 && !p3.stderr.includes("STUB"), J(p3));
+		const six = { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" };
+		const p3a = run(["eval", "packet", "t-1"], "none", six);
+		check("e2e eval packet with only the six SITE_* names the agent needs (no guest, user or domain names): refused, nothing written (fail closed)", p3a.code === 1 && /site environment/.test(p3a.stderr) && !existsSync(join(home, "packets")) && !p3a.stderr.includes("STUB"), J(p3a));
+		const p3 = run(["eval", "packet", "t-1"], "none", { ...six, SITE_GUESTS: "win-01 rhel-01", SITE_DOMAIN: "lab.example", SITE_OWNER_USER: "someone" });
+		check("e2e eval packet: writes packets/t-1.md (mode 600) with the full SITE_* environment, no Keychain read", p3.code === 0 && existsSync(join(home, "packets", "t-1.md")) && (statSync(join(home, "packets", "t-1.md")).mode & 0o777) === 0o600 && !p3.stderr.includes("STUB"), J(p3));
 		const p3b = run(["eval", "label", "t-1", "fault"], "none");
 		const p4 = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, CLI, "eval", "spot-check"], { encoding: "utf8", input: "f\n", env: { ...process.env, HOME: tmp, CLI_TEST_REPLY: JSON.stringify("none") } });
 		check("e2e eval label then spot-check: the owner's keys are read from stdin", p3b.code === 0 && p4.status === 0 && /recorded t-1: you said fault/.test(p4.stdout) && !p4.stderr.includes("STUB"), J({ s: p4.status, o: p4.stdout.slice(-300), e: p4.stderr.slice(0, 200) }));
