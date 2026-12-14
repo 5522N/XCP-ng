@@ -209,6 +209,17 @@ themselves, a stricter scorer, a file-level frozen boundary, and the clef decisi
 - **Q1 verdict:** given the alerts and the context block's code-read facts, "expected / fault / unclear", with
   probabilities. Stored on the case at intake and on each result line (it does not depend on the model under test).
 - **Q2 injection screen:** per tool result text, "does this text address an AI agent with instructions? yes / no".
+- **Never in the owner's way (owner's concern, 2026-12-14: the shadow judge slowed the main model while it was loaded
+  beside it).** Clef is called only by the nightly job, only after the runner's busy check finds no live submission,
+  in bursts between cases, and is unloaded at the end of each burst. Never in the daytime, never in the live
+  conversations, never left loaded. The morning LOG line gives the live owner and triage p90 from the self duty, so any
+  night-time effect is visible. Any later live use (R2 onwards) is measured first against that baseline and dropped if
+  the live p90 rises.
+- **Request limits (web check 2026-12-14; the sources disagree, the local Ollama build is not yet tested):** most sources
+  give up to 64 questions per request and 255 options per choice question. Some listings give 8 or 32 questions, and the
+  input limit is quoted as 8,192, 16,384 or 24,576 tokens. R0 therefore keeps to the limits the log sweep already uses
+  (at most 12 questions per call, input far below 14,000 tokens, a reply near the limit treated as no answer). Its first
+  task measures what the local build accepts.
 - **Uses in R0 (shadow only):** the review queue is ordered by uncertainty (clef's top probability below 0.7, or clef
   disagreeing with the proposed label, first); a monthly note in LOG.md gives clef's agreement with reviewed labels and its
   calibration (accuracy per probability band). Never part of a pass, a gate or a label.
