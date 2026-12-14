@@ -66,6 +66,28 @@ export async function memorySelftest(check: Check): Promise<void> {
 			thrown(() => store.append("entry", content(6), { author: "owner", draft: "d1", assertion: { ...ASSERTION, clientDataJSON: "x".repeat(8200) } })) === "400");
 		const m6 = store.append("entry", content(6), { author: "owner", draft: "d1", assertion: ASSERTION });
 		check("memory: an owner entry keeps its draft id and assertion", m6.author === "owner" && m6.draft === "d1" && J(m6.assertion) === J(ASSERTION));
+		{
+			// Final review I1 (controller's ruling): Claude Code supersedes or retracts only entries whose author is claude-code;
+			// an owner entry is refused 409 (reason owner_entry) with the fixed text, and nothing is written. A store of its own,
+			// so the ids of the checks below do not move.
+			const s1 = createMemory(join(dir, "i1"), deps);
+			const o1 = s1.append("entry", content(60), { author: "owner", draft: "d1", assertion: ASSERTION });
+			const c2 = s1.append("entry", content(61), cc);
+			const n0 = s1.verifyFile().count, size0 = statSync(s1.entriesFile).size;
+			const res = (fn: () => unknown) => { try { fn(); return "ok"; } catch (e) { return e instanceof MemoryError ? `${e.status}:${e.reason ?? ""}:${e.message}` : "other"; } };
+			const want = `409:owner_entry:${o1.id} was confirmed by the owner: file a draft for the owner instead`;
+			check("memory (I1): Claude Code's supersede or retract of an owner entry is refused 409 owner_entry with the fixed text; nothing written",
+				res(() => s1.append("supersede", content(62), { ...cc, target: o1.id })) === want && res(() => s1.append("retract", null, { ...cc, target: o1.id, reason: "x" })) === want
+					&& res(() => s1.prepare([{ kind: "retract", content: null, meta: { ...cc, target: o1.id, reason: "x" } }])) === want
+					&& s1.verifyFile().count === n0 && statSync(s1.entriesFile).size === size0, res(() => s1.append("retract", null, { ...cc, target: o1.id, reason: "x" })));
+			const c3 = s1.append("supersede", content(63), { ...cc, target: c2.id });
+			const o4 = s1.append("supersede", content(64), { author: "owner", draft: "d2", assertion: ASSERTION, target: c3.id });
+			check("memory (I1): Claude Code still supersedes its own entry; once the owner superseded it (an owner head), Claude Code is refused there too",
+				c3.target === c2.id && c3.author === "claude-code" && res(() => s1.append("retract", null, { ...cc, target: o4.id, reason: "x" })).startsWith("409:owner_entry:"));
+			// A draft for the owner is still allowed (addDraft takes any current target).
+			const dr = s1.addDraft(null, { conversation: "cc", by: "claude-code" }, { kind: "retract", target: o1.id, reason: "for the owner" });
+			check("memory (I1): Claude Code may still file a retract DRAFT of an owner entry for the owner's Touch ID", dr.target === o1.id && dr.kind === "retract");
+		}
 
 		// ---- validation ----------------------------------------------------------------------------------------------
 		const why = (c: unknown) => { const v = store.validate(c); return v.ok ? "ok" : v.why; };
@@ -164,6 +186,10 @@ export async function memorySelftest(check: Check): Promise<void> {
 			for (let i = 2; i <= 20; i++) ds.addDraft(content(i, fpc(i)), src);
 			check("drafts: 20 open", ds.openDrafts().length === 20);
 			check("drafts: a 21st open draft is refused 409", thrown(() => ds.addDraft(content(21, fpc(21)), src)) === "409");
+			// Final fix wave M5: each 409 the agent must tell apart carries its machine reason (the words are for people).
+			const why = (fn: () => unknown) => { try { fn(); return "ok"; } catch (e) { return e instanceof MemoryError ? `${e.status}:${e.reason ?? ""}` : "other"; } };
+			check("drafts (M5): a 21st draft is 409 open_limit, even when it also clashes on a fingerprint (the limit is checked first)",
+				why(() => ds.addDraft(content(21, fpc(21)), src)) === "409:open_limit" && why(() => ds.addDraft(content(2, fpc(1)), src)) === "409:open_limit");
 			check("drafts: bad content is refused 400 and a bad source too",
 				thrown(() => ds.addDraft(content(1, { title: "" }), src)) === "400" && thrown(() => ds.addDraft(content(22), { conversation: "x", by: "agent" as any })) === "400");
 			ds.setDraft("d2", "dismissed");
@@ -180,6 +206,15 @@ export async function memorySelftest(check: Check): Promise<void> {
 			const rd = ds.addDraft(null, { conversation: "cc", by: "claude-code" }, { kind: "retract", target: target.id, reason: "no longer true" });
 			check("drafts: a retract draft names a current entry and repeats its content", rd.kind === "retract" && rd.target === target.id && rd.title === "Lesson 30");
 			check("drafts: a supersede draft for an unknown entry is refused 404", thrown(() => ds.addDraft(content(31), src, { kind: "supersede", target: "m77" })) === "404");
+			{
+				// Final fix wave M5: a second open supersede of the same target is target_open; a fingerprint clash is fingerprint_open.
+				const why = (fn: () => unknown) => { try { fn(); return "ok"; } catch (e) { return e instanceof MemoryError ? `${e.status}:${e.reason ?? ""}` : "other"; } };
+				const fpx = { match: { fingerprints: ["00000000000000aa"] } };
+				const sd = ds.addDraft(content(32, fpx), src, { kind: "supersede", target: target.id });
+				check("drafts (M5): a second supersede draft of the same target is 409 target_open; another draft on an open fingerprint is 409 fingerprint_open",
+					why(() => ds.addDraft(content(33), src, { kind: "supersede", target: target.id })) === "409:target_open" && why(() => ds.addDraft(content(34, fpx), src)) === "409:fingerprint_open");
+				ds.setDraft(sd.id, "dismissed");
+			}
 			check("drafts: drafts file mode 600", (statSync(ds.draftsFile).mode & 0o777) === 0o600);
 			// Review Focus 1: model-written text with planted instructions, markup, bidi and a secret is stored cleaned and
 			// scrubbed, and an open draft never reaches matching() or search() (only confirmed entries do).

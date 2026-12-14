@@ -778,6 +778,16 @@ export function lightApproval(a: Approval | undefined | null): Record<string, un
 		: a?.via === "unproven" ? { via: a.via, by: (a as any).by }
 		: a?.via === "claude-code" ? { via: "claude-code" } : { via: a?.via ?? "none" };
 }
+/** Final review I3: a memory record's facts for the light view (the agent's Audit tab, agent_audit, the CLI): who wrote it, the
+ *  first and last entry id and how many, from the record's `resolved` (no entry text, no assertion). Empty for any other record
+ *  or a memory record of another shape (the verifier, not the view, judges those). */
+export function lightMemory(r: AuditRecord): { memory?: { author: "owner" | "claude-code"; first: string; last: string; count: number } } {
+	const res = (r as any)?.resolved;
+	if (r?.outcome !== "memory" || !res || typeof res !== "object") return {};
+	const ids = Array.isArray(res.ids) ? res.ids.filter((x: unknown) => typeof x === "string" && /^m[1-9]\d{0,8}$/.test(x)) : [];
+	if (!ids.length || (res.author !== "owner" && res.author !== "claude-code")) return {};
+	return { memory: { author: res.author, first: ids[0], last: ids[ids.length - 1], count: ids.length } };
+}
 export function createAudit(d: AuditDeps) {
 	const now = d.now ?? (() => new Date());
 	const warn = d.warn ?? ((l: string) => console.error(`${new Date().toISOString()} audit: ${l}`));
@@ -943,7 +953,7 @@ export function createAudit(d: AuditDeps) {
 		const light = c.records.slice(-n).map((r) => {
 			const approval = lightApproval(r.approval as Approval);
 			return { seq: r.seq, at: r.at, plan: r.plan, verb: r.verb, digest: r.digest, summary: r.summary, outcome: r.outcome, exit: r.exit,
-				final_line: r.final_line, finished_at: r.finished_at, late: r.late === true, approval, hash: r.hash };
+				final_line: r.final_line, finished_at: r.finished_at, late: r.late === true, approval, hash: r.hash, ...lightMemory(r) };
 		});
 		const last = c.records[c.records.length - 1];
 		const out: Record<string, unknown> = {

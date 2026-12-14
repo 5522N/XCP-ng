@@ -65,8 +65,14 @@ export type Validated = { ok: true; content: MemoryContent } | { ok: false; why:
 /** An error with the HTTP status a route should answer (400 bad input, 404 unknown id, 409 limit or state, 500 broken file). */
 export class MemoryError extends Error {
 	status: number;
-	constructor(status: number, message: string) { super(message); this.status = status; this.name = "MemoryError"; }
+	/** Final fix wave M5: a machine-readable reason for a refusal callers must tell apart (the 409s: `open_limit`, `target_open`,
+	 *  `fingerprint_open`, `owner_entry`). The broker sends it beside the error text; the agent keys on it, never on the words
+	 *  (which are for people and may change). */
+	reason?: MemoryRefusal;
+	constructor(status: number, message: string, reason?: MemoryRefusal) { super(message); this.status = status; this.name = "MemoryError"; if (reason) this.reason = reason; }
 }
+/** The machine reasons a MemoryError may carry (final fix wave M5; the agent's memory-insight.ts keys on the first three). */
+export type MemoryRefusal = "open_limit" | "target_open" | "fingerprint_open" | "owner_entry";
 
 // ---- limits (Global Constraints) --------------------------------------------------------------------------------------
 
@@ -421,6 +427,13 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		} else {
 			const t = current.find((e) => e.id === meta.target);
 			if (!t) throw new MemoryError(entries.some((e) => e.id === meta.target) ? 409 : 404, `${String(meta.target)} is not a current entry`);
+			// Final review I1 (controller's ruling): Claude Code (the Mac-only admin token) supersedes or retracts only entries
+			// it wrote itself. An entry the owner confirmed with Touch ID changes only by the owner's Touch ID: Claude Code files
+			// a draft for the owner instead (addDraft takes any current target). Checked here, in build, so no batch or route
+			// can get round it; nothing is written.
+			if (meta.author === "claude-code" && t.author === "owner") {
+				throw new MemoryError(409, `${t.id} was confirmed by the owner: file a draft for the owner instead`, "owner_entry");
+			}
 			target = t.id;
 			if (kind === "supersede") {
 				body = check(content);
@@ -758,11 +771,11 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		const evidence = evidenceOf(opts.evidence);
 		const ds = draftsNow();
 		const open = ds.filter((d) => d.status === "open");
-		if (open.length >= DRAFTS_OPEN_MAX) throw new MemoryError(409, `${open.length} drafts are already open (at most ${DRAFTS_OPEN_MAX})`);
+		if (open.length >= DRAFTS_OPEN_MAX) throw new MemoryError(409, `${open.length} drafts are already open (at most ${DRAFTS_OPEN_MAX})`, "open_limit");
 		// Task 3 (controller's ruling): ONE open supersede draft per target, whoever filed it.
-		if (kind === "supersede" && open.some((d) => d.kind === "supersede" && d.target === target)) throw new MemoryError(409, `a supersede draft for ${target} is already open`);
+		if (kind === "supersede" && open.some((d) => d.kind === "supersede" && d.target === target)) throw new MemoryError(409, `a supersede draft for ${target} is already open`, "target_open");
 		const clash = open.find((d) => d.match.fingerprints?.some((f) => body.match.fingerprints?.includes(f)));
-		if (clash) throw new MemoryError(409, `draft ${clash.id} is already open for this fingerprint`);
+		if (clash) throw new MemoryError(409, `draft ${clash.id} is already open for this fingerprint`, "fingerprint_open");
 		const now = deps.now();
 		const next = ds.reduce((n, d) => Math.max(n, idNum(d.id)), 0) + 1;
 		const d: MemoryDraft = {

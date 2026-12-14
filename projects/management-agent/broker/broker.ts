@@ -563,7 +563,9 @@ async function cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Pr
 	return value;
 }
 // (No TypeScript parameter properties: Node's type stripping does not support them.)
-class VerbError extends Error { status: number; constructor(status: number, message: string) { super(message); this.status = status; } }
+// Final fix wave M5: an optional machine `reason` (memory.ts MemoryRefusal: open_limit, target_open, fingerprint_open,
+// owner_entry) travels beside the message into the error body, so a caller keys on it and never on the words.
+class VerbError extends Error { status: number; reason?: string; constructor(status: number, message: string, reason?: string) { super(message); this.status = status; if (reason) this.reason = reason; } }
 async function xo(rel: string): Promise<any> {
 	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel], { timeoutMs: 60_000 });
 	if (r.code !== 0) throw new VerbError(502, `XO API call failed (exit ${r.code})`);
@@ -2264,7 +2266,7 @@ const MEM = () => { if (!memory) throw new VerbError(503, "the incident memory i
  *  said as such), so the request listener answers it and the broker carries on. */
 function memoryCall<T>(fn: () => T): T {
 	try { return fn(); } catch (e) {
-		if (e instanceof MemoryError) throw new VerbError(e.status, e.status === 500 ? `the incident memory cannot be read or written: ${e.message}` : e.message);
+		if (e instanceof MemoryError) throw new VerbError(e.status, e.status === 500 ? `the incident memory cannot be read or written: ${e.message}` : e.message, e.reason);
 		throw e;
 	}
 }
@@ -2306,8 +2308,37 @@ function memoryRead(q: URLSearchParams) {
 			if (text !== null && text.length > MEMORY_SEARCH_MAX) throw new VerbError(400, `search is longer than ${MEMORY_SEARCH_MAX} characters`);
 			list = m.search({ text: text ?? undefined, duty: q.get("duty") ?? undefined, fingerprint: q.get("fingerprint") ?? undefined });
 		} else list = m.current();
-		return { current: list.map(entryView), drafts_open: m.openDrafts().length };
+		// Final fix wave M12: a broken drafts file (torn or hand-edited) never takes the confirmed entries down with it: they are
+		// served with drafts_open null (the agent reads "unknown") and the broken file is reported once (memoryDraftsCount).
+		return { current: list.map(entryView), drafts_open: memoryDraftsCount(m) };
 	});
+}
+/** Final fix wave M12: the push when the drafts file cannot be read (fixed text, no draft text). */
+export const MEMORY_DRAFTS_BROKEN_TITLE = "Memory drafts unreadable";
+export const MEMORY_DRAFTS_BROKEN_TEXT = "The incident memory's drafts file cannot be read; confirmed entries are still served. See LOG.md.";
+/** The broken-drafts state already reported (one LOG.md line and one push per distinct state; cleared once the file reads). */
+let memoryDraftsNoted = "";
+/**
+ * Final fix wave M12: the open drafts' count, or null when the drafts file cannot be read. A failure is reported ONCE per
+ * distinct reason (one LOG.md line, one fixed-text push), as the entries file's halt is; a later good read clears the state so
+ * a new break is reported again. Never throws. Exported for the self-test (`log` and `push` default to the broker's own).
+ */
+export function memoryDraftsCount(m: MemoryStore, log: (t: string) => Promise<unknown> = logmd,
+	push: (title: string, text: string) => unknown = (t, x) => pushSender().send(0, t, x)): number | null {
+	try {
+		const n = m.openDrafts().length;
+		memoryDraftsNoted = "";
+		return n;
+	} catch (e: any) {
+		const why = scrub(String(e?.message ?? e)).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").slice(0, 200);
+		if (memoryDraftsNoted !== why) {
+			memoryDraftsNoted = why;
+			console.error(`${new Date().toISOString()} memory: the drafts file cannot be read (${why}); entries are served with drafts_open null`);
+			void Promise.resolve(log(`Memory drafts unreadable** (broker): memory/drafts.jsonl cannot be read (${why}); confirmed entries are still served, the drafts count reads unknown and no drafts-waiting push is sent until the owner repairs the file.`)).catch(() => false);
+			void Promise.resolve(push(MEMORY_DRAFTS_BROKEN_TITLE, MEMORY_DRAFTS_BROKEN_TEXT)).catch(() => {});
+		}
+		return null;
+	}
 }
 /** Fixed texts of the push sent when memory entries were cut back (fix round 1, I2): no entry text, only a count. */
 export const MEMORY_CUT_PUSH_TITLE = "Memory entries cut back";
@@ -2593,7 +2624,9 @@ export async function memoryNudgeTick(file: string, now: Date = new Date(), log:
 	try {
 		if (!memory) return false;
 		memoryHoldRefresh(memory);
-		const open = memory.openDrafts().length;
+		// Final fix wave M12: a broken drafts file is reported here too (once), so it is noticed even when nobody reads.
+		const open = memoryDraftsCount(memory);
+		if (open === null) return false;
 		let last: number | null = null;
 		if (existsSync(file)) {
 			let ok = false;
@@ -2920,7 +2953,7 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 				// out, so the rest of the body is not read at all. Destroying before the answer would reset the connection
 				// instead of answering 413.
 				if (e?.close === true) { res.setHeader("connection", "close"); res.once("finish", () => req.destroy()); }
-				send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
+				send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error", ...(e instanceof VerbError && e.reason ? { reason: e.reason } : {}) });
 			}
 			if (!(e instanceof VerbError || e instanceof WebAuthnError)) console.error(scrub(String(e?.stack ?? e)));
 		} finally {
@@ -3025,7 +3058,9 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 	const av = await get("/v1/audit?verify=1");
 	let avj: any; try { avj = JSON.parse(av.text); } catch { avj = null; }
 	check("memory route: each Claude Code write is one audit memory record (via claude-code) and the full verify compares entries.jsonl (ok, memory_file checked, 4 Claude Code records)",
-		avj?.verify?.ok === true && avj?.verify?.memory_file === "checked" && avj?.verify?.counts?.claude_code === 4 && avj?.records?.[0]?.outcome === "memory" && avj?.records?.[0]?.approval?.via === "claude-code",
+		avj?.verify?.ok === true && avj?.verify?.memory_file === "checked" && avj?.verify?.counts?.claude_code === 4 && avj?.records?.[0]?.outcome === "memory" && avj?.records?.[0]?.approval?.via === "claude-code"
+			// Final review I3: the light record carries the memory facts (author, first/last id, count), never entry text.
+			&& JSON.stringify(avj?.records?.[0]?.memory) === JSON.stringify({ author: "claude-code", first: "m4", last: "m4", count: 1 }) && !JSON.stringify(avj?.records).includes("Selftest lesson"),
 		JSON.stringify(avj?.verify).slice(0, 300));
 	// ---- drafts: the agent's route forces source.by triage; the admin route's by is claude-code; limits are 409 ----
 	const plantedTitle = "PLANTED draft title never served";
@@ -3034,8 +3069,8 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 	const d2 = await req("POST", "/v1/admin/memory/draft", { kind: "retract", target: "m4", reason: "owner to judge" }, A);
 	const dNoTok = await req("POST", "/v1/memory/drafts", { ...c(8), source: { conversation: "triage" } }, {});
 	const dAdminOnAgent = await req("POST", "/v1/memory/drafts", { ...c(8), source: { conversation: "triage" } }, A);
-	check("memory route: the agent's token files a draft (201 d1) whose source.by is triage whatever the body says; a second open draft for the same fingerprint 409; the admin draft route files a retract draft as claude-code (201 d2); no token or the admin token on the agent's route 401",
-		d1.status === 201 && d1.json?.id === "d1" && m.getDraft("d1")?.source.by === "triage" && dDup.status === 409 && d2.status === 201 && d2.json?.id === "d2" && m.getDraft("d2")?.source.by === "claude-code" && m.getDraft("d2")?.kind === "retract"
+	check("memory route: the agent's token files a draft (201 d1) whose source.by is triage whatever the body says; a second open draft for the same fingerprint 409 (reason fingerprint_open, M5); the admin draft route files a retract draft as claude-code (201 d2); no token or the admin token on the agent's route 401",
+		d1.status === 201 && d1.json?.id === "d1" && m.getDraft("d1")?.source.by === "triage" && dDup.status === 409 && dDup.json?.reason === "fingerprint_open" && d2.status === 201 && d2.json?.id === "d2" && m.getDraft("d2")?.source.by === "claude-code" && m.getDraft("d2")?.kind === "retract"
 			&& dNoTok.status === 401 && dAdminOnAgent.status === 401,
 		[d1, dDup, d2].map((r) => `${r.status} ${r.text.slice(0, 100)}`).join(" | ") + ` ${dNoTok.status} ${dAdminOnAgent.status}`);
 	const agentAdd = await req("POST", "/v1/memory/drafts", { ...c(9), source: { conversation: "triage" }, author: "owner", assertion: { purpose: "x" } }, T);
@@ -3098,6 +3133,31 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 			`${r.status} ${r.text.slice(0, 160)} ${w.status} ${d.status} ${ping.status} ${JSON.stringify(vj?.verify).slice(0, 160)}`);
 		const back = await get("/v1/memory");
 		check("memory route: with the file restored the memory reads again", back.status === 200 && ids(back) === "m4", back.text.slice(0, 120));
+	}
+	// ---- final fix wave M12: a broken drafts file never hides the confirmed entries; it is reported once ----
+	{
+		const draftsFile = join(dir, "state", "memory", "drafts.jsonl");
+		const original = readFileSync(draftsFile, "utf8");
+		writeFileSync(draftsFile, `${original}{"id":"d99","torn`);
+		const logs: string[] = [], sent: string[] = [];
+		const L = async (t: string) => { logs.push(t); }, P = (t: string) => { sent.push(t); };
+		// The reporter first (recorders), so this state is the one noted; the route's own read then reports nothing more.
+		const n1 = memoryDraftsCount(m, L, P), n2 = memoryDraftsCount(m, L, P);
+		const r = await get("/v1/memory");
+		let rj: any; try { rj = JSON.parse(r.text); } catch { rj = null; }
+		await new Promise((res) => setImmediate(res));
+		check("memory route (M12): a torn drafts.jsonl still serves the entries (200, m4) with drafts_open null; the reporter answers null and reports ONCE per state (one LOG.md line, one fixed-text push, no draft text)",
+			r.status === 200 && rj?.current?.map((e: any) => e.id).join() === "m4" && rj?.drafts_open === null && n1 === null && n2 === null
+				&& logs.length === 1 && /^Memory drafts unreadable\*\* \(broker\)/.test(logs[0]) && sent.length === 1 && sent[0] === MEMORY_DRAFTS_BROKEN_TITLE && !logs[0].includes("Selftest lesson"),
+			`${r.status} ${r.text.slice(0, 160)} ${logs.length} ${sent.join("|")}`);
+		writeFileSync(draftsFile, original);
+		const okN = memoryDraftsCount(m, L, P);
+		writeFileSync(draftsFile, `${original}{"id":"d99","torn`);
+		const again = memoryDraftsCount(m, L, P);
+		await new Promise((res) => setImmediate(res));
+		writeFileSync(draftsFile, original);
+		check("memory route (M12): once the drafts file reads again the count comes back, and a later break is reported again (a second line and push)",
+			typeof okN === "number" && again === null && logs.length === 2 && sent.length === 2 && (await get("/v1/memory")).status === 200, `${okN} ${again} ${logs.length} ${sent.length}`);
 	}
 	// ---- fix round 1 (I2): a failed audit record cuts the entries back; an uncovered tail is cut at start; a bad hash is refused ----
 	{
@@ -3380,10 +3440,10 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			dr({ ...base, match: { duty: "health", pattern: "fresh pattern e" }, evidence: "not an object" }),
 		]);
 		const sd = sup1.json?.id ? m.getDraft(sup1.json.id) : undefined;
-		check("memory T3 (ruling): the agent's route files a supersede draft of a current entry (201, by triage, target m7, reason kept) with cleaned evidence; a second open supersede of m7 is 409 with the exact text",
+		check("memory T3 (ruling): the agent's route files a supersede draft of a current entry (201, by triage, target m7, reason kept) with cleaned evidence; a second open supersede of m7 is 409 with the exact text and reason target_open (M5)",
 			sup1.status === 201 && sd?.kind === "supersede" && sd.target === "m7" && sd.reason === "the cause was narrower" && sd.source.by === "triage"
 				&& sd.evidence?.alerts?.length === 2 && sd.evidence.alerts[0].includes("<script>") && !sd.evidence.alerts[0].includes("\u202E") && sd.evidence.plans.join() === "p-t3routeplana"
-				&& sup2.status === 409 && sup2.json?.error === "a supersede draft for m7 is already open", `${sup1.status} ${sup1.text.slice(0, 120)} | ${sup2.status} ${sup2.text.slice(0, 120)}`);
+				&& sup2.status === 409 && sup2.json?.error === "a supersede draft for m7 is already open" && sup2.json?.reason === "target_open", `${sup1.status} ${sup1.text.slice(0, 120)} | ${sup2.status} ${sup2.text.slice(0, 120)}`);
 		check("memory T3 (ruling): the agent's route refuses a retract (400), a target that is not current (404), a reason over 500 characters, more than 5 evidence alerts, an alert over 200 characters, an evidence plan that is not a plan id and evidence that is not an object (400); nothing filed",
 			refused.map((r) => r.status).join() === "400,404,400,400,400,400,400" && m.drafts().length === cnt0, refused.map((r) => `${r.status} ${String(r.json?.error).slice(0, 60)}`).join(" | "));
 		const lst = J((await rawHttp(port, "GET", "/ceremony/memory/drafts", H)).text);
@@ -3409,6 +3469,24 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 		check("memory T3 fix 2 (N4): confirming a draft whose target is no longer current is 409 with the same fixed text; nothing written",
 			cG.status === 409 && J(cG.text)?.error === targetGone(rd.id, "m7") && m.allEntries().length === 8, `${cG.status} ${cG.text.slice(0, 120)}`);
 		m.setDraft(rd.id, "dismissed");
+		// ---- final review I1 (controller's ruling): the admin token never supersedes or retracts an OWNER entry ----
+		{
+			const AH = { authorization: `Bearer ${adminToken!.toString()}`, "content-type": "application/json" };
+			const adm = async (verb: string, body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}/v1/admin/memory/${verb}`, { method: "POST", headers: AH, body: JSON.stringify(body) }); const t = await r.text(); return { status: r.status, text: t, json: J(t) }; };
+			const ef = m.entriesFile, size0 = statSync(ef).size, n0 = m.verifyFile().count;
+			const want = "m8 was confirmed by the owner: file a draft for the owner instead";
+			const sO = await adm("supersede", { match: { duty: "health", pattern: "ceremony draft 10" }, title: "Claude Code's rewrite", cause: "c.", fix: "", plans: [], refs: [], target: "m8", reason: "r" });
+			const rO = await adm("retract", { target: "m8", reason: "Claude Code thinks it is wrong" });
+			check("memory final I1: an admin-token supersede or retract of an owner entry (m8) is refused 409 with the fixed text and reason owner_entry; entries.jsonl is byte-for-byte the same size and m8 stays current",
+				sO.status === 409 && rO.status === 409 && sO.json?.error === want && rO.json?.error === want && sO.json?.reason === "owner_entry" && rO.json?.reason === "owner_entry"
+					&& statSync(ef).size === size0 && m.verifyFile().count === n0 && m.current().some((e) => e.id === "m8"),
+				`${sO.status} ${sO.text.slice(0, 140)} | ${rO.status} ${rO.text.slice(0, 140)} | ${statSync(ef).size}/${size0}`);
+			// The way that stays open: a DRAFT for the owner's Touch ID (the admin draft route takes an owner entry as target).
+			const dO = await adm("draft", { kind: "retract", target: "m8", reason: "for the owner to judge" });
+			check("memory final I1: the admin draft route still files a retract draft of the owner entry m8 for the owner (201 d<n>); nothing is written to entries.jsonl",
+				dO.status === 201 && /^d[1-9]\d*$/.test(String(dO.json?.id)) && m.getDraft(dO.json.id)?.target === "m8" && statSync(ef).size === size0, `${dO.status} ${dO.text.slice(0, 140)}`);
+			if (dO.json?.id) m.setDraft(dO.json.id, "dismissed");
+		}
 	}
 	// ---- memoryWrite itself refuses an owner batch whose draft ids are not in THE order (d10 before d2), before any write ----
 	{
@@ -5518,7 +5596,8 @@ if (process.argv.includes("--selftest")) {
 	// Approval follow-up 2 (P2): the one pair of signal handlers (they used to live in startMetrics, so METRICS_OFF=1 had none).
 	process.on("SIGTERM", () => stopBroker(143));
 	process.on("SIGINT", () => stopBroker(130));
-	// Roadmap 3.3: the incident memory's store (nothing is read or written until a route asks) and the Mac-only admin token,
+	// Roadmap 3.3: the incident memory's store (created held back: memoryStoreAt makes the folder and writes held-since.json at
+	// once; the first memoryRepair below releases the hold when the trail covers every entry) and the Mac-only admin token,
 	// through the same Keychain loader as BROKER_TOKEN, held in memory only. None, too short or equal to BROKER_TOKEN: the admin
 	// routes answer 503 with the reason (never the value).
 	memory = memoryStoreAt(join(STATE_DIR, "memory"), join(STATE_DIR, "plans"));
