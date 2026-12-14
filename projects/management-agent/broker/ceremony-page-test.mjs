@@ -62,7 +62,8 @@ writeFileSync(join(memDir, "drafts.jsonl"), `${JSON.stringify({ id: "d1", kind: 
 	cause: LONG, fix: "", plans: [], refs: [], at: new Date(Date.now() - 60_000).toISOString(), expires: new Date(Date.now() + 86_400_000).toISOString(), source: { conversation: "triage", submission: 7, by: "triage" }, status: "open",
 	evidence: { alerts: [`${PLANT} alert \u202Ereversed`], plans: ["p-pageevidence01"] } })}\n`, { mode: 0o600 });
 const mem = createMemory(memDir, { now: () => new Date(), scrub: (x) => x, planExists: () => false });
-mem.addDraft({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, title: "Disk fills when the log rotation stops", cause: "logrotate.timer was masked.", fix: "Unmask the timer.", plans: [], refs: [] }, { conversation: "triage", by: "triage" });
+mem.addDraft({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, title: "Disk fills when the log rotation stops", cause: "logrotate.timer was masked.", fix: "Unmask the timer.", plans: [], refs: [] }, { conversation: "explain-0123456789", by: "explain" });
+// d2 is filed from an explanation (roadmap 3.6): the page must say so in text.
 // Fix round 1 (review I1): an entry m1 (Claude Code's) and a supersede draft d3 of it: the page must show m1's text under "Replaces m1".
 mem.append("entry", { match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after a firmware flash", cause: "The slot sensor reads 8 C higher for an hour.", fix: "Wait an hour.", plans: [], refs: [] }, { author: "claude-code" });
 mem.addDraft({ match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after any reboot", cause: "Seen after reboots too.", fix: "Wait an hour.", plans: [], refs: [] }, { conversation: "triage", by: "triage" }, { kind: "supersede", target: "m1", reason: "seen after reboots too" });
@@ -239,6 +240,9 @@ try {
 	check("memory page: the 5,000-character cause is all there, in a textarea that wraps; nothing widens the page",
 		causeVal.length === 5000 && (await ev(`getComputedStyle(${sec1}.querySelector("textarea[name=cause]")).whiteSpace`)) === "pre-wrap"
 		&& (await ev(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)), String(causeVal.length));
+	check("memory page (3.6): a draft filed from an explanation says 'from an explanation' (text), a triage draft still says 'from triage'",
+		/^from an explanation · conversation explain-0123456789/.test(await ev(`document.querySelectorAll("section.draft")[1].querySelector(".draft-meta").textContent`))
+		&& /^from triage · conversation triage/.test(await ev(`document.querySelectorAll("section.draft")[0].querySelector(".draft-meta").textContent`)), await ev(`document.querySelectorAll("section.draft")[1].querySelector(".draft-meta").textContent`));
 	check("memory page (ruling): the evidence is shown as text under 'Backed by', with its plan ids, inert and escaped",
 		/backed by/i.test(await ev(`${sec1}.textContent`)) && (await ev(`${sec1}.querySelector(".evidence li").textContent`)).includes("<script>") && (await ev(`${sec1}.querySelector(".evidence li").textContent`)).includes("\\u202ereversed")
 		&& /p-pageevidence01/.test(await ev(`${sec1}.querySelector(".evidence-plans").textContent`)), await ev(`${sec1}.querySelector(".evidence li")?.textContent ?? ""`));

@@ -675,6 +675,12 @@ export function createHardware(d: HardwareDeps) {
 	 *  asks for exactly these two series (at most 60 points each). The tick's own reading is stored after this runs, so
 	 *  the latest point is the previous tick's (30 s old at most). Skipped quietly when the store is missing, off or not ok. */
 	const trendState: TrendState = {}; // the rules' hysteresis, in memory only (a restart starts clean)
+	/** The highest reading of a series inside the 15-minute window ending at t, rounded to whole C; null when there is none. */
+	const highest = (pts: [number, number | null][], t: number): number | null => {
+		let hi: number | null = null;
+		for (const p of pts) if (p[0] >= t - TREND_WINDOW_MS && p[0] <= t && typeof p[1] === "number" && Number.isFinite(p[1]) && (hi === null || p[1] > hi)) hi = p[1];
+		return hi === null ? null : Math.round(hi);
+	};
 	function trendNow(t: number): Finding[] {
 		const m = d.metrics;
 		if (!m || typeof m.query !== "function" || (typeof m.ok === "function" && !m.ok())) return [];
@@ -682,7 +688,18 @@ export function createHardware(d: HardwareDeps) {
 			const res = m.query({ series: ["hw.ctrl.slot", "hw.inlet"], from: t - TREND_WINDOW_MS, to: t, maxPoints: 60 });
 			if (res.error) return [];
 			const pick = (n: string) => { const s = res.series.find((x) => x.name === n); return s && s.step === "raw" ? s.points : []; };
-			return trendFindings({ ctrl: pick("hw.ctrl.slot"), inlet: pick("hw.inlet") }, t, trendState);
+			const ctrl = pick("hw.ctrl.slot"), inlet = pick("hw.inlet");
+			// Roadmap 3.6: a fast rise is kept as a marker so a chart can show it after the finding is gone. One marker per
+			// episode: written only when the key is NEW in the hysteresis state (absent -> present); clearing writes none.
+			const had = new Set(Object.keys(trendState));
+			const out = trendFindings({ ctrl, inlet }, t, trendState);
+			for (const f of out) {
+				if (had.has(f.key)) continue;
+				const peak = highest(f.key === "trend:ctrl" ? ctrl : inlet, t);
+				// The finding's own words are fixed ("controller +11 C in 8 min"); the peak is the highest reading in its window.
+				metricMark("trend", peak === null ? f.text : `${f.text} (peak ${peak} C)`, t);
+			}
+			return out;
 		} catch (e) { metricFail("trend", e); return []; }
 	}
 	const seen = createSeen(join(d.stateDir, "metrics-seen.json"));

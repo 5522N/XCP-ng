@@ -46,7 +46,9 @@ export type MemoryEntry = MemoryContent & {
 	id: string; kind: MemoryKind; target?: string; reason?: string; author: MemoryAuthor; at: string; draft?: string;
 	assertion?: object; prev: string; hash: string;
 };
-export type DraftSource = { conversation: string; submission?: number; by: "triage" | "claude-code" };
+/** The owner's explanation conversations (roadmap 3.6): the only conversations a draft may name with by "explain". */
+export const EXPLAIN_CONV_RE = /^explain-[0-9a-f]{10}$/;
+export type DraftSource = { conversation: string; submission?: number; by: "triage" | "claude-code" | "explain" };
 export type DraftStatus = "open" | "confirmed" | "dismissed" | "expired";
 export type MemoryDraft = MemoryContent & {
 	id: string; kind: MemoryKind; target?: string; reason?: string; at: string; expires: string; source: DraftSource; status: DraftStatus;
@@ -748,8 +750,13 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	const addDraft = (c: MemoryContent | null, source: DraftSource, opts: { kind?: MemoryKind; target?: string; reason?: string; evidence?: unknown } = {}): MemoryDraft => {
 		const kind = opts.kind ?? "entry";
 		if (kind !== "entry" && kind !== "supersede" && kind !== "retract") throw new MemoryError(400, "kind must be entry, supersede or retract");
-		if (!isObj(source) || (source.by !== "triage" && source.by !== "claude-code")) throw new MemoryError(400, "source.by must be triage or claude-code");
+		if (!isObj(source) || (source.by !== "triage" && source.by !== "claude-code" && source.by !== "explain")) throw new MemoryError(400, "source.by must be triage, claude-code or explain");
 		const conversation = text(source.conversation, "source.conversation", CONVERSATION_MAX, { required: true });
+		// Explain this (roadmap 3.6, Ruling M): "explain" belongs to the owner's explanation conversations only, and those
+		// conversations never file as triage, so the page's "from an explanation" label cannot be claimed or dodged.
+		const isExplainConv = EXPLAIN_CONV_RE.test(conversation);
+		if (source.by === "explain" && !isExplainConv) throw new MemoryError(400, "source.by explain needs an explain-<10 hex> conversation");
+		if (source.by === "triage" && isExplainConv) throw new MemoryError(400, "an explain-<10 hex> conversation cannot file as triage");
 		if (source.submission !== undefined && !(Number.isSafeInteger(source.submission) && source.submission >= 0)) throw new MemoryError(400, "source.submission must be a whole number");
 		let body: MemoryContent;
 		let target: string | undefined, reason: string | undefined;

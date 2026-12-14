@@ -33,6 +33,11 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 			const r = m.query({ series: ["s1"], from: T0, to: T0 + H });
 			return r.markers.length === 1 && r.markers[0].kind === "plan" && r.markers[0].label === "patch guest-a";
 		})());
+		check("metrics: a trend marker (roadmap 3.6) comes back ahead of plan markers, as a non-plan kind", (() => {
+			m.mark({ at: T0 + 120e3, kind: "trend", label: "controller +11 C in 8 min (peak 59 C)" });
+			const r = m.query({ series: ["s1"], from: T0, to: T0 + H });
+			return r.markers[0]?.kind === "trend" && r.markers[0].label === "controller +11 C in 8 min (peak 59 C)" && r.markers.some((x) => x.kind === "plan");
+		})());
 		check("metrics: from after to is swapped, not an error", (() => {
 			const r = m.query({ series: ["s1"], from: T0 + H, to: T0 });
 			return r.error === undefined && r.series[0]?.points.length === 12;

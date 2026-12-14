@@ -45,7 +45,7 @@ function draftBlock(x) {
 	const head = el("div", "row", undefined, pick,
 		el("span", "draft-id", visible(`${x.id} · ${x.kind}${x.target ? ` of ${x.target}` : ""}`)),
 		el("span", `tag ${x.kind === "retract" ? "bad" : x.kind === "supersede" ? "warn" : ""}`, x.kind));
-	const meta = el("p", "label nocase muted draft-meta", visible(`from ${src.by ?? "?"} · conversation ${src.conversation ?? "?"}${src.submission !== undefined ? ` · submission ${src.submission}` : ""} · filed ${fmtTime(x.at)} · expires ${fmtTime(x.expires)} (${left(x.expires)})`));
+	const meta = el("p", "label nocase muted draft-meta", visible(`from ${src.by === "explain" ? "an explanation" : (src.by ?? "?")} · conversation ${src.conversation ?? "?"}${src.submission !== undefined ? ` · submission ${src.submission}` : ""} · filed ${fmtTime(x.at)} · expires ${fmtTime(x.expires)} (${left(x.expires)})`));
 	// Fix round 1 (spec's console link, controller's ruling): this page links to no other origin, so the investigation is named
 	// as text with a fixed hint.
 	const hint = el("p", "label nocase muted", "Open the console's Watch feed to read this investigation.");

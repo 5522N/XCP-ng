@@ -1714,6 +1714,20 @@ async function hardwareLoopSelftest(check: Check) {
 				f.length === 1 && f[0].key === "trend:ctrl" && f[0].level === "watch" && /^controller \+11 C in 8 min$/.test(f[0].text) && e.pushes.length === before, JSON.stringify({ f, pushes: e.pushes.slice(before) }));
 			check("trend: the tick asks the store for hw.ctrl.slot and hw.inlet only, 15 min raw, at most 60 points",
 				JSON.stringify(q.series) === JSON.stringify(["hw.ctrl.slot", "hw.inlet"]) && q.to - q.from === 15 * MIN_ && q.maxPoints === 60, JSON.stringify(q));
+			// Roadmap 3.6 (Explain this): the finding's FIRST appearance is one `trend` marker, with the peak in whole C; five more
+			// ticks of the same finding add none, a clear adds none, a second episode adds one.
+			const trendMarks = () => e.metrics!.marks.filter((x) => x.kind === "trend");
+			for (let i = 0; i < 4; i++) { e.metrics.hist = { "hw.ctrl.slot": ser([48, 55, 59.4], 4 * MIN_, e.t), "hw.inlet": ser([22, 22, 23], 4 * MIN_, e.t) }; await step(e, h); }
+			check("trend marker: the finding present for 5 ticks writes exactly one trend marker, in fixed words with the peak",
+				trendMarks().length === 1 && trendMarks()[0].label === "controller +11 C in 8 min (peak 59 C)", JSON.stringify(trendMarks()));
+			// Flat for 11 minutes of ticks: the rise is below the clear line for over 5 min, the finding clears, nothing is written.
+			for (let i = 0; i < 24; i++) { e.metrics.hist = { "hw.ctrl.slot": ser([50, 50, 50], 4 * MIN_, e.t), "hw.inlet": ser([22, 22, 22], 4 * MIN_, e.t) }; await step(e, h); }
+			check("trend marker: clearing the finding writes none", trendMarks().length === 1 && !(h.status() as any).findings.some((x: any) => x.key === "trend:ctrl"), JSON.stringify(trendMarks()));
+			e.metrics.hist = { "hw.ctrl.slot": ser([48, 55, 61], 4 * MIN_, e.t), "hw.inlet": ser([22, 22, 23], 4 * MIN_, e.t) }; await step(e, h);
+			check("trend marker: a second episode after a clear writes a second marker",
+				trendMarks().length === 2 && trendMarks()[1].label === "controller +13 C in 8 min (peak 61 C)", JSON.stringify(trendMarks()));
+			e.metrics.hist = { "hw.ctrl.slot": ser([50, 50, 50], 4 * MIN_, e.t), "hw.inlet": ser([20, 22, 26.4], 4 * MIN_, e.t) }; await step(e, h);
+			check("trend marker: the inlet series says inlet, with its own peak", trendMarks().some((x) => x.label === "inlet +6 C in 8 min (peak 26 C)"), JSON.stringify(trendMarks()));
 			// Skipped quietly: store not ok, no store, a store without query, a throwing query.
 			const n = newEnv(); n.metrics = { samples: [], marks: [], throws: false, healthy: false, hist: e.metrics.hist }; const hn = mk(n);
 			await hn.slowTick(); await hn.settle(); await step(n, hn, 2);

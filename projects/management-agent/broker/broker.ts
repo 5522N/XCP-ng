@@ -72,7 +72,7 @@ import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
 import { activityPlanIds, anchorText, buildMemoryRecord, createAudit, entryContent, memoryPurpose, ZERO_HASH, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
-import { batchHash, compareDraftIds, createMemory, MEMORY_WITHHELD, MemoryError, MATCH_ALERTS_MAX, sortDraftIds, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
+import { batchHash, compareDraftIds, EXPLAIN_CONV_RE, createMemory, MEMORY_WITHHELD, MemoryError, MATCH_ALERTS_MAX, sortDraftIds, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
 import { deriveSealKey } from "./policyseal.ts";
 import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
@@ -2239,7 +2239,7 @@ async function reportsErr<T>(fn: () => T | Promise<T>): Promise<T> {
 //          number of open drafts (never their text: drafts are model-written and reach no reader before the owner confirms).
 //          ?search=<text>&duty=&fingerprint= (memory_search) or ?match=<JSON list of alerts> (the triage context);
 //          ?history=<id> answers { history: [...] }, the entry's whole chain in the same shape (the console's Memory tab).
-//   DRAFT  POST /v1/memory/drafts (the agent's token): one draft for the owner's Touch ID; source.by is forced to "triage".
+//   DRAFT  POST /v1/memory/drafts (the agent's token): one draft for the owner's Touch ID; source.by is derived from the conversation name (explain-<10 hex> = "explain", else "triage").
 //   ADMIN  POST /v1/admin/memory/{add,supersede,retract,draft} (the Mac-only admin token, Keychain BROKER_ADMIN_TOKEN, ONLY):
 //          Claude Code's writes, live at once as author "claude-code". Routed BEFORE the agent-token check; any Origin header
 //          is refused (not a browser route), the agent's token gets 403, no token 401, and with no admin token loaded 503.
@@ -2498,7 +2498,10 @@ async function memoryDraftWrite(b: any, by: "triage" | "claude-code"): Promise<{
 	const m = MEM();
 	const src = b && typeof b === "object" && b.source && typeof b.source === "object" ? b.source : {};
 	const conversation = typeof src.conversation === "string" ? src.conversation : by === "claude-code" ? "claude-code" : src.conversation;
-	const source = { conversation, by, ...(src.submission !== undefined ? { submission: src.submission } : {}) };
+	// Roadmap 3.6 (Ruling M): the agent's token never names its own `by`. An explanation conversation files as "explain",
+	// every other agent conversation as "triage"; memory.ts refuses the mismatches (explain-* as triage) with 400.
+	const from: "triage" | "claude-code" | "explain" = by === "triage" && typeof conversation === "string" && EXPLAIN_CONV_RE.test(conversation) ? "explain" : by;
+	const source = { conversation, by: from, ...(src.submission !== undefined ? { submission: src.submission } : {}) };
 	return memoryCall(() => {
 		// A broken entries file refuses every write, drafts too (ruling 3): nothing is added beside a file the owner must look at.
 		const v = m.verifyFile();
@@ -2509,7 +2512,7 @@ async function memoryDraftWrite(b: any, by: "triage" | "claude-code"): Promise<{
 		// The agent files new-entry drafts and, since Task 3, supersede drafts (`kind: "supersede"`, `target: "m<n>"` a current
 		// entry, `reason` at most 500 characters): never a retract (the owner or Claude Code retracts). One open supersede draft
 		// per target (memory.ts addDraft: 409 "a supersede draft for m<n> is already open").
-		if (by === "triage") {
+		if (from !== "claude-code") {
 			if (b?.kind === undefined || b.kind === "entry") return { id: m.addDraft(contentOf(b), source, { evidence }).id };
 			if (b.kind !== "supersede") throw new MemoryError(400, "kind must be entry or supersede on this route");
 			return { id: m.addDraft(contentOf(b), source, { kind: "supersede", target: b?.target, ...(b?.reason !== undefined ? { reason: b.reason } : {}), evidence }).id };
@@ -3100,6 +3103,25 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 		check("memory route: GET /v1/memory?history=m2 answers { history } with the whole chain m1, m2 (supersede of m1), m3 (retract of m2), without prev, hash or assertion; an unknown id is empty; a non-entry id 400",
 			h.status === 200 && kinds === "m1:entry,m2:supersede>m1,m3:retract>m2" && hj.history.every((e: any) => !("hash" in e) && !("prev" in e) && !("assertion" in e)) && hj.history[2]?.reason === "proved wrong"
 				&& JSON.parse(hu.text)?.history?.length === 0 && hb.status === 400, `${h.status} ${kinds} ${hu.text.slice(0, 60)} ${hb.status}`);
+	}
+	// ---- roadmap 3.6 (Ruling M): the agent's token never names its own `by`; the conversation name decides ----
+	{
+		// The three scratch drafts are taken back out afterwards by restoring drafts.jsonl byte for byte (as M12 does), so the
+		// draft numbering the ceremony checks below rely on does not move.
+		const draftsFile = join(dir, "state", "memory", "drafts.jsonl");
+		const draftsOriginal = readFileSync(draftsFile, "utf8");
+		const ex = await req("POST", "/v1/memory/drafts", { ...c(13, { match: { fingerprints: ["abcdef0123456789"] } }), source: { conversation: "explain-0123456789", by: "claude-code" } }, T);
+		const exId = String(ex.json?.id ?? "");
+		const exDraft = m.getDraft(exId);
+		const tr = await req("POST", "/v1/memory/drafts", { ...c(14, { match: { fingerprints: ["abcdef0123456780"] } }), source: { conversation: "incident-0123456789", by: "explain" } }, T);
+		const trDraft = m.getDraft(String(tr.json?.id ?? ""));
+		const near = await req("POST", "/v1/memory/drafts", { ...c(15, { match: { fingerprints: ["abcdef0123456781"] } }), source: { conversation: "explain-0123456789a" } }, T);
+		const nearDraft = m.getDraft(String(near.json?.id ?? ""));
+		check("memory route: the agent's token files a draft from explain-<10 hex> as by explain (a claimed claude-code is ignored), an incident-* conversation claiming explain is filed as triage, and an explain-like name that does not match is triage; the audit-facing draft names explain",
+			ex.status === 201 && exDraft?.source.by === "explain" && exDraft?.source.conversation === "explain-0123456789"
+				&& tr.status === 201 && trDraft?.source.by === "triage" && near.status === 201 && nearDraft?.source.by === "triage",
+			[ex, tr, near].map((r) => `${r.status} ${r.text.slice(0, 100)}`).join(" | "));
+		writeFileSync(draftsFile, draftsOriginal);
 	}
 	// ---- no audit key: every memory write 503, nothing written ----
 	{

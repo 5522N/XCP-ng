@@ -41,11 +41,12 @@
 //   sr.<uuid>.used               an SR's physically used bytes (XO physical_usage), once per clock hour from the collector's
 //                                5-minute maintenance (digest storage forecast, roadmap 2.8); 400-day class, as hw.*
 // Marker kinds: plan ("<verb> <final status>"), boot ("host booted"), firmware ("<component> <old> -> <new>"),
-// bios ("ThermalConfig <old> -> <new>"), broker ("broker started"), hardware (A1 / A2 record opened).
+// bios ("ThermalConfig <old> -> <new>"), broker ("broker started"), hardware (A1 / A2 record opened),
+// trend ("controller +<n> C in <m> min (peak <p> C)", roadmap 3.6: a fast-rise finding first appeared).
 import { DatabaseSync } from "node:sqlite";
 
 export type Sample = { series: string; at: number; value: number };
-export type Marker = { at: number; kind: "plan" | "boot" | "firmware" | "bios" | "broker" | "hardware"; label: string };
+export type Marker = { at: number; kind: "plan" | "boot" | "firmware" | "bios" | "broker" | "hardware" | "trend"; label: string };
 export type SeriesOut = { name: string; step: "raw" | "5m" | "1h"; points: [number, number | null][] };
 export type MetricsQuery = { series: string[]; from: number; to: number; maxPoints?: number };
 export type MetricsResult = { series: SeriesOut[]; markers: Marker[]; error?: string };

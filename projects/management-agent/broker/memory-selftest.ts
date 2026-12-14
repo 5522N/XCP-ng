@@ -192,6 +192,17 @@ export async function memorySelftest(check: Check): Promise<void> {
 				why(() => ds.addDraft(content(21, fpc(21)), src)) === "409:open_limit" && why(() => ds.addDraft(content(2, fpc(1)), src)) === "409:open_limit");
 			check("drafts: bad content is refused 400 and a bad source too",
 				thrown(() => ds.addDraft(content(1, { title: "" }), src)) === "400" && thrown(() => ds.addDraft(content(22), { conversation: "x", by: "agent" as any })) === "400");
+			// Roadmap 3.6 (Ruling M): by "explain" only with an explain-<10 hex> conversation, and such a conversation never files as triage.
+			const dx = createMemory(join(dir, "drafts-explain"), deps); // a fresh store: the numbering below must not move
+			const ex = dx.addDraft(content(23, fpc(23)), { conversation: "explain-0123456789", by: "explain" });
+			check("drafts (3.6): by explain with explain-0123456789 is accepted and stored as explain",
+				ex.source.by === "explain" && ex.source.conversation === "explain-0123456789" && dx.getDraft(ex.id)?.source.by === "explain");
+			check("drafts (3.6): by explain with an incident-* or a malformed explain conversation is 400",
+				thrown(() => dx.addDraft(content(24, fpc(24)), { conversation: "incident-abc", by: "explain" })) === "400"
+				&& thrown(() => dx.addDraft(content(24, fpc(24)), { conversation: "explain-0123456789a", by: "explain" })) === "400"
+				&& thrown(() => dx.addDraft(content(24, fpc(24)), { conversation: "explain-0123456XYZ", by: "explain" })) === "400");
+			check("drafts (3.6): by triage with an explain-* conversation is 400",
+				thrown(() => dx.addDraft(content(24, fpc(24)), { conversation: "explain-0123456789", by: "triage" })) === "400");
 			ds.setDraft("d2", "dismissed");
 			check("drafts: dismissing one frees a place", ds.addDraft(content(21, fpc(21)), src).id === "d21");
 			check("drafts: setDraft on a non-open draft is 409, an unknown one 404",
