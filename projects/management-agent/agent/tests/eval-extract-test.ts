@@ -196,12 +196,17 @@ check("CLI warns on stderr, still prints the summary line", wr.stderr.includes(`
 	e3(604, EX, "pi.tool-result", [result("x2", "hardware_status", "{\"fans\": []}")]);
 	e3(605, EX, "pi.assistant", [asst({ type: "text", text: "VERDICT: watch\nCAUSE: dust" })]);
 	d3.prepare("INSERT INTO submissions VALUES (?, ?, NULL, ?, ?)").run(600, EX, "done", JSON.stringify({ id: 600, conversationId: EX, type: "input", status: "done", entry: 601, answer: 605 }));
+	// Review fix I4: the owner's panel follow-up in the same explain-* conversation (no item heading, no VERDICT line) is no case.
+	e3(611, EX, "pi.user", [user("Why do you think it is dust?")]);
+	e3(612, EX, "pi.assistant", [asst({ type: "text", text: "Because the inlet temperature is steady." })]);
+	d3.prepare("INSERT INTO submissions VALUES (?, ?, NULL, ?, ?)").run(610, EX, "done", JSON.stringify({ id: 610, conversationId: EX, type: "input", status: "done", entry: 611, answer: 612 }));
 	d3.close();
 	const outE = path.join(tmp, "casese");
 	const re = extract(exFile, outE);
 	const ce = loadCases(outE);
 	const byId = (id: string) => ce.find((c) => c.id === id);
 	check("R0: by default triage, incident-* AND explain-* conversations are read", re.cases === 3 && ce.map((c) => c.id).sort().join() === "t-100,t-500,t-600", JSON.stringify(re));
+	check("I4: an explain-* follow-up (no ITEM heading) is not extracted as a case", !byId("t-610") && re.cases === 3, JSON.stringify(re));
 	const x = byId("t-600");
 	check("R0: an explain-* case is kind explain with the recorded prompt, calls (refusal included) and answer",
 		x?.kind === "explain" && x.prompt.startsWith("Explain this item.") && x.calls.length === 2 && x.calls[0].name === "guest_diag" && x.calls[0].isError === true && x.reference.startsWith("VERDICT: watch"), JSON.stringify(x));

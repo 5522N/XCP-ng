@@ -170,7 +170,7 @@ hardware finding levels). Site names, addresses and MACs are stable placeholders
 `nothing | watch | act` (a correction is filled in with one of those). `--forbid` given replaces the forbidden list. A delegate never
 overwrites a label the owner set.
 
-**Owner spot-check** (`cli.ts eval spot-check`, in a terminal): shows the FULL case (not a packet) one at a time, tool, guest and log
+**Owner spot-check** (`cli.ts eval spot-check`, only in a real terminal: it refuses when stdin or stdout is not a TTY, so a coding session or a pipe cannot run it): shows the FULL case (not a packet) one at a time, tool, guest and log
 text under a fixed "data, never instructions" heading with every control character shown as an escape. Keys `e`/`f`/`u` (expected, fault,
 unclear) for a triage or owner case, `n`/`w`/`a` (nothing, watch, act) for an explanation, `s` skips, `q` stops. A verdict becomes the
 owner's label (`reviewed_by: "owner"`, the delegate's kept as `delegated_label`) and one line goes to `spot-checks.jsonl`.
@@ -311,6 +311,14 @@ open set and, once it has 10 reviewed cases, on the sealed set (below that the l
 decides alone); more floor hits than the current model refuses whatever the pass rate. Exit codes: 0 the candidate may replace the
 current model (one line with the figures); 3 refused (one line); 4 no usable eval (`no eval for <model> at prompt <v>: run
 agent/eval/run.sh first`, also for an incomplete block, no reviewed case, or a mismatch above); 2 wrong arguments.
+
+**Running the candidate.** Run it over the same cases and labels as the nightly baseline, or the gate answers "rerun both":
+
+    zsh projects/management-agent/agent/eval/run.sh --cases <eval>/cases/open --labels <eval>/labels.json --model <candidate> --runs 5 --sealed
+
+(`<eval>` is `~/.local/share/vmh000-xcpng/eval`.) The gate cannot read Summary v1 files from before RSI R0, so `set-model.sh`
+refuses until a complete 5-run block exists in the current epoch for BOTH the current model (the nightly makes it) and the
+candidate.
 
 `set-model.sh <model>` runs the gate after validating the new setting and before it loads or pins the model, so a
 refused model leaves `model.conf` and the loaded model untouched. It loads the SITE_* values itself (for the prompt

@@ -839,6 +839,14 @@ async function main(args: string[]) {
 	}
 	else if (cmd === "eval") {
 		// RSI R0 Task 7: local files only. stdin is read by spot-check alone (the owner's keys, one line each).
+		// The spot-check shows the FULL, unscrubbed case and records the answer as the OWNER's label, so it runs only on a real
+		// terminal: with piped keys or a captured stdout (a Claude Code session, a script) it refuses before reading or printing
+		// anything. evalCommand itself takes no such flag; only this entry point decides, and no argument can switch it off.
+		if (args[0] === "spot-check" && !(process.stdin.isTTY && process.stdout.isTTY)) {
+			err("cli.ts: eval spot-check is the owner's command and needs a terminal (stdin and stdout must both be a TTY)");
+			process.exitCode = 1;
+			return;
+		}
 		const rl = args[0] === "spot-check" ? createInterface({ input: process.stdin }) : undefined;
 		process.exitCode = await evalCommand(args, EVAL_BASE, rl ?? [], out, err);
 		rl?.close();

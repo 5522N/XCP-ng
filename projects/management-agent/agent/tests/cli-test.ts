@@ -348,7 +348,7 @@ try {
 		check("e2e eval packet: writes packets/t-1.md (mode 600) with the full SITE_* environment, no Keychain read", p3.code === 0 && existsSync(join(home, "packets", "t-1.md")) && (statSync(join(home, "packets", "t-1.md")).mode & 0o777) === 0o600 && !p3.stderr.includes("STUB"), J(p3));
 		const p3b = run(["eval", "label", "t-1", "fault"], "none");
 		const p4 = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, CLI, "eval", "spot-check"], { encoding: "utf8", input: "f\n", env: { ...process.env, HOME: tmp, CLI_TEST_REPLY: JSON.stringify("none") } });
-		check("e2e eval label then spot-check: the owner's keys are read from stdin", p3b.code === 0 && p4.status === 0 && /recorded t-1: you said fault/.test(p4.stdout) && !p4.stderr.includes("STUB"), J({ s: p4.status, o: p4.stdout.slice(-300), e: p4.stderr.slice(0, 200) }));
+		check("e2e eval label ok; eval spot-check with piped keys (no terminal) refuses: exit 1, one line, nothing of the case printed, no label changed", p3b.code === 0 && p4.status === 1 && /needs a terminal/.test(p4.stderr) && p4.stderr.trim().split("\n").length === 1 && p4.stdout === "" && !p4.stderr.includes("STUB") && !/spot-checks/.test(readdirSync(home).join()), J({ s: p4.status, o: p4.stdout.slice(-300), e: p4.stderr.slice(0, 200) }));
 	}
 	const w = run(["watch"], { status: 200, body: JSON.stringify(hostileWatch) });
 	const lines = w.stdout.replace(/\n$/, "").split("\n");

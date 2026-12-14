@@ -164,7 +164,7 @@ proves every owner network against every other; `ISO_DRY=1` only looks the sandb
 ## The frozen core (RSI R0)
 
 `projects/management-agent/frozen-core.txt` lists the paths (one glob per line, with its reason) that an agent-authored commit may
-never touch: the broker, the eval scorer, gate and runner, the nightly eval job and its LaunchAgent, the owner's reviewed labels, the change tools, the tool registry
+never touch: the broker, the eval scorer, gate and runner and everything they compute a score from (results, review, epoch, case hashes, default labels, prompt version, `src/explain.ts`'s answer parser), the nightly eval job and its LaunchAgent, the owner's reviewed labels, the change tools, the tool registry
 (`agent/src/skills.ts`, `sandbox.ts`), the hooks and the list itself. The point is that the loop which later improves the agent
 must not be able to edit what grades it, what it may do, or the rule that holds it. `.githooks/commit-msg` enforces it: a commit
 whose message carries the trailer `Agent-Authored: <role>` is refused (one line naming the first matching staged path) when a
@@ -189,7 +189,7 @@ built to be trusted (design `docs/superpowers/specs/2026-12-14-rsi-r0-yardstick-
 - **Sealed cases.** A third of new cases (first byte of SHA-256 over the case hash below 86) are sealed: their results stay on the
   Mac and only aggregates leave the eval folder. Seed cases are never sealed; a sealed case never moves to open.
 - **Review.** Only cases that count as reviewed enter a figure: an owner label always, a Claude Code first-pass label (from
-  scrubbed packets only, in a session the owner opens) while the owner agrees with at least 80 % of the last 20 spot-checks.
+  scrubbed packets only, in a session the owner opens) while the owner agrees with at least 80 % of the last 20 spot-checks. `cli.ts eval spot-check` shows full unscrubbed cases and records owner labels, so it is the owner's alone and refuses to run unless stdin and stdout are a terminal.
 - **Clef in shadow.** The clef decision model orders the review queue and screens tool text for instructions to an AI. It never
   labels, passes or gates; it is asked only by the nightly job, only while the agent is not busy, loaded for one burst and unloaded.
 - **The nightly job** (`agent/eval/nightly.zsh`, LaunchAgent `local.vmh000.eval-nightly`, 01:00 local, `RunAtLoad` false; log

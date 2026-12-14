@@ -392,7 +392,11 @@ async function main(): Promise<number> {
 		const listed = new Set(manifest.cases.map((k) => k.id));
 		const onDisk = new Set(all.map((c) => c.id));
 		const gone = [...listed].filter((id) => !onDisk.has(id) && !(!a.sealed && manifest.cases.find((k) => k.id === id)?.sealed));
-		if (gone.length) { say(`eval: epoch ${epoch} lists ${gone.length} case(s) that are not in the cases folders (first: ${gone[0]})`); return 65; }
+		// A listed case that is no longer on disk (deleted by hand, or a sealed one without --sealed is handled above) is SKIPPED with
+		// one warning line, not fatal: promoteEpoch writes a manifest only on a Monday with news, so a fatal exit here would stop the
+		// nightly every night until then. The case set of the results is built from the cases that ran, so the gate sees the smaller
+		// set as such; the nightly summary shows this line.
+		if (gone.length) say(`eval: epoch ${epoch} lists ${gone.length} case(s) that are not in the cases folders and are skipped (first: ${gone[0]})`);
 		const before = all.length;
 		all = all.filter((c) => listed.has(c.id));
 		if (all.length < before) say(`eval: epoch ${epoch}: ${before - all.length} case(s) outside its manifest are left out`);

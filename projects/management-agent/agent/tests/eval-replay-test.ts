@@ -395,6 +395,18 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 	check("a cases folder with no cases is refused, the earlier summary kept", w.code === 65 && fs.existsSync(sumFile) && model.reqs.length === before, w.err.slice(0, 200));
 	const o = await runRunner(mPort, aPort, ["--only", "t-nope"]);
 	check("--only naming no case is refused", o.code === 65 && readLines(resFile).length === 1, o.err.slice(0, 200));
+	// Review fix M2: a manifest that lists a case no longer on disk skips it with one warning line instead of stopping the run.
+	{
+		const evM = path.join(tmp, "ev-m2"); fs.mkdirSync(path.join(evM, "epochs"), { recursive: true, mode: 0o700 }); fs.chmodSync(evM, 0o700);
+		const { writeEpoch: wE } = await import("../eval/epoch.ts");
+		const { loadCases: lC } = await import("../eval/cases.ts");
+		const { caseHash: cH } = await import("../eval/case-facts.ts");
+		const c1 = lC(casesDir)[0];
+		wE(evM, { epoch: EPOCH, cases: [{ id: c1.id, hash: cH(c1), sealed: false }, { id: "t-gone", hash: "0".repeat(64), sealed: false }], labels: "l" });
+		const g = await runRunner(mPort, aPort, ["--eval-dir", evM, "--out", path.join(tmp, "out-m2")]);
+		check("M2: a manifest listing a case that is gone: the run goes on, one warning line names it, the present case ran",
+			g.code === 0 && /lists 1 case\(s\) that are not in the cases folders and are skipped \(first: t-gone\)/.test(g.err) && readLines(path.join(tmp, "out-m2", path.basename(resFile))).length === 1, JSON.stringify({ code: g.code, err: g.err.slice(0, 400) }));
+	}
 }
 {
 	// The per-case limit: the fake model never answers; the case is scored as a fail with verdictGot "none" and a note.
