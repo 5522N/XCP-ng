@@ -14,20 +14,24 @@
 // owner click and runs in the scheduler's background class (classOf), a click in the explain class. Late at 15 minutes, given
 // up (aborted, failed) at 45, driven by tick() and the injected clock. A restart fails whatever was queued or working.
 //
+// Task 5 adds: preExplainTick (explain unasked: new unusual stretches, fast rises and untriaged alerts, background class, at
+// most 30 a local day, never 00:30-03:00), stale answers (computed on read from facts refreshed at most once a minute),
+// follow-ups that give up like runs do (15 min late, 45 min closed), and the lesson draft with its evidence and its 409 words.
+//
 // The store (explain.ts loadStore/saveStore) holds kept answers AND the in-progress placeholders, so a restart can say
 // "failed: explain again" instead of losing the click. A corrupt store is never overwritten: every call answers 503.
 //
 // Limits: follow-up questions (ask) run outside the one-at-a-time queue (they go to the item's own conversation, whose own
 // input queue and the model scheduler serialise them). A click cannot overtake a pre-explanation that is ALREADY running (it
-// joins it if it is the same key, otherwise waits for that one run). Stale answers and the full lesson rules are Task 5's.
+// joins it if it is the same key, otherwise waits for that one run): one model slot, accepted by the owner's design.
 import fs from "node:fs";
 import path from "node:path";
-import { checkAnswer, convName, feedKey, JUDGED_SERIES, loadStore, parseAnswer, parseKey, prune, saveStore, type Explanation, type Given, type ParsedKey, type Store } from "./explain.ts";
+import { checkAnswer, convName, feedKey, JUDGED_SERIES, loadStore, parseAnswer, parseKey, prune, saveStore, staleReason, type Explanation, type Given, type ParsedKey, type Store } from "./explain.ts";
 import { compactMetrics } from "./skills.ts";
 import { normaliseAlert, type LedgerDoc } from "./ledger.ts";
 import { scrubShapes } from "./scrub.ts";
 import { incidentKey, type ContextAlert } from "./triage-context.ts";
-import { PATTERN_MAX, TITLE_MAX, CAUSE_MAX, FIX_MAX } from "./memory-view.ts";
+import { PATTERN_MAX, PATTERN_MIN_LITERAL, PLANS_MAX, TITLE_MAX, CAUSE_MAX, FIX_MAX } from "./memory-view.ts";
 import type { CallClass } from "./scheduler.ts";
 
 // ---- names -----------------------------------------------------------------------------------------------------------
@@ -52,6 +56,13 @@ export const RISE_MATCH_MS = 2 * 60_000;
 export const STRETCH_WINDOW_MS = 30 * 24 * 3600_000;
 /** Markers and metrics around an item: this much either side of it. */
 export const AROUND_MS = 2 * 3600_000;
+/** Pre-explaining (spec section 4): at most this many a local day; never from 00:30 up to (not including) 03:00 local (the
+ *  nightly backup and the 01:00 eval); only items from the last 12 hours (the first tick must not spend the day on history). */
+export const PRE_PER_DAY = 30;
+export const PRE_QUIET_FROM_MIN = 30, PRE_QUIET_TO_MIN = 180;
+export const PRE_RECENT_MS = 12 * 3600_000;
+/** How long stale facts (memory ids, ledger states, a stretch's current end) are reused before the broker is asked again. */
+const FACTS_TTL_MS = 60_000;
 const LAST_TIME_MAX = 3;
 const TEXT_CUT = 600, FIELD_CUT = 200, ANSWER_CUT = 4000, ASK_MAX = 1000, NOTE_MAX = 500, MARKERS_MAX = 40;
 
@@ -63,6 +74,8 @@ export type RunOutcome = { ok: true; text: string } | { ok: false; reason: strin
 export type Submitted = { done: Promise<RunOutcome>; abort(): Promise<void> };
 export type ExplainDeps = {
 	/** The Watch feed's items (oldest first, as the document holds them). */ feed(): Promise<FeedItem[]> | FeedItem[];
+	/** The ids of the memory entries that are CURRENT now (a cited id missing from it was superseded or retracted); undefined
+	 *  when they cannot be read (then no answer is called stale for its memory). Optional. */ memoryCurrent?(): Promise<Set<string> | undefined>;
 	/** The alert ledger (fingerprint → entry). */ ledger(): Promise<LedgerDoc | undefined> | LedgerDoc | undefined;
 	/** GET /v1/<path> on the broker (agent token, a short time limit). Throws on a non-2xx answer. */ brokerGet(path: string): Promise<unknown>;
 	/** POST /v1/<path> on the broker: only the lesson button uses it. */ brokerPost?(path: string, body: unknown): Promise<unknown>;
@@ -80,9 +93,12 @@ export type ExplainDeps = {
 export type Record_ = Explanation & { status?: "queued" | "working" | "failed"; by?: "owner" | "pre"; started?: string; reason?: string;
 	/** The model's whole reply, kept only when it had no verdict ("unparsed"), cut to 4,000 characters: data, render as text. */ raw?: string;
 	/** NEXT, kept only with an act verdict (the console's "propose next step"; the lesson's fix). */ next?: string;
-	asks: (Explanation["asks"][number] & { pending?: boolean })[] };
+	/** Made by the pre-explaining tick before the owner asked ("explained before you asked"); `pre_at` is when (the answer's time). */
+	pre?: true; pre_at?: string;
+	/** A follow-up: `pending` while unanswered, `late` (computed on read) after 15 minutes. */
+	asks: (Explanation["asks"][number] & { pending?: boolean; late?: boolean })[] };
 export type Status = { key: string; status: "kept" | "queued" | "working" | "late" | "failed"; position?: number; waiting?: number; started?: string; reason?: string; by?: "owner" | "pre"; explanation?: Record_ };
-export type ListRow = { key: string; kind: string; status: Status["status"]; verdict: string | null; at: string; by?: "owner" | "pre"; rating?: string; flags: string[] };
+export type ListRow = { key: string; kind: string; status: Status["status"]; verdict: string | null; at: string; by?: "owner" | "pre"; rating?: string; flags: string[]; pre?: true; stale?: string };
 
 /** A refusal with its HTTP status and a fixed one-line text (main.ts maps it to its own HttpError). */
 export class ExplainError extends Error {
@@ -177,6 +193,8 @@ export function createExplainEngine(deps: ExplainDeps) {
 
 	const queue: Job[] = [];
 	let running: Job | undefined;
+	/** The pre-explaining count for the local day (lazily set, and reset when the local date changes). */
+	let preDay: { day: string; n: number } | undefined;
 
 	function save() {
 		if (broken) return;
@@ -208,9 +226,55 @@ export function createExplainEngine(deps: ExplainDeps) {
 	const hasAnswer = (r: Record_ | undefined) => !!r && r.prompt_version !== "";
 	const ownerWaiting = () => queue.filter((j) => j.by === "owner").length;
 
+	// ---- stale answers (spec section 5): computed on read from facts the engine refreshed from the broker, the ledger and the
+	// memory store (refresh(), at most once a minute; tick() and every GET route call it). A failed read leaves the old facts.
+	type Facts = { at: number; memoryCurrent?: Set<string>; fixedAt: Map<string, number>; until: Map<string, number> };
+	let facts: Facts = { at: -Infinity, fixedAt: new Map(), until: new Map() };
+	let refreshing: Promise<void> | undefined;
+	const stretchId = (series: unknown, direction: unknown, since: unknown) => `${series}|${direction}|${since}`;
+	async function doRefresh(): Promise<void> {
+		const next: Facts = { at: deps.now(), memoryCurrent: facts.memoryCurrent, fixedAt: new Map(), until: new Map() };
+		try { const led: any = await deps.ledger(); for (const [id, e] of Object.entries<any>(led?.byId ?? {})) if (e?.state === "fixed" && typeof e.state_at === "string" && Number.isFinite(Date.parse(e.state_at))) next.fixedAt.set(id, Date.parse(e.state_at)); }
+		catch { next.fixedAt = facts.fixedAt; }
+		if (deps.memoryCurrent) { try { next.memoryCurrent = await deps.memoryCurrent(); } catch { /* keep the last facts */ } }
+		// A stretch's current end: one detector read per series that has a kept stretch answer, over the fixed 30 days.
+		const series = [...new Set(Object.values(store).filter((r) => r?.kind === "unusual" && hasAnswer(r) && !r.status && typeof r.snapshot?.series === "string").map((r) => String(r.snapshot.series)))];
+		const now = deps.now();
+		for (const sr of series) {
+			try {
+				const runs = (await deps.brokerGet(metricsPath([sr], now - STRETCH_WINDOW_MS, now, 10, true)) as any)?.unusual?.runs;
+				for (const x of Array.isArray(runs) ? runs : []) if (x && typeof x.until === "number") next.until.set(stretchId(x.series, x.direction, x.since), x.until);
+			} catch { for (const [k, v] of facts.until) if (k.startsWith(`${sr}|`)) next.until.set(k, v); }
+		}
+		facts = next;
+	}
+	/** Refresh the stale facts unless they are under a minute old (or `force`). Never throws. */
+	function refresh(force = false): Promise<void> {
+		if (broken || (!force && deps.now() - facts.at < FACTS_TTL_MS)) return Promise.resolve();
+		refreshing ??= doRefresh().catch(() => undefined).finally(() => { refreshing = undefined; });
+		return refreshing;
+	}
+	/** Why a KEPT answer may be out of date, or undefined. A cited memory entry that is no longer current counts as superseded
+	 *  or retracted; an alert counts as fixed only when the ledger's `fixed` was set AFTER the answer. */
+	function staleOf(r: Record_): string | undefined {
+		if (!hasAnswer(r) || r.status) return undefined;
+		const fp = typeof r.snapshot?.fp === "string" ? r.snapshot.fp : undefined;
+		const fixedAt = fp ? facts.fixedAt.get(fp) : undefined;
+		const gone = new Set(facts.memoryCurrent ? (r.memory_cited ?? []).filter((id) => !facts.memoryCurrent!.has(id)) : []);
+		const sn = r.snapshot ?? {};
+		const grown = r.kind === "unusual" ? facts.until.get(stretchId(sn.series, sn.direction, sn.since)) : undefined;
+		return staleReason(r, { supersededMemory: gone, fixedFps: fixedAt !== undefined && fixedAt > Date.parse(r.at) && fp ? new Set([fp]) : new Set(), ...(grown !== undefined ? { grownUntil: grown } : {}) }) ?? undefined;
+	}
+	/** The record as the caller sees it: the stale reason and each waiting follow-up's `late` (15 minutes) added on read. */
+	function view(r: Record_): Record_ {
+		const stale = staleOf(r), now = deps.now();
+		const asks = (r.asks ?? []).map((a) => (a.pending && now - Date.parse(a.at) >= LATE_MS ? { ...a, late: true } : a));
+		return { ...r, asks, ...(stale ? { stale } : {}) };
+	}
+
 	function statusOf(key: string): Status | undefined {
 		const r = store[key];
-		const prev = hasAnswer(r) ? { explanation: r } : {};
+		const prev = hasAnswer(r) ? { explanation: view(r) } : {};
 		if (running?.key === key) {
 			const late = running.started !== undefined && deps.now() - running.started >= LATE_MS;
 			return { key, status: late ? "late" : "working", by: running.by, ...(running.started !== undefined ? { started: iso(running.started) } : {}), ...prev };
@@ -220,7 +284,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 		if (!r) return undefined;
 		if (r.status === "failed") return { key, status: "failed", reason: r.reason ?? "explain again", ...prev };
 		if (r.status === "queued" || r.status === "working") return { key, status: "failed", reason: "not running: explain again", ...prev };
-		return { key, status: "kept", explanation: r };
+		return { key, status: "kept", explanation: view(r) };
 	}
 
 	// ---- resolution: key → item, rebuilt by code ----
@@ -409,7 +473,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 		const keep: Record_ = { key: job.key, kind: job.resolved.kind, snapshot: job.resolved.snapshot, at: iso(deps.now()), verdict: answer.verdict,
 			cause: oneLine(answer.cause, 1000), evidence: answer.evidence.slice(0, 20).map((e) => ({ text: oneLine(e.text, 400), ref: e.ref === null ? null : oneLine(e.ref, 80), ok: e.ok })),
 			memory_cited: memoryCited, flags: [...flags, ...(late ? ["late"] : []), ...(job.by === "pre" ? ["pre"] : [])], conv: job.conv, model: deps.model ?? "", prompt_version: PROMPT_VERSION,
-			asks: old?.asks ?? [], by: job.by, ...(answer.next && answer.verdict === "act" ? { next: oneLine(answer.next, 400) } : {}), ...(answer.verdict === null ? { raw: cut(raw, ANSWER_CUT) } : {}) };
+			asks: old?.asks ?? [], by: job.by, ...(job.by === "pre" ? { pre: true as const, pre_at: iso(deps.now()) } : {}), ...(answer.next && answer.verdict === "act" ? { next: oneLine(answer.next, 400) } : {}), ...(answer.verdict === null ? { raw: cut(raw, ANSWER_CUT) } : {}) };
 		store[job.key] = keep;
 		save();
 		log(`explain: kept ${job.key} (${answer.verdict ?? "unparsed"}${flags.length ? `; ${flags.join(", ")}` : ""})`);
@@ -422,7 +486,9 @@ export function createExplainEngine(deps: ExplainDeps) {
 		runJob(job).catch((e: any) => { if (!job.gaveUp) finish(job, { status: "failed", reason: `${oneLine(e?.message ?? e, 160)}: explain again` }); })
 			.finally(() => { if (running === job) running = undefined; pump(); });
 	}
+	let preEnqueued = 0; // counts pre jobs queued, so preExplainTick can tell a real enqueue from a join
 	function enqueue(r: Resolved, by: "owner" | "pre") {
+		if (by === "pre") preEnqueued++;
 		const job: Job = { key: r.key, by, resolved: r, conv: convName(r.key) };
 		if (by === "owner") {
 			// After every waiting owner click, before every pre request: a pre request never overtakes a click.
@@ -449,7 +515,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 		return true;
 	}
 
-	return {
+	const api = {
 		/** Explain a key: the kept answer at once (no model call), a join of a queued or running one, or a new queued run.
 		 *  `again` re-runs a kept answer (the console's "explain again"). Throws ExplainError 400 / 404 / 429 / 503. */
 		async request(key: string, by: "owner" | "pre" = "owner", opts: { again?: boolean } = {}): Promise<Status> {
@@ -502,6 +568,8 @@ export function createExplainEngine(deps: ExplainDeps) {
 			r.asks = [...(r.asks ?? []), entry].slice(-20);
 			save();
 			const settle = (answer: string) => {
+				// A question given up on at 45 minutes (tick) is closed: a late answer is ignored, as for a run.
+				if (!entry.pending) return;
 				entry.answer = cut(answer, ANSWER_CUT); delete entry.pending;
 				save();
 			};
@@ -525,25 +593,45 @@ export function createExplainEngine(deps: ExplainDeps) {
 			return statusOf(key)!;
 		},
 		/** "Make it a lesson": a memory DRAFT filed by code (never the model) through the broker's draft route, from a kept answer
-		 *  of a feed alert. The broker files it as by "explain" from the explain-* conversation name (Ruling M); it waits for the
-		 *  owner's Touch ID like every draft. Task 5 refines the body (evidence, pattern rules). */
+		 *  of a feed alert. The broker files it as by "explain" from the explain-* conversation name (Ruling M: this body never
+		 *  names `by`); it waits for the owner's Touch ID like every draft. Match: the alert's fingerprint, or (no fingerprint) its
+		 *  duty plus a pattern made from the normalised text with every number placeholder as `*`. `evidence` is for the owner's
+		 *  eyes on the broker page only: the alert line and the plans the answer cited. A broker 409 is told in its own reason. */
 		async lesson(key: string): Promise<{ draft: string }> {
 			const p = keyOrThrow(key);
 			guard();
+			if (p.kind !== "feed") throw new ExplainError(400, "lessons come from alerts");
 			const r = store[key];
-			if (p.kind !== "feed" || r?.kind !== "feed") throw new ExplainError(400, "lessons come from alerts");
 			if (!hasAnswer(r) || r.status || !r.verdict) throw new ExplainError(409, "explain it first");
+			if (r.kind !== "feed") throw new ExplainError(400, "lessons come from alerts");
 			if (!deps.brokerPost) throw new ExplainError(503, "lessons are not available");
 			const s = r.snapshot;
 			const fp = typeof s.fp === "string" && /^[0-9a-f]{16}$/.test(s.fp) ? s.fp : undefined;
-			const pattern = cut(normaliseAlert(String(s.text ?? "")).replace(/[0-9]+/g, "*").replace(/\*{2,}/g, "*"), PATTERN_MAX);
-			const match = fp ? { fingerprints: [fp] } : { duty: String(s.duty ?? ""), pattern };
-			const cause = cut(r.cause || "not given", CAUSE_MAX);
-			const body = { match, title: cut(oneLine(r.cause, TITLE_MAX) || "Explained alert", TITLE_MAX), cause, fix: cut(oneLine(r.next, FIX_MAX) || "not known yet: the explanation proposed no step", FIX_MAX),
-				plans: [], refs: [], source: { conversation: r.conv } };
+			let match: { fingerprints: string[] } | { duty: string; pattern: string };
+			if (fp) match = { fingerprints: [fp] };
+			else {
+				const duty = String(s.duty ?? "").toLowerCase();
+				if (!/^[a-z][a-z0-9_.:-]{0,39}$/.test(duty)) throw new ExplainError(400, "the alert's duty cannot be used in a match");
+				// normaliseAlert folds every number, time, address and id into a <placeholder>: each becomes `*` (the broker's only
+				// wildcard), so the pattern fits the next alert of the same kind. Digits that are part of a name stay literal.
+				const pattern = cut(normaliseAlert(String(s.text ?? "")).replace(/<[a-z0-9]+>/g, "*").replace(/\*(?:\s*\*)+/g, "*"), PATTERN_MAX);
+				if (pattern.replace(/\*/g, "").trim().length < PATTERN_MIN_LITERAL) throw new ExplainError(400, "the alert has too little fixed text to make a pattern");
+				match = { duty, pattern };
+			}
+			const plans = [...new Set(r.evidence.filter((e) => e.ok && e.ref && /^plan p-[a-z0-9]{10,40}$/.test(e.ref)).map((e) => e.ref!.slice(5)))].slice(0, PLANS_MAX);
+			const body = { match, title: cut(oneLine(r.cause, TITLE_MAX) || "Explained alert", TITLE_MAX), cause: cut(r.cause || "not given", CAUSE_MAX),
+				fix: cut(oneLine(r.next, FIX_MAX) || "not known yet: the explanation proposed no step", FIX_MAX), plans: [] as string[], refs: [] as string[],
+				evidence: { alerts: [oneLine(s.text, 200)].filter(Boolean), plans }, source: { conversation: r.conv } };
 			let res: any;
 			try { res = await deps.brokerPost("memory/drafts", body); }
-			catch (e: any) { throw new ExplainError(e?.status === 409 ? 409 : 502, e?.status === 409 ? "the broker refused it (an open draft already covers this alert, or 20 drafts are open)" : "the broker could not file the draft"); }
+			catch (e: any) {
+				if (e?.status === 409) {
+					const why = ({ open_limit: "20 drafts are already open: confirm or dismiss some on the memory page first", fingerprint_open: "a draft for this alert is already open",
+						target_open: "a draft for the same entry is already open", owner_entry: "an owner entry already covers this" } as Record<string, string>)[String(e?.reason)];
+					throw new ExplainError(409, why ? `${why} (${e.reason})` : "the broker refused the draft (409)");
+				}
+				throw new ExplainError(e?.status === 400 ? 400 : 502, e?.status === 400 ? `the broker refused the draft: ${oneLine(String(e?.message ?? "").replace(/^broker:\s*/, ""), 160)}` : "the broker could not file the draft");
+			}
 			const id = typeof res?.id === "string" && /^d[1-9][0-9]{0,5}$/.test(res.id) ? res.id : typeof res?.id === "number" && Number.isSafeInteger(res.id) ? `d${res.id}` : "(no id given)";
 			r.lesson = { at: iso(deps.now()), draft: id };
 			save();
@@ -556,12 +644,29 @@ export function createExplainEngine(deps: ExplainDeps) {
 			if (!Number.isFinite(from) && from !== -Infinity) throw new ExplainError(400, "since must be an ISO time");
 			// A record whose key field differs from its map key (a hand edit) is skipped, never a failure (fix round 1).
 			return Object.entries(store).filter(([k, r]) => r && typeof r === "object" && r.key === k && Date.parse(r.at) >= from).map(([, r]) => r).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
-				.map((r) => { const st = statusOf(r.key)!; return { key: r.key, kind: r.kind, status: st.status, verdict: hasAnswer(r) ? r.verdict : null, at: r.at, ...(r.by ? { by: r.by } : {}), ...(r.rating ? { rating: r.rating } : {}), flags: r.flags ?? [] }; });
+				.map((r) => { const st = statusOf(r.key)!; return { key: r.key, kind: r.kind, status: st.status, verdict: hasAnswer(r) ? r.verdict : null, at: r.at, ...(r.by ? { by: r.by } : {}), ...(r.rating ? { rating: r.rating } : {}), flags: r.flags ?? [], ...(r.pre ? { pre: true as const } : {}), ...(staleOf(r) ? { stale: staleOf(r)! } : {}) }; });
 		},
-		/** Every 30 s from main.ts: a run past 45 minutes is aborted and failed ("late" between 15 and 45 is computed on read). */
+		/** Bring the stale facts up to date (at most once a minute): main.ts calls it before every explain route (request, get, list),
+		 *  tick() every 30 s. request() itself reads nothing for a kept answer (Review Focus 3), so the stale reason it returns is as old as
+		 *  the last refresh. */
+		refresh(): Promise<void> { return refresh(); },
+		/** Every 30 s from main.ts: a run past 45 minutes is aborted and failed ("late" between 15 and 45 is computed on read); a
+		 *  follow-up question unanswered for 45 minutes is closed the same way (its conversation stopped, the answer a fixed line),
+		 *  or the next question would be refused until a restart. */
 		async tick(): Promise<void> {
+			await refresh();
+			const now = deps.now();
+			if (!broken) for (const r of Object.values(store)) {
+				const waiting = (Array.isArray(r?.asks) ? r.asks : []).filter((a) => a?.pending && now - Date.parse(a.at) >= GIVE_UP_MS);
+				if (!waiting.length) continue;
+				for (const a of waiting) { delete a.pending; a.answer = "(no answer: gave up after 45 minutes)"; }
+				// The item's conversation runs nothing else while a question waits (ask() refuses during a run), so stopping it is safe.
+				if (running?.key !== r.key && deps.abortConversation) deps.abortConversation(r.conv).catch(() => undefined);
+				save();
+				log(`explain: gave up on a follow-up to ${r.key} after 45 minutes`);
+			}
 			const j = running;
-			if (!j || j.started === undefined || deps.now() - j.started < GIVE_UP_MS) return;
+			if (!j || j.started === undefined || now - j.started < GIVE_UP_MS) return;
 			j.gaveUp = true;
 			try { await j.abort?.(); } catch { /* best effort */ }
 			finish(j, { status: "failed", reason: "gave up after 45 minutes: explain again" });
@@ -569,11 +674,64 @@ export function createExplainEngine(deps: ExplainDeps) {
 			if (running === j) running = undefined;
 			pump();
 		},
+		/** Explain unasked (spec section 4), once a minute from main.ts: new unusual stretches and fast rises on the judged
+		 *  temperature series, and alert-level feed items that no triage report covered (no `conv`, duty not triage), from the
+		 *  last 12 hours. Limits: never 00:30 up to 03:00 local (`now`'s local clock), at most 30 queued per local day (the count
+		 *  restarts at local midnight, and from the store after a restart), items already explained are skipped unless their
+		 *  answer is stale, and when more are due than the day has room for the NEWEST are taken, oldest of those first. Runs in
+		 *  the scheduler's background class, behind every owner click. Returns the keys queued. */
+		async preExplainTick(now: number = deps.now()): Promise<string[]> {
+			if (broken) return [];
+			const d = new Date(now), mins = d.getHours() * 60 + d.getMinutes();
+			if (mins >= PRE_QUIET_FROM_MIN && mins < PRE_QUIET_TO_MIN) return [];
+			const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+			const dayOf = (ms: number) => { const x = new Date(ms); return `${x.getFullYear()}-${pad(x.getMonth() + 1)}-${pad(x.getDate())}`; };
+			if (preDay?.day !== day) preDay = { day, n: Object.values(store).filter((r) => r?.by === "pre" && dayOf(Date.parse(r.at)) === day).length };
+			let room = PRE_PER_DAY - preDay.n;
+			if (room <= 0) return [];
+			await refresh();
+			const since = now - PRE_RECENT_MS;
+			const cands: { key: string; t: number }[] = [];
+			try {
+				for (const i of await feedItems()) {
+					const t = typeof i?.at === "string" ? Date.parse(i.at) : NaN;
+					if (i && Number.isFinite(t) && t >= since && t <= now && i.level === "alert" && i.duty !== "triage" && !i.conv) cands.push({ key: feedKey(i), t });
+				}
+			} catch { /* no feed: the metrics below may still give candidates */ }
+			try {
+				const body: any = await deps.brokerGet(metricsPath([...JUDGED_SERIES], now - STRETCH_WINDOW_MS, now, 10, true));
+				for (const r of Array.isArray(body?.unusual?.runs) ? body.unusual.runs : [])
+					if (r && (JUDGED_SERIES as readonly string[]).includes(r.series) && (r.direction === "up" || r.direction === "down") && Number.isSafeInteger(r.since) && typeof r.until === "number" && r.until >= since && r.since <= now)
+						cands.push({ key: `unusual:${r.series}:${r.direction}:${r.since}`, t: r.since });
+				for (const m of (Array.isArray(body?.markers) ? body.markers : []).filter(isMarker))
+					if (m.kind === "trend" && Number.isSafeInteger(m.at) && m.at >= since && m.at <= now && typeof m.label === "string") {
+						const trend = m.label.startsWith(TREND_LABEL["trend:ctrl"]) ? "trend:ctrl" : m.label.startsWith(TREND_LABEL["trend:inlet"]) ? "trend:inlet" : undefined;
+						if (trend) cands.push({ key: `rise:${m.at}:${trend}`, t: m.at });
+					}
+			} catch { /* the detector is down: feed items still go */ }
+			const todo = new Map<string, { t: number; again: boolean }>();
+			for (const c of cands) {
+				const rec = store[c.key];
+				if (rec) { if (rec.status || !hasAnswer(rec) || !staleOf(rec)) continue; todo.set(c.key, { t: c.t, again: true }); }
+				else todo.set(c.key, { t: c.t, again: false });
+			}
+			const picked = [...todo.entries()].sort((a, b) => a[1].t - b[1].t).slice(-room);
+			const queued: string[] = [];
+			for (const [key, v] of picked) {
+				const before = preEnqueued;
+				try { await api.request(key, "pre", { again: v.again }); }
+				catch (e: any) { if (e?.status === 429) break; continue; } // 404: the item is gone; 429: the pre queue is full
+				if (preEnqueued > before) { queued.push(key); preDay.n++; room--; }
+			}
+			if (queued.length) log(`explain: pre-explaining ${queued.length} item(s) (${preDay.n} of ${PRE_PER_DAY} today)`);
+			return queued;
+		},
 		/** The scheduler's class for a conversation the engine is running in: background while it pre-explains there, else undefined
 		 *  (the name's own class, explain). */
 		classOf(conv: string): CallClass | undefined {
 			return running && running.conv === conv && running.by === "pre" ? "background" : undefined;
 		},
 	};
+	return api;
 }
 export type ExplainEngine = ReturnType<typeof createExplainEngine>;

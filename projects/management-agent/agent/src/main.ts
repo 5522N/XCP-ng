@@ -649,6 +649,9 @@ explainEngine = createExplainEngine({
 	ledger: async () => ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} },
 	brokerGet: (p) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, p),
 	brokerPost: (p, b) => brokerPost({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, p, b),
+	// The ids of the CURRENT memory entries: a cited id that is missing was superseded or retracted (stale answers). An unreadable
+	// answer is "unknown" (undefined), never "everything is gone".
+	memoryCurrent: async () => { const f = memoryFacts(await brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, "memory")); return f.error ? undefined : new Set(f.entries.map((e) => e.id)); },
 	submit: async (name, text) => {
 		await restoreOnUse(name);
 		const conv: any = await conversationByName(name, true);
@@ -682,6 +685,8 @@ async function explainRoute(req: IncomingMessage, url: URL): Promise<unknown | u
 	if (url.pathname !== "/api/explain" && !url.pathname.startsWith("/api/explain/")) return undefined;
 	if (!eng) throw new HttpError(503, "explanations are not ready");
 	try {
+		// Stale answers are computed from facts the engine refreshes at most once a minute; bring them up to date before a read.
+		await eng.refresh();
 		if (url.pathname === "/api/explain") {
 			if (req.method === "POST") {
 				const body = await readBody(req);
@@ -1256,6 +1261,8 @@ function reportAnswer(reportId: string, subId: unknown, r: any, conv?: string) {
 }
 
 setInterval(() => { triageTick().catch(() => {}); }, 60_000).unref();
+// Roadmap 3.6 (Task 5): explain, unasked, what is new and untriaged (background class; at most 30 a day, never 00:30-03:00).
+setInterval(() => { explainEngine?.preExplainTick().catch((e: any) => log(`explain: pre-explaining failed: ${String(e?.message ?? e).slice(0, 120)}`)); }, 60_000).unref();
 
 // ---- Roadmap 3.3 Task 5: the incident memory's computed figures (memory-insight.ts) ---------------------------------------
 // Every MEMORY_INSIGHT_MS: the current entries (GET /v1/memory), the alert ledger, the reports state and the entries' plan
