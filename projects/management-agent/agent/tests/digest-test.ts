@@ -301,6 +301,11 @@ check("a non-finite built or window does not throw; built is then empty ('unknow
 	check("explanations (since): the live view lists them as the daily does", xl(build("since", { rows: [row(k1)] }, [dep()])).length === 1);
 	const wk = build("weekly", { rows: [row("feed:aaaaaaaaaaaa", { rating: "right" }), row("feed:bbbbbbbbbbbb", { rating: "right" }), row("feed:cccccccccccc", { rating: "wrong" }), row("feed:dddddddddddd"), row("feed:eeeeeeeeeeee", { at: "2026-11-01T00:00:00.000Z", rating: "right" }), row("feed:ffffffffffff", { status: "failed" })] }, [dep()]);
 	check("explanations (weekly): the tally of the period's kept answers, no stretch lines", JSON.stringify(xl(wk)) === JSON.stringify(["Explanations: 2 right, 1 wrong, 1 unrated."]), JSON.stringify(xl(wk)));
+	// I1 (final fix wave): ratings count by when they were given (rated_at, the answer's time for older rows without it): an
+	// answer kept before the period but rated inside it counts; one rated after the period does not (and is not unrated either).
+	const wkR = build("weekly", { rows: [row("feed:aaaaaaaaaaaa", { at: "2026-11-01T00:00:00.000Z", rating: "wrong", rated_at: "2026-12-12T05:00:00.000Z" }),
+		row("feed:bbbbbbbbbbbb", { rating: "right", rated_at: "2026-12-30T00:00:00.000Z" }), row("feed:cccccccccccc", { rating: "right", rated_at: "2026-12-12T06:00:00.000Z" }), row("feed:dddddddddddd")] }, [dep()]);
+	check("explanations (weekly, I1): ratings are tallied by rated_at, unrated by the answer's time", JSON.stringify(xl(wkR)) === JSON.stringify(["Explanations: 1 right, 1 wrong, 1 unrated."]), JSON.stringify(xl(wkR)));
 	check("explanations (weekly): no kept answer in the period gives no section", (build("weekly", { rows: [row("feed:eeeeeeeeeeee", { at: "2026-11-01T00:00:00.000Z" })] }).sections as any).explanations === undefined);
 	const dx = build("daily", { unreadable: "the explanations could not be read" });
 	check("explanations: an unreadable source is one line naming it", JSON.stringify(xl(dx)) === JSON.stringify(["Could not read the explanations: the explanations could not be read."]), JSON.stringify(xl(dx)));

@@ -494,7 +494,9 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		const rows = await deps.explained!(Math.min(from, to - 1));
 		if (!Array.isArray(rows)) throw new Malformed("the answer was malformed");
 		return { rows: rows.filter(isObj).map((r) => ({ key: str(r.key) ? r.key : "", kind: str(r.kind) ? r.kind : "", status: str(r.status) ? r.status : "", verdict: str(r.verdict) ? r.verdict : null,
-			at: str(r.at) ? r.at : "", ...(str(r.rating) ? { rating: r.rating } : {}) })).filter((r) => r.key && r.at) };
+			at: str(r.at) ? r.at : "", ...(str(r.rating) ? { rating: r.rating } : {}),
+			// I1: when the rating was given (the weekly tally counts by it); only a strict ISO time passes.
+			...(str(r.rated_at) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(r.rated_at) ? { rated_at: r.rated_at } : {}) })).filter((r) => r.key && r.at) };
 	}, () => "the explanations could not be read") : undefined;
 	// Task 6b, ambition 5: the owner's decisions (in-process, from decisions.json).
 	const decisions = await source(async () => {

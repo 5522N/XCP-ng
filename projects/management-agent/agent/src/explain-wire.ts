@@ -26,7 +26,7 @@
 // joins it if it is the same key, otherwise waits for that one run): one model slot, accepted by the owner's design.
 import fs from "node:fs";
 import path from "node:path";
-import { checkAnswer, convName, feedKey, JUDGED_SERIES, loadStore, parseAnswer, parseKey, prune, saveStore, staleReason, type Explanation, type Given, type ParsedKey, type Store } from "./explain.ts";
+import { checkAnswer, convName, feedKey, JUDGED_SERIES, loadStore, parseAnswer, parseKey, PRIOR_MAX, prune, saveStore, staleReason, type Explanation, type Given, type ParsedKey, type PriorAnswer, type Store } from "./explain.ts";
 import { compactMetrics } from "./skills.ts";
 import { normaliseAlert, type LedgerDoc } from "./ledger.ts";
 import { scrubShapes } from "./scrub.ts";
@@ -103,7 +103,7 @@ export type Record_ = Explanation & { status?: "queued" | "working" | "failed"; 
 export type LastRow = { key: string; at: string; verdict: string | null; cause: string; rating?: "right" | "wrong"; rating_note?: string };
 export type Status = { key: string; status: "kept" | "queued" | "working" | "late" | "failed"; position?: number; waiting?: number; started?: string; reason?: string; by?: "owner" | "pre"; explanation?: Record_;
 	/** With an explanation: the earlier answers of the same kind (earlierOf), for the panel's "last time". */ last?: LastRow[] };
-export type ListRow = { key: string; kind: string; status: Status["status"]; verdict: string | null; at: string; by?: "owner" | "pre"; rating?: string; flags: string[]; pre?: true; stale?: string };
+export type ListRow = { key: string; kind: string; status: Status["status"]; verdict: string | null; at: string; by?: "owner" | "pre"; rating?: string; rated_at?: string; flags: string[]; pre?: true; stale?: string };
 
 /** A refusal with its HTTP status and a fixed one-line text (main.ts maps it to its own HttpError). */
 export class ExplainError extends Error {
@@ -396,9 +396,18 @@ export function createExplainEngine(deps: ExplainDeps) {
 		};
 		return Object.values(store).filter(same).sort((x, y) => Date.parse(y.at) - Date.parse(x.at)).slice(0, LAST_TIME_MAX);
 	}
-	/** "Last time" for the prompt: verdict and cause only, with a wrong rating's note in the owner's words. */
-	function lastTime(r: Resolved): string[] {
-		return earlierOf(r).map((e) => `${localStamp(Date.parse(e.at))} verdict ${e.verdict ?? "unparsed"}: ${oneLine(e.cause, FIELD_CUT)}${e.rating === "wrong" && e.rating_note ? ` (the owner said: ${oneLine(e.rating_note, 200)})` : e.rating ? ` (rated ${e.rating})` : ""}`);
+	/** One "last time" line: verdict and cause only, with a wrong rating's note in the owner's words. */
+	const lastLine = (e: { at: string; verdict: string | null; cause: string; rating?: string; rating_note?: string }) =>
+		`${localStamp(Date.parse(e.at))} verdict ${e.verdict ?? "unparsed"}: ${oneLine(e.cause, FIELD_CUT)}${e.rating === "wrong" && e.rating_note ? ` (the owner said: ${oneLine(e.rating_note, 200)})` : e.rating ? ` (rated ${e.rating})` : ""}`;
+	/** "Last time" for the prompt: other items of the same kind (earlierOf). */
+	function lastTime(r: Resolved): string[] { return earlierOf(r).map(lastLine); }
+	/** "Last time (this item)" (I1): the answer a re-run replaces and its prior[] (newest first, at most 3), each with the
+	 *  owner's rating of THAT answer, so a "wrong" note reaches the item's own re-run. */
+	function lastTimeThis(key: string): string[] {
+		const rec = store[key];
+		if (!rec) return [];
+		const own: PriorAnswer[] = hasAnswer(rec) ? [{ verdict: rec.verdict, cause: rec.cause, at: rec.at, ...(rec.rating ? { rating: rec.rating } : {}), ...(rec.rating_note ? { rating_note: rec.rating_note } : {}) }] : [];
+		return [...own, ...(Array.isArray(rec.prior) ? rec.prior : [])].filter((e) => e && typeof e.at === "string").slice(0, PRIOR_MAX).map(lastLine);
 	}
 	async function buildPrompt(r: Resolved): Promise<{ prompt: string; given: Given }> {
 		const s = r.snapshot;
@@ -444,6 +453,9 @@ export function createExplainEngine(deps: ExplainDeps) {
 		if (!(to > from)) to = from + 60_000;
 		const a = await around(from, to, full);
 		lines.push(...a.lines);
+		// I1: this item's own earlier answers first (a re-run), then other items of the same kind.
+		const own = lastTimeThis(r.key);
+		if (own.length) lines.push(...section("LAST TIME (this item: its earlier answers; verdict and cause only)", own));
 		lines.push(...section("LAST TIME (earlier explanations of the same kind; verdict and cause only)", lastTime(r)));
 		const prompt = scrubShapes([explainInstructions(), "", ...lines].join("\n"));
 		const given: Given = { memoryIds: memoryIdsOf(context), plans: new Set([...a.plans, ...planIdsIn(context)]), markers: a.markers, series: a.series, from, to, reports: reportIdsIn(context) };
@@ -493,14 +505,17 @@ export function createExplainEngine(deps: ExplainDeps) {
 		const late = deps.now() - (job.started ?? deps.now()) >= LATE_MS;
 		const memoryCited = [...new Set(answer.evidence.filter((e) => e.ok && e.ref && /^memory m[0-9]+$/.test(e.ref)).map((e) => e.ref!.slice(7)))];
 		const old = store[job.key];
+		const prior: PriorAnswer[] = old && hasAnswer(old)
+			? [{ verdict: old.verdict, cause: old.cause, at: old.at, ...(old.rating ? { rating: old.rating } : {}), ...(old.rating_note ? { rating_note: old.rating_note } : {}) }, ...(Array.isArray(old.prior) ? old.prior : [])].slice(0, PRIOR_MAX)
+			: (Array.isArray(old?.prior) ? old!.prior : []);
 		const keep: Record_ = { key: job.key, kind: job.resolved.kind, snapshot: job.resolved.snapshot, at: iso(deps.now()), verdict: answer.verdict,
 			cause: oneLine(answer.cause, 1000), evidence: answer.evidence.slice(0, 20).map((e) => ({ text: oneLine(e.text, 400), ref: e.ref === null ? null : oneLine(e.ref, 80), ok: e.ok })),
 			memory_cited: memoryCited, flags: [...flags, ...(late ? ["late"] : []), ...(job.by === "pre" ? ["pre"] : [])], conv: job.conv, model: deps.model ?? "", prompt_version: PROMPT_VERSION,
 			asks: old?.asks ?? [], by: job.by,
-			// A re-run (the owner's "explain again", or the pre tick re-explaining a stale answer unasked) keeps what the owner did:
-			// the rating and its note (which feed "the owner said" into the next prompt) and the lesson link. The rating was given to
-			// the EARLIER answer; the owner may re-rate the new one.
-			...(old?.rating ? { rating: old.rating } : {}), ...(old?.rating_note ? { rating_note: old.rating_note } : {}), ...(old?.lesson ? { lesson: old.lesson } : {}),
+			// I1 (final fix wave): a re-run (the owner's "explain again", or the pre tick) moves the answer it replaces into prior[]
+			// with the owner's rating and note of THAT answer (newest first, at most 3); the new answer starts unrated, so an
+			// export never labels an answer the owner did not judge. The lesson link and the follow-ups stay with the item.
+			...(prior.length ? { prior } : {}), ...(old?.lesson ? { lesson: old.lesson } : {}),
 			...(job.by === "pre" ? { pre: true as const, pre_at: iso(deps.now()) } : {}), ...(answer.next && answer.verdict === "act" ? { next: oneLine(answer.next, 400) } : {}), ...(answer.verdict === null ? { raw: cut(raw, ANSWER_CUT) } : {}) };
 		store[job.key] = keep;
 		save();
@@ -615,6 +630,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 			const r = store[key];
 			if (!hasAnswer(r)) throw new ExplainError(409, "nothing explained yet");
 			r.rating = rating;
+			r.rated_at = iso(deps.now()); // I1: the weekly tally counts by when it was rated
 			const n = typeof note === "string" ? oneLine(note, NOTE_MAX) : "";
 			if (n) r.rating_note = n; else delete r.rating_note;
 			save();
@@ -670,9 +686,11 @@ export function createExplainEngine(deps: ExplainDeps) {
 			guard();
 			const from = typeof since === "number" ? since : typeof since === "string" && since ? Date.parse(since) : -Infinity;
 			if (!Number.isFinite(from) && from !== -Infinity) throw new ExplainError(400, "since must be an ISO time");
-			// A record whose key field differs from its map key (a hand edit) is skipped, never a failure (fix round 1).
-			return Object.entries(store).filter(([k, r]) => r && typeof r === "object" && r.key === k && Date.parse(r.at) >= from).map(([, r]) => r).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
-				.map((r) => { const st = statusOf(r.key, false)!; return { key: r.key, kind: r.kind, status: st.status, verdict: hasAnswer(r) ? r.verdict : null, at: r.at, ...(r.by ? { by: r.by } : {}), ...(r.rating ? { rating: r.rating } : {}), flags: r.flags ?? [], ...(r.pre ? { pre: true as const } : {}), ...(staleOf(r) ? { stale: staleOf(r)! } : {}) }; });
+			// A record whose key field differs from its map key (a hand edit) is skipped, never a failure (fix round 1). I1: a row
+			// answered before `since` but RATED after it is listed too (the weekly tally counts ratings by rated_at).
+			const rated = (r: Record_) => typeof r.rated_at === "string" && Date.parse(r.rated_at) >= from;
+			return Object.entries(store).filter(([k, r]) => r && typeof r === "object" && r.key === k && (Date.parse(r.at) >= from || rated(r))).map(([, r]) => r).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+				.map((r) => { const st = statusOf(r.key, false)!; return { key: r.key, kind: r.kind, status: st.status, verdict: hasAnswer(r) ? r.verdict : null, at: r.at, ...(r.by ? { by: r.by } : {}), ...(r.rating ? { rating: r.rating } : {}), ...(r.rating && r.rated_at ? { rated_at: r.rated_at } : {}), flags: r.flags ?? [], ...(r.pre ? { pre: true as const } : {}), ...(staleOf(r) ? { stale: staleOf(r)! } : {}) }; });
 		},
 		/** Bring the stale facts up to date (at most once a minute): main.ts calls it before every explain route (request, get, list),
 		 *  tick() every 30 s. request() itself reads nothing for a kept answer (Review Focus 3), so the stale reason it returns is as old as

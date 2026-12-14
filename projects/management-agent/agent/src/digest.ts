@@ -135,7 +135,7 @@ export type DigestSources = {
 	explain?: Src<ExplainDigest>;
 };
 /** One kept explanation as the digest reads it (a subset of explain-wire.ts ListRow). `at` is the answer's time (ISO). */
-export type ExplainRowFact = { key: string; kind: string; status: string; verdict: string | null; at: string; rating?: string };
+export type ExplainRowFact = { key: string; kind: string; status: string; verdict: string | null; at: string; rating?: string; rated_at?: string };
 export type ExplainDigest = { rows: ExplainRowFact[] };
 /** Roadmap 2.2: a host_bios plan's setting and value (bios-view.ts word shape). */
 export type BiosTarget = { setting: string; value: string };
@@ -624,7 +624,8 @@ const ALL_JUDGED = new Set<string>(JUDGED_SERIES);
  *   daily / since: each unusual stretch of the period (the departures list, judged series only) with its verdict, or "not
  *     explained"; and each fast rise whose marker falls in the period and that has a kept answer, with its verdict. A rise
  *     nobody explained cannot be listed here (the digest has no list of markers: only a kept answer names one).
- *   weekly: the tally "Explanations: N right, M wrong, K unrated." over the answers kept in the period.
+ *   weekly: the tally "Explanations: N right, M wrong, K unrated.": ratings given in the period (by rated_at, the answer's time
+ *     for rows from before it was stamped; final fix wave I1), and the answers kept in the period that have no rating.
  * Nothing to say (no source, no stretch, no rise, no kept answer) gives no section at all; an unreadable source gives one line.
  * Not one of the model's facts (SECTION_KEYS): verdict words are noise to its summary and it must not restate them.
  */
@@ -636,10 +637,11 @@ function explanationsPart(src: unknown, kind: DigestKind, from: number, to: numb
 	const word = (r: ExplainRowFact | undefined) => (!r ? "not explained" : (r.verdict && VERDICT_WORDS[r.verdict]) || "explained, no clear verdict");
 	const lines: string[] = [];
 	if (kind === "weekly") {
-		const mine = kept.filter((r) => inWindow(ms(r.at), from, to));
-		if (!mine.length) return {};
-		const right = mine.filter((r) => r.rating === "right").length, wrong = mine.filter((r) => r.rating === "wrong").length;
-		return { explanations: { lines: [`Explanations: ${right} right, ${wrong} wrong, ${mine.length - right - wrong} unrated.`] } };
+		const ratedIn = (r: ExplainRowFact) => inWindow(ms(str(r.rated_at) ? r.rated_at : r.at), from, to);
+		const right = kept.filter((r) => r.rating === "right" && ratedIn(r)).length, wrong = kept.filter((r) => r.rating === "wrong" && ratedIn(r)).length;
+		const unrated = kept.filter((r) => r.rating !== "right" && r.rating !== "wrong" && inWindow(ms(r.at), from, to)).length;
+		if (!(right + wrong + unrated)) return {};
+		return { explanations: { lines: [`Explanations: ${right} right, ${wrong} wrong, ${unrated} unrated.`] } };
 	}
 	// A stretch's key is unusual:<series>:<up|down>:<start hour ms>; a departure that began before the broker's look-back
 	// (since_clamped) has a true start that is not known here, so any kept answer of the same series and direction that starts at

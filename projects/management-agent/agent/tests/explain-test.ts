@@ -584,6 +584,13 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 	await w.engine.request(fkA, "owner", { again: true }); await flush();
 	w.calls.at(-1)!.resolve({ ok: false, reason: "failed: model unreachable" }); await flush();
 	check("ask: allowed after a failed re-run while the earlier answer is kept", w.engine.get(fkA).status === "failed" && (await status(w.engine.ask(fkA, "still?"))).status === "failed", J(w.engine.get(fkA).status));
+	check("I1: a failed re-run leaves the earlier answer, its rating and note in place (nothing moved to prior[])",
+		w.engine.get(fkA).explanation?.rating === "wrong" && w.engine.get(fkA).explanation?.rating_note === "it was the backup" && !((w.engine.get(fkA).explanation as any)?.prior?.length), J(w.engine.get(fkA).explanation));
+	check("I1: a rating is stamped rated_at (the list row carries it)", typeof (w.engine.get(fkA).explanation as any)?.rated_at === "string" && typeof (w.engine.list()[0] as any).rated_at === "string");
+	// four successful re-runs: prior[] keeps the 3 newest
+	for (let i = 0; i < 4; i++) { await w.engine.request(fkA, "owner", { again: true }); await flush(); w.calls.at(-1)!.resolve({ ok: true, text: ANSWER.replace("watch", i % 2 ? "act" : "nothing") }); await flush(); }
+	const pr = (w.engine.get(fkA).explanation as any)?.prior ?? [];
+	check("I1: prior[] holds at most 3, newest first, the rated one dropped off the end", pr.length === 3 && J(pr.map((x: any) => x.verdict)) === J(["nothing", "act", "nothing"]) && w.engine.get(fkA).explanation?.verdict === "act" && pr.every((x: any) => x.rating === undefined), J(pr));
 	check("names: explain-<10 hex> is an explanation conversation, owner explain; others are not", W.isExplainName("explain-0123456789") && W.isExplainName("explain-foo") && !W.isExplainName("ops") && !W.isExplainName("my-explain-1"));
 }
 
@@ -759,7 +766,14 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	const q = await w.engine.preExplainTick(T0 + 30 * MIN); await flush();
 	w.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
 	const e = w.engine.get(kf).explanation!;
-	check("fix1: a stale answer re-run by the pre tick keeps its rating, note, lesson and asks", q.length === 1 && e.rating === "wrong" && e.rating_note === "it was the backup" && e.lesson?.draft === "d4" && e.asks.length === 1 && e.pre === true, J(e));
+	// I1 (final fix wave): a re-run no longer carries the rating over: the old answer's verdict, cause, rating, note and time move
+	// to prior[] (newest first) and the new answer is unrated; the lesson link and the follow-ups stay with the item.
+	check("I1: a stale answer re-run by the pre tick moves its rating and note to prior[]; the new answer is unrated; lesson and asks stay",
+		q.length === 1 && e.rating === undefined && e.rating_note === undefined && (e as any).rated_at === undefined && e.lesson?.draft === "d4" && e.asks.length === 1 && e.pre === true
+		&& J((e as any).prior) === J([{ verdict: "watch", cause: "probably x", at: new Date(T0 - 30 * MIN).toISOString(), rating: "wrong", rating_note: "it was the backup" }]), J(e));
+	check("I1: the re-run's prompt has 'last time (this item)' with the owner's words", /LAST TIME \(this item/.test(w.calls[0].text) && /the owner said: it was the backup/.test(w.calls[0].text), w.calls[0].text.slice(-600));
+	let threw = false; try { X.toEvalCase(e as any); } catch { threw = true; }
+	check("I1: the re-run answer is not exported (its rating was the old answer's)", threw);
 	const wr = world({ feed: [alertAt(0, { repeat: true }), alertAt(1)] });
 	check("fix1: a feed item marked repeat is not pre-explained", J(await wr.engine.preExplainTick(T0 + 30 * MIN)) === J([X.feedKey(alertAt(1))]));
 	const logs: string[] = [];

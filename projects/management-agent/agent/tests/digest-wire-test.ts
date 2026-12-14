@@ -667,13 +667,15 @@ async function main() {
 	// field into rows (key, kind, status, verdict word, time, rating); no cause, evidence, note or item text is read or kept.
 	{
 		const HOSTILE = "CAUSE-TEXT-from-the-model-192.0.2.7";
-		const listed = [{ key: "feed:0123456789ab", kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T08:00:00.000Z", rating: "right", flags: ["cause_unproven"], cause: HOSTILE, snapshot: { text: HOSTILE }, rating_note: HOSTILE },
+		const listed = [{ key: "feed:0123456789ab", kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T08:00:00.000Z", rating: "right", rated_at: "2026-12-14T08:30:00.000Z", flags: ["cause_unproven"], cause: HOSTILE, snapshot: { text: HOSTILE }, rating_note: HOSTILE },
 			{ key: "rise:1765700000000:trend:ctrl", kind: "rise", status: "kept", verdict: null, at: "2026-12-14T07:00:00.000Z", flags: [] }, "junk", { key: 5 }];
 		const seen: number[] = [];
 		const s: any = await readSources(deps(scratch(), { explained: (since: number) => { seen.push(since); return listed; } }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
 		check("explain: the rows are copied field by field (no cause, snapshot, note or flags), junk rows are dropped, and the window's start is asked for",
-			JSON.stringify(s.explain) === JSON.stringify({ rows: [{ key: "feed:0123456789ab", kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T08:00:00.000Z", rating: "right" }, { key: "rise:1765700000000:trend:ctrl", kind: "rise", status: "kept", verdict: null, at: "2026-12-14T07:00:00.000Z" }] })
+			JSON.stringify(s.explain) === JSON.stringify({ rows: [{ key: "feed:0123456789ab", kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T08:00:00.000Z", rating: "right", rated_at: "2026-12-14T08:30:00.000Z" }, { key: "rise:1765700000000:trend:ctrl", kind: "rise", status: "kept", verdict: null, at: "2026-12-14T07:00:00.000Z" }] })
 			&& seen[0] === at("2026-12-13T09:00:00Z") && !JSON.stringify(s).includes(HOSTILE), JSON.stringify(s.explain));
+		const odd: any = await readSources(deps(scratch(), { explained: () => [{ key: "feed:0123456789ab", kind: "feed", status: "kept", verdict: "act", at: "2026-12-14T08:00:00.000Z", rating: "right", rated_at: HOSTILE }] }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("explain (I1): a rated_at that is not an ISO time is dropped", !("rated_at" in (odd.explain?.rows?.[0] ?? { rated_at: 1 })) && !JSON.stringify(odd).includes(HOSTILE), JSON.stringify(odd.explain));
 		const none: any = await readSources(deps(scratch()).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
 		check("explain: without the dependency there is no source (an older wiring has no section)", !("explain" in none));
 		const bad: any = await readSources(deps(scratch(), { explained: () => { throw new Error(`broken ${HOSTILE}`); } }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));

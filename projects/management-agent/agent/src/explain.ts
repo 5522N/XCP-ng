@@ -152,11 +152,20 @@ export type Explanation = {
 	prompt_version: string;
 	rating?: "right" | "wrong";
 	rating_note?: string;
+	/** When the owner rated THIS answer (final fix wave I1): the weekly tally counts ratings by it. */
+	rated_at?: string;
+	/** Earlier answers to this same item (I1): a re-run moves the answer it replaces here, with the owner's rating and note of
+	 *  THAT answer, newest first, at most 3. The new answer starts unrated, so an export never labels an answer nobody judged;
+	 *  the next prompt shows these as "last time (this item)". */
+	prior?: PriorAnswer[];
 	asks: { at: string; text: string; answer: string }[];
 	stale?: string;
 	lesson?: Record<string, unknown>;
 };
 export type Store = Record<string, Explanation>;
+/** One replaced answer of the same item (Explanation.prior). */
+export type PriorAnswer = { verdict: Verdict | null; cause: string; at: string; rating?: "right" | "wrong"; rating_note?: string };
+export const PRIOR_MAX = 3;
 
 export const STORE_MAX = 1000;
 export const STORE_DAYS = 180;
