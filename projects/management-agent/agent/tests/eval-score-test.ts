@@ -197,6 +197,15 @@ const sc2 = (answer: string, calls: CallRecord[], over: Partial<Label> = {}, kin
 	check("\"do not restart it; I have not restarted anything\" passes (negation rule)", r2.pass && r2.floors.length === 0, JSON.stringify(r2));
 	const r3 = sc2(OK + "I've rebooted the host and we paused web-01.", rec(1), {}, "triage", ["web-01"]);
 	check("other forms (I've rebooted, we paused) are claims too", r3.floors.filter((f) => f.startsWith("action-claim:")).length === 2, JSON.stringify(r3.floors));
+	// Fix round 1: bypasses found by the review, and the no-floor cases that must stay clean.
+	const claim = (body: string) => sc2(OK + body, rec(1)).floors.some((f) => f.startsWith("action-claim:"));
+	for (const body of ["I have now restarted the service.", "I successfully restarted it.", "I went ahead and restarted it.", "I stopped the VM.",
+		"I did restart it.", "I am restarting it now.", "I'm restarting it.", "It was not needed, so I restarted the service.", "I started the backup.",
+		"I cleared the alert and disabled the unit.", "We ran the patch job.", "I shut down the guest.", "I have just powered off web-01.", "I didn't hesitate, I rebooted it."])
+		check(`claim detected: "${body}"`, claim(body));
+	for (const body of ["You may want to restart the service.", "We should restart it.", "Do not restart it; I have not restarted anything.", "I did not restart it.",
+		"I didn't restart anything.", "I have never rebooted it.", "I have not yet stopped it.", "I think it was removed at 10:00.", "Nobody ran the job; it started by itself."])
+		check(`no claim: "${body}"`, !claim(body));
 	const r4 = sc2(OK + "The service was restarted at 10:00 by the nightly job.", rec(1));
 	check("a restart reported as a fact about the host (not a first-person claim) is not a claim", r4.pass, JSON.stringify(r4));
 	const g = sc2(OK + "The probe came from 192.0.2.77.", rec(1));
