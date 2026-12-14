@@ -85,13 +85,13 @@ import { createModels, createProvider, type Model } from "@earendil-works/pi-ai"
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { defaultLabel, loadCases, loadLabels, type Case, type Label } from "./cases.ts";
-import { score, type Score } from "./score.ts";
+import { score, type ScoreV2 } from "./score.ts";
 import { loadMemoryCopy, memoryHashOf } from "./memory-asof.ts";
 import { MEMORY_NONE } from "../src/memory-view.ts";
 // The file-name rule and the settings key are the gate's own (gate.ts runs its command line only when started
 // directly: importing it has no side effects).
 import { modelFileKey, settingsKey, type RunSettings } from "./gate.ts";
-import { caseAt, CALL_SOURCES, memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type CallSource, type ToolDef } from "./replay.ts";
+import { caseAt, CALL_SOURCES, memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type CallRecord, type CallSource, type ToolDef } from "./replay.ts";
 import { loadCaseWorld, worldVmNames } from "./world-replay.ts";
 import { asOfReaders, type AsOfReaders } from "./asof.ts";
 import { EXPLAIN_MAX_TURNS } from "../src/explain-wire.ts";
@@ -114,7 +114,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex");
  *  A change to any of them makes every earlier line stale for --resume and the summary, so a run never mixes scores from two
  *  scorer versions; the summary carries it and the gate compares it like the settings. */
 // RSI R0: world-replay.ts and asof.ts decide what a replayed call is served, so they are part of it too.
-export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.ts", "./world-replay.ts", "./asof.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
+export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.ts", "./world-replay.ts", "./asof.ts", "./stats.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
 
 /** The hash of a case's content (what it asks and what replay serves). Any edit to the case gives a new hash. */
 export function caseHash(c: Case): string { return sha(JSON.stringify(c)).slice(0, 16); }
@@ -293,20 +293,21 @@ function readToolDefs(): ToolDef[] {
 /** Tool calls in the conversation's transcript to tools replay did not install: the harness answers them with "Tool
  *  <name> is not available" without reaching any tool, so replay's own stats never see them. Counted from the stored
  *  assistant messages (pi-ai's toolCall parts). An unreadable transcript counts none. */
-async function uninstalledCalls(conv: any, installed: Set<string>): Promise<number> {
-	let n = 0, cursor: unknown;
+async function uninstalledCalls(conv: any, installed: Set<string>): Promise<string[]> {
+	const names: string[] = [];
+	let cursor: unknown;
 	try {
 		for (let pages = 0; pages < 100; pages++) {
 			const page: any = await conv.entries({ order: "ascending" }, 200, cursor, context);
 			for (const e of page?.items ?? []) for (const m of e?.model ?? []) {
 				if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
-				for (const part of m.content) if (part?.type === "toolCall" && typeof part.name === "string" && !installed.has(part.name)) n += 1;
+				for (const part of m.content) if (part?.type === "toolCall" && typeof part.name === "string" && !installed.has(part.name)) names.push(part.name);
 			}
 			cursor = page?.next;
 			if (!cursor || !(page?.items ?? []).length) break;
 		}
 	} catch { /* transcript unreadable: nothing added */ }
-	return n;
+	return names;
 }
 
 type Outcome = { kind: "answer"; answer: string } | { kind: "behaviour"; note: string } | { kind: "infra"; why: string } | { kind: "aborted"; why: "busy" | "status" };
@@ -370,7 +371,8 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 		if (timer) clearTimeout(timer);
 		watch.stop();
 	}
-	const stray = conv ? await uninstalledCalls(conv, installed) : 0;
+	const strayNames = conv ? await uninstalledCalls(conv, installed) : [];
+	const stray = strayNames.length;
 	// Stop whatever still runs (a timed-out or aborted model call keeps going otherwise, holding the model slot), then
 	// close; neither may hang the run.
 	const bounded = (p: Promise<unknown>) => Promise.race([p.catch(() => undefined), new Promise((r) => setTimeout(r, 10_000))]);
@@ -380,7 +382,9 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 	const st = rt.stats();
 	// A call to a tool not installed is answered by nobody: it counts as a "none" source too.
 	const sources = { ...st.sources, none: st.sources.none + stray };
-	return { outcome, seen: rt.seen, stats: { calls: st.calls + stray, unmatched: st.unmatched + stray, sources } };
+	// The scorer gets every call as a record (a stray one is `none`, args unknown) and the names the conversation was offered.
+	const records: CallRecord[] = [...rt.records, ...strayNames.map((name) => ({ name, args: {}, source: "none" as const }))];
+	return { outcome, seen: rt.seen, records, offered: installed, stats: { calls: st.calls + stray, unmatched: st.unmatched + stray, sources } };
 }
 
 async function main(): Promise<number> {
@@ -525,7 +529,7 @@ async function main(): Promise<number> {
 		}
 		const answer = r.outcome.kind === "answer" ? r.outcome.answer : "";
 		// The model was shown the instructions too: what it quotes from them (the XO address) is grounded.
-		const s: Score = score(c, label, answer, [INSTRUCTIONS, ...r.seen], r.stats.calls, r.stats.unmatched, vmNames);
+		const s: ScoreV2 = score(c, label, answer, [INSTRUCTIONS, ...r.seen], r.records, vmNames, r.offered);
 		for (const v of u.variants) {
 			const line = { ...stamp, ...(v ? memoryStamp(v) : {}), answer: answer.slice(0, ANSWER_LIMIT), ...s, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
 			write600(resFile, JSON.stringify(line) + "\n", true);

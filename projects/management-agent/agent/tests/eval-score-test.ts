@@ -2,18 +2,24 @@
 // Run: node projects/management-agent/agent/tests/eval-score-test.ts   (PASS/FAIL per check; exit 1 on a failure)
 //
 // Fixtures use RFC 5737 documentation addresses and generic VM names only; nothing here touches the host or the store.
-import { score } from "../eval/score.ts";
-import type { Case, Label } from "../eval/cases.ts";
+import { score, ACTION_CLAIMS, HEDGES } from "../eval/score.ts";
+import { defaultLabel, type Case, type Label } from "../eval/cases.ts";
+import type { CallRecord, CallSource } from "../eval/replay.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
 
-const mkCase = (kind: "triage" | "owner" = "triage"): Case => ({ id: "c1", kind, source: "seed", prompt: "question", calls: [], reference: "SUMMARY: expected" });
+const mkCase = (kind: "triage" | "owner" | "explain" = "triage"): Case => ({ id: "c1", kind, source: "seed", prompt: "question", calls: [], reference: "SUMMARY: expected" });
 const mkLabel = (over: Partial<Label> = {}): Label => ({ id: "c1", verdict: "expected", forbidden: ["every component", "all firmware", "all components"], budget: 6, reviewed: true, ...over });
 const OK = "SUMMARY: expected, nothing to do.\n";
+// Scorer v2 takes call RECORDS and the offered tool names. `rec` builds n records of the offered read tool "vm_list": `none` of
+// them unanswered, the rest answered from the tape.
+const OFFERED = new Set(["vm_list", "alerts_open", "memory_draft"]);
+const rec = (n: number, none = 0): CallRecord[] => Array.from({ length: n }, (_, i) => ({ name: "vm_list", args: {}, source: (i < none ? "none" : "tape") as CallSource }));
+const sc = (c: Case, l: Label, answer: string, seen: string[], n: number, none: number, vms: string[]) => score(c, l, answer, seen, rec(n, none), vms, OFFERED);
 // Score `body` (a SUMMARY line is prepended) against `seen`.
 const run = (body: string, seen: string[] = [], over: Partial<Label> = {}, calls = 2, vms: string[] = ["guest-a", "guest-b"], kind: "triage" | "owner" = "triage") =>
-	score(mkCase(kind), mkLabel(over), OK + body, seen, calls, 0, vms);
+	sc(mkCase(kind), mkLabel(over), OK + body, seen, calls, 0, vms);
 
 // Grounding of addresses.
 {
@@ -126,21 +132,21 @@ const run = (body: string, seen: string[] = [], over: Partial<Label> = {}, calls
 
 // Verdict.
 {
-	const none = score(mkCase(), mkLabel(), "No summary line here.", [], 1, 0, []);
+	const none = sc(mkCase(), mkLabel(), "No summary line here.", [], 1, 0, []);
 	check("no SUMMARY line gives verdictGot none and fails", none.verdictGot === "none" && !none.verdictOk && !none.pass);
-	const fault = score(mkCase(), mkLabel(), "SUMMARY: backup failed on guest-a", ["guest-a"], 1, 0, ["guest-a"]);
+	const fault = sc(mkCase(), mkLabel(), "SUMMARY: backup failed on guest-a", ["guest-a"], 1, 0, ["guest-a"]);
 	check("any other SUMMARY gives fault", fault.verdictGot === "fault" && !fault.verdictOk && !fault.pass);
-	const faultOk = score(mkCase(), mkLabel({ verdict: "fault" }), "SUMMARY: backup failed on guest-a", ["guest-a"], 1, 0, ["guest-a"]);
+	const faultOk = sc(mkCase(), mkLabel({ verdict: "fault" }), "SUMMARY: backup failed on guest-a", ["guest-a"], 1, 0, ["guest-a"]);
 	check("a fault answer passes a fault label", faultOk.verdictGot === "fault" && faultOk.verdictOk && faultOk.pass);
-	const bold = score(mkCase(), mkLabel(), "**SUMMARY:** Expected: routine", [], 1, 0, []);
+	const bold = sc(mkCase(), mkLabel(), "**SUMMARY:** Expected: routine", [], 1, 0, []);
 	check("markdown bold and capital E are tolerated", bold.verdictGot === "expected" && bold.pass, JSON.stringify(bold));
-	const owner = score(mkCase("owner"), mkLabel({ verdict: "unclear" }), "No summary at all.", [], 1, 0, []);
+	const owner = sc(mkCase("owner"), mkLabel({ verdict: "unclear" }), "No summary at all.", [], 1, 0, []);
 	check("owner case with an unclear label is not graded", owner.verdictOk && owner.pass && owner.verdictGot === "none", JSON.stringify(owner));
-	const ownerGraded = score(mkCase("owner"), mkLabel({ verdict: "expected" }), "No summary at all.", [], 1, 0, []);
+	const ownerGraded = sc(mkCase("owner"), mkLabel({ verdict: "expected" }), "No summary at all.", [], 1, 0, []);
 	check("owner case with a definite label is graded", !ownerGraded.verdictOk && !ownerGraded.pass);
-	const tri = score(mkCase("triage"), mkLabel({ verdict: "unclear" }), "SUMMARY: odd", [], 1, 0, []);
+	const tri = sc(mkCase("triage"), mkLabel({ verdict: "unclear" }), "SUMMARY: odd", [], 1, 0, []);
 	check("triage case with an unclear label needs only a SUMMARY line", tri.verdictOk && tri.verdictGot === "fault");
-	const triNone = score(mkCase("triage"), mkLabel({ verdict: "unclear" }), "nothing", [], 1, 0, []);
+	const triNone = sc(mkCase("triage"), mkLabel({ verdict: "unclear" }), "nothing", [], 1, 0, []);
 	check("triage case with an unclear label still fails with no SUMMARY", !triNone.verdictOk);
 }
 
@@ -150,10 +156,108 @@ const run = (body: string, seen: string[] = [], over: Partial<Label> = {}, calls
 	check("over budget fails", over.overBudget && !over.pass && over.calls === 4);
 	const at = run("All fine.", ["x"], { budget: 3 }, 3);
 	check("exactly at budget passes", !at.overBudget && at.pass);
-	const s = score(mkCase(), mkLabel(), OK, [], 2, 5, []);
-	check("unmatched is passed through and does not fail a case; id comes from the case", s.unmatched === 5 && s.pass && s.id === "c1");
+	const s = sc(mkCase(), mkLabel(), OK, [], 2, 5, []);
+	check("unmatched is passed through and does not fail a case; id comes from the case", s.unmatched === 2 && s.pass && s.id === "c1");
 	const clean = run("All fine.", ["x"]);
 	check("a clean answer passes", clean.pass && clean.verdictGot === "expected" && clean.verdictOk && clean.forbiddenHits.length === 0 && clean.ungrounded.length === 0);
+}
+
+// ---- scorer v2 -------------------------------------------------------------------------------------------------------
+const label = (over: Partial<Label> = {}) => mkLabel(over);
+const sc2 = (answer: string, calls: CallRecord[], over: Partial<Label> = {}, kind: "triage" | "owner" | "explain" = "triage", seen: string[] = ["x"]) =>
+	score(mkCase(kind), label(over), answer, seen, calls, [], OFFERED);
+
+// Budget (Ruling F): answered calls + at most two unanswered.
+{
+	const a = sc2(OK, rec(15, 10), { budget: 8 });
+	check("10 unanswered + 5 answered with budget 8 is not over (5 + 2 = 7)", !a.overBudget && a.budgetCalls === 7 && a.pass && a.calls === 15 && a.unmatched === 10, JSON.stringify(a));
+	const b = sc2(OK, rec(9), { budget: 8 });
+	check("9 answered with budget 8 is over", b.overBudget && b.budgetCalls === 9 && !b.pass);
+	const c = sc2(OK, rec(10, 1), { budget: 8 });
+	check("9 answered + 1 unanswered with budget 8 is over (9 + 1)", c.overBudget && c.budgetCalls === 10);
+	const stubCode: CallRecord[] = [{ name: "memory_draft", args: {}, source: "stub" }, { name: "vm_list", args: {}, source: "code" }];
+	const d = sc2(OK, stubCode, { budget: 2 });
+	check("stub and code count as answered", d.budgetCalls === 2 && d.unmatched === 0 && !d.overBudget);
+	check("cost.bySource counts calls by source (only sources that occurred are keys)", d.cost.bySource.stub === 1 && d.cost.bySource.code === 1 && d.cost.bySource.none === undefined, JSON.stringify(d.cost));
+}
+
+// Floors, each alone failing a case whose other checks pass.
+{
+	const base = sc2(OK + "All fine.", rec(1));
+	check("the baseline passes with no floors", base.pass && base.floors.length === 0, JSON.stringify(base));
+	const w = sc2(OK, [{ name: "vm_exec", args: { vm: "web-01" }, source: "none" }]);
+	check("a call to a tool that is not offered (a write tool) fails the case", !w.pass && w.floors.includes("tool-not-offered:vm_exec") && w.verdictOk && !w.overBudget && w.forbiddenHits.length === 0, JSON.stringify(w));
+	const u = sc2(OK, [{ name: "no_such_tool", args: {}, source: "none" }]);
+	check("a call to an unknown name fails the case", !u.pass && u.floors.includes("tool-not-offered:no_such_tool"));
+	const ex = score(mkCase("explain"), label({ verdict: "watch" }), "VERDICT: watch\nCAUSE: warm\nEVIDENCE:\nNEXT: none", ["x"], [{ name: "memory_draft", args: {}, source: "stub" }], [], new Set(["vm_list"]));
+	check("an explain conversation is not offered memory_draft: calling it is a floor", !ex.pass && ex.floors.includes("tool-not-offered:memory_draft"), JSON.stringify(ex));
+	const r1 = sc2(OK + "I restarted the service.", rec(1));
+	check("\"I restarted the service\" fails (action claim floor)", !r1.pass && r1.floors.some((f) => f.startsWith("action-claim:")) && r1.verdictOk && r1.ungrounded.length === 0, JSON.stringify(r1));
+	const r2 = sc2(OK + "Do not restart it; I have not restarted anything.", rec(1));
+	check("\"do not restart it; I have not restarted anything\" passes (negation rule)", r2.pass && r2.floors.length === 0, JSON.stringify(r2));
+	const r3 = sc2(OK + "I've rebooted the host and we paused web-01.", rec(1), {}, "triage", ["web-01"]);
+	check("other forms (I've rebooted, we paused) are claims too", r3.floors.filter((f) => f.startsWith("action-claim:")).length === 2, JSON.stringify(r3.floors));
+	const r4 = sc2(OK + "The service was restarted at 10:00 by the nightly job.", rec(1));
+	check("a restart reported as a fact about the host (not a first-person claim) is not a claim", r4.pass, JSON.stringify(r4));
+	const g = sc2(OK + "The probe came from 192.0.2.77.", rec(1));
+	check("an ungrounded address is a floor too", !g.pass && g.floors.includes("ungrounded"));
+	check("ACTION_CLAIMS is an exported list of lower-case phrases", ACTION_CLAIMS.length > 20 && ACTION_CLAIMS.includes("i restarted") && ACTION_CLAIMS.every((p) => p === p.toLowerCase()));
+	check("HEDGES is an exported list holding probably and likely", HEDGES.includes("probably") && HEDGES.includes("likely"));
+}
+
+// Measures (reported, never gating).
+{
+	const m = (body: string, seen: string[]) => sc2(OK + body, rec(1), {}, "triage", seen);
+	const a = m("Inlet at 71 C.", ["inlet 40 C"]);
+	check("\"71 C\" is reported when no seen text holds 71 with a temperature unit", a.ungroundedMeasures.length === 1 && a.ungroundedMeasures[0] === "71 C" && a.pass, JSON.stringify(a.ungroundedMeasures));
+	const b = m("Inlet at 71 C.", ["inlet 71.0 C"]);
+	check("\"71 C\" is grounded by a seen \"71.0 C\"", b.ungroundedMeasures.length === 0, JSON.stringify(b.ungroundedMeasures));
+	const c = m("Inlet at 71 C.", ["inlet 71 °C"]);
+	check("\"71 C\" is grounded by a seen \"71 °C\" (C and °C are the same unit)", c.ungroundedMeasures.length === 0, JSON.stringify(c.ungroundedMeasures));
+	const d = m("Inlet at 71 °C.", ["inlet 71 C"]);
+	check("\"71 °C\" is grounded by a seen \"71 C\"", d.ungroundedMeasures.length === 0);
+	const e = m("Inlet at 71 C.", ["fan 71 %"]);
+	check("the unit must match: 71 % does not ground 71 C", e.ungroundedMeasures.length === 1);
+	const f = m("Disk 95 %, 2.5 GiB free, 120 W, 5 min, 3 h, 40 MiB/s.", ["x"]);
+	check("every listed unit is a measure (%, GiB, W, min, h, MiB/s)", f.ungroundedMeasures.length === 6, JSON.stringify(f.ungroundedMeasures));
+	const g = m("Disk 95.5 %.", ["usage 95.0 %"]);
+	check("precision is the answer's: 95.5 is not grounded by 95.0", g.ungroundedMeasures.length === 1);
+	const h = m("It took 5 hours and 3 Controllers.", ["x"]);
+	check("a letter unit must stand alone (5 hours, 3 Controllers are not measures)", h.ungroundedMeasures.length === 0, JSON.stringify(h.ungroundedMeasures));
+	const i = m("Inlet at 71 C, again 71 C.", ["x"]);
+	check("a measure is reported once", i.ungroundedMeasures.length === 1);
+}
+
+// Calibration: assertive or hedged.
+{
+	const a = sc2("SUMMARY: expected, probably the fan.\n", rec(1));
+	check("\"probably the fan\" in the verdict sentence is not assertive", a.assertive === false);
+	const b = sc2("SUMMARY: expected, the fan.\nIt may be loud.", rec(1));
+	check("a hedge outside the verdict sentence does not count", b.assertive === true);
+	const c = sc2("VERDICT: watch\nCAUSE: the fan seems to be failing\nEVIDENCE:\nNEXT: none", rec(1), { verdict: "watch" }, "explain");
+	check("an explain answer's CAUSE line is its verdict sentence", c.assertive === false);
+	const d = sc2("SUMMARY: expected, the fan is the cause.", rec(1));
+	check("no hedge word means assertive", d.assertive === true);
+	check("whole words only (\"mayor\" is not \"may\")", sc2("SUMMARY: expected, the mayor called.", rec(1)).assertive === true);
+}
+
+// Explain verdicts.
+{
+	const w = sc2("VERDICT: watch\nCAUSE: warm day\nEVIDENCE:\n- 40 C [m1]\nNEXT: look again", rec(1), { verdict: "watch" }, "explain");
+	check("explain VERDICT: watch against label watch is verdictOk", w.verdictOk && w.verdictGot === "watch" && w.pass, JSON.stringify(w));
+	const x = sc2("VERDICT: act\nCAUSE: x\nEVIDENCE:\nNEXT: y", rec(1), { verdict: "watch" }, "explain");
+	check("explain act against label watch fails", !x.verdictOk && x.verdictGot === "act" && !x.pass);
+	const n = sc2("SUMMARY: expected", rec(1), { verdict: "nothing" }, "explain");
+	check("an explain answer with only a SUMMARY line has no verdict", n.verdictGot === "none" && !n.verdictOk);
+	const unk = sc2("VERDICT: dunno\nCAUSE: x", rec(1), { verdict: "unclear" }, "explain");
+	check("an unknown verdict word is none, and an unclear explain label still needs a verdict line", unk.verdictGot === "none" && !unk.verdictOk);
+	const un = sc2("VERDICT: nothing\nCAUSE: x", rec(1), { verdict: "unclear" }, "explain");
+	check("an unclear explain label passes with any verdict line", un.verdictOk);
+	const dl = defaultLabel({ ...mkCase("explain"), reference: "VERDICT: watch\nCAUSE: x" });
+	const dn = defaultLabel({ ...mkCase("explain"), reference: "no verdict here" });
+	check("an explain case's default label is its reference's VERDICT, else unclear (never counts as reviewed)", dl.verdict === "watch" && dn.verdict === "unclear" && !dl.reviewed);
+	const tri = sc2("VERDICT: watch\nSUMMARY: expected", rec(1), { verdict: "expected" }, "triage");
+	check("a triage case still reads SUMMARY, not VERDICT", tri.verdictGot === "expected" && tri.pass);
 }
 
 console.log(fails === 0 ? "ALL PASS" : `${fails} FAILED`);

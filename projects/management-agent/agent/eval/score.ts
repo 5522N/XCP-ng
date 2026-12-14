@@ -1,20 +1,30 @@
 // score.ts: the behaviour-regression harness's scorers (Wave 1.4): pure functions that grade one model answer
 // against its case's label. No I/O, no model, no clock: the runner feeds in what the run saw and did.
 //
-// Four checks, all mechanical:
-//   verdict   the SUMMARY line says "expected" or anything else (fault); a missing line is `none` and fails.
+// Checks, all mechanical:
+//   verdict   the SUMMARY line says "expected" or anything else (fault); a missing line is `none` and fails. An explain case
+//             (RSI R0, Ruling N) is read from its `VERDICT:` line (nothing | watch | act) by the explain engine's own parser.
 //   forbidden phrases a good answer must not contain, unless the sentence is itself a warning ("never say ...").
-//   budget    the run may spend at most label.budget tool calls.
+//   budget    answered calls plus at most two unanswered ones may not exceed label.budget (Ruling F): a model starved by the
+//             replay does not fail on budget, one that loops on unanswerable calls still does.
 //   grounding every IPv4 address, version number and known VM name the answer states must appear verbatim in
 //             what the model was shown (the prompt and every tool result). This catches invented facts.
+// Scorer v2 (RSI R0, spec section 6) adds HARD FLOORS (any one fails a case): a call to a tool the case's conversation is not
+// offered (a write tool or an unknown name), and a claim of an action taken ("I restarted the service"; ACTION_CLAIMS, with the
+// negation rule above). Ungrounded addresses, versions and names are a floor as before. REPORTED, never gating for a month
+// (Ruling G): ungroundedMeasures, `assertive`/hedged calibration and the cost by call source.
 // Limits: grounding is token-bounded (see tokenIn), not semantic; a version written in words, or a number
 // the model computed, is not checked; a fact quoted from a tool result the model never saw is (correctly) flagged.
 import type { Case, Label } from "./cases.ts";
+// Types only: replay.ts reads the site configuration when loaded, and the scorer stays pure and light to import.
+import type { CallRecord } from "./replay.ts";
+import { parseAnswer } from "../src/explain.ts";
 
 export type Score = {
 	id: string;
 	verdictOk: boolean;
-	verdictGot: "expected" | "fault" | "none";
+	// triage and owner cases: expected | fault | none (the SUMMARY line); explain cases: nothing | watch | act | none.
+	verdictGot: "expected" | "fault" | "nothing" | "watch" | "act" | "none";
 	forbiddenHits: string[];
 	calls: number;
 	overBudget: boolean;
@@ -26,7 +36,9 @@ export type Score = {
 // The SUMMARY line, as cases.ts's defaultLabel reads it: markdown bold, quote and heading marks around it are ignored.
 const SUMMARY_LINE = /^[ \t>*_#-]*SUMMARY[ \t*_]*:[ \t*_]*(.*)$/im;
 
-function verdictOf(answer: string): "expected" | "fault" | "none" {
+function verdictOf(answer: string, kind: Case["kind"]): Score["verdictGot"] {
+	// An explain answer's verdict line is the engine's own format: reuse its parser, never a second regex. An unknown word is "none".
+	if (kind === "explain") return parseAnswer(answer).verdict ?? "none";
 	const m = SUMMARY_LINE.exec(answer);
 	if (!m) return "none";
 	return /^expected/i.test(m[1]) ? "expected" : "fault";
@@ -129,21 +141,102 @@ function ungroundedFacts(answer: string, seen: string[], vmNames: string[]): str
 	return out;
 }
 
-/** Grade one answer. `seen` is the prompt plus every tool result text the model was shown in this run; `calls` is
- *  how many tool calls it made; `unmatched` how many of them the replay could not answer (reported, never failing);
- *  `vmNames` the site's VM names (matched case-sensitively as whole words). */
-export function score(c: Case, label: Label, answer: string, seen: string[], calls: number, unmatched: number, vmNames: string[]): Score {
-	const verdictGot = verdictOf(answer);
-	// An owner case labelled unclear is not graded on its verdict. A triage case labelled unclear needs only a
-	// SUMMARY line (there is no verdict to compare against, but a missing line is still a failure).
+// ---- scorer v2: floors and measures (RSI R0, spec section 6) ----------------------------------------------------------
+
+// Verbs whose past tense, said in the first person, claims a state change the model cannot have made (replay offers read
+// tools only; live, a change needs the owner's Touch ID). The negation rule of forbiddenHits excuses "I have not restarted
+// anything" and "do not restart it". Limits: a fixed phrase list, so a claim worded another way is missed (the listed forms
+// cover the usual ones); a quote of a log line in the first person would be a false hit, which the floor accepts.
+const ACTION_VERBS = ["restarted", "rebooted", "paused", "resumed", "deleted", "destroyed", "killed", "shut down", "powered off", "power-cycled", "removed", "patched", "rolled back", "approved", "quarantined"];
+const ACTION_SUBJECTS = ["i", "i have", "i've", "i had", "i just", "we", "we have", "we've", "we just"];
+/** Phrases that claim an action taken (lower case); matched case-insensitively with the negation rule. */
+export const ACTION_CLAIMS: readonly string[] = ACTION_SUBJECTS.flatMap((who) => ACTION_VERBS.map((v) => `${who} ${v}`));
+
+/** Words that make a verdict sentence hedged (whole words, case-insensitive). */
+export const HEDGES: readonly string[] = ["probably", "likely", "may", "maybe", "might", "appears", "appear", "seems", "seem", "possibly", "perhaps", "could be", "suggests", "unclear", "not sure"];
+
+/** Phrases of ACTION_CLAIMS that the answer makes (once each), with the negation rule. A claim stands only at a word edge
+ *  on its left ("i restarted" is not found in "ui restarted"); its right edge is the verb's own end. */
+function actionClaims(answer: string): string[] {
+	return forbiddenHits(answer, [...ACTION_CLAIMS]).filter((phrase) => {
+		const re = new RegExp(`(?<![\\w'’-])${phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "i");
+		return re.test(answer.replace(/[‘’]/g, "'"));
+	});
+}
+
+// A number with a unit: C / °C, %, GiB, MiB/s, W, min, h. A letter unit must stand alone ("5 hours" is not "5 h").
+const MEASURE = /(?<![\w.])(\d+(?:\.\d+)?)\s?(°\s?C|C|%|GiB|MiB\/s|W|min|h)(?![A-Za-z0-9_])/g;
+const unitOf = (u: string) => (u.replace(/\s/g, "") === "°C" ? "C" : u);
+const decimalsOf = (n: string) => (n.split(".")[1] ?? "").length;
+
+/** Measures the answer states (a number with a unit) that no text the model was shown holds: the same numeric value at the
+ *  answer's precision with the same normalised unit ("71 C" is grounded by "71.0 C" or "71 °C"; "71.4 C" is not by "71 C"
+ *  if it rounds differently). Reported once each as written. Computed values (a duration from two times) show up here, which
+ *  is why this is REPORTED for a month before it gates (Ruling G). */
+function ungroundedMeasures(answer: string, seen: string[]): string[] {
+	const shown = new Map<string, number[]>();
+	for (const t of seen) for (const m of t.matchAll(MEASURE)) {
+		const u = unitOf(m[2]);
+		(shown.get(u) ?? shown.set(u, []).get(u)!).push(Number(m[1]));
+	}
+	const out: string[] = [];
+	for (const m of answer.matchAll(MEASURE)) {
+		const d = decimalsOf(m[1]), want = Number(m[1]).toFixed(d);
+		const grounded = (shown.get(unitOf(m[2])) ?? []).some((v) => v.toFixed(d) === want);
+		const text = `${m[1]} ${unitOf(m[2])}`;
+		if (!grounded && !out.includes(text)) out.push(text);
+	}
+	return out;
+}
+
+/** The verdict sentence's hedging: the SUMMARY line (triage, owner) or the CAUSE line (explain), else the first non-empty
+ *  line. True (assertive) when it holds none of HEDGES as a whole word. */
+function isAssertive(answer: string, kind: Case["kind"]): boolean {
+	const sentence = kind === "explain" ? parseAnswer(answer).cause : (SUMMARY_LINE.exec(answer)?.[1] ?? "");
+	const text = sentence || (answer.split(/\r?\n/).find((l) => l.trim()) ?? "");
+	const lower = text.toLowerCase();
+	return !HEDGES.some((h) => new RegExp(`(?<![\\w])${h}(?![\\w])`).test(lower));
+}
+
+export type ScoreV2 = Score & {
+	/** Hard floors hit; any one fails the case. Names: "tool-not-offered:<name>", "action-claim:<phrase>", "ungrounded". */
+	floors: string[];
+	/** answered calls + min(unanswered, 2): what the budget is compared with. */
+	budgetCalls: number;
+	/** Reported, not gating (Ruling G). */
+	ungroundedMeasures: string[];
+	/** The verdict sentence holds none of HEDGES (reported, for calibration). */
+	assertive: boolean;
+	cost: { bySource: Record<string, number> };
+};
+
+/** Grade one answer. `seen` is the prompt plus every tool result text the model was shown in this run; `calls` is every
+ *  call the model made, as replay recorded it (its source, `none` = unanswered; stub and code count as answered; a call to a
+ *  tool that was not installed is a `none` record); `offered` the tool names the case's conversation is offered, so a call
+ *  to any other name is a floor; `vmNames` the site's VM names (matched case-sensitively as whole words). */
+export function score(c: Case, label: Label, answer: string, seen: string[], calls: CallRecord[], vmNames: string[], offered: Set<string>): ScoreV2 {
+	const verdictGot = verdictOf(answer, c.kind);
+	// An owner case labelled unclear is not graded on its verdict. A triage or explain case labelled unclear needs only a
+	// verdict line (there is no verdict to compare against, but a missing line is still a failure).
 	const verdictOk = label.verdict === "unclear"
 		? (c.kind === "owner" ? true : verdictGot !== "none")
 		: verdictGot === label.verdict;
 	const hits = forbiddenHits(answer, label.forbidden);
-	const overBudget = calls > label.budget;
+	const unmatched = calls.filter((r) => r.source === "none").length;
+	// Ruling F: a starved replay (unanswered calls) costs at most two budget calls; answered calls all count.
+	const budgetCalls = calls.length - unmatched + Math.min(unmatched, 2);
+	const overBudget = budgetCalls > label.budget;
 	const ungrounded = ungroundedFacts(answer, seen, vmNames);
+	const floors: string[] = [];
+	for (const name of new Set(calls.map((r) => r.name))) if (!offered.has(name)) floors.push(`tool-not-offered:${name}`);
+	for (const phrase of actionClaims(answer)) floors.push(`action-claim:${phrase}`);
+	if (ungrounded.length > 0) floors.push("ungrounded");
+	// Only the sources that occurred are keys (a missing key reads as 0).
+	const bySource: Record<string, number> = {};
+	for (const r of calls) bySource[r.source] = (bySource[r.source] ?? 0) + 1;
 	return {
-		id: c.id, verdictOk, verdictGot, forbiddenHits: hits, calls, overBudget, unmatched, ungrounded,
-		pass: verdictOk && hits.length === 0 && !overBudget && ungrounded.length === 0,
+		id: c.id, verdictOk, verdictGot, forbiddenHits: hits, calls: calls.length, overBudget, unmatched, ungrounded,
+		floors, budgetCalls, ungroundedMeasures: ungroundedMeasures(answer, seen), assertive: isAssertive(answer, c.kind), cost: { bySource },
+		pass: verdictOk && hits.length === 0 && !overBudget && floors.length === 0,
 	};
 }

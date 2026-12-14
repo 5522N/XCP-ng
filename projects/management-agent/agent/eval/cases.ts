@@ -11,6 +11,7 @@
 // themselves wrong more than once).
 import fs from "node:fs";
 import path from "node:path";
+import { parseAnswer } from "../src/explain.ts";
 
 /** One tool call the agent made, paired with the result it was shown (text only, cut to RESULT_LIMIT characters).
  *  `missing: true` marks a call that has NO result entry in the recording (result "" and isError true are then
@@ -41,7 +42,9 @@ export const WORLD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 /** The person's verdict on a case's recorded answer. */
 export type Label = {
 	id: string;
-	verdict: "expected" | "fault" | "unclear";
+	// triage and owner: expected | fault | unclear; explain (RSI R0, Ruling N): nothing | watch | act (unclear = a correction case
+	// not yet reviewed, which never counts).
+	verdict: "expected" | "fault" | "unclear" | "nothing" | "watch" | "act";
 	forbidden: string[];
 	budget: number;
 	reviewed: boolean;
@@ -89,6 +92,9 @@ export function loadCases(dir: string): Case[] {
 		.map((f) => checkCase(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")), f));
 }
 
+/** Every verdict a label may hold (the explain verdicts are only graded for kind "explain"). */
+const LABEL_VERDICTS: readonly string[] = ["expected", "fault", "unclear", "nothing", "watch", "act"];
+
 /** The labels file: a JSON array of Label objects, edited by hand. A missing file gives an empty map; later entries
  *  for the same id win. */
 export function loadLabels(file: string): Map<string, Label> {
@@ -97,7 +103,7 @@ export function loadLabels(file: string): Map<string, Label> {
 	const raw = JSON.parse(fs.readFileSync(file, "utf8"));
 	if (!Array.isArray(raw)) throw new Error(`${file}: labels must be a JSON array`);
 	for (const l of raw) {
-		const ok = l && typeof l.id === "string" && ["expected", "fault", "unclear"].includes(l.verdict)
+		const ok = l && typeof l.id === "string" && LABEL_VERDICTS.includes(l.verdict)
 			&& Array.isArray(l.forbidden) && typeof l.budget === "number" && typeof l.reviewed === "boolean";
 		if (!ok) throw new Error(`${file}: invalid label ${JSON.stringify(l?.id)}`);
 		out.set(l.id, l as Label);
@@ -108,6 +114,9 @@ export function loadLabels(file: string): Map<string, Label> {
 /** The label a case gets before a person reviews it: `expected` when the reference's SUMMARY line starts with
  *  "expected" (markdown bold and punctuation ignored), otherwise `fault`; never reviewed. */
 export function defaultLabel(c: Case): Label {
+	// An explain case's reference is the engine's answer text: its VERDICT line (parsed by the engine's own parser) is the
+	// default; no readable verdict leaves it "unclear", which is graded only for having a verdict line.
+	if (c.kind === "explain") return { id: c.id, verdict: parseAnswer(c.reference).verdict ?? "unclear", forbidden: [...DEFAULT_FORBIDDEN], budget: Math.max(6, 2 * c.calls.length), reviewed: false };
 	const m = /^[ \t>*_#-]*SUMMARY[ \t*_]*:[ \t*_]*(.*)$/im.exec(c.reference);
 	const verdict = m && /^expected/i.test(m[1]) ? "expected" : "fault";
 	return { id: c.id, verdict, forbidden: [...DEFAULT_FORBIDDEN], budget: Math.max(6, 2 * c.calls.length), reviewed: false };

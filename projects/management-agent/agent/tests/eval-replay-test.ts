@@ -583,8 +583,8 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	{
 		// Final fix wave M9: memory-asof.ts (which entries a with_memory case is served) is part of the scorer version.
 		const { createHash } = await import("node:crypto");
-		const src = ["score.ts", "replay.ts", "memory-asof.ts", "world-replay.ts", "asof.ts"].map((f) => fs.readFileSync(new URL(`../eval/${f}`, import.meta.url), "utf8")).join("\0");
-		check("SCORER_VERSION (M9, RSI R0) covers score.ts, replay.ts, memory-asof.ts, world-replay.ts AND asof.ts", SCORER_VERSION === createHash("sha256").update(src).digest("hex").slice(0, 12), SCORER_VERSION);
+		const src = ["score.ts", "replay.ts", "memory-asof.ts", "world-replay.ts", "asof.ts", "stats.ts"].map((f) => fs.readFileSync(new URL(`../eval/${f}`, import.meta.url), "utf8")).join("\0");
+		check("SCORER_VERSION (M9, RSI R0) covers score.ts, replay.ts, memory-asof.ts, world-replay.ts, asof.ts AND stats.ts", SCORER_VERSION === createHash("sha256").update(src).digest("hex").slice(0, 12), SCORER_VERSION);
 	}
 	// A line scored by another scorer version is stale: --resume runs the case again.
 	const out = path.join(tmp, "results-scorer");
