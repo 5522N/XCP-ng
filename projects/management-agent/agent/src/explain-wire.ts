@@ -462,7 +462,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 		if (job.gaveUp) return; // tick() failed it at 45 min; a late answer is not kept
 		if (!outcome.ok) {
 			finish(job, { status: "failed", reason: `${oneLine(outcome.reason, 200)}: explain again` });
-			log(`explain: ${job.key} did not finish (${oneLine(outcome.reason, 120)})`);
+			log(`explain: ${job.key} did not finish (${oneLine(outcome.reason, 120)})${job.by === "pre" ? "; pre-explaining does not retry it: it waits until the owner asks" : ""}`);
 			return;
 		}
 		const raw = String(outcome.text ?? "");
@@ -473,7 +473,12 @@ export function createExplainEngine(deps: ExplainDeps) {
 		const keep: Record_ = { key: job.key, kind: job.resolved.kind, snapshot: job.resolved.snapshot, at: iso(deps.now()), verdict: answer.verdict,
 			cause: oneLine(answer.cause, 1000), evidence: answer.evidence.slice(0, 20).map((e) => ({ text: oneLine(e.text, 400), ref: e.ref === null ? null : oneLine(e.ref, 80), ok: e.ok })),
 			memory_cited: memoryCited, flags: [...flags, ...(late ? ["late"] : []), ...(job.by === "pre" ? ["pre"] : [])], conv: job.conv, model: deps.model ?? "", prompt_version: PROMPT_VERSION,
-			asks: old?.asks ?? [], by: job.by, ...(job.by === "pre" ? { pre: true as const, pre_at: iso(deps.now()) } : {}), ...(answer.next && answer.verdict === "act" ? { next: oneLine(answer.next, 400) } : {}), ...(answer.verdict === null ? { raw: cut(raw, ANSWER_CUT) } : {}) };
+			asks: old?.asks ?? [], by: job.by,
+			// A re-run (the owner's "explain again", or the pre tick re-explaining a stale answer unasked) keeps what the owner did:
+			// the rating and its note (which feed "the owner said" into the next prompt) and the lesson link. The rating was given to
+			// the EARLIER answer; the owner may re-rate the new one.
+			...(old?.rating ? { rating: old.rating } : {}), ...(old?.rating_note ? { rating_note: old.rating_note } : {}), ...(old?.lesson ? { lesson: old.lesson } : {}),
+			...(job.by === "pre" ? { pre: true as const, pre_at: iso(deps.now()) } : {}), ...(answer.next && answer.verdict === "act" ? { next: oneLine(answer.next, 400) } : {}), ...(answer.verdict === null ? { raw: cut(raw, ANSWER_CUT) } : {}) };
 		store[job.key] = keep;
 		save();
 		log(`explain: kept ${job.key} (${answer.verdict ?? "unparsed"}${flags.length ? `; ${flags.join(", ")}` : ""})`);
@@ -670,12 +675,12 @@ export function createExplainEngine(deps: ExplainDeps) {
 			j.gaveUp = true;
 			try { await j.abort?.(); } catch { /* best effort */ }
 			finish(j, { status: "failed", reason: "gave up after 45 minutes: explain again" });
-			log(`explain: gave up on ${j.key} after 45 minutes`);
+			log(`explain: gave up on ${j.key} after 45 minutes${j.by === "pre" ? "; pre-explaining does not retry it: it waits until the owner asks" : ""}`);
 			if (running === j) running = undefined;
 			pump();
 		},
 		/** Explain unasked (spec section 4), once a minute from main.ts: new unusual stretches and fast rises on the judged
-		 *  temperature series, and alert-level feed items that no triage report covered (no `conv`, duty not triage), from the
+		 *  temperature series, and alert-level feed items that no triage report covered (no `conv`, duty not triage, not a `repeat`: a recurring alert gets a new key each time and would burn the day), from the
 		 *  last 12 hours. Limits: never 00:30 up to 03:00 local (`now`'s local clock), at most 30 queued per local day (the count
 		 *  restarts at local midnight, and from the store after a restart), items already explained are skipped unless their
 		 *  answer is stale, and when more are due than the day has room for the NEWEST are taken, oldest of those first. Runs in
@@ -695,7 +700,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 			try {
 				for (const i of await feedItems()) {
 					const t = typeof i?.at === "string" ? Date.parse(i.at) : NaN;
-					if (i && Number.isFinite(t) && t >= since && t <= now && i.level === "alert" && i.duty !== "triage" && !i.conv) cands.push({ key: feedKey(i), t });
+					if (i && Number.isFinite(t) && t >= since && t <= now && i.level === "alert" && i.duty !== "triage" && !i.conv && i.repeat !== true) cands.push({ key: feedKey(i), t });
 				}
 			} catch { /* no feed: the metrics below may still give candidates */ }
 			try {

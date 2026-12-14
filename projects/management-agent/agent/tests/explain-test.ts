@@ -9,6 +9,9 @@ import { join } from "node:path";
 import * as X from "../src/explain.ts";
 import { loadCases, saveCase, loadLabels } from "../eval/cases.ts";
 
+// Local times (quiet window, daily count, HH:MM refs) are read in the host's zone: pin it before any Date is built, so the
+// tests pass in BST as well as GMT.
+process.env.TZ = "UTC";
 let fails = 0, total = 0;
 const check = (name: string, ok: boolean, detail = "") => { total++; if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
 const J = JSON.stringify;
@@ -700,6 +703,25 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	const w5 = world({ postError: Object.assign(new Error("broker: boom"), { status: 500 }) });
 	await w5.engine.request(fkA, "owner"); await flush(); w5.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
 	check("lesson: any other broker failure is 502 with a fixed text", J(await status(w5.engine.lesson(fkA))) === J({ error: 502, message: "the broker could not file the draft" }));
+}
+// fix round 1: a re-run keeps rating, note and lesson; repeats are not pre-explained; a failed pre run is logged
+{
+	const kf = X.feedKey(alertAt(0, { fp: "abcdef0123456789" }));
+	const seed = { [kf]: { ...ex(1), key: kf, kind: "feed", snapshot: { fp: "abcdef0123456789", text: "x" }, at: new Date(T0 - 30 * MIN).toISOString(), verdict: "watch", cause: "probably x", memory_cited: ["m3"],
+		rating: "wrong", rating_note: "it was the backup", lesson: { at: "2026-12-10T08:00:00.000Z", draft: "d4" }, asks: [{ at: "2026-12-10T08:10:00.000Z", text: "q", answer: "a" }] } };
+	const w = world({ feed: [alertAt(0, { fp: "abcdef0123456789" })], seed, memoryCurrent: new Set() });
+	const q = await w.engine.preExplainTick(T0 + 30 * MIN); await flush();
+	w.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+	const e = w.engine.get(kf).explanation!;
+	check("fix1: a stale answer re-run by the pre tick keeps its rating, note, lesson and asks", q.length === 1 && e.rating === "wrong" && e.rating_note === "it was the backup" && e.lesson?.draft === "d4" && e.asks.length === 1 && e.pre === true, J(e));
+	const wr = world({ feed: [alertAt(0, { repeat: true }), alertAt(1)] });
+	check("fix1: a feed item marked repeat is not pre-explained", J(await wr.engine.preExplainTick(T0 + 30 * MIN)) === J([X.feedKey(alertAt(1))]));
+	const logs: string[] = [];
+	const wl = W.createExplainEngine({ feed: async () => [alertAt(0)], ledger: async () => ({ byId: {} }) as any, brokerGet: async () => { throw new Error("x"); },
+		submit: async () => ({ done: Promise.resolve({ ok: false as const, reason: "model unreachable" }), abort: async () => {} }), triageContext: async () => "",
+		store: join(mkdtempSync(join(scratch, "log-")), "e.json"), now: () => T0 + 30 * MIN, log: (m: string) => logs.push(m) });
+	await wl.preExplainTick(T0 + 30 * MIN); await flush();
+	check("fix1: a failed pre run is logged as not retried until the owner asks", logs.some((m) => /did not finish/.test(m) && /does not retry/.test(m)), J(logs));
 }
 
 rmSync(scratch, { recursive: true, force: true });
