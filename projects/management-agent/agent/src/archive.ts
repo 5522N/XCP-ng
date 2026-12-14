@@ -23,7 +23,9 @@ export const INCIDENT_NAME_PREFIX = "incident-";
  *  automatic investigation, whose conversations are read-only to everyone else (a question there would be classed triage,
  *  get 8 turns and no change tools). */
 export const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
-/** The refusal for an owner message to `name`, or undefined when it may be sent. */
+/** The refusal for an owner message to `name`, or undefined when it may be sent. Roadmap 3.6: "explain-*" conversations are
+ *  deliberately NOT refused (unlike incident-*): the owner's follow-up questions about an explanation go there, and the
+ *  conversation stays change-free by its owner ("explain"), not by refusing input. archive-test/tools-test pin both. */
 export function askRefusal(name: string): string | undefined {
 	return typeof name === "string" && name.startsWith(INCIDENT_NAME_PREFIX) ? INCIDENT_READ_ONLY : undefined;
 }

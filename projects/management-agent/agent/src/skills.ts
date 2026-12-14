@@ -105,7 +105,9 @@ export function compactInventory(inv: any): any {
  *      WITHOUT their guest-reported fields (address, OS, distro, kernel withheld): name, state, owner, size and tags only;
  *    - a conversation with no usable owner name sees no sandbox at all.
  *  Acting on another owner's sandbox also needs the owner's Touch ID now (broker plans.ts; agent sandbox.ts). */
-export const ADMIN_VIEWERS: ReadonlySet<string> = new Set(["ops", "triage"]);
+// Roadmap 3.6 (Ruling K): "explain" (the owner of the explain-* conversations) gets triage's view, so an explanation of a guard
+// alert about another owner's sandbox can read it (without its guest-reported fields, as triage does).
+export const ADMIN_VIEWERS: ReadonlySet<string> = new Set(["ops", "triage", "explain"]);
 /** The fields of a VM entry that its own guest agent reports (broker vms(): ip, os and os_source, distro, kernel). */
 export const GUEST_FIELDS = ["ip", "os", "os_source", "distro", "kernel"] as const;
 // B3 (review 2026-12-02): the label on log_recent and patch_status. The operations log and the patch summaries quote
@@ -433,6 +435,11 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 			parameters: obj({ name: opt(str({ description: "VM name exactly as vm_list shows it; omit for every VM" })) }),
 			replay: "safe",
 			execute: async (args: any, api: any) => {
+				// Roadmap 3.6 (Ruling K): an explanation reads the STORED inventory only. This tool never starts a collection (it has
+				// no refresh argument; the console's refresh is a separate route), so this is defence in depth: a refresh asked
+				// by the explain owner is refused before any broker call, whatever a later version of the tool may offer.
+				if (args?.refresh !== undefined && args?.refresh !== false && (await ownerOf(api?.conversationId)) === "explain")
+					return { output: [{ type: "text" as const, text: "Refused: an explanation reads the stored inventory only (no fresh re-read). Nothing was asked of the guests." }], isError: true };
 				const one = typeof args?.name === "string" && args.name.length > 0;
 				const body = await brokerGet(cfg, one ? `vms/${encodeURIComponent(args.name)}/inventory` : "inventory", api?.signal);
 				const text = scrubShapes(JSON.stringify(one ? body : compactInventory(body), null, 1));
@@ -471,6 +478,9 @@ export function createMemoryTools(cfg: BrokerConfig, opts: { nameOf?: (conversat
 			}),
 			execute: async (a: any, api: any) => {
 				const conv = opts.nameOf ? await opts.nameOf(api?.conversationId) : undefined;
+				// Roadmap 3.6 (Ruling K/F): an explanation never drafts from the model; the owner's "make it a lesson" button files a
+				// draft through code. Refused by name prefix (a hand-made explain-* name too) before anything is checked or sent.
+				if (typeof conv === "string" && conv.startsWith("explain-")) return reply("not drafted: an explanation conversation cannot file drafts (the owner's lesson button does); nothing was stored", true);
 				// Fix round 1: the investigation's submission id when code knows it (main.ts reads the open triage record).
 				let sub: number | undefined;
 				try { sub = conv && opts.submissionOf ? opts.submissionOf(conv) : undefined; } catch { sub = undefined; }

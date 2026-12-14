@@ -10,6 +10,7 @@
 // main.ts cannot be imported here (importing it starts the server), so simplify() and the HTTP catch-all are not
 // covered: these tests feed the MCP layer the shape simplify() produces.
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 
 // site.ts refuses to load without these (up.sh sets them in the container). Documentation values only (RFC 5737
 // and the self-test range), set BEFORE the modules load: static imports are hoisted, so the modules are imported
@@ -1803,6 +1804,70 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const { INSTRUCTIONS } = await import("../src/skills.ts");
 	check("stage 2 (note 4): the agent's instructions say the owner approves with Touch ID in the broker's approval window (the console links to it)",
 		/Touch ID in the broker's approval window/.test(INSTRUCTIONS) && /console links to it/.test(INSTRUCTIONS) && !/web console/.test(INSTRUCTIONS.split("Who approves")[1]?.slice(0, 200) ?? "web console"));
+}
+
+// ---- Roadmap 3.6 (Explain this, Ruling K): the owner "explain" (conversations explain-<10 hex>) has triage's VM view and NO
+// side effect. The registry walk classes EVERY tool main.ts installs as read or refused-for-explain; a tool in neither list
+// fails the test, so a tool added later must be classed here before it ships.
+{
+	const { createSkills, createMemoryTools, ADMIN_VIEWERS } = await import("../src/skills.ts");
+	const { createSandboxTools } = await import("../src/sandbox.ts");
+	const { askRefusal } = await import("../src/archive.ts");
+	const cfg = { url: "http://broker.test", token: "t".repeat(40) };
+	const asExplain = async () => "explain";
+	const exts = {
+		read: createSkills(cfg, { ownerOf: asExplain }) as any,
+		write: createWrites(cfg, { ttlS: 86400, ownerOf: asExplain }) as any,
+		sandbox: createSandboxTools(cfg, () => {}, asExplain) as any,
+		memory: createMemoryTools(cfg, { nameOf: async () => "explain-0123456789", alertsOf: () => [], submissionOf: () => undefined }) as any,
+	};
+	// Read: they only GET from the broker. vm_inventory is read only WITHOUT a refresh (stored inventory; checked below).
+	const READ = new Set(["vm_list", "vm_get", "host_summary", "sr_list", "network_list", "host_health", "backup_status", "patch_status", "log_recent", "ops_lock",
+		"vm_stats", "guest_diag", "iso_catalogue", "guard_status", "autopilot_status", "hardware_status", "agent_speed", "vm_availability", "metrics_query",
+		"firmware_status", "firmware_catalogue", "bios_status", "memory_search", "vm_inventory", "sandbox_list"]);
+	// Refused for explain: every change tool (the whole write extension, vm_contain included), sandbox_exec, memory_draft.
+	const REFUSED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "snapshot_create", "snapshot_delete", "patch_vm", "vm_build", "vm_build_iso",
+		"host_firmware", "host_maintenance", "host_guests_up", "sandbox_create", "sandbox_reset", "vm_contain", "vm_release", "vm_setup", "vm_exec", "vm_delegate",
+		"restore_cleanup", "host_bios", "sandbox_destroy", "sandbox_exec", "memory_draft"]);
+	const all: any[] = Object.values(exts).flatMap((e: any) => e.tools);
+	const unclassed = all.map((t) => t.name).filter((n) => !READ.has(n) && !REFUSED.has(n));
+	check("3.6 K: every registered tool is classed read or refused for explain (a new tool must be classed here)", unclassed.length === 0, unclassed.join(", "));
+	check("3.6 K: no tool is classed both ways, and every classed name exists", [...READ].every((n) => !REFUSED.has(n)) && [...READ, ...REFUSED].every((n) => all.some((t) => t.name === n)),
+		[...READ, ...REFUSED].filter((n) => !all.some((t) => t.name === n)).join(", "));
+	check("3.6 K: every tool the write extension registers (a change) is refused for explain", exts.write.tools.every((t: any) => REFUSED.has(t.name)));
+	// main.ts installs exactly these extensions (it cannot be imported: read its source), so the walk above covers the registry.
+	const mainSrc = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	const installs = [...mainSrc.matchAll(/registry\.install\(([A-Za-z.]+)/g)].map((m) => m[1]).sort().join();
+	check("3.6 K: main.ts installs only the extensions this walk builds (Skills, createWrites, Duties.extension (tasks only), createSandboxTools, createMemoryTools)",
+		installs === ["Duties.extension", "Skills", "createMemoryTools", "createSandboxTools", "createWrites"].sort().join(), installs);
+	// Each refused tool, called as explain: an error result, and no broker call at all. (The stub broker refuses everything, so
+	// a tool that is NOT refused fails this check by its broker call instead of running a plan.)
+	brokerReply = () => ({ status: 403, body: { error: "refused by the test broker" } });
+	for (const t of all.filter((x) => REFUSED.has(x.name))) {
+		brokerCalls.length = 0;
+		let out: any;
+		try { out = await t.execute({ name: "lab-a", vm: "lab-a", reason: "it floods the LAN on purpose", command: "true", uuid: "00000000-0000-4000-8000-000000000001", setting: "ThermalConfig", value: "Max", key: "k", match: { fingerprints: ["abcdef0123456789"] }, title: "t", cause: "c", fix: "f" }, fakeApi(), {}); }
+		catch (e: any) { out = { threw: String(e?.message ?? e) }; }
+		check(`3.6 K: ${t.name} is refused for explain without contacting the broker`, out?.isError === true && brokerCalls.length === 0, JSON.stringify({ out, calls: brokerCalls.map((c) => `${c.method} ${c.url}`) }).slice(0, 300));
+	}
+	const vc = await exts.write.tools.find((t: any) => t.name === "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("3.6 K: vm_contain's refusal says explanations change nothing (stricter than triage)", /explain/i.test(JSON.stringify(vc)) && /nothing/i.test(JSON.stringify(vc)), JSON.stringify(vc).slice(0, 200));
+	// vm_inventory: the stored inventory only. A refresh asked by the explain owner is refused before any broker call.
+	brokerReply = () => ({ status: 200, body: {} });
+	brokerCalls.length = 0;
+	const inv = exts.read.tools.find((t: any) => t.name === "vm_inventory");
+	const ref = await inv.execute({ name: "lab-a", refresh: true }, { conversationId: 42 });
+	check("3.6 K: vm_inventory with a refresh is refused for explain (no broker call)", ref?.isError === true && brokerCalls.length === 0, JSON.stringify(ref).slice(0, 200));
+	brokerCalls.length = 0;
+	await inv.execute({ name: "lab-a" }, { conversationId: 42 });
+	check("3.6 K: vm_inventory without a refresh reads the stored entry (one GET, never a refresh)", brokerCalls.length === 1 && brokerCalls[0].method === "GET" && !/refresh/.test(brokerCalls[0].url), JSON.stringify(brokerCalls));
+	// Read tools never make a non-GET call (each run once, as explain, errors ignored).
+	brokerCalls.length = 0;
+	for (const t of all.filter((x) => READ.has(x.name))) { try { await t.execute({ name: "lab-a", vm: "lab-a", series: "hw.inlet" }, { conversationId: 42 }, {}); } catch { /* shape errors are fine here */ } }
+	const nonGet = brokerCalls.filter((c) => c.method !== "GET");
+	check("3.6 K: the read tools make only GET calls to the broker as explain", nonGet.length === 0, nonGet.map((c) => `${c.method} ${c.url}`).join(", "));
+	check("3.6 K: ADMIN_VIEWERS contains explain (triage's view of other owners' sandboxes, without their guest fields)", ADMIN_VIEWERS.has("explain") && ADMIN_VIEWERS.has("triage"));
+	check("3.6: the owner may write follow-ups to an explain-* conversation (askRefusal allows it; incident-* stays refused)", askRefusal("explain-0123456789") === undefined && askRefusal("incident-x-1") !== undefined);
 }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");

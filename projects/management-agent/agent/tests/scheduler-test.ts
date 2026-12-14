@@ -47,8 +47,8 @@ function fakeModel(opts: { throwFor?: string } = {}) {
 	return { api, started };
 }
 const sids = (st: Started[]) => st.map((s) => s.sid).join(",");
-/** Class by session id prefix: "o…" owner, "t…" triage, "b…" background. */
-const byPrefix = (o: any): CallClass => { const s = String(o?.sessionId ?? ""); return s.startsWith("t") ? "triage" : s.startsWith("b") ? "background" : "owner"; };
+/** Class by session id prefix: "o…" owner, "t…" triage, "e…" explain (roadmap 3.6), "b…" background. */
+const byPrefix = (o: any): CallClass => { const s = String(o?.sessionId ?? ""); return s.startsWith("t") ? "triage" : s.startsWith("e") ? "explain" : s.startsWith("b") ? "background" : "owner"; };
 
 // --- Review Focus 1: an owner question arriving while a triage call runs starts as soon as that one call ends -------------
 {
@@ -64,7 +64,7 @@ const byPrefix = (o: any): CallClass => { const s = String(o?.sessionId ?? ""); 
 	const ro = w.streamSimple(model, { messages: [] } as any, { sessionId: "o1" } as any).result();
 	await settle();
 	check("focus 1: only the running triage call has started; owner and two triage calls wait", sids(f.started) === "t1", sids(f.started));
-	check("focus 1: queue depth shows 1 owner and 2 triage waiting", JSON.stringify(sch.queueDepth()) === JSON.stringify({ owner: 1, triage: 2, background: 0 }), JSON.stringify(sch.queueDepth()));
+	check("focus 1: queue depth shows 1 owner and 2 triage waiting", JSON.stringify(sch.queueDepth()) === JSON.stringify({ owner: 1, triage: 2, explain: 0, background: 0 }), JSON.stringify(sch.queueDepth()));
 	clock += 99_000;
 	f.started[0].finish();
 	await r1; await settle();
@@ -120,7 +120,7 @@ const byPrefix = (o: any): CallClass => { const s = String(o?.sessionId ?? ""); 
 	check("run: recorded as background with no token usage", rec?.cls === "background" && rec.input === 0 && rec.output === 0 && rec.ok === true, JSON.stringify(rec));
 	const failing = sch.run("background", async () => { throw new Error("HTTP 500"); });
 	let threw = false; try { await failing; } catch { threw = true; }
-	check("run: a failing function rethrows, is recorded not ok and releases the slot", threw && sch.records().at(-1)?.ok === false && JSON.stringify(sch.queueDepth()) === JSON.stringify({ owner: 0, triage: 0, background: 0 }));
+	check("run: a failing function rethrows, is recorded not ok and releases the slot", threw && sch.records().at(-1)?.ok === false && JSON.stringify(sch.queueDepth()) === JSON.stringify({ owner: 0, triage: 0, explain: 0, background: 0 }));
 	check("run: the slot is free again afterwards", (await sch.run("owner", async () => "x")) === "x");
 }
 
@@ -307,6 +307,43 @@ const byPrefix = (o: any): CallClass => { const s = String(o?.sessionId ?? ""); 
 	const sch = createScheduler({ now, callsLog: join(dir, "mem.jsonl") });
 	for (let i = 0; i < 2005; i++) await sch.run("background", async () => i);
 	check("memory: only the last 2,000 records are kept", sch.records().length === 2000);
+}
+
+// --- Explain this (roadmap 3.6): class "explain" sits between triage and background -------------------------------------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "explain-order.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	const r0 = w.streamSimple(model, { messages: [] } as any, { sessionId: "o0" } as any).result();
+	await settle();
+	// While the owner call runs: a background, an explain, a triage and another explain call arrive in that order.
+	const rs = ["b1", "e1", "t1", "e2"].map((sid) => w.streamSimple(model, { messages: [] } as any, { sessionId: sid } as any).result());
+	await settle();
+	check("explain: queue depth counts the explain class on its own", JSON.stringify(sch.queueDepth()) === JSON.stringify({ owner: 0, triage: 1, explain: 2, background: 1 }), JSON.stringify(sch.queueDepth()));
+	for (let i = 0; i < 5; i++) { f.started[i].finish(); await settle(); }
+	await Promise.all([r0, ...rs]);
+	check("explain: order is owner, triage, explain (FIFO), background", sids(f.started) === "o0,t1,e1,e2,b1", sids(f.started));
+	const st = sch.stats(0);
+	check("explain: stats count the explain class", st.n.explain === 2 && st.n.background === 1 && st.n.triage === 1, JSON.stringify(st.n));
+	check("explain: idleFor sees a running or queued explain call", sch.idleFor(["explain"]) >= 0);
+}
+check("names: explain-* is explain (an owner's click; pre-explaining is overridden by the engine)", classForConversation("explain-0123456789") === "explain" && classForConversation("explain-") === "explain");
+{
+	// The engine's override: a conversation the engine is pre-explaining in takes "background"; anything it does not name keeps
+	// the class of its name.
+	const names: Record<string, number> = { "explain-0123456789": 5, "explain-abcdefabcd": 6 };
+	const sessions: Record<number, string> = { 1: "s-root", 5: "s-e5", 6: "s-e6" };
+	const over = createConversationClassifier({ rootId: () => 1, names: async () => names, now, sessionOf: async (id) => sessions[id], compactionsOf: async () => undefined,
+		classOfName: (n) => (n === "explain-abcdefabcd" ? "background" : undefined) });
+	const plain = { messages: [{ role: "system", content: "You are the agent" }] };
+	check("classOfName: an explain conversation the engine does not name is explain", (await over({ sessionId: "s-e5" } as any, plain)) === "explain");
+	check("classOfName: the engine's override (pre-explaining) gives background", (await over({ sessionId: "s-e6" } as any, plain)) === "background");
+	const bad = createConversationClassifier({ rootId: () => 1, names: async () => names, now, sessionOf: async (id) => sessions[id], compactionsOf: async () => undefined,
+		classOfName: () => "bogus" as any });
+	check("classOfName: an override that is not a class is ignored (the name's class)", (await bad({ sessionId: "s-e5" } as any, plain)) === "explain");
+	const thrower = createConversationClassifier({ rootId: () => 1, names: async () => names, now, sessionOf: async (id) => sessions[id], compactionsOf: async () => undefined,
+		classOfName: () => { throw new Error("x"); } });
+	check("classOfName: an override that throws falls back to owner (as any reader that throws)", (await thrower({ sessionId: "s-e5" } as any, plain)) === "owner");
 }
 
 // --- conversation names to classes, and the summariser request -------------------------------------------------------------

@@ -47,6 +47,8 @@ const JOB_MAX_POLLS = 960;      // a job still "executing" after this many polls
 /** The deny reason of a triage contain that policy did not allow (E072, E074): it says the withdrawal was automatic,
  *  because the owner's list and a rerun of the tool call both show it. */
 const TRIAGE_CONTAIN_WITHDRAWN = "withdrawn automatically: the unattended triage conversation does not wait for the owner's approval";
+/** Roadmap 3.6 (Ruling K): the one refusal every change tool gives in an explanation conversation (owner "explain"). */
+export const EXPLAIN_REFUSAL = "Refused: an explanation conversation (explain-*) changes nothing, not even an emergency stop. Nothing was changed. Put the step you would propose under NEXT in your answer; the owner decides it in another conversation.";
 
 /** Resolves the owner a conversation acts for (its name; "ops" for the root), or undefined when it has no usable name.
  *  Per-owner isolation (PHASE7.md): sandbox tools act only for this owner, whatever the model asks. */
@@ -145,6 +147,10 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 			description: `${description} ${GATE_TEXT[gate]}`,
 			execute: async (args: any, api: any, context: any) => {
 				const cp = api.checkpoint as Checkpoint | undefined;
+				// Roadmap 3.6 (Ruling K): an explanation conversation ("explain-*", owner "explain") changes NOTHING, not even an
+				// emergency stop (stricter than triage). Refused first, before any broker call, with or without a checkpoint.
+				if ((await opts.ownerOf(api.conversationId)) === "explain")
+					return text(EXPLAIN_REFUSAL, true);
 				if (!cp) {
 					// The "triage" conversation investigates alerts unattended (PHASE8.md 8a): it reports and recommends, and
 					// asks for no changes, except an emergency stop that the broker allows AT ONCE (a sandbox, or a VM with a
@@ -197,7 +203,9 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 	 *  `what` could not be read (default the restore proofs, restore_cleanup's source). */
 	const guarded = (t: any, pre: (args: any, api: any) => Promise<string | null>, what = "the restore proofs") => ({ ...t,
 		execute: async (args: any, api: any, context: any) => {
-			if (!api.checkpoint && (await opts.ownerOf(api.conversationId)) !== "triage") {
+			// The check reads the broker: skipped for the conversations change() refuses anyway (triage, and explain since 3.6).
+			const who = api.checkpoint ? undefined : await opts.ownerOf(api.conversationId);
+			if (!api.checkpoint && who !== "triage" && who !== "explain") {
 				let why: string | null;
 				try { why = await pre(args, api); } catch (e: any) { why = `Refused: ${what} could not be read (${String(e?.message ?? e).slice(0, 120)}). Nothing was changed.`; }
 				if (why) return text(why, true);

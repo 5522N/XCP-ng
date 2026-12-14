@@ -266,8 +266,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		description: "List THIS conversation's owner's sandbox VMs (name, owner, state, address, size) and the quota use against the limits (all owners' totals included). In the main conversation (ops, the administrator) it lists every owner's sandboxes.",
 		parameters: obj({}),
 		execute: async (_a: any, api: any) => {
-			// n3: the system conversations (triage, watch) own no sandboxes and work in none.
-			const owner = ((o) => (o === "triage" || o === "watch" ? undefined : o))(await ownerOf(api?.conversationId));
+			// n3: the system conversations (triage, watch, and explain since roadmap 3.6, Ruling K) own no sandboxes and work in none.
+			const owner = ((o) => (o === "triage" || o === "watch" || o === "explain" ? undefined : o))(await ownerOf(api?.conversationId));
 			{ const w = await openWindowFor(cfg, owner, api?.signal); if (w) return { output: [{ type: "text" as const, text: `Refused: this conversation holds a delegated window (${w.id}); it has no sandbox tools until the window ends.` }], isError: true }; }
 			const all: any = await brokerGet(cfg, "sandboxes", api?.signal);
 			// Close the environments of sandboxes the broker no longer lists (destroyed), using the full unfiltered list,
@@ -338,8 +338,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 			timeout_s: opt(int({ minimum: 1, maximum: 1800, description: "default 120; includes connecting to the sandbox, so allow 60 s or more for the first call to a sandbox" })),
 		}),
 		execute: async (a: any, api: any, context: any) => {
-			// n3: the system conversations (triage, watch) own no sandboxes and work in none.
-			const owner = ((o) => (o === "triage" || o === "watch" ? undefined : o))(await ownerOf(api?.conversationId));
+			// n3: the system conversations (triage, watch, and explain since roadmap 3.6, Ruling K) own no sandboxes and work in none.
+			const owner = ((o) => (o === "triage" || o === "watch" || o === "explain" ? undefined : o))(await ownerOf(api?.conversationId));
 			if (!owner) return { output: [{ type: "text" as const, text: "Refused: this conversation has no owner name usable for sandboxes." }], isError: true };
 			// Phase 10: a conversation holding a delegated window works in no sandbox (sandbox output must not steer commands
 			// that run without asking).

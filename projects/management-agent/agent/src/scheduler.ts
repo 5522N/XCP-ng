@@ -3,7 +3,7 @@
 // Why: the agent's Ollama runner serves one request at a time. Without this, an owner question queued inside Ollama behind
 // whatever arrived first (a 100-plus-second triage call, a log sweep batch, a compaction summary): the 2026-12-10
 // re-measurement found about 70 s of every owner call's time was waiting, not computing. Here the agent keeps the queue
-// itself, so it can choose the order: the OWNER first, then TRIAGE, then BACKGROUND work; first come, first served
+// itself, so it can choose the order: the OWNER first, then TRIAGE, then EXPLAIN (roadmap 3.6), then BACKGROUND work; first come, first served
 // within a class. A running call is never interrupted: an owner question waits for at most the one call in progress
 // (plus earlier owner calls), never for queued triage or background work. Triage and background may wait without limit.
 // A call's class is decided (classifier store reads) BEFORE it joins its queue, so FIFO within a class is by the end of
@@ -39,9 +39,11 @@ import { appendFileSync, renameSync, statSync } from "node:fs";
 import { lazyStream } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessage, AssistantMessageEvent, Model, ProviderStreams, SimpleStreamOptions, StreamOptions } from "@earendil-works/pi-ai";
 
-export type CallClass = "owner" | "triage" | "background";
-/** Waiting order: the first class with a waiting call gets the slot. */
-const ORDER: readonly CallClass[] = ["owner", "triage", "background"];
+export type CallClass = "owner" | "triage" | "explain" | "background";
+/** Waiting order: the first class with a waiting call gets the slot. "explain" (roadmap 3.6, Ruling D) sits after triage, so
+ *  the owner's click on "explain" never delays the automatic investigation of a new alert, and before background, so a click
+ *  always overtakes pre-explaining and the log sweep. Exported for tests. */
+export const ORDER: readonly CallClass[] = ["owner", "triage", "explain", "background"];
 /** One finished (or failed) model call. `at` is when the call arrived (epoch ms); waitMs is arrival to slot grant, runMs
  *  slot grant to the end. Token counts come from the final message's usage (0 for run() calls, which carry none). */
 export type CallRecord = { at: number; cls: CallClass; waitMs: number; runMs: number; input: number; cacheRead: number; output: number; ok: boolean; retry: boolean;
@@ -87,6 +89,10 @@ const HOUR = 3_600_000;
  *  costs some ordering. */
 export function classForConversation(name: string | undefined): CallClass {
 	if (name === "triage" || (typeof name === "string" && name.startsWith("incident-"))) return "triage";
+	// Roadmap 3.6: an item's own explanation conversation ("explain-<10 hex>"; by prefix, so a hand-made "explain-foo" is
+	// classed the same way) runs in the explain class. Pre-explaining (nobody waiting) is moved to background by the engine,
+	// through the classifier's classOfName reader.
+	if (typeof name === "string" && name.startsWith("explain-")) return "explain";
 	return "owner";
 }
 
@@ -113,6 +119,9 @@ export type ClassifierReaders = {
 	/** Is the idle compactor (compactor.ts) compacting this conversation now? Its compaction is pi-durable's MANUAL one
 	 *  (Conversation.compact()), which would otherwise keep the conversation's class: an idle compaction of an owner
 	 *  conversation must not jump ahead of triage or count as an owner call. Optional (absent: never). */ idleCompacting?: (id: number) => boolean;
+	/** Roadmap 3.6: a class decided by the explain engine for a conversation NAME (background while it pre-explains in that
+	 *  conversation), or undefined to keep the name's own class. A value that is not a class is ignored. Optional. */
+	classOfName?: (name: string) => CallClass | undefined;
 	/** Clock in epoch ms. */ now?: () => number;
 };
 /** The classifier, plus register(): tell it about a conversation (name and id) as soon as it is created, so its first
@@ -172,7 +181,8 @@ export function createConversationClassifier(r: ClassifierReaders): Conversation
 			if (id === Number(r.rootId())) name = "ops";
 			else if (registered.has(id)) name = registered.get(id);
 			else { const map = await r.names(); name = Object.keys(map).find((k) => Object.hasOwn(map, k) && Number(map[k]) === id); }
-			const own = classForConversation(name);
+			const over = name !== undefined ? r.classOfName?.(name) : undefined;
+			const own = over !== undefined && ORDER.includes(over) ? over : classForConversation(name);
 			if (isSummariserRequest(context, options as any)) {
 				const listed = (await r.compactionsOf(id)) ?? [];
 				if (listed.length > 0 && listed.every((c) => c?.blocking === false && c?.trigger !== "manual")) return "background";
@@ -218,13 +228,13 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 
 	// ---- the slot and the queues
 	type Waiter = { grant: () => void };
-	const queues: Record<CallClass, Waiter[]> = { owner: [], triage: [], background: [] };
+	const queues: Record<CallClass, Waiter[]> = { owner: [], triage: [], explain: [], background: [] };
 	let busy = false;
 	/** The class of the call holding the slot (undefined while the slot is free). */
 	let running: CallClass | undefined;
 	/** When a call of each class last ended or left its queue; the scheduler's creation time until then (idleFor). */
 	const created = now();
-	const lastEnd: Record<CallClass, number> = { owner: created, triage: created, background: created };
+	const lastEnd: Record<CallClass, number> = { owner: created, triage: created, explain: created, background: created };
 	/** Give the free slot to the first waiter of the highest class. */
 	function pump() {
 		if (busy) return;
@@ -381,7 +391,7 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 			const fresh = rs.filter((r) => !r.retry);
 			const per = (c: CallClass) => fresh.filter((r) => r.cls === c);
 			const lat = (c: CallClass) => per(c).map((r) => r.waitMs + r.runMs);
-			const map = (f: (c: CallClass) => number) => ({ owner: f("owner"), triage: f("triage"), background: f("background") });
+			const map = (f: (c: CallClass) => number) => ({ owner: f("owner"), triage: f("triage"), explain: f("explain"), background: f("background") });
 			return {
 				n: map((c) => per(c).length),
 				p50: map((c) => pct(lat(c), 0.5)),
@@ -391,7 +401,7 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 				errors: rs.filter((r) => !r.ok).length,
 			};
 		},
-		queueDepth: () => ({ owner: queues.owner.length, triage: queues.triage.length, background: queues.background.length }),
+		queueDepth: () => ({ owner: queues.owner.length, triage: queues.triage.length, explain: queues.explain.length, background: queues.background.length }),
 		records: () => mem.slice(),
 		idleFor(classes) {
 			let last = -Infinity;

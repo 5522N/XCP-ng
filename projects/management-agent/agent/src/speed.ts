@@ -36,7 +36,8 @@ const sec = (ms: number, n: number): number | null => (n > 0 ? Math.round(ms / 1
 export function speedView(s: Scheduler, nowMs: number): SpeedView {
 	const st = s.stats(nowMs - DAY_MS);
 	const cls = (c: CallClass): SpeedClass => ({ n: st.n[c], p50_s: sec(st.p50[c], st.n[c]), p90_s: sec(st.p90[c], st.n[c]) });
-	const calls = st.n.owner + st.n.triage + st.n.background;
+	// Roadmap 3.6: explain calls count as calls (uncached figure); they have no row of their own in this view.
+	const calls = st.n.owner + st.n.triage + (st.n.explain ?? 0) + st.n.background;
 	return { window_hours: 24, owner: cls("owner"), triage: cls("triage"), background: cls("background"),
 		uncached_p50_tokens: calls > 0 && st.uncachedP50 > 0 ? Math.round(st.uncachedP50) : null, owner_wait_p90_s: sec(st.waitP90Owner, st.n.owner),
 		queue: s.queueDepth(), errors: st.errors };
@@ -48,7 +49,7 @@ export function speedLine(v: SpeedView): string {
 	const owner = v.owner.n ? `owner p50 ${fmt(v.owner.p50_s)}, p90 ${fmt(v.owner.p90_s)}` : "owner no calls";
 	const triage = v.triage.n ? `triage p50 ${fmt(v.triage.p50_s)}` : "triage no calls";
 	const unc = v.uncached_p50_tokens === null ? (v.owner.n + v.triage.n + v.background.n > 0 ? "uncached p50 no data" : "uncached p50 no calls") : `uncached p50 ${(v.uncached_p50_tokens / 1000).toFixed(1)}k`;
-	return `${owner}; ${triage}; ${unc}; queue ${v.queue.owner + v.queue.triage + v.queue.background}`;
+	return `${owner}; ${triage}; ${unc}; queue ${v.queue.owner + v.queue.triage + (v.queue.explain ?? 0) + v.queue.background}`;
 }
 
 /** Local calendar day key (container time). */

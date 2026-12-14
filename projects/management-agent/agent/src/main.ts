@@ -23,6 +23,8 @@
 //     POST /api/conversations/<name>/messages           {"text", "request_id"?, "wait_s"?} → submission
 //     GET  /api/submissions/<id>?wait_s=N               status, and the answer once done
 //     GET  /api/conversations/<name>/entries?after=ID&limit=N   simplified transcript (oldest first)
+//     POST /api/explain {"key", "again"?}  GET /api/explain?since=  GET /api/explain/<key>  POST /api/explain/<key>/rate|ask|lesson
+//                                                        "Explain this" (roadmap 3.6, explain-wire.ts): keys only, never item text
 //     and the console's routes in ui.ts handleAuthed(): /api/watch, /api/approvals (list, and deny: since roadmap 3.2 stage 2
 //     approving is on the broker's page only), /api/view/<what>, /api/vms/<vm>/contain|release, /api/inventory/refresh
 //     (phase 9), /api/passkeys (read only), /api/conversations/<name>/stream (event stream).
@@ -64,6 +66,8 @@ import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, ty
 import { emptyReports, loadReports, saveReports, type Report } from "./reports.ts";
 import { causeLines, createReportsRunner, feedSince, loadSide, MAC_CLOSE_TEXT, pickAsk, releasedKeys, rewindTriage, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, vmNamesFrom, type PendingContradiction, type Side } from "./reports-wire.ts";
 import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, recoveryMayTake, runRecovery, withRecoveryId, type ReadHealth } from "./incidents-wire.ts";
+// Roadmap 3.6 (Explain this): the engine (resolve a key, build the prompt, queue, keep the answer); the pure parts in explain.ts.
+import { createExplainEngine, EXPLAIN_OWNER, ExplainError, isExplainName, type ExplainEngine } from "./explain-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -185,12 +189,16 @@ setSharedScheduler(scheduler);
 // The class of each provider request (scheduler.ts createConversationClassifier): the provider session id → the conversation
 // (ProviderDoc) → its name → owner or triage; a compaction summary nobody waits for (LiveDoc) → background. The readers are
 // called only after start-up (root and harness exist by then); anything that fails is the owner's.
+/** The explain engine, created once the store and the feed exist (below). Declared here, before the classifier, because the
+ *  classifier asks it for the class of an explain-* conversation (background while it pre-explains there). */
+let explainEngine: ExplainEngine | undefined;
 const classOfCall = createConversationClassifier({
 	rootId: () => Number(root.id),
 	names: () => namesMap(),
 	sessionOf: async (id) => ((await harness.snapshot(ProviderDoc as any, id as any, context)) as any)?.sessionId,
 	compactionsOf: async (id) => ((await harness.snapshot(LiveDoc as any, id as any, context)) as any)?.compactions,
 	idleCompacting: (id) => idleCompactingIds.has(id),
+	classOfName: (name) => explainEngine?.classOf(name),
 });
 models.setProvider(createProvider({
 	id: "ollama", name: "Ollama (agent instance)", baseUrl: OLLAMA_URL,
@@ -251,7 +259,9 @@ const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: 
 // Same tools (the registry is shared) and the same instructions; only the turn limit differs.
 const INCIDENT_AGENT = { ...AGENT, maxTurns: 8 } as const;
 /** The agent settings a conversation of this name is created and re-configured with. */
-const agentFor = (name: string | undefined) => (typeof name === "string" && name.startsWith(INCIDENT_PREFIX) ? INCIDENT_AGENT : AGENT);
+// Roadmap 3.6: an explanation conversation ("explain-*") gets the same 8 turns (Global Constraints: maxTurns 8).
+const EXPLAIN_AGENT = { ...AGENT, maxTurns: 8 } as const;
+const agentFor = (name: string | undefined) => (typeof name === "string" && name.startsWith(INCIDENT_PREFIX) ? INCIDENT_AGENT : isExplainName(name) ? EXPLAIN_AGENT : AGENT);
 
 log(compactionLine(MODEL_CONTEXT, COMPACTION));
 const harness = await Harness.open(await openNodeSqliteStorage(DB), {
@@ -271,7 +281,7 @@ const root = await harness.root(context, { agent: AGENT } as any);
 	const byName: Record<string, unknown> = doc?.byName ?? {};
 	const archivedAtStart: Record<string, unknown> = ((await harness.snapshot(Archived as any, context)) as any)?.byName ?? {};
 	// Name-aware (task 3b): an "incident-*" conversation keeps its own turn limit (INCIDENT_AGENT) across restarts.
-	const targets: [string | undefined, unknown][] = [[undefined, root.id], ...Object.keys(byName).filter((k) => Object.hasOwn(byName, k) && !(k.startsWith(INCIDENT_PREFIX) && Object.hasOwn(archivedAtStart, k))).map((k) => [k, byName[k]] as [string, unknown])];
+	const targets: [string | undefined, unknown][] = [[undefined, root.id], ...Object.keys(byName).filter((k) => Object.hasOwn(byName, k) && !((k.startsWith(INCIDENT_PREFIX) || isExplainName(k)) && Object.hasOwn(archivedAtStart, k))).map((k) => [k, byName[k]] as [string, unknown])];
 	// Evidence for the claim above: is the root's STORED instruction text the current one?
 	const current = async () => { const st = (await harness.snapshot(AgentDoc as any, root.id, context)) as any; return st?.instructions === INSTRUCTIONS; };
 	log(`root instructions current before re-apply: ${await current()}`);
@@ -315,6 +325,10 @@ async function ownerOfConversation(id: unknown): Promise<string | undefined> {
 	// Per-incident triage conversations (task 3b) act as the owner "triage", exactly as the shared "triage" conversation
 	// did before them: same view in vm_list/vm_get/sandbox_list, and a long incident name is not refused for its length.
 	if (name?.startsWith(INCIDENT_PREFIX)) return "triage";
+	// Roadmap 3.6 (Ruling K): explanation conversations act as the owner "explain": triage's VM view and no side effect of any
+	// kind (writes.ts, sandbox.ts, skills.ts refuse by this owner). By prefix and BEFORE the generic rule below, which would
+	// otherwise make "explain-<10 hex>" its own owner with every tool.
+	if (isExplainName(name)) return EXPLAIN_OWNER;
 	return name && /^[a-z][a-z0-9-]{0,30}$/.test(name) ? name : undefined;
 }
 /** Roadmap 3.3: the stored name of a conversation by its id ("ops" for the root), for memory_draft's source; undefined for
@@ -625,6 +639,74 @@ const mcp = createMcp({
 		catch (e: any) { return { ...p, summary: `${p.summary} (not started yet: ${String(e?.message ?? e).slice(0, 120)}; ask again with sandbox_reset or sbx)` }; }
 	},
 });
+
+// ---- Explain this (roadmap 3.6, explain-wire.ts): the console sends a KEY; the engine rebuilds the item from the Watch feed
+// and the broker, and runs ONE explanation at a time in the item's own conversation "explain-<10 hex>" (owner "explain": no
+// change tool, no sandbox_exec, no memory_draft, no inventory refresh). The answer is checked by code and kept in
+// /data/explanations.json. Owner clicks take the scheduler's explain class, pre-explaining (Task 5) the background class.
+explainEngine = createExplainEngine({
+	feed: async () => ((((await harness.snapshot(Feed as any, context)) as any)?.items ?? []) as any[]),
+	ledger: async () => ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} },
+	brokerGet: (p) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, p),
+	brokerPost: (p, b) => brokerPost({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, p, b),
+	submit: async (name, text) => {
+		await restoreOnUse(name);
+		const conv: any = await conversationByName(name, true);
+		// Before its first model call, or the classifier would class that call owner until its names cache refreshes.
+		classOfCall.register(name, Number(conv.id));
+		const sub: any = await conv.submit({ type: "input", content: text } as any, context);
+		log(`explain: submitted to ${name}, submission ${sub.id}`);
+		const done = (async () => {
+			const st: any = await sub.wait(context);
+			if (st?.status === "done" && st.answer !== undefined) return { ok: true as const, text: await answerText(conv, st.answer) };
+			return { ok: false as const, reason: `${String(st?.status ?? "ended")}${st?.reason ? `: ${st.reason}` : ""}` };
+		})();
+		// pi-durable's public Conversation.abort(), bounded as triage's give-up is.
+		return { done, abort: async () => { await withTimeLimit(conv.abort(context), 60_000, "abort"); } };
+	},
+	abortConversation: async (name) => {
+		const conv: any = await conversationByName(name, false);
+		if (conv) await withTimeLimit(conv.abort(context), 60_000, "abort");
+	},
+	// The triage CONTEXT block (memory section included), scrubbed like triage's; a failure reads "unavailable", never a throw.
+	triageContext: (alerts) => triageContext({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, alerts, null, brokerGet, TRIAGE_CONTEXT_MAX).then(scrubShapes, () => unavailableContext()),
+	store: "/data/explanations.json", now: () => Date.now(), model: MODEL_ID, log,
+});
+// Late (15 min) is computed on read; the 45-minute give-up needs a tick.
+setInterval(() => { explainEngine?.tick().catch((e: any) => log(`explain: tick failed: ${String(e?.message ?? e).slice(0, 120)}`)); }, 30_000).unref();
+/** The explain routes (beside the conversation routes, same gate: bearer token, or a console session with the CSRF header for a
+ *  POST). Answers the body to send, or undefined when the path is not an explain route. Keys travel URL-encoded in the path;
+ *  explain.ts parseKey is the only judge of their shape. Engine refusals keep their status and fixed one-line text. */
+async function explainRoute(req: IncomingMessage, url: URL): Promise<unknown | undefined> {
+	const eng = explainEngine;
+	if (url.pathname !== "/api/explain" && !url.pathname.startsWith("/api/explain/")) return undefined;
+	if (!eng) throw new HttpError(503, "explanations are not ready");
+	try {
+		if (url.pathname === "/api/explain") {
+			if (req.method === "POST") {
+				const body = await readBody(req);
+				return await eng.request(typeof body?.key === "string" ? body.key : "", "owner", { again: body?.again === true });
+			}
+			if (req.method === "GET") { const since = url.searchParams.get("since"); return { explanations: eng.list(since ?? undefined) }; }
+			throw new HttpError(405, "method not allowed");
+		}
+		const m = url.pathname.match(/^\/api\/explain\/([^/]{1,400})(?:\/(rate|ask|lesson))?$/);
+		if (!m) throw new HttpError(404, "not found");
+		let key: string;
+		try { key = decodeURIComponent(m[1]); } catch { throw new HttpError(400, "not an explainable key"); }
+		if (!m[2] && req.method === "GET") return eng.get(key);
+		if (m[2] && req.method === "POST") {
+			const body = await readBody(req);
+			if (m[2] === "rate") return eng.rate(key, body?.rating, typeof body?.note === "string" ? body.note : undefined);
+			if (m[2] === "ask") return await eng.ask(key, typeof body?.text === "string" ? body.text : "");
+			return await eng.lesson(key);
+		}
+		throw new HttpError(405, "method not allowed");
+	} catch (e: any) {
+		if (e instanceof ExplainError) throw new HttpError(e.status, e.message);
+		throw e;
+	}
+}
 
 // ---- Investigations (PHASE8.md 8a): every new alert in the Watch feed is investigated, unattended, with read-only tools;
 // the report goes back into the Watch feed (duty "triage") and a notification.
@@ -1315,6 +1397,8 @@ createServer(guarded(async (req, res) => {
 			const page: any = await conv.entries({ order: "ascending", ...(after ? { minEntryId: after + 1 } : {}) }, limit, undefined, context);
 			return send(res, 200, { conversation: m[1], entries: page.items.map(simplify) });
 		}
+		// Roadmap 3.6: POST /api/explain {key, again?}, GET /api/explain?since=, GET /api/explain/<key>, POST .../rate|ask|lesson.
+		{ const out = await explainRoute(req, url); if (out !== undefined) return send(res, 200, out); }
 		status = 404; send(res, 404, { error: "not found" });
 	} catch (e: any) {
 		status = e instanceof HttpError ? e.status : 500;
