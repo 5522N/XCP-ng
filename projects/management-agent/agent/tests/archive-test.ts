@@ -2,7 +2,7 @@
 // archives, how a manual archive or restore request is checked, and what the console's list looks like.
 // Run: node projects/management-agent/agent/tests/archive-test.ts   (PASS/FAIL per check; exit 1 on a failure)
 import { CompactionEntry } from "@earendil-works/pi-durable";
-import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, INCIDENT_ARCHIVE_HOURS, INCIDENT_READ_ONLY, askRefusal, statusNames, incidentKeyOfName, COMPACTION_ENTRY_KIND, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest } from "../src/archive.ts";
+import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, INCIDENT_ARCHIVE_HOURS, INCIDENT_READ_ONLY, EXPLAIN_READ_ONLY, askRefusal, statusNames, incidentKeyOfName, COMPACTION_ENTRY_KIND, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest } from "../src/archive.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -78,6 +78,7 @@ check("list: every conversation with id, last activity and archive state; ops fi
 	check("I2: status names leave out archived incident-* names only (archived owner conversations stay, open incidents stay)",
 		JSON.stringify(Object.keys(statusNames(map, arch))) === JSON.stringify(["triage", "lab-1", "incident-guard-guest-a-2", "old-lab"]));
 	check("I3: askRefusal refuses incident-* with the one read-only line, allows other names", askRefusal("incident-hw-host-3") === INCIDENT_READ_ONLY && !INCIDENT_READ_ONLY.includes("\n") && askRefusal("ops") === undefined && askRefusal("incidental") === undefined);
+	check("I4: askRefusal refuses explain-* with its own one read-only line; explain without the dash is allowed", askRefusal("explain-0123456789") === EXPLAIN_READ_ONLY && !EXPLAIN_READ_ONLY.includes("\n") && askRefusal("explainer") === undefined);
 	check("M5: incidentKeyOfName reads the key of incident-<key>-<n>, nothing else", incidentKeyOfName("incident-guard-guest-a-12") === "guard-guest-a" && incidentKeyOfName("incident-x") === undefined && incidentKeyOfName("lab-1") === undefined && incidentKeyOfName("triage") === undefined);
 	const HOUR = 3_600_000;
 	// M5 wiring: main.ts fills an empty incident conversation's activity from its key's record time before this call.

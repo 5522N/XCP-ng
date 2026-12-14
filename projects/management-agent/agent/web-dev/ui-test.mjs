@@ -849,10 +849,19 @@ check("explain: the open panel, its answer and the follow-up draft survive a rep
 await ev(`document.querySelector("#ex-ask").click(), true`); await wait(400);
 check("explain: a follow-up question is sent to the item's route (ask {text}) and shows as waiting", (await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/ask")).map((x) => x.body))`)) === JSON.stringify([{ text: "draft kept over a repaint" }])
 	&& /waiting for an answer/.test(await exPanel(".ex-asks")) && (await ev(`document.querySelector("#ex-ask-text").value`)) === "");
-for (let t0 = Date.now(); Date.now() - t0 < 9000 && !/the agent would answer here/.test(await exPanel(".ex-asks") ?? ""); ) await wait(300);
+for (let t0 = Date.now(); Date.now() - t0 < 5000 && !/the agent would answer here/.test(await exPanel(".ex-asks") ?? ""); ) await wait(300);
 check("explain: the follow-up's answer arrives by polling (every 3 s while one waits)", /the agent would answer here/.test(await exPanel(".ex-asks") ?? ""), `${await exPanel(".ex-asks")} | connected ${await ev(`!!document.querySelector("#ex-panel")?.isConnected`)}`);
 await ev(`document.querySelector("#ex-conv").click(), true`); await wait(600);
 check("explain: the panel links to the item's own explain-… conversation (opened in the chat column)", (await ev(`document.querySelector("#conv-title")?.textContent`)) === "explain-0a1b2c3d4e" && (await ev(`document.querySelectorAll("#ex-panel").length`)) === 1);
+// I4 (final fix wave): explain-* conversations are read-only like incident-*: the composer is disabled with its own line.
+check("I4: an explain-… conversation opens with the composer disabled and the read-only line as its placeholder",
+	(await ev(`document.querySelector("#prompt").disabled && document.querySelector("#send").disabled`)) === true && /explain-\* conversations are read-only/.test(await ev(`document.querySelector("#prompt").placeholder`)));
+const hadPropose = await ev(`!!document.querySelector("#ex-propose")`);
+if (hadPropose) { await ev(`document.querySelector("#prompt").value = "", document.querySelector("#ex-propose").click(), true`); await wait(600); }
+check("I4: 'propose next step' while a read-only conversation is open moves to ops and pre-fills an enabled composer",
+	hadPropose === true && (await ev(`document.querySelector("#conv-title")?.textContent`)) === "ops" && (await ev(`document.querySelector("#prompt").disabled`)) === false && /^Propose the next step/.test(await ev(`document.querySelector("#prompt").value`)),
+	JSON.stringify({ hadPropose, title: await ev(`document.querySelector("#conv-title")?.textContent`), dis: await ev(`document.querySelector("#prompt").disabled`), val: await ev(`document.querySelector("#prompt").value`) }));
+await ev(`document.querySelector("#prompt").value = "", true`);
 await ev(`document.querySelector('#conversations [data-conv="ops"], .conv[data-conv="ops"]')?.click(), true`); await wait(400);
 await ev(`document.querySelector("#ex-close").click(), true`); await wait(300);
 check("explain: close removes the panel", (await ev(`document.querySelectorAll("#ex-panel").length`)) === 0);

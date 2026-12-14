@@ -151,12 +151,13 @@ async function exResolve(key) {
 function exStatus(key) {
 	const st = exState.get(key);
 	if (!st) return null;
+	// A follow-up is answered on the first read after it was asked: answered BEFORE the record is copied (Task 6 M1), so that read
+	// already shows it (copying first made it take two polls and the ui-test wait 9 s).
+	for (const a of st.rec.asks) if (a.pending && Date.now() - Date.parse(a.at) > 1000) { delete a.pending; a.answer = "This is the mock-up: the agent would answer here, from the item's own conversation."; }
 	const { queue, ...rec } = st.rec;
 	const explanation = { key, ...rec, asks: st.rec.asks.map((a) => ({ ...a })) };
 	if (st.status === "queued" && exReady.has(key)) st.status = "kept";
 	if (st.status === "working" && Date.now() - st.started > 1500) { st.status = "kept"; delete st.rec.stale; delete explanation.stale; }
-	// A follow-up is answered on the first read after it was asked.
-	for (const a of st.rec.asks) if (a.pending && Date.now() - Date.parse(a.at) > 1000) { delete a.pending; a.answer = "This is the mock-up: the agent would answer here, from the item's own conversation."; }
 	if (st.status === "queued") return { key, status: "queued", position: 2, waiting: 3, by: "owner" };
 	if (st.status === "working") return { key, status: "working", by: "owner", started: new Date(st.started).toISOString(), ...(st.had ? { explanation, last: st.last } : {}) };
 	return { key, status: "kept", explanation, last: st.last };
@@ -357,6 +358,8 @@ export async function mockApi(path, opts = {}) {
 		const conv = decodeURIComponent(msg[1]);
 		// As the agent (archive.ts askRefusal, fix round 1 I3): incident-* is reserved for the automatic investigation.
 		if (conv.startsWith("incident-")) return { status: 403, body: { error: "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)" } };
+		// I4 (final fix wave): explain-* too (archive.ts EXPLAIN_READ_ONLY).
+		if (conv.startsWith("explain-")) return { status: 403, body: { error: "explain-* conversations are read-only: they belong to Explain this; ask a follow-up in the explanation's panel, or ask in another conversation (for example ops)" } };
 		archived.delete(conv); // a message to an archived conversation restores it (as the agent does)
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
 		const t = transcripts.get(conv);

@@ -23,11 +23,19 @@ export const INCIDENT_NAME_PREFIX = "incident-";
  *  automatic investigation, whose conversations are read-only to everyone else (a question there would be classed triage,
  *  get 8 turns and no change tools). */
 export const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
-/** The refusal for an owner message to `name`, or undefined when it may be sent. Roadmap 3.6: "explain-*" conversations are
- *  deliberately NOT refused (unlike incident-*): the owner's follow-up questions about an explanation go there, and the
- *  conversation stays change-free by its owner ("explain"), not by refusing input. archive-test/tools-test pin both. */
+/** The one line every ask path gives for an "explain-*" name (final fix wave I4; roadmap 3.6 Task 6 M7). */
+export const EXPLAIN_READ_ONLY = "explain-* conversations are read-only: they belong to Explain this; ask a follow-up in the explanation's panel, or ask in another conversation (for example ops)";
+/** The refusal for a message to `name` from any caller (the console's composer, the messages route the CLI uses, MCP
+ *  agent_ask), or undefined when it may be sent. incident-* belongs to the automatic investigation. explain-* belongs to
+ *  "Explain this" (I4): its input is the engine's prompt and the owner's follow-ups from the panel, which the engine submits
+ *  straight to the conversation (explain-wire.ts ask(), not through this check); anything else written there would reach the
+ *  item's model with the owner's trust, and agent_ask would hand the model's text back to Claude Code. archive-test and
+ *  tools-test pin both. */
 export function askRefusal(name: string): string | undefined {
-	return typeof name === "string" && name.startsWith(INCIDENT_NAME_PREFIX) ? INCIDENT_READ_ONLY : undefined;
+	if (typeof name !== "string") return undefined;
+	if (name.startsWith(INCIDENT_NAME_PREFIX)) return INCIDENT_READ_ONLY;
+	if (name.startsWith("explain-")) return EXPLAIN_READ_ONLY;
+	return undefined;
 }
 /** The names → ids map the status routes return (fix round 1, I2): archived "incident-*" names are left out, so the reply
  *  (which an MCP client reads into its context) does not grow with every investigation. Other names are kept. */

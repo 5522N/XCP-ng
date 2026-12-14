@@ -159,11 +159,16 @@ function renderLive(live) {
 /** I3 (task 3b fix round 1): incident-* conversations belong to the automatic investigation and are read-only here; the
  *  agent refuses a message to them too (same line). The composer is disabled with that line as its placeholder. */
 const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
+/** I4 (final fix wave): explain-* conversations are read-only too, for every caller (the agent refuses them with the same line,
+ *  archive.ts EXPLAIN_READ_ONLY); follow-ups go through the explanation's panel. */
+const EXPLAIN_READ_ONLY = "explain-* conversations are read-only: they belong to Explain this; ask a follow-up in the explanation's panel, or ask in another conversation (for example ops)";
+/** The read-only line for a conversation name, or null when the owner may write to it. */
+const readOnlyLine = (name) => (name.startsWith("incident-") ? INCIDENT_READ_ONLY : name.startsWith("explain-") ? EXPLAIN_READ_ONLY : null);
 const PROMPT_PLACEHOLDER = $("#prompt").placeholder;
 function setComposerFor(name) {
-	const ro = name.startsWith("incident-");
-	$("#prompt").disabled = ro; $("#send").disabled = ro;
-	$("#prompt").placeholder = ro ? INCIDENT_READ_ONLY : PROMPT_PLACEHOLDER;
+	const line = readOnlyLine(name);
+	$("#prompt").disabled = !!line; $("#send").disabled = !!line;
+	$("#prompt").placeholder = line ?? PROMPT_PLACEHOLDER;
 }
 function openConversation(name) {
 	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
@@ -196,7 +201,7 @@ function connect() {
 }
 
 async function send(text) {
-	if (state.conv.startsWith("incident-")) return; // read-only (I3); the composer is disabled anyway
+	if (readOnlyLine(state.conv)) return; // read-only (I3, I4); the composer is disabled anyway
 	const btn = $("#send"); btn.disabled = true;
 	try { await api(`/api/conversations/${encodeURIComponent(state.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
 	catch (e) { $("#transcript").append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` }))); }
@@ -210,6 +215,10 @@ async function send(text) {
 function askAbout(names, text) {
 	if (!names.length) return;
 	setFocusMode(false);
+	// I4: a read-only conversation (incident-*, explain-*) has a disabled composer: the question goes to ops instead. Judged by
+	// the composer itself (what the owner sees): loadConversations may already have moved state.conv while the view still shows
+	// the read-only one.
+	if ($("#prompt").disabled || readOnlyLine(state.conv)) openConversation("ops");
 	const p = $("#prompt");
 	const lead = text ?? `About ${names.length === 1 ? `the VM ${names[0]}` : `these VMs: ${names.join(", ")}`}: `;
 	p.value = p.value.trim() ? `${p.value.trim()}\n${lead}` : lead;
@@ -274,7 +283,7 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	ev.preventDefault();
 	const name = $("#new-conv-name").value.trim().toLowerCase();
 	if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) { $("#new-conv-name").setCustomValidity("lower-case letters, digits and dashes"); $("#new-conv-name").reportValidity(); return; }
-	if (name.startsWith("incident-")) { $("#new-conv-name").setCustomValidity(INCIDENT_READ_ONLY); $("#new-conv-name").reportValidity(); return; }
+	if (readOnlyLine(name)) { $("#new-conv-name").setCustomValidity(readOnlyLine(name)); $("#new-conv-name").reportValidity(); return; }
 	$("#new-conv-name").value = "";
 	// A conversation is created by its first message; open it empty and let the first send create it.
 	state.conv = name; lsSet("vmh-conv", name); setComposerFor(name); state.seen.clear(); state.lastId = 0; state.stream?.close();
