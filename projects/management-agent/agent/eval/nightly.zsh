@@ -1,0 +1,269 @@
+#!/bin/zsh
+# nightly.zsh: the nightly eval job (RSI R0 Task 9, spec section 10; Rulings 9-11). Started by the LaunchAgent
+# local.vmh000.eval-nightly at 01:00 local (projects/management-agent/launchd/local.vmh000.eval-nightly.plist). It replaces the
+# hand-written ~/.local/share/vmh000-xcpng/eval/overnight-*.zsh scripts.
+#
+#   zsh projects/management-agent/agent/eval/nightly.zsh                 the nightly (what the LaunchAgent runs)
+#   zsh projects/management-agent/agent/eval/nightly.zsh --bootstrap --cases <dir> [--cases <dir>]... [--labels <file>]...
+#        ONE-OFF at deploy, BY HAND (Ruling 9; the nightly never does it): places the existing hand-extracted cases under
+#        cases/open or cases/sealed by the sealing rule (seed cases stay open), merges their labels, and writes the first epoch
+#        manifest at once (dated the latest Monday). Prints one line; writes no LOG.md line (the deploy's records do).
+#
+# The nightly, in order (each step's failure is said and the job goes on where that is safe):
+#   1. eval/OFF present: exit 0 at once, no work, no LOG line, no marker.
+#   2. its own lock (<eval dir>/.nightly.lock, one nightly at a time; a lock whose pid is dead is taken over). Exit 75 when held.
+#   3. promote: the Monday epoch (nightly.ts promote; nothing on other days).
+#   4. intake: copies FROM the agent container (docker cp reads only: the store with its -wal/-shm, explanations.json, the NEW
+#      world snapshots by name) and of the memory entries, then nightly.ts intake on the copies, with the shadow clef client only
+#      inside the window (lazy warm-up, busy check before every call, unloaded after the burst). A failed intake still runs the
+#      baseline; the LOG line names the failure.
+#   5. the window: the run starts only between 01:00 and 07:30 local, checked again right before it (a launchd job fired late,
+#      e.g. a missed 01:00 at an 08:10 wake, would otherwise run until 07:30 TOMORROW: --until rolls over). Outside it the run is
+#      skipped ("run skipped: started after 07:30").
+#   6. the baseline: run.sh --cases <eval>/cases/open [--labels <eval>/labels.json] --model <current model> --runs 5 --sealed
+#      --until 07:30 --resume (run.sh loads its own tokens and yields to the live agent; exit 6 = cut at 07:30, a normal night).
+#   7. ONE LOG.md line through log-append.py (nightly.ts line; a fixed fallback line if that step fails).
+#   8. the done marker <eval dir>/nightly/<date>.done, LAST (it holds run.sh's exit or the reason the run did not run).
+# It holds no ops lock: it changes nothing on the host. It never loads anything while the agent is busy (run.sh's and clef's
+# busy checks) and never outside 01:00-07:30.
+#
+# Tokens: only through scripts/secrets.sh (secret_load exports them to this process and so to its node children); never printed,
+# never a value-printing Keychain read. The model proxy's admin token is unset before any child starts.
+#
+# EVAL_DRYRUN=1 (exactly 1; the test, tests/eval-nightly-test.zsh): no Keychain, no docker, no site.sh, no network. It then
+# NEEDS EVAL_DIR and EVAL_LOG_FILE (scratch paths: a dry run never falls back to the live eval folder or LOG.md) and honours, for
+# the test only: EVAL_NOW_S (the clock, epoch seconds), EVAL_DOCKER (a stub docker: the copy code then runs against it; without it
+# no copies are made), EVAL_INTAKE_CMD and EVAL_RUN_CMD (stub commands for the intake and run steps, given the real arguments),
+# EVAL_STATUS_FILE (a GET /api/status body), EVAL_MODEL and EVAL_PV. None of these is read outside a dry run.
+emulate -L zsh
+# pipe_fail: a failing log-append.py is seen through the print pipe. extended_glob: the `##` patterns below (snapshot names,
+# the clef model name) need it; without it they match nothing at all.
+setopt pipe_fail extended_glob
+
+here=${0:A:h}
+agent_dir=${here:h}
+repo=${agent_dir:h:h:h}
+mig=$repo/projects/xcpng-migration
+
+# One line on stdout (the launchd log), stamped with the clock, control characters replaced.
+say() { print -r -- "$(date +%T) nightly: ${${*//[[:cntrl:]]/ }}" }
+
+dry=0
+[[ ${EVAL_DRYRUN:-} == 1 ]] && dry=1
+
+if (( dry )); then
+  [[ -n ${EVAL_DIR:-} && -n ${EVAL_LOG_FILE:-} ]] || { say "dry run needs EVAL_DIR and EVAL_LOG_FILE (scratch paths)"; exit 64 }
+  eval_dir=$EVAL_DIR
+  log_file=$EVAL_LOG_FILE
+  now_s=${EVAL_NOW_S:-$(date +%s)}
+else
+  eval_dir=$HOME/.local/share/vmh000-xcpng/eval
+  log_file=$mig/LOG.md
+  now_s=$(date +%s)
+fi
+start_s=$now_s
+
+# The clock for the window check: the dry run's fixed clock, else the real one (read again at each check).
+clock_s() { if (( dry )); then print -r -- $now_s; else date +%s; fi }
+# 0 when the given epoch seconds fall in 01:00 <= t < 07:30 local; 1 before 01:00, 2 at or after 07:30.
+window() {
+  local hm=$(date -r $1 +%H%M)
+  if (( 10#$hm < 100 )); then return 1; fi
+  if (( 10#$hm >= 730 )); then return 2; fi
+  return 0
+}
+
+# ---- 1. the OFF switch (before anything else, the lock included) ----
+if [[ -e $eval_dir/OFF ]]; then
+  say "eval/OFF present: nothing done"
+  exit 0
+fi
+
+# The eval folder holds site data: mode 700 or refuse (as run.sh does); a missing one is created 700.
+if [[ -e $eval_dir ]]; then
+  mode=$(/usr/bin/stat -f %Lp $eval_dir)
+  if [[ $mode != 700 ]]; then say "$eval_dir has mode $mode, not 700: refusing"; exit 1; fi
+else
+  mkdir -p -m 700 $eval_dir || exit 1
+fi
+umask 077
+
+# ---- 2. the job's own lock (one nightly or bootstrap at a time) ----
+lock=$eval_dir/.nightly.lock
+owned=0
+copies=""
+cleanup() {
+  # The scratch copies (site data) go; the lock goes only when this process took it.
+  [[ -n $copies && -d $copies ]] && rm -rf -- $copies
+  if (( owned )); then rm -f -- $lock/pid; rmdir -- $lock 2>/dev/null; fi
+  return 0
+}
+# EXIT trap at the script's top level (zsh runs a function's EXIT trap when the FUNCTION returns).
+trap cleanup EXIT
+trap 'exit 143' TERM HUP INT
+take_lock() {
+  if mkdir -m 700 $lock 2>/dev/null; then print -r -- $$ > $lock/pid; owned=1; return 0; fi
+  local other=$(cat $lock/pid 2>/dev/null)
+  if [[ $other == <-> ]] && kill -0 $other 2>/dev/null; then return 1; fi
+  # A stale lock (its holder is gone, or it never wrote a pid): taken over once.
+  say "taking over a stale lock (pid ${other:-none})"
+  rm -f -- $lock/pid; rmdir -- $lock 2>/dev/null
+  if mkdir -m 700 $lock 2>/dev/null; then print -r -- $$ > $lock/pid; owned=1; return 0; fi
+  return 1
+}
+if ! take_lock; then say "another nightly holds $lock: nothing done"; exit 75; fi
+
+# The SITE_* environment (packets, the prompt version) and the model settings. A dry run takes SITE_* from its caller only.
+if (( ! dry )); then
+  source $mig/scripts/site.sh || { say "site.sh failed"; exit 1 }
+  export ${(k)parameters[(I)SITE_*]}
+fi
+
+# The model under test: model.conf's AGENT_MODEL (as run.sh's caller always gave it). The dry run's EVAL_MODEL.
+if (( dry )); then
+  model=${EVAL_MODEL:-test-model}
+else
+  source $agent_dir/model.sh || { say "model.sh failed"; exit 1 }
+  model=$AGENT_MODEL
+fi
+
+# ---- --bootstrap (by hand, once) ----
+if [[ ${1:-} == --bootstrap ]]; then
+  shift
+  out=$(node $here/nightly.ts bootstrap --eval-dir $eval_dir "$@" 2>&1)
+  rc=$?
+  say "${out//$'\n'/ | }"
+  exit $rc
+fi
+
+# ---- 3. promote (Mondays) ----
+promote_out=$(node $here/nightly.ts promote --eval-dir $eval_dir --now ${now_s}000 2>&1)
+say "${promote_out//$'\n'/ | }"
+
+# The tokens (live only): through secrets.sh's loader, exported to the node children; the admin token never reaches them.
+if (( ! dry )); then
+  source $mig/scripts/secrets.sh
+  secret_load AGENT_LLM_TOKEN AGENT_API_TOKEN || say "tokens not loaded: clef and the live speed figures are off tonight"
+  unset AGENT_LLM_ADMIN_TOKEN
+fi
+
+# ---- 4. intake ----
+copies=$(mktemp -d $eval_dir/.nightly-XXXXXX) || { say "no scratch folder"; exit 1 }
+intake_rc=0
+intake_why=""
+# The container's copies: always in a live run; in a dry run only with a stub docker (EVAL_DOCKER), else none are made and the
+# intake step gets empty files. The commands are the same in both, so the dry run tests the copy code itself.
+docker_cmd=(docker)
+copy=1
+if (( dry )); then
+  if [[ -n ${EVAL_DOCKER:-} ]]; then docker_cmd=(${=EVAL_DOCKER}); else copy=0; fi
+fi
+ok=1
+if (( copy )); then
+  # Read FROM the container only. The store is in WAL mode: the -wal file holds recent work (README, Extract).
+  $docker_cmd cp vmh000-agent:/data/agent.sqlite $copies/agent.sqlite >/dev/null 2>&1 || { ok=0; intake_why="store copy failed" }
+  $docker_cmd cp vmh000-agent:/data/agent.sqlite-wal $copies/agent.sqlite-wal >/dev/null 2>&1 || say "no -wal beside the store (recent work may be missing)"
+  $docker_cmd cp vmh000-agent:/data/agent.sqlite-shm $copies/agent.sqlite-shm >/dev/null 2>&1
+  # explanations.json may not exist yet (no explanation kept): intake then reads none.
+  $docker_cmd cp vmh000-agent:/data/explanations.json $copies/explanations.json >/dev/null 2>&1 || print -r -- '{}' > $copies/explanations.json
+  # The world snapshots: listed by NAME, each checked against a strict pattern (no path, no dot files), only new ones copied.
+  mkdir -p -m 700 $eval_dir/world
+  wn=0
+  for n in ${(f)"$($docker_cmd exec vmh000-agent ls /data/world 2>/dev/null)"}; do
+    [[ $n == [A-Za-z0-9_-]##.json.gz && ${#n} -le 72 ]] || continue
+    [[ -e $eval_dir/world/$n ]] && continue
+    $docker_cmd cp vmh000-agent:/data/world/$n $eval_dir/world/$n >/dev/null 2>&1 && chmod 600 $eval_dir/world/$n && wn=$((wn+1))
+  done
+  say "world snapshots copied: $wn"
+else
+  : > $copies/agent.sqlite
+  print -r -- '{}' > $copies/explanations.json
+  mkdir -p -m 700 $eval_dir/world
+fi
+# The memory entries: a COPY (never the live file).
+mem=$HOME/.local/share/vmh000-xcpng/memory/entries.jsonl
+if [[ -r $mem ]]; then \cp -f $mem $copies/entries.jsonl && chmod 600 $copies/entries.jsonl; else : > $copies/entries.jsonl; fi
+# The clef model: pinned in agent-llm-judge.json (what the agent's Ollama verifies), else model.conf's judge. Clef only inside the
+# window and with a sane model name. (A dry run only hands the flag to its stub intake: it has no tokens and loads nothing.)
+clef_model=""
+judge=$HOME/.local/share/vmh000-xcpng/agent-llm-judge.json
+[[ -r $judge ]] && clef_model=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model",""))' $judge 2>/dev/null)
+[[ -z $clef_model ]] && clef_model=${AGENT_LOGSWEEP_JUDGE:-}
+clef_args=()
+if [[ $clef_model == [A-Za-z0-9._:/-]## ]] && window $(clock_s); then
+  export EVAL_CLEF_MODEL=$clef_model
+  clef_args=(--clef)
+else
+  say "clef off tonight (no model, or outside 01:00-07:30)"
+fi
+intake_args=(intake --eval-dir $eval_dir --store $copies/agent.sqlite --world $eval_dir/world --explanations $copies/explanations.json --memory $copies/entries.jsonl $clef_args)
+if (( ! ok )); then
+  intake_rc=1
+elif (( dry )); then
+  # The dry run's intake is a stub given the same arguments (EVAL_INTAKE_CMD); none = nothing new.
+  if [[ -n ${EVAL_INTAKE_CMD:-} ]]; then ${=EVAL_INTAKE_CMD} $intake_args > $copies/intake.json; intake_rc=$?
+  else print -r -- '{"added":0}' > $copies/intake.json; fi
+else
+  node $here/nightly.ts $intake_args > $copies/intake.json
+  intake_rc=$?
+fi
+if (( intake_rc != 0 )); then
+  [[ -z $intake_why ]] && intake_why="exit $intake_rc"
+  say "intake failed ($intake_why); the baseline runs anyway"
+else
+  say "intake: $(head -c 400 $copies/intake.json | tr -d '\n')"
+fi
+
+# ---- 5 and 6. the window, then the baseline ----
+run_rc=""
+window $(clock_s)
+w=$?
+if (( w == 2 )); then
+  run_rc=skipped-late
+  say "skipped: started after 07:30"
+elif (( w == 1 )); then
+  run_rc=skipped-off-window
+  say "skipped: outside 01:00-07:30"
+elif (( dry )); then
+  if [[ -n ${EVAL_RUN_CMD:-} ]]; then
+    ${=EVAL_RUN_CMD} --model $model --runs 5 --sealed --until 07:30 --resume
+    run_rc=$?
+  else
+    run_rc=dryrun
+  fi
+else
+  mkdir -p -m 700 $eval_dir/cases/open
+  run_args=(--cases $eval_dir/cases/open)
+  [[ -f $eval_dir/labels.json ]] && run_args+=(--labels $eval_dir/labels.json)
+  zsh $here/run.sh $run_args --model $model --runs 5 --sealed --until 07:30 --resume
+  run_rc=$?
+fi
+say "run: $run_rc"
+
+# ---- 7. the LOG line ----
+pv=""
+if (( dry )); then pv=${EVAL_PV:-}; else pv=$(node $here/prompt-version.ts 2>/dev/null); fi
+line_args=(--eval-dir $eval_dir --results $eval_dir/results --model $model --run-exit $run_rc --started ${start_s}000)
+[[ -n $pv ]] && line_args+=(--pv $pv)
+if (( intake_rc == 0 )); then line_args+=(--intake $copies/intake.json); else line_args+=(--intake-failed $intake_why); fi
+if (( dry )); then
+  line_args+=(--now ${now_s}000)
+  [[ -n ${EVAL_STATUS_FILE:-} ]] && line_args+=(--status-file $EVAL_STATUS_FILE)
+fi
+text=$(node $here/nightly.ts line $line_args)
+line_rc=$?
+if (( line_rc != 0 )) || [[ -z $text ]]; then
+  text="the summary step failed (exit $line_rc); run $run_rc; intake ${intake_why:-ok}."
+fi
+stamp_s=$(clock_s)
+print -r -- "**$(date -r $stamp_s +%H:%M) Eval nightly** (eval job): $text" \
+  | /usr/bin/python3 -I $mig/scripts/log-append.py $log_file $(date -r $stamp_s +%F)
+log_rc=$?
+(( log_rc == 0 )) || say "LOG.md line not written (log-append exit $log_rc)"
+
+# ---- 8. the done marker, last ----
+mkdir -p -m 700 $eval_dir/nightly
+marker=$eval_dir/nightly/$(date -r $start_s +%F).done
+print -r -- "run $run_rc intake ${intake_why:-ok} log $log_rc" > $marker.tmp && \mv -f $marker.tmp $marker
+say "done (run $run_rc)"
+exit 0

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  local.vmh000.eval-nightly: the nightly eval job (RSI R0, spec section 10). Fires daily at 01:00 local and runs
+  agent/eval/nightly.zsh: the Monday epoch, intake of the agent's new investigations (with the clef decision model in shadow),
+  the baseline run of the current model and prompt (run.sh -runs 5 -sealed -until 07:30 -resume) and one LOG.md line. It
+  replaces the hand-written ~/.local/share/vmh000-xcpng/eval/overnight-*.zsh scripts.
+
+  A LaunchAgent (not a daemon): it runs in the owner's session, where the login keychain holding the agent and LLM tokens is
+  unlocked, and reaches Docker Desktop as the owner. RunAtLoad is false: loading it never starts a run in the daytime. A job that
+  launchd fires late (the Mac asleep at 01:00) does its intake but skips the run after 07:30 (nightly.zsh's window check).
+
+  Install:  cp projects/management-agent/launchd/local.vmh000.eval-nightly.plist ~/Library/LaunchAgents/
+            launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.vmh000.eval-nightly.plist
+  Stop for a night or longer without a code change: touch ~/.local/share/vmh000-xcpng/eval/OFF (remove it to resume).
+  Remove:   launchctl bootout gui/$(id -u)/local.vmh000.eval-nightly  (then delete the copied plist)
+
+  Paths are those of the owner's checkout (the live folder), like the other LaunchAgents of this repository. PATH: Homebrew's
+  node first, then Docker Desktop's docker in /usr/local/bin, then the system tools (/usr/bin/python3 runs log-append.py).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.vmh000.eval-nightly</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/zsh</string><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/management-agent/agent/eval/nightly.zsh</string></array>
+  <key>WorkingDirectory</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>1</integer><key>Minute</key><integer>0</integer></dict>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-eval-nightly.log</string>
+  <key>StandardErrorPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-eval-nightly.log</string>
+</dict>
+</plist>

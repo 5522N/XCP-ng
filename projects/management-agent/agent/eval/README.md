@@ -213,6 +213,63 @@ sweep's shadow judge). An eval run competes with the live agent for that slot:
   question then waits for a cold load. Run the current model's baseline overnight, and run a candidate only when the
   owner accepts that eviction (and the reload after it).
 
+## The nightly job (RSI R0, Task 9)
+
+`nightly.zsh` runs every night at 01:00 local from the LaunchAgent `local.vmh000.eval-nightly`
+(`projects/management-agent/launchd/`, `RunAtLoad` false; its output goes to `~/Library/Logs/vmh000-eval-nightly.log`). It replaces
+the hand-written `overnight-*.zsh` scripts. In order:
+
+1. `~/.local/share/vmh000-xcpng/eval/OFF` exists: exit at once, no work, no LOG.md line (the switch for a night or longer; remove
+   the file to resume; `launchctl bootout gui/$(id -u)/local.vmh000.eval-nightly` removes the job).
+2. Its own lock, `eval/.nightly.lock` (one nightly or bootstrap at a time; a lock whose process is gone is taken over). It holds no
+   ops lock: it changes nothing on the host.
+3. On Mondays, the epoch promotion (`nightly.ts promote`, `promoteEpoch`).
+4. Intake: `docker cp` copies FROM the container (the store with its `-wal` and `-shm`, `explanations.json`, and the world
+   snapshots not copied before, by name into `eval/world/`), a copy of the memory entries, then `nightly.ts intake` on the copies,
+   with clef in shadow inside the window: loaded lazily before the first question (a load-only call with its own 120 s limit,
+   only while the agent is not busy; the load time goes to the job log), every question after the agent's busy check, unloaded
+   after the burst (also when no question followed the load). Nights with no new case never load clef. A failed intake does not
+   stop the night.
+5. The baseline: `run.sh --cases eval/cases/open --labels eval/labels.json --model <AGENT_MODEL> --runs 5 --sealed --until 07:30
+   --resume`, only when the job is between 01:00 and 07:30 local, checked again right before the run. A job launchd fires late
+   (the Mac asleep at 01:00 and woken at 08:10) does its intake and skips the run ("skipped: started after 07:30"): `--until`
+   would otherwise roll to 07:30 the next day and run through the owner's day. Exit 6 (cut at 07:30) is a normal night.
+6. ONE line in `projects/xcpng-migration/LOG.md` through `log-append.py`, then the marker `eval/nightly/<date>.done` LAST (it says
+   the run's exit, whether intake failed and whether the line was written).
+
+### Reading the line
+
+    **02:00 Eval nightly** (eval job): epoch 2026-12-21, block 2 complete; open 0.72 [0.61–0.80] n=24; sealed too few (n=4);
+    unanswered world 3.4 %, tape 25.0 %; new cases 3, queue 7, spot-checks due 2; delegated labels counted; live p90 owner 12.5 s, triage 40 s.
+
+(one line in the file). The time is when the line was written. **epoch** is the active epoch; **block** the newest block of 5 runs
+on disk and whether it is complete. A note in brackets after it says why tonight's figures may not be tonight's: `run cut at 07:30`
+(the block is finished the next night), `run skipped: started after 07:30`, `run ended with cases unscored`, `run stopped: agent
+status unreadable`, `run stopped: agent busy too long`, `run failed (exit N)`, `figures of block N` (the figures are an earlier
+block's) and `figures from <UTC time>` (they were not written tonight). **open** and **sealed** are the pass rates (fractions) of
+the reviewed cases with their 95 % bootstrap interval; `too few` below 10 reviewed sealed cases. **unanswered** is the share of
+replayed calls no recording, snapshot or as-of reader could answer, per class (the target on `world` cases is under 10 %). **new
+cases** is what intake added (or `intake failed (<why>)`), **queue** the review queue, **spot-checks due** the cases waiting for the
+owner's `cli.ts eval spot-check`. **delegated labels** says whether Claude Code's first-pass labels count (`not counted (agreement
+z %)` below 80 %). **live p90** is the agent's own owner and triage p90 over the last 24 hours (the `speed` field of `GET /api/status`),
+so a night-time effect on the live agent shows the next morning.
+
+### Bootstrap (once, at deploy)
+
+    zsh projects/management-agent/agent/eval/nightly.zsh --bootstrap --cases ~/.local/share/vmh000-xcpng/eval/cases-<date> --labels ~/.local/share/vmh000-xcpng/eval/labels-<date>.json
+
+By hand, once, before the LaunchAgent is installed; never run by the job itself. It places the hand-extracted cases under
+`cases/open` or `cases/sealed` by the sealing rule (seed cases are skipped: they stay open, in the repository; cases already placed
+are skipped), merges their labels (a label already in `eval/labels.json` is kept) and writes the first epoch manifest at once,
+dated the latest Monday (the first epoch does not wait for a Monday). It prints one line and writes no LOG.md line. It needs the
+lock and stops on `eval/OFF` like the nightly.
+
+### Dry run
+
+`EVAL_DRYRUN=1` (exactly 1) makes no Keychain, docker or network call; it needs `EVAL_DIR` and `EVAL_LOG_FILE` (scratch paths: it
+never falls back to the live folder) and takes the test's clock and stub commands (see the header of `nightly.zsh`). The test is
+`agent/tests/eval-nightly-test.zsh`.
+
 ## Labels
 
 The labels file is a JSON array, edited by hand, one object per case:
