@@ -1,0 +1,158 @@
+#!/bin/zsh
+# commit-msg: keep agent-authored commits out of the frozen core (RSI R0, design section 9).
+#
+# A commit whose message carries the trailer line "Agent-Authored: <role>" is refused when any staged path matches a glob in
+# projects/management-agent/frozen-core.txt (one glob per line, "<glob>  # <reason>"). Commits without that trailer (the
+# owner's, Claude Code's) are not touched: R0 has no agent that commits, so the check exists before the first one does.
+# It refuses with exit 1 and ONE line naming the first matching staged path and the glob. It reads the staged paths from
+# git, so it judges what the commit would contain.
+#
+# Glob rules (translated to an anchored extended regex): "*" within one path segment, "**" across segments, "**/" also
+# matches no directory at all, "?" one character, "{a,b}" alternatives (one level, no nesting). Any other character is
+# literal. Limits: no character classes; a list line that is empty after its glob is skipped.
+#
+# Usage (git runs it): .githooks/commit-msg <message file>
+#   Self-test of the trailer rule and the glob matching, on fixtures only: .githooks/commit-msg --selftest
+# Never bypass it with --no-verify without the owner's agreement. Needs git; reads no secrets.
+
+# The folder of this script, taken at top level ($0 inside a function is the function's name).
+HOOK_DIR=${0:A:h}
+
+# True when the message file carries an "Agent-Authored: <role>" trailer line. Comment lines (git strips them) never count.
+has_agent_trailer() {
+	grep -Eqs '^Agent-Authored:[[:space:]]*[^[:space:]]+' <(grep -Ev '^#' "$1")
+}
+
+# Prints each glob of a frozen-core list file, one per line: the first whitespace-delimited token of every line that is
+# neither blank nor a comment. The file's "  # reason" tail is dropped.
+frozenGlobs() {
+	local line
+	while IFS= read -r line; do
+		line=${line##[[:space:]]#}
+		[[ -z $line || $line == \#* ]] && continue
+		print -r -- ${line%%[[:space:]]*}
+	done < "$1"
+}
+
+# Prints the anchored extended regex for one glob (rules in the header).
+glob_to_regex() {
+	local g=$1 re="" c next i=1 n=${#1} depth=0
+	while (( i <= n )); do
+		c=${g[i]}
+		next=${g[i+1]}
+		case $c in
+			'*')
+				if [[ $next == '*' ]]; then
+					if [[ ${g[i+2]} == '/' ]]; then re+='(.*/)?'; i=$((i+2)); else re+='.*'; i=$((i+1)); fi
+				else
+					re+='[^/]*'
+				fi ;;
+			'?') re+='[^/]' ;;
+			'{') re+='('; depth=1 ;;
+			'}') re+=')'; depth=0 ;;
+			',') if (( depth )); then re+='|'; else re+=','; fi ;;
+			'.'|'+'|'('|')'|'['|']'|'^'|'$'|'|'|'\') re+="\\$c" ;;
+			*) re+=$c ;;
+		esac
+		i=$((i+1))
+	done
+	print -r -- "^${re}\$"
+}
+
+# frozen_match <list file> <path...>: prints "<path>  matches <glob>" for the first path (in the order given) that matches
+# any glob of the list, and returns 0; returns 1 when none does.
+frozen_match() {
+	local list=$1 p g re
+	shift
+	local -a globs
+	globs=("${(@f)$(frozenGlobs "$list")}")
+	for p in "$@"; do
+		for g in $globs; do
+			[[ -z $g ]] && continue
+			re=$(glob_to_regex "$g")
+			if [[ $p =~ $re ]]; then print -r -- "${p}  matches frozen-core glob ${g}"; return 0; fi
+		done
+	done
+	return 1
+}
+
+selftest() {
+	local fails=0 dir list msg out rc
+	dir=$(mktemp -d "${TMPDIR:-/tmp}/commit-msg-selftest.XXXXXX") || return 1
+	list=$dir/frozen.txt
+	cat > $list <<'LIST'
+# a fixture list, not the real one
+broker/**  # broker
+eval/{score,gate}.ts  # scorer and gate
+eval/run.sh  # runner
+src/skills.ts  # registry
+docs/**/keep.md  # nested wildcard
+frozen.txt  # the list itself
+LIST
+	local with=$dir/with.txt without=$dir/without.txt cmt=$dir/cmt.txt
+	printf 'Change a thing\n\nBody.\n\nAgent-Authored: improver\n' > $with
+	printf 'Change a thing\n\nBody.\n' > $without
+	printf 'Change a thing\n\n# Agent-Authored: improver\n' > $cmt
+	# check <name> <expect: refuse|pass> <message file> <staged path...>
+	check() {
+		local name=$1 want=$2 file=$3 got=pass
+		shift 3
+		if has_agent_trailer "$file" && frozen_match "$list" "$@" > /dev/null; then got=refuse; fi
+		if [[ $got == $want ]]; then print "PASS  $name"; else print "FAIL  $name (wanted $want, got $got)"; fails=$((fails+1)); fi
+	}
+	check "trailer + frozen path: refuse" refuse $with broker/x.ts
+	check "trailer + src/prompts/x.ts: pass" pass $with src/prompts/x.ts
+	check "no trailer + frozen path: pass" pass $without broker/x.ts
+	check "list file staged with trailer: refuse" refuse $with frozen.txt
+	check "{a,b}: eval/score.ts refuses" refuse $with eval/score.ts
+	check "{a,b}: eval/gate.ts refuses" refuse $with eval/gate.ts
+	check "{a,b}: eval/other.ts passes" pass $with eval/other.ts
+	check "{a,b}: eval/scoreXts does not match (dot is literal)" pass $with eval/scoreXts
+	check "**: broker/deep/er/x.ts refuses" refuse $with broker/deep/er/x.ts
+	check "**/ also matches no directory: docs/keep.md refuses" refuse $with docs/keep.md
+	check "**/ matches two directories: docs/a/b/keep.md refuses" refuse $with docs/a/b/keep.md
+	check "a prefix is not a match: brokerage/x.ts passes" pass $with brokerage/x.ts
+	check "'*' stays in one segment: a frozen name inside a deeper path passes" pass $with sub/eval/run.sh
+	check "one frozen path among many refuses" refuse $with src/prompts/a.ts src/skills.ts docs/readme.txt
+	check "a trailer in a comment line does not count" pass $cmt broker/x.ts
+	check "no staged path passes" pass $with
+	out=$(frozen_match "$list" a.ts broker/x.ts src/skills.ts)
+	if [[ $out == "broker/x.ts  matches frozen-core glob broker/**" ]]; then print "PASS  the first match is named"; else print "FAIL  the first match is named ($out)"; fails=$((fails+1)); fi
+	[[ $(frozenGlobs $list | wc -l) -eq 6 ]] && print "PASS  frozenGlobs skips comments and drops reasons" || { print "FAIL  frozenGlobs count"; fails=$((fails+1)); }
+	# The real list: it must carry the required entries, name itself and leave src/prompts out.
+	local real=${HOOK_DIR}/../projects/management-agent/frozen-core.txt
+	if [[ -r $real ]]; then
+		frozen_match "$real" projects/management-agent/frozen-core.txt > /dev/null && print "PASS  the real list freezes itself" || { print "FAIL  the real list does not freeze itself"; fails=$((fails+1)); }
+		frozen_match "$real" projects/management-agent/agent/src/prompts/instructions.ts > /dev/null && { print "FAIL  the real list freezes src/prompts"; fails=$((fails+1)); } || print "PASS  the real list leaves src/prompts editable"
+		local q
+		for q in projects/management-agent/broker/broker.ts projects/management-agent/agent/eval/score.ts projects/management-agent/agent/eval/world-replay.ts projects/management-agent/agent/eval/run.sh projects/management-agent/agent/eval/seed/labels/a.json projects/management-agent/agent/src/writes.ts projects/management-agent/agent/src/skills.ts projects/management-agent/agent/src/sandbox.ts .githooks/commit-msg .claude/hooks/secret-guard.sh; do
+			frozen_match "$real" $q > /dev/null && print "PASS  the real list freezes $q" || { print "FAIL  the real list misses $q"; fails=$((fails+1)); }
+		done
+	else
+		print "FAIL  the real list is missing: $real"; fails=$((fails+1))
+	fi
+	rm -rf "$dir"
+	if (( fails )); then print "$fails FAILED"; return 1; fi
+	print "ALL PASS"
+}
+
+main() {
+	if [[ ${1:-} == --selftest ]]; then selftest; return $?; fi
+	local msgfile=${1:-}
+	[[ -r $msgfile ]] || { print -r -- "commit-msg: no readable message file given"; return 1; }
+	has_agent_trailer "$msgfile" || return 0
+	local root list hit
+	root=$(git rev-parse --show-toplevel) || return 1
+	list=$root/projects/management-agent/frozen-core.txt
+	# Fail closed: an agent-authored commit with no readable list is refused rather than waved through.
+	[[ -r $list ]] || { print -r -- "commit-msg: Agent-Authored commit refused: $list is not readable"; return 1; }
+	local -a staged
+	staged=("${(@0)$(git diff --cached --name-only -z)}")
+	hit=$(frozen_match "$list" "${staged[@]}") && {
+		print -r -- "commit-msg: Agent-Authored commit refused: ${hit//[[:cntrl:]]/ }"
+		return 1
+	}
+	return 0
+}
+
+main "$@"

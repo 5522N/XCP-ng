@@ -1,0 +1,21 @@
+# frozen-core.txt: the files an agent-authored commit may never touch (RSI R0, design section 9).
+#
+# Format: one path glob per line, then two spaces, "# ", and the reason. Blank lines and lines starting with "#" are
+# ignored. Paths are relative to the repository root. Glob rules (see .githooks/commit-msg): "*" matches within one path
+# segment, "**" across segments, "?" one character, "{a,b}" alternatives.
+#
+# What it does: .githooks/commit-msg refuses a commit whose message carries the trailer "Agent-Authored: <role>" and whose
+# staged files match any line here. Human and Claude Code commits carry no such trailer and are unaffected.
+# agent/src/prompts/** is deliberately NOT listed: it is the one place an improvement loop may edit.
+# This file lists itself, so an agent cannot widen its own room.
+
+projects/management-agent/broker/**  # the broker holds the credentials, plans, guard and autopilot
+projects/management-agent/agent/eval/{score,gate,run,replay,world-replay,stats,intake,packet}.ts  # the yardstick: the scorer, the gate and the runner must not be graded by what they grade
+projects/management-agent/agent/eval/run.sh  # the harness entry point
+projects/management-agent/agent/eval/seed/labels/**  # the owner's reviewed labels are the ground truth
+projects/management-agent/agent/src/writes.ts  # the change tools: what the agent may ask the host to do
+projects/management-agent/agent/src/skills.ts  # the read tools and the tool registry (the prompt text moved to src/prompts/)
+projects/management-agent/agent/src/sandbox.ts  # the sandbox tools in the registry
+.githooks/**  # the hooks that enforce this very rule and the site-value rule
+.claude/hooks/**  # the secret guard
+projects/management-agent/frozen-core.txt  # this list itself

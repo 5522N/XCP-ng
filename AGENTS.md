@@ -116,6 +116,8 @@ that defines them.
 | `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, compactor, scheduler, explain (`src/explain.ts` keys, answer check, store, `toEvalCase`; `src/explain-wire.ts` the engine with its fake model, broker and feed; roadmap 3.6), explain's surfaces in cli (`cli.ts explain`, `list`, `rate`, `export-cases`: the eval-folder rule, symlinks, modes 700/600, the wait), tools (`src/explain-view.ts`, `agent_explain`: every text field as a length, no run started, main.ts hands the endpoint `list` and `get` only) and digest, digest-wire (the "Explanations" section: daily stretches and rises with verdicts, the weekly tally; rows only, no model text), triage-open, triage-context, incidents, incidents-wire, hostplans-ui, eval-extract, eval-seed, eval-score, eval-replay, eval-gate, digest-extra, memory, memory-insight, eval-memory (the digest surfaces in `src/digest-view.ts`, `ui.ts` and `mcp.ts` are in tools and cli), restores (`src/restores-view.ts`; the restores duty is in duties, agent_restores in tools, `cli.ts restores` in cli), bios (`src/bios-view.ts`, roadmap 2.2; bios_status, host_bios and agent_bios are in tools, `cli.ts bios` in cli, the Stop verb sets in hostplans-ui, the digest lines in digest-wire and digest-extra); the audit trail's agent side (roadmap 3.2: `src/audit-view.ts` and agent_audit in tools, `cli.ts audit [verify]` in cli with scratch keys and a software passkey, the digest's audit section in digest and digest-wire; `src/approval-watch.ts`, which wakes a parked call whose plan was decided on the broker's page, in tools; its claim and release with the console's deny relay in tools and hostplans-ui). `src/` must never import from `broker/` (the container holds only `src/` and `web/`): only `cli.ts audit verify` imports `broker/audit.ts` (and, to compare the incident memory's `entries.jsonl` with the chain, `broker/memory.ts`'s read-only store, plus `broker/webauthn.ts` for retired passkeys), on the Mac |
 | `agent/web/` | `node projects/management-agent/agent/web-dev/build-mockup.mjs <out.html>`, then `ui-test.mjs <out.html>`, `scene3d-test.mjs <out.html> <shots-dir>` and `scene3d-layout-test.mjs` (its "explain:" checks cover "Explain this" in the console: the Watch feed's controls, panels, ratings and the chart's stretch and rise marks) |
 | `.githooks/` | `.githooks/pre-commit --selftest` |
+| `.githooks/commit-msg`, `projects/management-agent/frozen-core.txt` (RSI R0) | `.githooks/commit-msg --selftest` (trailer rule, glob matching, and the real list's required entries); `zsh -n .githooks/commit-msg` |
+| `agent/src/prompts/` (the prompt texts: `instructions.ts`, `triage.ts`, `explain.ts`), `agent/src/skills.ts`, `triage-prompt.ts`, `explain-wire.ts` (RSI R0) | `node projects/management-agent/agent/tests/prompts-test.ts` (SHA-256 of each text rendered with fixture site values; the folder imports only itself), then tools, inventory, explain, triage-context, eval-replay and memory. A wording change updates the hash in the same commit and moves the prompt version (`eval/prompt-version.ts`) |
 | `.claude/hooks/secret-guard.sh` | `bash .claude/hooks/secret-guard-test.sh` |
 | `guest/vmh-agent-gate.ps1` | `zsh projects/xcpng-migration/scripts/vmh-agent-gate-ps-test.sh` (needs `pwsh`) |
 | `sbx/` (the harness command) | `node projects/management-agent/sbx/sbx-test.ts` |
@@ -151,6 +153,19 @@ Gates in `agent/tests/gate-*.sh` change real VMs: never run them without the own
 The isolation gate (`gate-phase7-isolation.sh [sandbox …]`, one sandbox per owner network; default the two gate sandboxes)
 proves every owner network against every other; `ISO_DRY=1` only looks the sandboxes up. Rerun it after changing
 `agent-gw-setup.sh` or `agw-rules.bash`, or when agent-gw gains an owner network.
+
+## The frozen core (RSI R0)
+
+`projects/management-agent/frozen-core.txt` lists the paths (one glob per line, with its reason) that an agent-authored commit may
+never touch: the broker, the eval scorer, gate and runner, the owner's reviewed labels, the change tools, the tool registry
+(`agent/src/skills.ts`, `sandbox.ts`), the hooks and the list itself. The point is that the loop which later improves the agent
+must not be able to edit what grades it, what it may do, or the rule that holds it. `.githooks/commit-msg` enforces it: a commit
+whose message carries the trailer `Agent-Authored: <role>` is refused (one line naming the first matching staged path) when a
+staged file matches the list. Human and Claude Code commits carry no such trailer and are unaffected. The agent's prompt texts
+live in `agent/src/prompts/` (not frozen: the one place an improvement loop may edit; those files import nothing but each other).
+Changing the list or the hook is a reviewed commit by the owner or Claude Code, never an agent's. A hook is only a tripwire: it
+runs on the committer's machine and `--no-verify` skips it, so it protects against a loop that commits by the usual route, not
+against one that can bypass git hooks.
 
 ## Approvals and passkeys (roadmap 3.2; memory confirmations, roadmap 3.3)
 
