@@ -250,3 +250,15 @@ before you asked" with the time.
   them a gate is a later decision for the owner.
 - **O. MCP `agent_explain` reads kept explanations only** (and lists them); starting one is the console's and the CLI's. Claude
   Code asks the owner, or uses `cli.ts explain <key>`, which is the owner's own command line.
+
+## Correction after the whole-branch review (2026-12-14)
+
+Ruling J ("re-run `runs()` over the fixed 30 days to now") was wrong: the detector anchors its baseline to the window it judges, so
+a 30-day scan judged today against data 31-61 days old and disagreed with the 6 h / 48 h views and the digest. It is replaced by
+per-local-day judging (`anomaly.ts dayRuns`): each local day against the 30 days before it, runs merged across midnight by series,
+direction and start; every view, the digest's capacity view and key resolution use it. Known limit, accepted: a stretch crossing two
+or more midnights comes back as one piece per day, each with its own key; a borderline midnight hour can split a stretch in two.
+Other review-wave rulings: a re-run moves the old answer and its rating into `prior[]` (export and the weekly tally use only ratings
+of the current answer, `rated_at`); pre-explaining covers repeats (one per fingerprint per local day) and never re-runs for growth;
+`explain-*` conversations are read-only for every caller; MCP shows a ref only when it resolved; the rise match window is
+[line − 5 min, line + 30 s].

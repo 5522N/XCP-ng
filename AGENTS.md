@@ -352,7 +352,9 @@ reads the item in its own conversation (`explain-<10 hex>`) and answers with a v
 - **Unusual stretches are judged per local day.** The broker's detector (`anomaly.ts dayRuns`) judges each local day (00:00-24:00)
   against the 30 days before it, and the metrics route (`unusual=1`) and the digest's capacity view serve the runs of the days a window
   overlaps (at most 31), merged across midnight by series, direction and start. So a 6 h, 48 h and 30 d view, the digest and a key all
-  see the same run with the same start. The agent resolves an `unusual:` key over the days from its start to now (404 when the detector
+  see the same run with the same start for a stretch inside one day or crossing one midnight. KNOWN LIMIT (accepted 2026-12-14): a
+  stretch crossing two or more midnights comes back as one piece per day (each judged against its own 30 days, each with its own key,
+  overlapping bands), and a borderline hour at midnight can split one stretch into two adjacent pieces. The agent resolves an `unusual:` key over the days from its start to now (404 when the detector
   no longer produces it).
 - **The store** is `/data/explanations.json` in the agent's volume (kept answers and in-progress placeholders; 180 days, 1,000 items;
   atomic writes, mode 600). A store that cannot be read is never overwritten: every explain route answers 503 until it is repaired by
