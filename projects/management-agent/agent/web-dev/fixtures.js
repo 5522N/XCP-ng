@@ -613,6 +613,21 @@ export function mockAudit(variant = "ok") {
 /** Roadmap 3.3: the Memory tab's fixture, as the agent's /api/view/memory serves it (ui.ts consoleMemory: entries newest first,
  *  drafts as a count, the broker page). Placeholder names and RFC 5737 thinking only. "empty": no entries, no drafts. Entry m2's
  *  cause carries markup to prove it stays text. */
+/** Final review I4: an entry's chain as the agent's /api/view/memory?history=<id> serves it (ui.ts: memory-view.ts
+ *  memoryHistoryFacts), oldest first. m1/m4: the owner's entry and the owner's supersede of it. m5/m6: a Claude Code entry
+ *  retracted by Claude Code (not current: reached only from a citation), its reason carrying markup to prove it stays text.
+ *  Any other id: no history. Placeholder text only. */
+export function mockMemoryHistory(id) {
+	const day = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+	const row = (o) => ({ target: null, reason: "", cause: "", fix: "", ...o, date: o.at.slice(0, 10) });
+	if (id === "m1" || id === "m4") return { error: false, history: [
+		row({ id: "m1", kind: "entry", author: "owner", at: day(90), title: "Controller reads hot after a flash", cause: "The controller sensor reads high after a flash.", fix: "Wait." }),
+		row({ id: "m4", kind: "supersede", target: "m1", author: "owner", at: day(3), title: "Controller reads hot after a firmware flash", reason: "the slot sensor is the one to trust", cause: "The controller's own sensor reads about 8 C above the slot sensor.", fix: "Wait an hour." })] };
+	if (id === "m5" || id === "m6") return { error: false, history: [
+		row({ id: "m5", kind: "entry", author: "claude-code", at: day(20), title: "Backup job slow on Sundays", cause: "The weekly full run overlaps the scrub.", fix: "Move the scrub." }),
+		row({ id: "m6", kind: "retract", target: "m5", author: "claude-code", at: day(2), title: "Backup job slow on Sundays", reason: "proved wrong <b>not markup</b>: the scrub was not running" })] };
+	return { error: false, history: [] };
+}
 export function mockMemory(variant = "ok") {
 	if (variant === "empty") return { entries: [], drafts_open: 0, error: false, approve_at: "http://localhost:8471/approve/memory" };
 	const day = (h) => new Date(Date.now() - h * 3600_000).toISOString();

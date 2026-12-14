@@ -248,8 +248,26 @@ try {
 	check("console: a malformed answer is error true, never a throw", consoleMemory({ x: 1 }).error === true);
 	const { viewPath } = await import("../src/ui.ts");
 	const uiSrc = (await import("node:fs")).readFileSync(new URL("../src/ui.ts", import.meta.url), "utf8");
-	check("console: /api/view/memory reads the bare GET /v1/memory (no query passes) through consoleMemory",
-		J(viewPath("memory", new URLSearchParams("search=x&match=%5B%5D"))) === J({ path: "memory" }) && /m!?\[1\] === "memory"\) return consoleMemory\(body, d\.memoryInsight\?\.\(\) \?\? null\)/.test(uiSrc));
+	check("console: /api/view/memory reads the bare GET /v1/memory (no search or match passes) through consoleMemory",
+		J(viewPath("memory", new URLSearchParams("search=x&match=%5B%5D"))) === J({ path: "memory" }) && /m!?\[1\] === "memory"\) return url\.searchParams\.has\("history"\) \? memoryHistoryFacts\(body\) : consoleMemory\(body, d\.memoryInsight\?\.\(\) \?\? null\)/.test(uiSrc));
+	{
+		// Final review I4: ?history=<m-id> is the one query that passes (shape-checked); the answer is read by memoryHistoryFacts.
+		check("console (I4): viewPath passes history=m<n> alone and refuses any other shape (no path or query injection)",
+			J(viewPath("memory", new URLSearchParams("history=m12&search=x"))) === J({ path: "memory?history=m12" })
+			&& ["m0", "m12&x=1", "../audit", "12", "m1234567", "M3", ""].every((h) => "error" in viewPath("memory", new URLSearchParams({ history: h }))), J(viewPath("memory", new URLSearchParams("history=m0"))));
+		const { memoryHistoryFacts } = await import("../src/memory-view.ts");
+		const hf = memoryHistoryFacts({ history: [
+			{ id: "m1", kind: "entry", author: "owner", at: "2026-12-10T10:00:00Z", title: "First \u202Ewording", cause: "c1\nsecond line", fix: "f1", match: {}, plans: [], refs: [] },
+			{ id: "m4", kind: "supersede", target: "m1", reason: "clearer <b>x</b>", author: "claude-code", at: "2026-12-11T10:00:00Z", title: "Better", cause: "c4", fix: "f4" },
+			{ id: "m6", kind: "retract", target: "m4", reason: "r".repeat(600), author: "owner", at: "2026-12-12T10:00:00Z", title: "Better", cause: "c4", fix: "f4" },
+			{ id: "m7", kind: "draft", author: "owner", at: "2026-12-12T10:00:00Z", title: "not a kind" }, { id: "m1", kind: "entry", author: "owner", at: "2026-12-10T10:00:00Z", title: "dup" },
+			{ id: "m8", kind: "entry", author: "triage", title: "no such author" }] });
+		check("console (I4): memoryHistoryFacts keeps entry, supersede and retract rows oldest first, with target, author, date and reason (cut to 500), flattened text; other kinds, authors and duplicate ids are skipped",
+			!hf.error && J(hf.history.map((r) => `${r.id}:${r.kind}:${r.target}:${r.author}:${r.date}`)) === J(["m1:entry:null:owner:2026-12-10", "m4:supersede:m1:claude-code:2026-12-11", "m6:retract:m4:owner:2026-12-12"])
+			&& hf.history[0].title === "First wording" && hf.history[0].cause === "c1 second line" && hf.history[1].reason === "clearer <b>x</b>" && hf.history[2].reason.length === 500, J(hf));
+		check("console (I4): an answer of another shape is error true, never a throw; an unknown id is an empty list",
+			memoryHistoryFacts({ current: [] }).error === true && memoryHistoryFacts(null).error === true && J(memoryHistoryFacts({ history: [] })) === J({ history: [], error: false }));
+	}
 	const L = formatMemoryList(c);
 	check("cli memory list: one line per entry (newest first), then the drafts line with the broker page",
 		L.length === 4 && /^m53  owner {7}2026-12-13  newest <b>x<\/b>$/.test(L[0]) && /^m52 /.test(L[1]) && /^m51 /.test(L[2]) && L[3] === "drafts waiting for the owner: 2 (confirm or dismiss at http://localhost:8471/approve/memory)", J(L));

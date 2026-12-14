@@ -51,7 +51,7 @@ import { DecisionError } from "./digest-wire.ts";
 import { restoresConsoleView, restoresFacts } from "./restores-view.ts";
 import { biosFacts } from "./bios-view.ts";
 // Roadmap 3.3: the incident memory's console view (memory-view.ts reads the broker's answer field by field).
-import { byNewest, memoryFacts, MEMORY_APPROVE } from "./memory-view.ts";
+import { byNewest, memoryFacts, memoryHistoryFacts, MEMORY_APPROVE, MEMORY_ID_RE } from "./memory-view.ts";
 import { fixHoldWords, type EntryInsight } from "./memory-insight.ts";
 // Roadmap 3.2: the audit trail's view (pure; it imports nothing from broker/, which the container does not hold).
 import { auditConsoleView, auditFacts } from "./audit-view.ts";
@@ -94,7 +94,8 @@ const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "b
 	"bios",
 	// Roadmap 3.2: the Audit tab (GET /v1/audit; only ?verify=1 passes, see viewPath).
 	"audit",
-	// Roadmap 3.3: the Memory tab (GET /v1/memory, the current entries and the open drafts' count; no query passes).
+	// Roadmap 3.3: the Memory tab (GET /v1/memory, the current entries and the open drafts' count). Final review I4: one query
+	// passes, ?history=<m-id> (shape-checked in viewPath), for an entry's chain of supersedes and its retract.
 	"memory"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
@@ -189,6 +190,13 @@ export function viewPath(verb: string, params: URLSearchParams): { path: string 
 	if (verb === "capacity") return capacityViewPath(params);
 	// Roadmap 3.2: the broker verifies the whole chain only when asked (?verify=1); nothing else passes.
 	if (verb === "audit") return { path: params.get("verify") === "1" ? "audit?verify=1" : "audit" };
+	// Final review I4: the Memory tab's history of one entry (?history=m<n>, the entry id shape only); nothing else passes.
+	if (verb === "memory") {
+		const hist = params.get("history");
+		if (hist === null) return { path: "memory" };
+		if (!MEMORY_ID_RE.test(hist)) return { error: "bad entry id" };
+		return { path: `memory?history=${hist}` };
+	}
 	if (Object.hasOwn(VM_VIEWS, verb)) {
 		const name = params.get("name") ?? "";
 		if (!validVmName(name)) return { error: "bad VM name" };
@@ -668,7 +676,8 @@ export function createUi(d: Deps) {
 			const finish = async (body: unknown) => {
 				if (m![1] === "restores") return consoleRestores(body);
 				if (m![1] === "bios") return consoleBios(body);
-				if (m![1] === "memory") return consoleMemory(body, d.memoryInsight?.() ?? null);
+				// Final review I4: ?history=<id> is the chain of one entry (memory-view.ts memoryHistoryFacts), text only.
+				if (m![1] === "memory") return url.searchParams.has("history") ? memoryHistoryFacts(body) : consoleMemory(body, d.memoryInsight?.() ?? null);
 				if (m![1] === "audit") return consoleAudit(body);
 				if (m![1] !== "vm-activity") return body;
 				const f = ((await harness.snapshot(Feed as any, context)) as any) ?? {};

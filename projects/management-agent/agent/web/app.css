@@ -692,5 +692,14 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .mem-meta dd { margin: 0; max-width: 68ch; color: var(--ink-2); overflow-wrap: anywhere; }
 .mem-sum a { color: var(--accent-text, var(--ink)); text-underline-offset: 3px; }
 .mem-waiting { color: var(--warning-text); }
+/* Final review I4: an entry's history (a native disclosure under its card) and the history of a cited entry that is no longer
+   current (above the list). Hairlines and the console's text tokens only. */
+.mem-hist { margin-top: var(--sp-2); border-top: var(--rule); padding-top: var(--sp-2); }
+.mem-hist-sum { cursor: pointer; color: var(--muted); }
+.mem-hist-list { margin: var(--sp-2) 0 0; padding-left: var(--sp-4); display: grid; gap: var(--sp-2); }
+.mem-hist-head { font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--ink-2); font-variant-numeric: tabular-nums lining-nums; }
+.mem-hist-title { max-width: 68ch; color: var(--ink); }
+.mem-hist-row .hint { max-width: 68ch; overflow-wrap: anywhere; }
+.mem-gone { border: var(--rule); border-radius: var(--r-sm); padding: var(--sp-3); margin-bottom: var(--sp-3); background: var(--surface); }
 .rep-cited { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); }
 .rep-cited .mem-cite { height: 24px; padding: 0 var(--sp-2); font-family: var(--font-mono); }

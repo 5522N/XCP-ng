@@ -681,6 +681,29 @@ for (const theme of ["dark", "light"]) {
 		&& /computed by the agent from its kept incident reports/.test(await ev(`document.querySelector("#mem-computed")?.textContent ?? ""`)));
 	check(`memory (${theme}): everything is text (a <b> in a cause stays text), and the tab has no button or form (read only)`,
 		(await ev(`document.querySelectorAll("#memory b, #memory script, #memory img, #memory button, #memory form, #memory input").length`)) === 0 && /<b>not markup<\/b>/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m2"]').textContent`)));
+	// Final review I4: each card carries a "history" disclosure (native <details>, no button) that reads ?history=<id> only
+	// when opened, and draws the chain oldest first as text (the entry, then its supersede with the reason).
+	if (theme === "dark") {
+		await ev(`(window.__mock.memoryLog.length = 0, true)`);
+		const before = await ev(`window.__mock.memoryLog.length`);
+		await ev(`(() => { const d = document.querySelector('#memory .mem-entry[data-id="m4"] details.mem-hist'); d.open = true; return true; })()`); await wait(700);
+		check("memory (I4): an entry's history is read only when its disclosure opens (?history=m4) and lists the chain oldest first, as text: m1 entry by the owner, then m4 superseding m1 with its reason",
+			before === 0 && (await ev(`window.__mock.memoryLog.join()`)) === "?history=m4"
+			&& (await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m4"] .mem-hist-row')].map((r) => r.dataset.id).join()`)) === "m1,m4"
+			&& /^m4 · supersedes m1 · owner · Touch ID · /.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] .mem-hist-row[data-id="m4"] .mem-hist-head').textContent`))
+			&& (await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] .mem-hist-row[data-id="m4"] .mem-hist-reason').textContent`)) === "reason: the slot sensor is the one to trust"
+			&& (await ev(`document.querySelectorAll('#memory .mem-entry[data-id="m3"] .mem-hist-row').length`)) === 0,
+			await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] details.mem-hist')?.textContent ?? "none"`));
+		// A citation of an entry that is no longer current (m6 retracted m5): its history at the top, the retract's reason as text.
+		await ev(`(window.__mock.openMemory("m6"), true)`); await wait(1200);
+		check("memory (I4): a link to an entry that is not current (retracted m5/m6) shows its history above the list: m5 entry, m6 retracting it with the reason, markup as text",
+			(await ev(`document.querySelector("#mem-gone .section-label")?.textContent ?? ""`)) === "m6 is not current · its history"
+			&& (await ev(`[...document.querySelectorAll("#mem-gone .mem-hist-row")].map((r) => r.dataset.id).join()`)) === "m5,m6"
+			&& /^m6 · retracts m5 · Claude Code · /.test(await ev(`document.querySelector('#mem-gone .mem-hist-row[data-id="m6"] .mem-hist-head').textContent`))
+			&& (await ev(`document.querySelector('#mem-gone .mem-hist-row[data-id="m6"] .mem-hist-reason').textContent`)) === "reason: proved wrong <b>not markup</b>: the scrub was not running"
+			&& (await ev(`document.querySelectorAll("#memory b, #memory button, #memory form, #memory input").length`)) === 0 && (await ev(`document.querySelectorAll("#memory .mem-entry").length`)) === 3,
+			await ev(`document.querySelector("#mem-gone")?.textContent ?? "no #mem-gone"`));
+	}
 	// Contrast, shadows, weights, mono labels and tabular figures of this tab are audited with the other views (STYLE_VIEWS).
 }
 await ev(`(window.__mock.memoryVariant.v = "empty", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
@@ -1067,14 +1090,19 @@ check("served: the Digest tab draws under the CSP (five tiles, eleven sections, 
 	await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
 // Roadmap 3.2: the Audit tab on the real modules under the CSP (key A; the served mock answers the same fixture).
 await key("a"); await wait(1200);
-check("served: the Audit tab draws under the CSP (head, the broker's check, eight records)",
-	(await ev(`document.querySelector("#au-head")?.textContent`)) === "seq 41 · 9c9c9c9c9c9c9c9c" && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) === 8 && (await ev(`!!document.querySelector("#au-verify")`)) === true,
+check("served: the Audit tab draws under the CSP (head, the broker's check, ten records: two of them memory writes since the final review's I3)",
+	(await ev(`document.querySelector("#au-head")?.textContent`)) === "seq 41 · 9c9c9c9c9c9c9c9c" && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) === 10 && (await ev(`!!document.querySelector("#au-verify")`)) === true,
 	await ev(`document.querySelector("#tab-audit")?.textContent.slice(0, 200) ?? "no tab"`));
 // Roadmap 3.3: the Memory tab on the real modules under the CSP (key M; the served mock answers the same fixture).
 await key("m"); await wait(1200);
 check("served: the Memory tab draws under the CSP (three entries, the drafts' count, the broker link)",
 	(await ev(`document.querySelectorAll("#memory .mem-entry").length`)) === 3 && (await ev(`document.querySelector("#mem-drafts")?.textContent`)) === "2" && (await ev(`document.querySelector("#mem-approve")?.getAttribute("href")`)) === "http://localhost:8471/approve/memory",
 	await ev(`document.querySelector("#tab-memory")?.textContent.slice(0, 200) ?? "no tab"`));
+// Final review I4: the history disclosure under the CSP (the toggle listener and the history route on the real modules).
+await ev(`(() => { const d = document.querySelector('#memory .mem-entry[data-id="m4"] details.mem-hist'); if (d) d.open = true; return true; })()`); await wait(800);
+check("served: an entry's history opens under the CSP (m1, then m4 superseding it)",
+	(await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m4"] .mem-hist-row')].map((r) => r.dataset.id).join()`)) === "m1,m4",
+	await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] details.mem-hist')?.textContent ?? "none"`));
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");

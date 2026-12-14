@@ -23,7 +23,10 @@
 # export (roadmap 3.3, Task 6): reads GET /v1/memory with the ordinary token (never the admin token: it works while the admin routes
 # cannot be reached, only writes need them) and hands the answer to memory-lessons.ts, which writes ~/.local/share/vmh000-xcpng/
 # memory/lessons.md (mode 600, folder 700; MEMORY_LESSONS_FILE overrides the path for tests) and refuses any path inside the repository.
-# Every message is one line: ADDED / SUPERSEDED / RETRACTED / DRAFTED / REFUSED / FAILED (list and show print the entries).
+# Every message is one line: ADDED / SUPERSEDED / RETRACTED / DRAFTED / REFUSED / FAILED (list and show print the entries), and at
+# most one WARNING line before it (final fix wave M10: a match pattern with free-standing digits; the write still goes ahead).
+# A supersede or retract of an entry the OWNER confirmed is refused by the broker (409, final review I1): it prints as one
+# REFUSED line naming the entry; file a draft for the owner instead (memory-ctl.sh draft, with "kind" and "target").
 set -u
 setopt pipefail
 here=${0:A:h}
@@ -74,6 +77,19 @@ if (mode !== "retract") {
 const kind = mode === "draft" ? (c.kind ?? "entry") : mode === "add" ? "entry" : mode;
 const store = createMemory(path.join(os.tmpdir(), "memory-ctl-validate-never-written"), { now: () => new Date(), scrub: (t) => t, planExists: () => true });
 if (kind !== "retract") { const v = store.validate(c); if (!v.ok) { say(`REFUSED: ${v.why}`); process.exit(1); } }
+// Final fix wave M10: the agent matches a pattern against alert text after ledger.ts normaliseAlert, which folds every
+// free-standing number to <n> (a digit run not right after a letter, nor after - _ @ that follows a letter or digit, nor after
+// HTTP, exit, status, code, errno or signal). Digits like that in a pattern can then never match: warn on stderr (one line;
+// the write still goes ahead, since the pattern is valid), so the author can write * in their place.
+const pat = c && c.match && typeof c.match.pattern === "string" ? c.match.pattern : "";
+const loose = [];
+for (const m of pat.matchAll(/\d+(?:\.\d+)*/g)) {
+  const i = m.index, p1 = pat[i - 1] ?? "", p2 = pat[i - 2] ?? "";
+  if (/[A-Za-z]/.test(p1) || (/[-_@]/.test(p1) && /[A-Za-z0-9]/.test(p2))) continue;
+  if (/\b(?:HTTP|exit|status|code|errno|signal)[ =:]$/i.test(pat.slice(Math.max(0, i - 8), i))) continue;
+  loose.push(m[0]);
+}
+if (loose.length) process.stderr.write(`WARNING: match.pattern holds free-standing digits (${loose.slice(0, 5).join(", ").replace(/[^0-9., ]/g, "")}); alert text folds them to <n> before matching, so this pattern may never match: write * in their place\n`);
 const pick = (x) => ({ match: x.match, title: x.title, cause: x.cause, fix: x.fix, plans: x.plans ?? [], refs: x.refs ?? [] });
 let b;
 if (mode === "add") b = pick(c);
@@ -174,8 +190,11 @@ case ${1:-} in
     [[ $# == 1 ]] || { print -r -- "usage: memory-ctl.sh export"; exit 2; }
     load_token BROKER_TOKEN || exit 1
     call GET /v1/memory BROKER_TOKEN || exit 1
-    # stderr dropped: node only warns about the module type there; every result is one line on stdout.
-    $node_bin $here/memory-lessons.ts $work/answer "$http" 2>/dev/null; exit $? ;;
+    # stderr dropped: node only warns about the module type there; every result is one line on stdout. Final fix wave M11: a
+    # crash (non-zero exit with nothing on stdout) still prints one line, never silence.
+    out=$($node_bin $here/memory-lessons.ts $work/answer "$http" 2>/dev/null); rc=$?
+    if [[ -n $out ]]; then print -r -- "$out"; elif (( rc != 0 )); then print -r -- "FAILED: lessons export crashed"; fi
+    exit $rc ;;
   *)
     print -r -- "usage: memory-ctl.sh add|supersede|retract|draft|list|show|export …"
     exit 2 ;;

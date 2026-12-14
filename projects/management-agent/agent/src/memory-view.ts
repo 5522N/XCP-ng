@@ -347,5 +347,33 @@ export function memoryMcpView(f: MemoryFacts) {
 	};
 }
 
+// ---- history (final review I4: the console's Memory tab shows an entry's chain) --------------------------------------------
+/** One line of an entry's chain as the console shows it: the entry, each supersede and a retract (with its reason), oldest
+ *  first. Text flattened and cut like the current view's; a retract repeats its target's content (broker memory.ts build). */
+export type MemoryHistoryRow = {
+	id: string; kind: "entry" | "supersede" | "retract"; target: string | null; author: MemoryAuthor; at: string | null; date: string | null;
+	title: string; cause: string; fix: string; /** a supersede's or retract's reason (broker: at most 500 characters) */ reason: string;
+};
+/** The broker's reason limit (memory.ts REASON_MAX; the citation REASON_MAX above is another, shorter limit). */
+export const HISTORY_REASON_MAX = 500;
+/** The broker's GET /v1/memory?history=<id> answer ({ history: EntryView[] }, oldest first) read field by field. Never throws:
+ *  another shape is { history: [], error: true }; a row of the wrong shape is skipped. An unknown id is an empty list. */
+export function memoryHistoryFacts(raw: unknown): { history: MemoryHistoryRow[]; error: boolean } {
+	if (!isObj(raw) || !Array.isArray(raw.history)) return { history: [], error: true };
+	const out: MemoryHistoryRow[] = [], seen = new Set<string>();
+	for (const e of raw.history.slice(0, 200)) {
+		if (!isObj(e)) continue;
+		const id = idOf(e.id);
+		const kind = e.kind === undefined ? "entry" : e.kind;
+		const author = e.author === "owner" || e.author === "claude-code" ? e.author : null;
+		if (!id || seen.has(id) || !author || (kind !== "entry" && kind !== "supersede" && kind !== "retract")) continue;
+		seen.add(id);
+		const at = iso(e.at);
+		out.push({ id, kind, target: kind === "entry" ? null : idOf(e.target), author, at, date: at ? at.slice(0, 10) : null,
+			title: flat(e.title, TITLE_MAX), cause: flat(e.cause, CAUSE_MAX), fix: flat(e.fix, FIX_MAX), reason: flat(e.reason, HISTORY_REASON_MAX) });
+	}
+	return { history: out, error: false };
+}
+
 /** Newest first by id, for the console and the CLI. */
 export function byNewest(entries: readonly MemoryEntryView[]): MemoryEntryView[] { return [...entries].sort((a, b) => idNum(b.id) - idNum(a.id)); }

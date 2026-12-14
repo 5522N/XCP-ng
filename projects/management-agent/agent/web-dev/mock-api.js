@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, mockBios, mockAudit, mockMemory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
+import { MOCK_VMS, mockBios, mockAudit, mockMemory, mockMemoryHistory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -71,6 +71,8 @@ export const auditVariant = { v: "ok" };
 /** Roadmap 3.3: the Memory tab: "ok" (three entries, two drafts), "empty", "error" (the broker could not give it) or "missing"
  *  (an older agent without the view: 404). */
 export const memoryVariant = { v: "ok" };
+/** Final review I4: every history query the Memory tab asked (read back by ui-test.mjs through window.__mock.memoryLog). */
+export const memoryLog = [];
 export const auditLog = [];
 export const shotLog = [];
 export const availLog = [];
@@ -189,6 +191,8 @@ export async function mockApi(path, opts = {}) {
 			case "memory":
 				if (memoryVariant.v === "missing") return json({ error: "no such view" }, 404);
 				if (memoryVariant.v === "error") return json({ entries: [], drafts_open: null, error: true, approve_at: "http://localhost:8471/approve/memory" });
+				// Final review I4: an entry's history (the only query the agent passes for this view); logged for the UI test.
+				if (url.searchParams.has("history")) { memoryLog.push(url.search); return json(mockMemoryHistory(url.searchParams.get("history"))); }
 				return json(mockMemory(memoryVariant.v));
 			case "bios":
 				if (biosVariant.v === "missing") return json({ error: "no such view" }, 404);

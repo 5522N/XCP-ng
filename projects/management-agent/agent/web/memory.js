@@ -10,6 +10,10 @@
 //     innerHTML.
 //   * Read only. Nothing here writes, confirms, dismisses or retracts: the only link leaves for the broker's own page
 //     (http://localhost:8471/approve/memory), where the owner reads, edits and confirms drafts with Touch ID.
+//   * History (final review I4): each entry's card has a "history" disclosure that reads /api/view/memory?history=<id> (the
+//     broker's chain: the first entry, each supersede, a retract with its reason; oldest first) when opened, as text. A
+//     retracted or superseded entry is not current, so it has no card: a report's citation link to one (openMemory) shows its
+//     history at the top of the tab instead. No form, input or button: only native <details> disclosures.
 //   * Served without sign-in like every root .js: no site values and no secrets here (placeholders only in web-dev/).
 //   * No inline style attributes (CSP): every colour comes from app.css classes on the console's own tokens.
 
@@ -66,6 +70,36 @@ function insightRows(e) {
 	];
 }
 
+/** Final review I4: one entry's chain (the agent's /api/view/memory?history=<id>: memory-view.ts memoryHistoryFacts) as text
+ *  lines, oldest first: "m1 · entry · owner · Touch ID · 2026.12.10", the title, then a supersede's or retract's reason and an
+ *  entry's or supersede's cause and fix. `x`: the answer, or null when it could not be read. */
+function historyList(x) {
+	if (!x || typeof x !== "object" || x.error === true || !Array.isArray(x.history)) return h("div", { class: "hint err mem-hist-err", text: "The history could not be read now." });
+	if (!x.history.length) return h("div", { class: "hint", text: "No history for this id." });
+	const kindWords = (r) => (r.kind === "supersede" ? `supersedes ${r.target ?? "?"}` : r.kind === "retract" ? `retracts ${r.target ?? "?"}` : "entry");
+	return h("ol", { class: "mem-hist-list" }, x.history.map((r) => h("li", { class: `mem-hist-row mem-hist-${r.kind === "retract" ? "retract" : r.kind === "supersede" ? "supersede" : "entry"}`, "data-id": String(r.id ?? "") },
+		h("div", { class: "mono mem-hist-head", text: `${r.id} · ${kindWords(r)} · ${authorWords(r.author)} · ${r.date ? fmtDate(`${r.date}T00:00`).slice(0, 10) : "date unknown"}` }),
+		h("div", { class: "mem-hist-title", text: r.title || "untitled" }),
+		r.reason ? h("div", { class: "hint mem-hist-reason", text: `reason: ${r.reason}` }) : null,
+		r.kind !== "retract" && r.cause ? h("div", { class: "hint mem-hist-cause", text: `cause: ${r.cause}` }) : null,
+		r.kind !== "retract" && r.fix ? h("div", { class: "hint mem-hist-fix", text: `fix: ${r.fix}` }) : null)));
+}
+/** Read one entry's chain from the agent (an id of the m<n> shape only); null when it could not be read. */
+async function loadHistory(id) {
+	if (!ID_RE.test(id)) return null;
+	try { return await view("memory", `?history=${id}`); } catch { return null; }
+}
+/** The "history" disclosure on an entry's card: read when first opened, drawn as text. */
+function historyDisclosure(id) {
+	const body = h("div", { class: "mem-hist-body" }, h("div", { class: "hint", text: "Reading the history…" }));
+	let asked = false;
+	return h("details", { class: "mem-hist", "data-id": id, ontoggle: async (ev) => {
+		if (!ev.currentTarget.open || asked) return;
+		asked = true;
+		body.replaceChildren(historyList(await loadHistory(id)));
+	} }, h("summary", { class: "label mem-hist-sum", text: "history" }), body);
+}
+
 /** One entry as a card: head (id, author, date, title; a supersede names the entry it replaces; Task 5's computed flags), then
  *  cause, fix, plans, references, the match it is chosen by and the computed figures. */
 function entryCard(e) {
@@ -84,7 +118,8 @@ function entryCard(e) {
 			row("plans", Array.isArray(e?.plans) && e.plans.length ? e.plans.join(", ") : "none"),
 			row("refs", Array.isArray(e?.refs) && e.refs.length ? e.refs.join("; ") : "none"),
 			row("match", matchWords(e?.match)),
-			...insightRows(e)));
+			...insightRows(e)),
+		ID_RE.test(id) ? historyDisclosure(id) : null);
 }
 
 /** The whole tab. `m`: the console's view (or null when the read failed with 404: an older agent). */
@@ -105,7 +140,7 @@ export function memoryBlock(m) {
 		: h("div", { class: "hint", text: "No confirmed entries yet. Claude Code adds entries from the Mac; triage's drafts become entries once you confirm them." });
 	return h("div", { id: "memory" }, label, meta,
 		h("div", { class: "section-label", text: `current entries · newest first · ${rows.length}` }), list,
-		h("div", { class: "hint", text: "Read only. Triage cites an entry as 'matches memory m<id>'; memory never closes, quiets or acknowledges an alert. Superseded and retracted entries are not listed here (the broker serves current entries only)." }),
+		h("div", { class: "hint", text: "Read only. Triage cites an entry as 'matches memory m<id>'; memory never closes, quiets or acknowledges an alert. Superseded and retracted entries are not listed here (the broker serves current entries only): open an entry's history to see what it replaced, and a report's link to an entry that is no longer current shows that entry's history above." }),
 		h("div", { id: "mem-computed", class: "hint", text: typeof m.insight_at === "string"
 			? `Fix checks, contradiction flags and the obsolete list are computed by the agent from its kept incident reports (90 days) and alert ledger, last at ${fmtDate(m.insight_at)} UTC. They inform only.`
 			: "Computed figures (fix checks, contradiction flags) are not available yet." }));
@@ -116,6 +151,17 @@ export async function renderMemory() {
 	try { m = await view("memory"); } catch (e) { m = e?.status === 404 ? null : { error: true }; }
 	const body = $("#tab-memory");
 	body.replaceChildren(memoryBlock(m));
+	// Final review I4: a citation of an entry that is no longer current (superseded or retracted) has no card: its history is
+	// shown at the top instead, so the owner can see what replaced it or why it was retracted.
+	const cur = Array.isArray(m?.entries) ? m.entries.map((e) => e?.id) : [];
+	if (mstate.focus && m && m.error !== true && !cur.includes(mstate.focus)) {
+		const id = mstate.focus;
+		mstate.focus = null;
+		const hist = await loadHistory(id);
+		$("#memory")?.prepend(h("div", { id: "mem-gone", class: "mem-gone", "data-id": id },
+			h("div", { class: "section-label", text: `${id} is not current · its history` }), historyList(hist)));
+		return;
+	}
 	// A citation link asked for one entry: bring it into view once (later repaints leave the scroll alone).
 	if (mstate.focus) { const el = body.querySelector(`#mem-${mstate.focus}`); el?.scrollIntoView({ block: "start" }); el?.setAttribute("tabindex", "-1"); el?.focus({ preventScroll: true }); mstate.focus = null; }
 }

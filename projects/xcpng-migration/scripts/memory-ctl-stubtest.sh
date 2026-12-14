@@ -61,7 +61,9 @@ const server = createServer((req, res) => {
     if (u.pathname.startsWith("/v1/admin/")) {
       if (auth !== `Bearer ${admin}`) return send(auth === `Bearer ${read}` ? 403 : 401, { error: "refused" });
       let b = {}; try { b = JSON.parse(body); } catch {}
-      if (b.title === "conflict please") return send(409, { error: "draft d1 is already open for this fingerprint" });
+      if (b.title === "conflict please") return send(409, { error: "draft d1 is already open for this fingerprint", reason: "fingerprint_open" });
+      // Final review I1: the broker refuses a Claude Code supersede or retract of an OWNER entry (here: m2).
+      if (b.target === "m2" && (u.pathname.endsWith("/supersede") || u.pathname.endsWith("/retract"))) return send(409, { error: "m2 was confirmed by the owner: file a draft for the owner instead", reason: "owner_entry" });
       const id = { "/v1/admin/memory/add": "m7", "/v1/admin/memory/supersede": "m8", "/v1/admin/memory/retract": "m9", "/v1/admin/memory/draft": "d3" }[u.pathname];
       return id ? send(201, { id }, u.pathname.endsWith("/add") ? 1500 : 0) : send(404, { error: "no" });
     }
@@ -156,6 +158,19 @@ run zsh -c "zsh ${(qq)script} draft - < ${(qq)good}"
 node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); c.title = "conflict please"; require("fs").writeFileSync(process.argv[2], JSON.stringify(c));' $good $work/conflict.json
 run zsh $script draft $work/conflict.json
 [[ $rc == 1 && $out == "REFUSED: HTTP 409: draft d1 is already open for this fingerprint" ]] && ok "a broker refusal is one REFUSED line with its HTTP status" || bad "broker refusal" "rc=$rc out=${out[1,200]}"
+# Final review I1: a supersede or retract of an owner entry is one REFUSED line naming the entry (exit 1).
+run zsh $script supersede m2 $good
+[[ $rc == 1 && $out == "REFUSED: HTTP 409: m2 was confirmed by the owner: file a draft for the owner instead" ]] && ok "a supersede of an owner entry is one REFUSED line (file a draft instead)" || bad "owner supersede" "rc=$rc out=${out[1,200]}"
+run zsh $script retract m2 "Claude Code thinks it is wrong"
+[[ $rc == 1 && $out == "REFUSED: HTTP 409: m2 was confirmed by the owner: file a draft for the owner instead" ]] && ok "a retract of an owner entry is one REFUSED line" || bad "owner retract" "rc=$rc out=${out[1,200]}"
+# Final fix wave M10: a pattern with free-standing digits gets ONE warning line (stderr) and is still written.
+node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); c.match = { duty: "hardware", pattern: "temp:27-PCI 4*" }; require("fs").writeFileSync(process.argv[2], JSON.stringify(c));' $good $work/digits.json
+n0=$(nreq)
+run zsh $script add $work/digits.json
+[[ $rc == 0 && ${#${(f)out}} == 2 && ${${(f)out}[1]} == "WARNING: match.pattern holds free-standing digits (27, 4);"* && ${${(f)out}[2]} == "ADDED m7" && $(( $(nreq) - n0 )) == 1 ]] && ok "a pattern with free-standing digits warns in one line and is still written" || bad "digit warning" "rc=$rc out=${out[1,300]}"
+node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); c.match = { duty: "health", pattern: "HTTP 401 from sda1 on guest-a1" }; require("fs").writeFileSync(process.argv[2], JSON.stringify(c));' $good $work/nodigits.json
+run zsh $script add $work/nodigits.json
+[[ $rc == 0 && $out == "ADDED m7" ]] && ok "digits that alert text keeps (after HTTP, inside a name) give no warning" || bad "no warning expected" "rc=$rc out=${out[1,200]}"
 run zsh $script supersede 7 $good
 [[ $rc == 1 && $out == "REFUSED: an entry id looks like m<n>" ]] && ok "a malformed entry id is refused" || bad "bad id" "rc=$rc out=${out[1,200]}"
 
@@ -187,6 +202,11 @@ clean "$lesson_text" && ok "lessons.md holds no token" || bad "lessons.md holds 
 repo_root=${here:h:h:h}
 MEMORY_LESSONS_FILE=$repo_root/projects/xcpng-migration/t6-export-scratch/lessons.md run zsh $script export
 [[ $rc == 1 && $out == "REFUSED: the lessons file must not be inside the repository" && ! -e $repo_root/projects/xcpng-migration/t6-export-scratch ]] && ok "export refuses a target inside the repository and creates nothing there" || bad "export inside the repository" "rc=$rc out=${out[1,200]}"
+# Final fix wave M11: a crash of memory-lessons.ts (non-zero exit, nothing on stdout) is still one FAILED line.
+print -r -- '#!/bin/zsh'$'\n''[[ $* == *memory-lessons.ts* ]] && exit 3'$'\n''exec node "$@"' > $work/crashnode
+chmod 700 $work/crashnode
+MEMORY_NODE=$work/crashnode MEMORY_LESSONS_FILE=$lessons run zsh $script export
+[[ $rc == 3 && $out == "FAILED: lessons export crashed" ]] && ok "a crashed export prints FAILED: lessons export crashed (its exit code kept)" || bad "export crash" "rc=$rc out=${out[1,200]}"
 run zsh $script export extra
 [[ $rc == 2 && $out == "usage: memory-ctl.sh export" ]] && ok "export takes no argument" || bad "export usage" "rc=$rc out=${out[1,200]}"
 

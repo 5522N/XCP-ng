@@ -113,7 +113,7 @@ that defines them.
 | Changed | Run |
 |---|---|
 | `broker/` | `cd projects/management-agent/broker && node broker.ts --selftest` (must end `SELFTEST PASS`; it also runs `capacity-selftest.ts`, the capacity maths and the `/v1/capacity` route) |
-| `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, compactor, scheduler, triage-open, triage-context, incidents, incidents-wire, hostplans-ui, eval-extract, eval-seed, eval-score, eval-replay, eval-gate, digest, digest-wire, digest-extra (the digest surfaces in `src/digest-view.ts`, `ui.ts` and `mcp.ts` are in tools and cli), restores (`src/restores-view.ts`; the restores duty is in duties, agent_restores in tools, `cli.ts restores` in cli), bios (`src/bios-view.ts`, roadmap 2.2; bios_status, host_bios and agent_bios are in tools, `cli.ts bios` in cli, the Stop verb sets in hostplans-ui, the digest lines in digest-wire and digest-extra); the audit trail's agent side (roadmap 3.2: `src/audit-view.ts` and agent_audit in tools, `cli.ts audit [verify]` in cli with scratch keys and a software passkey, the digest's audit section in digest and digest-wire; `src/approval-watch.ts`, which wakes a parked call whose plan was decided on the broker's page, in tools; its claim and release with the console's deny relay in tools and hostplans-ui). `src/` must never import from `broker/` (the container holds only `src/` and `web/`): only `cli.ts audit verify` imports `broker/audit.ts`, on the Mac |
+| `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, compactor, scheduler, triage-open, triage-context, incidents, incidents-wire, hostplans-ui, eval-extract, eval-seed, eval-score, eval-replay, eval-gate, digest, digest-wire, digest-extra, memory, memory-insight, eval-memory (the digest surfaces in `src/digest-view.ts`, `ui.ts` and `mcp.ts` are in tools and cli), restores (`src/restores-view.ts`; the restores duty is in duties, agent_restores in tools, `cli.ts restores` in cli), bios (`src/bios-view.ts`, roadmap 2.2; bios_status, host_bios and agent_bios are in tools, `cli.ts bios` in cli, the Stop verb sets in hostplans-ui, the digest lines in digest-wire and digest-extra); the audit trail's agent side (roadmap 3.2: `src/audit-view.ts` and agent_audit in tools, `cli.ts audit [verify]` in cli with scratch keys and a software passkey, the digest's audit section in digest and digest-wire; `src/approval-watch.ts`, which wakes a parked call whose plan was decided on the broker's page, in tools; its claim and release with the console's deny relay in tools and hostplans-ui). `src/` must never import from `broker/` (the container holds only `src/` and `web/`): only `cli.ts audit verify` imports `broker/audit.ts` (and, to compare the incident memory's `entries.jsonl` with the chain, `broker/memory.ts`'s read-only store, plus `broker/webauthn.ts` for retired passkeys), on the Mac |
 | `agent/web/` | `node projects/management-agent/agent/web-dev/build-mockup.mjs <out.html>`, then `ui-test.mjs <out.html>`, `scene3d-test.mjs <out.html> <shots-dir>` and `scene3d-layout-test.mjs` |
 | `.githooks/` | `.githooks/pre-commit --selftest` |
 | `.claude/hooks/secret-guard.sh` | `bash .claude/hooks/secret-guard-test.sh` |
@@ -138,7 +138,10 @@ that defines them.
 | `scripts/audit-key.sh` | `zsh projects/xcpng-migration/scripts/audit-key-test.sh` (scratch Keychain and audit folder). `create` runs live only ONCE, with the owner's OK (it refuses when the key or `key.pub` exists); `check` is safe at any time |
 | `scripts/availability-ctl.sh` | `zsh -n` plus a stub run with `AVAILABILITY_STATE_DIR` set to a scratch folder (`mark` writes one request line there; `status` only with `BROKER_URL` pointing at a stub server and `BROKER_TOKEN` set, never against the live broker) |
 | `broker/memory.ts`, the memory routes in `broker.ts`, the `memory` record kind in `broker/audit.ts` (roadmap 3.3) | the broker self-test (it runs `memory-selftest.ts` and the audit self-test's memory checks, and drives the routes in their three token classes); `cd projects/management-agent/broker && node memory-selftest.ts` runs the store's checks alone |
-| `agent/src/memory-view.ts`, the triage memory section, memory_search and memory_draft, `cli.ts memory`, MCP agent_memory (roadmap 3.3) | `node projects/management-agent/agent/tests/memory-test.ts` |
+| `agent/src/memory-view.ts`, the triage memory section, memory_search and memory_draft, `cli.ts memory`, MCP agent_memory, the console's Memory tab and its history (`ui.ts` viewPath and consoleMemory, `web/memory.js`) (roadmap 3.3) | `node projects/management-agent/agent/tests/memory-test.ts`; for `web/memory.js` also the `agent/web/` row's browser tests |
+| `agent/src/memory-insight.ts` (fix checks, obsolete entries, contradiction and fix-hold drafts, the draft filing rules), the memory parts of `src/reports-wire.ts` (citations, contradiction drafts) and `src/digest-wire.ts` (the digest's memory section) (roadmap 3.3 Task 5) | `node projects/management-agent/agent/tests/memory-insight-test.ts`, then `reports-wire`, `digest-wire` and `digest-extra` |
+| `agent/eval/memory-asof.ts`, the eval's with/without-memory runs in `eval/run.ts` (roadmap 3.3 Task 6) | `node projects/management-agent/agent/tests/eval-memory-test.ts`, then `eval-replay` (`SCORER_VERSION` hashes `score.ts`, `replay.ts` and `memory-asof.ts`) |
+| `scripts/memory-lessons.ts` (`memory-ctl.sh export`'s writer of `lessons.md`, roadmap 3.3 Task 6) | `node projects/xcpng-migration/scripts/memory-lessons-test.ts` (scratch files only; no Keychain) |
 | `scripts/memory-admin-token.sh`, `scripts/memory-ctl.sh` (roadmap 3.3) | `zsh projects/xcpng-migration/scripts/memory-admin-token-test.sh` and `zsh projects/xcpng-migration/scripts/memory-ctl-stubtest.sh` (a scratch Keychain and a stub broker; never the live Keychain or broker). Both create and delete a scratch Keychain through `security`: run them ONE AT A TIME and only when needed (on 2026-12-13 repeated runs probably exhausted securityd, and the owner was asked to unlock the login keychain again and again) |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
@@ -258,21 +261,38 @@ memory code quiets a push, closes or acknowledges an alert, changes the ledger, 
 
 - The broker keeps it in `STATE_DIR/memory/` (`broker/memory.ts`): `entries.jsonl` (append-only, hash-chained; kinds `entry`,
   `supersede`, `retract`; ids `m<n>`) and `drafts.jsonl` (`d<n>`, at most 20 open, one per fingerprint, 14 days). A broken or
-  hand-edited file fails closed: reads answer 500 with the reason, writes are refused; nothing is ever cut off automatically.
+  hand-edited entries file fails closed: reads answer 500 with the reason, writes are refused; a broken or torn file is never cut
+  automatically (only a tail of entries no audit record covers is, under the rules below). A broken `drafts.jsonl` does not hide
+  the confirmed entries: they are served with `drafts_open: null`, and one LOG.md line and one push ("Memory drafts unreadable")
+  report it once per state.
 - Routes, three trust classes:
   - `GET /v1/memory` (the agent's token): `{ current, drafts_open }`, each entry in MemoryEntry's field names without
     `assertion`, `prev` and `hash`; `?search=&duty=&fingerprint=`, `?match=<JSON alerts>` (the triage context) and
     `?history=<m-id>` (`{ history }`, the whole chain). Drafts are only COUNTED here: their text never reaches the agent.
-  - `POST /v1/memory/drafts` (the agent's token): one draft, 201 `{ id }`; `source.by` is forced to `triage`.
+  - `POST /v1/memory/drafts` (the agent's token): one draft, 201 `{ id }`; `source.by` is forced to `triage`. Besides a new
+    entry (`kind` absent or `entry`) it takes `kind: "supersede"` with `target` (a current `m<n>`) and an optional `reason` (at
+    most 500 characters); never a retract. One open supersede draft per target (409). Both draft routes take an optional
+    `evidence: { alerts, plans }` (at most 5 alert lines of 200 characters, plan ids), shown on the owner's page only, never in
+    the entry or the purpose hash.
+  - Refusals the agent must tell apart carry a machine `reason` beside the error text: 409 `open_limit` (20 drafts open),
+    `target_open` (a supersede draft for that target is open), `fingerprint_open` (an open draft shares a fingerprint),
+    `owner_entry` (below). Code keys on `reason`, never on the words.
   - `POST /v1/admin/memory/{add,supersede,retract,draft}` (ONLY the Mac-only admin token): Claude Code's writes, live at once
     as author `claude-code`, 201 `{ id }`. Any `Origin` header 403, no token 401, the agent's token 403, no admin token 503.
+    Claude Code supersedes or retracts ONLY entries whose current author is `claude-code`: an entry the owner confirmed changes
+    only by the owner's Touch ID, so a supersede or retract of one is refused 409 (reason `owner_entry`, "m<n> was confirmed by
+    the owner: file a draft for the owner instead") and nothing is written; `memory-ctl.sh draft` with `kind` and `target` files
+    the draft instead.
 - The admin token is the Keychain item `BROKER_ADMIN_TOKEN` (40 letters and digits), made once by
   `scripts/memory-admin-token.sh create` with the owner's OK (`check` proves it is usable and differs from `BROKER_TOKEN`). Only
   the broker (at start) and `scripts/memory-ctl.sh` load it; memory-ctl takes it out of its environment at once and gives it to
   curl only with `-K -`. It must never appear in any file under `agent/` (`up.sh`, the compose file and the Dockerfile
   included): the broker self-test greps for the name.
-- `zsh projects/xcpng-migration/scripts/memory-ctl.sh add|supersede|retract|draft|list|show`: writes take a JSON file (or `-`)
-  checked locally with the broker's own validator first; reads use `BROKER_TOKEN`; `BROKER_URL` must be the loopback.
+- `zsh projects/xcpng-migration/scripts/memory-ctl.sh add|supersede|retract|draft|list|show|export`: writes take a JSON file (or
+  `-`) checked locally with the broker's own validator first (a match pattern with free-standing digits gets one WARNING line:
+  alert text folds such numbers to `<n>` before matching, so write `*` in their place; the write still goes ahead); reads use
+  `BROKER_TOKEN`; `BROKER_URL` must be the loopback. `export` reads the current entries with `BROKER_TOKEN` and writes them as
+  `lessons.md` (mode 600, folder 700) in `~/.local/share/vmh000-xcpng/memory/`, local only (never inside the repository).
 - Every memory write is also ONE record of kind `memory` in the audit trail (`audit.ts buildMemoryRecord`), carrying the entry
   ids, EVERY written entry's hash and the content hash; the verify compares them with `entries.jsonl` both ways, so a rewrite
   or an append without the broker is an integrity failure. An owner record is proven by the passkey assertion over
@@ -286,8 +306,22 @@ memory code quiets a push, closes or acknowledges an alert, changes the ledger, 
   Anything else (a missing, empty, torn or fresh chain, an older backup, a longer tail) cuts nothing: writes answer 503, one
   LOG.md line and one push say "writes stopped", and `GET /v1/memory` answers 503 "memory withheld: audit trail not intact"
   (never an empty list). Reads only ever serve covered entries. Nothing ever signs an uncovered entry later.
+- The offline check `node projects/management-agent/agent/cli.ts audit verify` compares `entries.jsonl` with the chain's memory
+  records too (as the broker's `/v1/audit?verify=1` does) and its OK line says `entries.jsonl checked` with the memory counts.
 - Owner confirmations of drafts (one Touch ID per batch) are on the broker page `/approve/memory` (roadmap 3.3 Task 3).
-- Console: key M opens the Memory tab (current entries, history, the open drafts' count); key N still opens the network tab.
+- Console: key M opens the Memory tab (current entries newest first and the open drafts' count). Each entry's card has a
+  "history" disclosure that reads `?history=<m-id>` through the agent's own view route and shows the chain (the first entry,
+  each supersede and its reason) as text. A retracted or superseded entry is not current and has no card: a report's citation
+  link to one shows its history (with a retract's reason) above the list. The Audit tab names memory records ("memory write
+  m<first>-m<last> (N entries) by …"; a Claude Code write's approval reads "Claude Code (admin token)"). Key N still opens the
+  network tab.
+- **When memory writes stop** (a push "Memory writes stopped", or reads answering 503 "memory withheld: audit trail not intact"):
+  the owner reads the broker's LOG.md line, which says why (the chain unreadable or not whole, the entries file holding more or
+  fewer entries than the audit trail names, a longer uncovered tail). Then: compare `memory/entries.jsonl` with the chain
+  (`cli.ts audit verify`); if a tail was cut, its lines are in `memory/uncovered-<UTC stamp>.jsonl`. The owner restores the
+  chain or `entries.jsonl` from the Mac's backup (or repairs the file by hand), then restarts the broker, which reassesses at
+  start and releases the hold once every entry is covered. Nothing is ever signed or written to make an uncovered entry
+  covered. Claude Code or an agent never edits either file: report and wait for the owner.
 
 ## Restore proofs (roadmap 2.7)
 
