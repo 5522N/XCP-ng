@@ -22,7 +22,7 @@ import type { Marker, Metrics, Sample } from "./metrics.ts";
 import type { VmSeen } from "./availability-wire.ts";
 import { metricsFromStats, type Metrics as VmMetrics } from "./sbxmon.ts";
 import { buildCapacity, storageRunway, thermalMargin, vmSlots, type Capacity, type Series, type ThermalMargin, type VmSlots } from "./capacity.ts";
-import { BASELINE_DAYS, LOOKBACK_HOURS, unusual, type Unusual } from "./anomaly.ts";
+import { BASELINE_DAYS, LOOKBACK_HOURS, runs, unusual, type Unusual, type UnusualRun } from "./anomaly.ts";
 import { parseWindow, WindowError } from "./history-window.ts";
 import { isRestoreCopy, isSandbox } from "./vmtags.ts";
 
@@ -355,7 +355,24 @@ export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | nu
 		try { byUuid = await within(Promise.resolve().then(() => o.vmNames()), o.namesTimeoutMs ?? NAMES_TIMEOUT_MS, "XO VM list"); } catch { /* label by uuid (history matters most then) */ }
 		for (const u of uuids) labels[`vm.${u}`] = byUuid.get(u) ?? u;
 	}
-	return { series: res.series, markers: res.markers as Marker[], labels, ...(uniq.length > MAX_SERIES ? { truncated: true } : {}) };
+	const body = { series: res.series, markers: res.markers as Marker[], labels, ...(uniq.length > MAX_SERIES ? { truncated: true } : {}) };
+	if (q.get("unusual") !== "1") return body;
+	// Explain this (roadmap 3.6): every unusual run of the JUDGED series among those asked for, for the console's bands. The
+	// judged window is the request's from..to (complete hours only, at most the last 7 days of them, as capacityView), the
+	// baseline the 30 days before it, read from the hourly tier. An unreadable hourly read leaves scored empty ("not enough
+	// history"), never a failure of the history itself.
+	const judged = series.filter((n) => JUDGED_SERIES.includes(n));
+	let ur: { runs: UnusualRun[]; scored: string[] } = { runs: [], scored: [] };
+	const hEnd = Math.floor(to / HOUR_MS), hStart = Math.max(Math.ceil(from / HOUR_MS), hEnd - UNUSUAL_MAX_HOURS);
+	if (judged.length && hEnd > hStart) {
+		const hourly = readHourly(m, judged, hStart - LOOKBACK_HOURS - BASELINE_DAYS * 24, hEnd);
+		if (!hourly.failed) {
+			const labelOf = new Map(HW_TEMPS.map((x) => [x.name, x.label]));
+			const r = runs({ series: judged.map((n) => ({ name: n, label: labelOf.get(n) ?? n, points: hourly.points.get(n) ?? [] })), from: hStart * HOUR_MS, to: hEnd * HOUR_MS });
+			ur = { runs: r.runs, scored: r.scored };
+		}
+	}
+	return { ...body, unusual: { runs: ur.runs, scored: ur.scored, judged } };
 }
 
 
@@ -539,6 +556,8 @@ const HW_TEMPS: { name: string; label: string }[] = [
 	{ name: "hw.inlet", label: "inlet temperature" }, { name: "hw.cpu1", label: "CPU 1 temperature" }, { name: "hw.cpu2", label: "CPU 2 temperature" },
 	{ name: "hw.ctrl", label: "RAID controller temperature" }, { name: "hw.ctrl.slot", label: "RAID controller slot temperature" },
 	{ name: "hw.pcizone.max", label: "hottest PCI zone temperature" }];
+/** The only series that get unusual marks on the metrics route (Explain this): the hardware temperatures. */
+export const JUDGED_SERIES: string[] = HW_TEMPS.map((x) => x.name);
 /** The per-VM series judged, and the word after the VM's name in the label. */
 const VM_KINDS: [string, string][] = [["cpu", "CPU"], ["mem_used_mib", "memory"], ["disk_read_bps", "disk read"], ["disk_write_bps", "disk write"], ["net_rx_bps", "network in"], ["net_tx_bps", "network out"]];
 

@@ -5,9 +5,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCapacity, hostCpuP95, ramHeadroom, storageForecast, storageRunway, tempStats, thermalMargin, vmSlots, wattsSlot, type Series } from "./capacity.ts";
-import { scaleFloor, unusual } from "./anomaly.ts";
+import { runs, scaleFloor, unusual } from "./anomaly.ts";
 import { openMetrics } from "./metrics.ts";
-import { capacityView, CapacityError, createCapacityCache, criticalLimits } from "./metrics-wire.ts";
+import { capacityView, CapacityError, createCapacityCache, criticalLimits, metricsView } from "./metrics-wire.ts";
 import { logInWindow, parseWindow, plansInWindow, WindowError } from "./history-window.ts";
 
 export async function capacitySelftest(check: (name: string, ok: boolean, detail?: string) => void) {
@@ -232,6 +232,8 @@ export async function capacityWireSelftest(check: (name: string, ok: boolean, de
  * Digest Task 6a (spec "Ambitions" 1 and 2): what is unusual (anomaly.ts) and runway (capacity.ts), pure first, then through
  * capacityView on a scratch store with fake XO and fake critical limits. Scratch files in os.tmpdir() only.
  */
+/** unusual() on the fixtures of capacityAmbitionsSelftest, recorded from the code as it stood before runs() existed. */
+const EXPECTED_SNAP = "{\"three\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"hw.inlet label\",\"z\":3.4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"four\":{\"list\":[],\"scored\":1,\"hours\":24},\"one\":{\"list\":[],\"scored\":1,\"hours\":24},\"apart\":{\"list\":[],\"scored\":1,\"hours\":24},\"gap\":{\"list\":[],\"scored\":1,\"hours\":24},\"down\":{\"list\":[{\"series\":\"hw.cpu1\",\"label\":\"hw.cpu1 label\",\"z\":-3.4,\"since\":1796958000000,\"direction\":\"down\",\"hours\":2}],\"scored\":1,\"hours\":24},\"flat\":{\"list\":[{\"series\":\"hw.cpu2\",\"label\":\"hw.cpu2 label\",\"z\":5,\"since\":1796965200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"tiny\":{\"list\":[],\"scored\":1,\"hours\":24},\"none\":{\"list\":[],\"scored\":0,\"hours\":24},\"short\":{\"list\":[],\"scored\":0,\"hours\":24},\"usual\":{\"list\":[],\"scored\":1,\"hours\":24},\"night\":{\"list\":[{\"series\":\"vm.x.cpu\",\"label\":\"vm.x.cpu label\",\"z\":13.5,\"since\":1796954400000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"twice\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"hw.inlet label\",\"z\":4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":1,\"hours\":24},\"edge\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":3.4,\"since\":1796943600000,\"direction\":\"up\",\"hours\":2}],\"scored\":1,\"hours\":24},\"before\":{\"list\":[],\"scored\":1,\"hours\":24},\"longRun\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":3.4,\"since\":1796929200000,\"direction\":\"up\",\"hours\":6}],\"scored\":1,\"hours\":24},\"rise\":{\"list\":[{\"series\":\"hw.inlet\",\"label\":\"x\",\"z\":6.7,\"since\":1796860800000,\"direction\":\"up\",\"hours\":48,\"since_clamped\":true}],\"scored\":1,\"hours\":24},\"noHour\":{\"list\":[],\"scored\":0,\"hours\":0},\"many\":{\"list\":[{\"series\":\"hw.s1\",\"label\":\"s1\",\"z\":6.7,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3},{\"series\":\"hw.s3\",\"label\":\"s3\",\"z\":6.1,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3},{\"series\":\"hw.s4\",\"label\":\"s4\",\"z\":5.4,\"since\":1796983200000,\"direction\":\"up\",\"hours\":3}],\"scored\":5,\"hours\":24}}";
 export async function capacityAmbitionsSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const H = 3600e3, D = 86400e3, GIB = 1024 ** 3;
 	const j = (x: unknown) => JSON.stringify(x);
@@ -307,6 +309,31 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 	// z = 2k / 2.965: k 6..10 give 4.0, 6.7, 4.7, 6.1, 5.4.
 	const many = unusual({ from: E, to: E + 24 * H, hourOf: utcHour, series: [6, 10, 7, 9, 8].map((k, i) => ({ name: `hw.s${i}`, label: `s${i}`, points: hourly(noisy, (h) => (h >= 10 && h <= 12 ? 40 + 2 * k : 40)) })) });
 	check("unusual: the top 3 by |z|, strongest first", j(many.list.map((u) => u.z)) === j([6.7, 6.1, 5.4]) && many.scored === 5, j(many.list));
+	// Explain task 1: unusual() is rebuilt on runs(); its outputs on every fixture above are pinned (recorded from the code before
+	// the refactor), so any change in behaviour shows here.
+	const snap = j({ three, four, one, apart, gap, down, flat, tiny, none, short, usual, night, twice, edge, before, longRun, rise, noHour, many });
+	check("unusual: outputs on every fixture are unchanged by the runs() refactor (recorded before it)", snap === EXPECTED_SNAP, snap);
+	// Explain task 1: runs() lists EVERY run overlapping the window, per series, in time order; until = the end of its last hour.
+	const rr = (name: string, cur: (h: number) => number | null, base = noisy, days = 30) =>
+		runs({ series: [{ name, label: name + " label", points: hourly(base, cur, days) }], from: E, to: E + 24 * H, hourOf: utcHour });
+	const two = rr("hw.inlet", (h) => (h === 2 || h === 3 ? 50 : h >= 10 && h <= 12 ? 52 : 40));
+	check("runs: two separate departures in one series are both returned, in time order, each with until > since",
+		two.runs.length === 2 && two.runs[0].since === E + 2 * H && two.runs[0].until === E + 4 * H && two.runs[0].hours === 2 && two.runs[0].z === 3.4
+		&& two.runs[1].since === E + 10 * H && two.runs[1].until === E + 13 * H && two.runs[1].hours === 3 && two.runs[1].z === 4
+		&& two.runs.every((r) => r.until > r.since && r.series === "hw.inlet" && r.label === "hw.inlet label" && r.direction === "up")
+		&& two.scored.length === 1 && two.scored[0] === "hw.inlet" && two.hours === 24, j(two));
+	const rShort = rr("hw.inlet", (h) => (h >= 10 && h <= 12 ? 48 : 40), noisy, 5);
+	check("runs: a series with fewer than 7 same-hour days is absent from scored (and has no runs)", rShort.scored.length === 0 && rShort.runs.length === 0, j(rShort));
+	const rDown = rr("hw.cpu1", (h) => (h === 3 || h === 4 ? 30 : 40));
+	const rEdge = runs({ series: [{ name: "hw.inlet", label: "x", points: hourly(noisy, (h) => (h === 0 ? 50 : 40)).map((p) => ({ at: p.at, value: p.at === E - H ? 50 : p.value })) }], from: E, to: E + 24 * H, hourOf: utcHour });
+	const rClamp = runs({ series: [{ name: "hw.inlet", label: "x", points: hourly((d) => (d <= 3 ? 60 : noisy(d)), () => 60) }], from: E, to: E + 24 * H, hourOf: utcHour });
+	check("runs: direction and since_clamped carry over; a run straddling the window start has its real since; until is the end of its last hour",
+		rDown.runs.length === 1 && rDown.runs[0].direction === "down" && rDown.runs[0].z === -3.4 && rDown.runs[0].until === E + 5 * H
+		&& rEdge.runs.length === 1 && rEdge.runs[0].since === E - H && rEdge.runs[0].until === E + H
+		&& rClamp.runs.length === 1 && rClamp.runs[0].since_clamped === true && rClamp.runs[0].until === E + 24 * H, j({ rDown, rEdge, rClamp }));
+	const rNone = runs({ series: [{ name: "hw.inlet", label: "x", points: hourly(noisy, () => 48) }], from: E + 10 * 60e3, to: E + 50 * 60e3, hourOf: utcHour });
+	check("runs: a window with no complete hour judges nothing (hours 0, no runs, nothing scored)", rNone.hours === 0 && rNone.runs.length === 0 && rNone.scored.length === 0, j(rNone));
+
 	// Ruling L noise bound: a pure-noise series (Gaussian AR(1) hourly noise, sigma far above the floor so the floor never
 	// helps) over 24 h is listed in at most 10 % of runs. Fixed seed (a small LCG), so the result is deterministic.
 	// mulberry32 (32-bit integer arithmetic through Math.imul and >>> 0: no float overflow, full period); review Minor 1.
@@ -443,5 +470,36 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 		const ms = performance.now() - t0;
 		// Generous on purpose (review Minor 6): a loaded Mac must not fail it; it catches only a runaway scan (~100 ms measured).
 		check("capacity route unusual: the whole answer with the scan stays under 5 s on this store", ms < 5000, `${Math.round(ms)} ms`);
+
+		// Explain task 1: GET /v1/metrics?unusual=1 serves every run of the judged series with the metrics. A scratch store of its own
+		// (hw.inlet with one 3-hour departure, a fan with the same shape, which is not judged).
+		const dir2 = mkdtempSync(join(tmpdir(), "vmh000-explain-runs-"));
+		const store2 = openMetrics(join(dir2, "r.db"), { now: () => clock });
+		try {
+			const rows2: { series: string; at: number; value: number }[] = [];
+			for (let h = hStart - 31 * D; h < hEnd; h += H) {
+				const d = Math.floor((h - (hStart - 31 * D)) / D), k = inj.indexOf(h);
+				const base = 40 + [-2, 0, 2][d % 3];
+				rows2.push({ series: "hw.inlet", at: h + 60e3, value: k >= 0 ? 50 : base });
+				rows2.push({ series: "hw.fan.1", at: h + 60e3, value: k >= 0 ? 50 : base });
+			}
+			store2.add(rows2); store2.rollup();
+			const mv = (qs: string, o: Record<string, unknown> = {}) => metricsView(new URLSearchParams(qs), { metrics: store2, off: false, vmNames: async () => new Map(), now: () => clock, ...o });
+			const win = `from=${encodeURIComponent(new Date(hStart).toISOString())}&to=${encodeURIComponent(new Date(T).toISOString())}`;
+			const plain: any = await mv(`series=hw.inlet,hw.fan.1&${win}`);
+			const withU: any = await mv(`series=hw.inlet,hw.fan.1&${win}&unusual=1`);
+			const un = withU?.unusual;
+			check("metrics route unusual=1: the answer carries unusual {runs, scored, judged}; the fan is not judged and has no runs",
+				un && Array.isArray(un.runs) && un.runs.length === 1 && un.runs[0].series === "hw.inlet" && un.runs[0].since === hEnd - 4 * H && un.runs[0].until === hEnd - H
+				&& un.runs[0].hours === 3 && un.runs[0].z === 3.4 && j(un.scored) === j(["hw.inlet"]) && j(un.judged) === j(["hw.inlet"]), j(un));
+			const { unusual: _drop, ...rest } = withU;
+			check("metrics route: without unusual=1 the body is unchanged byte for byte, and unusual=1 only adds its key",
+				!("unusual" in plain) && j(rest) === j(plain), j(Object.keys(plain)));
+			const fanOnly: any = await mv(`series=hw.fan.1&${win}&unusual=1`);
+			check("metrics route unusual=1: a request with no judged series answers empty runs, scored and judged",
+				j(fanOnly.unusual) === j({ runs: [], scored: [], judged: [] }), j(fanOnly.unusual));
+			const offU: any = await mv(`series=hw.inlet&${win}&unusual=1`, { off: true });
+			check("metrics route unusual=1: metrics off still answers {off:true}", j(offU) === '{"off":true}', j(offU));
+		} finally { store2.close(); rmSync(dir2, { recursive: true, force: true }); }
 	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 }

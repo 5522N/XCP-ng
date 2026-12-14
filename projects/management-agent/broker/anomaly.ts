@@ -23,7 +23,8 @@
 //    across the 09:00 digest) is one run with its real start, not one hour in each digest. A run must reach into the window
 //    to be listed (one that ended before it belonged to the earlier digest). The baseline ends where the lookback starts.
 //    A run that already stands at the scan's first hour began earlier than can be seen: it is flagged since_clamped.
-//  - One entry per series (its strongest run), the top TOP of all series by |z|.
+//  - unusual() lists one entry per series (its strongest run), the top TOP of all series by |z|. runs() (Explain this, roadmap
+//    3.6) lists EVERY run of every series instead, with its end, for the console's bands; unusual() is built on it.
 import type { Series } from "./capacity.ts";
 
 const H = 3600e3;
@@ -70,8 +71,12 @@ function median(xs: number[]): number {
 	return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
 }
 
-/** The strongest run of one series in the window, or null; `scored` says whether any hour had a usable baseline. */
-function scan(name: string, label: string, points: Series, hStart: number, hEnd: number, hourOf: (at: number) => number): { best: Unusual | null; scored: boolean } {
+/** One run of consecutive hours with the same direction at |z| >= Z_MIN, reaching into the window. `until` is the END (ms,
+ *  exclusive) of its last hour: the run covers [since, until). Same fields as Unusual otherwise. */
+export type UnusualRun = { series: string; label: string; since: number; until: number; direction: "up" | "down"; z: number; hours: number; since_clamped?: true };
+
+/** Every run of one series in the window, in time order; `scored` says whether any hour had a usable baseline. */
+function scan(name: string, label: string, points: Series, hStart: number, hEnd: number, hourOf: (at: number) => number): { found: UnusualRun[]; scored: boolean } {
 	const floor = scaleFloor(name);
 	const hScan = hStart - LOOKBACK_HOURS;
 	const baseFrom = hScan * H - BASELINE_DAYS * DAY;
@@ -91,13 +96,14 @@ function scan(name: string, label: string, points: Series, hStart: number, hEnd:
 		const med = median(vs);
 		stats.set(k, { med, scale: Math.max(MAD_TO_SD * median(vs.map((v) => Math.abs(v - med))), floor) });
 	}
-	let scored = false, best: Unusual | null = null;
+	let scored = false;
+	const found: UnusualRun[] = [];
 	let cur: { start: number; last: number; dir: 1 | -1; peak: number } | null = null;
 	const close = () => {
 		// Listed only when long enough AND reaching into the window (a run wholly in the lookback was the earlier digest's).
-		if (cur && cur.last - cur.start + 1 >= RUN_MIN && cur.last >= hStart && (!best || Math.abs(cur.peak) > Math.abs(best.z)))
-			best = { series: name, label, z: Math.round(cur.peak * 10) / 10, since: cur.start * H, direction: cur.dir > 0 ? "up" : "down", hours: cur.last - cur.start + 1,
-				...(cur.start === hScan ? { since_clamped: true as const } : {}) };
+		if (cur && cur.last - cur.start + 1 >= RUN_MIN && cur.last >= hStart)
+			found.push({ series: name, label, z: Math.round(cur.peak * 10) / 10, since: cur.start * H, until: (cur.last + 1) * H, direction: cur.dir > 0 ? "up" : "down", hours: cur.last - cur.start + 1,
+				...(cur.start === hScan ? { since_clamped: true as const } : {}) });
 		cur = null;
 	};
 	for (let h = hScan; h < hEnd; h++) {
@@ -111,27 +117,42 @@ function scan(name: string, label: string, points: Series, hStart: number, hEnd:
 		else { close(); cur = { start: h, last: h, dir, peak: z }; }
 	}
 	close();
-	return { best, scored };
+	return { found, scored };
 }
 
 /**
- * The top TOP departures from normal in the window, strongest first. `scored` counts the series that had a usable
- * baseline for at least one judged hour: 0 means "not enough history", not "nothing unusual". `hours` is the number of
- * complete hours judged.
+ * Every unusual run overlapping the window, per series (input order, then time order), with `until` the end of the run's last
+ * hour. `scored` names the series that had a usable baseline for at least one judged hour (absent = "not enough history", not
+ * "nothing unusual"); `hours` is the number of complete hours judged. Same maths and constants as unusual(), no new threshold.
  */
-export function unusual(input: UnusualInput): { list: Unusual[]; scored: number; hours: number } {
+export function runs(input: UnusualInput): { runs: UnusualRun[]; scored: string[]; hours: number } {
+	const g = scanAll(input);
+	return { runs: g.groups.flatMap((x) => x.found), scored: g.groups.filter((x) => x.scored).map((x) => x.name), hours: g.hours };
+}
+
+/** Scan every input series once, keeping one group per input series (so a repeated name is still scanned, and judged, twice). */
+function scanAll(input: UnusualInput): { groups: { name: string; found: UnusualRun[]; scored: boolean }[]; hours: number } {
 	const hourOf = input.hourOf ?? ((at: number) => new Date(at).getHours());
 	const hStart = Math.ceil(input.from / H), hEnd = Math.floor(input.to / H);
 	// hours = complete hours judged; 0 (a "since" window under an hour) is its own reason, not "not enough history".
-	if (!(hEnd > hStart)) return { list: [], scored: 0, hours: 0 };
+	if (!(hEnd > hStart)) return { groups: [], hours: 0 };
+	return { groups: (input.series ?? []).map((s) => ({ name: s.name, ...scan(s.name, s.label, s.points ?? [], hStart, hEnd, hourOf) })), hours: hEnd - hStart };
+}
+
+/**
+ * The top TOP departures from normal in the window, strongest first: each series' strongest run (the earliest wins a tie
+ * inside a series), over runs(). `scored` counts the series that had a usable baseline for at least one judged hour: 0 means
+ * "not enough history", not "nothing unusual". `hours` is the number of complete hours judged.
+ */
+export function unusual(input: UnusualInput): { list: Unusual[]; scored: number; hours: number } {
+	const g = scanAll(input);
 	const found: Unusual[] = [];
-	let scored = 0;
-	for (const s of input.series ?? []) {
-		const r = scan(s.name, s.label, s.points ?? [], hStart, hEnd, hourOf);
-		if (r.scored) scored++;
-		if (r.best) found.push(r.best);
+	for (const x of g.groups) {
+		let best: UnusualRun | null = null;
+		for (const u of x.found) if (!best || Math.abs(u.z) > Math.abs(best.z)) best = u; // strict: the earliest wins a tie
+		if (best) { const { until: _until, ...u } = best; found.push(u); }
 	}
 	// Ties: the later start first (the fresher departure is the one to read about).
 	found.sort((a, b) => Math.abs(b.z) - Math.abs(a.z) || b.since - a.since);
-	return { list: found.slice(0, TOP), scored, hours: hEnd - hStart };
+	return { list: found.slice(0, TOP), scored: g.groups.filter((x) => x.scored).length, hours: g.hours };
 }
