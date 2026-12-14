@@ -33,7 +33,8 @@ export function askRefusal(name: string): string | undefined {
  *  (which an MCP client reads into its context) does not grow with every investigation. Other names are kept. */
 export function statusNames(map: Record<string, number>, archived: ArchiveMap): Record<string, number> {
 	const out: Record<string, number> = {};
-	for (const k of Object.keys(map)) if (Object.hasOwn(map, k) && !(k.startsWith(INCIDENT_NAME_PREFIX) && Object.hasOwn(archived, k))) out[k] = map[k];
+	// Roadmap 3.6: archived "explain-*" names are left out as well (one per explained item, they accumulate the same way).
+	for (const k of Object.keys(map)) if (Object.hasOwn(map, k) && !((k.startsWith(INCIDENT_NAME_PREFIX) || k.startsWith("explain-")) && Object.hasOwn(archived, k))) out[k] = map[k];
 	return out;
 }
 /** The incident key in an "incident-<key>-<n>" name, or undefined for any other name (M5: the archive sweep falls back to

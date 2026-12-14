@@ -83,6 +83,8 @@ check("list: every conversation with id, last activity and archive state; ops fi
 	// M5 wiring: main.ts fills an empty incident conversation's activity from its key's record time before this call.
 	// main.ts wiring (it cannot run outside the container): read from the source.
 	const src = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("3.6: statusNames leaves archived explain-* names out too, keeps unarchived ones",
+		JSON.stringify(Object.keys(statusNames({ "explain-0123456789": 7, "explain-abcdefabcd": 8 }, { "explain-0123456789": { at: "2026-12-10T00:00:00Z", by: "auto" } }))) === JSON.stringify(["explain-abcdefabcd"]));
 	check("I2 wiring: both status routes (MCP agent_status, GET /api/status) use statusNames", (src.match(/\.\.\.statusNames\(await namesMap\(\), await archivedMap\(\)\)/g) ?? []).length === 2);
 	check("I2 wiring: the console list reads entries only for names that are not archived", /lastActiveAll\(Object\.keys\(ids\)\.filter\(\(n\) => !Object\.hasOwn\(arch, n\)\)\)/.test(src));
 	check("I2 wiring: start-up configures only names that are not archived, and a restore configures the restored ones",

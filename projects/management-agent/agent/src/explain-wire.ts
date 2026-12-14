@@ -339,8 +339,11 @@ export function createExplainEngine(deps: ExplainDeps) {
 			lines.push(...section("TRIAGE REPORT", report));
 			try { context = await deps.triageContext([{ at: String(s.at), duty: String(s.duty), text: String(s.text), ...(fp ? { fp } : {}), ...(typeof s.scope === "string" ? { scope: s.scope } : {}) }]); }
 			catch { context = "CONTEXT unavailable"; }
+			// Section headings pass through unprefixed: triage-context.ts writes every "== NAME ==" line itself from fixed names
+			// (CONTEXT_SECTIONS) and prefixes or flattens every quoted data line ("| " for LOG lines, oneLine elsewhere), so no
+			// broker or guest text can form a whole "== … ==" line there. If that invariant ever changes, prefix these too.
 			lines.push(...context.split("\n").map((l) => (/^== [^\n]* ==$/.test(l) ? l : data(oneLine(l, 1200)))));
-			from = at - AROUND_MS; to = Math.min(now, at + AROUND_MS / 2); full = s.duty === "hardware";
+			from = at - AROUND_MS; to = Math.min(now, at + AROUND_MS); full = s.duty === "hardware";
 		} else if (r.kind === "unusual") {
 			const since = Number(s.since), until = Number(s.until);
 			lines.push(data(`unusual stretch on ${oneLine(s.series, 40)} (${oneLine(s.label, 80)}): direction ${s.direction}, z ${s.z ?? "unknown"}, ${s.hours ?? "?"} hour(s), from ${localStamp(since)} to ${localStamp(until)} (local)${s.since_clamped ? "; it started before the judged window" : ""}`));
@@ -436,6 +439,8 @@ export function createExplainEngine(deps: ExplainDeps) {
 		const i = queue.findIndex((j) => j.key === key);
 		if (i < 0) return false;
 		if (by === "owner" && queue[i].by === "pre") {
+			// Promoting a pre job makes it an owner click: the same 5-owner cap applies (fix round 1).
+			if (ownerWaiting() >= OWNER_QUEUE_MAX) throw new ExplainError(429, `busy, ${ownerWaiting()} waiting`);
 			const [j] = queue.splice(i, 1);
 			j.by = "owner";
 			const firstPre = queue.findIndex((x) => x.by === "pre");
@@ -489,7 +494,9 @@ export function createExplainEngine(deps: ExplainDeps) {
 			const q = typeof text === "string" ? cut(text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim(), ASK_MAX) : "";
 			if (!q) throw new ExplainError(400, "a question is required");
 			const r = store[key];
-			if (!hasAnswer(r) || r.status) throw new ExplainError(409, "nothing explained yet");
+			// A kept earlier answer is enough (fix round 1): a re-run that failed leaves it in place, so the owner may still ask
+			// about it; only a job queued or running now (its answer about to change) refuses.
+			if (!hasAnswer(r) || running?.key === key || queue.some((j) => j.key === key)) throw new ExplainError(409, "nothing explained yet");
 			if (r.asks?.some((x) => x.pending)) throw new ExplainError(409, "a question is already waiting");
 			const entry = { at: iso(deps.now()), text: q, answer: "", pending: true as boolean | undefined };
 			r.asks = [...(r.asks ?? []), entry].slice(-20);
@@ -547,7 +554,8 @@ export function createExplainEngine(deps: ExplainDeps) {
 			guard();
 			const from = typeof since === "number" ? since : typeof since === "string" && since ? Date.parse(since) : -Infinity;
 			if (!Number.isFinite(from) && from !== -Infinity) throw new ExplainError(400, "since must be an ISO time");
-			return Object.values(store).filter((r) => r && Date.parse(r.at) >= from).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+			// A record whose key field differs from its map key (a hand edit) is skipped, never a failure (fix round 1).
+			return Object.entries(store).filter(([k, r]) => r && typeof r === "object" && r.key === k && Date.parse(r.at) >= from).map(([, r]) => r).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
 				.map((r) => { const st = statusOf(r.key)!; return { key: r.key, kind: r.kind, status: st.status, verdict: hasAnswer(r) ? r.verdict : null, at: r.at, ...(r.by ? { by: r.by } : {}), ...(r.rating ? { rating: r.rating } : {}), flags: r.flags ?? [] }; });
 		},
 		/** Every 30 s from main.ts: a run past 45 minutes is aborted and failed ("late" between 15 and 45 is computed on read). */

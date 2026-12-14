@@ -203,6 +203,10 @@ const TEXT_KINDS: Record<string, string> = { "pi.user": "user", "pi.assistant": 
  *  conversation ("incident-*", whose user messages are all written by code) a message that does not have the current
  *  prompt's shape is withheld whole: fail closed, e.g. after a wording change. */
 function userText(text: string, conv: string): { text: string } | { text_withheld: true; text_chars: number } {
+	// Roadmap 3.6: an explanation conversation's prompt quotes feed and guest text in its ITEM block (and owner follow-ups go
+	// there too): withheld WHOLE, length only. Checked FIRST, so a prompt that also holds a CONTEXT block is not returned with
+	// only that block cut.
+	if (conv.startsWith("explain-")) return { text_withheld: true, text_chars: text.length };
 	const cut = withholdTriageContext(text);
 	if (cut !== null) return { text: cut };
 	return conv.startsWith("incident-") ? { text_withheld: true, text_chars: text.length } : { text };

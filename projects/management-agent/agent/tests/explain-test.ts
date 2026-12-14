@@ -390,6 +390,19 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 		await wf.engine.request(kf, "owner"); await flush();
 		check("focus 3: a failed feed item that rolled out of the feed re-runs from its stored snapshot", wf.calls.length === 1 && wf.calls[0].text.includes("rolled-out alert text"));
 	}
+	// fix round 1: the feed alert's markers are +/- 2 h around it (not -2 h / +1 h).
+	{
+		const wm = world({ markers: [{ at: T0 + 90 * MIN, kind: "boot", label: "boot-in-window" }, { at: T0 + 2 * H + MIN, kind: "boot", label: "boot-too-late" }, { at: T0 - 2 * H + MIN, kind: "boot", label: "boot-early-ok" }] });
+		wm.setClock(T0 + 5 * H);
+		await wm.engine.request(X.feedKey(alertItem), "owner"); await flush();
+		const pm = wm.calls[0]?.text ?? "";
+		check("prompt: a feed alert's markers are those within 2 h either side", pm.includes("boot-in-window") && pm.includes("boot-early-ok") && !pm.includes("boot-too-late"), pm.slice(-600));
+		// list() skips a record whose key field differs from its map key (never a failure).
+		const kk = "feed:dddddddddddd";
+		const wl = world({ seed: { [kk]: { ...ex(6), key: "feed:eeeeeeeeeeee", kind: "feed", at: new Date(T0).toISOString(), asks: [] } } });
+		let rows: any; try { rows = wl.engine.list(); } catch (e: any) { rows = { threw: e?.message }; }
+		check("list: a record whose key differs from its map key is skipped, not a failure", Array.isArray(rows) && rows.length === 0, J(rows));
+	}
 	// One running (fkA); five more owner items queued; the sixth is 429 "busy, 5 waiting".
 	const mkItem = (i: number) => ({ at: new Date(T0 + i * MIN).toISOString(), duty: "health", level: "alert", text: `alert number ${i}` });
 	const many = Array.from({ length: 7 }, (_, i) => mkItem(100 + i));
@@ -399,6 +412,13 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 	for (let i = 1; i <= 5; i++) await w2.engine.request(X.feedKey(many[i]), "owner");
 	const sixth = await status(w2.engine.request(X.feedKey(many[6]), "owner"));
 	check("queue: 5 queued owner clicks + 1 is 429 'busy, 5 waiting'", sixth.error === 429 && sixth.message === "busy, 5 waiting", J(sixth));
+	// fix round 1: an owner click that would join a queued PRE job also respects the 5-owner cap.
+	const wc = world({ feed: many });
+	await wc.engine.request(X.feedKey(many[0]), "owner"); await flush();
+	await wc.engine.request(X.feedKey(many[6]), "pre");
+	for (let i = 1; i <= 5; i++) await wc.engine.request(X.feedKey(many[i]), "owner");
+	const upq = await status(wc.engine.request(X.feedKey(many[6]), "owner"));
+	check("queue: an owner click on a queued pre job is 429 when 5 owner clicks already wait", upq.error === 429 && upq.message === "busy, 5 waiting", J(upq));
 	const dup = await w2.engine.request(X.feedKey(many[3]), "owner");
 	check("queue: a duplicate of a queued key joins it (no 429, its position)", dup.status === "queued" && dup.position === 3, J(dup));
 	check("queue: one explanation at a time", w2.calls.length === 1);
@@ -508,6 +528,10 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 	check("lesson: code files a draft for the alert's fp from its own conversation (the broker names the author)", ls.draft === "d7" && lp?.path === "memory/drafts"
 		&& J(lp.body.match) === J({ fingerprints: ["abcdef0123456789"] }) && lp.body.source?.conversation === X.convName(fkA) && lp.body.source?.by === undefined && lp.body.cause === "the log rotation stopped", J(lp));
 	check("lesson: a stretch's lesson is 400 'lessons come from alerts'", (await status(w.engine.lesson("unusual:hw.inlet:up:3600000"))).message === "lessons come from alerts");
+	// fix round 1: a follow-up is allowed while an earlier answer is kept, even if the latest re-run failed.
+	await w.engine.request(fkA, "owner", { again: true }); await flush();
+	w.calls.at(-1)!.resolve({ ok: false, reason: "failed: model unreachable" }); await flush();
+	check("ask: allowed after a failed re-run while the earlier answer is kept", w.engine.get(fkA).status === "failed" && (await status(w.engine.ask(fkA, "still?"))).status === "failed", J(w.engine.get(fkA).status));
 	check("names: explain-<10 hex> is an explanation conversation, owner explain; others are not", W.isExplainName("explain-0123456789") && W.isExplainName("explain-foo") && !W.isExplainName("ops") && !W.isExplainName("my-explain-1"));
 }
 
