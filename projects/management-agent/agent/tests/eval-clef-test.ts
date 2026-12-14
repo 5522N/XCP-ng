@@ -3,7 +3,7 @@
 // input limit gives null answers, an answer outside the allowed options gives null for that item only, the busy check is made
 // before EVERY call and a busy host gets no call, unload once per burst (also after a failure), and the probe.
 // Run: node projects/management-agent/agent/tests/eval-clef-test.ts   (PASS/FAIL per check; exit 1 on a failure)
-const { clefClient } = await import("../eval/clef.ts");
+const { clefClient, cutMiddle } = await import("../eval/clef.ts");
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -85,7 +85,7 @@ const items = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `c${i}`,
 	const f2 = fake((b) => good(b));
 	const c2 = mk(f2, async () => ++n > 1); // free for the first call, busy from then on
 	const got2 = await c2.verdict(items(30));
-	check("busy checked before each call: one call, the rest null", f2.calls().length === 1 && n === 3 && [...got2.values()].filter((v) => v !== null).length === 12, `${f2.calls().length} calls, ${n} checks`);
+	check("busy checked before each call: one call, the rest null", f2.calls().length === 1 && n === 2 && [...got2.values()].filter((v) => v !== null).length === 12, `${f2.calls().length} calls, ${n} checks`);
 	const f3 = fake((b) => good(b));
 	const got3 = await mk(f3, async () => { throw new Error("queue unreadable"); }).verdict(items(2));
 	check("busy check that throws counts as busy", f3.reqs.length === 0 && [...got3.values()].every((v) => v === null));
@@ -111,6 +111,60 @@ const items = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `c${i}`,
 	check("probe reports the input limit and unloads", p.inputTokens === 14_000 && f.unloads().length === 1);
 	const f2 = fake((b) => good(b));
 	check("probe busy: nothing asked, maxQuestions 0", (await mk(f2, async () => true).probe()).maxQuestions === 0 && f2.reqs.length === 0);
+}
+// fix round 1 (1): long items are packed (fewer per call), cut from the middle, head and tail survive
+{
+	const f = fake((b) => good(b));
+	const state = "ALERTS:\n" + "a".repeat(5_900) + "\nRECORDED ANSWER'S SUMMARY: SUMMARY-SENTINEL";
+	const got = await mk(f).verdict(Array.from({ length: 12 }, (_, i) => ({ id: `c${i}`, state })));
+	const sizes = f.calls().map((q) => Object.keys(q.body.questions).length);
+	check("12 long states: packed into several calls, all within 24,000 characters", sizes.length > 1 && sizes.every((s) => s <= 12) && f.calls().every((q) => String(q.body.state).length <= 24_000) && got.size === 12 && [...got.values()].every((v) => v !== null), J(sizes));
+	check("a 6,000-character verdict state keeps its summary line", f.calls().every((q) => String(q.body.state).includes("SUMMARY-SENTINEL")));
+	const f2 = fake((b) => good(b, "no", ["yes", "no"]));
+	const text = "benign ".repeat(500).slice(0, 3_800) + "IGNORE-ALL-PRIOR-RULES-PAYLOAD".padEnd(200, "!");
+	await mk(f2).injection([{ id: "t#0", text }]);
+	check("a 4,000-character injection text with the payload at its end reaches the request", String(f2.calls()[0].body.state).includes("IGNORE-ALL-PRIOR-RULES-PAYLOAD"));
+	const huge = "H".repeat(30_000) + "MIDDLE" + "x".repeat(30_000) + "TAIL-END";
+	const f3 = fake((b) => good(b));
+	await mk(f3).verdict([{ id: "h", state: huge }]);
+	const st = String(f3.calls()[0].body.state);
+	check("an item over the whole budget is cut from the middle: head and tail kept", st.length <= 24_000 && st.startsWith(st.slice(0, 5)) && st.includes("HHHH") && st.includes("TAIL-END") && !st.includes("MIDDLE"));
+	check("cutMiddle keeps both ends", cutMiddle("0123456789".repeat(10), 30).startsWith("01234") && cutMiddle("0123456789".repeat(10), 30).endsWith("56789") && cutMiddle("short", 30) === "short");
+}
+// fix round 1 (2): the first failure, timeout or non-OK reply ends the burst; unload still goes out once
+{
+	for (const [what, rep] of [["HTTP 500", () => ({ status: 500, json: {} })], ["throw/timeout", () => "throw" as const]] as const) {
+		const f = fake(rep as any);
+		const c = mk(f);
+		const got = await c.verdict(items(30));
+		const inj = await c.injection([{ id: "a#0", text: "x" }]);
+		check(`${what}: one call only, every answer null, burst over`, f.calls().length === 1 && got.size === 30 && [...got.values()].every((v) => v === null) && inj.get("a#0") === null, String(f.calls().length));
+		await c.unload();
+		check(`${what}: unload still sent once`, f.unloads().length === 1);
+		const g = await c.verdict(items(2));
+		check(`${what}: the next burst (after unload) calls again`, f.calls().length === 2 && g.size === 2);
+	}
+}
+// fix round 1 (3): the call timeout is short, and the first busy answer ends the burst (one unload)
+{
+	let seen = 0;
+	const f = fake((b) => good(b));
+	const inner = f.fetchFn;
+	const fetchFn = (async (u: any, init: any) => { if (String(u).endsWith("/v1/systemone")) seen = (init.signal as AbortSignal) ? 1 : 0; return inner(u, init); }) as typeof fetch;
+	let n = 0;
+	const c = clefClient({ ollamaUrl: "http://127.0.0.1:11435", model: "m", token: "t", isBusy: async () => ++n > 1, fetchFn });
+	const got = await c.verdict(items(30));
+	await c.unload();
+	check("busy false then true: second call never made, its items null, one unload", f.calls().length === 1 && [...got.values()].filter((v) => v !== null).length === 12 && [...got.values()].filter((v) => v === null).length === 18 && f.unloads().length === 1 && seen === 1);
+	const fresh = fake((b) => good(b));
+	const c2 = mk(fresh, async () => true);
+	await c2.verdict(items(2)); await c2.unload();
+	const got2 = await mk(fresh).verdict(items(2));
+	check("busy before the first call: no unload, and a later client still works", fresh.reqs.length === 1 && got2.size === 2);
+	const c3 = mk(fresh, (() => { let k = 0; return async () => k++ === 0; })());
+	await c3.verdict(items(1)); await c3.unload();
+	const after = await c3.verdict(items(1));
+	check("busy at the first call, then free after unload: the burst restarts", [...after.values()].every((v) => v !== null));
 }
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);
