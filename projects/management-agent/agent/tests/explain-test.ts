@@ -814,6 +814,17 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 		got2.includes(X.feedKey(alertAt(2, { fp: fpC }))) && !got2.includes(X.feedKey(alertAt(0, { fp: fpA }))) && !got2.includes(X.feedKey(alertAt(1, { fp: fpB }))), J(got2));
 	check("I2: repeats are pre-explained, at most one per fingerprint (the newest) in a tick",
 		got2.includes(X.feedKey(alertAt(5, { fp: "4444444444444444", repeat: true }))) && !got2.includes(X.feedKey(alertAt(4, { fp: "4444444444444444", repeat: true }))) && got2.length === 2, J(got2));
+	// The same through the REAL ledger step (ledger.ts ledgerFeedItems): sightings at 0, 5 and 10 min give the first (triaged),
+	// a rate-doubled repeat with its extra (triaged) alert, and a repeat. The triaged ones are covered; of the repeats (which
+	// triage skipped) the newest is pre-explained, one per fingerprint.
+	const { ledgerFeedItems, newLedger } = await import("../src/ledger.ts");
+	const realLed = newLedger();
+	const ev = { level: "alert" as const, text: "disk on lab-b filling", scope: "lab-b" };
+	const real = [0, 5, 10].flatMap((m) => ledgerFeedItems(realLed, "health", [ev], T0 + m * MIN, new Date(T0 + m * MIN).toISOString()));
+	const wReal = world({ feed: real, ledger: realLed });
+	const gotReal = await wReal.engine.preExplainTick(T0 + 30 * MIN);
+	check("I2 (real ledger): the first sighting is covered; the newest repeat is pre-explained, one per fingerprint",
+		real[0].repeat !== true && real[1].repeat === true && real[3].repeat === true && J(gotReal) === J([X.feedKey(real[3] as any)]), J({ gotReal, keys: real.map((r) => X.feedKey(r as any)), rep: real.map((r) => r.repeat) }));
 	const dirI2 = mkdtempSync(join(scratch, "i2-"));
 	const wr2 = world({ feed: [alertAt(4, { fp: "4444444444444444", repeat: true })], ledger: { byId: {} }, storeFile: join(dirI2, "e.json") });
 	await wr2.engine.preExplainTick(T0 + 30 * MIN);

@@ -754,24 +754,26 @@ export function createExplainEngine(deps: ExplainDeps) {
 			const cands: { key: string; t: number; fp?: string }[] = [];
 			try {
 				// I2 (final fix wave): alert rows never carry `conv` (only the triage report rows do), so whether triage covered an
-				// item is read from the ledger (its fingerprint's entry was triaged at least once, first at or before the item: the
-				// item started that triage or is a repeat it covered) and from the triage reports (a report row naming the
-				// fingerprint). Repeats are candidates too; preFps below allows one pre run per fingerprint per local day.
+				// item is read from the ledger and the reports: an item triage TOOK (not a `repeat`, ledger.ts triageTakes) whose
+				// fingerprint's entry shows a triage (triaged > 0, first seen at or before the item), or any item whose fingerprint a
+				// triage report row names. A repeat was skipped by triage (no investigation covered it), so it is a candidate; preFps
+				// below allows one pre run per fingerprint per local day.
 				const items = await feedItems();
 				let led: any;
 				try { led = await deps.ledger(); } catch { led = undefined; }
 				const reported = new Set<string>();
 				for (const i of items) if (i?.duty === "triage" && typeof i.text === "string") for (const m of i.text.matchAll(/\b[0-9a-f]{16}\b/g)) reported.add(m[0]);
-				const triaged = (fp: unknown, t: number): boolean => {
+				const triaged = (fp: unknown, t: number, repeat: boolean): boolean => {
 					if (typeof fp !== "string") return false;
 					if (reported.has(fp)) return true;
+					if (repeat) return false;
 					const e = led?.byId && Object.hasOwn(led.byId, fp) ? led.byId[fp] : undefined;
 					const first = typeof e?.first_seen === "string" ? Date.parse(e.first_seen) : NaN;
 					return !!e && Number(e.triaged) > 0 && Number.isFinite(first) && first <= t;
 				};
 				for (const i of items) {
 					const t = typeof i?.at === "string" ? Date.parse(i.at) : NaN;
-					if (i && Number.isFinite(t) && t >= since && t <= now && i.level === "alert" && i.duty !== "triage" && !triaged(i.fp, t)) cands.push({ key: feedKey(i), t, ...(typeof i.fp === "string" ? { fp: i.fp } : {}) });
+					if (i && Number.isFinite(t) && t >= since && t <= now && i.level === "alert" && i.duty !== "triage" && !triaged(i.fp, t, i.repeat === true)) cands.push({ key: feedKey(i), t, ...(typeof i.fp === "string" ? { fp: i.fp } : {}) });
 				}
 			} catch { /* no feed: the metrics below may still give candidates */ }
 			try {

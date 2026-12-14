@@ -345,9 +345,9 @@ reads the item in its own conversation (`explain-<10 hex>`) and answers with a v
   wait (429 past that). Pre-explaining runs in the `background` class, behind every click; a running pre job moves to `explain` while
   an owner click waits behind it. Late at 15 minutes, given up at 45.
 - **Pre-explaining.** Once a minute: new unusual stretches and fast rises on the judged temperature series, and alert items no triage
-  covered (the ledger shows the fingerprint triaged at or before the item, or a triage report names it), repeats included, from the
-  last 12 hours; at most 30 a local day, never 00:30-03:00 local, at most one pre run per fingerprint per local day (counted from the
-  store, so a restart does not reset it). A kept answer is re-run unasked only when a memory entry it cited was superseded or its alert
+  covered (a repeat, which triage skips, or an item whose fingerprint has no triaged ledger entry; never one a triage report names),
+  from the last 12 hours; at most 30 a local day, never 00:30-03:00 local, at most one pre run per fingerprint per local day (counted
+  from the store, so a restart does not reset it). A kept answer is re-run unasked only when a memory entry it cited was superseded or its alert
   was marked fixed; a stretch that grew only offers the owner "explain again".
 - **Unusual stretches are judged per local day.** The broker's detector (`anomaly.ts dayRuns`) judges each local day (00:00-24:00)
   against the 30 days before it, and the metrics route (`unusual=1`) and the digest's capacity view serve the runs of the days a window
