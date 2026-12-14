@@ -69,7 +69,7 @@
 // readers at the case's time (replay.ts caseAt; a case with no time gets none): LOG.md (--log, default this repository's
 // projects/xcpng-migration/LOG.md), metrics.db opened read-only (--metrics, default ~/.local/share/vmh000-xcpng/metrics.db) and
 // the --memory copy when given. A missing file switches its reader off with one line. Each result line carries `class` and
-// `sources` (calls per source: tape, world, asof, asof-rollup, stub, none); the summary sums them and counts the classes.
+// `sources` (calls per source: tape, world, asof, asof-rollup, stub, code, none); the summary sums them and counts the classes.
 // Explain cases (kind "explain") run with the explain engine's turn limit (explain-wire.ts EXPLAIN_MAX_TURNS).
 //
 // Limits: replay offers the read tools of createSkills plus sandbox_list (a plain-data definition, replay.ts), and for

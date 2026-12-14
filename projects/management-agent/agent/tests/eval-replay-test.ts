@@ -718,7 +718,8 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 		r.code === 0 && lw.class === "world" && lw.sources?.world === 1 && lw.sources?.none === 1 && lw.calls === 2 && lw.unmatched === 1 && /guest-w/.test(vmText), JSON.stringify({ code: r.code, lw, err: r.err.slice(0, 400) }));
 	check("RSI R0 end to end: a case whose snapshot file is missing is class tape (both its calls none)", lt.class === "tape" && lt.sources?.none === 2 && lt.unmatched === 2, JSON.stringify(lt));
 	const sum = JSON.parse(fs.readFileSync(path.join(wout, `${KEY}__${pv}.summary.json`), "utf8"));
-	check("RSI R0 end to end: the summary counts the classes and sums the sources", sum.worldCases === 1 && sum.tapeCases === 1 && sum.sources?.world === 1 && sum.sources?.none === 3 && sum.sources?.tape === 0, JSON.stringify(sum));
+	check("RSI R0 end to end: the summary counts the classes and sums the sources", sum.worldCases === 1 && sum.tapeCases === 1 && sum.sources?.world === 1 && sum.sources?.none === 3 && sum.sources?.tape === 0
+		&& sum.sources?.code === 0 && sum.sources?.stub === 0 && JSON.stringify(Object.keys(sum.sources)) === JSON.stringify(["tape", "world", "asof", "asof-rollup", "stub", "code", "none"]), JSON.stringify(sum));
 	check("RSI R0: the runner says once that the LOG.md and metrics readers are off", /no LOG\.md at /.test(r.err) && /no metrics store at /.test(r.err));
 	mode.m = "ok";
 }

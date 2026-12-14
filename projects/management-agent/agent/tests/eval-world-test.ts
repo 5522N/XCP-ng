@@ -197,11 +197,31 @@ const triageCase = (calls: Case["calls"] = [], extra: Partial<Case> = {}): Case 
 	const rx = replayTools(ex, [...DEFS, { name: "memory_draft", description: "d", parameters: {} }], { world });
 	check("explain replay does not offer memory_draft (even when the definitions list it)", !rx.tools.some((t: any) => t.name === "memory_draft"));
 	const gd = await run(rx.tools.find((t: any) => t.name === "guest_diag"), { name: "web-01" });
-	check("explain replay refuses guest_diag with the live text (skills.ts's own constant), labelled stub",
-		textOf(gd) === explainRefusalText(GUEST_DIAG_EXPLAIN_REFUSAL) && textOf(gd).startsWith("Refused: an explanation does not run commands inside a guest") && (gd as any).isError === true && rx.records[0]?.source === "stub", J(gd));
+	check("explain replay refuses guest_diag with the live text (skills.ts's own constant), labelled code (not stub)",
+		textOf(gd) === explainRefusalText(GUEST_DIAG_EXPLAIN_REFUSAL) && textOf(gd).startsWith("Refused: an explanation does not run commands inside a guest") && (gd as any).isError === true && rx.records[0]?.source === "code", J(gd));
 	const vl = textOf(await run(rx.tools.find((t: any) => t.name === "vm_list"), {}));
 	check("explain replay acts as owner explain: triage's view of the VM list, from the world", vl.includes('"conversation_owner": "explain"') && vl.includes("sbx-pi-01") && !vl.includes("10.99.1.5"), vl.slice(0, 200));
 	check("the explain prefix in extract.ts equals the explain engine's own", EXPLAIN_CONV_PREFIX === EXPLAIN_PREFIX);
+}
+
+// ---- fix round 1: "code" (a tool's own answer, no broker read) is apart from "stub" (only triage's memory_draft) ----------
+{
+	const world = loadWorld(path.join(worldDir, "4242.json.gz"));
+	const r = replayTools(triageCase(), DEFS, { world });
+	const t = (n: string) => r.tools.find((x: any) => x.name === n) as any;
+	const ms: any = await run(t("memory_search"), {});
+	const av: any = await run(t("vm_availability"), { days: 14 });
+	const mq: any = await run(t("metrics_query"), { series: "HW Inlet" });
+	const md: any = await run(t("memory_draft"), { match: { duty: "hardware" }, title: "t", cause: "c", fix: "f" });
+	const vl: any = await run(t("vm_list"), {});
+	const hh: any = await run(t("host_health"), {});
+	check("fix 1: memory_search with no filter, vm_availability days 14 and metrics_query's bad series are labelled code",
+		/give at least one/.test(ms.thrown ?? "") && /days must be 7 or 30/.test(av.thrown ?? "") && /series must be/.test(mq.thrown ?? "")
+		&& J(r.records.slice(0, 3).map((x) => x.source)) === J(["code", "code", "code"]), J([ms, av, mq, r.records]));
+	check("fix 1: the triage memory_draft stand-in alone is stub; world and none keep their labels",
+		textOf(md) === DRAFT_STUB && J(r.records.slice(3).map((x) => x.source)) === J(["stub", "world", "none"]) && textOf(vl).includes("web-01") && textOf(hh) === NO_RECORDING, J(r.records));
+	const st = r.stats();
+	check("fix 1: stats count code and stub apart, both answered (unmatched = none only)", st.sources.code === 3 && st.sources.stub === 1 && st.sources.world === 1 && st.sources.none === 1 && st.unmatched === 1 && st.calls === 6, J(st));
 }
 
 // ---- case time: never now ----------------------------------------------------------------------------------------------
@@ -291,7 +311,7 @@ const triageCase = (calls: Case["calls"] = [], extra: Partial<Case> = {}): Case 
 	check("as-of metrics: prefix expansion and VM labels are the broker route's (labels from the world's VM list)",
 		b3.series[0]?.name === `vm.${UUID_A}.cpu` && raw3?.body?.labels?.[`vm.${UUID_A}`] === "web-01", J([b3.series[0]?.name, raw3?.body?.labels]));
 	const bad: any = await run(mq2, { series: "Bad Name" });
-	check("as-of metrics: an argument the tool refuses is the tool's own error, answered without data (stub)", typeof bad.thrown === "string" && /series must be/.test(bad.thrown) && r2.records[2]?.source === "stub", J([bad, r2.records]));
+	check("as-of metrics: metrics_query's series check is the tool's own error, answered without data (code)", typeof bad.thrown === "string" && /series must be/.test(bad.thrown) && r2.records[2]?.source === "code", J([bad, r2.records]));
 	recent.close();
 	check("as-of metrics: a missing store answers nothing (NO_RECORDING)", await (async () => {
 		const r3 = replayTools(old, DEFS, { asof: asOfReaders({ logFile: null, metricsFile: path.join(scratch, "none.db"), memory: null, at: oldAt }) });

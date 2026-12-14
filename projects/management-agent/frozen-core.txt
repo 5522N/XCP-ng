@@ -11,6 +11,8 @@
 
 projects/management-agent/broker/**  # the broker holds the credentials, plans, guard and autopilot
 projects/management-agent/agent/eval/{score,gate,run,replay,world-replay,stats,intake,packet}.ts  # the yardstick: the scorer, the gate and the runner must not be graded by what they grade
+projects/management-agent/agent/eval/asof.ts  # the as-of readers decide what the replayed model is served (LOG.md, metrics, memory at the case time)
+projects/management-agent/agent/eval/memory-asof.ts  # decides which memory entries a replayed case is served, like world-replay.ts
 projects/management-agent/agent/eval/run.sh  # the harness entry point
 projects/management-agent/agent/eval/seed/labels/**  # the owner's reviewed labels are the ground truth
 projects/management-agent/agent/src/writes.ts  # the change tools: what the agent may ask the host to do

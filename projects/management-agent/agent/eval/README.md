@@ -66,9 +66,9 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   through the REAL read tools (`createSkills` and sandbox_list built with a getter that serves the snapshot,
   `eval/world-replay.ts`), so the text is what the live tool would have made of the same body, the owner's view included.
   The tape always comes first. Each call is labelled `tape`, `world`, `asof`, `asof-rollup` (a metrics answer more than
-  48 h before the store's newest raw sample: rollups only), `stub` (answered by code with no data: triage's memory_draft
-  stand-in, which answers "draft recorded (replay)", and a tool's own refusal) or `none` (the only one counted as
-  unmatched). A case whose snapshot loads is class `world`, any other `tape`; each line carries `class` and `sources`, the
+  48 h before the store's newest raw sample: rollups only), `stub` (only triage's memory_draft stand-in, which answers
+  "draft recorded (replay)"), `code` (a real tool's own answer with no broker read: the explain refusal of guest_diag, an
+  argument the tool refuses) or `none` (the only one counted as unmatched; `stub` and `code` count as answered). A case whose snapshot loads is class `world`, any other `tape`; each line carries `class` and `sources`, the
   summary `worldCases`, `tapeCases` and the summed `sources`. A case's time is its snapshot's capture time, else its
   newest alert; a case with neither gets no as-of answers (never "now"). A missing LOG.md or metrics store switches
   that reader off, said once.

@@ -25,9 +25,10 @@
 //   3. asof        the as-of readers (asof.ts: LOG.md, metrics.db, the memory copy), through the same real tool; a metrics
 //                  answer from rollups only is "asof-rollup";
 //   4. none        the fixed NO_RECORDING text (the only source that counts as unmatched).
-// "stub" marks an answer made by code with no recorded data at all: the triage stand-in memory_draft (Ruling O: it stores
-// nothing, answers DRAFT_STUB and counts as answered), and a real tool's own answer that needs no broker read (the explain
-// refusal of guest_diag with its live text; an argument the tool itself refuses). A real tool that throws (a recorded broker
+// "stub" marks ONLY the triage stand-in memory_draft (Ruling O: it stores nothing, answers DRAFT_STUB and counts as
+// answered). "code" marks a real tool's own answer made with no broker read at all (fix round 1): the explain refusal of
+// guest_diag with its live text, and an argument the tool itself refuses (memory_search with no filter, vm_availability's
+// days check, metrics_query's series check). Both count as answered. A real tool that throws (a recorded broker
 // error, the broker's not-found text, an owner refusal) throws on here, so the harness turns it into an error result exactly
 // as it does live. The explain kind is not offered memory_draft (Ruling O: an explanation never drafts).
 import { createHash } from "node:crypto";
@@ -207,8 +208,8 @@ export function coerceRecorded(call: RecordedCall, toolDefs: ToolDef[]): unknown
 }
 
 /** Where a replayed call's answer came from (see the header). Only "none" is unmatched. */
-export type CallSource = "tape" | "world" | "asof" | "asof-rollup" | "stub" | "none";
-export const CALL_SOURCES: readonly CallSource[] = ["tape", "world", "asof", "asof-rollup", "stub", "none"];
+export type CallSource = "tape" | "world" | "asof" | "asof-rollup" | "stub" | "code" | "none";
+export const CALL_SOURCES: readonly CallSource[] = ["tape", "world", "asof", "asof-rollup", "stub", "code", "none"];
 /** One call a replay answered, in call order: the tool, the arguments as the harness handed them, and the source. */
 export type CallRecord = { name: string; args: unknown; source: CallSource };
 
@@ -343,14 +344,14 @@ export function replayTools(c: Case, toolDefs: ToolDef[], opts: { world?: WorldS
 		try {
 			const out = await tool.execute(args, { ...(api ?? {}), conversationId: "replay" });
 			if (notServed) { record("none"); seen.push(NO_RECORDING); return NONE_RESULT; }
-			record(source ?? "stub");
+			record(source ?? "code");
 			seen.push((out?.output ?? []).map((p: any) => (p?.type === "text" ? String(p.text ?? "") : "")).join(""));
 			return out;
 		} catch (e: any) {
 			if (notServed) { record("none"); seen.push(NO_RECORDING); return NONE_RESULT; }
 			// An answered error (a recorded broker error, the broker's not-found text, an owner refusal): thrown on, so the harness
 			// makes the same error result it makes live.
-			record(source ?? "stub");
+			record(source ?? "code");
 			seen.push(String(e?.message ?? e));
 			throw e;
 		}
