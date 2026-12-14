@@ -11,7 +11,8 @@
 //
 // Concurrency (Global Constraints): ONE explanation runs at a time; at most 5 owner clicks wait (the 6th is 429 "busy, 5
 // waiting"); a duplicate request for a queued or running key joins it; pre-explaining (by "pre", Task 5) waits behind every
-// owner click and runs in the scheduler's background class (classOf), a click in the explain class. Late at 15 minutes, given
+// owner click and runs in the scheduler's background class (classOf; the explain class while an owner click waits behind it,
+// I8), a click in the explain class. Late at 15 minutes, given
 // up (aborted, failed) at 45, driven by tick() and the injected clock. A restart fails whatever was queued or working.
 //
 // Task 5 adds: preExplainTick (explain unasked: new unusual stretches, fast rises and untriaged alerts, background class, at
@@ -85,8 +86,9 @@ export type ExplainDeps = {
 	/** GET /v1/<path> on the broker (agent token, a short time limit). Throws on a non-2xx answer. */ brokerGet(path: string): Promise<unknown>;
 	/** POST /v1/<path> on the broker: only the lesson button uses it. */ brokerPost?(path: string, body: unknown): Promise<unknown>;
 	/** Send `text` to the conversation `conv` (made when missing, registered with the classifier before its first call) and
-	 *  return its outcome; `cls` is the class its model calls should take (main.ts answers it through classOf). */
-	submit(conv: string, text: string, cls: "explain" | "background"): Promise<Submitted>;
+	 *  return its outcome. The class its model calls take is NOT fixed here: the scheduler asks classOf() at each call (I8),
+	 *  so a running pre job can move to the explain class while an owner click waits. */
+	submit(conv: string, text: string): Promise<Submitted>;
 	/** Best effort: stop whatever a conversation is running (a run cut off by a restart). Optional. */ abortConversation?(conv: string): Promise<void>;
 	/** The triage CONTEXT block for these alerts (triage-context.ts triageContext; never throws: "unavailable" sections). */ triageContext(alerts: ContextAlert[]): Promise<string>;
 	/** The store file (/data/explanations.json in the agent's volume). */ store: string;
@@ -496,7 +498,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 			const built = await buildPrompt(job.resolved);
 			given = built.given;
 			if (job.gaveUp) return;
-			const sub = await deps.submit(job.conv, built.prompt, job.by === "owner" ? "explain" : "background");
+			const sub = await deps.submit(job.conv, built.prompt);
 			job.abort = () => sub.abort();
 			outcome = await sub.done;
 		} catch (e: any) {
@@ -626,7 +628,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 				save();
 			};
 			try {
-				const sub = await deps.submit(r.conv, q, "explain");
+				const sub = await deps.submit(r.conv, q);
 				sub.done.then((o) => settle(o.ok ? String(o.text ?? "") : `(no answer: ${oneLine(o.reason, 160)})`), (e) => settle(`(no answer: ${oneLine(e?.message ?? e, 160)})`));
 			} catch (e: any) { settle(`(no answer: ${oneLine(e?.message ?? e, 160)})`); }
 			return statusOf(key)!;
@@ -808,10 +810,12 @@ export function createExplainEngine(deps: ExplainDeps) {
 			if (queued.length) log(`explain: pre-explaining ${queued.length} item(s) (${preDay.n} of ${PRE_PER_DAY} today)`);
 			return queued;
 		},
-		/** The scheduler's class for a conversation the engine is running in: background while it pre-explains there, else undefined
-		 *  (the name's own class, explain). */
+		/** The scheduler's class for a conversation the engine is running in, read at each model call: background while it
+		 *  pre-explains there and no owner click waits; "explain" while one does (I8: the click waits for this run, so the run must
+		 *  not queue FIFO behind the log sweep in the background class); else undefined (the name's own class, explain). */
 		classOf(conv: string): CallClass | undefined {
-			return running && running.conv === conv && running.by === "pre" ? "background" : undefined;
+			if (!running || running.conv !== conv || running.by !== "pre") return undefined;
+			return queue.some((j) => j.by === "owner") ? "explain" : "background";
 		},
 	};
 	return api;

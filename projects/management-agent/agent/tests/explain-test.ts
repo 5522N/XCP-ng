@@ -252,10 +252,11 @@ function world(o: { hourly?: Record<string, { at: number; value: number }[]>; fe
 		brokerPost: async (path: string, body: any) => { posts.push({ path, body }); if (o.postError) throw o.postError; return { id: "d7" }; },
 		...(o.memoryCurrent === "none" ? {} : { memoryCurrent: async () => o.memoryCurrent }),
 		abortConversation: async (c: string) => { aborts.push(c); },
-		submit: async (conv: string, text: string, cls: "explain" | "background") => {
+		// I8: the engine no longer passes a class; the call records the class the scheduler would read (classOf) at submission.
+		submit: async (conv: string, text: string) => {
 			let resolve!: (o: any) => void;
 			const done = new Promise<any>((r) => { resolve = r; });
-			const c: Call = { conv, text, cls, resolve, aborted: false };
+			const c: Call = { conv, text, cls: engine.classOf(conv) ?? "explain", resolve, aborted: false };
 			calls.push(c);
 			return { done, abort: async () => { c.aborted = true; } };
 		},
@@ -622,6 +623,19 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	check("pre: an answer the owner clicked is not marked pre", w.engine.get(X.feedKey(alertAt(4))).explanation?.pre !== true);
 	check("pre: list rows say pre", w.engine.list().find((r) => r.key === X.feedKey(alertAt(0)))?.pre === true);
 	check("pre: an item already explained is not pre-explained again", J(await w.engine.preExplainTick(T0 + 31 * MIN)) === J([]) && w.calls.length === 2);
+}
+// I8 (final fix wave): while an owner click waits, the running pre job's model calls take the explain class, so the click is not
+// stuck behind the log sweep in the background class's FIFO; with no click waiting it is background again.
+{
+	const old = alertAt(-13 * 60); // older than the pre tick's 12 hours: only the owner asks for it
+	const w = world({ feed: [old, alertAt(0), alertAt(1), alertAt(2)], ledger: { byId: {} } });
+	await w.engine.preExplainTick(T0 + 30 * MIN); await flush();
+	const preConv = w.calls[0].conv;
+	check("I8: a running pre job is background while no owner click waits", w.engine.classOf(preConv) === "background");
+	await w.engine.request(X.feedKey(old), "owner");
+	check("I8: a running pre job takes the explain class while an owner click waits", w.engine.classOf(preConv) === "explain", String(w.engine.classOf(preConv)));
+	w.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
+	check("I8: the owner's click runs next in the explain class (by its name)", w.calls[1]?.conv === X.convName(X.feedKey(old)) && w.engine.classOf(w.calls[1].conv) === undefined);
 }
 // pre: a click queued behind 3 pre runs is next (the running one is not pre-empted)
 {
