@@ -688,6 +688,12 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 	const wp = world({ feed: [alertAt(0, { fp: "abcdef0123456789" })], seed: { [kf]: a({ at: new Date(T0 - 30 * MIN).toISOString() }) }, memoryCurrent: new Set(), ledger: { byId: {} } });
 	const again = await wp.engine.preExplainTick(T0 + 30 * MIN);
 	check("pre: a stale kept answer is explained again, unasked", J(again) === J([kf]), J(again));
+	// I3: growth only offers the owner "explain again": the pre tick never re-runs a stretch because it grew.
+	const kg = `unusual:hw.inlet:up:${T0 - 6 * H}`;
+	const seedG = { [kg]: { ...ex(4), key: kg, kind: "unusual", snapshot: { series: "hw.inlet", direction: "up", since: T0 - 6 * H, until: T0 - 4 * H }, at: new Date(T0 - 4 * H).toISOString(), verdict: "watch", cause: "probably x", asks: [] } };
+	const wgp = world({ feed: [], seed: seedG, runs: [{ series: "hw.inlet", label: "Inlet", direction: "up", since: T0 - 6 * H, until: T0 + 20 * MIN, z: 4, hours: 6 }] });
+	const grown = await wgp.engine.preExplainTick(T0 + 30 * MIN);
+	check("I3: a stretch that grew is shown stale to the owner but NOT re-run by the pre tick", J(grown) === J([]) && /grown/.test(String(wgp.engine.get(kg).explanation?.stale)) && wgp.calls.length === 0, J({ grown, stale: wgp.engine.get(kg).explanation?.stale }));
 }
 // follow-ups: give-up rule like runs (15 min late, 45 min closed), a late answer ignored
 {

@@ -267,16 +267,17 @@ export function createExplainEngine(deps: ExplainDeps) {
 	}
 	/** I3: whether the PRE tick re-runs a kept answer: for a superseded memory entry or a fixed alert only, never for growth (a
 	 *  grown stretch only offers the owner "explain again"). */
-	function preStale(r: Record_): boolean { return !!staleOf(r); }
+	function preStale(r: Record_): boolean { return !!staleOf(r, false); }
 	/** Why a KEPT answer may be out of date, or undefined. A cited memory entry that is no longer current counts as superseded
-	 *  or retracted; an alert counts as fixed only when the ledger's `fixed` was set AFTER the answer. */
-	function staleOf(r: Record_): string | undefined {
+	 *  or retracted; an alert counts as fixed only when the ledger's `fixed` was set AFTER the answer. `growth` false leaves
+	 *  a grown stretch out (the pre tick's view). */
+	function staleOf(r: Record_, growth = true): string | undefined {
 		if (!hasAnswer(r) || r.status) return undefined;
 		const fp = typeof r.snapshot?.fp === "string" ? r.snapshot.fp : undefined;
 		const fixedAt = fp ? facts.fixedAt.get(fp) : undefined;
 		const gone = new Set(facts.memoryCurrent ? (r.memory_cited ?? []).filter((id) => !facts.memoryCurrent!.has(id)) : []);
 		const sn = r.snapshot ?? {};
-		const grown = r.kind === "unusual" ? facts.until.get(stretchId(sn.series, sn.direction, sn.since)) : undefined;
+		const grown = growth && r.kind === "unusual" ? facts.until.get(stretchId(sn.series, sn.direction, sn.since)) : undefined;
 		return staleReason(r, { supersededMemory: gone, fixedFps: fixedAt !== undefined && fixedAt > Date.parse(r.at) && fp ? new Set([fp]) : new Set(), ...(grown !== undefined ? { grownUntil: grown } : {}) }) ?? undefined;
 	}
 	/** The record as the caller sees it: the stale reason and each waiting follow-up's `late` (15 minutes) added on read. */
@@ -724,10 +725,13 @@ export function createExplainEngine(deps: ExplainDeps) {
 			pump();
 		},
 		/** Explain unasked (spec section 4), once a minute from main.ts: new unusual stretches and fast rises on the judged
-		 *  temperature series, and alert-level feed items that no triage report covered (no `conv`, duty not triage, not a `repeat`: a recurring alert gets a new key each time and would burn the day), from the
-		 *  last 12 hours. Limits: never 00:30 up to 03:00 local (`now`'s local clock), at most 30 queued per local day (the count
-		 *  restarts at local midnight, and from the store after a restart), items already explained are skipped unless their
-		 *  answer is stale, and when more are due than the day has room for the NEWEST are taken, oldest of those first. Runs in
+		 *  temperature series, and alert-level feed items (duty not triage) that no triage covered (I2: the ledger shows the
+		 *  fingerprint triaged at or before the item, or a triage report names it), repeats included but at most ONE pre run per
+		 *  fingerprint per local day (a recurring alert gets a new key each time and would burn the day), from the last 12 hours.
+		 *  Limits: never 00:30 up to 03:00 local (`now`'s local clock), at most 30 queued per local day (the count restarts at
+		 *  local midnight, and from the store after a restart), items already explained are skipped unless their answer is stale
+		 *  for a memory or fixed reason (I3: growth never re-runs a stretch unasked), and when more are due than the day has room
+		 *  for the NEWEST are taken, oldest of those first. Runs in
 		 *  the scheduler's background class, behind every owner click. Returns the keys queued. */
 		async preExplainTick(now: number = deps.now()): Promise<string[]> {
 			if (broken) return [];
