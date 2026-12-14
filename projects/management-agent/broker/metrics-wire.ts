@@ -22,7 +22,7 @@ import type { Marker, Metrics, Sample } from "./metrics.ts";
 import type { VmSeen } from "./availability-wire.ts";
 import { metricsFromStats, type Metrics as VmMetrics } from "./sbxmon.ts";
 import { buildCapacity, storageRunway, thermalMargin, vmSlots, type Capacity, type Series, type ThermalMargin, type VmSlots } from "./capacity.ts";
-import { BASELINE_DAYS, LOOKBACK_HOURS, runs, unusual, type Unusual, type UnusualRun } from "./anomaly.ts";
+import { dayReadFrom, dayRuns, judgedDays, topOfRuns, type Unusual, type UnusualRun } from "./anomaly.ts";
 import { parseWindow, WindowError } from "./history-window.ts";
 import { isRestoreCopy, isSandbox } from "./vmtags.ts";
 
@@ -357,24 +357,29 @@ export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | nu
 	}
 	const body = { series: res.series, markers: res.markers as Marker[], labels, ...(uniq.length > MAX_SERIES ? { truncated: true } : {}) };
 	if (q.get("unusual") !== "1") return body;
-	// Explain this (roadmap 3.6): every unusual run of the JUDGED series among those asked for, for the console's bands. The
-	// judged window is the request's from..to (complete hours only, at most the last 31 days of them: a stretch's key needs
-	// the fixed 30 days, Ruling J), the baseline the 30 days before the lookback, read from the hourly tier in chunks (the
-	// store's 1,000-point cap bounds one read, not the detector's input). The window actually judged is served as from/to/hours,
-	// so a clipped request shows. An unreadable hourly read leaves scored empty ("not enough history"), never a failure of the
-	// history itself.
+	// Explain this (roadmap 3.6): every unusual run of the JUDGED series among those asked for, for the console's bands. Final
+	// fix wave C1: judged per LOCAL DAY (anomaly.ts dayRuns): the local days the request's from..to overlaps (at most the newest
+	// 31), each against the 30 days before its own look-back, each up to the last complete hour; the runs overlapping from..to
+	// are served. So a 6 h, a 48 h and a 30-day view (and the agent naming a stretch) see the same run with the same since. The
+	// days actually judged are served as from/to/hours. The hourly tier is read in chunks (the store's 1,000-point cap bounds one
+	// read, not the detector's input). An unreadable hourly read leaves scored empty ("not enough history"), never a failure of
+	// the history itself.
 	const judged = series.filter((n) => JUDGED_SERIES.includes(n));
 	let ur: { runs: UnusualRun[]; scored: string[] } = { runs: [], scored: [] };
-	const hEnd = Math.floor(to / HOUR_MS), hStart = Math.max(Math.ceil(from / HOUR_MS), hEnd - ROUTE_UNUSUAL_MAX_HOURS);
-	if (judged.length && hEnd > hStart) {
-		const hourly = readHourlyChunked(m, judged, hStart - LOOKBACK_HOURS - BASELINE_DAYS * 24, hEnd);
+	const days = judgedDays(from, to, t);
+	const hStart = days.length ? Math.ceil(days[0][0] / HOUR_MS) : 0, hEnd = days.length ? Math.floor(days[days.length - 1][1] / HOUR_MS) : 0;
+	// The hours judged: the complete hours of the judged days (the same count dayRuns gives).
+	let judgedHours = 0;
+	for (const [a, b] of days) judgedHours += Math.max(0, Math.floor(b / HOUR_MS) - Math.ceil(a / HOUR_MS));
+	if (judged.length && days.length) {
+		const hourly = readHourlyChunked(m, judged, Math.floor(dayReadFrom(days) / HOUR_MS), hEnd);
 		if (!hourly.failed) {
 			const labelOf = new Map(HW_TEMPS.map((x) => [x.name, x.label]));
-			const r = runs({ series: judged.map((n) => ({ name: n, label: labelOf.get(n) ?? n, points: hourly.points.get(n) ?? [] })), from: hStart * HOUR_MS, to: hEnd * HOUR_MS });
+			const r = dayRuns({ series: judged.map((n) => ({ name: n, label: labelOf.get(n) ?? n, points: hourly.points.get(n) ?? [] })), from, to, now: t });
 			ur = { runs: r.runs, scored: r.scored };
 		}
 	}
-	return { ...body, unusual: { runs: ur.runs, scored: ur.scored, judged, hours: Math.max(0, hEnd - hStart), from: hStart * HOUR_MS, to: hEnd * HOUR_MS } };
+	return { ...body, unusual: { runs: ur.runs, scored: ur.scored, judged, hours: judgedHours, from: hStart * HOUR_MS, to: hEnd * HOUR_MS } };
 }
 
 
@@ -481,11 +486,14 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 	const srHist = read((srList ?? []).map((s) => `sr.${String(s.uuid).toLowerCase()}.used`), to - 7 * DAY_MS, to);
 
 	// Task 6a: "what is unusual" and the thermal margin read the HOURLY tier: the judged hours are the complete hours of the
-	// window (the open hour is a partial mean and is left out), at most the last 7 days of them; runs are followed from
-	// LOOKBACK_HOURS before, and the baseline is the 30 days before that. One read per batch of series covers all of it, so
-	// the cost is at most (30 + 1 + 7) x 24 = 912 rows per series (under the store's 1,000-point cap).
+	// window (the open hour is a partial mean and is left out), at most the last 7 days of them. Final fix wave C1: they are
+	// judged per LOCAL DAY (anomaly.ts dayRuns), exactly as the metrics route judges them, so a departure listed here has the
+	// same since as the chart's band and the Explain key; the day holding the window's end is judged up to that end. The read
+	// starts at the first day's look-back and its 30-day baseline: at most (8 + 1 + 30) x 24 = 936 rows per series, read in
+	// chunks.
 	const hEnd = Math.floor(to / HOUR_MS), hStart = Math.max(Math.ceil(from / HOUR_MS), hEnd - UNUSUAL_MAX_HOURS);
-	const hBase = hStart - LOOKBACK_HOURS - BASELINE_DAYS * 24;
+	const uDays = judgedDays(hStart * HOUR_MS, hEnd * HOUR_MS, hEnd * HOUR_MS);
+	const hBase = uDays.length ? Math.min(Math.floor(dayReadFrom(uDays) / HOUR_MS), hStart - 28 * 24) : hStart - 28 * 24;
 	// Every non-sandbox VM in XO's list (any power state: a halted VM simply has no recent hours), labelled by the broker's
 	// VM name (owner-set in XO, never guest text), cut and cleaned of control characters; with no list, hardware only.
 	const named = vmsR.status === "fulfilled" && Array.isArray(vmsR.value)
@@ -497,7 +505,7 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 		...HW_TEMPS,
 		...named.flatMap((v) => VM_KINDS.map(([k, word]) => ({ name: `vm.${v.uuid}.${k}`, label: `${v.name} ${word}` }))),
 	];
-	const hourly = hEnd > hStart ? readHourly(m, scanList.map((x) => x.name), hBase, hEnd) : null;
+	const hourly = hEnd > hStart ? readHourlyChunked(m, scanList.map((x) => x.name), hBase, hEnd) : null;
 	if (failed || (hourly && hourly.failed)) return { error: UNAVAILABLE };
 
 	const S = (mp: Map<string, Series>, k: string): Series => mp.get(k) ?? [];
@@ -517,7 +525,8 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 	// Running sandboxes' vCPUs: committed on the host though left out of vm_vcpus (review Minor 3; vmSlots).
 	const sandboxVcpus = vmsR.status === "fulfilled" && Array.isArray(vmsR.value)
 		? vmsR.value.filter((v) => v && v.power_state === "Running" && Array.isArray(v.tags) && v.tags.includes("sandbox")).reduce((a, v) => a + (Number(v.vcpus) > 0 ? Number(v.vcpus) : 0), 0) : 0;
-	const scan = unusual({ series: scanList.map((x) => ({ ...x, points: hp.get(x.name) ?? [] })), from: hStart * HOUR_MS, to: hEnd * HOUR_MS });
+	const judgedRuns = dayRuns({ series: scanList.map((x) => ({ ...x, points: hp.get(x.name) ?? [] })), from: hStart * HOUR_MS, to: hEnd * HOUR_MS, now: hEnd * HOUR_MS });
+	const scan = { list: topOfRuns(judgedRuns.runs), scored: judgedRuns.scored.length, hours: Math.max(0, hEnd - hStart) };
 	// Thermal margin from the same hourly means: the judged hours against the 4 weeks before them.
 	const vals = (name: string, a: number, b: number) => (hp.get(name) ?? []).filter((p) => p.at >= a * HOUR_MS && p.at < b * HOUR_MS).map((p) => p.value);
 	let limits: Record<string, number> | null = null;
@@ -534,7 +543,7 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 			? "no complete hour in the window to judge"
 			: scan.scored === 0
 			? "not enough history: no series has a week of same-hour readings in the 30 days before the window"
-			: `${scan.scored} series judged hour by hour against their own median at the same hour of day over the 30 days before (hourly means; robust z = deviation / (1.4826 x MAD), listed at |z| >= 3 for 2 hours or more)`,
+			: `${scan.scored} series judged hour by hour against their own median at the same hour of day over the 30 days before each local day (hourly means; robust z = deviation / (1.4826 x MAD), listed at |z| >= 3 for 2 hours or more)`,
 		runway: "storage dates from the 7-day forecast; VM slots from the median running non-sandbox VM, RAM headroom and at most 4 vCPUs per thread (running sandboxes' vCPUs counted as committed); thermal margin = critical limit (iLO) minus the hourly 95th percentile, against the 4 weeks before",
 		cpu_p95: "host CPU = sum over running non-sandbox VMs of vm.<uuid>.cpu (percent of the VM's vCPUs) x vCPUs / host threads; 95th percentile over the window (no host CPU series exists)",
 		tier: steps.size ? `history read from the ${[...steps].sort().join(", ")} tier (raw within 48 h, else 5-minute or hourly means)` : "no history in the window",
@@ -549,8 +558,7 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 }
 const MAX_POINTS_PER_SERIES = 1000;
 const HOUR_MS = 3600e3;
-/** The judged hours of "what is unusual": at most the last 7 days of the window (a weekly digest's whole week); with the
- *  lookback day and the 30-day baseline that is 912 hourly rows per series, under the store's 1,000-point cap. */
+/** The judged hours of "what is unusual": at most the last 7 days of the window (a weekly digest's whole week). */
 const UNUSUAL_MAX_HOURS = 7 * 24;
 /** Every hardware temperature series (labels fixed here; hw.ctrl is the controller as ssacli reads it, hw.ctrl.slot its PCI
  *  slot's iLO sensor). Fans and watts are not temperatures and are not judged. */
@@ -563,8 +571,6 @@ export const JUDGED_SERIES: string[] = HW_TEMPS.map((x) => x.name);
 /** The per-VM series judged, and the word after the VM's name in the label. */
 const VM_KINDS: [string, string][] = [["cpu", "CPU"], ["mem_used_mib", "memory"], ["disk_read_bps", "disk read"], ["disk_write_bps", "disk write"], ["net_rx_bps", "network in"], ["net_tx_bps", "network out"]];
 
-/** The longest judged window of /v1/metrics?unusual=1: 31 days (a 30-day stretch key plus a spare day); a longer request is clipped. */
-const ROUTE_UNUSUAL_MAX_HOURS = 31 * 24;
 /** readHourly over a span longer than one read allows: chunks of at most 500 hours, merged in time order. Chunks are cut from the
  *  END backwards, so the short one is the OLDEST: Metrics.query answers from its RAW tier whenever a read's `from` is within 48 h of
  *  now, and readHourly drops such an answer (step "raw"), so no chunk may start that close to now. The newest chunk starts 500 h

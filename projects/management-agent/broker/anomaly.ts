@@ -156,3 +156,87 @@ export function unusual(input: UnusualInput): { list: Unusual[]; scored: number;
 	found.sort((a, b) => Math.abs(b.z) - Math.abs(a.z) || b.since - a.since);
 	return { list: found.slice(0, TOP), scored: g.groups.filter((x) => x.scored).length, hours: g.hours };
 }
+
+// ---- per-local-day judging (Explain this, final fix wave C1; overturns the spec's Ruling J) ---------------------------------
+// The earlier route re-ran runs() over whatever window it was asked for, and the agent asked for a fixed 30 days to name a
+// stretch. Because runs() anchors its baseline to the START of the judged window, a 30-day scan judged today against readings
+// 31-61 days old: a different detector from the 6 h and 48 h views (a spike over 12 days of history was missed; a slow drift
+// listed as unusual for days). Now every caller judges fixed LOCAL DAYS: each day (00:00-24:00 local) is one runs() call, so it
+// is judged against the 30 days before its own look-back (the same maths, constants, floors, minimum baseline and look-back as
+// runs()), and a day is judged the same way whichever view asks for it. Runs from different days are merged by (series,
+// direction, since), keeping the one that reaches latest: the look-back carries a run's true start across ONE day edge, so a
+// run that crosses midnight is one run. Limits: a run longer than the look-back plus a day is cut into overlapping pieces
+// (the later day sees it from its look-back's first hour, flagged since_clamped); each piece is a stable key of its own.
+
+/** The most local days one request judges (a 30-day view plus the day it starts in). */
+export const DAYS_MAX = 31;
+
+/** Local midnight at or before `at` (the broker's TZ), the default day boundary. */
+export function localDayStart(at: number): number {
+	const d = new Date(at);
+	d.setHours(0, 0, 0, 0);
+	return d.getTime();
+}
+
+/**
+ * The local days a window [from, to) overlaps, judged up to the last complete hour before `now`: each as [start, end) with
+ * `end` the day's end or that hour, whichever is first. At most DAYS_MAX (the NEWEST are kept). A day with no complete hour
+ * yet is left out. `dayStartOf` maps a time to its day's start (default local midnight); a day's end is the next day's start
+ * (found from 30 h on, so a 23 h or 25 h day at a clock change is still one day).
+ */
+export function judgedDays(from: number, to: number, now: number, dayStartOf: (at: number) => number = localDayStart): [number, number][] {
+	const cap = Math.floor(now / H) * H;
+	const end = Math.min(to, cap);
+	if (!Number.isFinite(from) || !Number.isFinite(end) || !(end > from)) return [];
+	const days: [number, number][] = [];
+	// A long request (the chart's 400 days) starts its walk a little over DAYS_MAX days before its end: only those are kept.
+	for (let ds = dayStartOf(Math.max(from, end - (DAYS_MAX + 2) * DAY)), guard = 0; ds < end && guard < DAYS_MAX + 4; guard++) {
+		const next = dayStartOf(ds + 30 * H);
+		const de = Math.min(next, cap);
+		if (Math.floor(de / H) > Math.ceil(ds / H)) days.push([ds, de]);
+		ds = next;
+	}
+	return days.slice(-DAYS_MAX);
+}
+
+/**
+ * Every unusual run overlapping [from, to), judged per local day (see above). `hours` counts the complete hours judged, and
+ * `from`/`to` are the first judged day's start and the last judged hour's end (what was judged, not what was asked);
+ * `readFrom` is the earliest hour any day's baseline reads (callers read the hourly tier from there). `scored` names the
+ * series with a usable baseline on at least one judged day. Runs: input order of series, then time order.
+ */
+export function dayRuns(input: UnusualInput & { now: number; dayStartOf?: (at: number) => number }): { runs: UnusualRun[]; scored: string[]; hours: number; from: number; to: number } {
+	const days = judgedDays(input.from, input.to, input.now, input.dayStartOf);
+	if (!days.length) return { runs: [], scored: [], hours: 0, from: input.from, to: input.from };
+	const merged = new Map<string, UnusualRun>();
+	const scored = new Set<string>();
+	let hours = 0;
+	for (const [ds, de] of days) {
+		const r = runs({ series: input.series, from: ds, to: de, hourOf: input.hourOf });
+		hours += r.hours;
+		for (const n of r.scored) scored.add(n);
+		for (const x of r.runs) {
+			const k = `${x.series}|${x.direction}|${x.since}`, old = merged.get(k);
+			if (!old || x.until > old.until) merged.set(k, x);
+		}
+	}
+	const order = new Map((input.series ?? []).map((s, i) => [s.name, i] as const));
+	const list = [...merged.values()].filter((x) => x.until > input.from && x.since < input.to)
+		.sort((a, b) => (order.get(a.series) ?? 0) - (order.get(b.series) ?? 0) || a.since - b.since);
+	return { runs: list, scored: (input.series ?? []).map((s) => s.name).filter((n, i, a) => scored.has(n) && a.indexOf(n) === i), hours, from: Math.ceil(days[0][0] / H) * H, to: Math.floor(days[days.length - 1][1] / H) * H };
+}
+
+/** The earliest time a per-day judgement of these days reads (the first day's look-back and its 30-day baseline). */
+export function dayReadFrom(days: [number, number][]): number {
+	return days.length ? Math.ceil(days[0][0] / H) * H - LOOKBACK_HOURS * H - BASELINE_DAYS * DAY : NaN;
+}
+
+/** unusual()'s choice over runs already found (the digest's top departures, judged per day): each series' strongest run (the
+ *  earliest wins a tie), then the TOP strongest, the later start first on a tie. */
+export function topOfRuns(list: UnusualRun[]): Unusual[] {
+	const best = new Map<string, UnusualRun>();
+	for (const u of list) { const b = best.get(u.series); if (!b || Math.abs(u.z) > Math.abs(b.z) || (Math.abs(u.z) === Math.abs(b.z) && u.since < b.since)) best.set(u.series, u); }
+	const found = [...best.values()].map(({ until: _until, ...u }) => u as Unusual);
+	found.sort((a, b) => Math.abs(b.z) - Math.abs(a.z) || b.since - a.since);
+	return found.slice(0, TOP);
+}

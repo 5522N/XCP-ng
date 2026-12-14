@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCapacity, hostCpuP95, ramHeadroom, storageForecast, storageRunway, tempStats, thermalMargin, vmSlots, wattsSlot, type Series } from "./capacity.ts";
-import { runs, scaleFloor, unusual } from "./anomaly.ts";
+import { judgedDays, localDayStart, runs, scaleFloor, unusual } from "./anomaly.ts";
 import { openMetrics } from "./metrics.ts";
 import { capacityView, CapacityError, createCapacityCache, criticalLimits, metricsView } from "./metrics-wire.ts";
 import { logInWindow, parseWindow, plansInWindow, WindowError } from "./history-window.ts";
@@ -492,7 +492,8 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 			const un = withU?.unusual;
 			check("metrics route unusual=1: the answer carries unusual {runs, scored, judged}; the fan is not judged and has no runs",
 				un && Array.isArray(un.runs) && un.runs.length === 1 && un.runs[0].series === "hw.inlet" && un.runs[0].since === hEnd - 4 * H && un.runs[0].until === hEnd - H
-				&& un.runs[0].hours === 3 && un.runs[0].z === 3.4 && j(un.scored) === j(["hw.inlet"]) && j(un.judged) === j(["hw.inlet"]) && un.hours === (hEnd - hStart) / H && un.to === hEnd && un.from === hStart, j(un));
+				&& un.runs[0].hours === 3 && un.runs[0].z === 3.4 && j(un.scored) === j(["hw.inlet"]) && j(un.judged) === j(["hw.inlet"]) && un.to === hEnd && un.from === localDayStart(hStart)
+				&& un.hours === (hEnd - localDayStart(hStart)) / H, j(un));
 			const { unusual: _drop, ...rest } = withU;
 			check("metrics route: without unusual=1 the body is unchanged byte for byte, and unusual=1 only adds its key",
 				!("unusual" in plain) && j(rest) === j(plain), j(Object.keys(plain)));
@@ -509,19 +510,60 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 				store3.add(rows3); store3.rollup();
 				const mv3 = (qs: string) => metricsView(new URLSearchParams(qs), { metrics: store3, off: false, vmNames: async () => new Map(), now: () => clock });
 				const iso3 = (ms: number) => encodeURIComponent(new Date(ms).toISOString());
+				// Final fix wave C1: the route judges the LOCAL DAYS the request overlaps (the newest 31 at most), each against the 30
+				// days before its own look-back; from/to/hours describe the days judged.
+				const daysH = (a: number, b: number) => judgedDays(a, b, clock).reduce((n, [x, y]) => n + (Math.floor(y / H) - Math.ceil(x / H)), 0);
 				const w30: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 30 * D)}&to=${iso3(T)}&unusual=1`);
-				check("metrics route unusual=1: from = 30 days back returns the run 20 days back (the judged window is not capped at 7 days)",
-					w30.unusual?.runs?.length === 2 && w30.unusual.runs[0].since === dep && w30.unusual.runs[0].until === dep + 3 * H && w30.unusual.from === hEnd - 30 * D && w30.unusual.to === hEnd && w30.unusual.hours === 720, j(w30.unusual));
+				check("metrics route unusual=1: from = 30 days back returns the run 20 days back, judged from the start of its local day",
+					w30.unusual?.runs?.length === 2 && w30.unusual.runs[0].since === dep && w30.unusual.runs[0].until === dep + 3 * H && w30.unusual.from === localDayStart(hEnd - 30 * D) && w30.unusual.to === hEnd
+					&& w30.unusual.hours === daysH(hEnd - 30 * D, T), j(w30.unusual));
 				const w40: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 40 * D)}&to=${iso3(T)}&unusual=1`);
-				check("metrics route unusual=1: from = 40 days back is clipped to the last 31 days, and from/to/hours say so",
-					w40.unusual?.from === hEnd - 31 * D && w40.unusual.to === hEnd && w40.unusual.hours === 744 && w40.unusual.runs.length === 2, j(w40.unusual));
+				const days40 = judgedDays(hEnd - 40 * D, T, clock);
+				check("metrics route unusual=1: from = 40 days back judges only the newest 31 local days, and from/to/hours say so",
+					days40.length === 31 && w40.unusual?.from === days40[0][0] && w40.unusual.to === hEnd && w40.unusual.hours === daysH(hEnd - 40 * D, T) && w40.unusual.runs.length === 2, j(w40.unusual));
 				// Fix round 2: a 12-day window is read in chunks; the chunk nearest now must not fall in the store's raw tier (a start within
 				// 48 h of now), or its hours (here the run in the last 3 hours) are silently lost.
 				const w12: any = await mv3(`series=hw.inlet&from=${iso3(hEnd - 12 * D)}&to=${iso3(T)}&unusual=1`);
 				const last12 = w12.unusual?.runs?.[w12.unusual.runs.length - 1];
 				check("metrics route unusual=1: a 12-day window returns the run in its last hours (no chunk starts within 48 h of now)",
-					w12.unusual?.runs?.length === 1 && last12?.since === hEnd - 3 * H && last12.until === hEnd && w12.unusual.hours === 288, j(w12.unusual));
+					w12.unusual?.runs?.length === 1 && last12?.since === hEnd - 3 * H && last12.until === hEnd && w12.unusual.hours === daysH(hEnd - 12 * D, T), j(w12.unusual));
+				// C1: the same data from a 6 h, a 48 h and a 30-day view gives the same run with the same since and until (each day is
+				// judged the same way whichever view asks for it).
+				const view = async (span: number) => (await mv3(`series=hw.inlet&from=${iso3(T - span)}&to=${iso3(T)}&unusual=1`)).unusual?.runs?.find((r: any) => r.until === hEnd);
+				const [r6, r48, r30] = [await view(6 * H), await view(48 * H), await view(30 * D)];
+				check("metrics route unusual=1 (C1): a 6 h, a 48 h and a 30 d view give the same run with the same since and until",
+					!!r6 && j(r6) === j(r48) && j(r6) === j(r30) && r6.since === hEnd - 3 * H, j({ r6, r48, r30 }));
 			} finally { store3.close(); rmSync(dir3, { recursive: true, force: true }); }
+			// C1: 12 days of history and a 4-hour spike at the end: the 30-day view finds it (the old fixed 30-day scan judged today
+			// against readings 31-61 days old and saw no baseline at all).
+			const dir4 = mkdtempSync(join(tmpdir(), "vmh000-explain-young-"));
+			const store4 = openMetrics(join(dir4, "r.db"), { now: () => clock });
+			try {
+				const start4 = hEnd - 12 * D;
+				const rows4: { series: string; at: number; value: number }[] = [];
+				for (let h = start4; h < hEnd; h += H) rows4.push({ series: "hw.inlet", at: h + 60e3, value: h >= hEnd - 4 * H ? 55 : 40 + [-2, 0, 2][Math.floor((h - start4) / D) % 3] });
+				store4.add(rows4); store4.rollup();
+				const v4 = (span: number) => metricsView(new URLSearchParams(`series=hw.inlet&from=${encodeURIComponent(new Date(T - span).toISOString())}&to=${encodeURIComponent(new Date(T).toISOString())}&unusual=1`),
+					{ metrics: store4, off: false, vmNames: async () => new Map(), now: () => clock });
+				const y30: any = await v4(30 * D), y6: any = await v4(6 * H);
+				const spike = (u: any) => (u?.unusual?.runs ?? []).filter((r: any) => r.since === hEnd - 4 * H && r.until === hEnd && r.direction === "up");
+				check("metrics route unusual=1 (C1): 12 days of history and a 4 h spike: the 30 d view finds the spike, as the 6 h view does",
+					spike(y30).length === 1 && spike(y6).length === 1 && j(spike(y30)) === j(spike(y6)), j({ y30: y30.unusual, y6: y6.unusual?.runs }));
+			} finally { store4.close(); rmSync(dir4, { recursive: true, force: true }); }
+			// C1: a slow drift (0.12 C a day over 90 days, the same every hour) is not unusual in the 30 d view: each day is judged
+			// against its own 30 days before (the old fixed scan, judging against readings a month older, listed it for days).
+			const dir5 = mkdtempSync(join(tmpdir(), "vmh000-explain-drift-"));
+			const store5 = openMetrics(join(dir5, "r.db"), { now: () => clock });
+			try {
+				const start5 = hEnd - 90 * D;
+				const rows5: { series: string; at: number; value: number }[] = [];
+				for (let h = start5; h < hEnd; h += H) rows5.push({ series: "hw.inlet", at: h + 60e3, value: 30 + 0.12 * ((h - start5) / D) + [-0.5, 0, 0.5][Math.floor((h - start5) / H) % 3] });
+				store5.add(rows5); store5.rollup();
+				const d30: any = await metricsView(new URLSearchParams(`series=hw.inlet&from=${encodeURIComponent(new Date(T - 30 * D).toISOString())}&to=${encodeURIComponent(new Date(T).toISOString())}&unusual=1`),
+					{ metrics: store5, off: false, vmNames: async () => new Map(), now: () => clock });
+				check("metrics route unusual=1 (C1): a slow drift of 0.12 C a day is not flagged in the 30 d view (but is judged)",
+					Array.isArray(d30.unusual?.runs) && d30.unusual.runs.length === 0 && j(d30.unusual.scored) === j(["hw.inlet"]), j({ n: d30.unusual?.runs?.length, first: d30.unusual?.runs?.[0], s: d30.unusual?.scored }));
+			} finally { store5.close(); rmSync(dir5, { recursive: true, force: true }); }
 			const offU: any = await mv(`series=hw.inlet&${win}&unusual=1`, { off: true });
 			check("metrics route unusual=1: metrics off still answers {off:true}", j(offU) === '{"off":true}', j(offU));
 		} finally { store2.close(); rmSync(dir2, { recursive: true, force: true }); }
