@@ -24,6 +24,14 @@ const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/M
 if (!existsSync(join(AGENT, "web-dev/build-mockup.mjs"))) throw new Error("run from the repository root");
 const W = 1440, H = 900, SCALE = 2;
 
+// The dev fixtures deliberately carry markup-injection probes in guest-like text (`<img src=x onerror=…>`,
+// `<b>planted</b>`): ui-test.mjs proves they render as plain text. They are right for the tests and wrong in a
+// published picture, so every shot strips the probe strings from the page's TEXT NODES just before capture.
+// Only text is edited (no markup, no layout change); the fixtures themselves stay as they are.
+const STRIP_PROBES = `(() => { const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let n = 0;
+	for (let t = w.nextNode(); t; t = w.nextNode()) { const v = t.nodeValue.replace(/\\s*<img [^>]*>/g, "").replace(/<\\/?b>/g, "");
+		if (v !== t.nodeValue) { t.nodeValue = v; n++; } } return n; })()`;
+
 // The shots, in README order. `after` runs in the page once it has settled (small return values only).
 const SHOTS = [
 	{ file: "console-dark-fleet-chat.png", hash: "theme=dark&tab=fleet", settle: 3500,
@@ -44,6 +52,17 @@ const SHOTS = [
 		alt: "Light theme: the inspector's processes tab, with watched units, failed units and top processes" },
 	{ file: "console-dark-watch.png", hash: "theme=dark&tab=watch&focus=1", settle: 3500,
 		alt: "Dark theme: the standing duties, including the inventory duty, and the report feed" },
+	// Added 2026-12-13 for the views built since phase 12 (used by docs/management-agent.html's console gallery):
+	// the host view (hardware panel, firmware and BIOS cards, sparklines), the daily digest, the audit trail and a
+	// VM's outage history. Same mock-up data; the trends draw from the fixtures' metric series.
+	{ file: "console-dark-host.png", hash: "theme=dark&tab=host&focus=1", settle: 4500,
+		alt: "Dark theme: the host view with the hardware panel, firmware and BIOS cards and temperature sparklines" },
+	{ file: "console-light-digest.png", hash: "theme=light&tab=digest&focus=1", settle: 4000,
+		alt: "Light theme: the daily digest with capacity, runway and the decisions due" },
+	{ file: "console-dark-audit.png", hash: "theme=dark&tab=audit&focus=1", settle: 4000,
+		alt: "Dark theme: the audit trail of finished plans with its verification result" },
+	{ file: "console-light-history.png", hash: "theme=light&tab=fleet&focus=1&vm=db-01&itab=history", settle: 4500,
+		alt: "Light theme: the inspector's history tab for one VM, with its outages and availability" },
 ];
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -77,6 +96,8 @@ try {
 		await send("Page.navigate", { url: `file://${mock}?shot=${++n}#${s.hash}` });
 		await wait(s.settle);
 		if (s.after) { const ok = await ev(s.after); if (!ok) console.warn(`warning: ${s.file}: the scripted step found nothing`); await wait(s.afterSettle ?? 1000); }
+		// Every shot: strip the fixtures' injection probes from the visible text (see STRIP_PROBES), then let it repaint.
+		const stripped = await ev(STRIP_PROBES); if (stripped) await wait(300);
 		const r = await send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: W, height: H, scale: 1 } });
 		const buf = Buffer.from(r.result.data, "base64");
 		const out = join(ROOT, "docs/images", s.file);

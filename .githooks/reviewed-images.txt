@@ -40,3 +40,14 @@ acceac489abb186df720a3cfd22ecd5bb3a0cebed0c7aad76a4825553c0af339  docs/images/co
 5aebbb8d052714e63eacf2a282d3f3d577333faac8bec8a54360cf2da0525f5c  docs/images/console-light-3d-card.png  owner
 c830394a68c4957b41f977f7209855367e8138b508828bf08d526649ad835a39  docs/images/console-light-fleet.png  owner
 6affac6b589f812c721531c975b93d0893098117faececa5a92d575bac34acb2  docs/images/console-light-processes.png  owner
+b592ef53e5fbfce22cccde667b00ba62795e89b91f49f7a33639b8fa913d3b76  docs/images/console-dark-fleet-chat.png  owner
+8ac7173d6631b793bf314b476ca3934525da045ae43b35c68434a4b003ccb48e  docs/images/console-light-fleet.png  owner
+00a75be8c09821819595aef50fcecd05221fd00acf81490cb3285d1a77437612  docs/images/console-dark-patch.png  owner
+17f7c6f0c039f247ce86ec4bcadc4c0454b0ce768769a67877a142d8ab61bc8a  docs/images/console-dark-3d.png  owner
+983da18464c6ea8a292c79262d7dcfac44eee8f47ff8d76b03bc2c803e6196f1  docs/images/console-light-3d-card.png  owner
+f6866725bdaf03b209d15fcab2c26a80b1a51725696fe2168ac9cb856dc57551  docs/images/console-light-processes.png  owner
+99ab293d47c48887431411a742c5c110f5e06fb580d807c61439453c9140b568  docs/images/console-dark-watch.png  owner
+f9eecf957b8eaf11f93d06197ed02e577b0e9fa49762039d07ec46f066160ae0  docs/images/console-dark-host.png  owner
+8d4a4fab0cc9b4a9748fd6908c4b3baf777d48b334b17f67735bbbed6133a8da  docs/images/console-light-digest.png  owner
+dc3b762ec6b33e69fa85f7dc6baf2ff21b4df1abec3ca41adef9a44b8b84717b  docs/images/console-dark-audit.png  owner
+46027540f806c62e20ecd573b37130136aad324477406e59db7c8f82a11ea479  docs/images/console-light-history.png  owner

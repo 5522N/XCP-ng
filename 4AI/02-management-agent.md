@@ -516,7 +516,7 @@ console ceremony first; go straight to the broker-served page.
   before the second deploy removed the console path. [All passed on 2026-12-13 (deploys at 18:16 and 18:55, a
   follow-up with the run-time re-check at 20:12). Then open: a plan file written by hand that claims the autopilot's
   key prefix, the restore rotation or a sandbox owner passed the run-time check, because those conditions came from
-  the file itself. Follow-up 2 (committed 2026-12-13 20:37, not yet deployed when this was written) seals every
+  the file itself. Follow-up 2 (deployed 2026-12-13 20:48) seals every
   policy approval with an HMAC keyed from the audit key (`broker/policyseal.ts`, HKDF info `vmh000 policy seal v1`);
   `execute()` refuses a policy approval whose seal does not verify over the file as it stands.]
 
