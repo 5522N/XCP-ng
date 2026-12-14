@@ -68,7 +68,7 @@ import { emptyReports, loadReports, saveReports, type Report } from "./reports.t
 import { causeLines, createReportsRunner, feedSince, loadSide, MAC_CLOSE_TEXT, pickAsk, releasedKeys, rewindTriage, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, vmNamesFrom, type PendingContradiction, type Side } from "./reports-wire.ts";
 import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, recoveryMayTake, runRecovery, withRecoveryId, type ReadHealth } from "./incidents-wire.ts";
 // Roadmap 3.6 (Explain this): the engine (resolve a key, build the prompt, queue, keep the answer); the pure parts in explain.ts.
-import { createExplainEngine, EXPLAIN_OWNER, ExplainError, isExplainName, type ExplainEngine } from "./explain-wire.ts";
+import { createExplainEngine, EXPLAIN_MAX_TURNS, EXPLAIN_OWNER, ExplainError, isExplainName, type ExplainEngine } from "./explain-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -261,7 +261,7 @@ const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: 
 const INCIDENT_AGENT = { ...AGENT, maxTurns: 8 } as const;
 /** The agent settings a conversation of this name is created and re-configured with. */
 // Roadmap 3.6: an explanation conversation ("explain-*") gets the same 8 turns (Global Constraints: maxTurns 8).
-const EXPLAIN_AGENT = { ...AGENT, maxTurns: 8 } as const;
+const EXPLAIN_AGENT = { ...AGENT, maxTurns: EXPLAIN_MAX_TURNS } as const;
 const agentFor = (name: string | undefined) => (typeof name === "string" && name.startsWith(INCIDENT_PREFIX) ? INCIDENT_AGENT : isExplainName(name) ? EXPLAIN_AGENT : AGENT);
 
 log(compactionLine(MODEL_CONTEXT, COMPACTION));

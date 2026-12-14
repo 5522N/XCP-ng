@@ -54,6 +54,24 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   (replay)", counted as unmatched. Recorded arguments are coerced against the tool's schema the way the harness
   coerces a live call (`"6"` for a number becomes 6, a `null` optional is dropped), so the same call matches. It never
   reaches the broker, XO, the host or a guest.
+- World replay (RSI R0): a call the recordings do not answer is answered, in this order, from the case's world snapshot
+  (`--world <dir>`, default `~/.local/share/vmh000-xcpng/eval/world`, file `<world id>.json.gz`: the raw broker bodies the
+  agent saved when the investigation started, `src/world.ts`), then from the as-of readers at the case's time (`eval/asof.ts`:
+  LOG.md entries strictly before it, read as Europe/London times (`--log`, default this repository's
+  `projects/xcpng-migration/LOG.md`); `metrics.db` opened read-only, window moved to end at the case time (`--metrics`,
+  default the live store); the `--memory` copy when given), and only then with the fixed text. World and as-of answers go
+  through the REAL read tools (`createSkills` and sandbox_list built with a getter that serves the snapshot,
+  `eval/world-replay.ts`), so the text is what the live tool would have made of the same body, the owner's view included.
+  The tape always comes first. Each call is labelled `tape`, `world`, `asof`, `asof-rollup` (a metrics answer more than
+  48 h before the store's newest raw sample: rollups only), `stub` (answered by code with no data: triage's memory_draft
+  stand-in, which answers "draft recorded (replay)", and a tool's own refusal) or `none` (the only one counted as
+  unmatched). A case whose snapshot loads is class `world`, any other `tape`; each line carries `class` and `sources`, the
+  summary `worldCases`, `tapeCases` and the summed `sources`. A case's time is its snapshot's capture time, else its
+  newest alert; a case with neither gets no as-of answers (never "now"). A missing LOG.md or metrics store switches
+  that reader off, said once.
+- Explanation cases (kind `explain`, from `explain-*` conversations) keep their recorded prompt, run with the explain
+  engine's turn limit (`EXPLAIN_MAX_TURNS`), act as the owner `explain` (so guest_diag is refused with the live text) and
+  are not offered memory_draft.
 - Triage cases are re-rendered through today's triage prompt (`src/triage-prompt.ts`) from the alerts read out of the
   recorded prompt, so a change of the triage wording is really tested. The alerts are read by structure only, so
   prompts recorded under an older wording still parse. Two shapes are known: since Wave 1.3 the alerts come LAST

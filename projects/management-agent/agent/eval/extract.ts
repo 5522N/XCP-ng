@@ -1,7 +1,7 @@
 // extract.ts: turn the management agent's own pi-durable SQLite store into eval cases (Wave 1.4).
 //   node agent/eval/extract.ts <store copy> <out dir> [--conv <name>]...
-// Prints one line: "cases N, skipped compacted M, skipped unfinished K". The default conversations are `triage` and every
-// `incident-*` one (per-incident triage, Wave 1.3 task 3b).
+// Prints one line: "cases N, skipped compacted M, skipped unfinished K". The default conversations are `triage`, every
+// `incident-*` one (per-incident triage, Wave 1.3 task 3b) and every `explain-*` one (explanations, RSI R0 Ruling N).
 //
 // Safety and limits:
 //   - Works on a COPY of the store (never the live file) and opens it read-only: it cannot write to it.
@@ -61,9 +61,14 @@ function buildCase(convName: string, sub: any, entries: any[]): Case | "compacte
 			});
 		}
 	}
+	// RSI R0: incident-* and explain-* runs record a world snapshot under their submission id (agent/src/world.ts), so their
+	// cases name it; the replay looks for `<world dir>/<id>.json.gz` and falls back to tape-only when it is not there.
+	const recordsWorld = convName.startsWith(INCIDENT_PREFIX) || isExplainName(convName);
 	return {
-		id: `t-${sub.id}`, kind: isTriageName(convName) ? "triage" : "owner", source: String(sub.id),
+		id: `t-${sub.id}`, kind: isTriageName(convName) ? "triage" : isExplainName(convName) ? "explain" : "owner", source: String(sub.id),
 		prompt: textOf(user.model?.[0]?.content), calls, reference: textOf(answer.model?.[0]?.content),
+		...(recordsWorld ? { world: String(sub.id) } : {}),
+		meta: { conversation: convName },
 	};
 }
 
@@ -79,10 +84,17 @@ export function walWarning(storeFile: string): string | undefined {
 
 /** The automatic investigations: the old shared "triage" conversation and, since Wave 1.3 task 3b, one "incident-*"
  *  conversation per investigated batch. Their cases are kind "triage"; every other conversation's are "owner". */
-export const isTriageName = (n: string): boolean => n === "triage" || n.startsWith("incident-");
+const INCIDENT_PREFIX = "incident-";
+export const isTriageName = (n: string): boolean => n === "triage" || n.startsWith(INCIDENT_PREFIX);
+/** The explanation conversations (roadmap 3.6, "explain-<10 hex>"): their cases are kind "explain" (RSI R0, Ruling N). The
+ *  prefix is the explain engine's own (src/explain-wire.ts EXPLAIN_PREFIX); it is restated here, not imported, because that
+ *  module loads skills.ts and site.ts, which refuse to load without the SITE_* environment this bare CLI does not need.
+ *  tests/eval-extract-test.ts checks the two prefixes are equal. */
+export const EXPLAIN_CONV_PREFIX = "explain-";
+export const isExplainName = (n: string): boolean => n.startsWith(EXPLAIN_CONV_PREFIX);
 
 /** Extract the cases of the named conversations from a store file into `outDir`; returns the three counts. With no
- *  names given: "triage" and every "incident-*" conversation in the store (an error when there is none of them). */
+ *  names given: "triage", every "incident-*" and every "explain-*" conversation in the store (an error when there is none). */
 export function extract(storeFile: string, outDir: string, convs?: string[]): { cases: number; compacted: number; unfinished: number } {
 	const warn = walWarning(storeFile);
 	if (warn) console.warn(warn.replace(/[\u0000-\u001f]/g, " "));
@@ -90,8 +102,8 @@ export function extract(storeFile: string, outDir: string, convs?: string[]): { 
 	const out = { cases: 0, compacted: 0, unfinished: 0 };
 	try {
 		const names = readNames(db);
-		const wanted = convs && convs.length ? convs : Object.keys(names).filter(isTriageName).sort();
-		if (!wanted.length) throw new Error(`no conversation named "triage" (or "incident-*") in the store`);
+		const wanted = convs && convs.length ? convs : Object.keys(names).filter((n) => isTriageName(n) || isExplainName(n)).sort();
+		if (!wanted.length) throw new Error(`no conversation named "triage" (or "incident-*", "explain-*") in the store`);
 		for (const name of wanted) {
 			if (!Object.hasOwn(names, name)) throw new Error(`no conversation named ${JSON.stringify(name)} in the store`);
 			const convId = names[name];

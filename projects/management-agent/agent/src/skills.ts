@@ -20,6 +20,11 @@ import type { Scheduler } from "./scheduler.ts";
 import type { OwnerOf } from "./writes.ts";
 
 export type BrokerConfig = { url: string; token: string; timeoutMs?: number };
+/** How a read tool fetches one broker verb: brokerGet live. RSI R0 (eval/world-replay.ts): the eval's replay passes its own
+ *  getter (a recorded world snapshot, then the as-of readers), so a replayed answer runs through EXACTLY the shaping code below
+ *  and the live tool's text is reproduced from the same body. Same contract as brokerGet: the parsed body, or a throw that
+ *  carries the broker's error text (and `status`). */
+export type BrokerGetter = (cfg: BrokerConfig, verb: string, signal?: AbortSignal) => Promise<unknown>;
 
 /** GET one broker verb. A broker error (404 unknown VM, 502 XO down) becomes a thrown Error, which the
  *  Harness turns into an error result the model can read and act on. The Error carries the HTTP `status` (as
@@ -28,10 +33,10 @@ export type BrokerConfig = { url: string; token: string; timeoutMs?: number };
  *  holds a window, set-ups and commands on the window's VMs run by policy, so text from a sandbox or from another
  *  conversation must not reach it: its sandbox tools are refused and MCP's agent_ask cannot write into it. Fails CLOSED
  *  (returns a pseudo-window) when the broker cannot say, so a broken check never opens the way. */
-export async function openWindowFor(cfg: BrokerConfig, owner: string | undefined, signal?: AbortSignal): Promise<{ id: string; end: string } | undefined> {
+export async function openWindowFor(cfg: BrokerConfig, owner: string | undefined, signal?: AbortSignal, get: BrokerGetter = brokerGet): Promise<{ id: string; end: string } | undefined> {
 	if (!owner) return undefined;
 	try {
-		const l = await brokerGet(cfg, "delegations?open=1", signal);
+		const l = await get(cfg, "delegations?open=1", signal);
 		if (!Array.isArray(l)) return { id: "unknown", end: "" };
 		const w: any = l.find((x: any) => x?.conversation === owner);
 		return w ? { id: String(w.id), end: String(w.end) } : undefined;
@@ -296,7 +301,17 @@ export function compactMetrics(raw: any): { series: any[]; markers: any[]; trunc
 	return { series, markers, ...(b.truncated === true ? { truncated: true } : {}), ...(note ? { note } : {}) };
 }
 
-export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; scheduler?: Scheduler } = {}) {
+/** Roadmap 3.6 (Ruling K): why guest_diag is refused for the owner "explain", and the refusal's whole text. Exported (RSI R0) so
+ *  the eval's explain replay is checked against the live wording, never a copy of it. */
+export const GUEST_DIAG_EXPLAIN_REFUSAL = "an explanation does not run commands inside a guest (guest_diag); use the stored inventory (vm_inventory) and the data given";
+export const explainRefusalText = (why: string): string => `Refused: ${why}. Nothing was asked of the guest.`;
+
+/**
+ * The read tools. `opts.get` (RSI R0) replaces brokerGet for every broker read these tools make; absent, it IS brokerGet, so
+ * the live agent (main.ts passes none) behaves exactly as before. Only the eval's replay passes one.
+ */
+export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; scheduler?: Scheduler; get?: BrokerGetter } = {}) {
+	const get: BrokerGetter = opts.get ?? brokerGet;
 	// F16: without an ownerOf (tests that build the tools alone) every conversation counts as having no owner name, so no
 	// sandbox is shown: the safe default.
 	const ownerOf: OwnerOf = opts.ownerOf ?? (async () => undefined);
@@ -311,8 +326,8 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 			replay: "safe",
 			execute: async (args: any, api: any) => {
 				if (explainRefusal && (await ownerOf(api?.conversationId)) === "explain")
-					return { output: [{ type: "text" as const, text: `Refused: ${explainRefusal}. Nothing was asked of the guest.` }], isError: true };
-				const body = await brokerGet(cfg, verb(args), api?.signal);
+					return { output: [{ type: "text" as const, text: explainRefusalText(explainRefusal) }], isError: true };
+				const body = await get(cfg, verb(args), api?.signal);
 				const text = scrubShapes(JSON.stringify(shape ? shape(body) : note ? { note, data: body } : body, null, 1));
 				return { output: [{ type: "text" as const, text }] };
 			},
@@ -327,7 +342,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 			parameters: obj({}),
 			execute: async (_a: any, api: any) => {
 				const me = await ownerOf(api?.conversationId);
-				const body = await brokerGet(cfg, "vms", api?.signal);
+				const body = await get(cfg, "vms", api?.signal);
 				return { output: [{ type: "text" as const, text: scrubShapes(JSON.stringify(vmListForOwner(body, me), null, 1)) }] };
 			},
 		} as any),
@@ -337,7 +352,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 			parameters: obj({ name: vmName }),
 			execute: async (a: any, api: any) => {
 				const me = await ownerOf(api?.conversationId);
-				const body = await brokerGet(cfg, `vms/${encodeURIComponent(a.name)}`, api?.signal);
+				const body = await get(cfg, `vms/${encodeURIComponent(a.name)}`, api?.signal);
 				const seen = vmForOwner(body, me);
 				// The same refusal whether it is another owner's sandbox or a VM of that name does not exist would hide names
 				// better; the refusal says why, as sandbox_exec's does (the names are not secret; their guest text is).
@@ -361,7 +376,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 			obj({ name: vmName }), (a) => `vms/${encodeURIComponent(a.name)}/diag`, undefined, undefined,
 			// Roadmap 3.6 (Ruling K, extended in fix round 1): the broker runs a fixed command set INSIDE the guest over ssh for this
 			// call, a fresh guest read on demand; an explanation has no side effect of any kind, so it is refused for owner explain.
-			"an explanation does not run commands inside a guest (guest_diag); use the stored inventory (vm_inventory) and the data given"),
+			GUEST_DIAG_EXPLAIN_REFUSAL),
 		read("iso_catalogue", "The installer ISOs a VM can be built from with vm_build_iso (a reviewed list: key, description, minimum vCPU, memory and disk).", obj({}), () => "iso-catalogue"),
 		read("guard_status", "The emergency-containment guard: its modes (observe/act), recent findings (probing, floods, storage attacks, CPU starvation) and the contained VMs.", obj({}), () => "guard"),
 		read("autopilot_status", "The autopilot of routine fixes: keep-running VMs and their liveness, fixes running, circuit breakers, and recent fixes with their outcomes.", obj({}), () => "autopilot"),
@@ -388,7 +403,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 				if (vm.length > 200) throw new Error("vm must be a VM name of at most 200 characters");
 				if (a?.days !== undefined && a?.days !== null && Number(a.days) !== 7 && Number(a.days) !== 30) throw new Error("days must be 7 or 30");
 				const days: 7 | 30 = Number(a?.days) === 30 ? 30 : 7;
-				const body = await brokerGet(cfg, `availability?${vm ? `vm=${encodeURIComponent(vm)}&` : ""}days=${days}`, api?.signal);
+				const body = await get(cfg, `availability?${vm ? `vm=${encodeURIComponent(vm)}&` : ""}days=${days}`, api?.signal);
 				return { output: [{ type: "text" as const, text: scrubShapes(compactAvailability(body, days)) }] };
 			},
 		} as any),
@@ -404,7 +419,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 				const h = Number.isFinite(Number(a?.hours)) && a?.hours !== undefined && a?.hours !== null ? Math.min(Math.max(Math.round(Number(a.hours)), 1), 9600) : 6;
 				const to = Date.now();
 				const q = `series=${encodeURIComponent(series)}&from=${encodeURIComponent(new Date(to - h * 3_600_000).toISOString())}&to=${encodeURIComponent(new Date(to).toISOString())}&points=200`;
-				const body = await brokerGet(cfg, `metrics?${q}`, api?.signal);
+				const body = await get(cfg, `metrics?${q}`, api?.signal);
 				return { output: [{ type: "text" as const, text: scrubShapes(JSON.stringify(compactMetrics(body), null, 1)) }] };
 			},
 		} as any),
@@ -427,7 +442,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 			execute: async (a: any, api: any) => {
 				const q = memorySearchVerb(a ?? {});
 				if ("error" in q) throw new Error(q.error);
-				const f = memoryFacts(await brokerGet(cfg, q.verb, api?.signal));
+				const f = memoryFacts(await get(cfg, q.verb, api?.signal));
 				if (f.error) throw new Error("the broker's memory answer was malformed");
 				const lines = f.entries.slice(0, 20).map(memoryLine);
 				const text = [`${MEMORY_SECTION}: ${f.entries.length} current entr${f.entries.length === 1 ? "y" : "ies"} found${f.entries.length > 20 ? " (the first 20 shown)" : ""}`, ...(lines.length ? lines : ["none matching"])].join("\n");
@@ -445,7 +460,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf; sched
 				// Roadmap 3.6 (Ruling K): this tool only READS the stored inventory (GET, never a collection: the console's refresh is a
 				// separate ui.ts route the model cannot reach), so there is nothing to refuse for owner explain here.
 				const one = typeof args?.name === "string" && args.name.length > 0;
-				const body = await brokerGet(cfg, one ? `vms/${encodeURIComponent(args.name)}/inventory` : "inventory", api?.signal);
+				const body = await get(cfg, one ? `vms/${encodeURIComponent(args.name)}/inventory` : "inventory", api?.signal);
 				const text = scrubShapes(JSON.stringify(one ? body : compactInventory(body), null, 1));
 				return { output: [{ type: "text" as const, text }] };
 			},

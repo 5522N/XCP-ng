@@ -15,16 +15,36 @@
 // omitted optional argument equals an absent one), key order does not matter, and the comparison is strict on what
 // remains. Limits: the match is on exact values, so a call the live agent would have answered the same way with
 // different spelling ("Guest-A" for "guest-a") is unmatched; that is deliberate (no guessing which result fits).
+//
+// RSI R0 (spec section 2, Rulings A, B, N, O): a call the tape does not answer is no longer starved. Each call is answered by
+// the first of these that can, and its source is recorded (CallRecord):
+//   1. tape        the first unused recording with equal arguments (the rule above, unchanged, always first: Ruling B);
+//   2. world       the case's world snapshot (world-replay.ts), through the REAL read tool (createSkills / sandbox_list built
+//                  with a getter that serves the snapshot), so the text is byte for byte what the live tool would have made of
+//                  that body, owner filtering included (the case kind's owner: "triage" or "explain", as live);
+//   3. asof        the as-of readers (asof.ts: LOG.md, metrics.db, the memory copy), through the same real tool; a metrics
+//                  answer from rollups only is "asof-rollup";
+//   4. none        the fixed NO_RECORDING text (the only source that counts as unmatched).
+// "stub" marks an answer made by code with no recorded data at all: the triage stand-in memory_draft (Ruling O: it stores
+// nothing, answers DRAFT_STUB and counts as answered), and a real tool's own answer that needs no broker read (the explain
+// refusal of guest_diag with its live text; an argument the tool itself refuses). A real tool that throws (a recorded broker
+// error, the broker's not-found text, an owner refusal) throws on here, so the harness turns it into an error result exactly
+// as it does live. The explain kind is not offered memory_draft (Ruling O: an explanation never drafts).
 import { createHash } from "node:crypto";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import type { Case, RecordedCall } from "./cases.ts";
-import { INSTRUCTIONS } from "../src/skills.ts";
+import { createMemoryTools, createSkills, INSTRUCTIONS, type BrokerConfig, type BrokerGetter } from "../src/skills.ts";
+import { createSandboxTools } from "../src/sandbox.ts";
+import { EXPLAIN_OWNER } from "../src/explain-wire.ts";
+import type { WorldSnapshot } from "../src/world.ts";
+import { NotInWorld, worldGetter } from "./world-replay.ts";
+import type { AsOfReaders } from "./asof.ts";
 import { triagePrompt, type TriageAlert } from "../src/triage-prompt.ts";
 import { unavailableContext } from "../src/triage-context.ts";
 import type { MemoryEntry } from "../../broker/memory.ts";
-import { memoryLinesFor, withMemorySection } from "./memory-asof.ts";
+import { caseTime, memoryLinesFor, withMemorySection } from "./memory-asof.ts";
 import { MEMORY_NONE } from "../src/memory-view.ts";
 
 /** The context block a triage case is replayed with when its recording has none (recorded before Wave 1.3 task 3b, or
@@ -185,37 +205,164 @@ export function coerceRecorded(call: RecordedCall, toolDefs: ToolDef[]): unknown
 	}
 }
 
+/** Where a replayed call's answer came from (see the header). Only "none" is unmatched. */
+export type CallSource = "tape" | "world" | "asof" | "asof-rollup" | "stub" | "none";
+export const CALL_SOURCES: readonly CallSource[] = ["tape", "world", "asof", "asof-rollup", "stub", "none"];
+/** One call a replay answered, in call order: the tool, the arguments as the harness handed them, and the source. */
+export type CallRecord = { name: string; args: unknown; source: CallSource };
+
+/** The triage stand-in memory_draft's answer (Ruling O): nothing is stored, the call counts as answered. */
+export const DRAFT_STUB = "draft recorded (replay)";
+
+/** A dummy broker address for the real tools replay builds: their every read goes through the replay's getter, never fetch. */
+const REPLAY_CFG: BrokerConfig = { url: "http://replay.invalid", token: "replay" };
+
+/** memory_draft as the live agent offers it (createMemoryTools: name, description, schema; built without its dependencies, so
+ *  its execute, which would post to the broker, is never reached here). */
+export function memoryDraftDef(): ToolDef {
+	const t: any = (createMemoryTools(REPLAY_CFG) as any).tools.find((x: any) => x.name === "memory_draft");
+	return { name: t.name, description: t.description, parameters: t.parameters };
+}
+
+/** The owner a case's conversation acted as live (main.ts ownerOfConversation): "triage" for incident-* and the old triage
+ *  conversation, "explain" for explain-*; an owner case has no recorded owner here (no world either, Ruling C), so none. */
+export function ownerOfKind(kind: Case["kind"]): string | undefined {
+	return kind === "triage" ? "triage" : kind === "explain" ? EXPLAIN_OWNER : undefined;
+}
+
+/**
+ * The time a case's as-of answers are read at, or null (then the case gets no as-of answers: never "now"). In order: the world
+ * snapshot's capture time (the investigation's start), else for a triage case its newest alert (memory-asof.ts caseTime: the
+ * start of that minute), else null.
+ */
+export function caseAt(c: Case, world: WorldSnapshot | null | undefined): string | null {
+	if (world && Number.isFinite(Date.parse(world.at))) return new Date(Date.parse(world.at)).toISOString();
+	const p = c.kind === "triage" ? parseTriagePrompt(c.prompt) : null;
+	return p ? caseTime(p.alerts) : null;
+}
+
+/** The answer replay gives a call nothing could answer. */
+const NONE_RESULT = { output: [{ type: "text" as const, text: NO_RECORDING }], isError: true };
+
+/** Thrown by the replay's getter when no source holds a verb (the call is then answered NO_RECORDING). */
+class NotServed extends Error {}
+
+/**
+ * The getter one replayed call uses: the world snapshot first, then the as-of readers by verb (`log?entries=N`, `metrics?…`,
+ * `memory?…`). `note(source)` records which one served; a verb no source holds throws NotServed.
+ */
+function replayGetter(world: WorldSnapshot | null, asof: AsOfReaders | null, note: (s: CallSource) => void, missed: () => void): BrokerGetter {
+	const fromWorld = world ? worldGetter(world) : null;
+	return async (cfg, verb, signal) => {
+		if (fromWorld) {
+			try { const body = await fromWorld(cfg, verb, signal); note("world"); return body; }
+			catch (e) { if (!(e instanceof NotInWorld)) { note("world"); throw e; } }
+		}
+		if (asof) {
+			const lm = /^log\?entries=(\d{1,3})$/.exec(verb);
+			if (lm) { const b = asof.log(Number(lm[1])); if (b !== null) { note("asof"); return b; } }
+			if (verb.startsWith("metrics?")) {
+				const r = await asof.metrics(new URLSearchParams(verb.slice(8)));
+				if (r) { note(r.source); return r.body; }
+			}
+			if (verb.startsWith("memory?")) { const b = asof.memorySearch(new URLSearchParams(verb.slice(7))); if (b !== null) { note("asof"); return b; } }
+		}
+		missed();
+		throw new NotServed(verb);
+	};
+}
+
+/**
+ * The real read tool `name` (createSkills, or sandbox_list from sandbox.ts) built around `get`, acting as `owner`; undefined
+ * for a tool replay has no live implementation of. Built per call, so each call's getter records its own source even when the
+ * harness runs calls side by side.
+ */
+function realTool(name: string, get: BrokerGetter, owner: string | undefined): any {
+	const ownerOf = async () => owner;
+	if (name === "sandbox_list") {
+		// ssh is given (a placeholder) so the factory never sets up keys or files; sandbox_list never uses it.
+		const ext: any = createSandboxTools(REPLAY_CFG, () => {}, ownerOf, { ssh: { key: "/nonexistent", config: "/nonexistent", wrapper: "/nonexistent" }, get });
+		return ext.tools.find((t: any) => t.name === name);
+	}
+	return (createSkills(REPLAY_CFG, { ownerOf, get }) as any).tools.find((t: any) => t.name === name);
+}
+
 /**
  * Replay tools for one case.
  * @param c the recorded case (its prompt starts `seen`)
- * @param toolDefs the tools to offer, by name, description and schema
- * @returns `tools` to install, `seen` (the prompt and every result text returned to the model, in order; the
- *          scorer's grounding source) and `stats()` (calls made, calls unmatched). State is per call of this function:
- *          build a fresh set for every case.
+ * @param toolDefs the read tools to offer, by name, description and schema. A triage case is offered memory_draft too (the
+ *        stand-in, Ruling O); an explain case never is.
+ * @param opts.world the case's world snapshot (world-replay.ts loadCaseWorld), or null
+ * @param opts.asof the case's as-of readers (asof.ts, at caseAt), or null
+ * @returns `tools` to install, `seen` (the prompt and every result text returned to the model, in order; the scorer's
+ *          grounding source), `records` (each call's name, arguments and source) and `stats()` (calls made, calls unmatched =
+ *          answered NO_RECORDING, and the count per source). State is per call of this function: build a fresh set per case.
  */
-export function replayTools(c: Case, toolDefs: ToolDef[]): { tools: ToolRegistration[]; seen: string[]; stats: () => { calls: number; unmatched: number } } {
+export function replayTools(c: Case, toolDefs: ToolDef[], opts: { world?: WorldSnapshot | null; asof?: AsOfReaders | null } = {}): {
+	tools: ToolRegistration[]; seen: string[]; records: CallRecord[];
+	stats: () => { calls: number; unmatched: number; sources: Record<CallSource, number> };
+} {
+	const world = opts.world ?? null, asof = opts.asof ?? null;
+	const owner = ownerOfKind(c.kind);
+	const offered = c.kind === "explain" ? toolDefs.filter((d) => d.name !== "memory_draft")
+		: c.kind === "triage" && !toolDefs.some((d) => d.name === "memory_draft") ? [...toolDefs, memoryDraftDef()] : toolDefs;
 	const used = new Set<number>();
 	const seen: string[] = [c.prompt];
-	let calls = 0, unmatched = 0;
-	const recorded: { i: number; call: RecordedCall; args: unknown }[] = c.calls.map((call, i) => ({ i, call, args: normalise(coerceRecorded(call, toolDefs)) }));
-	const answer = (name: string, args: unknown) => {
-		calls += 1;
+	const records: CallRecord[] = [];
+	const recorded: { i: number; call: RecordedCall; args: unknown }[] = c.calls.map((call, i) => ({ i, call, args: normalise(coerceRecorded(call, offered)) }));
+	const answer = async (name: string, args: unknown, api: any) => {
+		// The record's place is taken when the call ARRIVES (call order, even when calls run side by side); its source is set
+		// once the answer is known.
+		const rec: CallRecord = { name, args: normalise(args ?? {}), source: "none" };
+		records.push(rec);
+		const record = (source: CallSource) => { rec.source = source; };
 		const want = normalise(args ?? {});
-		// A recording marked missing has no stored result: it is never served, so a call matching only it is unmatched.
-		const hit = recorded.find((r) => !used.has(r.i) && !r.call.missing && r.call.name === name && deepEqual(r.args, want));
-		if (!hit) {
-			unmatched += 1;
-			seen.push(NO_RECORDING);
-			return { output: [{ type: "text" as const, text: NO_RECORDING }], isError: true };
+		// 1. Triage's memory_draft stand-in (Ruling O): never the broker, never a recording.
+		if (name === "memory_draft" && c.kind === "triage") {
+			record("stub"); seen.push(DRAFT_STUB);
+			return { output: [{ type: "text" as const, text: DRAFT_STUB }] };
 		}
-		used.add(hit.i);
-		seen.push(hit.call.result);
-		return { output: [{ type: "text" as const, text: hit.call.result }], ...(hit.call.isError ? { isError: true } : {}) };
+		// 2. Tape. A recording marked missing has no stored result: it is never served.
+		const hit = recorded.find((r) => !used.has(r.i) && !r.call.missing && r.call.name === name && deepEqual(r.args, want));
+		if (hit) {
+			used.add(hit.i); record("tape"); seen.push(hit.call.result);
+			return { output: [{ type: "text" as const, text: hit.call.result }], ...(hit.call.isError ? { isError: true } : {}) };
+		}
+		// agent_speed reads the scheduler in this process, not the broker: the snapshot keeps its figures under the verb
+		// "agent_speed", served in the live tool's own form (JSON, one-space indent, no scrubbing: numbers and class names only).
+		if (name === "agent_speed") {
+			const r = world?.verbs["agent_speed"];
+			if (r && r.ok) { const text = JSON.stringify(r.body, null, 1); record("world"); seen.push(text); return { output: [{ type: "text" as const, text }] }; }
+			record("none"); seen.push(NO_RECORDING); return NONE_RESULT;
+		}
+		// 3. The real tool over the world snapshot, then the as-of readers.
+		let source: CallSource | undefined, notServed = false;
+		const tool = realTool(name, replayGetter(world, asof, (s) => { source ??= s; }, () => { notServed = true; }), owner);
+		if (!tool) { record("none"); seen.push(NO_RECORDING); return NONE_RESULT; }
+		try {
+			const out = await tool.execute(args, { ...(api ?? {}), conversationId: "replay" });
+			if (notServed) { record("none"); seen.push(NO_RECORDING); return NONE_RESULT; }
+			record(source ?? "stub");
+			seen.push((out?.output ?? []).map((p: any) => (p?.type === "text" ? String(p.text ?? "") : "")).join(""));
+			return out;
+		} catch (e: any) {
+			if (notServed) { record("none"); seen.push(NO_RECORDING); return NONE_RESULT; }
+			// An answered error (a recorded broker error, the broker's not-found text, an owner refusal): thrown on, so the harness
+			// makes the same error result it makes live.
+			record(source ?? "stub");
+			seen.push(String(e?.message ?? e));
+			throw e;
+		}
 	};
-	const tools = toolDefs.map((d) => defineTool({
+	const tools = offered.map((d) => defineTool({
 		name: d.name, description: d.description, parameters: d.parameters as any,
 		replay: "safe",
-		execute: async (args: any) => answer(d.name, args),
+		execute: async (args: any, api: any) => answer(d.name, args, api),
 	}) as ToolRegistration);
-	return { tools, seen, stats: () => ({ calls, unmatched }) };
+	const stats = () => {
+		const sources = Object.fromEntries(CALL_SOURCES.map((k) => [k, 0])) as Record<CallSource, number>;
+		for (const r of records) sources[r.source] += 1;
+		return { calls: records.length, unmatched: sources.none, sources };
+	};
+	return { tools, seen, records, stats };
 }

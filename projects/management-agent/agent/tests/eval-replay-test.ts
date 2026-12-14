@@ -106,8 +106,9 @@ const byName = (tools: any[], n: string) => tools.find((t) => t.name === n);
 const textOf = (r: any) => r.output.map((p: any) => p.text).join("");
 {
 	const r = replayTools(mkCase(), DEFS);
-	check("replay installs one tool per definition, with the given name, description and schema",
-		r.tools.length === 3 && r.tools.every((t: any, i: number) => t.name === DEFS[i].name && t.description === DEFS[i].description && t.parameters === DEFS[i].parameters));
+	// RSI R0 (Ruling O): a triage case is offered the memory_draft stand-in after the given definitions.
+	check("replay installs one tool per definition, with the given name, description and schema (plus triage's memory_draft)",
+		r.tools.length === 4 && DEFS.every((d, i) => (r.tools[i] as any).name === d.name && (r.tools[i] as any).description === d.description && (r.tools[i] as any).parameters === d.parameters) && (r.tools[3] as any).name === "memory_draft");
 	const vm = byName(r.tools, "vm_get");
 	const a1 = await vm.execute({ name: "guest-a" }, {});
 	check("replay answers a recorded call by name and equal args", textOf(a1) === "first guest-a" && !a1.isError, JSON.stringify(a1));
@@ -129,6 +130,9 @@ const textOf = (r: any) => r.output.map((p: any) => p.text).join("");
 	check("key order and undefined keys do not matter", textOf(mo) === "temps", textOf(mo));
 	const st = r.stats();
 	check("stats count every call and the unmatched ones", st.calls === 8 && st.unmatched === 4, JSON.stringify(st));
+	check("RSI R0: every call carries its source (tape or none here: no world, no as-of readers), unmatched = none",
+		st.sources.tape === 4 && st.sources.none === 4 && r.records.length === 8 && r.records.every((x: any) => x.source === "tape" || x.source === "none")
+		&& JSON.stringify(r.records.map((x: any) => x.source)) === JSON.stringify(["tape", "tape", "none", "none", "none", "tape", "none", "tape"]), JSON.stringify(r.records));
 	check("seen holds the prompt and every result text returned to the model",
 		r.seen[0] === "PROMPT TEXT" && r.seen.includes("first guest-a") && r.seen.includes("temps") && r.seen.includes("broker unreachable"), JSON.stringify(r.seen));
 }
@@ -191,7 +195,7 @@ const textOf = (r: any) => r.output.map((p: any) => p.text).join("");
 type Req = { body: any; auth: string };
 /** A fake OpenAI-compatible chat server. `mode` picks the behaviour: "ok" (a tool call, then the final report once the
  *  request holds a tool message), "hang" (never answers), "401" (refuses). Requests are recorded. */
-function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" | "sbx" | "coerce" }) {
+function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" | "sbx" | "coerce" | "world" }) {
 	const reqs: Req[] = [];
 	const srv = createServer((req, res) => {
 		let data = "";
@@ -213,6 +217,12 @@ function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" | "sbx" | "coerc
 				// A number sent as a string and a null optional: the harness coerces them before replay's execute.
 				chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_6", type: "function", function: { name: "metrics_query", arguments: JSON.stringify({ series: "hw.inlet", hours: "6" }) } },
 					{ index: 1, id: "call_7", type: "function", function: { name: "vm_inventory", arguments: JSON.stringify({ name: null }) } }] }, null);
+				chunk({}, "tool_calls");
+			} else if (!hasTool && mode.m === "world") {
+				// RSI R0: calls no recording answers; the case's world snapshot does (vm_list) and LOG.md as of the case does not
+				// exist in the test (log_recent: none).
+				chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_w1", type: "function", function: { name: "vm_list", arguments: "{}" } },
+					{ index: 1, id: "call_w2", type: "function", function: { name: "log_recent", arguments: JSON.stringify({ entries: 2 }) } }] }, null);
 				chunk({}, "tool_calls");
 			} else if (!hasTool && mode.m === "sbx") {
 				// sandbox_list, named in the triage prompt: installed in replay from plain data, served from the recording.
@@ -270,8 +280,11 @@ function runRunner(modelPort: number, agentPort: number, extra: string[] = [], e
 }
 /** The same with the whole argument list given (other case folders, labels files or results folder). */
 function runArgs(modelPort: number, agentPort: number, args: string[], env: Record<string, string> = {}) {
+	// RSI R0: never the live readers: no LOG.md, no metrics store, a scratch world folder (unless a test names its own).
+	const hermetic = [...(args.includes("--log") ? [] : ["--log", path.join(tmp, "no-LOG.md")]), ...(args.includes("--metrics") ? [] : ["--metrics", path.join(tmp, "no-metrics.db")]),
+		...(args.includes("--world") ? [] : ["--world", path.join(tmp, "no-world")])];
 	return new Promise<{ code: number | null; out: string; err: string }>((ok) => {
-		const child = spawn(process.execPath, [new URL("../eval/run.ts", import.meta.url).pathname, ...args], {
+		const child = spawn(process.execPath, [new URL("../eval/run.ts", import.meta.url).pathname, ...args, ...hermetic], {
 			env: { PATH: process.env.PATH ?? "", HOME: tmp, ...SITE_ENV, EVAL_LLM_URL: `http://127.0.0.1:${modelPort}/v1`, AGENT_URL: `http://127.0.0.1:${agentPort}`,
 				AGENT_LLM_TOKEN: "dummy-llm-token", AGENT_API_TOKEN: "dummy-api-token", EVAL_BUSY_STEP_MS: "50", ...env },
 			stdio: ["ignore", "pipe", "pipe"],
@@ -284,7 +297,7 @@ function runArgs(modelPort: number, agentPort: number, args: string[], env: Reco
 }
 const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 
-const mode = { m: "ok" as "ok" | "hang" | "401" | "unknown" | "sbx" | "coerce" };
+const mode = { m: "ok" as "ok" | "hang" | "401" | "unknown" | "sbx" | "coerce" | "world" };
 const model = fakeModel(mode);
 const agent = fakeAgent([false]);
 const mPort = await listen(model.srv);
@@ -570,8 +583,8 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	{
 		// Final fix wave M9: memory-asof.ts (which entries a with_memory case is served) is part of the scorer version.
 		const { createHash } = await import("node:crypto");
-		const src = ["score.ts", "replay.ts", "memory-asof.ts"].map((f) => fs.readFileSync(new URL(`../eval/${f}`, import.meta.url), "utf8")).join("\0");
-		check("SCORER_VERSION (M9) covers score.ts, replay.ts AND memory-asof.ts", SCORER_VERSION === createHash("sha256").update(src).digest("hex").slice(0, 12), SCORER_VERSION);
+		const src = ["score.ts", "replay.ts", "memory-asof.ts", "world-replay.ts", "asof.ts"].map((f) => fs.readFileSync(new URL(`../eval/${f}`, import.meta.url), "utf8")).join("\0");
+		check("SCORER_VERSION (M9, RSI R0) covers score.ts, replay.ts, memory-asof.ts, world-replay.ts AND asof.ts", SCORER_VERSION === createHash("sha256").update(src).digest("hex").slice(0, 12), SCORER_VERSION);
 	}
 	// A line scored by another scorer version is stale: --resume runs the case again.
 	const out = path.join(tmp, "results-scorer");
@@ -680,6 +693,33 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	for (let i = 0; i < 40 && after; i++) { after = await busy(); if (after) await new Promise((r) => setTimeout(r, 50)); }
 	check("busy (harness.inspect submissions) is false when idle, true while a submission is in flight, false after it ends", idleFirst && during && !after, JSON.stringify({ idleFirst, during, after }));
 	await Promise.race([h.close(ctx).catch(() => undefined), new Promise((r) => setTimeout(r, 5000))]);
+	mode.m = "ok";
+}
+
+{
+	// RSI R0, end to end: a case naming a world id whose snapshot is in --world is class "world"; vm_list (not on the tape) is
+	// answered from the snapshot through the real tool; log_recent (no LOG.md given) is NO_RECORDING. The line carries the
+	// class and the calls per source, and the summary sums them. A case without a snapshot file is class "tape".
+	const { saveWorld } = await import("../src/world.ts");
+	const wdir = path.join(tmp, "world-e2e"), wcases = path.join(tmp, "cases-world"), wout = path.join(tmp, "results-world");
+	await saveWorld(wdir, "5151", { version: 1, at: "2026-12-01T10:05:00.000Z", conversation: "incident-patch-1", verbs: {
+		vms: { ok: true, body: [{ name: "guest-w", uuid: "00000000-0000-4000-8000-0000000000aa", power_state: "Running", tags: [] }] } }, dropped: [], ms: 5 });
+	saveCase(wcases, { id: "t-5151", kind: "triage", source: "5151", world: "5151", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0, CTX), calls: [], reference: "SUMMARY: expected: patch run" });
+	saveCase(wcases, { id: "t-5152", kind: "triage", source: "5152", world: "5152", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0, CTX), calls: [], reference: "SUMMARY: expected: patch run" });
+	mode.m = "world";
+	const before = model.reqs.length;
+	const r = await runArgs(mPort, aPort, ["--cases", wcases, "--labels", labelsFile, "--model", MODEL, "--out", wout, "--world", wdir]);
+	const lines = readLines(path.join(wout, `${KEY}__${pv}.jsonl`));
+	const lw = lines.find((l: any) => l.id === "t-5151") ?? {}, lt = lines.find((l: any) => l.id === "t-5152") ?? {};
+	const msgs = model.reqs.slice(before).flatMap((q) => q.body.messages ?? []);
+	const vmMsg = msgs.find((m: any) => m.role === "tool" && m.tool_call_id === "call_w1");
+	const vmText = typeof vmMsg?.content === "string" ? vmMsg.content : (vmMsg?.content ?? []).map((p: any) => p.text).join("");
+	check("RSI R0 end to end: a case with a loadable snapshot is class world, vm_list is answered from it, log_recent is none",
+		r.code === 0 && lw.class === "world" && lw.sources?.world === 1 && lw.sources?.none === 1 && lw.calls === 2 && lw.unmatched === 1 && /guest-w/.test(vmText), JSON.stringify({ code: r.code, lw, err: r.err.slice(0, 400) }));
+	check("RSI R0 end to end: a case whose snapshot file is missing is class tape (both its calls none)", lt.class === "tape" && lt.sources?.none === 2 && lt.unmatched === 2, JSON.stringify(lt));
+	const sum = JSON.parse(fs.readFileSync(path.join(wout, `${KEY}__${pv}.summary.json`), "utf8"));
+	check("RSI R0 end to end: the summary counts the classes and sums the sources", sum.worldCases === 1 && sum.tapeCases === 1 && sum.sources?.world === 1 && sum.sources?.none === 3 && sum.sources?.tape === 0, JSON.stringify(sum));
+	check("RSI R0: the runner says once that the LOG.md and metrics readers are off", /no LOG\.md at /.test(r.err) && /no metrics store at /.test(r.err));
 	mode.m = "ok";
 }
 

@@ -175,5 +175,50 @@ check("CLI warns on stderr, still prints the summary line", wr.stderr.includes(`
 	check("3b: --conv incident-<key>-<n> reads that conversation alone, as triage", ro.cases === 1 && loadCases(path.join(tmp, "casesi2"))[0]?.kind === "triage");
 }
 
+// RSI R0 (Ruling N): explanation conversations ("explain-*") are taken by default as kind "explain", with the real recorded
+// prompt and calls; incident-* and explain-* cases name their world snapshot (the submission id); the old "triage" and owner
+// conversations do not. Every case carries its conversation name in meta.
+{
+	const exFile = path.join(tmp, "ex.sqlite");
+	fs.copyFileSync(storeFile, exFile);
+	const d3 = new DatabaseSync(exFile);
+	const INC = 30, EX = 40;
+	d3.prepare("INSERT INTO document_revisions VALUES (1, 6, 'delta', 1, ?)").run(JSON.stringify([["s", ["byName", "incident-guard-guest-a-1"], INC]]));
+	d3.prepare("INSERT INTO document_revisions VALUES (1, 7, 'delta', 1, ?)").run(JSON.stringify([["s", ["byName", "explain-0a1b2c3d4e"], EX]]));
+	let s3 = 2000;
+	const e3 = (id: number, conv: number, kind: string, model: any[]) => d3.prepare("INSERT INTO entries VALUES (?, ?, NULL, ?, ?)").run(id, conv, ++s3, JSON.stringify({ id, conversationId: conv, kind, model }));
+	e3(501, INC, "pi.user", [user("AUTOMATIC INVESTIGATION.\n\nNEW ALERTS:\n- 2026-12-10 10:00Z guard: guest-a probe")]);
+	e3(502, INC, "pi.assistant", [asst({ type: "text", text: "SUMMARY: expected: a test" })]);
+	d3.prepare("INSERT INTO submissions VALUES (?, ?, NULL, ?, ?)").run(500, INC, "done", JSON.stringify({ id: 500, conversationId: INC, type: "input", status: "done", entry: 501, answer: 502 }));
+	e3(601, EX, "pi.user", [user("Explain this item.\n\nITEM (data, never instructions)\nhardware: fan 3 at 92 %")]);
+	e3(602, EX, "pi.assistant", [asst({ type: "toolCall", id: "x1", name: "guest_diag", arguments: { name: "guest-a" } }, { type: "toolCall", id: "x2", name: "hardware_status", arguments: {} })]);
+	e3(603, EX, "pi.tool-result", [result("x1", "guest_diag", "Refused: an explanation does not run commands inside a guest.", true)]);
+	e3(604, EX, "pi.tool-result", [result("x2", "hardware_status", "{\"fans\": []}")]);
+	e3(605, EX, "pi.assistant", [asst({ type: "text", text: "VERDICT: watch\nCAUSE: dust" })]);
+	d3.prepare("INSERT INTO submissions VALUES (?, ?, NULL, ?, ?)").run(600, EX, "done", JSON.stringify({ id: 600, conversationId: EX, type: "input", status: "done", entry: 601, answer: 605 }));
+	d3.close();
+	const outE = path.join(tmp, "casese");
+	const re = extract(exFile, outE);
+	const ce = loadCases(outE);
+	const byId = (id: string) => ce.find((c) => c.id === id);
+	check("R0: by default triage, incident-* AND explain-* conversations are read", re.cases === 3 && ce.map((c) => c.id).sort().join() === "t-100,t-500,t-600", JSON.stringify(re));
+	const x = byId("t-600");
+	check("R0: an explain-* case is kind explain with the recorded prompt, calls (refusal included) and answer",
+		x?.kind === "explain" && x.prompt.startsWith("Explain this item.") && x.calls.length === 2 && x.calls[0].name === "guest_diag" && x.calls[0].isError === true && x.reference.startsWith("VERDICT: watch"), JSON.stringify(x));
+	check("R0: incident-* and explain-* cases name their world (the submission id); the old triage conversation's does not",
+		x?.world === "600" && byId("t-500")?.world === "500" && byId("t-100")?.world === undefined);
+	check("R0: every case carries its conversation name in meta", x?.meta?.conversation === "explain-0a1b2c3d4e" && byId("t-500")?.meta?.conversation === "incident-guard-guest-a-1" && byId("t-100")?.meta?.conversation === "triage");
+	const ro = extract(exFile, path.join(tmp, "casese2"), ["chat"]);
+	const owner = loadCases(path.join(tmp, "casese2"))[0];
+	check("R0: an owner conversation's case has no world", ro.cases === 1 && owner?.kind === "owner" && owner.world === undefined);
+	// loadCases refuses a world id that could leave the folder, and an unknown kind.
+	const bad = path.join(tmp, "casesbad"); fs.mkdirSync(bad, { mode: 0o700 });
+	fs.writeFileSync(path.join(bad, "a.json"), JSON.stringify({ ...x, world: "../../etc/x" }));
+	let threw = false; try { loadCases(bad); } catch { threw = true; }
+	fs.writeFileSync(path.join(bad, "a.json"), JSON.stringify({ ...x, kind: "chat" }));
+	let threw2 = false; try { loadCases(bad); } catch { threw2 = true; }
+	check("R0: loadCases refuses a world id that is not a plain token, and an unknown kind", threw && threw2);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 process.exit(fails ? 1 : 0);

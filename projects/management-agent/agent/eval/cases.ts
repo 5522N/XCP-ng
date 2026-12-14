@@ -17,15 +17,26 @@ import path from "node:path";
  *  placeholders): replay must treat it as "not recorded", never as a real recorded error. Absent on every other call. */
 export type RecordedCall = { name: string; args: unknown; result: string; isError: boolean; missing?: true };
 
-/** One recorded investigation. `source` is the submission id (extracted) or a seed name (hand-written). */
+/** One recorded investigation. `source` is the submission id (extracted) or a seed name (hand-written).
+ *  RSI R0 (Ruling N): kind "explain" is an explanation run (an `explain-*` conversation), replayed with the explain engine's
+ *  turn limit and refusals. `world` (RSI R0, spec section 2) is the submission id the world snapshot was saved under
+ *  (`<world dir>/<world>.json.gz`, agent/src/world.ts); set for `incident-*` and `explain-*` cases, whose runs record one.
+ *  A case without it, or whose file is missing or unreadable, replays as class "tape". `meta` carries facts about where the
+ *  case came from that are not part of what the model is shown (the conversation name). */
 export type Case = {
 	id: string;
-	kind: "triage" | "owner";
+	kind: "triage" | "owner" | "explain";
 	source: string;
 	prompt: string;
 	calls: RecordedCall[];
 	reference: string;
+	world?: string;
+	meta?: { conversation?: string };
 };
+/** The case kinds checkCase accepts. */
+export const CASE_KINDS: readonly Case["kind"][] = ["triage", "owner", "explain"];
+/** A world id becomes a file name: the same plain-token rule world.ts uses for submission ids. */
+export const WORLD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** The person's verdict on a case's recorded answer. */
 export type Label = {
@@ -62,7 +73,9 @@ export function saveCase(dir: string, c: Case): void {
 
 /** Shape check for a parsed case file; a malformed file is an error naming the file, never a silent skip. */
 function checkCase(v: any, file: string): Case {
-	const ok = v && typeof v.id === "string" && (v.kind === "triage" || v.kind === "owner") && typeof v.source === "string"
+	const ok = v && typeof v.id === "string" && CASE_KINDS.includes(v.kind) && typeof v.source === "string"
+		&& (v.world === undefined || (typeof v.world === "string" && WORLD_ID_RE.test(v.world)))
+		&& (v.meta === undefined || (typeof v.meta === "object" && v.meta !== null && !Array.isArray(v.meta)))
 		&& typeof v.prompt === "string" && typeof v.reference === "string" && Array.isArray(v.calls)
 		&& v.calls.every((k: any) => k && typeof k.name === "string" && typeof k.result === "string" && typeof k.isError === "boolean");
 	if (!ok) throw new Error(`${file}: not a valid case`);

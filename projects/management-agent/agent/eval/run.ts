@@ -5,6 +5,7 @@
 //
 // Usage: node agent/eval/run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir>
 //                               [--only id,id] [--resume] [--max N] [--memory <entries.jsonl copy>]
+//                               [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>]
 //   (normally through run.sh, which loads SITE_*, model.conf's settings and the two tokens into this process's
 //   environment only, and always adds the tracked seed cases and their labels)
 //   --cases and --labels may be given more than once: the folders' cases are merged (a case id found twice is an error,
@@ -62,11 +63,21 @@
 // unreachable, a provider error) is not the model's behaviour: no line is written, the run goes on with the next case
 // and ends with exit code 2 and no summary, so a rerun with --resume tries those cases again.
 //
-// Limits: replay offers the read tools of createSkills plus sandbox_list (a plain-data definition, replay.ts); the
-// write tools and sandbox_exec are not installed. A call to a tool that is not installed is refused by the harness
+// RSI R0 (world replay, spec section 2): a case that names a world id (Case.world) and whose snapshot
+// <world dir>/<id>.json.gz loads (--world, default ~/.local/share/vmh000-xcpng/eval/world) is class "world": calls the tape does
+// not answer are answered from it through the real tools; any other case is class "tape". Calls neither answers go to the as-of
+// readers at the case's time (replay.ts caseAt; a case with no time gets none): LOG.md (--log, default this repository's
+// projects/xcpng-migration/LOG.md), metrics.db opened read-only (--metrics, default ~/.local/share/vmh000-xcpng/metrics.db) and
+// the --memory copy when given. A missing file switches its reader off with one line. Each result line carries `class` and
+// `sources` (calls per source: tape, world, asof, asof-rollup, stub, none); the summary sums them and counts the classes.
+// Explain cases (kind "explain") run with the explain engine's turn limit (explain-wire.ts EXPLAIN_MAX_TURNS).
+//
+// Limits: replay offers the read tools of createSkills plus sandbox_list (a plain-data definition, replay.ts), and for
+// triage cases the memory_draft stand-in; the write tools and sandbox_exec are not installed. A call to a tool that is not installed is refused by the harness
 // ("Tool <name> is not available") and counts in `calls` and `unmatched`, read back from the transcript. Case data,
 // answers and tool results are data: written as JSON, never executed or rendered.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -80,7 +91,11 @@ import { MEMORY_NONE } from "../src/memory-view.ts";
 // The file-name rule and the settings key are the gate's own (gate.ts runs its command line only when started
 // directly: importing it has no side effects).
 import { modelFileKey, settingsKey, type RunSettings } from "./gate.ts";
-import { memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type ToolDef } from "./replay.ts";
+import { caseAt, CALL_SOURCES, memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type CallSource, type ToolDef } from "./replay.ts";
+import { loadCaseWorld, worldVmNames } from "./world-replay.ts";
+import { asOfReaders, type AsOfReaders } from "./asof.ts";
+import { EXPLAIN_MAX_TURNS } from "../src/explain-wire.ts";
+import type { WorldSnapshot } from "../src/world.ts";
 import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
@@ -98,7 +113,8 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex");
  *  and what the model was served; memory-asof.ts decides which memory entries a with_memory case is served, final fix wave M9).
  *  A change to any of them makes every earlier line stale for --resume and the summary, so a run never mixes scores from two
  *  scorer versions; the summary carries it and the gate compares it like the settings. */
-export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
+// RSI R0: world-replay.ts and asof.ts decide what a replayed call is served, so they are part of it too.
+export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.ts", "./world-replay.ts", "./asof.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
 
 /** The hash of a case's content (what it asks and what replay serves). Any edit to the case gives a new hash. */
 export function caseHash(c: Case): string { return sha(JSON.stringify(c)).slice(0, 16); }
@@ -147,9 +163,15 @@ export function vmNamesOf(c: Case): string[] {
 	return [...out];
 }
 
-type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number; memory?: string };
+type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number; memory?: string; world: string; log: string; metrics: string };
+/** The defaults of --world, --log and --metrics (RSI R0): the Mac's eval world folder, this repository's LOG.md, the live
+ *  metrics store (opened READ-ONLY by asof.ts; never written). */
+const STATE = path.join(os.homedir(), ".local/share/vmh000-xcpng");
+export const DEFAULT_WORLD_DIR = path.join(STATE, "eval/world");
+export const DEFAULT_LOG_FILE = new URL("../../../xcpng-migration/LOG.md", import.meta.url).pathname;
+export const DEFAULT_METRICS_FILE = path.join(STATE, "metrics.db");
 function parseArgs(argv: string[]): Args {
-	const a: any = { resume: false, cases: [], labels: [] };
+	const a: any = { resume: false, cases: [], labels: [], world: DEFAULT_WORLD_DIR, log: DEFAULT_LOG_FILE, metrics: DEFAULT_METRICS_FILE };
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
 		const next = () => { const v = argv[++i]; if (v === undefined) throw new Error(`${k} needs a value`); return v; };
@@ -160,6 +182,9 @@ function parseArgs(argv: string[]): Args {
 		else if (k === "--only") a.only = new Set(next().split(",").map((s) => s.trim()).filter(Boolean));
 		else if (k === "--resume") a.resume = true;
 		else if (k === "--memory") a.memory = next();
+		else if (k === "--world") a.world = next();
+		else if (k === "--log") a.log = next();
+		else if (k === "--metrics") a.metrics = next();
 		else if (k === "--max") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max needs a whole number of 1 or more"); a.max = n; }
 		else throw new Error(`unknown argument ${k}`);
 	}
@@ -308,12 +333,15 @@ function watchBusy(w: Watch): { hit: Promise<"busy" | "status">; stop: () => voi
 	return { hit, stop: () => { stopped = true; if (timer) clearTimeout(timer); wake?.(); } };
 }
 
-/** Run one case in a fresh in-memory Harness with fresh replay tools, submitting `prompt` (see promptFor). */
-async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string, models: any, compaction: CompactionPolicy, limitMs: number, w: Watch) {
-	// Triage cases get the per-incident conversation's turn limit, owner cases the main agent's.
-	const maxTurns = c.kind === "triage" ? TRIAGE_MAX_TURNS : MAX_TURNS;
+/** Run one case in a fresh in-memory Harness with fresh replay tools, submitting `prompt` (see promptFor). `rw` is the case's
+ *  world snapshot and as-of readers (RSI R0), either null. */
+async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string, models: any, compaction: CompactionPolicy, limitMs: number, w: Watch,
+	rw: { world: WorldSnapshot | null; asof: AsOfReaders | null } = { world: null, asof: null }) {
+	// Triage cases get the per-incident conversation's turn limit, explain cases the explain engine's, owner cases the main agent's.
+	const maxTurns = c.kind === "triage" ? TRIAGE_MAX_TURNS : c.kind === "explain" ? EXPLAIN_MAX_TURNS : MAX_TURNS;
 	// The case as submitted: replay's `seen` (the scorer's grounding source) starts with the prompt the model really got.
-	const rt = replayTools({ ...c, prompt }, defs);
+	const rt = replayTools({ ...c, prompt }, defs, rw);
+	const installed = new Set(rt.tools.map((t: any) => String(t.name)));
 	const registry = createRegistry();
 	registry.install(defineExtension({ name: "vmh000-replay", tools: rt.tools as any }));
 	// The live agent's settings (main.ts): stream timeout, retries and the compaction policy from model.conf.
@@ -342,7 +370,7 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 		if (timer) clearTimeout(timer);
 		watch.stop();
 	}
-	const stray = conv ? await uninstalledCalls(conv, new Set(defs.map((d) => d.name))) : 0;
+	const stray = conv ? await uninstalledCalls(conv, installed) : 0;
 	// Stop whatever still runs (a timed-out or aborted model call keeps going otherwise, holding the model slot), then
 	// close; neither may hang the run.
 	const bounded = (p: Promise<unknown>) => Promise.race([p.catch(() => undefined), new Promise((r) => setTimeout(r, 10_000))]);
@@ -350,11 +378,13 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 	await bounded(harness.close(context));
 	// Calls to tools that are not installed count as calls (budget) and as unmatched (no recording served).
 	const st = rt.stats();
-	return { outcome, seen: rt.seen, stats: { calls: st.calls + stray, unmatched: st.unmatched + stray } };
+	// A call to a tool not installed is answered by nobody: it counts as a "none" source too.
+	const sources = { ...st.sources, none: st.sources.none + stray };
+	return { outcome, seen: rt.seen, stats: { calls: st.calls + stray, unmatched: st.unmatched + stray, sources } };
 }
 
 async function main(): Promise<number> {
-	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N]";
+	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N] [--memory <copy>] [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>]";
 	let a: Args;
 	try { a = parseArgs(process.argv.slice(2)); }
 	catch (e: any) { say(`eval: ${e.message}; ${usage}`); return 64; }
@@ -387,6 +417,10 @@ async function main(): Promise<number> {
 		catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
 	}
 	if (!all.length) { say(`eval: no cases in ${a.cases.join(", ")}`); return 65; }
+	// RSI R0: a reader whose file is missing is off (said once); the run goes on with what there is.
+	const logFile = fs.existsSync(a.log) ? a.log : null, metricsFile = fs.existsSync(a.metrics) ? a.metrics : null;
+	if (!logFile) say(`eval: no LOG.md at ${a.log}: log_recent gets no as-of answers`);
+	if (!metricsFile) say(`eval: no metrics store at ${a.metrics}: metrics_query gets no as-of answers`);
 	const selected = a.only ? all.filter((c) => a.only!.has(c.id)) : all;
 	if (!selected.length) { say("eval: --only names no case in the cases folders"); return 65; }
 	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
@@ -464,11 +498,18 @@ async function main(): Promise<number> {
 		catch (e: any) { say(`eval: ${e.message}; no summary written`); return e instanceof BusyTooLong ? 5 : 3; }
 		const t0 = Date.now();
 		const p = u.p;
-		const r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w);
+		// RSI R0: the case's world snapshot (class "world" or "tape") and its as-of readers, closed when the case ends.
+		const { world, cls } = loadCaseWorld(c, a.world);
+		const at = caseAt(c, world);
+		const asof = at ? asOfReaders({ logFile, metricsFile, memory: a.memory !== undefined ? memEntries : null, at, vmNames: worldVmNames(world) }) : null;
+		let r: Awaited<ReturnType<typeof runCase>>;
+		try { r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w, { world, asof }); }
+		finally { asof?.close(); }
 		const label = labelOf(c);
 		const tag = u.variants.map((v) => v ?? "").filter(Boolean).join("+");
 		const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, at: new Date().toISOString(), ms: Date.now() - t0,
-			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how, ...(p.context ? { context: p.context } : {}) };
+			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how, ...(p.context ? { context: p.context } : {}),
+			class: cls, sources: r.stats.sources };
 		// Memory runs: each line names its variant, the memory copy it was scored with, how many entries it was served, and
 		// whether the run was shared by both variants (identical prompts).
 		const memoryStamp = (v: Variant) => ({ variant: v, memoryHash, memoryEntries: v === "with" ? u.entries : 0, ...(u.variants.length > 1 ? { sharedRun: true } : {}) });
@@ -545,6 +586,9 @@ function writeSummary(t: Today, resFile: string, sumFile: string, labels: Map<st
 		triageRendered: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered").length,
 		triageRecorded: rows.filter((l) => l.kind === "triage" && l.prompt !== "rendered").length,
 		triagePlaceholderContext: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered" && l.context === "placeholder").length,
+		// RSI R0: the case classes and the calls per source over the counted lines (a line from before R0 has neither).
+		worldCases: rows.filter((l) => l.class === "world").length, tapeCases: rows.filter((l) => l.class !== "world").length,
+		sources: Object.fromEntries(CALL_SOURCES.map((k: CallSource) => [k, rows.reduce((n, l) => n + (typeof l.sources?.[k] === "number" ? l.sources[k] : 0), 0)])),
 		at: new Date().toISOString() };
 	write600(sumFile, JSON.stringify(sum, null, 2) + "\n");
 	return sum;

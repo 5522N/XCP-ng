@@ -25,7 +25,7 @@ import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, 
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { RemoteExecutionEnv, sshConnection, type SshTarget } from "@earendil-works/pi-env";
-import { brokerGet, brokerPost, foreignSandbox, openWindowFor, type BrokerConfig } from "./skills.ts";
+import { brokerGet, brokerPost, foreignSandbox, openWindowFor, type BrokerConfig, type BrokerGetter } from "./skills.ts";
 import { Approval, DECISION_KEY, planKey, type OwnerOf } from "./writes.ts";
 /** The main conversation is the administrator over all owners (owner's decision, 2026-11-30); keep in step with the
  *  broker's ADMIN_OWNER. Every other conversation sees and works in its own owner's sandboxes only. */
@@ -169,6 +169,9 @@ export interface SandboxDeps {
 	knownHosts?: string;
 	/** builds the execution environment for one sandbox (default: pi-env's daemon over ssh) */
 	newEnv?: (target: SshTarget, name: string) => RemoteExecutionEnv;
+	/** RSI R0 (eval/world-replay.ts): the broker reads of sandbox_list (its list and the delegated-window check), instead of
+	 *  brokerGet. Only the eval's replay passes one; the live agent passes none, so nothing changes there. */
+	get?: BrokerGetter;
 }
 
 /** Seam review (2026-12-03): why a sandbox record cannot take a command now, or undefined when it can. Checked before a
@@ -198,6 +201,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 	const noProgram = typeof made === "string" ? made : undefined; // key present, capped ssh program unusable
 	log(ssh ? "sandbox: key and jump route ready" : noProgram ? `sandbox: ${noProgram}; sandbox_exec is unavailable` : "sandbox: no sandbox key mounted; sandbox_exec is unavailable");
 	const known = deps.knownHosts ?? KNOWN;
+	/** sandbox_list's broker reads (deps.get: the eval's replay); brokerGet live. */
+	const listGet: BrokerGetter = deps.get ?? brokerGet;
 	const newEnv = deps.newEnv ?? ((target: SshTarget, name: string) =>
 		new RemoteExecutionEnv({ connection: sshConnection(target).connection, id: `pi-env:${name}`, cwd: "/home/ops" }));
 	// One environment per sandbox VM (by uuid), remembered with the address and name it was built for: the ssh target
@@ -268,8 +273,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		execute: async (_a: any, api: any) => {
 			// n3: the system conversations (triage, watch, and explain since roadmap 3.6, Ruling K) own no sandboxes and work in none.
 			const owner = ((o) => (o === "triage" || o === "watch" || o === "explain" ? undefined : o))(await ownerOf(api?.conversationId));
-			{ const w = await openWindowFor(cfg, owner, api?.signal); if (w) return { output: [{ type: "text" as const, text: `Refused: this conversation holds a delegated window (${w.id}); it has no sandbox tools until the window ends.` }], isError: true }; }
-			const all: any = await brokerGet(cfg, "sandboxes", api?.signal);
+			{ const w = await openWindowFor(cfg, owner, api?.signal, listGet); if (w) return { output: [{ type: "text" as const, text: `Refused: this conversation holds a delegated window (${w.id}); it has no sandbox tools until the window ends.` }], isError: true }; }
+			const all: any = await listGet(cfg, "sandboxes", api?.signal);
 			// Close the environments of sandboxes the broker no longer lists (destroyed), using the full unfiltered list,
 			// and only when it is a well-formed list whose every entry carries a uuid: a malformed answer evicts nothing.
 			if (Array.isArray(all?.sandboxes) && all.sandboxes.every((s: any) => typeof s?.uuid === "string")) {
