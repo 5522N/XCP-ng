@@ -221,17 +221,20 @@ the hand-written `overnight-*.zsh` scripts. In order:
 
 1. `~/.local/share/vmh000-xcpng/eval/OFF` exists: exit at once, no work, no LOG.md line (the switch for a night or longer; remove
    the file to resume; `launchctl bootout gui/$(id -u)/local.vmh000.eval-nightly` removes the job).
-2. Its own lock, `eval/.nightly.lock` (one nightly or bootstrap at a time; a lock whose process is gone is taken over). It holds no
-   ops lock: it changes nothing on the host.
+2. Its own lock, `eval/.nightly.lock` (one nightly or bootstrap at a time; a lock whose process is gone, or older than 8 hours, is
+   taken over). It holds no ops lock: it changes nothing on the host. A TERM, HUP or INT is passed on to the intake or run in hand,
+   which ends before the lock is freed (no line, no marker that night).
 3. On Mondays, the epoch promotion (`nightly.ts promote`, `promoteEpoch`).
 4. Intake: `docker cp` copies FROM the container (the store with its `-wal` and `-shm`, `explanations.json`, and the world
    snapshots not copied before, by name into `eval/world/`), a copy of the memory entries, then `nightly.ts intake` on the copies,
    with clef in shadow inside the window: loaded lazily before the first question (a load-only call with its own 120 s limit,
    only while the agent is not busy; the load time goes to the job log), every question after the agent's busy check, unloaded
    after the burst (also when no question followed the load). Nights with no new case never load clef. A failed intake does not
-   stop the night.
+   stop the night. The tokens are loaded (through `secrets.sh`) only after the docker copies, just before
+   intake.
 5. The baseline: `run.sh --cases eval/cases/open --labels eval/labels.json --model <AGENT_MODEL> --runs 5 --sealed --until 07:30
-   --resume`, only when the job is between 01:00 and 07:30 local, checked again right before the run. A job launchd fires late
+   --resume`, only when the job is between 01:00 and 07:20 local, checked again right before the run (10 minutes' margin: run.ts
+   computes its `--until` deadline when it starts, and one computed after 07:30 rolls to the next day). A job launchd fires late
    (the Mac asleep at 01:00 and woken at 08:10) does its intake and skips the run ("skipped: started after 07:30"): `--until`
    would otherwise roll to 07:30 the next day and run through the owner's day. Exit 6 (cut at 07:30) is a normal night.
 6. ONE line in `projects/xcpng-migration/LOG.md` through `log-append.py`, then the marker `eval/nightly/<date>.done` LAST (it says
@@ -244,7 +247,7 @@ the hand-written `overnight-*.zsh` scripts. In order:
 
 (one line in the file). The time is when the line was written. **epoch** is the active epoch; **block** the newest block of 5 runs
 on disk and whether it is complete. A note in brackets after it says why tonight's figures may not be tonight's: `run cut at 07:30`
-(the block is finished the next night), `run skipped: started after 07:30`, `run ended with cases unscored`, `run stopped: agent
+(the block is finished the next night), `run skipped: started after 07:30`, `run skipped: under 10 minutes before 07:30`, `run ended with cases unscored`, `run stopped: agent
 status unreadable`, `run stopped: agent busy too long`, `run failed (exit N)`, `figures of block N` (the figures are an earlier
 block's) and `figures from <UTC time>` (they were not written tonight). **open** and **sealed** are the pass rates (fractions) of
 the reviewed cases with their 95 % bootstrap interval; `too few` below 10 reviewed sealed cases. **unanswered** is the share of

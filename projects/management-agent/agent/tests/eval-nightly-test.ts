@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentBusy, bootstrap, formatLine, lazyClef, newestSummary, runNote, speedOf, unansweredByClass, type LineInput } from "../eval/nightly.ts";
+import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, newestSummary, runNote, speedOf, unansweredByClass, type LineInput } from "../eval/nightly.ts";
 import type { ClefClient } from "../eval/clef-types.ts";
 
 let fails = 0;
@@ -44,6 +44,25 @@ check("speed from the status body", JSON.stringify(speedOf({ speed: { owner: { p
 	const u = unansweredByClass(lines, [6, 7, 8, 9, 10]);
 	check("unanswered share per class over the block (last line per case and run)", u.world === 0.1 && u.tape === 0.5, JSON.stringify(u));
 	check("no calls gives null", unansweredByClass([], [1]).world === null);
+}
+
+// ---- gatherLine: lines on disk without any summary file (a first block that spans nights, a cut night) ----
+{
+	const evalDir = path.join(scratch, "eval-gather"), res = path.join(evalDir, "results");
+	fs.mkdirSync(res, { recursive: true });
+	const now = new Date(2026, 11, 22, 7, 31);
+	const ep = "2026-12-21";
+	fs.writeFileSync(path.join(res, `m__abcdefabcdef__e${ep}.jsonl`), [
+		{ id: "a", run: 6, class: "world", sources: { world: 3, none: 1 } },
+		{ id: "a", run: 2, class: "world", sources: { none: 9 } }, // block 1: not tonight's
+	].map((l) => JSON.stringify(l)).join("\n") + "\n");
+	const g = gatherLine({ evalDir, resultsDir: res, model: "m", pv: "abcdefabcdef", startedMs: now.getTime() - 3600_000, now, run: 6, intake: { added: 0 }, status: null });
+	const line = formatLine(g);
+	check("no summary file: the block on disk is in progress and the unanswered share is that block's", g.summary === null && g.maxRun === 6 && g.unanswered.world === 0.25
+		&& line.startsWith("epoch 2026-12-21, block 2 in progress (run cut at 07:30); open no figures yet") && /unanswered world 25\.0 %, tape n\/a/.test(line), line);
+	const g2 = gatherLine({ evalDir, resultsDir: res, model: "m", startedMs: 0, now, run: 0, intake: { added: 0 }, status: null });
+	check("without a prompt version the newest results file of the model and epoch is read", g2.maxRun === 6, JSON.stringify(g2));
+	check("run note for under 10 minutes", runNote("skipped-short") === "run skipped: under 10 minutes before 07:30");
 }
 
 // ---- newestSummary ----------------------------------------------------------------------------------------------------

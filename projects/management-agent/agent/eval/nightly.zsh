@@ -17,7 +17,7 @@
 #      world snapshots by name) and of the memory entries, then nightly.ts intake on the copies, with the shadow clef client only
 #      inside the window (lazy warm-up, busy check before every call, unloaded after the burst). A failed intake still runs the
 #      baseline; the LOG line names the failure.
-#   5. the window: the run starts only between 01:00 and 07:30 local, checked again right before it (a launchd job fired late,
+#   5. the window: the run starts only between 01:00 and 07:20 local (10 minutes' margin before --until 07:30), checked again right before it (a launchd job fired late,
 #      e.g. a missed 01:00 at an 08:10 wake, would otherwise run until 07:30 TOMORROW: --until rolls over). Outside it the run is
 #      skipped ("run skipped: started after 07:30").
 #   6. the baseline: run.sh --cases <eval>/cases/open [--labels <eval>/labels.json] --model <current model> --runs 5 --sealed
@@ -36,9 +36,9 @@
 # no copies are made), EVAL_INTAKE_CMD and EVAL_RUN_CMD (stub commands for the intake and run steps, given the real arguments),
 # EVAL_STATUS_FILE (a GET /api/status body), EVAL_MODEL and EVAL_PV. None of these is read outside a dry run.
 emulate -L zsh
-# pipe_fail: a failing log-append.py is seen through the print pipe. extended_glob: the `##` patterns below (snapshot names,
-# the clef model name) need it; without it they match nothing at all.
-setopt pipe_fail extended_glob
+# pipe_fail: a failing log-append.py is seen through the print pipe. NOT extended_glob: site.sh, model.sh and secrets.sh are
+# sourced here as run.sh sources them (without it); the name checks below use regular expressions (=~) instead.
+setopt pipe_fail
 
 here=${0:A:h}
 agent_dir=${here:h}
@@ -65,12 +65,26 @@ start_s=$now_s
 
 # The clock for the window check: the dry run's fixed clock, else the real one (read again at each check).
 clock_s() { if (( dry )); then print -r -- $now_s; else date +%s; fi }
-# 0 when the given epoch seconds fall in 01:00 <= t < 07:30 local; 1 before 01:00, 2 at or after 07:30.
+# 0 when the given epoch seconds fall in 01:00 <= t < 07:20 local; 1 before 01:00, 2 at or after 07:30, 3 in 07:20-07:30.
+# The run needs 0: with under 10 minutes left, run.ts could compute its --until deadline after 07:30 and roll it to the NEXT
+# day's 07:30 (untilDeadline), running through the owner's day. Clef needs 0 or 3 (it is bounded by its own limits).
 window() {
   local hm=$(date -r $1 +%H%M)
   if (( 10#$hm < 100 )); then return 1; fi
   if (( 10#$hm >= 730 )); then return 2; fi
+  if (( 10#$hm >= 720 )); then return 3; fi
   return 0
+}
+# A child run in the background and waited for, so a TERM/HUP/INT to the job reaches it (a zsh signal trap runs at once, while a
+# FOREGROUND child is still going: an exit there would abandon the child and free the lock under it). Sets child_rc.
+child=""
+child_rc=0
+run_child() {
+  "$@" &
+  child=$!
+  wait $child
+  child_rc=$?
+  child=""
 }
 
 # ---- 1. the OFF switch (before anything else, the lock included) ----
@@ -100,13 +114,22 @@ cleanup() {
 }
 # EXIT trap at the script's top level (zsh runs a function's EXIT trap when the FUNCTION returns).
 trap cleanup EXIT
-trap 'exit 143' TERM HUP INT
+# A signal: pass it on to the child in hand, wait for it, then exit (the EXIT trap frees the lock after the child is gone).
+on_signal() {
+  if [[ -n $child ]]; then kill -TERM $child 2>/dev/null; wait $child 2>/dev/null; fi
+  exit 143
+}
+trap on_signal TERM HUP INT
+# A lock older than this is stale whatever its pid says (a reused pid must not block every later night): the job's longest
+# night is 01:00 to about 07:30.
+LOCK_MAX_S=28800
 take_lock() {
   if mkdir -m 700 $lock 2>/dev/null; then print -r -- $$ > $lock/pid; owned=1; return 0; fi
   local other=$(cat $lock/pid 2>/dev/null)
-  if [[ $other == <-> ]] && kill -0 $other 2>/dev/null; then return 1; fi
+  local age=$(( $(date +%s) - $(/usr/bin/stat -f %m $lock 2>/dev/null || date +%s) ))
+  if [[ $other == <-> ]] && kill -0 $other 2>/dev/null && (( age < LOCK_MAX_S )); then return 1; fi
   # A stale lock (its holder is gone, or it never wrote a pid): taken over once.
-  say "taking over a stale lock (pid ${other:-none})"
+  say "taking over a stale lock (pid ${other:-none}, ${age} s old)"
   rm -f -- $lock/pid; rmdir -- $lock 2>/dev/null
   if mkdir -m 700 $lock 2>/dev/null; then print -r -- $$ > $lock/pid; owned=1; return 0; fi
   return 1
@@ -140,13 +163,6 @@ fi
 promote_out=$(node $here/nightly.ts promote --eval-dir $eval_dir --now ${now_s}000 2>&1)
 say "${promote_out//$'\n'/ | }"
 
-# The tokens (live only): through secrets.sh's loader, exported to the node children; the admin token never reaches them.
-if (( ! dry )); then
-  source $mig/scripts/secrets.sh
-  secret_load AGENT_LLM_TOKEN AGENT_API_TOKEN || say "tokens not loaded: clef and the live speed figures are off tonight"
-  unset AGENT_LLM_ADMIN_TOKEN
-fi
-
 # ---- 4. intake ----
 copies=$(mktemp -d $eval_dir/.nightly-XXXXXX) || { say "no scratch folder"; exit 1 }
 intake_rc=0
@@ -170,9 +186,15 @@ if (( copy )); then
   mkdir -p -m 700 $eval_dir/world
   wn=0
   for n in ${(f)"$($docker_cmd exec vmh000-agent ls /data/world 2>/dev/null)"}; do
-    [[ $n == [A-Za-z0-9_-]##.json.gz && ${#n} -le 72 ]] || continue
+    [[ $n =~ '^[A-Za-z0-9_-]+\.json\.gz$' && ${#n} -le 72 ]] || continue
     [[ -e $eval_dir/world/$n ]] && continue
-    $docker_cmd cp vmh000-agent:/data/world/$n $eval_dir/world/$n >/dev/null 2>&1 && chmod 600 $eval_dir/world/$n && wn=$((wn+1))
+    # Copied under a temporary name and moved into place only when whole: a failed copy leaves no partial snapshot that a
+    # later night would skip as already copied.
+    if $docker_cmd cp vmh000-agent:/data/world/$n $copies/snap.part >/dev/null 2>&1 && chmod 600 $copies/snap.part; then
+      \mv -f $copies/snap.part $eval_dir/world/$n && wn=$((wn+1))
+    else
+      rm -f -- $copies/snap.part
+    fi
   done
   say "world snapshots copied: $wn"
 else
@@ -190,22 +212,31 @@ judge=$HOME/.local/share/vmh000-xcpng/agent-llm-judge.json
 [[ -r $judge ]] && clef_model=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model",""))' $judge 2>/dev/null)
 [[ -z $clef_model ]] && clef_model=${AGENT_LOGSWEEP_JUDGE:-}
 clef_args=()
-if [[ $clef_model == [A-Za-z0-9._:/-]## ]] && window $(clock_s); then
+window $(clock_s)
+cw=$?
+if [[ $clef_model =~ '^[A-Za-z0-9._:/-]+$' ]] && (( cw == 0 || cw == 3 )); then
   export EVAL_CLEF_MODEL=$clef_model
   clef_args=(--clef)
 else
   say "clef off tonight (no model, or outside 01:00-07:30)"
+fi
+# The tokens (live only), loaded only now (the docker calls above never see them): through secrets.sh's loader, exported to
+# the node children; the model proxy's admin token never reaches them.
+if (( ! dry )); then
+  source $mig/scripts/secrets.sh
+  secret_load AGENT_LLM_TOKEN AGENT_API_TOKEN || say "tokens not loaded: clef and the live speed figures are off tonight"
+  unset AGENT_LLM_ADMIN_TOKEN
 fi
 intake_args=(intake --eval-dir $eval_dir --store $copies/agent.sqlite --world $eval_dir/world --explanations $copies/explanations.json --memory $copies/entries.jsonl $clef_args)
 if (( ! ok )); then
   intake_rc=1
 elif (( dry )); then
   # The dry run's intake is a stub given the same arguments (EVAL_INTAKE_CMD); none = nothing new.
-  if [[ -n ${EVAL_INTAKE_CMD:-} ]]; then ${=EVAL_INTAKE_CMD} $intake_args > $copies/intake.json; intake_rc=$?
+  if [[ -n ${EVAL_INTAKE_CMD:-} ]]; then run_child ${=EVAL_INTAKE_CMD} $intake_args > $copies/intake.json; intake_rc=$child_rc
   else print -r -- '{"added":0}' > $copies/intake.json; fi
 else
-  node $here/nightly.ts $intake_args > $copies/intake.json
-  intake_rc=$?
+  run_child node $here/nightly.ts $intake_args > $copies/intake.json
+  intake_rc=$child_rc
 fi
 if (( intake_rc != 0 )); then
   [[ -z $intake_why ]] && intake_why="exit $intake_rc"
@@ -221,13 +252,16 @@ w=$?
 if (( w == 2 )); then
   run_rc=skipped-late
   say "skipped: started after 07:30"
+elif (( w == 3 )); then
+  run_rc=skipped-short
+  say "skipped: under 10 minutes before 07:30"
 elif (( w == 1 )); then
   run_rc=skipped-off-window
   say "skipped: outside 01:00-07:30"
 elif (( dry )); then
   if [[ -n ${EVAL_RUN_CMD:-} ]]; then
-    ${=EVAL_RUN_CMD} --model $model --runs 5 --sealed --until 07:30 --resume
-    run_rc=$?
+    run_child ${=EVAL_RUN_CMD} --model $model --runs 5 --sealed --until 07:30 --resume
+    run_rc=$child_rc
   else
     run_rc=dryrun
   fi
@@ -235,8 +269,8 @@ else
   mkdir -p -m 700 $eval_dir/cases/open
   run_args=(--cases $eval_dir/cases/open)
   [[ -f $eval_dir/labels.json ]] && run_args+=(--labels $eval_dir/labels.json)
-  zsh $here/run.sh $run_args --model $model --runs 5 --sealed --until 07:30 --resume
-  run_rc=$?
+  run_child zsh $here/run.sh $run_args --model $model --runs 5 --sealed --until 07:30 --resume
+  run_rc=$child_rc
 fi
 say "run: $run_rc"
 

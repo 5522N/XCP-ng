@@ -1369,8 +1369,11 @@ createServer(guarded(async (req, res) => {
 			let busy: boolean | undefined;
 			try { busy = (await harness.inspect(context)).submissions.length > 0; } catch { busy = undefined; }
 			// RSI R0 Task 9: `speed` (the self duty's figures, speed.ts; numbers and class names only, as MCP agent_status gives
-			// them) so the nightly eval job's morning LOG line can give the live owner and triage p90 with the agent token.
-			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...statusNames(await namesMap(), await archivedMap()) }, ...(busy === undefined ? {} : { busy }), speed: speedView(scheduler, Date.now()) });
+			// them) so the nightly eval job's morning LOG line can give the live owner and triage p90 with the agent token. Left out
+			// (never failing the route) if it cannot be computed, as `busy` is: the runner, cli.ts status and set-model.sh read this route.
+			let speed: unknown;
+			try { speed = speedView(scheduler, Date.now()); } catch { speed = undefined; }
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...statusNames(await namesMap(), await archivedMap()) }, ...(busy === undefined ? {} : { busy }), ...(speed === undefined ? {} : { speed }) });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });

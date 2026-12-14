@@ -37,6 +37,7 @@ print -r -- "{\"added\":3,\"sealed\":1,\"corrections\":0,\"skipped\":{},\"classe
 # The run stub: records its arguments and writes a Summary v2 and two result lines for model test-model, prompt abcdefabcdef.
 print -r -- '#!/bin/zsh
 print -r -- "run $*" >> $STUB_ORDER
+if [[ -n ${STUB_RUN_SLEEP:-} ]]; then print -r -- $$ > $STUB_ORDER.pid; sleep $STUB_RUN_SLEEP; fi
 mkdir -p $EVAL_DIR/results
 ep=$(ls $EVAL_DIR/epochs 2>/dev/null | sort | tail -1); ep=${ep%.json}; [[ -z $ep ]] && ep=2026-12-21
 at=$(date -u -r $EVAL_NOW_S +%Y-%m-%dT%H:%M:%S.000Z)
@@ -51,6 +52,7 @@ ts() { date -j -f '%Y-%m-%d %H:%M' "$1" +%s }
 MON_0200=$(ts '2026-12-21 02:00')
 TUE_0200=$(ts '2026-12-22 02:00')
 MON_0810=$(ts '2026-12-21 08:10')
+MON_0725=$(ts '2026-12-21 07:25')
 
 # A fresh scenario: its own eval folder (mode 700), LOG.md with one earlier entry, order file.
 n=0
@@ -124,6 +126,12 @@ t "late start: the line says skipped" grep -q '(run skipped: started after 07:30
 t "late start: the job log says skipped" grep -q 'skipped: started after 07:30' $S/out-$n
 t "late start: one line" [ "$(lines_of)" = 1 ]
 
+# 4b. Under 10 minutes before 07:30: no run (run.ts's deadline could roll to tomorrow), but clef may still be used by intake.
+fresh
+job_run EVAL_NOW_S=$MON_0725
+t "07:25: run.sh NOT called" [ -z "$(grep '^run ' $O)" ]
+t "07:25: the line says why" grep -q '(run skipped: under 10 minutes before 07:30)' $L
+
 # 5. A Tuesday on a fresh folder: no epoch is promoted (Mondays only).
 fresh
 job_run EVAL_NOW_S=$TUE_0200
@@ -148,10 +156,31 @@ t "lock held: no step, no line" [ ! -s $O -a "$(lines_of)" = 0 ]
 t "lock held: the holder's lock is left alone" [ "$(cat $E/.nightly.lock/pid)" = "$$" ]
 rm -rf -- $E/.nightly.lock
 fresh
+mkdir -m 700 $E/.nightly.lock && print -r -- $$ > $E/.nightly.lock/pid && touch -t 202001010000 $E/.nightly.lock
+job_run EVAL_NOW_S=$MON_0200
+t "a lock older than 8 h is stale even when its pid lives (pid reuse)" [ "$(lines_of)" = 1 ]
+fresh
 mkdir -m 700 $E/.nightly.lock && print -r -- 999999 > $E/.nightly.lock/pid
 job_run EVAL_NOW_S=$MON_0200
 t "stale lock: taken over, the night runs" [ "$(lines_of)" = 1 ]
-t "stale lock: said in the job log" grep -q 'taking over a stale lock (pid 999999)' $S/out-$n
+t "stale lock: said in the job log" grep -q 'taking over a stale lock (pid 999999,' $S/out-$n
+
+# 7b. TERM while the run is in hand: passed on to the child, which ends; no line, no marker, the lock freed after the child.
+fresh
+env -i PATH=$S/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=$S/home TMPDIR=$S \
+  EVAL_DRYRUN=1 EVAL_DIR=$E EVAL_LOG_FILE=$L EVAL_MODEL=test-model EVAL_PV=abcdefabcdef EVAL_STATUS_FILE=$S/status.json \
+  EVAL_INTAKE_CMD=$S/bin/stub-intake EVAL_RUN_CMD=$S/bin/stub-run STUB_ORDER=$O STUB_RUN_SLEEP=30 EVAL_NOW_S=$MON_0200 zsh $job > $S/out-term 2>&1 &
+jp=$!
+for i in {1..100}; do [[ -s $O.pid ]] && break; sleep 0.1; done
+kill -TERM $jp
+wait $jp
+rc=$?
+t "TERM: the job exits 143" [ $rc = 143 ]
+sleep 0.3
+child_gone() { [[ -s $O.pid ]] && ! kill -0 $(cat $O.pid) 2>/dev/null }
+t "TERM: the run child was ended" child_gone
+t "TERM: the lock is gone" [ ! -e $E/.nightly.lock ]
+t "TERM: no LOG line, no marker" [ "$(lines_of)" = 0 -a ! -e $E/nightly ]
 
 # 8. The eval folder must be mode 700.
 fresh

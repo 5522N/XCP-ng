@@ -8,7 +8,7 @@
 //        intake() on the COPIES the job made, with the shadow clef client when --clef is given and the tokens are in the
 //        environment, and with review packets when the SITE_* environment is complete. Prints ONE JSON line (the counts) on
 //        stdout; messages go to stderr, one line each.
-//   node agent/eval/nightly.ts line      --eval-dir <dir> --model <id> --results <dir> --run-exit <n|skipped-late|skipped-off|dryrun>
+//   node agent/eval/nightly.ts line      --eval-dir <dir> --model <id> --results <dir> --run-exit <n|skipped-late|skipped-short|skipped-off-window|dryrun>
 //        --started <ms> [--pv <version>] [--intake <file with intake's JSON line> | --intake-failed <why>] [--status-file <json>] [--now <ms>]
 //        Prints the text of the morning LOG.md line (without its "**HH:MM Eval nightly** (eval job): " head, which the
 //        driver adds with log-append.py). Reads the newest Summary v2 file of this model and epoch, the result lines of its
@@ -149,7 +149,7 @@ export type LineInput = {
 	epoch: string;
 	/** the newest summary (null: no figures yet), whether it was written during this job, and the newest run index on disk */
 	summary: Summary | null; fresh: boolean; maxRun: number;
-	/** run.sh's exit, or why the run step did not run */ run: number | "skipped-late" | "skipped-off-window" | "dryrun";
+	/** run.sh's exit, or why the run step did not run */ run: number | "skipped-late" | "skipped-short" | "skipped-off-window" | "dryrun";
 	unanswered: { world: number | null; tape: number | null };
 	/** intake's counts, or why it failed */ intake: { added: number } | { failed: string };
 	queue: number; spotDue: number;
@@ -166,6 +166,7 @@ export function runNote(run: LineInput["run"]): string {
 	if (run === 0) return "";
 	if (run === 6) return "run cut at 07:30";
 	if (run === "skipped-late") return "run skipped: started after 07:30";
+	if (run === "skipped-short") return "run skipped: under 10 minutes before 07:30";
 	if (run === "skipped-off-window") return "run skipped: outside 01:00-07:30";
 	if (run === "dryrun") return "dry run";
 	if (run === 2) return "run ended with cases unscored";
@@ -190,7 +191,7 @@ export function formatLine(i: LineInput): string {
 	let head: string;
 	let figures: string;
 	if (!i.summary) {
-		head = `epoch ${i.epoch}, block ${i.maxRun > 0 ? `${Math.floor((i.maxRun - 1) / 5) + 1} in progress` : "none yet"}`;
+		head = `epoch ${i.epoch}, block ${i.maxRun > 0 ? `${Math.floor((i.maxRun - 1) / NIGHTLY_RUNS) + 1} in progress` : "none yet"}`;
 		figures = "open no figures yet; sealed no figures yet";
 	} else {
 		const s = i.summary;
@@ -219,16 +220,39 @@ export function speedOf(status: any): { owner: number | null; triage: number | n
 	return { owner: v(sp.owner?.p90_s), triage: v(sp.triage?.p90_s) };
 }
 
+/** Runs per block in the nightly (run.sh --runs 5): the block size when no summary says otherwise. */
+export const NIGHTLY_RUNS = 5;
+
+/** The base name of the most recently changed results file (`<model>__<pv>__e<epoch>.jsonl`) of a model and epoch, or null. */
+function newestResultsBase(resultsDir: string, model: string, epoch: string): string | null {
+	let names: string[] = [];
+	try { names = fs.readdirSync(resultsDir); } catch { return null; }
+	const key = modelFileKey(model);
+	let best: { base: string; m: number } | null = null;
+	for (const n of names) {
+		const m = /^(.+)__([^_]+)__e(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(n);
+		if (!m || m[1] !== key || m[3] !== epoch) continue;
+		let t = 0;
+		try { t = fs.statSync(path.join(resultsDir, n)).mtimeMs; } catch { continue; }
+		if (!best || t > best.m) best = { base: n.slice(0, -".jsonl".length), m: t };
+	}
+	return best?.base ?? null;
+}
+
 /** Gather the line's inputs from the eval folder (pure apart from reading files). */
 export function gatherLine(o: { evalDir: string; resultsDir: string; model: string; pv?: string; startedMs: number; now: Date; run: LineInput["run"]; intake: LineInput["intake"]; status: any }): LineInput {
 	const epoch = activeEpoch(o.evalDir, o.now);
 	const found = newestSummary(o.resultsDir, o.model, epoch, o.pv);
-	// The lines of this model and epoch (open and sealed), for the newest run index and the unanswered share of the summary's block.
-	let lines: any[] = [];
-	if (found) lines = [...readResults(path.join(o.resultsDir, `${found.base}.jsonl`)), ...readResults(path.join(o.resultsDir, "sealed", `${found.base}.jsonl`))];
+	// The result lines of this model, prompt version and epoch (open and sealed), read WHETHER OR NOT a summary file exists: a
+	// night cut at 07:30 (exit 6) writes none, and the first block may span several nights. The base name comes from the prompt
+	// version when the driver gives it (resultPaths' rule), else from the newest summary, else from the newest results file.
+	const base = o.pv ? `${modelFileKey(o.model)}__${o.pv}__e${epoch}` : found?.base ?? newestResultsBase(o.resultsDir, o.model, epoch);
+	const lines: any[] = base ? [...readResults(path.join(o.resultsDir, `${base}.jsonl`)), ...readResults(path.join(o.resultsDir, "sealed", `${base}.jsonl`))] : [];
 	const maxRun = lines.reduce((m, l) => (Number.isInteger(l?.run) && l.run > m ? l.run : m), 0);
 	const s = found?.s ?? null;
-	const unanswered = s ? unansweredByClass(lines, blockRuns(s.block, s.runs)) : { world: null, tape: null };
+	// The unanswered share is tonight's: over the newest block ON DISK (the block in progress after a cut night), not the summary's.
+	const size = s?.runs && s.runs > 0 ? s.runs : NIGHTLY_RUNS;
+	const unanswered = maxRun > 0 ? unansweredByClass(lines, blockRuns(Math.floor((maxRun - 1) / size) + 1, size)) : { world: null, tape: null };
 	const labels = readLabels(o.evalDir), queue = readQueue(o.evalDir);
 	// Due = what `cli.ts eval spot-check` would show now: marked for the owner and already labelled by the delegate.
 	const spotDue = queue.filter((e) => e.owner_check === "pending" && labels.get(e.id)?.reviewed === true && (labels.get(e.id) as any)?.reviewed_by === "claude-code").length;
@@ -304,7 +328,7 @@ if (import.meta.main) {
 			console.log(JSON.stringify(r));
 		} else if (cmd === "line") {
 			const runArg = need("--run-exit");
-			const run: LineInput["run"] = runArg === "skipped-late" || runArg === "skipped-off-window" || runArg === "dryrun" ? runArg : Number.isInteger(Number(runArg)) ? Number(runArg) : 1;
+			const run: LineInput["run"] = runArg === "skipped-late" || runArg === "skipped-short" || runArg === "skipped-off-window" || runArg === "dryrun" ? runArg : Number.isInteger(Number(runArg)) ? Number(runArg) : 1;
 			let intakeIn: LineInput["intake"] = { failed: "no result" };
 			const failed = get("--intake-failed"), file = get("--intake");
 			if (failed) intakeIn = { failed };
