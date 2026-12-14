@@ -257,10 +257,13 @@ export function chart(container, series, markers, range, opts = {}) {
 		for (const p of hl.points ?? []) {
 			const sy = seriesY.get(p?.series);
 			if (!sy || !fin(p.at) || p.at < from || p.at > to) continue;
-			// The value at the nearest reading (a gap has none: no dot then).
+			// The dot sits ON the nearest reading (its time and value), and only when that reading is within 1.5 of the series'
+			// own steps of the cited time: inside a gap there is no reading to mark, so no dot.
+			const pts = (sy.points ?? []).filter((q) => Array.isArray(q) && fin(q[0]));
+			const step = pts.length > 1 ? (pts[pts.length - 1][0] - pts[0][0]) / (pts.length - 1) : Infinity;
 			let best = null;
-			for (const q of sy.points ?? []) if (Array.isArray(q) && fin(q[0]) && fin(q[1]) && (best === null || Math.abs(q[0] - p.at) < Math.abs(best[0] - p.at))) best = q;
-			if (best) dots.append(s("circle", { class: "ch-hl-dot", cx: r1(x(p.at)), cy: r1(sy.y(best[1])), r: 3.5 }));
+			for (const q of pts) if (Math.abs(q[0] - p.at) <= 1.5 * step && (best === null || Math.abs(q[0] - p.at) < Math.abs(best[0] - p.at))) best = q;
+			if (best && fin(best[1])) dots.append(s("circle", { class: "ch-hl-dot", cx: r1(x(best[0])), cy: r1(sy.y(best[1])), r: 3.5 }));
 		}
 	};
 	if (opts.highlight) highlight(opts.highlight);

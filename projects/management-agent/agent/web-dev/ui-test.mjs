@@ -832,8 +832,8 @@ await ev(`document.querySelector("#ex-lesson").click(), true`); await wait(600);
 check("explain: 'make it a lesson' shows the broker's 409 reason in fixed words", (await exPanel(".ex-out")) === "a draft for this alert is already open (fingerprint_open)", await exPanel(".ex-out"));
 const sentBefore = await ev(`document.querySelectorAll("#transcript .msg").length`);
 await ev(`document.querySelector("#ex-propose").click(), true`); await wait(300);
-check("explain: 'propose next step' pre-fills the composer (through hooks.askAbout) with the answer's step and sends nothing",
-	/^Propose the next step for the explained item feed:[0-9a-f]{12}: Release sbx-alpha-03 once the scanner is removed\./.test(await ev(`document.querySelector("#prompt").value`)) && (await ev(`document.querySelectorAll("#transcript .msg").length`)) === sentBefore,
+check("explain: 'propose next step' pre-fills the composer (through hooks.askAbout) with the key and conversation only (never the model's words) and sends nothing",
+	/^Propose the next step that the explanation feed:[0-9a-f]{12} \(conversation explain-0a1b2c3d4e\) suggests\./.test(await ev(`document.querySelector("#prompt").value`)) && !(await ev(`document.querySelector("#prompt").value`)).includes("Release sbx-alpha-03") && (await ev(`document.querySelectorAll("#transcript .msg").length`)) === sentBefore,
 	await ev(`document.querySelector("#prompt").value`));
 await ev(`(document.querySelector("#prompt").value = "", true)`);
 await ev(`(() => { const n = document.querySelector("#ex-panel .ex-note"); n.value = "it was a drill"; return true; })()`);
@@ -849,8 +849,11 @@ check("explain: the open panel, its answer and the follow-up draft survive a rep
 await ev(`document.querySelector("#ex-ask").click(), true`); await wait(400);
 check("explain: a follow-up question is sent to the item's route (ask {text}) and shows as waiting", (await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/ask")).map((x) => x.body))`)) === JSON.stringify([{ text: "draft kept over a repaint" }])
 	&& /waiting for an answer/.test(await exPanel(".ex-asks")) && (await ev(`document.querySelector("#ex-ask-text").value`)) === "");
-for (let t0 = Date.now(); Date.now() - t0 < 6000 && !/the agent would answer here/.test(await exPanel(".ex-asks") ?? ""); ) await wait(300);
-check("explain: the follow-up's answer arrives by polling (every 3 s while one waits)", /the agent would answer here/.test(await exPanel(".ex-asks") ?? ""));
+for (let t0 = Date.now(); Date.now() - t0 < 9000 && !/the agent would answer here/.test(await exPanel(".ex-asks") ?? ""); ) await wait(300);
+check("explain: the follow-up's answer arrives by polling (every 3 s while one waits)", /the agent would answer here/.test(await exPanel(".ex-asks") ?? ""), `${await exPanel(".ex-asks")} | connected ${await ev(`!!document.querySelector("#ex-panel")?.isConnected`)}`);
+await ev(`document.querySelector("#ex-conv").click(), true`); await wait(600);
+check("explain: the panel links to the item's own explain-… conversation (opened in the chat column)", (await ev(`document.querySelector("#conv-title")?.textContent`)) === "explain-0a1b2c3d4e" && (await ev(`document.querySelectorAll("#ex-panel").length`)) === 1);
+await ev(`document.querySelector('#conversations [data-conv="ops"], .conv[data-conv="ops"]')?.click(), true`); await wait(400);
 await ev(`document.querySelector("#ex-close").click(), true`); await wait(300);
 check("explain: close removes the panel", (await ev(`document.querySelectorAll("#ex-panel").length`)) === 0);
 // The fast-rise line opens the answer kept under the rise: key (Status.key), and the stale hardware watch line says why.

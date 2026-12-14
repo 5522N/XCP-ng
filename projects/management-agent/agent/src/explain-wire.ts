@@ -275,9 +275,10 @@ export function createExplainEngine(deps: ExplainDeps) {
 		return { ...r, asks, ...(stale ? { stale } : {}) };
 	}
 
-	function statusOf(key: string): Status | undefined {
+	/** `withLast`: add the panel's "last time" (get and request; list() passes false: it needs no earlier answers per row). */
+	function statusOf(key: string, withLast = true): Status | undefined {
 		const r = store[key];
-		const prev = hasAnswer(r) ? { explanation: view(r), last: lastRows(r) } : {};
+		const prev = hasAnswer(r) ? { explanation: view(r), ...(withLast ? { last: lastRows(r) } : {}) } : {};
 		if (running?.key === key) {
 			const late = running.started !== undefined && deps.now() - running.started >= LATE_MS;
 			return { key, status: late ? "late" : "working", by: running.by, ...(running.started !== undefined ? { started: iso(running.started) } : {}), ...prev };
@@ -287,7 +288,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 		if (!r) return undefined;
 		if (r.status === "failed") return { key, status: "failed", reason: r.reason ?? "explain again", ...prev };
 		if (r.status === "queued" || r.status === "working") return { key, status: "failed", reason: "not running: explain again", ...prev };
-		return { key, status: "kept", explanation: view(r), last: lastRows(r) };
+		return { key, status: "kept", explanation: view(r), ...(withLast ? { last: lastRows(r) } : {}) };
 	}
 	/** The panel's "last time" rows of a record (Task 6): cut like the prompt's, the rating's note only with a rating. */
 	function lastRows(r: Record_): LastRow[] {
@@ -661,7 +662,7 @@ export function createExplainEngine(deps: ExplainDeps) {
 			if (!Number.isFinite(from) && from !== -Infinity) throw new ExplainError(400, "since must be an ISO time");
 			// A record whose key field differs from its map key (a hand edit) is skipped, never a failure (fix round 1).
 			return Object.entries(store).filter(([k, r]) => r && typeof r === "object" && r.key === k && Date.parse(r.at) >= from).map(([, r]) => r).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
-				.map((r) => { const st = statusOf(r.key)!; return { key: r.key, kind: r.kind, status: st.status, verdict: hasAnswer(r) ? r.verdict : null, at: r.at, ...(r.by ? { by: r.by } : {}), ...(r.rating ? { rating: r.rating } : {}), flags: r.flags ?? [], ...(r.pre ? { pre: true as const } : {}), ...(staleOf(r) ? { stale: staleOf(r)! } : {}) }; });
+				.map((r) => { const st = statusOf(r.key, false)!; return { key: r.key, kind: r.kind, status: st.status, verdict: hasAnswer(r) ? r.verdict : null, at: r.at, ...(r.by ? { by: r.by } : {}), ...(r.rating ? { rating: r.rating } : {}), flags: r.flags ?? [], ...(r.pre ? { pre: true as const } : {}), ...(staleOf(r) ? { stale: staleOf(r)! } : {}) }; });
 		},
 		/** Bring the stale facts up to date (at most once a minute): main.ts calls it before every explain route (request, get, list),
 		 *  tick() every 30 s. request() itself reads nothing for a kept answer (Review Focus 3), so the stale reason it returns is as old as

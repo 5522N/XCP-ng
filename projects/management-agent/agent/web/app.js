@@ -258,6 +258,7 @@ hooks.showTab = showTab;
 hooks.currentTab = () => tab;
 hooks.renderApprovals = renderApprovals;
 hooks.askAbout = askAbout;
+hooks.openConversation = openConversation; // roadmap 3.6: an explanation panel's link to its explain-… conversation
 hooks.notify = notify;
 hooks.openInspector = async (name) => {
 	// The inspector reads the fleet model: load it first if this tab has not (the network tab loads it too).

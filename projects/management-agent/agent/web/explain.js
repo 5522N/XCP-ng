@@ -108,10 +108,17 @@ export async function openPanel(anchor, key, opts = {}) {
 	anchor.after(panel);
 	if (opts.unavailable) { cur.out = opts.unavailable; render(); return; }
 	render();
-	// The answer is taken only by the panel that asked (closed or replaced meanwhile: dropped).
-	try { const st = await api("/api/explain", { method: "POST", body: JSON.stringify({ key }) }); if (cur?.token === me) take(st); }
-	catch (e) { if (cur?.token === me) { cur.out = e?.status === 404 && key.startsWith("unusual:") ? "explain unavailable for this stretch in this view; widen to 30 d" : clip(e?.message ?? "no answer", 160); render(); } }
+	await ask(me);
 }
+/** The first request (and "try again" after a refusal such as 429 "busy, N waiting"). The answer is taken only by the panel
+ *  that asked (closed or replaced meanwhile: dropped). A 404 on a stretch: the 30-day scan does not know this start (Ruling J). */
+async function ask(me) {
+	const key = cur.reqKey;
+	cur.failed = false;
+	try { const st = await api("/api/explain", { method: "POST", body: JSON.stringify({ key }) }); if (cur?.token === me) { cur.out = ""; take(st); } }
+	catch (e) { if (cur?.token === me) { cur.failed = true; cur.out = e?.status === 404 && key.startsWith("unusual:") ? "explain unavailable for this stretch in this view; widen to 30 d" : clip(e?.message ?? "no answer", 160); render(); } }
+}
+function retry() { if (cur) { cur.out = ""; render(); ask(cur.token); } }
 /** Close the open panel (and stop its polling, clear the chart's highlights). */
 export function closePanel() {
 	if (!cur) return;
@@ -172,6 +179,13 @@ function sendAsk() {
 	const text = cur?.ask.value.trim();
 	if (!text) return;
 	post(itemPath("ask"), { text }, (st) => { cur.ask.value = ""; cur.out = ""; take(st); });
+}
+/** Read the item's status again (after a lesson was filed, its record names the draft: the button gives way to that line). */
+function refetch() {
+	if (!cur) return;
+	const me = cur.token;
+	cur.out = "";
+	api(`/api/explain/${encodeURIComponent(cur.key)}`).then((st) => { if (cur?.token === me) take(st); }, (e) => { if (cur?.token === me) { cur.out = clip(e?.message ?? "no answer", 160); render(); } });
 }
 function again() { cur.out = ""; post("/api/explain", { key: cur.key, again: true }, (st) => take(st)); }
 
@@ -237,8 +251,10 @@ function render() {
 		e ? (v ? h("span", { class: `tag ex-verdict ${v[1]}`, text: v[0] }) : h("span", { class: "tag muted ex-verdict", text: "UNPARSED" })) : null,
 		h("span", { class: "ex-key mono", text: clip(cur.key, 60) }),
 		h("button", { type: "button", id: "ex-close", class: "btn ghost ex-close", text: "close", onclick: closePanel })));
-	const line = cur.opts.unavailable ? null : stateLine(st);
+	// No state line once the request itself was refused (cur.failed): the refusal's text and "try again" stand instead.
+	const line = cur.opts.unavailable || cur.failed ? null : stateLine(st);
 	if (line) kids.push(h("div", { class: `ex-state${st?.status === "failed" ? " err" : ""}`, role: "status", text: line }));
+	if (cur.failed && !st) kids.push(h("div", { class: "row tight" }, h("button", { type: "button", id: "ex-retry", class: "btn", text: "try again", onclick: retry })));
 	if (st?.status === "failed") kids.push(h("div", { class: "row tight" }, h("button", { type: "button", id: "ex-again", class: "btn", text: "explain again", onclick: again })));
 	if (e) {
 		if (e.pre && e.pre_at) kids.push(h("div", { class: "hint ex-pre", text: `explained before you asked, ${hm(e.pre_at)}` }));
@@ -284,9 +300,10 @@ function render() {
 			["right", "wrong"].map((r) => h("button", { type: "button", class: "btn", "data-rating": r, "aria-pressed": e.rating === r ? "true" : "false", text: r, onclick: () => rate(r) })), cur.note)));
 		if (e.kind === "feed" && e.verdict && e.snapshot?.level === "alert") {
 			kids.push(e.lesson?.draft ? h("div", { class: "hint ex-lesson-done", text: `lesson drafted: ${clip(e.lesson.draft, 20)}; it waits for your Touch ID on the memory page` })
-				: h("div", { class: "row tight" }, h("button", { type: "button", id: "ex-lesson", class: "btn", text: "make it a lesson", onclick: () => post(itemPath("lesson"), {}, (r) => { cur.out = `lesson drafted: ${clip(r?.draft ?? "", 20)}; it waits for your Touch ID on the memory page`; render(); }) })));
+				: h("div", { class: "row tight" }, h("button", { type: "button", id: "ex-lesson", class: "btn", text: "make it a lesson", onclick: () => post(itemPath("lesson"), {}, () => refetch()) })));
 		}
-		if (e.conv) kids.push(h("div", { class: "hint ex-conv mono", text: `conversation ${clip(e.conv, 40)}` }));
+		// The item's own conversation (read-only tools, no change tool: owner "explain"), opened in the chat column.
+		if (typeof e.conv === "string" && /^explain-[0-9a-f]{10}$/.test(e.conv)) kids.push(h("div", { class: "row tight" }, h("button", { type: "button", id: "ex-conv", class: "btn ghost ex-conv", text: `open conversation ${e.conv}`, onclick: () => hooks.openConversation(e.conv) })));
 	}
 	if (cur.out) kids.push(h("div", { class: "hint err ex-out", role: "status", text: cur.out }));
 	const focused = document.activeElement;
@@ -298,7 +315,9 @@ function render() {
  *  and a plan the agent proposes still waits for the owner's Touch ID. */
 function propose(e) {
 	const scope = cur.opts.scope || (typeof e.snapshot?.scope === "string" ? e.snapshot.scope : "");
-	hooks.askAbout([scope || "the host"], `Propose the next step for the explained item ${cur.key}: ${clip(e.next, 400)}. Prepare the plan for my Touch ID; run nothing else. `);
+	// Only code-made words go into the composer (the key and the conversation's name), never the model's NEXT line: it may
+	// echo guest text, and once sent it would carry the owner's trust. The owner reads NEXT in the panel above.
+	hooks.askAbout([scope || "the host"], `Propose the next step that the explanation ${cur.key}${typeof e.conv === "string" && /^explain-[0-9a-f]{10}$/.test(e.conv) ? ` (conversation ${e.conv})` : ""} suggests. Prepare the plan for my Touch ID; run nothing else. `);
 }
 
 // ---- the X key ------------------------------------------------------------------------------------------------------
