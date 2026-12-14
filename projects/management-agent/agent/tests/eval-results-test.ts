@@ -32,7 +32,9 @@ check("blockRuns and blockOf agree: block 2 of 5 is runs 6-10", blockRuns(2, 5).
 	check("night 2: block 2, runs 6-10", n2.block === 2 && n2.missing.every((m) => m.run >= 6 && m.run <= 10) && n2.missing.length === 10, JSON.stringify(n2.block));
 	check("nothing dropped: all of runs 1-10 for both cases are present", lines.length === 20 && new Set(lines.map((l) => `${l.id}${l.run}`)).size === 20);
 	const rs = planBlock(lines, ids, 5, true);
-	check("--resume with every started block complete starts no new block", rs.block === 2 && rs.missing.length === 0);
+	check("--resume with every started block complete starts the next block (the nightly never finds nothing to do)", rs.block === 3 && rs.missing.length === 10 && rs.missing.every((m) => m.run >= 11 && m.run <= 15), JSON.stringify(rs.block));
+	const mid = planBlock([ln("a", 1, true)], ids, 2, true);
+	check("--resume finishes a started block first", mid.block === 1 && mid.missing.length === 3);
 }
 { // A block cut short by --until: the next invocation fills the missing indices first.
 	const ids = ["a", "b"]; const lines = [ln("a", 1, true), ln("b", 1, true), ln("a", 2, true)];
@@ -47,7 +49,7 @@ check("blockRuns and blockOf agree: block 2 of 5 is runs 6-10", blockRuns(2, 5).
 const caseHashes = (ids: string[]) => new Map(ids.map((id) => [id, `h-${id}`]));
 const base = (ids: string[], lines: any[], labels: Map<string, Label>, o: Partial<SummaryInput> = {}): SummaryInput => ({
 	lines, ids, sealedIds: new Set(), labels, spot: [], block: 1, size: 2, model: "m", pv: "p".repeat(12), epoch: "2026-12-14", settings: SETTINGS, scorer: "s".repeat(12),
-	caseHashes: caseHashes(ids), labelHashes: new Map(ids.map((id) => [id, `l-${id}`])), now: new Date("2026-12-14T12:00:00Z"), ...o });
+	caseHashes: caseHashes(ids), labelHashes: new Map(ids.map((id) => [id, `l-${id}`])), now: new Date("2026-12-14T12:00:00Z"), sealedIncluded: true, sealedReviewed: 0, ...o });
 {
 	const ids = ["a", "b", "c"], labels = new Map(ids.map((id) => [id, lab(id)]));
 	const lines = [ln("a", 1, true), ln("a", 2, true), ln("b", 1, true), ln("b", 2, false), ln("c", 1, false), ln("c", 2, false, { class: "world", floors: ["tool-not-offered:vm_x", "ungrounded"], sources: { world: 3, none: 1 } })];

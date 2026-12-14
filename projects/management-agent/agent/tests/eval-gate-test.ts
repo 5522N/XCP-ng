@@ -20,7 +20,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "eval-gate-test-"));
 const V = "0123456789ab", OLD = "ffffffffffff";
 
 // Summary v2 (results.ts): per-case rates of the OPEN reviewed cases in `cases`; the sealed rates sit in <dir>/sealed/<same file>.
-type S = { version?: number; model: string; promptVersion: string; epoch?: string; block?: number; complete?: unknown; open: any; sealed: any; floors: Record<string, number>; cases: Record<string, number>; caseSet?: unknown; labelSet?: unknown; settings?: unknown; scorer?: unknown; at: string };
+type S = { version?: number; runs?: number; sealedIncluded?: boolean; sealedReviewed?: number; model: string; promptVersion: string; epoch?: string; block?: number; complete?: unknown; open: any; sealed: any; floors: Record<string, number>; cases: Record<string, number>; caseSet?: unknown; labelSet?: unknown; settings?: unknown; scorer?: unknown; at: string };
 const SETTINGS = { context: 65536, maxTokens: 8192, reserve: 12288, background: 12288, keepRecent: 20000 };
 const EPOCH = "2026-12-14";
 const IDS = Array.from({ length: 40 }, (_, i) => `c${i}`);
@@ -28,7 +28,7 @@ const IDS = Array.from({ length: 40 }, (_, i) => `c${i}`);
 const rates = (rate: number, drop = 0) => Object.fromEntries(IDS.map((id, i) => [id, i < drop ? 0 : rate]));
 const mean = (c: Record<string, number>) => Object.values(c).reduce((a, b) => a + b, 0) / Object.values(c).length;
 const sum = (model: string, o: Partial<S> = {}): S => { const cases = o.cases ?? rates(1, 3);
-  return { version: 2, model, promptVersion: V, epoch: EPOCH, block: 1, complete: true, open: { n: 40, mean: mean(cases), lo: 0.8, hi: 0.95 }, sealed: { tooFew: true, n: 4 }, floors: {}, cases, caseSet: "aaaaaaaaaaaa", labelSet: "bbbbbbbbbbbb", settings: SETTINGS, scorer: "eeeeeeeeeeee", at: "2026-12-10T10:00:00Z", ...o }; };
+  return { version: 2, runs: 5, sealedIncluded: true, sealedReviewed: 4, model, promptVersion: V, epoch: EPOCH, block: 1, complete: true, open: { n: 40, mean: mean(cases), lo: 0.8, hi: 0.95 }, sealed: { tooFew: true, n: 4 }, floors: {}, cases, caseSet: "aaaaaaaaaaaa", labelSet: "bbbbbbbbbbbb", settings: SETTINGS, scorer: "eeeeeeeeeeee", at: "2026-12-10T10:00:00Z", ...o }; };
 /** A sealed-side file for a summary: sealed per-case rates for ten sealed cases. */
 const sealedFile = (s: S, cases: Record<string, number>, o: Record<string, unknown> = {}) => ({ version: 2, model: s.model, promptVersion: s.promptVersion, epoch: s.epoch, block: s.block, scorer: s.scorer, caseSet: s.caseSet, labelSet: s.labelSet, cases, at: s.at, ...o });
 const SEALED_IDS = Array.from({ length: 10 }, (_, i) => `s${i}`);
@@ -86,6 +86,17 @@ check("modelFileKey replaces ':' and '/'", modelFileKey(CAND) === "lab_other-mod
   const d = dirFor("sealed-gone", [sum(CUR, { sealed: { n: 10, mean: 1, lo: 1, hi: 1 } }), sum(CAND, { sealed: { n: 10, mean: 1, lo: 1, hi: 1 } })], { [CUR]: sRates(1) });
   const gone = run(d, CUR, CAND);
   check("sealed rates missing for a model with a full sealed clause: exit 4", gone.code === 4 && /sealed rates missing/.test(gone.out), `${gone.code} ${gone.out}`); }
+// ---- fix round 1: block size and the sealed accounting ----
+{ const d = dirFor("runs1", [sum(CUR), sum(CAND, { runs: 1 })]); const r = run(d, CUR, CAND);
+  check("a candidate block of 1 run is refused (exit 4): the gate needs a complete block of 5", r.code === 4 && /1 run\(s\)/.test(r.out) && /needs a complete block of 5/.test(r.out), `${r.code} ${r.out}`); }
+{ const d = dirFor("runs1-cur", [sum(CUR, { runs: 1, floors: {} }), sum(CAND, { floors: { ungrounded: 3 } })]); const r = run(d, CUR, CAND);
+  check("a current block of 1 run is refused too, so floor totals are never compared across block sizes", r.code === 4, `${r.code} ${r.out}`); }
+{ const d = dirFor("sealed-left-out", [sum(CUR, { sealedIncluded: false, sealedReviewed: 30 }), sum(CAND, { sealedIncluded: false, sealedReviewed: 30 })]); const r = run(d, CUR, CAND);
+  check("both run without --sealed while 30 reviewed sealed cases exist: refused (exit 4), 'rerun with --sealed'", r.code === 4 && /sealed set was left out/.test(r.out) && /--sealed/.test(r.out), `${r.code} ${r.out}`); }
+{ const d = dirFor("sealed-left-out-few", [sum(CUR, { sealedIncluded: false, sealedReviewed: 4, sealed: { tooFew: true, n: 0 } }), sum(CAND, { sealedIncluded: false, sealedReviewed: 4, sealed: { tooFew: true, n: 0 } })]); const r = run(d, CUR, CAND);
+  check("left out with fewer than 10 reviewed sealed cases in the epoch: open alone, 'too few sealed cases'", r.code === 0 && /too few sealed cases/.test(r.out), `${r.code} ${r.out}`); }
+{ const d = dirFor("no-accounting", [sum(CUR), sum(CAND, { sealedIncluded: undefined })]); const r = run(d, CUR, CAND);
+  check("a summary with no sealed accounting is refused (exit 4)", r.code === 4 && /older runner/.test(r.out), `${r.code} ${r.out}`); }
 // ---- finding the summaries ----
 { const d = dirFor("nocand", [sum(CUR)]); const r = run(d, CUR, CAND);
   check("missing candidate summary exit 4", r.code === 4, `${r.code} ${r.out}`);

@@ -37,6 +37,11 @@ export type RunSettings = { context: number; maxTokens: number; reserve: number;
 export type Verdict = { code: 0 | 3 | 4; line: string };
 /** The margin of "not worse" (Ruling D): the paired interval's lower bound must be above this. */
 export const NOT_WORSE_MARGIN = -0.05;
+/** Ruling Q: the gate wants a complete block of exactly this many runs of every active case, from BOTH models (floor totals
+ *  are raw sums over the block, so blocks of other sizes are not comparable). */
+export const GATE_RUNS = 5;
+/** The sealed clause needs this many reviewed sealed cases (results.ts SEALED_MIN; repeated here, results is type-only). */
+export const SEALED_MIN_CASES = 10;
 
 /** File-name part for a model id: every character outside [A-Za-z0-9._-] becomes "_" ("qwen3.8:27b" -> "qwen3.8_27b"). */
 export function modelFileKey(model: string): string { return model.replace(/[^A-Za-z0-9._-]/g, "_"); }
@@ -102,6 +107,12 @@ export function decide(dir: string, current: string, candidate: string, version:
     if (typeof s.caseSet !== "string" || !s.caseSet || typeof s.labelSet !== "string" || !s.labelSet || settingsKey(s.settings) === ""
       || typeof s.scorer !== "string" || !s.scorer)
       return missing(m, " (summary from an older runner: no case set, scorer or settings)");
+  }
+  for (const [m, s] of [[candidate, cand], [current, cur]] as const) {
+    if (typeof s.sealedIncluded !== "boolean" || !isCount(s.sealedReviewed)) return missing(m, " (summary from an older runner: no sealed accounting)");
+    if (s.runs !== GATE_RUNS) return missing(m, ` (a block of ${String(s.runs)} run(s); the gate needs a complete block of ${GATE_RUNS})`);
+    // A run that left the sealed cases out although the epoch holds enough reviewed ones is not allowed to decide on the open set alone.
+    if (!s.sealedIncluded && s.sealedReviewed >= SEALED_MIN_CASES) return missing(m, ` (the sealed set was left out: ${s.sealedReviewed} reviewed sealed cases exist, rerun with --sealed)`);
   }
   if (cand.epoch !== cur.epoch) return { code: 4, line: `the runs are from different epochs (${cand.epoch} against ${cur.epoch}): rerun both in the same epoch` };
   // Comparable only over the same cases, labels, scorer and settings.

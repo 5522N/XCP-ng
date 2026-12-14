@@ -107,7 +107,7 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   active one from `epoch.ts`); lines of sealed cases (`--sealed` adds `<eval dir>/cases/sealed`) go to `sealed/` beside them.
   A result line is one (case, run); lines only accumulate. A block is `--runs N` consecutive run indices (default 1; the nightly
   job uses 5): the runner fills the first block that still lacks a (case, run), so night 1 does runs 1-5, night 2 runs 6-10, and
-  a block cut by `--until HH:MM` (exit 6, no summary) is finished first. `--resume` never starts a new block; `--fresh` is the old
+  a block cut by `--until HH:MM` (exit 6, no summary) is finished first. `--resume` finishes a started block and otherwise starts the next (the nightly never finds nothing to do); the stored `.summary.json` is always the newest COMPLETE block (never deleted at start; a complete block of fewer runs does not replace one of more; incomplete figures go to `.progress.json`); `--fresh` is the old
   "drop the lines of the cases about to run" rerun. At the end, if nothing was left unscored, the summary is Summary v2 of the
   block worked on: `version: 2`, `block`, `complete` (every case ran every run of the block), `open` and `sealed` figures
   (`{ n, mean, lo, hi }`, a 95 % seeded bootstrap over cases; sealed is `{ tooFew: true, n }` below 10 reviewed sealed cases),
@@ -173,7 +173,7 @@ Reads the runner's Summary v2 files (`<model key>__<prompt version>__e<epoch>.su
 the file-name rule: every character outside `[A-Za-z0-9._-]` becomes `_`) and, for the sealed set, `sealed/<same name>`. Only
 summaries for the current prompt version count, and for `<epoch>` when given (set-model.sh gives none: the newest summary of
 each model is taken and the two must be of the same epoch). The newest is then checked: it must be a complete block, and the two
-must have the same epoch, `caseSet`, `labelSet`, scorer and settings; otherwise exit 4. Rule (RSI R0, Rulings D and Q): per case
+must both be blocks of exactly 5 runs, must not have left the sealed cases out when the epoch holds 10 or more reviewed ones (`sealedIncluded`, `sealedReviewed`), and must have the same epoch, `caseSet`, `labelSet`, scorer and settings; otherwise exit 4. Rule (RSI R0, Rulings D and Q): per case
 the candidate's pass rate minus the current's; "not worse" = the seeded bootstrap interval's lower bound is above -0.05 on the
 open set and, once it has 10 reviewed cases, on the sealed set (below that the line says "too few sealed cases" and the open set
 decides alone); more floor hits than the current model refuses whatever the pass rate. Exit codes: 0 the candidate may replace the

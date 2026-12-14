@@ -38,14 +38,15 @@
 // today's (results.ts isCurrent). So a corrected label or case, a changed model.conf, or a case that has since gained a world
 // snapshot (class tape -> world) runs again instead of keeping a stale score.
 // Lines only accumulate: nothing is dropped. A BLOCK is --runs N consecutive run indices (default 1; the nightly job uses 5):
-// the runner works on the first block that still lacks a (case, run) (night 1 fills runs 1-5, night 2 runs 6-10, a block cut
-// short by --until is finished first). --resume never starts a new block: with nothing left it only rewrites the summary.
-// --only and --max narrow what runs (--max counts (case, run) pairs, run-major). --fresh (a hand run) instead drops the lines of
-// the cases about to run for this model, prompt version and epoch and runs block 1 of them again: the quick `--only x` rerun
-// that replaces x's results while every other case's lines stay.
-// --until HH:MM (24-hour, local) stops cleanly before the next case once that time has passed (exit 6, no summary: the next
-// invocation fills the block). The summary is deleted when a run starts and written only when nothing was left unscored, so
-// an interrupted run never leaves a stale or partial one for set-model.sh's gate. It is a Summary v2 of the block worked on
+// the runner works on the first block that still lacks a (case, run), else starts the next (night 1 fills runs 1-5, night 2 runs
+// 6-10, a block cut short by --until is finished first; the nightly `--runs 5 --sealed --until 07:30 --resume` never finds
+// nothing to do). --resume and a plain run plan the same way. --only and --max narrow what runs (--max counts (case, run)
+// pairs, run-major). --fresh (a hand run) instead drops the lines of the cases about to run for this model, prompt version and
+// epoch and runs block 1 of them again: the quick `--only x` rerun that replaces x's results while every other case's lines stay.
+// --until HH:MM (24-hour, local) stops cleanly before the next case once that time has passed (exit 6, no summary written; the
+// stored one stays). The STORED summary (`.summary.json`, what the gate reads) always describes the newest COMPLETE block: it is
+// never deleted at start, only replaced by a newer complete block, and a complete block of fewer runs never replaces one of more.
+// Incomplete or displaced figures go to `.progress.json`. It is a Summary v2 of the block
 // (results.ts): complete only when every case ran every run of the block, figures over the cases that count as reviewed
 // (review.ts, computed now from the labels and <eval dir>/spot-checks.jsonl), open and sealed apart, by class, with the
 // floors, the calls per source and the noise between blocks. --epoch defaults to the active epoch (epoch.ts); when
@@ -105,7 +106,7 @@ import { modelFileKey, settingsKey, type RunSettings } from "./gate.ts";
 // RSI R0 Task 6: result files, blocks and Summary v2 live in results.ts; epochs in epoch.ts; the reviewed rule in review.ts.
 import { ensureDir700, isCurrent, planBlock, readResults, resultPaths, setHash, summariseBlock, write600, type Today } from "./results.ts";
 import { activeEpoch, readEpoch, untilDeadline } from "./epoch.ts";
-import { readSpotChecks } from "./review.ts";
+import { countsAsReviewed, readSpotChecks } from "./review.ts";
 import { caseAt, memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type CallRecord, type CallSource, type ToolDef } from "./replay.ts";
 import { loadCaseWorld, worldVmNames } from "./world-replay.ts";
 import { asOfReaders, type AsOfReaders } from "./asof.ts";
@@ -473,8 +474,9 @@ async function main(): Promise<number> {
 	const sumFile = memoryRun ? paths.memorySummary : paths.summary;
 	// Every line of this model, prompt version and epoch: open ones, and sealed ones when --sealed.
 	const existing = () => [...readResults(resFile, () => say("eval: skipped an unreadable line in the results file")), ...(a.sealed && !memoryRun ? readResults(paths.sealed) : [])];
-	fs.rmSync(sumFile, { force: true });
-	if (!memoryRun) fs.rmSync(paths.sealedSummary, { force: true });
+	// A memory summary is rewritten each run. The ordinary summary is NOT deleted at start (RSI R0 fix round 1): the gate reads
+	// the newest COMPLETE block's summary, so it stays until a newer complete one replaces it (see the end of main).
+	if (memoryRun) fs.rmSync(sumFile, { force: true });
 	// A unit is one model run: a case (ordinary run), or one variant of a case (memory run). A memory case whose two prompts are
 	// identical is ONE unit with both variants (run once, written twice).
 	type Variant = "with" | "without";
@@ -605,14 +607,36 @@ async function main(): Promise<number> {
 		say(`eval: memory run: with memory ${ms.with_memory}/${ms.cases} passed, without ${ms.without_memory}/${ms.cases} (${ms.memory_cases} case(s) were served memory)${ms.complete ? "" : `; incomplete: ${ms.cases} of ${ms.total} cases scored`}`);
 		return 0;
 	}
+	// How many sealed cases that count as reviewed does the epoch hold, run or not? (The gate refuses a run that left them out
+	// when there are enough to form the sealed clause.) Without --sealed they are not loaded: ids come from the epoch manifest,
+	// else the sealed folder's file names, and are matched to the labels.
+	const countsRev = (id: string) => countsAsReviewed(labels.get(id), spot);
+	let sealedIdsAll: string[] = [...sealedIds];
+	if (!a.sealed) {
+		const listed = manifest ? manifest.cases.filter((k) => k.sealed).map((k) => k.id) : [];
+		let onDisk: string[] = [];
+		try { onDisk = fs.readdirSync(path.join(a.evalDir, "cases", "sealed")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)); } catch { /* none */ }
+		sealedIdsAll = manifest ? listed : onDisk;
+	}
+	const sealedReviewed = sealedIdsAll.filter(countsRev).length;
 	// Summary v2 of the block worked on, from every CURRENT line (results.ts): open figures in the summary, sealed per-case rates
-	// in results/sealed/ (Mac only).
+	// in results/sealed/ (Mac only). The stored summary (what the gate reads) is the newest COMPLETE block: an in-progress or
+	// incomplete one (a hand --only run, a block still filling) goes to <name>.progress.json instead, and a complete block of
+	// FEWER runs never replaces a stored complete block of more (a daytime --runs 1 run must not displace the nightly's 5).
 	const { summary, sealed } = summariseBlock({ lines: existing().filter((l) => isCurrent(l, today)), ids: all.map((c) => c.id), sealedIds, labels, spot, block, size: a.runs,
-		model: a.model, pv, epoch, settings, scorer: SCORER_VERSION, caseHashes: today.caseHashes, labelHashes: today.labelHashes });
-	write600(sumFile, JSON.stringify(summary, null, 2) + "\n");
-	if (a.sealed) write600(paths.sealedSummary, JSON.stringify(sealed, null, 2) + "\n");
+		model: a.model, pv, epoch, settings, scorer: SCORER_VERSION, caseHashes: today.caseHashes, labelHashes: today.labelHashes, sealedIncluded: a.sealed, sealedReviewed });
+	let stored: any = null;
+	try { stored = JSON.parse(fs.readFileSync(sumFile, "utf8")); } catch { /* none yet */ }
+	const store = summary.complete && !(stored?.complete === true && typeof stored.runs === "number" && stored.runs > summary.runs);
+	if (store) {
+		write600(sumFile, JSON.stringify(summary, null, 2) + "\n");
+		if (a.sealed) write600(paths.sealedSummary, JSON.stringify(sealed, null, 2) + "\n");
+	} else {
+		write600(paths.progress, JSON.stringify(summary, null, 2) + "\n");
+		if (a.sealed) write600(paths.sealedProgress, JSON.stringify(sealed, null, 2) + "\n");
+	}
 	const pct = (x: number) => (x * 100).toFixed(1);
-	say(`eval: block ${block}: open ${pct(summary.open.mean)} % over ${summary.open.n} reviewed case(s) [${pct(summary.open.lo)}, ${pct(summary.open.hi)}]${"tooFew" in summary.sealed ? `, sealed: too few sealed cases (${summary.sealed.n})` : `, sealed ${pct(summary.sealed.mean)} %`}${summary.complete ? "" : `; incomplete block (${summary.total} case(s) x ${a.runs} run(s) expected)`}`);
+	say(`eval: block ${block}: open ${pct(summary.open.mean)} % over ${summary.open.n} reviewed case(s) [${pct(summary.open.lo)}, ${pct(summary.open.hi)}]${"tooFew" in summary.sealed ? `, sealed: too few sealed cases (${summary.sealed.n})` : `, sealed ${pct(summary.sealed.mean)} %`}${store ? "" : summary.complete ? "; complete, but a stored block of more runs is kept (this one is in the progress file)" : `; incomplete block (progress file only) (${summary.total} case(s) x ${a.runs} run(s) expected)`}`);
 	return 0;
 }
 

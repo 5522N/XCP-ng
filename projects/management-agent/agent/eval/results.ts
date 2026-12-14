@@ -47,6 +47,9 @@ export type Summary = {
 	/** Floor hits by kind (the part before ":"), summed over every run of the block, open and sealed. */
 	floors: Record<string, number>;
 	delegated: { agreement: number | null; counted: boolean };
+	/** Were the sealed cases part of this run (--sealed)? And how many sealed cases that count as reviewed does the epoch hold
+	 *  (whether or not they ran)? The gate refuses a run that left them out when they would have reached SEALED_MIN. */
+	sealedIncluded: boolean; sealedReviewed: number;
 	/** Spread (max - min) of the means of the complete blocks so far, or null with fewer than two. */
 	noise: number | null;
 	/** Per-case pass rates of the OPEN cases that count as reviewed (the gate's paired comparison reads these). */
@@ -70,6 +73,7 @@ export function resultPaths(out: string, model: string, pv: string, epoch: strin
 		name, sealedDir,
 		open: path.join(out, `${name}.jsonl`), summary: path.join(out, `${name}.summary.json`),
 		sealed: path.join(sealedDir, `${name}.jsonl`), sealedSummary: path.join(sealedDir, `${name}.summary.json`),
+		progress: path.join(out, `${name}.progress.json`), sealedProgress: path.join(sealedDir, `${name}.progress.json`),
 		memory: path.join(out, `${name}.memory.jsonl`), memorySummary: path.join(out, `${name}.memory-summary.json`),
 	};
 }
@@ -117,18 +121,18 @@ const cell = (id: string, run: number) => `${id}\t${run}`;
 
 /** Which block this invocation works on, and the (case, run) pairs it must still run, run-major (all cases of run 1, then of
  *  run 2, ...) so a cut leaves whole runs behind. `lines` are CURRENT lines only; `ids` the cases to cover (after --only).
- *  The block is the first with a missing cell, so an interrupted block is finished before a new one starts. With `resume`
- *  and nothing left in any started block the last started block is returned with no work (the summary is just rewritten):
- *  --resume never starts a new block. A line with a non-whole run (an old line) is ignored. */
+ *  The block is the first with a missing cell, so an interrupted block is finished before a new one starts, and when every
+ *  started block is complete the next one starts: the nightly job (`--runs 5 --sealed --until 07:30 --resume`) accumulates
+ *  blocks night after night and never finds "nothing to do" (Ruling M). `resume` therefore changes nothing here; it stays a
+ *  parameter so callers say what they mean. `--fresh` (run.ts) is the hand override that replaces lines instead. A line with
+ *  a non-whole run (an old line) is ignored. */
 export function planBlock(lines: readonly any[], ids: readonly string[], size: number, resume: boolean): { block: number; missing: Array<{ id: string; run: number }> } {
 	const have = new Set(lines.filter((l) => Number.isInteger(l?.run) && l.run >= 1).map((l) => cell(l.id, l.run)));
 	const missingIn = (b: number) => blockRuns(b, size).flatMap((run) => ids.filter((id) => !have.has(cell(id, run))).map((id) => ({ id, run })));
 	for (let b = 1; ; b++) {
 		const missing = missingIn(b);
 		if (missing.length) {
-			// Resume: a block with no current line at all and an earlier block that is done means "nothing to resume".
-			const started = blockRuns(b, size).some((run) => ids.some((id) => have.has(cell(id, run))));
-			if (resume && !started && b > 1) return { block: b - 1, missing: [] };
+			void resume;
 			return { block: b, missing };
 		}
 	}
@@ -156,6 +160,7 @@ export type SummaryInput = {
 	block: number; size: number;
 	model: string; pv: string; epoch: string; settings: RunSettings; scorer: string; caseHashes: Map<string, string>; labelHashes: Map<string, string>;
 	now?: Date;
+	sealedIncluded: boolean; sealedReviewed: number;
 };
 
 /** Per-case pass rates of one block over the cases `keep` accepts, from the last line per (case, run). Cases with no line in
@@ -203,6 +208,7 @@ export function summariseBlock(i: SummaryInput): { summary: Summary; sealed: Sea
 		settings: i.settings, scorer: i.scorer, caseSet, labelSet,
 		open: agg([...openRates.values()]), sealed, byClass: { world: byClass("world"), tape: byClass("tape") },
 		sources: sumSources(inBlock), floors: sumFloors(inBlock), delegated: { agreement: d.agreement, counted: d.counted },
+		sealedIncluded: i.sealedIncluded, sealedReviewed: i.sealedReviewed,
 		noise: means.length >= 2 ? Math.max(...means) - Math.min(...means) : null,
 		cases: Object.fromEntries(openRates), at,
 	};

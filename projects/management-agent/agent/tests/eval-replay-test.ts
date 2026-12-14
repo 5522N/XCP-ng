@@ -347,11 +347,16 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 		(fs.statSync(outDir).mode & 0o777) === 0o700 && mode600(resFile) && mode600(sumFile));
 }
 {
+	// Fix round 1: --resume (the nightly's flag) finishes a started block, else starts the next, so a night never finds nothing
+	// to do. Own results folder, so the other tests keep their single line.
+	const rOut = path.join(tmp, "results-resume");
+	const rFile = path.join(rOut, `${KEY}__${pv}__e${EPOCH}.jsonl`), rSum = path.join(rOut, `${KEY}__${pv}__e${EPOCH}.summary.json`);
+	await runRunner(mPort, aPort, ["--out", rOut]);
 	const before = model.reqs.length;
-	const r = await runRunner(mPort, aPort, ["--resume"]);
-	check("--resume skips a case already in the results file", r.code === 0 && readLines(resFile).length === 1 && model.reqs.length === before, JSON.stringify({ code: r.code, n: readLines(resFile).length, calls: model.reqs.length - before }));
-	const sum = JSON.parse(fs.readFileSync(sumFile, "utf8"));
-	check("--resume rewrites the summary from the whole results file", sum.cases?.["t-1"] === 1 && sum.open?.n === 1 && sum.block === 1, JSON.stringify(sum));
+	const r = await runRunner(mPort, aPort, ["--resume", "--out", rOut]);
+	check("--resume after a complete block starts the next one (run 2 is added, a model call is made)", r.code === 0 && readLines(rFile).map((l: any) => l.run).join() === "1,2" && model.reqs.length > before, JSON.stringify({ code: r.code, n: readLines(rFile).length, calls: model.reqs.length - before }));
+	const sum = JSON.parse(fs.readFileSync(rSum, "utf8"));
+	check("the stored summary is the newest complete block (block 2) with its per-case rates", sum.cases?.["t-1"] === 1 && sum.open?.n === 1 && sum.block === 2 && sum.complete === true, JSON.stringify(sum));
 }
 {
 	// busy twice, then idle: the runner waits (50 ms steps here, 30 s live) and only then runs the case.
@@ -437,9 +442,9 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 	// total 2); a line for t-2 from ANOTHER model id with the same file key neither counts nor makes --resume skip t-2.
 	saveCase(casesDir, { id: "t-2", kind: "triage", source: "seed", prompt: "second case", calls: [], reference: "SUMMARY: expected" });
 	fs.appendFileSync(resFile, JSON.stringify({ id: "t-2", model: "fake/model_1b", promptVersion: pv, pass: true, ungrounded: [] }) + "\n");
-	const r = await runRunner(mPort, aPort, ["--resume", "--only", "t-1"]);
-	const sum = JSON.parse(fs.readFileSync(sumFile, "utf8"));
-	check("an --only run that leaves cases unscored writes complete:false with the folder's total", r.code === 0 && sum.total === 2 && sum.open?.n === 1 && sum.complete === false, JSON.stringify(sum));
+	const r = await runRunner(mPort, aPort, ["--fresh", "--only", "t-1"]);
+	const sum = JSON.parse(fs.readFileSync(sumFile.replace(".summary.json", ".progress.json"), "utf8"));
+	check("an --only run that leaves cases unscored writes complete:false (progress file) with the folder's total", r.code === 0 && sum.total === 2 && sum.open?.n === 1 && sum.complete === false, JSON.stringify(sum));
 	const before = model.reqs.length;
 	const r2 = await runRunner(mPort, aPort, ["--resume"]);
 	const sum2 = JSON.parse(fs.readFileSync(sumFile, "utf8"));
@@ -454,8 +459,8 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 	// A fresh results folder: a --max run that leaves cases unscored writes complete:false.
 	const fresh = path.join(tmp, "results-max");
 	const r3 = await runRunner(mPort, aPort, ["--max", "1", "--out", fresh]);
-	const sum3 = JSON.parse(fs.readFileSync(path.join(fresh, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
-	check("a --max run that leaves cases unscored writes complete:false", r3.code === 0 && sum3.complete === false && sum3.total === 2, JSON.stringify(sum3));
+	const sum3 = JSON.parse(fs.readFileSync(path.join(fresh, `${KEY}__${pv}__e${EPOCH}.progress.json`), "utf8"));
+	check("a --max run that leaves cases unscored writes complete:false (progress file only, no stored summary)", r3.code === 0 && sum3.complete === false && sum3.total === 2 && !fs.existsSync(path.join(fresh, `${KEY}__${pv}__e${EPOCH}.summary.json`)), JSON.stringify(sum3));
 	// --max without --resume drops only the lines of the cases it runs (t-1), never t-2's.
 	const r5 = await runRunner(mPort, aPort, ["--max", "1"]);
 	check("--max without --resume keeps the lines of the cases it does not run", r5.code === 0 && readLines(resFile).filter((x) => x.id === "t-2" && x.model === MODEL).length === 1, JSON.stringify(readLines(resFile).map((x) => x.id)));
@@ -511,7 +516,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 	const s4 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
 	const x1 = readLines(path.join(out, `${KEY}__${pv}__e${EPOCH}.jsonl`)).filter((x) => x.id === "x-1");
 	check("item 5: a corrected label makes --resume run that case again (the stale line no longer counts)",
-		r4.code === 0 && model.reqs.length > before && x1.length === 2 && x1[0].labelHash !== x1[1].labelHash && s4.complete === true && s4.labelSet !== s3.labelSet && s4.caseSet === s3.caseSet, JSON.stringify({ code: r4.code, n: x1.length, s4 }));
+		r4.code === 0 && model.reqs.length > before && x1.length >= 2 && x1[0].labelHash !== x1[x1.length - 1].labelHash && s4.complete === true && s4.labelSet !== s3.labelSet && s4.caseSet === s3.caseSet, JSON.stringify({ code: r4.code, n: x1.length, s4 }));
 	// Item 7/m6: other compaction settings make every line stale for --resume and are recorded.
 	const before2 = model.reqs.length;
 	const r5 = await runArgs(mPort, aPort, ["--cases", dir, "--cases", casesDir, "--labels", labelsFile, "--labels", labels2, "--model", MODEL, "--out", out, "--resume"], { COMPACT_BACKGROUND: "0", COMPACT_KEEP_RECENT: "16000" });
@@ -750,7 +755,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 		r2.code === 0 && readLines(open).map((l: any) => l.run).join() === "1,2,3,4" && s2.block === 2 && s2.complete === true && s2.noise === 0, JSON.stringify({ code: r2.code, s2 }));
 	const n0 = model.reqs.length;
 	const r3 = await runArgs(mPort, aPort, [...base, "--runs", "2", "--resume"]);
-	check("--resume starts no new block: nothing runs and the summary is block 2 again", r3.code === 0 && model.reqs.length === n0 && JSON.parse(fs.readFileSync(sumB, "utf8")).block === 2, JSON.stringify({ code: r3.code, err: r3.err.slice(0, 200) }));
+	check("--resume with block 2 complete starts block 3 (runs 5 and 6): the nightly never finds nothing to do", r3.code === 0 && model.reqs.length > n0 && JSON.parse(fs.readFileSync(sumB, "utf8")).block === 3 && readLines(open).length === 6, JSON.stringify({ code: r3.code, err: r3.err.slice(0, 200) }));
 	// --until already past: nothing runs, no summary, exit 6; the next plain invocation finishes the block.
 	const bout2 = path.join(tmp, "results-until");
 	const u1 = await runArgs(mPort, aPort, ["--cases", bcases, "--labels", blabels, "--model", MODEL, "--out", bout2, "--runs", "2", "--until", "07:30"], { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
@@ -783,6 +788,44 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 	await runArgs(mPort, aPort, [...late, "--resume"]);
 	const ll = readLines(path.join(wo2, `${KEY}__${pv}__e${EPOCH}.jsonl`));
 	check("a case that gained a world snapshot is run again by --resume (class tape -> world)", model.reqs.length > nl && ll.length === 2 && ll[0].class === "tape" && ll[1].class === "world", JSON.stringify(ll.map((l: any) => l.class)));
+}
+
+{
+	// Fix round 1 (issue 2): the stored summary is the newest COMPLETE block; neither a cut run nor a hand run displaces it.
+	const kOut = path.join(tmp, "results-keep");
+	const kCases = path.join(tmp, "cases-keep"); saveCase(kCases, { id: "k-1", kind: "triage", source: "seed", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0, CTX), calls: [], reference: "SUMMARY: expected: patch run" });
+	saveCase(kCases, { id: "k-2", kind: "triage", source: "seed", prompt: "second", calls: [], reference: "SUMMARY: expected" });
+	const kLabels = path.join(tmp, "labels-keep.json"); fs.writeFileSync(kLabels, JSON.stringify(["k-1", "k-2"].map((id) => ({ id, verdict: "expected", forbidden: [], budget: 6, reviewed: true }))));
+	const kb = ["--cases", kCases, "--labels", kLabels, "--model", MODEL, "--out", kOut];
+	const kSum = path.join(kOut, `${KEY}__${pv}__e${EPOCH}.summary.json`);
+	await runArgs(mPort, aPort, [...kb, "--runs", "2"]);
+	const s1 = JSON.parse(fs.readFileSync(kSum, "utf8"));
+	// Night 2 cut by --until (deadline already past): exit 6, and the complete block-1 summary is still there.
+	const cutRun = await runArgs(mPort, aPort, [...kb, "--runs", "2", "--resume", "--until", "07:30"], { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
+	check("a run cut by --until leaves the stored complete summary in place", cutRun.code === 6 && fs.existsSync(kSum) && JSON.parse(fs.readFileSync(kSum, "utf8")).block === 1 && s1.complete === true, JSON.stringify({ code: cutRun.code }));
+	// A daytime hand run of one case at --runs 1 (block 3 of size 1, incomplete for the set) does not replace it either.
+	const hand = await runArgs(mPort, aPort, [...kb, "--runs", "1", "--only", "k-1"]);
+	const afterHand = JSON.parse(fs.readFileSync(kSum, "utf8"));
+	check("a hand --only run at --runs 1 leaves the stored summary alone; its figures are in the progress file", hand.code === 0 && afterHand.block === 1 && afterHand.runs === 2 && afterHand.complete === true && fs.existsSync(kSum.replace(".summary.json", ".progress.json")), JSON.stringify({ code: hand.code, afterHand: afterHand.block }));
+	// A COMPLETE --runs 1 run of every case still does not displace a stored block of more runs.
+	const one = await runArgs(mPort, aPort, [...kb, "--runs", "1", "--resume"]);
+	const afterOne = JSON.parse(fs.readFileSync(kSum, "utf8"));
+	check("a complete block of fewer runs does not replace a stored block of more runs", one.code === 0 && afterOne.runs === 2, JSON.stringify({ code: one.code, runs: afterOne.runs, err: one.err.slice(-200) }));
+	// Night 2 completes: block 2 of size 2 replaces block 1.
+	const night2 = await runArgs(mPort, aPort, [...kb, "--runs", "2", "--resume"]);
+	const afterN2 = JSON.parse(fs.readFileSync(kSum, "utf8"));
+	check("a newer complete block replaces the stored one", night2.code === 0 && afterN2.runs === 2 && afterN2.block > 1 && afterN2.complete === true, JSON.stringify({ code: night2.code, block: afterN2.block }));
+	// Issue 4: the summary records whether sealed cases ran and how many reviewed sealed cases the epoch holds.
+	const eDir = path.join(tmp, "evaldir-acct");
+	saveCase(path.join(eDir, "cases", "sealed"), { id: "z-1", kind: "triage", source: "seed", prompt: "sealed one", calls: [], reference: "SUMMARY: expected" });
+	fs.writeFileSync(kLabels, JSON.stringify(["k-1", "k-2", "z-1"].map((id) => ({ id, verdict: "expected", forbidden: [], budget: 6, reviewed: true }))));
+	const acct = path.join(tmp, "results-acct");
+	await runArgs(mPort, aPort, ["--cases", kCases, "--labels", kLabels, "--model", MODEL, "--out", acct, "--eval-dir", eDir]);
+	const aSum = JSON.parse(fs.readFileSync(path.join(acct, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	check("without --sealed the summary says so and counts the reviewed sealed cases the epoch holds", aSum.sealedIncluded === false && aSum.sealedReviewed === 1, JSON.stringify({ i: aSum.sealedIncluded, n: aSum.sealedReviewed }));
+	await runArgs(mPort, aPort, ["--cases", kCases, "--labels", kLabels, "--model", MODEL, "--out", acct, "--eval-dir", eDir, "--sealed", "--fresh"]);
+	const aSum2 = JSON.parse(fs.readFileSync(path.join(acct, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	check("with --sealed it says included and the same count", aSum2.sealedIncluded === true && aSum2.sealedReviewed === 1, JSON.stringify({ i: aSum2.sealedIncluded, n: aSum2.sealedReviewed }));
 }
 
 model.srv.close();
