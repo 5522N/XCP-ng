@@ -932,18 +932,36 @@ document.addEventListener("DOMContentLoaded", () => {
   <div class="chapter-head">
     <div class="num">12 · decisions for you</div>
     <h2 class="display-md" id="h-decisions">Five choices that shape the build</h2>
-    <p class="lede">My recommendation is given for each. Nothing is built until you choose.</p>
+    <p class="lede">Decided by the owner on 2026.12.14: every recommendation below was accepted. On d4 the owner added that the clef decision model may have a place beside the main reasoning model; that is worked out in the note after the list.</p>
   </div>
   <div class="decisions">
     <div class="principle"><span class="k">d1 · may any case text leave the mac?</span>
       <p><b>A. Local only.</b> Every role runs on the agent's own models, and Claude Code sees what it sees today in our sessions.</p>
       <p><b>B. Claude as reviewer.</b> A scheduled Claude Code session reads the coach's proposals, the patches and the scrubbed case summaries: placeholders for addresses and names, no guest text, never a credential. It writes reviews into the blackboard.</p>
       <p><b>C. Claude as teacher too.</b> It also writes model answers on placeholder cases for fine-tuning.</p>
-      <p class="mono-sm" style="color:var(--accent-text)">recommended: B. It fits your preference for Claude doing the reasoning work and keeps credentials and guest text local. C can come later, at R5.</p></div>
-    <div class="principle"><span class="k">d2 · how far up the ladder?</span><p>Approve R0 to R2 now: the yardstick, lessons tested by replay, and prompts and procedures. Decide about R3 to R6 when R2's results are in.</p><p class="mono-sm" style="color:var(--accent-text)">recommended: R0–R2, then review.</p></div>
-    <div class="principle"><span class="k">d3 · your review rhythm</span><p>One weekly batch with one Touch ID, as memory drafts already work, plus urgent single cards for rollbacks you want to see.</p><p class="mono-sm" style="color:var(--accent-text)">recommended: weekly batch, Monday 09:00 digest.</p></div>
-    <div class="principle"><span class="k">d4 · the lab lane's model</span><p>Measure two candidates already on the Mac against the yardstick before choosing: a large dense model for the coach, and a different family for the critic.</p><p class="mono-sm" style="color:var(--accent-text)">recommended: decided by R0's scores, not by name.</p></div>
-    <div class="principle"><span class="k">d5 · who reviews new cases?</span><p>Cases count only once reviewed. You can review them in the console, or delegate the first pass to Claude Code (with option B in d1) and spot-check one in five.</p><p class="mono-sm" style="color:var(--accent-text)">recommended: delegate the first pass, spot-check one in five.</p></div>
+      <p class="mono-sm" style="color:var(--accent-text)">decided 2026.12.14 · recommended: B. It fits your preference for Claude doing the reasoning work and keeps credentials and guest text local. C can come later, at R5.</p></div>
+    <div class="principle"><span class="k">d2 · how far up the ladder?</span><p>Approve R0 to R2 now: the yardstick, lessons tested by replay, and prompts and procedures. Decide about R3 to R6 when R2's results are in.</p><p class="mono-sm" style="color:var(--accent-text)">decided 2026.12.14 · recommended: R0–R2, then review.</p></div>
+    <div class="principle"><span class="k">d3 · your review rhythm</span><p>One weekly batch with one Touch ID, as memory drafts already work, plus urgent single cards for rollbacks you want to see.</p><p class="mono-sm" style="color:var(--accent-text)">decided 2026.12.14 · recommended: weekly batch, Monday 09:00 digest.</p></div>
+    <div class="principle"><span class="k">d4 · the lab lane's model</span><p>Measure two candidates already on the Mac against the yardstick before choosing: a large dense model for the coach, and a different family for the critic.</p><p class="mono-sm" style="color:var(--accent-text)">decided 2026.12.14 · recommended: decided by R0's scores, not by name.</p></div>
+    <div class="principle"><span class="k">d5 · who reviews new cases?</span><p>Cases count only once reviewed. You can review them in the console, or delegate the first pass to Claude Code (with option B in d1) and spot-check one in five.</p><p class="mono-sm" style="color:var(--accent-text)">decided 2026.12.14 · recommended: delegate the first pass, spot-check one in five.</p></div>
+  </div>
+  <div class="two" style="margin-top:var(--sp-6)">
+    <div class="prose">
+      <p class="title-sm">The owner's addition to d4: a decision model beside the reasoning model</p>
+      <p>The agent already holds a second kind of model: <b>clef-flash</b>, a 9B <i>decision</i> model. It writes no text: given a state and typed questions, it returns a probability for every allowed answer. It ran as a shadow judge on the log sweep from 2026.12.08. It agreed with the main model on 67 % of verdicts overall and 90 % when it was confident, at about 1.4 times the main model's time per batch. It has been off since 2026.12.10 by the owner's choice: it shared the one model slot.</p>
+      <p>That shape suits jobs where the reasoning model is slow, verbose or poorly calibrated. Proposed uses, each one earning its place on the yardstick like everything else:</p>
+      <ul class="list">
+        <li><span><b>Uncertainty flag.</b> When clef and the reasoning model disagree, or clef is unsure, the case is the one most worth a human label. The review queue in d5 is then sorted by it, so your spot checks land where they teach the most.</span></li>
+        <li><span><b>Injection screen.</b> One typed question asks whether a piece of guest or blackboard text addresses an agent with instructions. A high probability marks the text as hostile before any role reads it. That adds a layer to the rule that such text is data, without replacing it.</span></li>
+        <li><span><b>Fast typed gates for the team.</b> These decisions need no prose and should not wait for a 27B model:</span><ul class="list"><li><span>which role should take a blackboard item;</span></li><li><span>whether an alert matches an existing lesson;</span></li><li><span>whether a candidate change is a single-rung change.</span></li></ul></li>
+        <li><span><b>A calibration check.</b> The reasoning model writes "probably" and "expected". A calibrated probability for the same question tells the scorer whether those words are used honestly (the y5 calibration measure).</span></li>
+        <li><span><b>Canary drift.</b> The same typed question is asked before and after a promoted change. A shift in clef's answer distribution on live alerts is an early, cheap signal for the canary.</span></li>
+      </ul>
+    </div>
+    <div class="stack">
+      <div class="callout note"><span class="label">rule</span><div>Clef never decides an action and never approves. Like any model, it advises inside the frozen boundary, and each use starts in shadow until R0's yardstick shows it helps.</div></div>
+      <div class="callout warn"><span class="label">cost</span><div>It needs a model slot. In the two-lane design it is small enough to live in the lab lane, and to be loaded briefly in the live lane only for short typed calls, unloaded after each burst as the sweep did. The 16,384-token input limit, which it applies without saying so, means it is given short states only.</div></div>
+    </div>
   </div>
   <div class="callout note" style="margin-top:var(--sp-6)"><span class="label">next step</span><div>If you agree, the first piece of work is <b>R0, the yardstick</b>: a design spec, a plan and a reviewed build, like the last six roadmap items. It changes no live behaviour. It only makes the nightly score something we can steer by.</div></div>
 </section>
