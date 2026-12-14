@@ -459,9 +459,15 @@ export function createExplainEngine(deps: ExplainDeps) {
 			const hit = quick(key);
 			if (hit) return hit;
 			let resolved = await resolve(key, p);
-			if (resolved && resolved.key !== key) { const again = quick(resolved.key); if (again) return again; }
-			// A key whose item has rolled out of the feed, or a stretch older than the 30 days, still answers from its snapshot.
-			if (!resolved && store[key]?.snapshot && Object.keys(store[key].snapshot).length) resolved = { key, kind: store[key].kind, snapshot: store[key].snapshot };
+			// Checked AGAIN after the await, for the canonical key, whatever it is: a second click on the same key may have queued
+			// it while this one waited on the broker (up to 15 s). Everything from here to enqueue() is synchronous, so this
+			// closes the window (and keeps the 429 count exact).
+			{ const again = quick(resolved?.key ?? key); if (again) return again; }
+			// A FEED item that rolled out of the 300-item feed re-runs from its stored snapshot (the feed line was real when it was
+			// stored). A stretch or rise is never re-run from a snapshot: the detector (or the marker) must still produce it, or it
+			// is 404 with no model time (Review Focus 3); its kept answer still returns above without "again" (Ruling J).
+			if (!resolved && p.kind === "feed" && store[key]?.kind === "feed" && store[key]?.snapshot && Object.keys(store[key].snapshot).length)
+				resolved = { key, kind: "feed", snapshot: store[key].snapshot };
 			if (!resolved) throw new ExplainError(404, "nothing to explain under this key");
 			if (by === "owner" && ownerWaiting() >= OWNER_QUEUE_MAX) throw new ExplainError(429, `busy, ${ownerWaiting()} waiting`);
 			if (by === "pre" && queue.filter((j) => j.by === "pre").length >= PRE_QUEUE_MAX) throw new ExplainError(429, `busy, ${queue.length} waiting`);

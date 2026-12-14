@@ -356,6 +356,40 @@ const status = async (p: Promise<any>) => { try { return await p; } catch (e: an
 	const [a, b] = await Promise.all([w.engine.request(fkA, "owner"), w.engine.request(fkA, "owner")]);
 	await flush();
 	check("queue: two requests for one key give one run and the same status", w.calls.length === 1 && a.key === b.key, J([a, b]));
+	// The race: two clicks that BOTH wait on the broker during resolution (an unusual key, a trend line) still give one run, also
+	// after the first run ends (the duplicate must not sit in the queue for a second run).
+	{
+		const since = T0 - 6 * H;
+		const wr = world({ runs: [{ series: "hw.inlet", label: "inlet", since, until: T0 - 2 * H, direction: "up", z: 3.5, hours: 4 }] });
+		const k = `unusual:hw.inlet:up:${since}`;
+		const [r1, r2] = await Promise.all([wr.engine.request(k, "owner"), wr.engine.request(k, "owner")]);
+		await flush();
+		wr.calls[0]?.resolve({ ok: true, text: ANSWER });
+		await flush();
+		check("queue (race): two concurrent clicks on a stretch give one run, kept, with no second run queued", wr.calls.length === 1 && wr.engine.get(k).status === "kept" && r1.key === r2.key, J({ n: wr.calls.length, s: wr.engine.get(k).status }));
+		const tAt = Date.parse(trendLine.at);
+		const wt = world({ markers: [{ at: tAt + 90_000, kind: "trend", label: "controller +11 C in 14 min (peak 71 C)" }] });
+		const fk = X.feedKey(trendLine);
+		const [t1, t2] = await Promise.all([wt.engine.request(fk, "owner"), wt.engine.request(fk, "owner")]);
+		await flush();
+		wt.calls[0]?.resolve({ ok: true, text: ANSWER });
+		await flush();
+		check("queue (race): two concurrent clicks on a trend line (feed key to rise key) give one run", wt.calls.length === 1 && t1.key === t2.key && wt.engine.get(t1.key).status === "kept", J({ n: wt.calls.length, t1: t1.key, t2: t2.key }));
+	}
+	// Review Focus 3: a stretch the detector no longer produces is 404 with no model time, even with a stored (failed or kept)
+	// record; the kept answer still returns without "again". A feed item that rolled out of the feed re-runs from its snapshot.
+	{
+		const ku = "unusual:hw.inlet:up:3600000";
+		const seedU = { [ku]: { ...ex(4), key: ku, kind: "unusual", snapshot: { series: "hw.inlet", direction: "up", since: 3600000, until: 7200000 }, at: new Date(T0).toISOString(), verdict: "watch", cause: "probably x", asks: [] } };
+		const wu = world({ seed: { ...seedU, ["unusual:hw.inlet:down:3600000"]: { ...seedU[ku], key: "unusual:hw.inlet:down:3600000", status: "failed", reason: "x" } } });
+		check("focus 3: a kept stretch answer returns without a detector read", (await wu.engine.request(ku, "owner")).status === "kept" && !wu.gets.some((g) => g.includes("unusual=1")));
+		check("focus 3: 'again' on a stretch the detector no longer produces is 404, no model call", (await status(wu.engine.request(ku, "owner", { again: true }))).error === 404 && wu.calls.length === 0);
+		check("focus 3: a failed stretch the detector no longer produces is 404, no model call", (await status(wu.engine.request("unusual:hw.inlet:down:3600000", "owner"))).error === 404 && wu.calls.length === 0);
+		const kf = "feed:cccccccccccc";
+		const wf = world({ seed: { [kf]: { ...ex(5), key: kf, kind: "feed", snapshot: { at: alertItem.at, duty: "health", level: "alert", text: "rolled-out alert text" }, at: new Date(T0).toISOString(), status: "failed", reason: "x", asks: [] } } });
+		await wf.engine.request(kf, "owner"); await flush();
+		check("focus 3: a failed feed item that rolled out of the feed re-runs from its stored snapshot", wf.calls.length === 1 && wf.calls[0].text.includes("rolled-out alert text"));
+	}
 	// One running (fkA); five more owner items queued; the sixth is 429 "busy, 5 waiting".
 	const mkItem = (i: number) => ({ at: new Date(T0 + i * MIN).toISOString(), duty: "health", level: "alert", text: `alert number ${i}` });
 	const many = Array.from({ length: 7 }, (_, i) => mkItem(100 + i));
