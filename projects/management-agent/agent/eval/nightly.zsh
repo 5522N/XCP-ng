@@ -56,6 +56,8 @@ if (( dry )); then
   eval_dir=$EVAL_DIR
   log_file=$EVAL_LOG_FILE
   now_s=${EVAL_NOW_S:-$(date +%s)}
+  # No token from the caller's environment may reach a dry run's children (nightly.ts line would otherwise ask the live agent).
+  unset AGENT_API_TOKEN AGENT_LLM_TOKEN AGENT_LLM_ADMIN_TOKEN
 else
   eval_dir=$HOME/.local/share/vmh000-xcpng/eval
   log_file=$mig/LOG.md
@@ -130,7 +132,10 @@ take_lock() {
   if [[ $other == <-> ]] && kill -0 $other 2>/dev/null && (( age < LOCK_MAX_S )); then return 1; fi
   # A stale lock (its holder is gone, or it never wrote a pid): taken over once.
   say "taking over a stale lock (pid ${other:-none}, ${age} s old)"
-  rm -f -- $lock/pid; rmdir -- $lock 2>/dev/null
+  # Renamed aside first (a unique name), then removed: a second job taking over at the same moment can then only move the
+  # STALE lock, never delete a fresh one another job has just made (mv of a missing directory simply fails).
+  local aside=$lock.stale.$$.$RANDOM
+  if \mv -- $lock $aside 2>/dev/null; then rm -f -- $aside/pid; rmdir -- $aside 2>/dev/null; fi
   if mkdir -m 700 $lock 2>/dev/null; then print -r -- $$ > $lock/pid; owned=1; return 0; fi
   return 1
 }
@@ -258,18 +263,18 @@ elif (( w == 3 )); then
 elif (( w == 1 )); then
   run_rc=skipped-off-window
   say "skipped: outside 01:00-07:30"
-elif (( dry )); then
-  if [[ -n ${EVAL_RUN_CMD:-} ]]; then
-    run_child ${=EVAL_RUN_CMD} --model $model --runs 5 --sealed --until 07:30 --resume
-    run_rc=$child_rc
-  else
-    run_rc=dryrun
-  fi
+elif (( dry )) && [[ -z ${EVAL_RUN_CMD:-} ]]; then
+  run_rc=dryrun
 else
+  # The arguments are built ONCE for both modes: a dry run replaces only the program (its stub), so the test sees exactly what
+  # run.sh is given live.
+  run_prog=(zsh $here/run.sh)
+  (( dry )) && run_prog=(${=EVAL_RUN_CMD})
   mkdir -p -m 700 $eval_dir/cases/open
   run_args=(--cases $eval_dir/cases/open)
   [[ -f $eval_dir/labels.json ]] && run_args+=(--labels $eval_dir/labels.json)
-  run_child zsh $here/run.sh $run_args --model $model --runs 5 --sealed --until 07:30 --resume
+  run_args+=(--model $model --runs 5 --sealed --until 07:30 --resume)
+  run_child $run_prog $run_args
   run_rc=$child_rc
 fi
 say "run: $run_rc"

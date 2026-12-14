@@ -164,7 +164,7 @@ proves every owner network against every other; `ISO_DRY=1` only looks the sandb
 ## The frozen core (RSI R0)
 
 `projects/management-agent/frozen-core.txt` lists the paths (one glob per line, with its reason) that an agent-authored commit may
-never touch: the broker, the eval scorer, gate and runner, the owner's reviewed labels, the change tools, the tool registry
+never touch: the broker, the eval scorer, gate and runner, the nightly eval job and its LaunchAgent, the owner's reviewed labels, the change tools, the tool registry
 (`agent/src/skills.ts`, `sandbox.ts`), the hooks and the list itself. The point is that the loop which later improves the agent
 must not be able to edit what grades it, what it may do, or the rule that holds it. `.githooks/commit-msg` enforces it: a commit
 whose message carries the trailer `Agent-Authored: <role>` is refused (one line naming the first matching staged path) when a

@@ -240,6 +240,15 @@ the hand-written `overnight-*.zsh` scripts. In order:
 6. ONE line in `projects/xcpng-migration/LOG.md` through `log-append.py`, then the marker `eval/nightly/<date>.done` LAST (it says
    the run's exit, whether intake failed and whether the line was written).
 
+Two limits to know:
+
+- **A missed Monday keeps the old epoch for a week.** The promotion runs only on a Monday at or after 01:00 (`promoteEpoch`); if the
+  Mac sleeps through Monday's job, reviewed cases wait until the next Monday. The line shows it: its `epoch` stays at the
+  previous Monday's date.
+- **A hand `run.sh` takes no lock.** Only the nightly and `--bootstrap` hold `eval/.nightly.lock`; a run started by hand at night can
+  interleave with the nightly's run (both append to the same results files, and both compete for the model slot). Run by hand in
+  the daytime, or put `eval/OFF` in place first.
+
 ### Reading the line
 
     **02:00 Eval nightly** (eval job): epoch 2026-12-21, block 2 complete; open 0.72 [0.61–0.80] n=24; sealed too few (n=4);

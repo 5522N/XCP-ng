@@ -85,7 +85,7 @@ job_run EVAL_NOW_S=$MON_0200
 rc=$?
 t "Monday: exit 0" [ $rc = 0 ]
 t "Monday: promote wrote the epoch manifest before intake ran" grep -q '^intake epoch-before:yes$' $O
-t "Monday: run.sh called with the nightly's flags" grep -qx 'run --model test-model --runs 5 --sealed --until 07:30 --resume' $O
+t "Monday: run.sh given the live arguments (cases/open, no labels file yet, the nightly's flags)" grep -qx "run --cases $E/cases/open --model test-model --runs 5 --sealed --until 07:30 --resume" $O
 t "Monday: intake before run" [ "$(cut -d' ' -f1 $O | tr '\n' ' ')" = "intake run " ]
 t "Monday: exactly one LOG line" [ "$(lines_of)" = 1 ]
 expect='**02:00 Eval nightly** (eval job): epoch 2026-12-21, block 1 complete; open 0.75 [0.60–0.90] n=20; sealed too few (n=3); unanswered world 10.0 %, tape 25.0 %; new cases 3, queue 0, spot-checks due 0; delegated labels counted; live p90 owner 12.5 s, triage 40 s.'
@@ -96,6 +96,29 @@ t "Monday: the marker holds the run's exit" grep -q '^run 0 intake ok log 0$' $E
 t "Monday: the lock is gone" [ ! -e $E/.nightly.lock ]
 t "Monday: no scratch copies left" [ -z "$(print -r -- $E/.nightly-*(N))" ]
 t "Monday: no Keychain, docker, curl or launchctl call" no_forbidden
+
+# 1b. With a labels file in the eval folder, run.sh is also given --labels.
+fresh
+print -r -- '[]' > $E/labels.json
+job_run EVAL_NOW_S=$MON_0200
+t "labels.json present: run.sh given --cases and --labels" grep -qx "run --cases $E/cases/open --labels $E/labels.json --model test-model --runs 5 --sealed --until 07:30 --resume" $O
+
+# 1c. A caller's exported tokens never reach a dry run's children: without env -i and without a status file, the line step must
+# not ask the agent (a recording server stands in for it at AGENT_URL).
+fresh
+node -e '
+const http=require("http"),fs=require("fs"); const hits=process.argv[1], portf=process.argv[2];
+const srv=http.createServer((q,r)=>{fs.appendFileSync(hits,q.url+"\n"); r.end("{}");}).listen(0,"127.0.0.1",()=>fs.writeFileSync(portf,String(srv.address().port)));
+setTimeout(()=>process.exit(0),20000);' $S/hits $S/port &
+srvpid=$!
+for i in {1..50}; do [[ -s $S/port ]] && break; sleep 0.1; done
+( export AGENT_API_TOKEN=leak-test AGENT_LLM_TOKEN=leak-test AGENT_URL=http://127.0.0.1:$(cat $S/port) PATH=$S/bin:$PATH HOME=$S/home \
+    EVAL_DRYRUN=1 EVAL_DIR=$E EVAL_LOG_FILE=$L EVAL_MODEL=test-model EVAL_PV=abcdefabcdef EVAL_INTAKE_CMD=$S/bin/stub-intake \
+    EVAL_RUN_CMD=$S/bin/stub-run STUB_ORDER=$O EVAL_NOW_S=$MON_0200
+  zsh $job > $S/out-leak 2>&1 )
+kill $srvpid 2>/dev/null; wait $srvpid 2>/dev/null
+t "exported tokens: the dry run never asked the agent" [ ! -s $S/hits ]
+t "exported tokens: the line says the live figures are unavailable" grep -q 'live p90 unavailable\.$' $L
 
 # 2. eval/OFF: nothing at all.
 fresh
