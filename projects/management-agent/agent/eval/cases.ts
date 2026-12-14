@@ -32,7 +32,7 @@ export type Case = {
 	calls: RecordedCall[];
 	reference: string;
 	world?: string;
-	meta?: { conversation?: string };
+	meta?: { conversation?: string; /** the clef review-queue score (RSI R0 section 8), copied onto result lines; never read by the scorer */ clef?: unknown };
 };
 /** The case kinds checkCase accepts. */
 export const CASE_KINDS: readonly Case["kind"][] = ["triage", "owner", "explain"];

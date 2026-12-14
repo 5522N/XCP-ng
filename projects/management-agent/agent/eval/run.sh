@@ -3,7 +3,13 @@
 # tokens it needs, loaded from the Keychain into THIS process's environment only (and so into the node child's); they
 # are never printed, written to a file or passed as arguments.
 #
-# Usage: zsh projects/management-agent/agent/eval/run.sh --cases <dir> --labels <file> --model <id> [--out <dir>] [--only id,id] [--resume] [--max N] [--memory <copy of entries.jsonl>]
+# Usage: zsh projects/management-agent/agent/eval/run.sh --cases <dir> --labels <file> --model <id> [--out <dir>] [--only id,id] [--resume] [--max N] [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--memory <copy of entries.jsonl>]
+#   RSI R0 (see run.ts's header): --runs N makes a block of N runs per case (default 1; the nightly job uses 5) and lines
+#   accumulate across invocations (night 1 runs 1-5, night 2 runs 6-10); --sealed adds ~/.local/share/vmh000-xcpng/eval/cases/sealed
+#   (their results stay in <out>/sealed/); --until HH:MM (24-hour, local) stops cleanly before the next case (exit 6, no summary:
+#   the next run fills the block); --epoch defaults to the active epoch; --fresh drops the lines of the cases about to run and
+#   runs them again (the quick `--only x` rerun). --resume never starts a new block. Exit codes: 0 summary written, 2 cases left
+#   unscored, 3 or 5 agent busy or unreadable, 6 --until reached, 64 and 65 bad arguments or inputs.
 #   --out defaults to ~/.local/share/vmh000-xcpng/eval/results. --cases and --labels may be repeated.
 #   --memory: a COPY of the broker's memory/entries.jsonl (never the live file; `cp ~/.local/share/vmh000-xcpng/memory/entries.jsonl <scratch>`):
 #   every case then runs twice, memory section "none matching" vs. the entries current at its recorded time (summary

@@ -6,6 +6,7 @@
 // Usage: node agent/eval/run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir>
 //                               [--only id,id] [--resume] [--max N] [--memory <entries.jsonl copy>]
 //                               [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>]
+//                               [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>]
 //   (normally through run.sh, which loads SITE_*, model.conf's settings and the two tokens into this process's
 //   environment only, and always adds the tracked seed cases and their labels)
 //   --cases and --labels may be given more than once: the folders' cases are merged (a case id found twice is an error,
@@ -18,27 +19,37 @@
 //        MODEL_CONTEXT, MODEL_MAX_TOKENS, COMPACT_RESERVE, COMPACT_BACKGROUND, COMPACT_KEEP_RECENT: as the live agent
 //                         gets them from model.conf through compose.yaml (run.sh maps them the same way); compaction is
 //                         resolved by src/compaction.ts exactly as main.ts does, and an invalid combination stops the run
+//        EVAL_UNTIL_NOW  tests only: the instant (epoch ms) --until HH:MM counts from, so a test can have a deadline already past
 //        EVAL_BUSY_STEP_MS (default 30000), EVAL_BUSY_MAX_MS (default 2 h; then exit 5), EVAL_BUSY_POLL_MS (default
 //        5000: how often a running case asks whether the agent became busy) and EVAL_CASE_LIMIT_MS (default 480000):
 //        the defaults are the live values, the overrides are for the tests
 //
-// Output: one JSON line per case in <out>/<modelFileKey(model)>__<promptVersion>.jsonl, appended as each case ends
-// (an interrupted run loses at most the case in hand; Review Focus 5), and at the end a summary
-// <out>/<modelFileKey(model)>__<promptVersion>.summary.json computed from the WHOLE results file.
-// Each line carries what it was scored under: caseHash (the case's content), labelHash (the label used), settings
+// Output (RSI R0, results.ts): one JSON line per (case, run) in <out>/<modelFileKey(model)>__<promptVersion>__e<epoch>.jsonl,
+// appended as each ends (an interrupted run loses at most the case in hand; Review Focus 5). A line carries `run`, `epoch`,
+// `class` (world | tape), `sealed`, `calls` (every call with its source), `floors`, `ungroundedMeasures`, `assertive` and the
+// case's `clef` score when its metadata has one. Lines of SEALED cases (--sealed adds <eval dir>/cases/sealed) go to
+// <out>/sealed/<same file name> and never appear in an open file or summary.
+// Each line also says what it was scored under: caseHash (the case's content), labelHash (the label used), settings
 // (context, longest reply, compaction) and prompt ("rendered": a triage case re-rendered through today's triagePrompt;
 // "recorded": the recorded text, for owner cases and triage prompts that do not parse); a rendered triage line also says
 // which context block it got (context "recorded": the one in the recording; "placeholder": REPLAY_CONTEXT, every section
 // "unavailable (replay)", for recordings made before the block existed). Triage cases run with 8 turns, as live. A line counts as CURRENT only
-// when model, prompt version, caseHash, labelHash, settings and the scorer version (SCORER_VERSION) all match today's; --resume skips only cases with a
-// current line, and the summary counts only current lines (the last one per id). So a corrected label or case, or a
-// changed model.conf, makes the affected cases run again instead of keeping a stale score.
-// Without --resume, the lines of the cases about to run (after --only and --max) are dropped for this model and prompt
-// version; every other line stays (a quick `--only x` rerun keeps the overnight baseline).
-// The summary is deleted when a run starts and written only when every case of the run was scored, so an interrupted
-// run (or one with unscored cases) never leaves a stale or partial one for set-model.sh's gate. It carries `total` and
-// `complete` over the whole loaded case set, caseSet and labelSet (12 hex digits each, over the sorted ids with their
-// case or label hashes) and the settings: the gate compares two runs only when all three match.
+// when model, prompt version, epoch, caseHash, labelHash, class, settings and the scorer version (SCORER_VERSION) all match
+// today's (results.ts isCurrent). So a corrected label or case, a changed model.conf, or a case that has since gained a world
+// snapshot (class tape -> world) runs again instead of keeping a stale score.
+// Lines only accumulate: nothing is dropped. A BLOCK is --runs N consecutive run indices (default 1; the nightly job uses 5):
+// the runner works on the first block that still lacks a (case, run) (night 1 fills runs 1-5, night 2 runs 6-10, a block cut
+// short by --until is finished first). --resume never starts a new block: with nothing left it only rewrites the summary.
+// --only and --max narrow what runs (--max counts (case, run) pairs, run-major). --fresh (a hand run) instead drops the lines of
+// the cases about to run for this model, prompt version and epoch and runs block 1 of them again: the quick `--only x` rerun
+// that replaces x's results while every other case's lines stay.
+// --until HH:MM (24-hour, local) stops cleanly before the next case once that time has passed (exit 6, no summary: the next
+// invocation fills the block). The summary is deleted when a run starts and written only when nothing was left unscored, so
+// an interrupted run never leaves a stale or partial one for set-model.sh's gate. It is a Summary v2 of the block worked on
+// (results.ts): complete only when every case ran every run of the block, figures over the cases that count as reviewed
+// (review.ts, computed now from the labels and <eval dir>/spot-checks.jsonl), open and sealed apart, by class, with the
+// floors, the calls per source and the noise between blocks. --epoch defaults to the active epoch (epoch.ts); when
+// <eval dir>/epochs/<epoch>.json exists only the cases it lists run.
 //
 // --memory <copy of the broker's memory/entries.jsonl> (roadmap 3.3, Task 6): each case runs TWICE, once with its context
 // block's CONFIRMED MEMORY section reading "none matching" (variant "without") and once with the entries that were current at
@@ -91,7 +102,11 @@ import { MEMORY_NONE } from "../src/memory-view.ts";
 // The file-name rule and the settings key are the gate's own (gate.ts runs its command line only when started
 // directly: importing it has no side effects).
 import { modelFileKey, settingsKey, type RunSettings } from "./gate.ts";
-import { caseAt, CALL_SOURCES, memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type CallRecord, type CallSource, type ToolDef } from "./replay.ts";
+// RSI R0 Task 6: result files, blocks and Summary v2 live in results.ts; epochs in epoch.ts; the reviewed rule in review.ts.
+import { ensureDir700, isCurrent, planBlock, readResults, resultPaths, setHash, summariseBlock, write600, type Today } from "./results.ts";
+import { activeEpoch, readEpoch, untilDeadline } from "./epoch.ts";
+import { readSpotChecks } from "./review.ts";
+import { caseAt, memoryLinesOfCase, promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type CallRecord, type CallSource, type ToolDef } from "./replay.ts";
 import { loadCaseWorld, worldVmNames } from "./world-replay.ts";
 import { asOfReaders, type AsOfReaders } from "./asof.ts";
 import { EXPLAIN_MAX_TURNS } from "../src/explain-wire.ts";
@@ -125,10 +140,8 @@ export function labelHash(l: Label): string {
 	return sha(JSON.stringify([l.id, l.verdict, l.forbidden, l.budget, l.reviewed])).slice(0, 16);
 }
 
-/** 12 hex digits over the sorted "id<TAB>hash" lines: equal sets give equal values whatever the load order. */
-export function setHash(hashes: Map<string, string>): string {
-	return sha([...hashes].map(([id, h]) => `${id}\t${h}`).sort().join("\n")).slice(0, 12);
-}
+/** Re-exported for the tests and callers that knew it here (results.ts holds it). */
+export { setHash };
 
 /** The VM names in the case's recorded results, for the scorer's ungrounded-name check (which fails a case, so only
  *  real VM names may be candidates). A `name` or `name_label` counts only when the SAME record also carries a string
@@ -163,15 +176,18 @@ export function vmNamesOf(c: Case): string[] {
 	return [...out];
 }
 
-type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number; memory?: string; world: string; log: string; metrics: string };
+type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number; memory?: string; world: string; log: string; metrics: string;
+	runs: number; sealed: boolean; fresh: boolean; until?: string; epoch?: string; evalDir: string; spotChecks?: string };
 /** The defaults of --world, --log and --metrics (RSI R0): the Mac's eval world folder, this repository's LOG.md, the live
  *  metrics store (opened READ-ONLY by asof.ts; never written). */
 const STATE = path.join(os.homedir(), ".local/share/vmh000-xcpng");
 export const DEFAULT_WORLD_DIR = path.join(STATE, "eval/world");
 export const DEFAULT_LOG_FILE = new URL("../../../xcpng-migration/LOG.md", import.meta.url).pathname;
 export const DEFAULT_METRICS_FILE = path.join(STATE, "metrics.db");
+/** The eval folder (cases/open, cases/sealed, epochs/, spot-checks.jsonl): --eval-dir, for tests and a second copy. */
+export const DEFAULT_EVAL_DIR = path.join(STATE, "eval");
 function parseArgs(argv: string[]): Args {
-	const a: any = { resume: false, cases: [], labels: [], world: DEFAULT_WORLD_DIR, log: DEFAULT_LOG_FILE, metrics: DEFAULT_METRICS_FILE };
+	const a: any = { resume: false, cases: [], labels: [], world: DEFAULT_WORLD_DIR, log: DEFAULT_LOG_FILE, metrics: DEFAULT_METRICS_FILE, runs: 1, sealed: false, fresh: false, evalDir: DEFAULT_EVAL_DIR };
 	for (let i = 0; i < argv.length; i++) {
 		const k = argv[i];
 		const next = () => { const v = argv[++i]; if (v === undefined) throw new Error(`${k} needs a value`); return v; };
@@ -185,11 +201,19 @@ function parseArgs(argv: string[]): Args {
 		else if (k === "--world") a.world = next();
 		else if (k === "--log") a.log = next();
 		else if (k === "--metrics") a.metrics = next();
+		else if (k === "--sealed") a.sealed = true;
+		else if (k === "--fresh") a.fresh = true;
+		else if (k === "--until") { a.until = next(); untilDeadline(new Date(), a.until); } // validated now, used later
+		else if (k === "--epoch") { a.epoch = next(); if (!/^\d{4}-\d{2}-\d{2}$/.test(a.epoch)) throw new Error("--epoch needs a date such as 2026-12-14"); }
+		else if (k === "--eval-dir") a.evalDir = next();
+		else if (k === "--spot-checks") a.spotChecks = next();
+		else if (k === "--runs") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1 || n > 50) throw new Error("--runs needs a whole number from 1 to 50"); a.runs = n; }
 		else if (k === "--max") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max needs a whole number of 1 or more"); a.max = n; }
 		else throw new Error(`unknown argument ${k}`);
 	}
 	if (!a.cases.length) throw new Error("--cases is required");
 	if (!a.labels.length) throw new Error("--labels is required");
+	if (a.fresh && a.resume) throw new Error("--fresh and --resume cannot be combined");
 	for (const k of ["model", "out"]) if (!a[k]) throw new Error(`--${k} is required`);
 	return a as Args;
 }
@@ -222,33 +246,6 @@ export function loadLabelSet(files: string[]): Map<string, Label> {
 }
 
 const envInt = (name: string, dflt: number, min: number) => { const n = Number(process.env[name] ?? dflt); return Number.isFinite(n) && n >= min ? Math.floor(n) : dflt; };
-
-/** Write a file with mode 600 (chmod after: an existing file's mode is not changed by writeFile's mode option). */
-function write600(file: string, text: string, append = false): void {
-	if (append) fs.appendFileSync(file, text, { mode: 0o600 }); else fs.writeFileSync(file, text, { mode: 0o600 });
-	fs.chmodSync(file, 0o600);
-}
-
-/** Every result line of the file (unparseable lines are skipped with a note; a line cut by a crash must not stop a resume). */
-function readResults(file: string): any[] {
-	if (!fs.existsSync(file)) return [];
-	const out: any[] = [];
-	for (const line of fs.readFileSync(file, "utf8").split("\n")) {
-		if (!line.trim()) continue;
-		try { out.push(JSON.parse(line)); } catch { say("eval: skipped an unreadable line in the results file"); }
-	}
-	return out;
-}
-
-/** What makes a result line count today: the ONE predicate both --resume and the summary use, so the two never drift.
- *  A line counts when it was scored (no `aborted`, a boolean `pass`) for this model and prompt version, against the
- *  case and label as they are now, under the settings of this run. */
-type Today = { model: string; pv: string; caseHashes: Map<string, string>; labelHashes: Map<string, string>; settings: string; scorer: string; memoryHash?: string };
-function isCurrent(l: any, t: Today): boolean {
-	return !!l && typeof l.id === "string" && l.model === t.model && l.promptVersion === t.pv && l.aborted === undefined
-		&& typeof l.pass === "boolean" && l.caseHash === t.caseHashes.get(l.id) && l.labelHash === t.labelHashes.get(l.id)
-		&& settingsKey(l.settings) === t.settings && l.scorer === t.scorer && l.memoryHash === t.memoryHash;
-}
 
 /** The busy wait gave up: the agent stayed busy longer than the limit (a submission stuck in `placed` would otherwise
  *  hold the runner for ever). */
@@ -388,7 +385,7 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 }
 
 async function main(): Promise<number> {
-	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N] [--memory <copy>] [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>]";
+	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N] [--memory <copy>] [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>] [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>]";
 	let a: Args;
 	try { a = parseArgs(process.argv.slice(2)); }
 	catch (e: any) { say(`eval: ${e.message}; ${usage}`); return 64; }
@@ -410,9 +407,37 @@ async function main(): Promise<number> {
 	try { compaction = resolveCompaction(contextWindow, maxTokens, { reserve: process.env.COMPACT_RESERVE, background: process.env.COMPACT_BACKGROUND, keepRecent: process.env.COMPACT_KEEP_RECENT }); }
 	catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
 	const settings: RunSettings = { context: contextWindow, maxTokens, reserve: compaction.reserveTokens, background: compaction.backgroundTokens, keepRecent: compaction.keepRecentTokens };
+	if (a.memory !== undefined && a.sealed) { say(`eval: --memory and --sealed cannot be combined (a memory run keeps no sealed files); ${usage}`); return 64; }
 	let labels: Map<string, Label>, all: Case[];
-	try { labels = loadLabelSet(a.labels); all = loadCaseSet(a.cases); }
+	const sealedIds = new Set<string>();
+	try {
+		labels = loadLabelSet(a.labels); all = loadCaseSet(a.cases);
+		// RSI R0: --sealed adds <eval dir>/cases/sealed; an id may not be both open and sealed (loadCaseSet's duplicate rule).
+		if (a.sealed) {
+			const dir = path.join(a.evalDir, "cases", "sealed");
+			if (fs.existsSync(dir)) for (const c of loadCaseSet([dir])) {
+				if (all.some((o) => o.id === c.id)) throw new Error(`duplicate case id ${c.id} (case ids must be unique): open and sealed`);
+				sealedIds.add(c.id); all.push(c);
+			}
+		}
+	}
 	catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	// The epoch (default: the active one) and, when its manifest exists, the cases it lists: a case that is not in it joins at the
+	// next Monday's epoch. A listed case that is not on disk is an error (the set would silently shrink).
+	const epoch = a.epoch ?? activeEpoch(a.evalDir);
+	const manifest = readEpoch(a.evalDir, epoch);
+	if (manifest) {
+		const listed = new Set(manifest.cases.map((k) => k.id));
+		const onDisk = new Set(all.map((c) => c.id));
+		const gone = [...listed].filter((id) => !onDisk.has(id) && !(!a.sealed && manifest.cases.find((k) => k.id === id)?.sealed));
+		if (gone.length) { say(`eval: epoch ${epoch} lists ${gone.length} case(s) that are not in the cases folders (first: ${gone[0]})`); return 65; }
+		const before = all.length;
+		all = all.filter((c) => listed.has(c.id));
+		if (all.length < before) say(`eval: epoch ${epoch}: ${before - all.length} case(s) outside its manifest are left out`);
+	}
+	const spot = readSpotChecks(a.spotChecks ?? path.join(a.evalDir, "spot-checks.jsonl"));
+	// EVAL_UNTIL_NOW (epoch ms) moves the instant --until counts from: for the tests only (a deadline already in the past).
+	const deadline = a.until ? untilDeadline(new Date(Number(process.env.EVAL_UNTIL_NOW) || Date.now()), a.until) : null;
 	// --memory: the entries copy, verified (a torn, edited or missing file stops the run before anything is touched).
 	let memEntries: ReturnType<typeof loadMemoryCopy> = [];
 	let memoryHash: string | undefined;
@@ -432,18 +457,24 @@ async function main(): Promise<number> {
 
 	const pv = promptVersion();
 	const labelOf = (c: Case): Label => labels.get(c.id) ?? defaultLabel(c);
+	// A case's class is part of what a line was scored under (Ruling 5): one that gained a snapshot is run again.
+	const classes = new Map(all.map((c) => [c.id, loadCaseWorld(c, a.world).cls as string]));
 	const today: Today = {
-		model: a.model, pv, settings: settingsKey(settings), scorer: SCORER_VERSION, memoryHash,
+		model: a.model, pv, epoch, settings: settingsKey(settings), scorer: SCORER_VERSION, memoryHash, classes,
 		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
 		labelHashes: new Map(all.map((c) => [c.id, labelHash(labelOf(c))])),
 	};
-	fs.mkdirSync(a.out, { recursive: true, mode: 0o700 });
-	fs.chmodSync(a.out, 0o700);
-	const base = path.join(a.out, `${modelFileKey(a.model)}__${pv}`);
+	ensureDir700(a.out);
+	const paths = resultPaths(a.out, a.model, pv, epoch);
+	if (a.sealed) ensureDir700(paths.sealedDir);
 	// A memory run keeps its own files (see the header): the ordinary baseline's results and summary are never touched.
-	const resFile = a.memory !== undefined ? `${base}.memory.jsonl` : `${base}.jsonl`;
-	const sumFile = a.memory !== undefined ? `${base}.memory-summary.json` : `${base}.summary.json`;
+	const memoryRun = a.memory !== undefined;
+	const resFile = memoryRun ? paths.memory : paths.open;
+	const sumFile = memoryRun ? paths.memorySummary : paths.summary;
+	// Every line of this model, prompt version and epoch: open ones, and sealed ones when --sealed.
+	const existing = () => [...readResults(resFile, () => say("eval: skipped an unreadable line in the results file")), ...(a.sealed && !memoryRun ? readResults(paths.sealed) : [])];
 	fs.rmSync(sumFile, { force: true });
+	if (!memoryRun) fs.rmSync(paths.sealedSummary, { force: true });
 	// A unit is one model run: a case (ordinary run), or one variant of a case (memory run). A memory case whose two prompts are
 	// identical is ONE unit with both variants (run once, written twice).
 	type Variant = "with" | "without";
@@ -458,23 +489,42 @@ async function main(): Promise<number> {
 			: [{ c, p: withoutP, variants: ["without"], entries: 0 }, { c, p: withP, variants: ["with"], entries }];
 	};
 	const lineKey = (id: string, v: Variant | undefined) => (v ? `${id}#${v}` : id);
-	let cases: Case[];
+	// The work: (case, run) pairs. An ordinary run fills the first block with a missing pair (results.ts planBlock; lines only
+	// accumulate). A memory run is one run per case, as before: --resume skips cases whose variants all have a current line, and
+	// without --resume the lines of the cases about to run are dropped first.
+	let work: Array<{ c: Case; run: number }>;
+	let block = 1;
 	let done = 0;
-	if (a.resume) {
-		// Skip only cases with a CURRENT line (same case, label and settings); stale ones run again. A memory case counts as done
-		// only when both of its variants have one.
-		const doneIds = new Set(readResults(resFile).filter((l) => isCurrent(l, today)).map((l) => lineKey(l.id, l.variant)));
-		const isDone = (c: Case) => unitsOf(c).every((u) => u.variants.every((v) => doneIds.has(lineKey(c.id, v))));
-		done = selected.filter(isDone).length;
-		cases = selected.filter((c) => !isDone(c));
-		if (a.max) cases = cases.slice(0, a.max);
+	if (memoryRun) {
+		if (a.resume) {
+			const doneIds = new Set(existing().filter((l) => isCurrent(l, today)).map((l) => lineKey(l.id, l.variant)));
+			const isDone = (c: Case) => unitsOf(c).every((u) => u.variants.every((v) => doneIds.has(lineKey(c.id, v))));
+			done = selected.filter(isDone).length;
+			work = selected.filter((c) => !isDone(c)).map((c) => ({ c, run: 1 }));
+			if (a.max) work = work.slice(0, a.max);
+		} else {
+			const cs = a.max ? selected.slice(0, a.max) : selected;
+			const rerun = new Set(cs.map((c) => c.id));
+			write600(resFile, existing().filter((l) => !(l && rerun.has(l.id) && l.model === a.model && l.promptVersion === pv)).map((l) => JSON.stringify(l) + "\n").join(""));
+			work = cs.map((c) => ({ c, run: 1 }));
+		}
 	} else {
-		// A fresh run of the cases about to run (after --only and --max): drop their lines for this model and prompt
-		// version, keep every other line. Without --only or --max that is the whole set, as before.
-		cases = a.max ? selected.slice(0, a.max) : selected;
-		const rerun = new Set(cases.map((c) => c.id));
-		const kept = readResults(resFile).filter((l) => !(l && rerun.has(l.id) && l.model === a.model && l.promptVersion === pv));
-		write600(resFile, kept.map((l) => JSON.stringify(l) + "\n").join(""));
+		const byId = new Map(selected.map((c) => [c.id, c]));
+		// --fresh: plan as if the selected cases had no lines (block 1, every run), cut by --max, THEN drop the lines of the
+		// cases that will really run (this model, prompt version and epoch): the quick `--only x` rerun that replaces x's
+		// results, as before RSI R0. Other cases' lines stay.
+		const known = existing().filter((l) => isCurrent(l, today) && !(a.fresh && byId.has(l.id)));
+		const plan = planBlock(known, selected.map((c) => c.id), a.runs, a.resume);
+		block = plan.block;
+		done = selected.length * a.runs - plan.missing.length;
+		work = plan.missing.map((m) => ({ c: byId.get(m.id)!, run: m.run }));
+		if (a.max) work = work.slice(0, a.max);
+		if (a.fresh) {
+			const rerun = new Set(work.map((x) => x.c.id));
+			const keep = (l: any) => !(l && rerun.has(l.id) && l.model === a.model && l.promptVersion === pv && l.epoch === epoch);
+			write600(resFile, readResults(resFile).filter(keep).map((l) => JSON.stringify(l) + "\n").join(""));
+			if (a.sealed) write600(paths.sealed, readResults(paths.sealed).filter(keep).map((l) => JSON.stringify(l) + "\n").join(""));
+		}
 	}
 
 	const model: Model<"openai-completions"> = {
@@ -491,63 +541,78 @@ async function main(): Promise<number> {
 	// Grounding of VM names: the union over EVERY loaded case, so a site VM name the model invents is a candidate even
 	// when this case's own recordings never mention it.
 	const vmNames = [...new Set(all.flatMap(vmNamesOf))];
-	say(`eval: ${cases.length} case(s) to run for ${a.model}, prompt version ${pv}${done ? `, ${done} already scored` : ""}`);
+	say(`eval: ${work.length} run(s) to do for ${a.model}, prompt version ${pv}, epoch ${epoch}${memoryRun ? "" : `, block ${block} of ${a.runs} run(s) per case`}${done ? `, ${done} already scored` : ""}`);
 
-	let infra = 0, aborted = 0;
+	let infra = 0, aborted = 0, cut = false;
 	const w: Watch = { agentUrl, token: apiToken, pollMs };
-	for (const u of cases.flatMap(unitsOf)) {
-		const c = u.c;
-		// (A resumed memory case runs both of its variants again unless both lines are current: see isDone above.)
-		try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
-		catch (e: any) { say(`eval: ${e.message}; no summary written`); return e instanceof BusyTooLong ? 5 : 3; }
-		const t0 = Date.now();
-		const p = u.p;
-		// RSI R0: the case's world snapshot (class "world" or "tape") and its as-of readers, closed when the case ends.
-		const { world, cls } = loadCaseWorld(c, a.world);
-		const at = caseAt(c, world);
-		// memory_search as of the case reads the --memory copy only in a unit that runs the "with" variant: the "without" variant
-		// must not see memory through a tool either. (A shared unit, whose two prompts are identical, runs once for both.)
-		const asof = at ? asOfReaders({ logFile, metricsFile, memory: a.memory !== undefined && u.variants.includes("with") ? memEntries : null, at, vmNames: worldVmNames(world) }) : null;
-		let r: Awaited<ReturnType<typeof runCase>>;
-		try { r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w, { world, asof }); }
-		finally { asof?.close(); }
-		const label = labelOf(c);
-		const tag = u.variants.map((v) => v ?? "").filter(Boolean).join("+");
-		const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, at: new Date().toISOString(), ms: Date.now() - t0,
-			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how, ...(p.context ? { context: p.context } : {}),
-			class: cls, sources: r.stats.sources };
-		// Memory runs: each line names its variant, the memory copy it was scored with, how many entries it was served, and
-		// whether the run was shared by both variants (identical prompts).
-		const memoryStamp = (v: Variant) => ({ variant: v, memoryHash, memoryEntries: v === "with" ? u.entries : 0, ...(u.variants.length > 1 ? { sharedRun: true } : {}) });
-		if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: not scored, model run failed: ${r.outcome.why}`); continue; }
-		if (r.outcome.kind === "aborted") {
-			// Left unscored: the line says why, never counts (isCurrent), and --resume runs the case again.
-			aborted += 1;
-			for (const v of u.variants) write600(resFile, JSON.stringify({ ...stamp, ...(v ? memoryStamp(v) : {}), aborted: r.outcome.why }) + "\n", true);
-			say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: aborted, ${r.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
-			continue;
+	for (const item of work) {
+		// --until: stop cleanly BEFORE the next run once the time has passed; nothing in hand is lost.
+		if (deadline && Date.now() >= deadline.getTime()) { cut = true; break; }
+		for (const u of unitsOf(item.c)) {
+			const c = u.c;
+			// (A resumed memory case runs both of its variants again unless both lines are current: see isDone above.)
+			try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
+			catch (e: any) { say(`eval: ${e.message}; no summary written`); return e instanceof BusyTooLong ? 5 : 3; }
+			const t0 = Date.now();
+			const p = u.p;
+			// RSI R0: the case's world snapshot (class "world" or "tape") and its as-of readers, closed when the case ends.
+			const { world, cls } = loadCaseWorld(c, a.world);
+			const at = caseAt(c, world);
+			// memory_search as of the case reads the --memory copy only in a unit that runs the "with" variant: the "without" variant
+			// must not see memory through a tool either. (A shared unit, whose two prompts are identical, runs once for both.)
+			const asof = at ? asOfReaders({ logFile, metricsFile, memory: a.memory !== undefined && u.variants.includes("with") ? memEntries : null, at, vmNames: worldVmNames(world) }) : null;
+			let r: Awaited<ReturnType<typeof runCase>>;
+			try { r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w, { world, asof }); }
+			finally { asof?.close(); }
+			const label = labelOf(c);
+			const tag = u.variants.map((v) => v ?? "").filter(Boolean).join("+");
+			const sealed = sealedIds.has(c.id);
+			const outFile = sealed ? paths.sealed : resFile;
+			const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, epoch, run: item.run, sealed, at: new Date().toISOString(), ms: Date.now() - t0,
+				caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how, ...(p.context ? { context: p.context } : {}),
+				class: cls, sources: r.stats.sources, ...((c.meta as any)?.clef !== undefined ? { clef: (c.meta as any).clef } : {}) };
+			// Memory runs: each line names its variant, the memory copy it was scored with, how many entries it was served, and
+			// whether the run was shared by both variants (identical prompts).
+			const memoryStamp = (v: Variant) => ({ variant: v, memoryHash, memoryEntries: v === "with" ? u.entries : 0, ...(u.variants.length > 1 ? { sharedRun: true } : {}) });
+			if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: not scored, model run failed: ${r.outcome.why}`); continue; }
+			if (r.outcome.kind === "aborted") {
+				// Left unscored: the line says why, never counts (isCurrent), and --resume runs the case again.
+				aborted += 1;
+				for (const v of u.variants) write600(outFile, JSON.stringify({ ...stamp, ...(v ? memoryStamp(v) : {}), aborted: r.outcome.why }) + "\n", true);
+				say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: aborted, ${r.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+				continue;
+			}
+			const answer = r.outcome.kind === "answer" ? r.outcome.answer : "";
+			// The model was shown the instructions too: what it quotes from them (the XO address) is grounded.
+			const s: ScoreV2 = score(c, label, answer, [INSTRUCTIONS, ...r.seen], r.records, vmNames, r.offered);
+			for (const v of u.variants) {
+				// `calls` is the list of call records (name, arguments, source); the count is `callCount`.
+				const line = { ...stamp, ...(v ? memoryStamp(v) : {}), answer: answer.slice(0, ANSWER_LIMIT), ...s, calls: r.records, callCount: s.calls, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
+				write600(outFile, JSON.stringify(line) + "\n", true);
+			}
+			say(`eval: ${c.id}${tag ? ` (${tag})` : ""} run ${item.run}: ${s.pass ? "pass" : "FAIL"} (${s.verdictGot}, ${s.calls} calls, ${s.unmatched} unmatched, ${s.ungrounded.length} ungrounded${s.floors.length ? `, floors: ${s.floors.length}` : ""}${r.outcome.kind === "behaviour" ? `; ${r.outcome.note}` : ""})`);
 		}
-		const answer = r.outcome.kind === "answer" ? r.outcome.answer : "";
-		// The model was shown the instructions too: what it quotes from them (the XO address) is grounded.
-		const s: ScoreV2 = score(c, label, answer, [INSTRUCTIONS, ...r.seen], r.records, vmNames, r.offered);
-		for (const v of u.variants) {
-			const line = { ...stamp, ...(v ? memoryStamp(v) : {}), answer: answer.slice(0, ANSWER_LIMIT), ...s, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
-			write600(resFile, JSON.stringify(line) + "\n", true);
-		}
-		say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: ${s.pass ? "pass" : "FAIL"} (${s.verdictGot}, ${s.calls} calls, ${s.unmatched} unmatched, ${s.ungrounded.length} ungrounded${r.outcome.kind === "behaviour" ? `; ${r.outcome.note}` : ""})`);
 	}
 	// A summary only for a run in which every case was scored: the gate must never read a run with holes as complete.
 	if (infra || aborted) {
 		say(`eval: ${infra + aborted} case(s) not scored (${infra} model run failed, ${aborted} aborted); no summary written: rerun with --resume`);
 		return 2;
 	}
+	// --until reached: the block is left as it is (no summary); the next invocation fills the missing runs first.
+	if (cut) { say(`eval: stopped at --until ${a.until}; no summary written: the next run finishes block ${block}`); return 6; }
 	if (a.memory !== undefined) {
 		const ms = writeMemorySummary(today, resFile, sumFile, labels, all.map((c) => c.id), settings, memEntries.length);
 		say(`eval: memory run: with memory ${ms.with_memory}/${ms.cases} passed, without ${ms.without_memory}/${ms.cases} (${ms.memory_cases} case(s) were served memory)${ms.complete ? "" : `; incomplete: ${ms.cases} of ${ms.total} cases scored`}`);
 		return 0;
 	}
-	const sum = writeSummary(today, resFile, sumFile, labels, all.map((c) => c.id), settings);
-	say(`eval: ${sum.passed}/${sum.cases} passed (${sum.reviewedPassed}/${sum.reviewedCases} reviewed)${sum.complete ? "" : `; incomplete: ${sum.cases} of ${sum.total} cases scored`}`);
+	// Summary v2 of the block worked on, from every CURRENT line (results.ts): open figures in the summary, sealed per-case rates
+	// in results/sealed/ (Mac only).
+	const { summary, sealed } = summariseBlock({ lines: existing().filter((l) => isCurrent(l, today)), ids: all.map((c) => c.id), sealedIds, labels, spot, block, size: a.runs,
+		model: a.model, pv, epoch, settings, scorer: SCORER_VERSION, caseHashes: today.caseHashes, labelHashes: today.labelHashes });
+	write600(sumFile, JSON.stringify(summary, null, 2) + "\n");
+	if (a.sealed) write600(paths.sealedSummary, JSON.stringify(sealed, null, 2) + "\n");
+	const pct = (x: number) => (x * 100).toFixed(1);
+	say(`eval: block ${block}: open ${pct(summary.open.mean)} % over ${summary.open.n} reviewed case(s) [${pct(summary.open.lo)}, ${pct(summary.open.hi)}]${"tooFew" in summary.sealed ? `, sealed: too few sealed cases (${summary.sealed.n})` : `, sealed ${pct(summary.sealed.mean)} %`}${summary.complete ? "" : `; incomplete block (${summary.total} case(s) x ${a.runs} run(s) expected)`}`);
 	return 0;
 }
 
@@ -568,34 +633,6 @@ function writeMemorySummary(t: Today, resFile: string, sumFile: string, labels: 
 		memory_cases: both.filter((id) => (last.get(`${id}#with`).memoryEntries ?? 0) > 0).length,
 		memoryHash: t.memoryHash, memoryEntryCount,
 		caseSet: setHash(t.caseHashes), labelSet: setHash(t.labelHashes), settings, scorer: t.scorer, at: new Date().toISOString() };
-	write600(sumFile, JSON.stringify(sum, null, 2) + "\n");
-	return sum;
-}
-
-/** The summary from the whole results file: the last CURRENT line per case id (isCurrent: this model, prompt version,
- *  case, label, settings and scorer version), only ids of the loaded case set (`ids`). `total` = the size of that set; `complete` =
- *  every case of it has a current line. A run with --only or --max that leaves cases unscored, or one whose earlier
- *  lines went stale (a corrected label), is complete:false, and the gate refuses any summary whose complete is not
- *  true. caseSet and labelSet identify the case contents and labels; the gate compares two runs only when both match. */
-function writeSummary(t: Today, resFile: string, sumFile: string, labels: Map<string, Label>, ids: string[], settings: RunSettings) {
-	const want = new Set(ids);
-	const last = new Map<string, any>();
-	for (const l of readResults(resFile)) if (want.has(l?.id) && isCurrent(l, t)) last.set(l.id, l);
-	const rows = [...last.values()];
-	const reviewed = rows.filter((l) => labels.get(l.id)?.reviewed === true);
-	const sum = { model: t.model, promptVersion: t.pv, total: want.size, complete: rows.length === want.size, cases: rows.length, passed: rows.filter((l) => l.pass === true).length,
-		reviewedCases: reviewed.length, reviewedPassed: reviewed.filter((l) => l.pass === true).length,
-		ungroundedTotal: rows.reduce((n, l) => n + (Array.isArray(l.ungrounded) ? l.ungrounded.length : 0), 0),
-		caseSet: setHash(t.caseHashes), labelSet: setHash(t.labelHashes), settings, scorer: t.scorer,
-		// Triage prompts re-rendered through today's triagePrompt, and those kept as recorded (they did not parse); of the
-		// rendered ones, how many had no recorded context block and were replayed with the placeholder (task 3b).
-		triageRendered: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered").length,
-		triageRecorded: rows.filter((l) => l.kind === "triage" && l.prompt !== "rendered").length,
-		triagePlaceholderContext: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered" && l.context === "placeholder").length,
-		// RSI R0: the case classes and the calls per source over the counted lines (a line from before R0 has neither).
-		worldCases: rows.filter((l) => l.class === "world").length, tapeCases: rows.filter((l) => l.class !== "world").length,
-		sources: Object.fromEntries(CALL_SOURCES.map((k: CallSource) => [k, rows.reduce((n, l) => n + (typeof l.sources?.[k] === "number" ? l.sources[k] : 0), 0)])),
-		at: new Date().toISOString() };
 	write600(sumFile, JSON.stringify(sum, null, 2) + "\n");
 	return sum;
 }

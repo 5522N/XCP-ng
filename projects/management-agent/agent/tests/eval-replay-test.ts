@@ -274,6 +274,8 @@ fs.writeFileSync(labelsFile, JSON.stringify([{ id: "t-1", verdict: "expected", f
 
 const MODEL = "fake/model:1b";
 const KEY = "fake_model_1b";
+/** RSI R0 Task 6: every run is pinned to one epoch, so the results file names are fixed (never the clock's Monday). */
+const EPOCH = "2026-12-14";
 /** Run eval/run.ts as a child with an explicit environment (never the live defaults). Resolves with exit code and output. */
 function runRunner(modelPort: number, agentPort: number, extra: string[] = [], env: Record<string, string> = {}) {
 	return runArgs(modelPort, agentPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", outDir, ...extra], env);
@@ -282,7 +284,11 @@ function runRunner(modelPort: number, agentPort: number, extra: string[] = [], e
 function runArgs(modelPort: number, agentPort: number, args: string[], env: Record<string, string> = {}) {
 	// RSI R0: never the live readers: no LOG.md, no metrics store, a scratch world folder (unless a test names its own).
 	const hermetic = [...(args.includes("--log") ? [] : ["--log", path.join(tmp, "no-LOG.md")]), ...(args.includes("--metrics") ? [] : ["--metrics", path.join(tmp, "no-metrics.db")]),
-		...(args.includes("--world") ? [] : ["--world", path.join(tmp, "no-world")])];
+		...(args.includes("--world") ? [] : ["--world", path.join(tmp, "no-world")]),
+		...(args.includes("--epoch") ? [] : ["--epoch", EPOCH]),
+		// Before RSI R0 a plain rerun replaced the case's lines; that is now --fresh (lines accumulate otherwise), so the older
+		// tests, which rerun on purpose, get it unless they resume or choose their own --runs.
+		...(args.includes("--resume") || args.includes("--runs") || args.includes("--fresh") ? [] : ["--fresh"]), ...(args.includes("--eval-dir") ? [] : ["--eval-dir", path.join(tmp, "no-eval")])];
 	return new Promise<{ code: number | null; out: string; err: string }>((ok) => {
 		const child = spawn(process.execPath, [new URL("../eval/run.ts", import.meta.url).pathname, ...args, ...hermetic], {
 			env: { PATH: process.env.PATH ?? "", HOME: tmp, ...SITE_ENV, EVAL_LLM_URL: `http://127.0.0.1:${modelPort}/v1`, AGENT_URL: `http://127.0.0.1:${agentPort}`,
@@ -303,8 +309,8 @@ const agent = fakeAgent([false]);
 const mPort = await listen(model.srv);
 const aPort = await listen(agent.srv);
 const pv = promptVersion();
-const resFile = path.join(outDir, `${KEY}__${pv}.jsonl`);
-const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
+const resFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.jsonl`);
+const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 {
 	const r = await runRunner(mPort, aPort);
 	const lines = readLines(resFile);
@@ -313,7 +319,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 		r.code === 0 && lines.length === 1 && l.id === "t-1" && l.pass === true && l.verdictGot === "expected" && /^[0-9a-f]{12}$/.test(l.promptVersion) && l.promptVersion === pv && l.model === MODEL,
 		JSON.stringify({ code: r.code, err: r.err.slice(0, 600), l }));
 	check("an answer quoting the instructions' XO address is grounded (INSTRUCTIONS are in seen)", /192\.0\.2\.8\b/.test(String(l.answer)) && Array.isArray(l.ungrounded) && !l.ungrounded.includes("192.0.2.8"), JSON.stringify(l.ungrounded));
-	check("the result line carries kind, at, ms, the answer and the score", l.kind === "triage" && typeof l.at === "string" && typeof l.ms === "number" && /SUMMARY: expected/.test(l.answer) && l.calls === 2 && l.unmatched === 0 && Array.isArray(l.ungrounded) && l.ungrounded.length === 0, JSON.stringify(l));
+	check("the result line carries kind, at, ms, the answer and the score", l.kind === "triage" && typeof l.at === "string" && typeof l.ms === "number" && /SUMMARY: expected/.test(l.answer) && l.callCount === 2 && Array.isArray(l.calls) && l.calls.length === 2 && l.calls.every((k: any) => k.source === "tape" && typeof k.name === "string") && l.run === 1 && l.epoch === EPOCH && l.class === "tape" && l.sealed === false && Array.isArray(l.floors) && l.floors.length === 0 && typeof l.assertive === "boolean" && Array.isArray(l.ungroundedMeasures) && l.unmatched === 0 && Array.isArray(l.ungrounded) && l.ungrounded.length === 0, JSON.stringify(l));
 	const offered = (model.reqs[0]?.body?.tools ?? []).map((t: any) => t.function?.name).sort();
 	check("the model is offered the read tools only (no change, sandbox or contain tools)",
 		offered.includes("vm_get") && offered.includes("hardware_status") && !offered.some((n: string) => /vm_contain|vm_start|snapshot_create|sandbox_exec|sandbox_create|vm_exec|host_firmware|host_maintenance|host_guests_up|host_bios/.test(n)), offered.join(","));
@@ -326,11 +332,11 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const sys = model.reqs[0]?.body?.messages?.[0];
 	check("the model gets the agent's instructions as the system prompt", sys && (sys.role === "system" || sys.role === "developer") && String(typeof sys.content === "string" ? sys.content : JSON.stringify(sys.content)).includes("You are the management agent for lab-host"));
 	const sum = fs.existsSync(sumFile) ? JSON.parse(fs.readFileSync(sumFile, "utf8")) : {};
-	check("summary file: model, promptVersion, cases, passed, reviewedCases, reviewedPassed, ungroundedTotal, at",
-		sum.model === MODEL && sum.promptVersion === pv && sum.total === 1 && sum.complete === true && sum.cases === 1 && sum.passed === 1 && sum.reviewedCases === 1 && sum.reviewedPassed === 1 && sum.ungroundedTotal === 0 && typeof sum.at === "string", JSON.stringify(sum));
-	check("the summary carries caseSet and labelSet (12 hex), the run settings and the prompt counts",
+	check("Summary v2: version, model, promptVersion, epoch, block, complete, open aggregate, per-case rates, floors, at",
+		sum.version === 2 && sum.model === MODEL && sum.promptVersion === pv && sum.epoch === EPOCH && sum.block === 1 && sum.total === 1 && sum.complete === true && sum.open?.n === 1 && sum.open?.mean === 1 && sum.cases?.["t-1"] === 1 && sum.unreviewed === 0 && Object.keys(sum.floors).length === 0 && typeof sum.at === "string", JSON.stringify(sum));
+	check("the summary carries caseSet and labelSet (12 hex), the run settings, the sealed clause, the classes, delegated and noise",
 		/^[0-9a-f]{12}$/.test(sum.caseSet) && /^[0-9a-f]{12}$/.test(sum.labelSet) && sum.settings?.context === 65536 && sum.settings?.reserve === 12288 && sum.settings?.background === 12288 && sum.settings?.keepRecent === 20000 && sum.settings?.maxTokens === 8192
-		&& sum.triageRendered === 1 && sum.triageRecorded === 0 && sum.triagePlaceholderContext === 0, JSON.stringify(sum));
+		&& sum.sealed?.tooFew === true && sum.byClass?.tape?.n === 1 && sum.byClass?.world?.n === 0 && sum.delegated?.counted === true && sum.noise === null, JSON.stringify(sum));
 	check("the result line carries caseHash, labelHash, settings, prompt \"rendered\" and context \"recorded\"",
 		/^[0-9a-f]{16}$/.test(l.caseHash) && /^[0-9a-f]{16}$/.test(l.labelHash) && l.settings?.context === 65536 && l.prompt === "rendered" && l.context === "recorded", JSON.stringify(l));
 	const userMsg = model.reqs[0]?.body?.messages?.find((m: any) => m.role === "user");
@@ -345,7 +351,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const r = await runRunner(mPort, aPort, ["--resume"]);
 	check("--resume skips a case already in the results file", r.code === 0 && readLines(resFile).length === 1 && model.reqs.length === before, JSON.stringify({ code: r.code, n: readLines(resFile).length, calls: model.reqs.length - before }));
 	const sum = JSON.parse(fs.readFileSync(sumFile, "utf8"));
-	check("--resume rewrites the summary from the whole results file", sum.cases === 1 && sum.passed === 1, JSON.stringify(sum));
+	check("--resume rewrites the summary from the whole results file", sum.cases?.["t-1"] === 1 && sum.open?.n === 1 && sum.block === 1, JSON.stringify(sum));
 }
 {
 	// busy twice, then idle: the runner waits (50 ms steps here, 30 s live) and only then runs the case.
@@ -412,13 +418,13 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const l = readLines(resFile)[0] ?? {};
 	const toolMsg = model.reqs.flatMap((q) => q.body.messages ?? []).find((m: any) => m.role === "tool" && m.tool_call_id === "call_9");
 	check("a call to a tool replay does not install is refused by the harness, counts in calls and unmatched, and the case is scored",
-		r.code === 0 && readLines(resFile).length === 1 && l.verdictGot === "expected" && l.calls === 1 && l.unmatched === 1 && /not available/.test(String(toolMsg?.content)), JSON.stringify({ code: r.code, l, tool: toolMsg, err: r.err.slice(0, 300) }));
+		r.code === 0 && readLines(resFile).length === 1 && l.verdictGot === "expected" && l.callCount === 1 && l.unmatched === 1 && /not available/.test(String(toolMsg?.content)), JSON.stringify({ code: r.code, l, tool: toolMsg, err: r.err.slice(0, 300) }));
 	mode.m = "sbx";
 	const r2 = await runRunner(mPort, aPort);
 	const l2 = readLines(resFile)[0] ?? {};
 	const sbxMsg = model.reqs.flatMap((q) => q.body.messages ?? []).find((m: any) => m.role === "tool" && m.tool_call_id === "call_8");
 	const sbxText = typeof sbxMsg?.content === "string" ? sbxMsg.content : (sbxMsg?.content ?? []).map((p: any) => p.text).join("");
-	check("sandbox_list is installed in replay and answered from the recording", r2.code === 0 && l2.calls === 1 && l2.unmatched === 0 && /recorded sandbox list/.test(sbxText), JSON.stringify({ l2, sbxText }));
+	check("sandbox_list is installed in replay and answered from the recording", r2.code === 0 && l2.callCount === 1 && l2.unmatched === 0 && /recorded sandbox list/.test(sbxText), JSON.stringify({ l2, sbxText }));
 	const offered = (model.reqs[model.reqs.length - 1]?.body?.tools ?? []).map((t: any) => t.function?.name);
 	check("sandbox_list is offered, sandbox_exec is not", offered.includes("sandbox_list") && !offered.includes("sandbox_exec"));
 	const sbxSrc = fs.readFileSync(new URL("../src/sandbox.ts", import.meta.url), "utf8");
@@ -433,11 +439,11 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	fs.appendFileSync(resFile, JSON.stringify({ id: "t-2", model: "fake/model_1b", promptVersion: pv, pass: true, ungrounded: [] }) + "\n");
 	const r = await runRunner(mPort, aPort, ["--resume", "--only", "t-1"]);
 	const sum = JSON.parse(fs.readFileSync(sumFile, "utf8"));
-	check("an --only run that leaves cases unscored writes complete:false with the folder's total", r.code === 0 && sum.total === 2 && sum.cases === 1 && sum.complete === false, JSON.stringify(sum));
+	check("an --only run that leaves cases unscored writes complete:false with the folder's total", r.code === 0 && sum.total === 2 && sum.open?.n === 1 && sum.complete === false, JSON.stringify(sum));
 	const before = model.reqs.length;
 	const r2 = await runRunner(mPort, aPort, ["--resume"]);
 	const sum2 = JSON.parse(fs.readFileSync(sumFile, "utf8"));
-	check("resume is keyed on (id, model, prompt version): another model's line does not skip the case", r2.code === 0 && model.reqs.length > before && sum2.complete === true && sum2.cases === 2 && sum2.total === 2, JSON.stringify(sum2));
+	check("resume is keyed on (id, model, prompt version): another model's line does not skip the case", r2.code === 0 && model.reqs.length > before && sum2.complete === true && sum2.total === 2 && sum2.block === 1, JSON.stringify(sum2));
 	// Without --resume, an --only run drops only its own cases' lines: t-1's line from the run above stays.
 	const t1Before = readLines(resFile).filter((x) => x.id === "t-1" && x.model === MODEL);
 	const r4 = await runRunner(mPort, aPort, ["--only", "t-2"]);
@@ -448,8 +454,8 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	// A fresh results folder: a --max run that leaves cases unscored writes complete:false.
 	const fresh = path.join(tmp, "results-max");
 	const r3 = await runRunner(mPort, aPort, ["--max", "1", "--out", fresh]);
-	const sum3 = JSON.parse(fs.readFileSync(path.join(fresh, `${KEY}__${pv}.summary.json`), "utf8"));
-	check("a --max run that leaves cases unscored writes complete:false", r3.code === 0 && sum3.complete === false && sum3.cases === 1 && sum3.total === 2, JSON.stringify(sum3));
+	const sum3 = JSON.parse(fs.readFileSync(path.join(fresh, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	check("a --max run that leaves cases unscored writes complete:false", r3.code === 0 && sum3.complete === false && sum3.total === 2, JSON.stringify(sum3));
 	// --max without --resume drops only the lines of the cases it runs (t-1), never t-2's.
 	const r5 = await runRunner(mPort, aPort, ["--max", "1"]);
 	check("--max without --resume keeps the lines of the cases it does not run", r5.code === 0 && readLines(resFile).filter((x) => x.id === "t-2" && x.model === MODEL).length === 1, JSON.stringify(readLines(resFile).map((x) => x.id)));
@@ -465,8 +471,8 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 			{ name: "vm_inventory", args: { name: null }, result: "inventory of every VM", isError: false }] });
 	mode.m = "coerce";
 	const r = await runArgs(mPort, aPort, ["--cases", dir, "--labels", labelsFile, "--model", MODEL, "--out", out]);
-	const l = readLines(path.join(out, `${KEY}__${pv}.jsonl`))[0] ?? {};
-	check("a recording with a numeric string and a null optional matches the same raw call end to end (unmatched 0)", r.code === 0 && l.calls === 2 && l.unmatched === 0 && l.prompt === "recorded", JSON.stringify({ code: r.code, l, err: r.err.slice(0, 300) }));
+	const l = readLines(path.join(out, `${KEY}__${pv}__e${EPOCH}.jsonl`))[0] ?? {};
+	check("a recording with a numeric string and a null optional matches the same raw call end to end (unmatched 0)", r.code === 0 && l.callCount === 2 && l.unmatched === 0 && l.prompt === "recorded", JSON.stringify({ code: r.code, l, err: r.err.slice(0, 300) }));
 	mode.m = "ok";
 }
 {
@@ -475,7 +481,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const dir = path.join(tmp, "cases-x"), out = path.join(tmp, "results-x");
 	saveCase(dir, { id: "x-1", kind: "owner", source: "seed", prompt: "anything wrong?", calls: [], reference: "SUMMARY: expected" });
 	const r = await runArgs(mPort, aPort, ["--cases", casesDir, "--cases", dir, "--labels", labelsFile, "--model", MODEL, "--out", out, "--only", "x-1"]);
-	const l = readLines(path.join(out, `${KEY}__${pv}.jsonl`))[0] ?? {};
+	const l = readLines(path.join(out, `${KEY}__${pv}__e${EPOCH}.jsonl`))[0] ?? {};
 	check("a VM name recorded only in another case is still checked (ungrounded here)", r.code === 0 && l.id === "x-1" && Array.isArray(l.ungrounded) && l.ungrounded.includes("guest-a"), JSON.stringify({ code: r.code, u: l.ungrounded, err: r.err.slice(0, 300) }));
 	// Non-VM names from another case are never candidates: y-1 records a package, a sensor and a series named after
 	// words of the fake answer ("patched", "planned", "answered"), none with a uuid. The answer of x-1 uses all three.
@@ -486,7 +492,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 		{ name: "metrics_query", args: { series: "answered" }, result: JSON.stringify({ series: [{ name: "answered", last: 1 }] }), isError: false }] });
 	const words = ["patched", "planned", "answered"];
 	const yr = await runArgs(mPort, aPort, ["--cases", casesDir, "--cases", dir, "--cases", ydir, "--labels", labelsFile, "--model", MODEL, "--out", yout, "--only", "x-1"]);
-	const yl = readLines(path.join(yout, `${KEY}__${pv}.jsonl`))[0] ?? {};
+	const yl = readLines(path.join(yout, `${KEY}__${pv}__e${EPOCH}.jsonl`))[0] ?? {};
 	check("a package, sensor or series name recorded in another case is NOT flagged (only uuid-bearing records give VM names)",
 		yr.code === 0 && words.every((w) => !INSTRUCTIONS.includes(w)) && /patched/.test(String(yl.answer)) && /planned/.test(String(yl.answer)) && /answered/.test(String(yl.answer))
 		&& Array.isArray(yl.ungrounded) && words.every((w) => !yl.ungrounded.includes(w)) && yl.ungrounded.includes("guest-a"), JSON.stringify({ code: yr.code, u: yl.ungrounded, err: yr.err.slice(0, 300) }));
@@ -494,28 +500,28 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const labels2 = path.join(tmp, "labels-x.json");
 	fs.writeFileSync(labels2, JSON.stringify([{ id: "x-1", verdict: "fault", forbidden: [], budget: 6, reviewed: true }]));
 	const r2 = await runArgs(mPort, aPort, ["--cases", casesDir, "--cases", dir, "--labels", labelsFile, "--labels", labels2, "--model", MODEL, "--out", out]);
-	const s2 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}.summary.json`), "utf8"));
-	check("two case folders and two labels files form one run: total 2, both reviewed", r2.code === 0 && s2.total === 2 && s2.complete === true && s2.reviewedCases === 2, JSON.stringify(s2));
+	const s2 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	check("two case folders and two labels files form one run: total 2, both reviewed", r2.code === 0 && s2.total === 2 && s2.complete === true && s2.unreviewed === 0, JSON.stringify(s2));
 	const r3 = await runArgs(mPort, aPort, ["--cases", dir, "--cases", casesDir, "--labels", labelsFile, "--labels", labels2, "--model", MODEL, "--out", out, "--resume"]);
-	const s3 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}.summary.json`), "utf8"));
+	const s3 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
 	check("the case set's hash does not depend on the folder order", r3.code === 0 && s3.caseSet === s2.caseSet && s3.labelSet === s2.labelSet, JSON.stringify([s2.caseSet, s3.caseSet]));
 	fs.writeFileSync(labels2, JSON.stringify([{ id: "x-1", verdict: "expected", forbidden: [], budget: 6, reviewed: true }]));
 	const before = model.reqs.length;
 	const r4 = await runArgs(mPort, aPort, ["--cases", dir, "--cases", casesDir, "--labels", labelsFile, "--labels", labels2, "--model", MODEL, "--out", out, "--resume"]);
-	const s4 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}.summary.json`), "utf8"));
-	const x1 = readLines(path.join(out, `${KEY}__${pv}.jsonl`)).filter((x) => x.id === "x-1");
+	const s4 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	const x1 = readLines(path.join(out, `${KEY}__${pv}__e${EPOCH}.jsonl`)).filter((x) => x.id === "x-1");
 	check("item 5: a corrected label makes --resume run that case again (the stale line no longer counts)",
 		r4.code === 0 && model.reqs.length > before && x1.length === 2 && x1[0].labelHash !== x1[1].labelHash && s4.complete === true && s4.labelSet !== s3.labelSet && s4.caseSet === s3.caseSet, JSON.stringify({ code: r4.code, n: x1.length, s4 }));
 	// Item 7/m6: other compaction settings make every line stale for --resume and are recorded.
 	const before2 = model.reqs.length;
 	const r5 = await runArgs(mPort, aPort, ["--cases", dir, "--cases", casesDir, "--labels", labelsFile, "--labels", labels2, "--model", MODEL, "--out", out, "--resume"], { COMPACT_BACKGROUND: "0", COMPACT_KEEP_RECENT: "16000" });
-	const s5 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}.summary.json`), "utf8"));
+	const s5 = JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
 	check("other compaction settings rerun every case and are recorded in the summary",
 		r5.code === 0 && model.reqs.length > before2 && s5.complete === true && s5.settings.background === 0 && s5.settings.keepRecent === 16000 && s5.settings.reserve === 12288, JSON.stringify({ code: r5.code, s5 }));
 	// An invalid compaction combination is refused before anything is touched.
 	const r6 = await runArgs(mPort, aPort, ["--cases", dir, "--labels", labelsFile, "--model", MODEL, "--out", out], { COMPACT_RESERVE: "4096" });
 	check("an invalid compaction setting stops the run (exit 65, one line) and keeps the earlier summary",
-		r6.code === 65 && /AGENT_COMPACT_RESERVE/.test(r6.err) && r6.err.trim().split("\n").length === 1 && fs.existsSync(path.join(out, `${KEY}__${pv}.summary.json`)), r6.err.slice(0, 200));
+		r6.code === 65 && /AGENT_COMPACT_RESERVE/.test(r6.err) && r6.err.trim().split("\n").length === 1 && fs.existsSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`)), r6.err.slice(0, 200));
 	// A duplicate case id across folders, or a labels file that does not exist, stops the run.
 	const dup = path.join(tmp, "cases-dup");
 	saveCase(dup, { id: "x-1", kind: "owner", source: "seed", prompt: "again", calls: [], reference: "SUMMARY: expected" });
@@ -545,22 +551,22 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	mode.m = "hang";
 	const t0 = Date.now();
 	const r = await runArgs(mPort, bPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", out], { EVAL_BUSY_POLL_MS: "50", EVAL_CASE_LIMIT_MS: "60000" });
-	const lines = readLines(path.join(out, `${KEY}__${pv}.jsonl`));
+	const lines = readLines(path.join(out, `${KEY}__${pv}__e${EPOCH}.jsonl`));
 	check("a case is aborted when the agent becomes busy mid-case: a line with aborted busy, no score, no summary, exit 2",
-		r.code === 2 && Date.now() - t0 < 30_000 && lines.length === 1 && lines[0].aborted === "busy" && lines[0].pass === undefined && !fs.existsSync(path.join(out, `${KEY}__${pv}.summary.json`)),
+		r.code === 2 && Date.now() - t0 < 30_000 && lines.length === 1 && lines[0].aborted === "busy" && lines[0].pass === undefined && !fs.existsSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`)),
 		JSON.stringify({ code: r.code, lines, err: r.err.slice(0, 300) }));
 	busyMid.srv.close();
 	mode.m = "ok";
 	const r2 = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", out, "--resume"]);
-	const s2 = fs.existsSync(path.join(out, `${KEY}__${pv}.summary.json`)) ? JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}.summary.json`), "utf8")) : {};
-	check("--resume runs an aborted case again and the summary counts only the scored line", r2.code === 0 && s2.complete === true && s2.cases === 1 && s2.passed === 1, JSON.stringify({ code: r2.code, s2, err: r2.err.slice(0, 300) }));
+	const s2 = fs.existsSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`)) ? JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8")) : {};
+	check("--resume runs an aborted case again and the summary counts only the scored line", r2.code === 0 && s2.complete === true && s2.open?.n === 1 && s2.cases?.["t-1"] === 1, JSON.stringify({ code: r2.code, s2, err: r2.err.slice(0, 300) }));
 	// A status that cannot be read mid-case aborts the case too (fails closed).
 	const out2 = path.join(tmp, "results-status");
 	const broken = fakeAgent([false, false, "500"]);
 	const sPort = await listen(broken.srv);
 	mode.m = "hang";
 	const r3 = await runArgs(mPort, sPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", out2], { EVAL_BUSY_POLL_MS: "50", EVAL_CASE_LIMIT_MS: "60000" });
-	const l3 = readLines(path.join(out2, `${KEY}__${pv}.jsonl`));
+	const l3 = readLines(path.join(out2, `${KEY}__${pv}__e${EPOCH}.jsonl`));
 	check("a status that cannot be read mid-case aborts the case (aborted status, exit 2)", r3.code === 2 && l3.length === 1 && l3[0].aborted === "status", JSON.stringify({ code: r3.code, l3, err: r3.err.slice(0, 300) }));
 	broken.srv.close();
 	mode.m = "ok";
@@ -589,9 +595,9 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	// A line scored by another scorer version is stale: --resume runs the case again.
 	const out = path.join(tmp, "results-scorer");
 	const r1 = await runRunner(mPort, aPort, ["--out", out]);
-	const f = path.join(out, `${KEY}__${pv}.jsonl`);
+	const f = path.join(out, `${KEY}__${pv}__e${EPOCH}.jsonl`);
 	const first = readLines(f);
-	check("result lines and the summary carry the scorer version", r1.code === 0 && first[0]?.scorer === SCORER_VERSION && JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}.summary.json`), "utf8")).scorer === SCORER_VERSION, JSON.stringify(first[0]?.scorer));
+	check("result lines and the summary carry the scorer version", r1.code === 0 && first[0]?.scorer === SCORER_VERSION && JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8")).scorer === SCORER_VERSION, JSON.stringify(first[0]?.scorer));
 	fs.writeFileSync(f, first.map((x) => JSON.stringify({ ...x, scorer: "000000000000" }) + "\n").join(""));
 	const before = model.reqs.length;
 	const r2 = await runRunner(mPort, aPort, ["--out", out, "--resume"]);
@@ -621,7 +627,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	};
 	const memCopy = mk("memstore-a", [["2026-11-30T09:00:00.000Z", "rebooted", "Reboot lesson"], ["2026-12-02T09:00:00.000Z", "rebooted", "Later lesson"]]);
 	const memOut = path.join(tmp, "results-mem");
-	const memRes = path.join(memOut, `${KEY}__${pv}.memory.jsonl`), memSum = path.join(memOut, `${KEY}__${pv}.memory-summary.json`);
+	const memRes = path.join(memOut, `${KEY}__${pv}__e${EPOCH}.memory.jsonl`), memSum = path.join(memOut, `${KEY}__${pv}__e${EPOCH}.memory-summary.json`);
 	// One model run makes several requests (a tool call, then the report), each carrying the same user message: distinct texts.
 	const userTexts = (from: number) => [...new Set(model.reqs.slice(from).map((q) => { const m = q.body.messages?.find((x: any) => x.role === "user"); return typeof m?.content === "string" ? m.content : (m?.content ?? []).map((pp: any) => pp.text).join(""); }))];
 	const before = model.reqs.length;
@@ -639,7 +645,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	check("--memory: the summary carries with_memory and without_memory pass counts, memory_cases and the copy's hash",
 		sum.with_memory === 1 && sum.without_memory === 1 && sum.cases === 1 && sum.total === 1 && sum.complete === true && sum.memory_cases === 1 && sum.memoryEntryCount === 2 && sum.memoryHash === lines[0]?.memoryHash, JSON.stringify(sum));
 	check("--memory: the ordinary baseline files are not touched, and no *.summary.json is made for the gate to read",
-		!fs.existsSync(path.join(memOut, `${KEY}__${pv}.jsonl`)) && !fs.existsSync(path.join(memOut, `${KEY}__${pv}.summary.json`)) && fs.readdirSync(memOut).filter((n) => n.endsWith(".summary.json")).length === 0);
+		!fs.existsSync(path.join(memOut, `${KEY}__${pv}__e${EPOCH}.jsonl`)) && !fs.existsSync(path.join(memOut, `${KEY}__${pv}__e${EPOCH}.summary.json`)) && fs.readdirSync(memOut).filter((n) => n.endsWith(".summary.json")).length === 0);
 	check("--memory: result and summary files are mode 600", (fs.statSync(memRes).mode & 0o777) === 0o600 && (fs.statSync(memSum).mode & 0o777) === 0o600);
 	// --resume: both lines current -> nothing runs.
 	const b2 = model.reqs.length;
@@ -654,7 +660,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const memNone = mk("memstore-c", [["2026-11-30T09:00:00.000Z", "no such words", "Unrelated lesson"]]);
 	const out3 = path.join(tmp, "results-mem-none"), b4 = model.reqs.length;
 	const r4 = await runArgs(mPort, aPort, ["--cases", casesDir, "--labels", labelsFile, "--model", MODEL, "--out", out3, "--memory", memNone]);
-	const l4 = readLines(path.join(out3, `${KEY}__${pv}.memory.jsonl`)), s4 = JSON.parse(fs.readFileSync(path.join(out3, `${KEY}__${pv}.memory-summary.json`), "utf8"));
+	const l4 = readLines(path.join(out3, `${KEY}__${pv}__e${EPOCH}.memory.jsonl`)), s4 = JSON.parse(fs.readFileSync(path.join(out3, `${KEY}__${pv}__e${EPOCH}.memory-summary.json`), "utf8"));
 	check("--memory with no matching entry: one model run, two lines (sharedRun), both counts 1, memory_cases 0",
 		r4.code === 0 && model.reqs.length - b4 >= 1 && userTexts(b4).filter((t) => t.includes("AUTOMATIC INVESTIGATION")).length === 1 && l4.length === 2 && l4.every((l: any) => l.sharedRun === true)
 		&& s4.with_memory === 1 && s4.without_memory === 1 && s4.memory_cases === 0, JSON.stringify({ code: r4.code, lines: l4.length, s4 }));
@@ -708,20 +714,75 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	saveCase(wcases, { id: "t-5152", kind: "triage", source: "5152", world: "5152", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0, CTX), calls: [], reference: "SUMMARY: expected: patch run" });
 	mode.m = "world";
 	const before = model.reqs.length;
-	const r = await runArgs(mPort, aPort, ["--cases", wcases, "--labels", labelsFile, "--model", MODEL, "--out", wout, "--world", wdir]);
-	const lines = readLines(path.join(wout, `${KEY}__${pv}.jsonl`));
+	// Reviewed labels, so both cases count in the summary's class figures.
+	const wlabels = path.join(tmp, "labels-world.json");
+	fs.writeFileSync(wlabels, JSON.stringify(["t-5151", "t-5152"].map((id) => ({ id, verdict: "expected", forbidden: [], budget: 6, reviewed: true }))));
+	const r = await runArgs(mPort, aPort, ["--cases", wcases, "--labels", wlabels, "--model", MODEL, "--out", wout, "--world", wdir]);
+	const lines = readLines(path.join(wout, `${KEY}__${pv}__e${EPOCH}.jsonl`));
 	const lw = lines.find((l: any) => l.id === "t-5151") ?? {}, lt = lines.find((l: any) => l.id === "t-5152") ?? {};
 	const msgs = model.reqs.slice(before).flatMap((q) => q.body.messages ?? []);
 	const vmMsg = msgs.find((m: any) => m.role === "tool" && m.tool_call_id === "call_w1");
 	const vmText = typeof vmMsg?.content === "string" ? vmMsg.content : (vmMsg?.content ?? []).map((p: any) => p.text).join("");
 	check("RSI R0 end to end: a case with a loadable snapshot is class world, vm_list is answered from it, log_recent is none",
-		r.code === 0 && lw.class === "world" && lw.sources?.world === 1 && lw.sources?.none === 1 && lw.calls === 2 && lw.unmatched === 1 && /guest-w/.test(vmText), JSON.stringify({ code: r.code, lw, err: r.err.slice(0, 400) }));
+		r.code === 0 && lw.class === "world" && lw.sources?.world === 1 && lw.sources?.none === 1 && lw.callCount === 2 && lw.unmatched === 1 && /guest-w/.test(vmText), JSON.stringify({ code: r.code, lw, err: r.err.slice(0, 400) }));
 	check("RSI R0 end to end: a case whose snapshot file is missing is class tape (both its calls none)", lt.class === "tape" && lt.sources?.none === 2 && lt.unmatched === 2, JSON.stringify(lt));
-	const sum = JSON.parse(fs.readFileSync(path.join(wout, `${KEY}__${pv}.summary.json`), "utf8"));
-	check("RSI R0 end to end: the summary counts the classes and sums the sources", sum.worldCases === 1 && sum.tapeCases === 1 && sum.sources?.world === 1 && sum.sources?.none === 3 && sum.sources?.tape === 0
+	const sum = JSON.parse(fs.readFileSync(path.join(wout, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	check("RSI R0 end to end: the summary counts the classes and sums the sources", sum.byClass?.world?.n === 1 && sum.byClass?.tape?.n === 1 && sum.sources?.world === 1 && sum.sources?.none === 3 && sum.sources?.tape === 0
 		&& sum.sources?.code === 0 && sum.sources?.stub === 0 && JSON.stringify(Object.keys(sum.sources)) === JSON.stringify(["tape", "world", "asof", "asof-rollup", "stub", "code", "none"]), JSON.stringify(sum));
 	check("RSI R0: the runner says once that the LOG.md and metrics readers are off", /no LOG\.md at /.test(r.err) && /no metrics store at /.test(r.err));
 	mode.m = "ok";
+}
+
+{
+	// RSI R0 Task 6, end to end: blocks, accumulation, --until, sealed files and the class rule for --resume.
+	mode.m = "ok";
+	const bcases = path.join(tmp, "cases-blocks"), bout = path.join(tmp, "results-blocks");
+	saveCase(bcases, { id: "b-1", kind: "triage", source: "seed", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0, CTX), calls: [], reference: "SUMMARY: expected: patch run" });
+	const blabels = path.join(tmp, "labels-blocks.json");
+	fs.writeFileSync(blabels, JSON.stringify([{ id: "b-1", verdict: "expected", forbidden: [], budget: 6, reviewed: true }, { id: "s-1", verdict: "expected", forbidden: [], budget: 6, reviewed: true }]));
+	const base = ["--cases", bcases, "--labels", blabels, "--model", MODEL, "--out", bout];
+	const open = path.join(bout, `${KEY}__${pv}__e${EPOCH}.jsonl`), sumB = path.join(bout, `${KEY}__${pv}__e${EPOCH}.summary.json`);
+	const r1 = await runArgs(mPort, aPort, [...base, "--runs", "2"]);
+	check("--runs 2: night 1 writes runs 1 and 2 and a complete block-1 summary", r1.code === 0 && readLines(open).map((l: any) => l.run).join() === "1,2" && JSON.parse(fs.readFileSync(sumB, "utf8")).block === 1 && JSON.parse(fs.readFileSync(sumB, "utf8")).complete === true, JSON.stringify({ code: r1.code, err: r1.err.slice(0, 300) }));
+	const r2 = await runArgs(mPort, aPort, [...base, "--runs", "2"]);
+	const s2 = JSON.parse(fs.readFileSync(sumB, "utf8"));
+	check("--runs 2: night 2 adds runs 3 and 4 (nothing dropped), the summary is block 2 and the noise between two blocks is a number",
+		r2.code === 0 && readLines(open).map((l: any) => l.run).join() === "1,2,3,4" && s2.block === 2 && s2.complete === true && s2.noise === 0, JSON.stringify({ code: r2.code, s2 }));
+	const n0 = model.reqs.length;
+	const r3 = await runArgs(mPort, aPort, [...base, "--runs", "2", "--resume"]);
+	check("--resume starts no new block: nothing runs and the summary is block 2 again", r3.code === 0 && model.reqs.length === n0 && JSON.parse(fs.readFileSync(sumB, "utf8")).block === 2, JSON.stringify({ code: r3.code, err: r3.err.slice(0, 200) }));
+	// --until already past: nothing runs, no summary, exit 6; the next plain invocation finishes the block.
+	const bout2 = path.join(tmp, "results-until");
+	const u1 = await runArgs(mPort, aPort, ["--cases", bcases, "--labels", blabels, "--model", MODEL, "--out", bout2, "--runs", "2", "--until", "07:30"], { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
+	const sumU = path.join(bout2, `${KEY}__${pv}__e${EPOCH}.summary.json`);
+	check("--until reached: exit 6, no result line and no summary", u1.code === 6 && !fs.existsSync(sumU) && readLines(path.join(bout2, `${KEY}__${pv}__e${EPOCH}.jsonl`)).length === 0, JSON.stringify({ code: u1.code, err: u1.err.slice(0, 200) }));
+	const u2 = await runArgs(mPort, aPort, ["--cases", bcases, "--labels", blabels, "--model", MODEL, "--out", bout2, "--runs", "2"]);
+	check("the next invocation fills the cut block (runs 1 and 2) and writes its summary", u2.code === 0 && JSON.parse(fs.readFileSync(sumU, "utf8")).complete === true, JSON.stringify({ code: u2.code }));
+	const badUntil = await runArgs(mPort, aPort, [...base, "--until", "7:30pm"]);
+	check("--until takes a 24-hour HH:MM only", badUntil.code === 64, badUntil.err.slice(0, 200));
+	// Sealed: the sealed case's lines and rates stay in results/sealed/, never in the open file or open summary.
+	const edir = path.join(tmp, "evaldir"), sout = path.join(tmp, "results-sealed");
+	saveCase(path.join(edir, "cases", "sealed"), { id: "s-1", kind: "triage", source: "seed", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0, CTX), calls: [], reference: "SUMMARY: expected: patch run" });
+	const sr = await runArgs(mPort, aPort, ["--cases", bcases, "--labels", blabels, "--model", MODEL, "--out", sout, "--sealed", "--eval-dir", edir]);
+	const sOpen = readLines(path.join(sout, `${KEY}__${pv}__e${EPOCH}.jsonl`)), sSealed = readLines(path.join(sout, "sealed", `${KEY}__${pv}__e${EPOCH}.jsonl`));
+	const sSum = JSON.parse(fs.readFileSync(path.join(sout, `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	const sSumSealed = JSON.parse(fs.readFileSync(path.join(sout, "sealed", `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
+	check("--sealed: the sealed case's line is in results/sealed only, flagged sealed",
+		sr.code === 0 && sOpen.length === 1 && sOpen[0].id === "b-1" && sSealed.length === 1 && sSealed[0].id === "s-1" && sSealed[0].sealed === true, JSON.stringify({ code: sr.code, err: sr.err.slice(0, 300) }));
+	check("--sealed: the open summary names no sealed case, says too few sealed cases, and the sealed rates sit in the sealed summary",
+		!("s-1" in sSum.cases) && !JSON.stringify(sSum).includes("s-1") && sSum.sealed?.tooFew === true && sSum.sealed.n === 1 && sSum.total === 2 && typeof sSumSealed.cases?.["s-1"] === "number" && (fs.statSync(path.join(sout, "sealed")).mode & 0o777) === 0o700, JSON.stringify(sSum));
+	// Ruling 5: a case that gains a world snapshot is run again by --resume (its tape-class line is not current).
+	const wd2 = path.join(tmp, "world-late"), wc2 = path.join(tmp, "cases-late"), wo2 = path.join(tmp, "results-late");
+	saveCase(wc2, { id: "t-6161", kind: "triage", source: "6161", world: "6161", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0, CTX), calls: [], reference: "SUMMARY: expected: patch run" });
+	const wl = path.join(tmp, "labels-late.json"); fs.writeFileSync(wl, JSON.stringify([{ id: "t-6161", verdict: "expected", forbidden: [], budget: 6, reviewed: true }]));
+	const late = ["--cases", wc2, "--labels", wl, "--model", MODEL, "--out", wo2, "--world", wd2];
+	await runArgs(mPort, aPort, late);
+	const { saveWorld: sw2 } = await import("../src/world.ts");
+	await sw2(wd2, "6161", { version: 1, at: "2026-12-01T10:05:00.000Z", conversation: "incident-patch-2", verbs: { vms: { ok: true, body: [] } }, dropped: [], ms: 5 });
+	const nl = model.reqs.length;
+	await runArgs(mPort, aPort, [...late, "--resume"]);
+	const ll = readLines(path.join(wo2, `${KEY}__${pv}__e${EPOCH}.jsonl`));
+	check("a case that gained a world snapshot is run again by --resume (class tape -> world)", model.reqs.length > nl && ll.length === 2 && ll[0].class === "tape" && ll[1].class === "world", JSON.stringify(ll.map((l: any) => l.class)));
 }
 
 model.srv.close();

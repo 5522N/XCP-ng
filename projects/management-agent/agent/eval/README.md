@@ -103,12 +103,22 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   run (after `--only` and `--max`) are dropped and every other line is kept, so a quick `--only x` rerun keeps the
   overnight baseline. A case with no answer within 8 minutes, or none within its turn limit (8 for triage, 12 otherwise), scores as a fail. A model
   error (proxy refusing the token, model unreachable) writes no line: rerun with `--resume`.
-- At the end, if every case of the run was scored, `<model>__<prompt version>.summary.json` sums up the counting
-  lines of this model and prompt version for the whole loaded case set: `total` is the number of cases loaded (your
-  folders and the seeds), and `complete` is true only when every one of them has a counting line. A run with `--only`
-  or `--max` that leaves cases unscored writes `complete: false`; the gate refuses any summary that is not complete.
-  The summary also carries `caseSet` and `labelSet` (12 hex digits over the sorted case ids with the hash of each
-  case, or of each label) and the `settings`. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12
+- RSI R0 (Task 6): files are `<model>__<prompt version>__e<epoch>.jsonl` and `.summary.json` (the epoch is `--epoch`, default the
+  active one from `epoch.ts`); lines of sealed cases (`--sealed` adds `<eval dir>/cases/sealed`) go to `sealed/` beside them.
+  A result line is one (case, run); lines only accumulate. A block is `--runs N` consecutive run indices (default 1; the nightly
+  job uses 5): the runner fills the first block that still lacks a (case, run), so night 1 does runs 1-5, night 2 runs 6-10, and
+  a block cut by `--until HH:MM` (exit 6, no summary) is finished first. `--resume` never starts a new block; `--fresh` is the old
+  "drop the lines of the cases about to run" rerun. At the end, if nothing was left unscored, the summary is Summary v2 of the
+  block worked on: `version: 2`, `block`, `complete` (every case ran every run of the block), `open` and `sealed` figures
+  (`{ n, mean, lo, hi }`, a 95 % seeded bootstrap over cases; sealed is `{ tooFew: true, n }` below 10 reviewed sealed cases),
+  `byClass` (world and tape), the calls per `sources`, the `floors` hit by kind, `delegated` (the owner's agreement used and
+  whether delegated labels counted), `noise` (the spread of the complete blocks' means, null with one block) and per-case
+  rates for the open cases in `cases`. Only cases that COUNT AS REVIEWED enter a figure: computed from the labels and
+  `<eval dir>/spot-checks.jsonl` when the summary is built (`review.ts`), so `labelHash` does not move when agreement crosses
+  80 %. A case that gains a world snapshot is run again (its class is part of what a line was scored under). The sealed
+  per-case rates are written only to `sealed/<same name>.summary.json` (Mac only). Older prose below describes the Summary v1
+  fields (`total`, `caseSet` and `labelSet` are still there).
+  The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12
   hex digits over the agent's instructions and the triage prompt (with the placeholder block, so the block's headings
   count too): changing either starts a new results file.
 
@@ -157,19 +167,18 @@ otherwise `fault`; the default forbidden phrases; budget `max(6, 2 x recorded ca
 
 ## Gate (set-model.sh)
 
-    node projects/management-agent/agent/eval/gate.ts <results dir> <current model> <candidate model> <prompt version>
+    node projects/management-agent/agent/eval/gate.ts <results dir> <current model> <candidate model> <prompt version> [<epoch>]
 
-Reads the runner's `<model key>__<prompt version>.summary.json` files (`modelFileKey` in `gate.ts` is the file-name
-rule: every character outside `[A-Za-z0-9._-]` becomes `_`). Only REVIEWED cases count, and only summaries for the
-current prompt version. The newest summary for each model is taken and then checked: it must be complete
-(`complete: true`, every case of its case set scored), and the two must have the same `caseSet`, `labelSet` and
-settings; otherwise the scores are not comparable and the gate refuses with exit 4 ("case sets differ ... rerun both
-on the same cases", "labels differ ...", "context or compaction settings differ ..."). Summaries written before these
-fields existed are refused too. Exit codes: 0 the candidate may replace the current model (its reviewed pass ratio is
-not lower and its ungrounded total is not higher); 3 refused (one line, for example
-`candidate scores 31/40, current 35/40: refused`); 4 no usable eval (`no eval for <model> at prompt <v>: run
-agent/eval/run.sh first`, also when a summary has no reviewed case or is incomplete, and for the mismatches above);
-2 wrong arguments.
+Reads the runner's Summary v2 files (`<model key>__<prompt version>__e<epoch>.summary.json`; `modelFileKey` in `gate.ts` is
+the file-name rule: every character outside `[A-Za-z0-9._-]` becomes `_`) and, for the sealed set, `sealed/<same name>`. Only
+summaries for the current prompt version count, and for `<epoch>` when given (set-model.sh gives none: the newest summary of
+each model is taken and the two must be of the same epoch). The newest is then checked: it must be a complete block, and the two
+must have the same epoch, `caseSet`, `labelSet`, scorer and settings; otherwise exit 4. Rule (RSI R0, Rulings D and Q): per case
+the candidate's pass rate minus the current's; "not worse" = the seeded bootstrap interval's lower bound is above -0.05 on the
+open set and, once it has 10 reviewed cases, on the sealed set (below that the line says "too few sealed cases" and the open set
+decides alone); more floor hits than the current model refuses whatever the pass rate. Exit codes: 0 the candidate may replace the
+current model (one line with the figures); 3 refused (one line); 4 no usable eval (`no eval for <model> at prompt <v>: run
+agent/eval/run.sh first`, also for an incomplete block, no reviewed case, or a mismatch above); 2 wrong arguments.
 
 `set-model.sh <model>` runs the gate after validating the new setting and before it loads or pins the model, so a
 refused model leaves `model.conf` and the loaded model untouched. It loads the SITE_* values itself (for the prompt
