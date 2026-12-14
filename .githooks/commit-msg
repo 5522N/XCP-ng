@@ -131,6 +131,47 @@ LIST
 	else
 		print "FAIL  the real list is missing: $real"; fails=$((fails+1))
 	fi
+	# main() end to end, in scratch git repos with really staged files (the staged-path read, the NUL splitting, the
+	# fail-closed branches and the exit codes). Each case runs in a subshell so cd and git state stay in the scratch folder.
+	local repo=$dir/repo
+	mkdir -p $repo/projects/management-agent
+	cat > $repo/projects/management-agent/frozen-core.txt <<'LIST'
+broker/**  # broker
+src/skills.ts  # registry
+LIST
+	git -C $repo init -q . 2> /dev/null
+	mkdir -p $repo/broker $repo/src/prompts
+	print a > $repo/broker/x.ts; print a > $repo/src/skills.ts
+	git -C $repo add -A; git -C $repo -c user.name=t -c user.email=t@example.invalid commit -q -m base
+	# run_main <name> <expect rc> <message file> <expect text or empty>: runs main in the repo with what is staged now
+	run_main() {
+		local name=$1 want=$2 file=$3 text=$4 outp rcm
+		outp=$(cd $repo && main "$file" 2>&1); rcm=$?
+		if [[ $rcm -eq $want && ( -z $text || $outp == *$text* ) && ( $want -ne 1 || $(print -r -- "$outp" | wc -l) -eq 1 ) ]]; then print "PASS  main: $name"; else print "FAIL  main: $name (rc $rcm, output: $outp)"; fails=$((fails+1)); fi
+	}
+	print b >> $repo/broker/x.ts; git -C $repo add broker/x.ts
+	run_main "trailer + staged frozen file: exit 1, one line naming it" 1 $with "broker/x.ts"
+	run_main "no trailer + staged frozen file: exit 0" 0 $without ""
+	run_main "trailer in a comment line only: exit 0" 0 $cmt ""
+	git -C $repo reset -q; git -C $repo checkout -q -- broker/x.ts
+	print c > $repo/src/prompts/p.ts; git -C $repo add src/prompts/p.ts
+	run_main "trailer + src/prompts only: exit 0" 0 $with ""
+	git -C $repo reset -q; rm $repo/src/prompts/p.ts
+	git -C $repo mv broker/x.ts moved.ts
+	run_main "trailer + rename OUT of a frozen path: exit 1 naming the old path" 1 $with "broker/x.ts"
+	git -C $repo reset -q; git -C $repo checkout -q -- . ; rm -f $repo/moved.ts
+	git -C $repo mv src/skills.ts src/prompts/skills.ts
+	run_main "trailer + rename of a frozen file INTO an editable folder: exit 1" 1 $with "src/skills.ts"
+	git -C $repo reset -q; git -C $repo checkout -q -- .; rm -f $repo/src/prompts/skills.ts
+	print z > $repo/broker/new.ts; git -C $repo add broker/new.ts
+	mv $repo/projects/management-agent/frozen-core.txt $repo/list.hold
+	run_main "trailer + unreadable list: refused (fail closed)" 1 $with "not readable"
+	run_main "no trailer + unreadable list: exit 0" 0 $without ""
+	mv $repo/list.hold $repo/projects/management-agent/frozen-core.txt
+	run_main "no message file: exit 1" 1 $dir/nonexistent ""
+	# git diff failing must refuse: a corrupt index makes git diff --cached fail.
+	git -C $repo reset -q; print garbage > $repo/.git/index
+	run_main "trailer + git diff failure: refused (fail closed)" 1 $with "failed"
 	rm -rf "$dir"
 	if (( fails )); then print "$fails FAILED"; return 1; fi
 	print "ALL PASS"
@@ -146,8 +187,12 @@ main() {
 	list=$root/projects/management-agent/frozen-core.txt
 	# Fail closed: an agent-authored commit with no readable list is refused rather than waved through.
 	[[ -r $list ]] || { print -r -- "commit-msg: Agent-Authored commit refused: $list is not readable"; return 1; }
+	# --no-renames: a rename out of a frozen path must list the OLD name too (as a delete), or it would evade the list.
+	# A failing git diff refuses (fail closed) instead of reading as "nothing staged".
+	local raw
+	raw=$(git diff --cached --name-only --no-renames -z 2> /dev/null) || { print -r -- "commit-msg: Agent-Authored commit refused: git diff --cached failed"; return 1; }
 	local -a staged
-	staged=("${(@0)$(git diff --cached --name-only -z)}")
+	staged=("${(@0)raw}")
 	hit=$(frozen_match "$list" "${staged[@]}") && {
 		print -r -- "commit-msg: Agent-Authored commit refused: ${hit//[[:cntrl:]]/ }"
 		return 1
