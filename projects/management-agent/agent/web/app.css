@@ -729,7 +729,7 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 button.ex-tag { cursor: pointer; padding: 1px 6px; vertical-align: baseline; }
 .ex-panel { display: grid; gap: var(--sp-3); margin: 0 0 var(--sp-3); padding: var(--sp-3) var(--sp-4); border: var(--rule); border-left: 2px solid var(--ink-2); border-radius: var(--r-md); background: var(--surface); max-width: 78ch; font-size: var(--body-sm-size); color: var(--ink-2); }
 .ex-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
-.ex-head .ex-key { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.ex-head .ex-key { font-family: var(--font-mono); color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .ex-head .ex-close { margin-left: auto; }
 .ex-sec { display: grid; gap: var(--sp-1); }
 .ex-label { color: var(--muted); }
@@ -739,7 +739,7 @@ button.ex-tag { cursor: pointer; padding: 1px 6px; vertical-align: baseline; }
 .ex-stale { color: var(--warning-text); display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .ex-evidence, .ex-last, .ex-asks { margin: 0; padding: 0 0 0 var(--sp-4); display: grid; gap: var(--sp-1); }
 .ex-ev { overflow-wrap: anywhere; }
-.ex-ev .ex-ref { font-size: 11px; color: var(--muted); border-bottom: 1px dotted var(--hairline); }
+.ex-ev .ex-ref { font-family: var(--font-mono); font-size: 11px; color: var(--muted); border-bottom: 1px dotted var(--hairline); }
 .ex-ev.is-hl .ex-claim { color: var(--ink); }
 .ex-ev .ex-ref.is-hl { color: var(--ink); border-bottom: 2px solid var(--accent); }
 .ex-ev.ex-struck .ex-claim, .ex-ev.ex-struck .ex-ref { text-decoration-line: line-through; }

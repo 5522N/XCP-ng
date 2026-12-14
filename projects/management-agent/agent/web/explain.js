@@ -14,7 +14,8 @@
 //   * One panel is open at a time. Its node, its follow-up draft and its waiting state live in module state, so a repaint of
 //     the Watch tab or the host tab (both rebuild with replaceChildren on timers) puts the same panel back (restorePanel).
 //   * Polling: every 3 s while the answer is queued, working or late, or a follow-up waits; it stops when the panel closes or
-//     is no longer in the page (restorePanel resumes it).
+//     is no longer in the page (restorePanel resumes it). After 3 failed polls in a row it slows to every 15 s, and a 404 (the
+//     answer is gone) stops it (Task 6 M2).
 //   * No inline style anywhere (the production CSP): every look comes from app.css classes.
 
 import { h, api, hooks, fmtDate } from "./core.js";
@@ -34,7 +35,9 @@ export function explainableRow(i) {
 	if (i.level === "alert" && i.duty !== "triage") return true;
 	return i.level === "info" && i.duty === "hardware" && i.text.startsWith("hardware watch ");
 }
-const RISE_MATCH_MS = 2 * 60_000;
+/** A fast-rise line and its marker are one item when the marker is up to 5 min before the line or 30 s after it (final fix
+ *  wave I6; the agent's explain-wire.ts RISE_BEFORE_MS / RISE_AFTER_MS): the duty's line lags the broker's marker. */
+const RISE_BEFORE_MS = 5 * 60_000, RISE_AFTER_MS = 30_000;
 /** The trend key a "hardware watch trend:<k>:" line names, or null. */
 const trendOfLine = (text) => /^hardware watch (trend:ctrl|trend:inlet):/.exec(String(text ?? ""))?.[1] ?? null;
 /** The trend key of a rise marker's label (its first word: "controller …" or "inlet …"), or null (no [?] then). */
@@ -48,14 +51,24 @@ export function trendOfLabel(label) {
 export async function keptAnswers() {
 	try { const r = await api("/api/explain"); return Array.isArray(r?.explanations) ? r.explanations : null; } catch { return null; }
 }
-/** The list row answering a feed row: its own key, or for a fast-rise line the rise: key of the same trend within 2 minutes. */
+/** The list row answering a feed row: its own key, or for a fast-rise line the rise: key of the same trend whose marker is
+ *  nearest, from 5 min before the line to 30 s after it. */
 function answerOf(rows, item, key) {
 	if (!Array.isArray(rows)) return null;
 	const own = rows.find((r) => r.key === key);
 	if (own) return own;
 	const trend = trendOfLine(item.text), at = Date.parse(item.at);
 	if (!trend || !Number.isFinite(at)) return null;
-	return rows.find((r) => { const m = /^rise:(\d+):(trend:ctrl|trend:inlet)$/.exec(String(r.key)); return m && m[2] === trend && Math.abs(Number(m[1]) - at) <= RISE_MATCH_MS; }) ?? null;
+	// The nearest marker in the window, as the agent takes it.
+	let best = null, bestD = Infinity;
+	for (const r of rows) {
+		const m = /^rise:(\d+):(trend:ctrl|trend:inlet)$/.exec(String(r.key));
+		if (!m || m[2] !== trend) continue;
+		const t = Number(m[1]);
+		if (t < at - RISE_BEFORE_MS || t > at + RISE_AFTER_MS) continue;
+		if (Math.abs(t - at) < bestD) { best = r; bestD = Math.abs(t - at); }
+	}
+	return best;
 }
 
 // ---- verdict tags ---------------------------------------------------------------------------------------------------
@@ -76,7 +89,7 @@ export function rowControl(row, item, key, rows) {
 
 // ---- the panel ------------------------------------------------------------------------------------------------------
 
-const POLL_MS = 3000;
+const POLL_MS = 3000, POLL_SLOW_MS = 15_000, POLL_SLOW_AFTER = 3;
 const pad2 = (n) => String(n).padStart(2, "0");
 const hm = (iso) => { const d = new Date(iso); return Number.isFinite(d.getTime()) ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : "—"; };
 const clip = (v, n) => { const t = String(v ?? ""); return t.length > n ? `${t.slice(0, n)}…` : t; };
@@ -164,9 +177,15 @@ function schedule() {
 	cur.timer = setTimeout(async () => {
 		if (!cur || cur.token !== me) return;
 		if (!cur.panel.isConnected) return; // restorePanel resumes it
-		try { const st = await api(`/api/explain/${encodeURIComponent(cur.key)}`); if (cur?.token === me) take(st); }
-		catch (e) { if (cur?.token === me) { cur.out = clip(e?.message ?? "no answer", 160); render(); schedule(); } }
-	}, POLL_MS);
+		try { const st = await api(`/api/explain/${encodeURIComponent(cur.key)}`); if (cur?.token === me) { cur.pollErrors = 0; take(st); } }
+		catch (e) {
+			if (cur?.token !== me) return;
+			cur.pollErrors = (cur.pollErrors ?? 0) + 1;
+			cur.out = clip(e?.message ?? "no answer", 160); render();
+			// M2: a 404 means the answer is gone: stop. Any other error backs off to 15 s after 3 in a row.
+			if (e?.status !== 404) schedule();
+		}
+	}, (cur.pollErrors ?? 0) >= POLL_SLOW_AFTER ? POLL_SLOW_MS : POLL_MS);
 }
 /** POST to one of the item's routes (rate, ask, lesson, or a new request with again); a refusal's own text is shown. */
 async function post(path, body, after) {
