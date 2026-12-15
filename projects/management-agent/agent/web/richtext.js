@@ -100,7 +100,7 @@ function blockedV6(s) {
  *  - it parses as a URL; then every decision uses the PARSED host, so the numeric, octal, hex, full-width and
  *    percent-encoded spellings of a refused address are refused too;
  *  - the host is not the broker's origin, not a single label, not localhost or *.localhost, *.local, *.internal, *.lan,
- *    *.home.arpa (one trailing dot ignored), not a refused IPv4 or IPv6 literal.
+ *    *.home.arpa (one trailing dot ignored; any other empty label refused), not a refused IPv4 or IPv6 literal.
  * The result is the canonical href (look-alike Unicode hosts as xn--, scheme and host lower-case); the renderer shows
  * exactly that string as the link's text, so what a reader sees is what opens.
  */
@@ -117,7 +117,8 @@ export function linkTarget(url) {
 	if (host.endsWith(".")) host = host.slice(0, -1);
 	const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
 	if (v4) return blockedV4(+v4[1], +v4[2], +v4[3], +v4[4]) ? null : u.href;
-	if (!host.includes(".") || LOCAL_NAME.test(host)) return null;
+	// An empty label ("intranet..", ".intranet", "a..b") would slip past the single-label and local-name tests: refuse it.
+	if (!host.includes(".") || host.split(".").some((x) => !x) || LOCAL_NAME.test(host)) return null;
 	// The last label of a name is never all digits (the parser would have read the host as IPv4): refuse anything odd.
 	if (/^\d+$/.test(host.slice(host.lastIndexOf(".") + 1))) return null;
 	return u.href;

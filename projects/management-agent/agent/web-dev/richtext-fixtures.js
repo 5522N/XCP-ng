@@ -139,7 +139,7 @@ export const LINK_REFUSE = [
 	"http://10.99.0.5/", "http://172.16.5.9/", "http://192.168.50.2/",
 	"http://u:p@example.org", "https://evil@example.org/", "https://:@example.org/", "https://@example.org/",
 	"http://intranet/", "http://intranet./", "http://printer.local/", "http://printer.local./", "http://nas.lan/", "http://svc.internal/",
-	"http://router.home.arpa/", "https://exa\u200bmple.org/", "https://example.org/\u202egnp.exe", "https://example.org/a b",
+	"http://router.home.arpa/", "http://intranet../", "http://localhost../", "http://printer.local../", "http://.intranet/", "http://a..b.org/", "http://example.org../", "https://exa\u200bmple.org/", "https://example.org/\u202egnp.exe", "https://example.org/a b",
 	"https://example.org/\u0000", "https://example.org\\@evil.example/", "https://example.org/\u2066x", "https://example.org/\ufeff",
 	"https://example.org/\t", "https://exa\u00admple.org/", "", "https://", "https://example.org:99999/", `https://example.org/${"a".repeat(3000)}`,
 	null, undefined, 42,

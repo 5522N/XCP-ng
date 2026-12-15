@@ -162,8 +162,11 @@ try {
 		// The worst case for the highlighter: three fences just under HL_LIMIT, dense with tokens (about 200 KB in all).
 		const dense = ("\`\`\`ts\\n" + "let a = 1; // c\\n".repeat(4000) + "\`\`\`\\n\\n").repeat(3);
 		const r = { proseKB: prose.length >> 10, prose: __rt.timeRender(prose), fenceKB: fence.length >> 10, fence: __rt.timeRender(fence), oneKB: one.length >> 10, one: __rt.timeRender(one), denseKB: dense.length >> 10, dense: __rt.timeRender(dense), denseSpans: document.querySelectorAll("#out span[class^=hl-]").length, notes: [...document.querySelectorAll("#out .rt-note")].filter((x) => x.textContent === "not highlighted: this answer holds too much code").length };
+		// The 50 ms figures are DOM build and attach only; this one adds a forced layout (style and layout of the 200 KB message).
+		const t0 = performance.now(); __rt.show(prose); void document.body.offsetHeight; r.proseWithLayout = performance.now() - t0;
 		return r; })()`);
-	check("time: a 200 KB message renders in under 50 ms (median of 5)", timing.prose < 50 && timing.fence < 50 && timing.one < 50 && timing.dense < 50 && timing.denseSpans <= 24000 && timing.notes === 2, JSON.stringify(timing));
+	check("time: the 200 KB message with a forced layout takes under 200 ms", timing.proseWithLayout < 200, timing.proseWithLayout.toFixed(1));
+	check("time: a 200 KB message renders in under 50 ms (median of 5, DOM build and attach)", timing.prose < 50 && timing.fence < 50 && timing.one < 50 && timing.dense < 50 && timing.denseSpans <= 24000 && timing.notes === 2, JSON.stringify(timing));
 	const MB = 1 << 20;
 	const big = await ev(`(() => { const out = {}; const cases = { brackets: "[".repeat(${MB}), stars: "*a ".repeat(${MB / 3}), quotes: Array.from({ length: 3000 }, (_, i) => ">".repeat(i + 1) + " q").join("\\n"),
 		lists: Array.from({ length: 2000 }, (_, i) => " ".repeat(i * 2) + "- x").join("\\n"), hostile: __rt.RICH_HOSTILE.repeat(Math.ceil(${MB} / __rt.RICH_HOSTILE.length)), fence: "\`\`\`sh\\n" + "\\"".repeat(${MB}),

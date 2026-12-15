@@ -7,7 +7,7 @@ import { RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE }
 
 /** The fixed element set richtext.js may make, and the attributes each may carry (anything else fails the test). */
 const TAGS = new Set(["P", "H3", "H4", "UL", "OL", "LI", "INPUT", "TABLE", "THEAD", "TBODY", "TR", "TH", "TD", "BLOCKQUOTE", "PRE", "CODE", "SPAN", "DEL", "STRONG", "EM", "HR", "A", "BUTTON", "DIV"]);
-const ATTRS = new Set(["class", "href", "target", "rel", "type", "disabled", "checked", "start", "aria-label", "aria-pressed", "aria-hidden", "title"]);
+const ATTRS = new Set(["class", "href", "target", "rel", "type", "disabled", "checked", "start", "aria-label", "aria-pressed", "aria-hidden"]);
 
 /** Render into a fresh holder; return the holder (kept in the page for the test's queries). */
 function show(src, ctx = {}) {
