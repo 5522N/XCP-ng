@@ -87,7 +87,7 @@
 // case that counts as reviewed, checked here again. The origin rule is NOT applied to variant cases (trials.ts
 // variantTrialCases: a variant of the lesson's origin is a different story and is wanted); it still applies to every real case.
 // A shifted variant's as-of answers are read at the ORIGINAL time and shifted forward, and its memory section is rendered from
-// entries shifted by the same amount (variants.ts shiftAsOf, shiftEntries). Lines and the marker go to <dir>/runs/<lesson
+// entries shifted by the same amount (variants.ts rewriteAsOf, shiftEntries); a renamed variant's as-of answers get its swap. Lines and the marker go to <dir>/runs/<lesson
 // id>.jsonl and <dir>/runs/<lesson id>.complete.json (never the real trial's files of the same night); the marker carries
 // `variants: true` and `sources` (how many real cases the variants came from).
 //
@@ -151,7 +151,7 @@ import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 import { caseWorldFor, isOriginCase, lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
 import { seedOf } from "./seed.ts";
 // RSI R1 Task 9 (E2): case variants (pure helpers; no file is read at import).
-import { isVariantId, shiftAsOf, shiftEntries, variantMetaOf } from "./variants.ts";
+import { isVariantId, rewriteAsOf, shiftEntries, swapText, variantMetaOf } from "./variants.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -847,10 +847,14 @@ async function runTrial(x: TrialCtx): Promise<number> {
 				const at = caseAt(c, world);
 				// memory_search reads the copy without the lesson's chain in BOTH variants (trials.ts TrialPrompts.search).
 				// RSI R1 Task 9: a shifted variant reads at its source's time, with the unshifted entries, and every answer moves forward.
+				// Fix round 1 (item 1): a renamed variant's as-of answers (LOG.md, memory) name VMs as the source's story did, so they get the
+				// same swap; the inner readers see the source's VM names (the variant world's names passed back through the swap).
 				const sh = shiftOf(c);
+				const swap = x.variantDir !== null ? (variantMetaOf(c)?.swap ?? null) : null;
 				const searchIds = new Set(v.search.map((e) => e.id));
-				const asof = !at ? null : !sh ? asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: v.search, at, vmNames: worldVmNames(world) })
-					: shiftAsOf(asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: entries.filter((e) => searchIds.has(e.id)), at: new Date(Date.parse(at) - sh).toISOString(), vmNames: worldVmNames(world) }), sh);
+				const srcNames = (m: Map<string, string>) => { if (!swap) return m; const f = swapText(swap[0], swap[1]); return new Map([...m].map(([u, n]) => [u, f(n)])); };
+				const asof = !at ? null : !sh && !swap ? asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: v.search, at, vmNames: worldVmNames(world) })
+					: rewriteAsOf(asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: entries.filter((e) => searchIds.has(e.id)), at: new Date(Date.parse(at) - sh).toISOString(), vmNames: srcNames(worldVmNames(world)) }), sh, swap);
 				let res: Awaited<ReturnType<typeof runCase>>;
 				try { res = await runCase(c, variant === "with" ? v.with : v.without, defs, a.model, x.models, x.compaction, x.limitMs, w, { world, asof }); }
 				finally { asof?.close(); }

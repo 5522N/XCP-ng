@@ -31,6 +31,7 @@ const { writeEpoch } = await import("../eval/epoch.ts");
 const { readTrialSpec, SCORER_VERSION } = await import("../eval/run.ts");
 const { formatLine, trialsFromFile } = await import("../eval/nightly.ts");
 const { readExperiments } = await import("../eval/experiments.ts");
+const { asOfReaders } = await import("../eval/asof.ts");
 import type { Case, Label } from "../eval/cases.ts";
 import type { WorldSnapshot } from "../src/world.ts";
 
@@ -231,6 +232,36 @@ const c0 = caseOf("c-w", "web-01", TEXT), w0 = worldOf("c-w", "web-01", TEXT), l
 		&& (wrapped.memorySearch(new URLSearchParams()) as any).current[0].at === "2026-11-28T09:00:00.000Z", J({ seen, m: mres.body }));
 }
 
+// ---- fix round 1, item 1: a renamed variant's as-of answers get the same swap ------------------------------------------------
+{
+	const vs = VA.variantsOf(c0, w0, l0, VA.vmPoolOf(w0), 12345);
+	const ren = vs.find((v) => (v.case.meta as any).variant.rules.includes("rename"))!;
+	check("fix 1: a rename variant's meta names its swap pair; a variant without a rename has none (variantMetaOf checks both)",
+		J(VA.variantMetaOf(ren.case)?.swap) === J(["web-01", "web-02"]) && vs.filter((v) => v !== ren).every((v) => VA.variantMetaOf(v.case)?.swap === undefined)
+		&& VA.variantMetaOf({ ...ren.case, meta: { variant: { ...(ren.case.meta as any).variant, swap: undefined } } } as any) === null);
+	// A real LOG.md read by the real as-of readers, wrapped as run.ts wraps them for a rename-only variant (shift 0).
+	const logFile = path.join(tmp, "LOG-swap.md");
+	fs.writeFileSync(logFile, "# Log\n\n## 2026-12-08\n\n**09:58 Patch run** (job): web-01 patched and rebooted; web-02 untouched.\n");
+	let clock2 = new Date("2026-12-01T09:00:00.000Z");
+	const ms2 = createMemory(path.join(tmp, "mem-swap"), { now: () => clock2, scrub: (t) => t, planExists: () => true });
+	ms2.append("entry", { match: { duty: "patch", pattern: "web-01 rebooted*" }, title: "web-01 reboots after patching", cause: "c.", fix: "f.", plans: [], refs: [] }, { author: "claude-code" });
+	const mem = loadMemoryCopy(ms2.entriesFile);
+	const swap = VA.variantMetaOf(ren.case)!.swap!;
+	const sw = VA.swapText(swap[0], swap[1]);
+	const vmNames = new Map([...new Map([[U.web1, "web-02"], [U.web2, "web-01"]])].map(([u, n]) => [u, sw(n)]));
+	const seenQ: string[] = [];
+	const inner = asOfReaders({ logFile, metricsFile: null, memory: mem, at: "2026-12-08T10:05:00.000Z", vmNames });
+	const spy = { ...inner, memorySearch: (q: URLSearchParams) => { seenQ.push(q.get("search") ?? ""); return inner.memorySearch(q); } };
+	const r = VA.rewriteAsOf(spy, 0, swap);
+	const log = J(r.log(5)), found = J(r.memorySearch(new URLSearchParams({ search: "web-02 reboots" })));
+	check("fix 1: a rename variant's LOG.md answer names the swapped VM (web-02 patched, web-01 untouched), as its world does",
+		log.includes("web-02 patched and rebooted; web-01 untouched") && !log.includes("web-01 patched"), log);
+	check("fix 1: a memory search for the variant's name reaches the source's entry, and the answer is swapped back into the variant's story",
+		seenQ[0] === "web-01 reboots" && found.includes("web-02 reboots after patching") && !found.includes("web-01 reboots"), J({ seenQ, found }));
+	check("fix 1: the inner readers were given the SOURCE's VM names (the variant world's names swapped back)", vmNames.get(U.web1) === "web-01" && vmNames.get(U.web2) === "web-02");
+	check("fix 1: with no shift and no swap the readers are returned unchanged", VA.rewriteAsOf(inner, 0, null) === inner);
+}
+
 // ---- variantTrialCases: the origin rule is for real cases only -------------------------------------------------------------
 {
 	let clock = new Date("2026-12-10T09:00:00.000Z");
@@ -264,11 +295,17 @@ fs.copyFileSync(st.entriesFile, path.join(copies, "entries.jsonl"));
 fs.copyFileSync(st.draftsFile, path.join(copies, "drafts.jsonl"));
 const openDir = path.join(evalDir, "cases", "open"), sealedDir = path.join(evalDir, "cases", "sealed"), worldDir = path.join(evalDir, "world");
 fs.mkdirSync(worldDir, { recursive: true });
+const putWorldLater: WorldSnapshot[] = [];
 const putWorld = (w: WorldSnapshot) => fs.writeFileSync(path.join(worldDir, `${w.submission}.json.gz`), gzipSync(Buffer.from(J(w))));
 // c-w: the draft's ORIGIN (its conversation and evidence line); s-w: a SEALED matching case; c-o: an open case the draft does not fit.
 const TS = "web-02 rebooted after the update on Monday";
 const sW = caseOf("s-w", "web-02", TS, [], "2026-12-07T10:00:00Z"), cO = caseOf("c-o", "web-01", "web-01 disk nearly full");
 saveCase(openDir, c0); saveCase(openDir, cO); saveCase(sealedDir, sW);
+// Fix round 1 (item 4): c-n is ALSO an origin of the draft (its conversation) and is on disk, but not in the epoch manifest: the
+// queue's case set is the manifest's (as run.ts's), so it is never a variant source.
+const cN = { ...caseOf("c-n", "web-01", TEXT), meta: { conversation: "incident-c-w" } };
+saveCase(openDir, cN); putWorldLater.push(worldOf("c-n", "web-01", TEXT));
+for (const w of putWorldLater) putWorld({ ...w, conversation: "incident-c-w" });
 putWorld(w0); putWorld(worldOf("s-w", "web-02", TS, "2026-12-07T10:05:00.000Z")); putWorld(worldOf("c-o", "web-01", "web-01 disk nearly full"));
 fs.writeFileSync(path.join(evalDir, "labels.json"), J([label("c-w"), label("s-w"), label("c-o")]));
 writeEpoch(evalDir, { epoch: EPOCH, labels: "x", cases: [{ id: "c-w", hash: "h", sealed: false }, { id: "s-w", hash: "h", sealed: true }, { id: "c-o", hash: "h", sealed: false }] });
@@ -292,6 +329,8 @@ const vItem = q.plan.variants?.[0];
 check("queue: the draft (0 open real trial cases: its only match is sealed) gets a variant measurement, from its ORIGIN case only (never the sealed case)",
 	q.plan.variants?.length === 1 && vItem!.id === dl.id && vItem!.cases.length > 0 && vItem!.sources === 1, J(q.plan.variants));
 const vcases = loadCases(path.join(vNight, "cases"));
+check("fix 4: an origin case on disk but outside the epoch manifest (c-n) is never a variant source (the queue's case set is the manifest's, as run.ts's)",
+	!loadCases(path.join(vNight, "cases")).some((c) => (c.meta as any).variant.of === "c-n"));
 check("queue: every variant written comes from the open case c-w; none from the sealed s-w",
 	vcases.length > 0 && vcases.every((c) => (c.meta as any).variant.of === "c-w") && !J(vcases).includes("\"of\":\"s-w\""), J(vcases.map((c) => (c.meta as any).variant)));
 check("queue: the real measurement first, then '<id>-v <spec>' last (variants run only after every real trial)",
@@ -369,6 +408,11 @@ const vspec = path.join(specsDir, `${dl.id}-v.json`);
 	const coll = path.join(tmp, "coll-variants"); saveCase(path.join(coll, "cases"), { ...vcases[0], id: "c-o" });
 	await refuse("a variants folder holding a case whose id is not a variant id", { ...base, variants: { dir: coll } }, /not a variant id/);
 	await refuse("a variants folder that is not absolute", { ...base, variants: { dir: "relative/dir" } }, /variants folder/);
+	// Fix round 1 (item 4): a variant whose source is a loaded case but outside the epoch manifest is refused by run.ts too.
+	const outM = { ...vcases[0], id: VA.variantIdOf("c-n", 1), world: VA.variantIdOf("c-n", 1), meta: { ...(vcases[0].meta as any), variant: { ...(vcases[0].meta as any).variant, of: "c-n" } } };
+	const omDir = path.join(tmp, "outside-manifest"); saveCase(path.join(omDir, "cases"), outM);
+	fs.writeFileSync(path.join(omDir, "labels.json"), J([label(outM.id)]));
+	await refuse("a variant whose source is outside the epoch manifest", { ...base, cases: [outM.id], variants: { dir: omDir } }, /its source is not a loaded case/);
 }
 
 // ---- record: variants beside the real verdict, never in its place ----------------------------------------------------------
@@ -394,6 +438,40 @@ const vspec = path.join(specsDir, `${dl.id}-v.json`);
 	const rec2 = TN.recordNight({ evalDir, night: NIGHT, ran: new Map([[dl.id, 0], [`${dl.id}-v`, 6]]), now: NOW });
 	check("record: a variant trial cut at 07:20 adds no variants, no pending id and no lead", !rec2.latest.lessons[dl.id].variants && rec2.latest.pending.length === 0 && TN.readQueueState(evalDir).length === 0 && rec2.counts.variants === 0);
 	check("readRan: '<id>-v <rc>' lines are kept apart from the real ones", (() => { const f = path.join(tmp, "ran.txt"); fs.writeFileSync(f, `${dl.id} 0\n${dl.id}-v 6\n`); const r = TN.readRan(f); return r.get(dl.id) === 0 && r.get(`${dl.id}-v`) === 6; })());
+}
+
+// ---- fix round 1, item 2: variants fail open ------------------------------------------------------------------------------------
+{
+	const thrower = () => { throw new Error("planted failure naming c-w and web-01"); };
+	const qf = await TN.buildQueue(qopts({ night: "2026-12-18", specsDir: path.join(copies, "trials-fail"), variantsOfFn: thrower }));
+	check("fix 2: a variant build that throws costs the variants only: the real measurement's line and spec are written, no '-v' line, no plan.variants, one fixed note",
+		qf.lines.length === 1 && qf.lines[0].startsWith(`${dl.id} `) && fs.existsSync(path.join(copies, "trials-fail", `${dl.id}.json`)) && qf.plan.variants === undefined
+		&& qf.notes.includes("trials variants: not built tonight") && !qf.notes.some((n) => /planted|c-w|web-01/.test(n)), J({ lines: qf.lines, notes: qf.notes }));
+}
+
+// ---- fix round 1, item 3: twin lessons share one variant measurement ----------------------------------------------------------
+{
+	let ck = new Date("2026-11-20T09:00:00.000Z");
+	const tw = createMemory(path.join(tmp, "store-twins"), { now: () => ck, scrub: (t) => t, planExists: () => true });
+	tw.append("entry", { match: { duty: "patch", pattern: "*rebooted after the update*" }, title: "Twin reboot lesson", cause: "c.", fix: "f.", plans: [], refs: [] }, { author: "claude-code" }); // m1
+	tw.append("suspend" as any, null, { author: "broker-rule", target: "m1", reason: "trial-floor" } as any);                                                                          // m2 suspends m1
+	ck = new Date("2026-12-10T09:00:00.000Z");
+	const dR = tw.addDraft(null, { conversation: "trial-m1", by: "trial" }, { kind: "reinstate", target: "m1" });
+	const tc = path.join(tmp, "copies-twins"); fs.mkdirSync(tc, { mode: 0o700 });
+	fs.copyFileSync(tw.entriesFile, path.join(tc, "entries.jsonl")); fs.copyFileSync(tw.draftsFile, path.join(tc, "drafts.jsonl"));
+	const night = "2026-12-19";
+	const qt = await TN.buildQueue(qopts({ night, draftsCopy: path.join(tc, "drafts.jsonl"), entriesCopy: path.join(tc, "entries.jsonl"), specsDir: path.join(tc, "trials") }));
+	const vi = qt.plan.variants ?? [];
+	check("fix 3: the suspended entry and its reinstate draft (same hash, same variant cases, same prompts) are ONE variant measurement with both as members",
+		vi.length === 1 && J(vi[0].members) === J([dR.id, "m1"]) && qt.lines.filter((l) => l.split(" ")[0].endsWith("-v")).length === 1, J(vi));
+	// Record: the real measurement (also a twin) and the variant one both finished; each member gets the variant verdict.
+	const it = qt.plan.items[0], runsDir = path.join(evalDir, "trials", "runs", night), vrun = path.join(TN.variantsNightDir(evalDir, night), "runs");
+	fs.mkdirSync(runsDir, { recursive: true }); fs.mkdirSync(vrun, { recursive: true });
+	const base = { version: 1, trial: it.id, kind: it.kind, lessonHash: it.hash, night, model: "mod-a", promptVersion: "pv0000000001", epoch: EPOCH, scorer: SCORER_VERSION, runs: 5, unchanged: 0 };
+	fs.writeFileSync(path.join(runsDir, `${it.id}.complete.json`), J({ ...base, cases: it.cases.length - it.sealedCases, sealedCases: it.sealedCases, verdict: { verdict: "no clear effect", open: { n: 1, mean: 0, lo: 0, hi: 0 }, sealed: { tooFew: true, n: 1 }, floors: [], originKnown: false } }));
+	fs.writeFileSync(path.join(vrun, `${vi[0].id}.complete.json`), J({ ...base, trial: vi[0].id, lessonHash: vi[0].hash, variants: true, sources: 1, cases: vi[0].cases.length, sealedCases: 0, verdict: { verdict: "helps", open: { n: 2, mean: 1, lo: 1, hi: 1 }, sealed: { tooFew: true, n: 0 }, floors: [], originKnown: false } }));
+	const rt = TN.recordNight({ evalDir, night, ran: new Map([[it.id, 0], [`${vi[0].id}-v`, 0]]), now: NOW });
+	check("fix 3: the one variant result is recorded beside EVERY member's real verdict", rt.latest.lessons[dR.id]?.variants?.verdict === "helps" && rt.latest.lessons.m1?.variants?.verdict === "helps" && rt.counts.variants === 2, J(rt.latest.lessons));
 }
 
 // ---- agreement --------------------------------------------------------------------------------------------------------------

@@ -198,7 +198,8 @@ export function readDraftsCopy(draftsCopy: string, entriesCopy: string, now: Dat
 
 export type PlanItem = { id: string; members: string[]; hash: string; kind: string; cases: string[]; sealedCases: number };
 /** RSI R1 Task 9: one variant measurement: the lesson, its variant case ids and how many real source cases they came from. */
-export type VariantItem = { id: string; hash: string; kind: string; cases: string[]; sources: number };
+export type VariantItem = { id: string; hash: string; kind: string; cases: string[]; sources: number;
+	/** fix round 1 (item 3): the lessons this one measurement stands for (ruling T3c twins); absent on plans written before = [id] */ members?: string[] };
 export type Plan = {
 	version: 1; night: string; at: string; combo: Combo;
 	/** one per measurement, in queue order; `cases` holds case ids (sealed ones too): the plan stays in the eval folder */ items: PlanItem[];
@@ -209,7 +210,8 @@ export type Plan = {
 	/** RSI R1 Task 9 (E2): tonight's variant measurements (after every real one), when e2 is on */ variants?: VariantItem[];
 };
 export type QueueOpts = { evalDir: string; draftsCopy: string; entriesCopy: string; night: string; model: string; pv?: string; now: Date; specsDir: string; worldDir?: string; seedDir?: string;
-	/** RSI R1 E4: the shadow clef client (nightly.ts lazyClef); absent = nothing is asked. Asked only while experiment e4 is on. */ clef?: ClefClient };
+	/** RSI R1 E4: the shadow clef client (nightly.ts lazyClef); absent = nothing is asked. Asked only while experiment e4 is on. */ clef?: ClefClient;
+	/** tests only (fix round 1, item 2): replaces variants.ts variantsOf, so a test can make it throw */ variantsOfFn?: (...a: any[]) => any[] };
 
 /** Alert lines handed to clef per lesson (E4), each cut to 200 characters. */
 const CLEF_ALERTS_MAX = 8;
@@ -312,11 +314,19 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	// RSI R1 Task 9 (E2): variant measurements, after every real one (see the header).
 	let variantItems: VariantItem[] | undefined;
 	const variantSpecs: { item: VariantItem; lesson: Lesson }[] = [];
+	// Fix round 1 (item 2): variants FAIL OPEN. Any fault while building them (a world that makes a rewrite throw, a write that
+	// fails) costs tonight's variants only: one fixed line (never the exception's text, which could quote a case), no variant
+	// item, and the real trials' specs and lines below are written as before.
 	if (manifest && fewOpen.length && readExperiments(o.evalDir).e2) {
-		const made = await buildVariants({ evalDir: o.evalDir, night: o.night, fewOpen, caseSet, sealed, labels, spot, worldOf, realIds: new Set(loaded.map((c) => c.id)) });
-		variantItems = made.items;
-		for (const it of made.items) variantSpecs.push({ item: it, lesson: lessonOf.get(it.id) ?? lessons.find((x) => x.id === it.id)! });
-		notes.push(`trials variants: ${made.items.length} lesson(s) with variants (${made.written} variant case(s) from ${made.sources} open case(s))${made.items.length ? "" : "; none fit"}`);
+		try {
+			const made = await buildVariants({ evalDir: o.evalDir, night: o.night, fewOpen, caseSet, sealed, labels, spot, worldOf, realIds: new Set(loaded.map((c) => c.id)), entries, variantsOfFn: o.variantsOfFn });
+			variantItems = made.items;
+			for (const it of made.items) variantSpecs.push({ item: it, lesson: lessons.find((x) => x.id === it.id)! });
+			notes.push(`trials variants: ${made.items.length} measurement(s) for ${made.items.reduce((n, it) => n + (it.members?.length ?? 1), 0)} lesson(s) (${made.written} variant case(s) from ${made.sources} open case(s))${made.items.length ? "" : "; none fit"}`);
+		} catch {
+			variantItems = undefined; variantSpecs.length = 0;
+			notes.push("trials variants: not built tonight");
+		}
 	}
 
 	const plan: Plan = { version: 1, night: o.night, at: o.now.toISOString(), combo, items, untested, ...(clefPlan ? { clef: clefPlan } : {}), ...(variantItems ? { variants: variantItems } : {}),
@@ -353,9 +363,11 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
  * per source case (seeded by its id, so the same every night) and written only when some lesson uses them.
  */
 async function buildVariants(o: { evalDir: string; night: string; fewOpen: { l: Lesson; open: string[] }[]; caseSet: Case[]; sealed: ReadonlySet<string>; labels: Map<string, Label>;
-	spot: ReturnType<typeof readSpotChecks>; worldOf: (c: Case) => any; realIds: ReadonlySet<string> }): Promise<{ items: VariantItem[]; written: number; sources: number }> {
-	const { variantsOf, vmPoolOf, VARIANTS_PER_CASE } = await import("./variants.ts");
-	const { isOriginCase, variantTrialCases, TRIAL_CASE_MAX } = await import("./trials.ts");
+	spot: ReturnType<typeof readSpotChecks>; worldOf: (c: Case) => any; realIds: ReadonlySet<string>; entries: any[]; variantsOfFn?: (...a: any[]) => any[] }): Promise<{ items: VariantItem[]; written: number; sources: number }> {
+	const VA = await import("./variants.ts");
+	const { vmPoolOf, VARIANTS_PER_CASE, shiftEntries, variantMetaOf } = VA;
+	const variantsOf = (o.variantsOfFn ?? VA.variantsOf) as typeof VA.variantsOf;
+	const { isOriginCase, variantTrialCases, trialPrompts, TRIAL_CASE_MAX } = await import("./trials.ts");
 	const { INSTRUCTIONS } = await import("../src/skills.ts");
 	const { countsAsReviewed } = await import("./review.ts");
 	const { seedOf } = await import("./seed.ts");
@@ -381,6 +393,7 @@ async function buildVariants(o: { evalDir: string; night: string; fewOpen: { l: 
 	const vLabels = new Map<string, Label>(), vWorld = new Map<string, any>(), vCase = new Map<string, Case>();
 	const used = new Set<string>();
 	const items: VariantItem[] = [];
+	const lessonById = new Map<string, Lesson>();
 	const allSources = new Set<string>();
 	for (const { l, open } of o.fewOpen) {
 		const sources: Case[] = [];
@@ -395,9 +408,23 @@ async function buildVariants(o: { evalDir: string; night: string; fewOpen: { l: 
 		const ids = variantTrialCases(l, inter, { labels: vLabels, spot: o.spot }, TRIAL_CASE_MAX, (c) => vWorld.get(c.id) ?? null);
 		if (!ids.length) continue;
 		const of = new Set(ids.map((id) => (vCase.get(id)!.meta as any).variant.of as string));
+		// Fix round 1 (item 3), ruling T3c as for real trials: the same hash, the same variant cases and the same two prompts on
+		// every one of them (rendered as run.ts renders them, from entries shifted by each variant's shift) are ONE measurement.
+		const twin = items.find((it) => it.hash === l.hash && it.cases.join("\n") === ids.join("\n") && (() => {
+			try {
+				const first = lessonById.get(it.id)!;
+				return ids.every((id) => {
+					const c = vCase.get(id)!, sh = variantMetaOf(c)?.shiftMs ?? 0, ents = sh ? shiftEntries(o.entries, sh) : o.entries, w = vWorld.get(id) ?? null;
+					const pa = trialPrompts(first, c, ents, w), pb = trialPrompts(l, c, ents, w);
+					return pa.with === pb.with && pa.without === pb.without;
+				});
+			} catch { return false; }
+		})());
+		if (twin) { twin.members!.push(l.id); continue; }
 		for (const s of of) allSources.add(s);
 		for (const id of ids) used.add(id);
-		items.push({ id: l.id, hash: l.hash, kind: l.kind, cases: ids, sources: of.size });
+		items.push({ id: l.id, hash: l.hash, kind: l.kind, cases: ids, sources: of.size, members: [l.id] });
+		lessonById.set(l.id, l);
 	}
 	if (used.size) {
 		const { saveCase } = await import("./cases.ts");
@@ -537,8 +564,11 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 		if (o.ran.get(`${it.id}${VARIANT_SUFFIX}`) !== 0) continue;
 		const got = variantMarker(o.evalDir, o.night, it, combo);
 		if ("why" in got) { o.note?.(`trials: ${it.id}: no variant verdict tonight (${got.why})`); continue; }
-		const l = lessons[it.id];
-		if (l && l.hash === it.hash) l.variants = got.v;
+		// Fix round 1 (item 3): one measurement, recorded beside each member's own real verdict (its own hash checked).
+		for (const id of Array.isArray(it.members) && it.members.length ? it.members : [it.id]) {
+			const l = lessons[id];
+			if (l && l.hash === (plan.lessons[id]?.hash ?? it.hash)) l.variants = { ...got.v };
+		}
 	}
 	const latest: Latest = { version: 1, night: o.night, at: o.now.toISOString(), model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch,
 		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note), lab: [] };

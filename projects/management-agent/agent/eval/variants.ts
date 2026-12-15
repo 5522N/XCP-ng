@@ -24,7 +24,7 @@
 //           local times are unchanged). Rewritten: ISO dates and date-times in any text, the syslog "Mon DD" form, and epoch
 //           numbers (seconds or milliseconds) under time keys (at, ts, start, end, from, to, since, until, *_at, *At, *Time)
 //           and in metric `points`. The runner (run.ts --trial with variants) serves as-of answers (LOG.md, metrics, memory
-//           search) read at the ORIGINAL time and shifted forward (shiftAsOf), and renders the memory section from entries
+//           search) read at the ORIGINAL time and shifted forward (rewriteAsOf, which also applies a rename's swap), and renders the memory section from entries
 //           shifted by the same amount (shiftEntries), so the variant sees the same history, only later or earlier.
 //   scale   VM load figures (`vm.<uuid>.*` series) in recorded metrics_query results are moved toward or away from their
 //           mean by a seeded factor, only when every scaled figure stays inside the range the series has been seen in
@@ -162,6 +162,16 @@ export function alertVm(c: Case, world: WorldSnapshot, pool: readonly VmRef[]): 
 	return byName.get([...names][0]) ?? null;
 }
 
+/** The text function of a swap of `a` and `b` (plain and URL-encoded forms, whole tokens, one pass; see swapNames). A swap is its
+ *  own inverse. Used by swapNames and by rewriteAsOf for the runner's as-of answers. */
+export function swapText(a: string, b: string): (s: string) => string {
+	const map = new Map<string, string>([[a, b], [b, a]]);
+	const ea = encodeURIComponent(a), eb = encodeURIComponent(b);
+	if (ea !== a || eb !== b) { map.set(ea, eb); map.set(eb, ea); }
+	const re = tokenRe([...map.keys()].sort((x, y) => y.length - x.length));
+	return (s: string) => s.replace(re, (m) => map.get(m) ?? m);
+}
+
 /**
  * The case, world and label with the names `a` and `b` swapped in every form (see the header), or null when the swap would not
  * be clean: a name that also occurs inside a longer token, in another letter case, or one with characters JSON escapes.
@@ -181,8 +191,7 @@ export function swapNames(c: Case, world: WorldSnapshot, label: Label, a: string
 		if ((hay.match(tokenRe([f])) ?? []).length !== exact) return null;                    // inside a longer token somewhere
 		for (const g of forms) if (g !== f && g.includes(f) && countOf(hay, g) > 0) return null; // one name inside the other's form
 	}
-	const re = tokenRe([...forms].sort((x, y) => y.length - x.length));
-	const f = (s: string) => s.replace(re, (m) => map.get(m) ?? m);
+	const f = swapText(a, b);
 	const calls = c.calls.map((k) => ({ ...k, name: k.name, args: mapJson(k.args, f), result: f(k.result) }));
 	const verbs = mapJson(world.verbs, f) as WorldSnapshot["verbs"];
 	const alerts = world.alerts?.map((x) => {
@@ -280,26 +289,34 @@ export function shiftEntries(entries: readonly MemoryEntry[], shiftMs: number): 
 }
 
 /**
- * As-of readers for a shifted variant: `inner` must be built at the ORIGINAL time (the variant's time minus `shiftMs`), with
- * the UNSHIFTED memory; every answer is shifted forward, and a metrics query's window is moved back first. So the variant
- * sees the same LOG.md entries, metrics and memory as its source, dated as the variant's story.
+ * As-of readers for a variant (fix round 1, item 1): `inner` must be built as for the SOURCE case, i.e. at the original time (the
+ * variant's time minus `shiftMs`), with the UNSHIFTED memory and the source's VM names (the variant world's names passed back
+ * through the swap). Every answer then gets the variant's rewrites: times shifted forward, and the renamed VM's name swapped
+ * (LOG.md entries and memory entries name VMs as the source's story did). Queries go the other way first: a metrics window moves
+ * back, and every query value passes through the swap (it is its own inverse), so a search for the variant's name finds the
+ * source's entries. With neither a shift nor a swap the readers are returned unchanged.
  */
-export function shiftAsOf(inner: AsOfReaders, shiftMs: number): AsOfReaders {
+export function rewriteAsOf(inner: AsOfReaders, shiftMs: number, swap?: readonly [string, string] | null): AsOfReaders {
+	if (!shiftMs && !swap) return inner;
 	const ref = Date.parse(inner.at) + shiftMs;
-	const sh = <T>(v: T) => shiftJson(v, shiftMs, ref);
+	const sw = swap ? swapText(swap[0], swap[1]) : (x: string) => x;
+	const out = <T>(v: T): T => { const shifted = shiftMs ? shiftJson(v, shiftMs, ref) : v; return swap ? (mapJson(shifted, sw) as T) : shifted; };
+	const inQ = (q: URLSearchParams) => { const p = new URLSearchParams(); for (const [k, v] of q) p.append(k, sw(v)); return p; };
 	return {
 		at: new Date(ref).toISOString(),
-		log: (n) => { const b = inner.log(n); return b === null ? null : sh(b); },
+		log: (n) => { const b = inner.log(n); return b === null ? null : out(b); },
 		metrics: async (q) => {
-			const p = new URLSearchParams(q);
+			const p = inQ(q);
 			for (const k of ["from", "to"]) { const t = Date.parse(p.get(k) ?? ""); if (Number.isFinite(t)) p.set(k, new Date(t - shiftMs).toISOString()); }
 			const r = await inner.metrics(p);
-			return r === null ? null : { body: sh(r.body), source: r.source };
+			return r === null ? null : { body: out(r.body), source: r.source };
 		},
-		memorySearch: (q) => { const b = inner.memorySearch(q); return b === null ? null : sh(b); },
+		memorySearch: (q) => { const b = inner.memorySearch(inQ(q)); return b === null ? null : out(b); },
 		close: () => inner.close(),
 	};
 }
+/** The shift alone (rewriteAsOf without a swap). */
+export const shiftAsOf = (inner: AsOfReaders, shiftMs: number): AsOfReaders => rewriteAsOf(inner, shiftMs, null);
 
 // ---- scale ---------------------------------------------------------------------------------------------------------------
 
@@ -354,10 +371,14 @@ const WEEKS = [-4, -3, -2, -1, 1, 2, 3, 4];
 const FACTORS = [0.8, 0.85, 0.9, 1.1, 1.15, 1.2];
 
 /** What a variant case's meta carries: the source's id, the rules used and the shift (the runner reads it). */
-export type VariantMeta = { of: string; rules: RuleName[]; shiftMs: number };
+/** `swap` (fix round 1): the two names a rename swapped, so the runner applies the same swap to its as-of answers. */
+export type VariantMeta = { of: string; rules: RuleName[]; shiftMs: number; swap?: [string, string] };
 export const variantMetaOf = (c: Case): VariantMeta | null => {
 	const v: any = (c.meta as any)?.variant;
-	return v && typeof v.of === "string" && Array.isArray(v.rules) && Number.isInteger(v.shiftMs) && v.shiftMs % (7 * DAY_MS) === 0 ? v : null;
+	if (!v || typeof v.of !== "string" || !Array.isArray(v.rules) || !Number.isInteger(v.shiftMs) || v.shiftMs % (7 * DAY_MS) !== 0) return null;
+	if (v.swap !== undefined && !(Array.isArray(v.swap) && v.swap.length === 2 && v.swap.every((x: unknown) => typeof x === "string" && x && !UNSAFE_NAME.test(x)) && v.swap[0] !== v.swap[1])) return null;
+	if (v.rules.includes("rename") !== (v.swap !== undefined)) return null;
+	return v;
 };
 
 /**
@@ -380,9 +401,9 @@ export function variantsOf(c: Case, world: WorldSnapshot | null | undefined, lab
 	for (let i = 0; i < attempts && out.length < Math.min(max, VARIANTS_PER_CASE); i++) {
 		let cur = { case: c, world, label };
 		const rules: RuleName[] = [];
-		let shiftMs = 0;
+		let shiftMs = 0, swap: [string, string] | undefined;
 		const t = targets[i];
-		if (t && src && preservedBy(["rename"], label)) { const s = swapNames(cur.case, cur.world, cur.label, src.name, t.name); if (s) { cur = s; rules.push("rename"); } }
+		if (t && src && preservedBy(["rename"], label)) { const s = swapNames(cur.case, cur.world, cur.label, src.name, t.name); if (s) { cur = s; rules.push("rename"); swap = [src.name, t.name]; } }
 		if (preservedBy(["shift"], label)) { const s = shiftWeeks(cur.case, cur.world, cur.label, weeks[i % weeks.length]); if (s) { cur = { case: s.case, world: s.world, label: s.label }; shiftMs = s.shiftMs; rules.push("shift"); } }
 		if (preservedBy(["scale"], label)) { const s = scaleFigures(cur.case, factors[i % factors.length], opts.seriesRange); if (s) { cur = { ...cur, case: s }; rules.push("scale"); } }
 		if (!rules.length || !preservedBy(rules, label)) continue;
@@ -390,7 +411,7 @@ export function variantsOf(c: Case, world: WorldSnapshot | null | undefined, lab
 		if (seen.has(key)) continue;
 		seen.add(key);
 		const id = variantIdOf(c.id, out.length + 1);
-		const meta: Case["meta"] & { variant: VariantMeta } = { ...(c.meta?.conversation !== undefined ? { conversation: c.meta.conversation } : {}), variant: { of: c.id, rules, shiftMs } };
+		const meta: Case["meta"] & { variant: VariantMeta } = { ...(c.meta?.conversation !== undefined ? { conversation: c.meta.conversation } : {}), variant: { of: c.id, rules, shiftMs, ...(swap ? { swap } : {}) } };
 		out.push({
 			case: { id, kind: c.kind, source: "variant", prompt: cur.case.prompt, calls: cur.case.calls, reference: cur.case.reference, world: id, meta },
 			world: { ...cur.world, submission: id },
