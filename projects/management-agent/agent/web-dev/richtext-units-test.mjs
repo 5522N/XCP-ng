@@ -107,6 +107,10 @@ const plain = (inl) => inl.map((n) => (n.t === "text" || n.t === "code" ? n.v : 
 	ok("bidi: every control kind refuses (LRI, ALM, RLM)", [LRI, ALM, RLM].every((c) => links(`${c} https://example.org/a`).length === 0), "");
 	ok("bidi: a heading or table row with a control makes no link", links(`# ${R} https://example.org/h`).length === 0 && links(`| a | b |\n|---|---|\n| ${R} | https://example.org/t |`).length === 0, "");
 	ok("bidi: a link on another line of the same paragraph is still made", links(`${R} first line\nhttps://example.org/ok`).join() === "https://example.org/ok", links(`${R} first line\nhttps://example.org/ok`).join());
+	ok("bidi: a label crossing lines makes no link when the URL's line holds a control (fix round 2)", links(`[see\nhere](https://evil.example/x) ${R}`).length === 0, links(`[see\nhere](https://evil.example/x) ${R}`).join());
+	ok("bidi: ... nor when the [ line holds it (the reverse placement)", links(`${R} [see\nhere](https://evil.example/x)`).length === 0, "");
+	ok("bidi: a label crossing lines with no control anywhere still links", links("[see\nhere](https://example.org/x)").join() === "https://example.org/x", "");
+	ok("bidi: a control on a later line of the paragraph leaves an earlier one-line link alone", links(`[a](https://example.org/a)\nnext ${R}`).join() === "https://example.org/a", "");
 	ok("bidi: a line without any control still links", links("https://example.org/plain").join() === "https://example.org/plain", "");
 }
 

@@ -197,6 +197,18 @@ try {
 		for (const [k, info, body] of [["jsonQB", "json", f('"' + BS)], ["yamlSQB", "yaml", f("'" + BS)], ["tsTick", "ts", f(String.fromCharCode(96) + BS)], ["logDots", "log", f("a.")], ["logDash", "text", f("a-")]]) {
 			const src = "\`\`\`" + info + "\\n" + body + "\\n\`\`\`"; __rt.show(src); const t = performance.now(); __rt.show(src); r[k] = performance.now() - t; } return r; })()`);
 	check("time: 64 KB adversarial code blocks (lone backslashes, dotted runs) render in under 20 ms each", Object.values(adv).every((ms) => ms < 20), JSON.stringify(adv));
+	// ---- fix round 2: bidi escapes are one span per run, capped per message, and fast ------------------------------------------
+	const runs = await ev(`(() => { const R = __rt.RLO, LRI = String.fromCharCode(0x2066), BIDI = /[\\u202a-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]/;
+		const r1 = __rt.show("a" + R.repeat(200) + "b " + R + R + LRI + " c"); const one = [...r1.querySelectorAll("span.rt-bidi")].map((x) => x.textContent);
+		const K = 200 * 1024; const all = R.repeat(K), alt = ("a" + R).repeat(K / 2), altCode = "\`\`\`ts\\n" + ("a" + R).repeat(K / 2) + "\\n\`\`\`";
+		const res = { one, raw1: BIDI.test(r1.textContent) };
+		for (const [k, v] of Object.entries({ all, alt, altCode })) { res[k] = __rt.timeRender(v); const h = document.querySelector("#out .rich"); res[k + "Spans"] = h.querySelectorAll("span.rt-bidi").length; res[k + "Raw"] = BIDI.test(h.textContent); res[k + "Stray"] = __rt.stray(h).length; }
+		res.altText = document.querySelector("#out .rich").textContent.includes("a" + String.fromCharCode(0x27e8) + "U+202E" + String.fromCharCode(0x27e9) + "a"); return res; })()`);
+	check("bidi: one escape span per run of controls, with its count or its groups", runs.one.join("|") === "\u27e8U+202E \u00d7200\u27e9|\u27e8U+202E \u00d72 U+2066\u27e9" && !runs.raw1, JSON.stringify(runs.one));
+	check("bidi: 200 KB of U+202E and 200 KB alternating control/letter each build in under 50 ms, escape spans capped, no raw control",
+		runs.all < 50 && runs.alt < 50 && runs.altCode < 50 && runs.allSpans === 1 && runs.altSpans <= 2000 && runs.altCodeSpans <= 2000 && !runs.allRaw && !runs.altRaw && !runs.altCodeRaw
+		&& runs.allStray + runs.altStray + runs.altCodeStray === 0 && runs.altText, JSON.stringify(runs));
+
 	check("page: no exception, error log or dialog", problems.length === 0 && dialogs.length === 0, [...problems, ...dialogs].join(" | "));
 } finally {
 	ws.close(); chrome.kill(); server.close(); await wait(300); rmSync(udd, { recursive: true, force: true });

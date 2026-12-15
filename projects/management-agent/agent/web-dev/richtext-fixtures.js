@@ -147,7 +147,7 @@ export const LINK_REFUSE = [
 	"http://router.home.arpa/",
 	// Lead's ruling T12-a: any non-ASCII host, and any label starting "xn--", stays text.
 	"https://xn--exmple-4nf.org/", "https://ex\u0430mple.org/", "https://b\u00fccher.example/", "https://sub.xn--p1ai/", "https://XN--bcher-kva.example/",
-	"https://%D0%B0.example.org/", "https://ex\uff41mple.org/",
+	"https://%D0%B0.example.org/", "https://%EF%BD%87oogle.com/", "https://good%EF%BC%8Eexample/", "https://example%2eorg/", "https://ex\uff41mple.org/",
 	"http://intranet../", "http://localhost../", "http://printer.local../", "http://.intranet/", "http://a..b.org/", "http://example.org../", "https://exa\u200bmple.org/", "https://example.org/\u202egnp.exe", "https://example.org/a b",
 	"https://example.org/\u0000", "https://example.org\\@evil.example/", "https://example.org/\u2066x", "https://example.org/\ufeff",
 	"https://example.org/\t", "https://exa\u00admple.org/", "", "https://", "https://example.org:99999/", `https://example.org/${"a".repeat(3000)}`,

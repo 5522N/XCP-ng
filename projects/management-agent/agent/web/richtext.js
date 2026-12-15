@@ -56,7 +56,7 @@ const BAD_URL_CHARS = /[\p{Cc}\p{Cf}\p{Z}\\]/u;
 // google.com address). So (a) the renderer never puts one on screen raw: each is shown as a visible "<U+202E>"-style
 // escape in a span.rt-bidi; and (b) no URL is linked when its line, its [label] or the URL itself holds one.
 const BIDI = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
-const BIDI_ALL = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/g;
+const BIDI_RUNS = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]+/g;
 // Host names that only ever mean something on a local network.
 const LOCAL_NAME = /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa)$/;
 
@@ -107,7 +107,7 @@ function blockedV6(s) {
  *    percent-encoded spellings of a refused address are refused too;
  *  - the host is not the broker's origin, not a single label, not localhost or *.localhost, *.local, *.internal, *.lan,
  *    *.home.arpa (one trailing dot ignored; any other empty label refused), not a refused IPv4 or IPv6 literal;
- *  - lead's ruling T12-a: no non-ASCII character in the raw host and no label of the parsed host starting "xn--" (an
+ *  - lead's ruling T12-a: no non-ASCII character and no "%" in the raw host and no label of the parsed host starting "xn--" (an
  *    internationalised or look-alike name stays text, never a link).
  * The result is the canonical href (look-alike Unicode hosts as xn--, scheme and host lower-case); the renderer shows
  * exactly that string as the link's text, so what a reader sees is what opens.
@@ -115,7 +115,8 @@ function blockedV6(s) {
 export function linkTarget(url) {
 	if (typeof url !== "string" || url.length > MAX_URL || BAD_URL_CHARS.test(url)) return null;
 	const m = /^https?:\/\/([^/?#]*)/i.exec(url);
-	if (!m || !m[1] || m[1].includes("@") || /[^\x21-\x7e]/.test(m[1])) return null;
+	// "%" too (fix round 2, lead's ruling): a percent-encoded host may decode to non-ASCII (full-width letters fold to ASCII).
+	if (!m || !m[1] || m[1].includes("@") || m[1].includes("%") || /[^\x21-\x7e]/.test(m[1])) return null;
 	let u;
 	try { u = new URL(url); } catch { return null; }
 	if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || u.origin === BROKER_ORIGIN) return null;
@@ -392,19 +393,23 @@ function firstFrom(arr, min) {
 /** A link gate that refuses every position (a heading or table row whose line holds a bidi control). */
 const NO_LINKS = () => false;
 /**
- * The link gate of a multi-line text: (position) → may a link start there? False on every line that holds a bidi
- * control; null (no gate) when the text holds none. Line starts are found once; each look-up is a binary search.
+ * The link gate of a multi-line text: (from, to = from) -> may a link spanning positions from..to be made? False when ANY
+ * line from the one holding `from` to the one holding `to` holds a bidi control (fix round 2: a labelled link may cross
+ * lines, and its "]( … )" line counts as much as its "[" line). Null (no gate) when the text holds no control. Line starts
+ * and a running count of bad lines are built once; each look-up is two binary searches.
  */
 function lineGate(s) {
 	if (!BIDI.test(s)) return null;
-	const starts = [0], bad = [];
+	const starts = [0];
 	for (let k = s.indexOf("\n"); k !== -1; k = s.indexOf("\n", k + 1)) starts.push(k + 1);
-	for (let j = 0; j < starts.length; j++) bad.push(BIDI.test(s.slice(starts[j], j + 1 < starts.length ? starts[j + 1] : s.length)));
-	return (pos) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= pos) lo = mid; else hi = mid - 1; } return !bad[lo]; };
+	const badBefore = [0]; // badBefore[j] = number of bad lines among lines 0..j-1
+	for (let j = 0; j < starts.length; j++) badBefore.push(badBefore[j] + (BIDI.test(s.slice(starts[j], j + 1 < starts.length ? starts[j + 1] : s.length)) ? 1 : 0));
+	const lineOf = (pos) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= pos) lo = mid; else hi = mid - 1; } return lo; };
+	return (from, to = from) => { const a = lineOf(from), b = lineOf(Math.max(from, to)); return badBefore[b + 1] - badBefore[a] === 0; };
 }
 
 /** Inline nodes of one text (a paragraph, a heading, a cell). `depth` counts emphasis nesting. `gate` (or null = always)
- *  says whether a link may start at a position of `s` (bidi rule, review C1). */
+ *  says whether a link covering positions from..to of `s` may be made (bidi rule, review C1). */
 function parseInline(s, depth, gate = null) {
 	const out = [];
 	let buf = "";
@@ -453,7 +458,7 @@ function parseInline(s, depth, gate = null) {
 				const raw = s.slice(i, pc + 1);
 				const url = s.slice(b + 2, pc).trim();
 				const label = s.slice(i + 1, b);
-				const href = /\s/.test(url) || BIDI.test(label) || (gate && !gate(i)) ? null : linkTarget(url);
+				const href = /\s/.test(url) || BIDI.test(label) || (gate && !gate(i, pc)) ? null : linkTarget(url);
 				if (href) { flush(); out.push({ t: "link", href, label }); } else text(raw);
 				i = pc + 1; continue;
 			}
@@ -472,7 +477,7 @@ function parseInline(s, depth, gate = null) {
 				break;
 			}
 			const raw = s.slice(i, j);
-			const href = gate && !gate(i) ? null : linkTarget(raw);
+			const href = gate && !gate(i, j - 1) ? null : linkTarget(raw);
 			if (href) { flush(); out.push({ t: "link", href, label: null }); } else text(raw);
 			i = j; continue;
 		}
@@ -488,7 +493,7 @@ function parseInline(s, depth, gate = null) {
 				if (p !== -1) {
 					flush();
 					const off = i + d.length;
-					out.push({ t: c === "~" ? "del" : two ? "strong" : "em", c: parseInline(s.slice(off, p), depth + 1, gate && ((q) => gate(off + q))) });
+					out.push({ t: c === "~" ? "del" : two ? "strong" : "em", c: parseInline(s.slice(off, p), depth + 1, gate && ((q, r = q) => gate(off + q, off + r))) });
 					i = p + d.length; continue;
 				}
 			}
@@ -517,26 +522,56 @@ export const INERT_CTX = Object.freeze({ streaming: true });
 
 export function renderRich(src, ctx = {}) {
 	const frag = document.createDocumentFragment();
-	const st = { spans: 0 }; // highlight spans made so far in this message (SPAN_BUDGET)
-	for (const b of parseRich(src)) frag.append(renderBlock(b, ctx ?? {}, st));
+	const st = { spans: 0, bidi: 0 }; // spans made so far in this message (SPAN_BUDGET), bidi escape spans (BIDI_SPAN_CAP)
+	const outer = budget;
+	budget = st;
+	try { for (const b of parseRich(src)) frag.append(renderBlock(b, ctx ?? {}, st)); }
+	finally { budget = outer; }
 	return frag;
 }
 
 function el(tag, cls) { const e = document.createElement(tag); if (cls) e.className = cls; return e; }
-/** Text for the page: a plain text node, or (when it holds a bidi control) text nodes with every control replaced by a
- *  visible escape in a span.rt-bidi ("\u27e8U+202E\u27e9"), so no raw control ever reaches the screen (review C1). */
+/** At most this many bidi escape spans per message (each also counts against SPAN_BUDGET); past it an escape is plain text
+ *  inside the surrounding text node. Fix round 2: one span per control cost 131 ms for 200 KB of U+202E. */
+export const BIDI_SPAN_CAP = 2000;
+const LANGLE = String.fromCharCode(0x27e8), RANGLE = String.fromCharCode(0x27e9), TIMES = String.fromCharCode(0xd7);
+// The message being rendered (set by renderRich for its synchronous run): its span count and bidi escape count.
+let budget = null;
+
+/** The visible escape of a RUN of bidi controls: "<U+202E>" for one, "<U+202E x200>" for a run of one kind, and for a mixed
+ *  run its groups in order ("<U+202E x2 U+2066>"), at most 8 groups, then "... N in all". Never a raw control. */
+function bidiLabel(run) {
+	const groups = [];
+	for (let k = 0; k < run.length && groups.length <= 8; ) {
+		let e = k + 1;
+		while (e < run.length && run[e] === run[k]) e++;
+		groups.push(`U+${run.charCodeAt(k).toString(16).toUpperCase().padStart(4, "0")}${e - k > 1 ? ` ${TIMES}${e - k}` : ""}`);
+		k = e;
+	}
+	const more = groups.length > 8 ? ` \u2026 ${run.length} in all` : "";
+	return `${LANGLE}${groups.slice(0, 8).join(" ")}${more}${RANGLE}`;
+}
+
+/** Text for the page: a plain text node, or (when it holds bidi controls) text with each RUN of controls replaced by a
+ *  visible escape: a span.rt-bidi while the message's caps allow, else the same escape as plain text. No raw control
+ *  ever reaches the screen (review C1). */
 function txt(v) {
 	if (!BIDI.test(v)) return document.createTextNode(v);
 	const frag = document.createDocumentFragment();
-	let at = 0;
-	for (const m of v.matchAll(BIDI_ALL)) {
-		if (m.index > at) frag.append(document.createTextNode(v.slice(at, m.index)));
+	let at = 0, pending = "";
+	for (const m of v.matchAll(BIDI_RUNS)) {
+		pending += v.slice(at, m.index);
+		const label = bidiLabel(m[0]);
+		at = m.index + m[0].length;
+		if (budget && (budget.bidi >= BIDI_SPAN_CAP || budget.spans >= SPAN_BUDGET)) { pending += label; continue; }
+		if (pending) { frag.append(document.createTextNode(pending)); pending = ""; }
 		const esc = el("span", "rt-bidi");
-		esc.append(document.createTextNode(`\u27e8U+${m[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}\u27e9`));
+		esc.append(document.createTextNode(label));
 		frag.append(esc);
-		at = m.index + 1;
+		if (budget) { budget.bidi++; budget.spans++; }
 	}
-	if (at < v.length) frag.append(document.createTextNode(v.slice(at)));
+	pending += v.slice(at);
+	if (pending) frag.append(document.createTextNode(pending));
 	return frag;
 }
 
