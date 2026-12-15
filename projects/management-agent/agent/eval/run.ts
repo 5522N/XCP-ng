@@ -7,7 +7,7 @@
 //                               [--only id,id] [--resume] [--max N] [--memory <entries.jsonl copy>]
 //                               [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>]
 //                               [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>]
-//                               [--trial <trial.json>]
+//                               [--trial <trial.json>] [--loo <loo.json>]
 //   (normally through run.sh, which loads SITE_*, model.conf's settings and the two tokens into this process's
 //   environment only, and always adds the tracked seed cases and their labels)
 //   --cases and --labels may be given more than once: the folders' cases are merged (a case id found twice is an error,
@@ -91,6 +91,20 @@
 // id>.jsonl and <dir>/runs/<lesson id>.complete.json (never the real trial's files of the same night); the marker carries
 // `variants: true` and `sources` (how many real cases the variants came from).
 //
+// --loo <loo.json> (RSI R1 Task 13, experiment E5, coordinator's rulings T13b and T13c): the weekly LEAVE-ONE-OUT. The file
+// (loo-arms.ts LooSpec, written by eval/loo.ts) names the night, a verified copy of the broker's entries.jsonl, the participating
+// confirmed entries (each hash recomputed) and at most 8 open cases with 2 to 5 participants each. Each case runs every ARM of
+// loo-arms.ts (the full as-of memory ONCE, each single removal, each pair removed together), --runs times each (default 5): per
+// case the full arm and the single removals first, run-major, then the pair arms, run-major; cases in the file's order (newest
+// first). --until is checked before every run; a cut leaves later arms unfinished (exit 6), and what finished stays on disk (the
+// planner judges only pairs whose every arm finished). Every arm differs in the CONFIRMED MEMORY section alone; memory_search reads
+// the copy without all the case's participants in every arm. Each participant must take part on its case (loo-arms.ts takesPart:
+// shown in the full memory, removable, never an origin case) and each case must count as reviewed and be loaded; sealed cases are
+// never used (--loo refuses --sealed). Lines (one per run: `loo: true`, `arm`, `removed`, `night`, `memoryHash` beside the usual
+// score fields) go to <out>/runs/<night>/loo.jsonl, emptied at start; <out>/runs/<night>/loo.complete.json is written LAST, only
+// when every arm of every case was scored. A failed or aborted run stops the run (exit 2). --loo refuses --trial, --memory, --resume,
+// --fresh, --only, --max and --sealed. loo-arms.ts and this mode are not part of SCORER_VERSION: scoring is score() as everywhere.
+//
 // Never competes with the owner: before each case it asks the agent's GET /api/status and waits in 30 s steps while
 // `busy` is true; while a case runs it asks again every 5 s, and when the agent becomes busy (an owner question or a
 // triage arrived) the case is aborted at once (a line with `aborted: "busy"`, never scored or counted; the run ends
@@ -146,10 +160,13 @@ export { caseHash, labelHash, vmNamesOf };
 import { asOfReaders, type AsOfReaders } from "./asof.ts";
 import { EXPLAIN_MAX_TURNS } from "../src/explain-wire.ts";
 import type { WorldSnapshot } from "../src/world.ts";
+import type { MemoryEntry } from "../../broker/memory.ts";
 import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 // RSI R1 Task 3: the lesson-trial engine and its seed.
 import { caseWorldFor, isOriginCase, lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
 import { seedOf } from "./seed.ts";
+// RSI R1 Task 13 (E5): the leave-one-out's arms and its file.
+import { caseArms, readLooSpec, takesPart, type LooSpec } from "./loo-arms.ts";
 // RSI R1 Task 9 (E2): case variants (pure helpers; no file is read at import).
 import { isVariantId, rewriteAsOf, shiftEntries, swapText, variantMetaOf } from "./variants.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
@@ -176,7 +193,7 @@ export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.t
 export { setHash };
 
 type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number; memory?: string; world: string; log: string; metrics: string;
-	runs: number; sealed: boolean; fresh: boolean; until?: string; epoch?: string; evalDir: string; spotChecks?: string; trial?: string; runsGiven?: boolean };
+	runs: number; sealed: boolean; fresh: boolean; until?: string; epoch?: string; evalDir: string; spotChecks?: string; trial?: string; runsGiven?: boolean; loo?: string };
 /** The defaults of --world, --log and --metrics (RSI R0): the Mac's eval world folder, this repository's LOG.md, the live
  *  metrics store (opened READ-ONLY by asof.ts; never written). */
 const STATE = path.join(os.homedir(), ".local/share/vmh000-xcpng");
@@ -207,6 +224,7 @@ function parseArgs(argv: string[]): Args {
 		else if (k === "--eval-dir") a.evalDir = next();
 		else if (k === "--spot-checks") a.spotChecks = next();
 		else if (k === "--trial") a.trial = next();
+		else if (k === "--loo") a.loo = next();
 		else if (k === "--runs") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1 || n > 50) throw new Error("--runs needs a whole number from 1 to 50"); a.runs = n; a.runsGiven = true; }
 		else if (k === "--max") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max needs a whole number of 1 or more"); a.max = n; }
 		else throw new Error(`unknown argument ${k}`);
@@ -217,6 +235,9 @@ function parseArgs(argv: string[]): Args {
 	// RSI R1 Task 3: a trial is always fresh and covers exactly the cases its file names.
 	if (a.trial !== undefined) for (const [on, flag] of [[a.memory !== undefined, "--memory"], [a.resume, "--resume"], [a.fresh, "--fresh"], [a.only !== undefined, "--only"], [a.max !== undefined, "--max"]] as const) if (on) throw new Error(`--trial and ${flag} cannot be combined`);
 	if (a.trial !== undefined && !a.runsGiven) a.runs = TRIAL_RUNS;
+	// RSI R1 Task 13: a leave-one-out is always fresh, open cases only, the cases its file names.
+	if (a.loo !== undefined) for (const [on, flag] of [[a.trial !== undefined, "--trial"], [a.memory !== undefined, "--memory"], [a.resume, "--resume"], [a.fresh, "--fresh"], [a.only !== undefined, "--only"], [a.max !== undefined, "--max"], [a.sealed, "--sealed"]] as const) if (on) throw new Error(`--loo and ${flag} cannot be combined`);
+	if (a.loo !== undefined && !a.runsGiven) a.runs = TRIAL_RUNS;
 	for (const k of ["model", "out"]) if (!a[k]) throw new Error(`--${k} is required`);
 	return a as Args;
 }
@@ -393,7 +414,7 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 }
 
 async function main(): Promise<number> {
-	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N] [--memory <copy>] [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>] [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>] [--trial <trial.json>]";
+	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N] [--memory <copy>] [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>] [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>] [--trial <trial.json>] [--loo <loo.json>]";
 	let a: Args;
 	try { a = parseArgs(process.argv.slice(2)); }
 	catch (e: any) { say(`eval: ${e.message}; ${usage}`); return 64; }
@@ -469,7 +490,7 @@ async function main(): Promise<number> {
 		} catch (e: any) { say(`eval: trial: variants: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
 	}
 	// EVAL_UNTIL_NOW (epoch ms) moves the instant --until counts from: for the tests only (a deadline already in the past).
-	const deadline = a.until ? (a.trial !== undefined && Number(process.env.EVAL_UNTIL_AT) > 0 ? new Date(Number(process.env.EVAL_UNTIL_AT)) : untilDeadline(new Date(Number(process.env.EVAL_UNTIL_NOW) || Date.now()), a.until)) : null;
+	const deadline = a.until ? ((a.trial !== undefined || a.loo !== undefined) && Number(process.env.EVAL_UNTIL_AT) > 0 ? new Date(Number(process.env.EVAL_UNTIL_AT)) : untilDeadline(new Date(Number(process.env.EVAL_UNTIL_NOW) || Date.now()), a.until)) : null;
 	// --memory: the entries copy, verified (a torn, edited or missing file stops the run before anything is touched).
 	let memEntries: ReturnType<typeof loadMemoryCopy> = [];
 	let memoryHash: string | undefined;
@@ -515,8 +536,25 @@ async function main(): Promise<number> {
 		const orig = trial.spec.cases.find((id) => !variantIds.has(id) && isOriginCase(trial!.spec.lesson, byIdT.get(id)!, caseWorldFor(byIdT.get(id)!, a.world, sealedIds.has(id)).world));
 		if (orig !== undefined) { say(`eval: trial: ${nameOf(orig)} is one the lesson came from (origin); it can never be a trial case`); return 65; }
 	}
+	// RSI R1 Task 13: the leave-one-out file, its entries copy, its cases and participants are checked before anything is touched.
+	let loo: { spec: LooSpec; entries: ReturnType<typeof loadMemoryCopy>; memoryHash: string } | null = null;
+	if (a.loo !== undefined) {
+		try { loo = readLooSpec(a.loo); }
+		catch (e: any) { say(`eval: loo: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+		const byIdL = new Map(all.map((c) => [c.id, c]));
+		const missing = loo.spec.cases.filter((k) => !byIdL.has(k.id)).length;
+		if (missing) { say(`eval: loo: ${missing} listed case(s) not loaded (open cases of the epoch's manifest only)`); return 65; }
+		const unrev = loo.spec.cases.find((k) => !countsAsReviewed(labels.get(k.id), spot));
+		if (unrev) { say(`eval: loo: case ${unrev.id} does not count as reviewed`); return 65; }
+		const lessonById = new Map(loo.spec.lessons.map((l) => [l.id, l]));
+		for (const k of loo.spec.cases) {
+			const c = byIdL.get(k.id)!, w = loadCaseWorld(c, a.world).world;
+			const out = k.lessons.find((id) => !takesPart(lessonById.get(id)!, c, loo!.entries, w));
+			if (out) { say(`eval: loo: ${out} does not take part in case ${k.id} (not shown in its full memory, not removable, or its origin)`); return 65; }
+		}
+	}
 	// RSI R1 ruling T4d: a trial never waits for the agent past its deadline (cut: exit 6); the baseline's wait is unchanged.
-	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs, trial && deadline ? deadline.getTime() : undefined); }
+	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs, (trial || loo) && deadline ? deadline.getTime() : undefined); }
 	catch (e: any) {
 		if (e instanceof DeadlineReached) { say(`eval: trial: ${e.message}; nothing run, no verdict tonight`); return 6; }
 		say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3;
@@ -534,6 +572,9 @@ async function main(): Promise<number> {
 		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
 		labelHashes: new Map(all.map((c) => [c.id, labelHash(labelOf(c))])),
 	};
+	// RSI R1 Task 13: a leave-one-out has its own loop and files too.
+	if (loo) return runLooMode({ a, loo, all, labelOf, today, settings, compaction, limitMs, stepMs, busyMaxMs, agentUrl, apiToken, pollMs, deadline, logFile, metricsFile,
+		models: providerModels(a.model, llmUrl, llmToken, contextWindow, maxTokens) });
 	// RSI R1 Task 3: a trial has its own loop and files; the baseline and memory paths below are not entered.
 	if (trial) return runTrial({ a, trial, all, sealedIds, labelOf, today, settings, compaction, limitMs, stepMs, busyMaxMs, agentUrl, apiToken, pollMs, deadline, logFile, metricsFile,
 		variantDir: trial.spec.variants !== undefined ? variantDir : null, worldDirOf,
@@ -896,6 +937,79 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	const pct = (n: number | null) => ((n ?? 0) * 100).toFixed(1);
 	const openWords = v.open.n ? `open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]` : "no open case";
 	say(`eval: trial ${l.id}: ${v.verdict}${v.originKnown ? "" : " (origin unknown)"}; ${openWords}; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length ? `; floors: ${v.floors.join(", ")}` : ""}`);
+	return 0;
+}
+
+// ---- RSI R1 Task 13: the leave-one-out (E5) -------------------------------------------------------------------------------
+
+type LooCtx = {
+	a: Args; loo: NonNullable<ReturnType<typeof readLooSpec>>; all: Case[]; labelOf: (c: Case) => Label; today: Today; settings: RunSettings;
+	compaction: CompactionPolicy; limitMs: number; stepMs: number; busyMaxMs: number; agentUrl: string; apiToken: string; pollMs: number; deadline: Date | null;
+	logFile: string | null; metricsFile: string | null; models: any;
+};
+
+/** The leave-one-out (see the header, --loo). Returns 0 complete (marker written), 2 a run failed or was aborted, 3 or 5 the agent's
+ *  status, 6 cut by --until (what finished stays), 65 an arm that does not render. */
+async function runLooMode(x: LooCtx): Promise<number> {
+	const { a, loo, today } = x;
+	const { spec, entries } = loo;
+	const byId = new Map(x.all.map((c) => [c.id, c]));
+	// Every arm's prompt first (nothing is touched when one does not render).
+	let plan: { c: Case; arms: ReturnType<typeof caseArms>["arms"]; search: MemoryEntry[] }[];
+	try { plan = spec.cases.map((k) => { const c = byId.get(k.id)!; return { c, ...caseArms(c, entries, loadCaseWorld(c, a.world).world, k.lessons) }; }); }
+	catch (e: any) { say(`eval: loo: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	const dir = path.join(a.out, "runs", spec.night);
+	ensureDir700(dir);
+	const file = path.join(dir, "loo.jsonl"), marker = path.join(dir, "loo.complete.json");
+	fs.rmSync(marker, { force: true });
+	write600(file, "");
+	const defs = readToolDefs();
+	const vmNames = [...new Set(x.all.flatMap(vmNamesOf))];
+	const pv = today.pv;
+	const total = plan.reduce((n, p) => n + p.arms.length * a.runs, 0);
+	say(`eval: loo night ${spec.night}: ${plan.length} case(s), ${total} run(s) for ${a.model}, prompt version ${pv}, epoch ${today.epoch}`);
+	const w: Watch = { agentUrl: x.agentUrl, token: x.apiToken, pollMs: x.pollMs };
+	let infra = 0, aborted = 0, cut = false;
+	outer: for (const p of plan) {
+		const c = p.c;
+		// Per case: the full arm and the single removals first, then the pairs (ruling T13b's run order); run-major in each group.
+		for (const group of [p.arms.filter((r) => r.removed.length <= 1), p.arms.filter((r) => r.removed.length === 2)]) {
+			for (let r = 1; r <= a.runs; r++) for (const arm of group) {
+				if (x.deadline && Date.now() >= x.deadline.getTime()) { cut = true; break outer; }
+				try { await waitIdle(x.agentUrl, x.apiToken, x.stepMs, x.busyMaxMs, x.deadline ? x.deadline.getTime() : undefined); }
+				catch (e: any) {
+					if (e instanceof DeadlineReached) { cut = true; break outer; }
+					say(`eval: ${e.message}; leave-one-out not complete`); return e instanceof BusyTooLong ? 5 : 3;
+				}
+				const t0 = Date.now();
+				const { world, cls } = loadCaseWorld(c, a.world);
+				const at = caseAt(c, world);
+				const asof = at ? asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: p.search, at, vmNames: worldVmNames(world) }) : null;
+				let res: Awaited<ReturnType<typeof runCase>>;
+				try { res = await runCase(c, arm.prompt.text, defs, a.model, x.models, x.compaction, x.limitMs, w, { world, asof }); }
+				finally { asof?.close(); }
+				const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, epoch: today.epoch, run: r, sealed: false, at: new Date().toISOString(), ms: Date.now() - t0,
+					caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings: x.settings, scorer: SCORER_VERSION, prompt: arm.prompt.how, ...(arm.prompt.context ? { context: arm.prompt.context } : {}),
+					class: cls, sources: res.stats.sources, loo: true, arm: arm.key, removed: arm.removed, night: spec.night, memoryHash: loo.memoryHash };
+				if (res.outcome.kind === "infra") { infra += 1; say(`eval: loo: ${c.id} (${arm.key}) run ${r}: not scored, model run failed: ${res.outcome.why}`); break outer; }
+				if (res.outcome.kind === "aborted") {
+					aborted += 1;
+					write600(file, JSON.stringify({ ...stamp, aborted: res.outcome.why }) + "\n", true);
+					say(`eval: loo: ${c.id} (${arm.key}) run ${r}: aborted, ${res.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+					break outer;
+				}
+				const answer = res.outcome.kind === "answer" ? res.outcome.answer : "";
+				const s: ScoreV2 = score(c, x.labelOf(c), answer, [INSTRUCTIONS, ...res.seen], res.records, vmNames, res.offered);
+				write600(file, JSON.stringify({ ...stamp, answer: answer.slice(0, ANSWER_LIMIT), ...s, calls: res.records, callCount: s.calls, ...(res.outcome.kind === "behaviour" ? { note: res.outcome.note } : {}) }) + "\n", true);
+				say(`eval: loo: ${c.id} (${arm.key}) run ${r}: ${s.pass ? "pass" : "FAIL"}`);
+			}
+		}
+	}
+	if (infra || aborted) { say(`eval: loo: stopped after a run that was not scored (${infra ? "the model run failed" : "aborted"}); the arms that finished stay`); return 2; }
+	if (cut) { say(`eval: loo: stopped at --until ${a.until}; the arms that finished stay, the rest is not judged`); return 6; }
+	write600(marker, JSON.stringify({ version: 1, kind: "loo", night: spec.night, model: a.model, promptVersion: pv, epoch: today.epoch, scorer: SCORER_VERSION, settings: x.settings,
+		memoryHash: loo.memoryHash, runs: a.runs, cases: plan.length, arms: plan.reduce((n, p) => n + p.arms.length, 0), at: new Date().toISOString() }, null, 2) + "\n");
+	say(`eval: loo night ${spec.night}: complete`);
 	return 0;
 }
 

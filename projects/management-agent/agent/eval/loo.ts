@@ -1,10 +1,10 @@
 // loo.ts: experiment E5, the weekly leave-one-out over all confirmed lessons (RSI R1 Task 13; design
 // docs/superpowers/specs/2026-12-15-rsi-r1-lesson-trials-design.md section 10 E5; plan Global Constraints, the E5 line: "Saturday
-// nights only, replacing the trial step; report only").
+// nights only, replacing the trial step; report only"; coordinator's rulings T13b and T13c).
 //
-// The question: do two confirmed lessons interact? A lesson's TRIAL (trials.ts, the weeknights) measures it on its own cases; when
-// two lessons sit in the same CONFIRMED MEMORY section they may cover the same ground (redundant: each looks useless once the other
-// is there) or pull against each other. On Saturday nights (experiment e5 on) the nightly runs this instead of the trial step.
+// The question: do two confirmed lessons interact? When two lessons sit in the same CONFIRMED MEMORY section they may cover the
+// same ground (redundant: removing either alone costs nothing, removing both costs a lot) or pull against each other. On Saturday
+// nights (experiment e5 on) the nightly runs this instead of the trial step.
 //
 //   node agent/eval/loo.ts --eval-dir <dir> --night <YYYY-MM-DD> --model <id> --until 07:20 --entries <copy> --drafts <copy>
 //        [--pv <prompt version>] [--world <dir>] [--seed-dir <dir>]
@@ -13,51 +13,44 @@
 //   1. The case set as the trials see it (the tracked seed cases and <eval>/cases/open, restricted to the epoch manifest), OPEN cases
 //      only: E5 is report only, and sealed cases are not used at all (so none is ever listed or named, not even in an aggregate).
 //   2. The participants (looCases): only CURRENT confirmed entries (lessonsFrom kind "entry", ids m<n>; no draft, no suspended
-//      entry). A case is selected when at least TWO of them are in its "full as-of memory", the CONFIRMED MEMORY section the R0
-//      memory replay serves it (replay.ts memoryLinesOfCase), AND removing each of them changes the prompt. Concretely, entry L takes
-//      part on case c when trials.ts trialPrompts(L, c) "with" equals that full prompt (so L was current at the case's time and is
-//      shown, not a later lesson added by the trial rule "whatever its date") and "without" differs from it (L ranks among the
-//      shown lines). The trials' own rules still hold: the case counts as reviewed (R0's rule) and is never one L came from
-//      (trials.ts isOriginCase; run.ts checks both again). At most LOO_CASE_MAX cases, the newest (trials.ts TRIAL_CASE_MAX: the
-//      runner refuses more per trial file).
-//   3. "Removing a lesson" is the trial engine's "without" arm for an entry: the as-of memory minus that entry's chain. Each
-//      participant L is run as ONE ordinary trial (run.ts --trial, through run.sh, 5 runs per arm) on the selected cases it takes
-//      part in: arm "with" is the full as-of memory, arm "without" the same with L removed. The full arm is run again for each
-//      lesson (the runner pairs its arms per case); that costs 5 runs per extra lesson per case and needs no new runner mode.
-//      Results go to <eval>/loo/runs/<night>/ (the runner's own lines and marker, its stderr as <id>.err; spec files in specs/),
-//      never to <eval>/trials/: the broker reads trials/latest.json and acts on it, and E5 must never act.
-//   4. Per lesson, its effect IN COMPANY: the paired per-case difference in pass rate, full minus removed (stats.ts pairedDiff,
-//      seeded by seedOf("<id>|loo|<night>")). Its SOLO effect is its trial effect: the newest history line in
-//      <eval>/trials/history.jsonl for the same lesson hash under the SAME model, prompt version, scorer version and epoch (other
-//      combinations count for nothing), whose open mean and interval are read from that night's completion marker (history lines
-//      carry the verdict word only): trials/runs/<night>/<item id>.complete.json, the item found through that night's plan.json.
-//   5. interactions(): for each pair of participants that share at least LOO_PAIR_MIN cases, the JOINT effect in company is the sum
-//      of their two removal effects per shared case (each measured while the other is present), with a seeded bootstrap interval
-//      (the noise band); the SUM of their solo effects carries the band of the two solo intervals added. The pair is "interacting"
-//      when the two bands do not overlap (the joint effect differs from the sum beyond the noise). A pair with a lesson that has no
-//      solo effect on record is listed but not judged (interacting null). Reading of the spec (a Claude Code choice, said in the
-//      task report): leave-one-out has no "both removed" arm, so the pair's joint removal is not measured directly; what is
-//      compared is how much the two lessons are worth in each other's company against what they are worth alone.
-//   6. The result <eval>/loo/<night>.json (folder 700, file 600, atomic, written LAST, after every run: the done file, as
+//      entry). Entry L takes part on case c when it is SHOWN in c's full as-of memory and removing it changes the prompt, and c is
+//      not one L came from (loo-arms.ts takesPart). A case is selected when at least two entries take part; at most LOO_CASE_MAX
+//      cases, the newest (replay.ts caseAt). The case must count as reviewed (R0's rule, through trials.ts trialCases).
+//   3. ONE runner (run.ts --loo, through run.sh; ruling T13c) runs every ARM of every selected case (loo-arms.ts): the full as-of
+//      memory ONCE per case, each single removal, and each pair removed together (ruling T13b), 5 runs each; newest cases first, and
+//      per case the single removals before the pair arms. Output goes to <eval>/loo/runs/<night>/ (loo.jsonl, loo.complete.json; the
+//      runner's stderr in loo.err; the spec in specs/loo.json), never to <eval>/trials/: the broker reads trials/latest.json and acts
+//      on it, and E5 must never act.
+//   4. Per case and arm, the pass rate over the arm's whole block (exactly 5 scored runs; anything less is unfinished). Per lesson,
+//      its removal effect in company: full minus removed, paired per case, seeded interval (stats.ts pairedDiff,
+//      seedOf("<id>|loo|<night>")). Per pair (a, b) that takes part together on at least one case, over its shared cases:
+//         x = [full - (full-a-b)] - ([full - (full-a)] + [full - (full-b)])      (= (full-a) + (full-b) - full - (full-a-b))
+//      the joint effect of removing both minus the sum of the single effects, with the seeded paired bootstrap interval of stats.ts
+//      as the trials use it (pairedDiff of x against 0, seedOf("loo|<night>") mixed with the pair's ids). INTERACTING when the
+//      interval lies wholly above or wholly below 0. NOT JUDGED (interacting null, `why`) when any arm of any shared case is
+//      unfinished (the 07:20 deadline, a failed run: never a partial verdict), or when fewer than LOO_PAIR_MIN cases are shared.
+//   5. The result <eval>/loo/<night>.json (folder 700, file 600, atomic, written LAST, after the runner: the done file, as
 //      eval/lab/'s done.json): status (ok | partial | none | off | cut | stopped | failed), the night's combination, the count of
-//      cases, per lesson its case count, exit, in-company and solo figures, the pairs and the interacting ids ("m3+m7"). It names no
-//      case and holds no case, alert, lesson or model text. The nightly's LOG line takes the clause from it (nightly.ts looClause);
-//      the digest does not (controller's ruling T13a: the container cannot read the Mac's eval folder).
+//      cases, per lesson its case count and in-company figures, the pairs and the interacting ids ("m3+m7"). It names no case and
+//      holds no case, alert, lesson or model text. The nightly's LOG line takes the clause from it (nightly.ts looClause); the
+//      digest does not (controller's ruling T13a: the container cannot read the Mac's eval folder).
 //
 // Report only: nothing here files a draft, suspends, retracts, writes the memory, calls the broker or writes the trials' files. The
 // only network traffic is the runner's own (the model, through the LLM proxy, and the agent's busy flag).
 //
 // stdout: ONE JSON line of counts. stderr: lines that start with "loo:" (fixed words, counts, entry ids; never a case id, model
-// text or the runner's own lines, which go to <id>.err in the eval folder). The last line is "loo: done: ..." on a normal end.
+// text or the runner's own lines, which go to loo.err in the eval folder). The last line is "loo: done: ..." on a normal end.
 // Exit: 0 (ok, partial, none, off), 6 (cut at --until), 64 (bad arguments), 1 (failed: the detail in <eval>/loo/last-error.txt),
-// 143 (TERM, HUP or INT: passed on to the runner in hand, the result says stopped).
+// 143 (TERM, HUP or INT: passed on to the runner, the result says stopped).
 //
 // The runner: `zsh run.sh` (the nightly's tokens and SITE_* come with the environment; run.sh loads them again as for any trial).
-// EVAL_LOO_RUN_CMD replaces it ONLY when EVAL_DRYRUN=1 (the tests: run.ts itself against fake servers).
+// EVAL_LOO_RUN_CMD replaces it, and EVAL_UNTIL_NOW moves the clock the deadline counts from, ONLY when EVAL_DRYRUN=1 (the tests:
+// run.ts itself against fake servers).
 //
-// Imports at load: node built-ins and light eval modules (no SITE_* values needed); the trial engine, run.ts and replay.ts load the
-// agent's prompt stack, which needs SITE_*, so they are loaded by loadEngine() (main, and the tests). This file imports neither
-// nightly.ts nor lab.ts directly (RSI R1 Task 12's lesson: a child the nightly runs must not form an import cycle with nightly.ts).
+// Imports at load: node built-ins and light eval modules (no SITE_* values needed); the trial engine, loo-arms.ts, run.ts and
+// replay.ts load the agent's prompt stack, which needs SITE_*, so they are loaded by loadEngine() (main, and the tests). This file
+// imports neither nightly.ts nor lab.ts directly (RSI R1 Task 12's lesson: a child the nightly runs must not form an import cycle
+// with nightly.ts).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -70,68 +63,62 @@ import { loadMemoryCopy } from "./memory-asof.ts";
 import { readExperiments } from "./experiments.ts";
 import { pairedDiff } from "./stats.ts";
 import { seedOf } from "./seed.ts";
-import { isNight, readDraftsCopy, readHistory, SEED_DIR, type Combo } from "./trials-night.ts";
+import { isNight, readDraftsCopy, SEED_DIR, type Combo } from "./trials-night.ts";
 import type { Lesson, TrialReview } from "./trials.ts";
 import type { WorldSnapshot } from "../src/world.ts";
 
 // ---- constants -------------------------------------------------------------------------------------------------------------
 
-/** At most this many cases a night (the newest): the runner refuses a trial file of more (trials.ts TRIAL_CASE_MAX). */
+/** At most this many cases a night (the newest); the same number as loo-arms.ts LOO_CASE_MAX, which the runner enforces. */
 export const LOO_CASE_MAX = 8;
-/** A pair is judged only over at least this many shared cases (a verdict needs at least 2 cases too). */
+/** A pair is judged only over at least this many shared cases (a verdict needs at least 2 cases, as the trials). */
 export const LOO_PAIR_MIN = 2;
 /** Runs per arm per case (one R0 block, as the trials). */
 export const LOO_RUNS = 5;
-/** No runner is STARTED within this long of the deadline: run.ts turns --until into a deadline when it starts, and one computed
- *  after 07:20 would be TOMORROW's 07:20 (epoch.ts untilDeadline rolls over). The nightly's trial_window keeps the same margin. */
+/** The runner is not STARTED within this long of the deadline: run.ts turns --until into a deadline when it starts, and one
+ *  computed after 07:20 would be TOMORROW's 07:20 (epoch.ts untilDeadline rolls over). The nightly's trial_window keeps the same. */
 export const LOO_START_MARGIN_MS = 5 * 60_000;
 
 /** One stderr line, control characters replaced. */
 const say = (m: string) => process.stderr.write(oneLineText(m) + "\n");
 const ENTRY_RE = /^m[1-9]\d{0,8}$/;
 const idNum = (id: string) => Number(id.slice(1));
+const byNum = (a: string, b: string) => idNum(a) - idNum(b);
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
 
 export const looDir = (evalDir: string) => path.join(evalDir, "loo");
 export const looResultFile = (evalDir: string, night: string) => path.join(looDir(evalDir), `${night}.json`);
-/** The runner writes <out>/runs/<night>/ (run.ts --trial with --out <eval>/loo). */
+/** The runner writes <out>/runs/<night>/ (run.ts --loo with --out <eval>/loo). */
 export const looRunsDir = (evalDir: string, night: string) => path.join(looDir(evalDir), "runs", night);
+/** An arm's key, as loo-arms.ts armKey: "full", "-m3", "-m3-m7" (ids in number order). Kept here so the pure analysis needs no engine. */
+export const armKey = (removed: readonly string[]): string => (removed.length ? [...removed].sort(byNum).map((id) => `-${id}`).join("") : "full");
 
-// ---- the trial engine, loaded on demand -------------------------------------------------------------------------------------
+// ---- the trial engine and the arms, loaded on demand ------------------------------------------------------------------------
 
 type Engine = {
-	lessonsFrom: typeof import("./trials.ts").lessonsFrom; trialCases: typeof import("./trials.ts").trialCases; trialPrompts: typeof import("./trials.ts").trialPrompts;
-	isOriginCase: typeof import("./trials.ts").isOriginCase; memoryLinesOfCase: typeof import("./replay.ts").memoryLinesOfCase; promptFor: typeof import("./replay.ts").promptFor;
+	lessonsFrom: typeof import("./trials.ts").lessonsFrom; trialCases: typeof import("./trials.ts").trialCases;
+	takesPart: typeof import("./loo-arms.ts").takesPart; armPrompt: typeof import("./loo-arms.ts").armPrompt;
+	memoryLinesOfCase: typeof import("./replay.ts").memoryLinesOfCase; promptFor: typeof import("./replay.ts").promptFor;
 	caseAt: typeof import("./replay.ts").caseAt; promptVersion: typeof import("./replay.ts").promptVersion; loadCaseWorld: typeof import("./world-replay.ts").loadCaseWorld; SCORER_VERSION: string;
 };
 let engine: Engine | null = null;
-/** Load the trial engine (it needs the SITE_* environment). Idempotent. */
+/** Load the trial engine and the arms (they need the SITE_* environment). Idempotent. */
 export async function loadEngine(): Promise<Engine> {
 	if (engine) return engine;
-	const T = await import("./trials.ts"), R = await import("./replay.ts"), W = await import("./world-replay.ts"), { SCORER_VERSION } = await import("./run.ts");
-	engine = { lessonsFrom: T.lessonsFrom, trialCases: T.trialCases, trialPrompts: T.trialPrompts, isOriginCase: T.isOriginCase, memoryLinesOfCase: R.memoryLinesOfCase,
+	const T = await import("./trials.ts"), A = await import("./loo-arms.ts"), R = await import("./replay.ts"), W = await import("./world-replay.ts"), { SCORER_VERSION } = await import("./run.ts");
+	engine = { lessonsFrom: T.lessonsFrom, trialCases: T.trialCases, takesPart: A.takesPart, armPrompt: A.armPrompt, memoryLinesOfCase: R.memoryLinesOfCase,
 		promptFor: R.promptFor, caseAt: R.caseAt, promptVersion: R.promptVersion, loadCaseWorld: W.loadCaseWorld, SCORER_VERSION };
 	return engine;
 }
 const eng = (): Engine => { if (!engine) throw new Error("the trial engine is not loaded (call loadEngine first)"); return engine; };
 
-// ---- selection and prompts (pure once the engine is loaded) ----------------------------------------------------------------
+// ---- selection (pure once the engine is loaded) ------------------------------------------------------------------------------
 
-/**
- * The two prompts of a removal: `full` (the case's full as-of memory, exactly the R0 memory replay's prompt) and `removed` (the
- * same with `l` taken out: the trial engine's "without" arm). null when `l` does not take part on `c`: it is not shown in the full
- * memory (not current at the case's time, not matching, or outranked), removing it changes nothing, the case is one it came from,
- * or the engine refuses to render it.
- */
+/** The full and the single-removal prompt of `l` on `c` (loo-arms.ts), or null when `l` does not take part on `c` (takesPart). */
 export function removalPrompts(l: Lesson, c: Case, entries: readonly MemoryEntry[], world: WorldSnapshot | null): { full: string; removed: string } | null {
 	const E = eng();
-	try {
-		const full = E.promptFor(c, E.memoryLinesOfCase(c, entries, world)).text;
-		const tp = E.trialPrompts(l, c, entries, world);
-		if (!tp.changed || tp.with !== full || tp.without === full) return null;
-		if (E.isOriginCase(l, c, world)) return null;
-		return { full, removed: tp.without };
-	} catch { return null; }
+	if (!E.takesPart(l, c, entries, world)) return null;
+	return { full: E.armPrompt(c, entries, world, []).text, removed: E.armPrompt(c, entries, world, [l.id]).text };
 }
 
 export type LooCase = { id: string; lessons: string[] };
@@ -148,7 +135,7 @@ export function looCases(lessons: readonly Lesson[], cases: readonly Case[], ent
 		// trialCases gives the reviewed, matching, non-origin cases (no cap here: the night's cap is applied to the selection).
 		for (const t of E.trialCases(l, cases, new Set(), review, Number.MAX_SAFE_INTEGER, worldOf)) {
 			const c = byId.get(t.id);
-			if (!c || !removalPrompts(l, c, entries, worldOf(c))) continue;
+			if (!c || !E.takesPart(l, c, entries, worldOf(c))) continue;
 			parts.set(c.id, [...(parts.get(c.id) ?? []), l.id]);
 		}
 	}
@@ -159,63 +146,63 @@ export function looCases(lessons: readonly Lesson[], cases: readonly Case[], ent
 	return { cases: picked, lessons: current.filter((l) => used.has(l.id)) };
 }
 
-// ---- results -------------------------------------------------------------------------------------------------------------------
+// ---- results (pure) ------------------------------------------------------------------------------------------------------------
 
-/** Per lesson, per case: the pass rate with the full memory and with the lesson removed. */
-export type LooRates = Record<string, Record<string, { full: number; removed: number }>>;
-export type Solo = { mean: number; lo: number; hi: number; n: number; night: string };
-export type LooResults = { rates: LooRates; solo: Record<string, Solo | null> };
+/** Per case, per arm key: the pass rate over the arm's whole block (an arm with fewer scored runs is absent: unfinished). */
+export type LooCells = Record<string, Record<string, number>>;
 export type Band = { mean: number; lo: number; hi: number };
-export type Pair = { a: string; b: string; n: number; joint: Band; sum: Band | null; interacting: boolean | null };
+export type Pair = { a: string; b: string; n: number; interaction: Band | null; interacting: boolean | null; why?: "unfinished" | "too few cases" };
 
 /**
- * The runner's lines of ONE lesson's removal as per-case rates (arm "with" = full, "without" = removed). Only lines of this trial,
- * hash and night, scored (never an aborted one), and only cases with the whole block (`runs` lines) in both arms.
+ * The runner's lines as cells: only lines of the leave-one-out (`loo: true`) of this night and combination, scored (never an aborted
+ * one), and only arms with exactly `runs` scored lines (a cut arm is left out).
  */
-export function ratesFromLines(lines: readonly any[], want: { trial: string; hash: string; night: string }, runs = LOO_RUNS): Record<string, { full: number; removed: number }> {
-	const by = new Map<string, { with: boolean[]; without: boolean[] }>();
+export function cellsFromLines(lines: readonly any[], want: { night: string } & Combo, runs = LOO_RUNS): LooCells {
+	const by = new Map<string, Map<string, boolean[]>>();
 	for (const l of lines) {
-		if (!l || l.trial !== want.trial || l.lessonHash !== want.hash || l.night !== want.night || l.aborted !== undefined || typeof l.pass !== "boolean" || (l.variant !== "with" && l.variant !== "without") || typeof l.id !== "string") continue;
-		const cell = by.get(l.id) ?? { with: [], without: [] };
-		cell[l.variant as "with" | "without"].push(l.pass);
-		by.set(l.id, cell);
+		if (!l || l.loo !== true || l.night !== want.night || l.model !== want.model || l.promptVersion !== want.promptVersion || l.scorer !== want.scorer || l.epoch !== want.epoch) continue;
+		if (l.aborted !== undefined || typeof l.pass !== "boolean" || typeof l.id !== "string" || typeof l.arm !== "string") continue;
+		const c = by.get(l.id) ?? new Map<string, boolean[]>();
+		c.set(l.arm, [...(c.get(l.arm) ?? []), l.pass]);
+		by.set(l.id, c);
 	}
-	const rate = (xs: boolean[]) => xs.filter(Boolean).length / xs.length;
-	const out: Record<string, { full: number; removed: number }> = {};
-	for (const [id, c] of [...by].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) if (c.with.length === runs && c.without.length === runs) out[id] = { full: rate(c.with), removed: rate(c.without) };
+	const out: LooCells = {};
+	for (const [id, arms] of [...by].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+		const row: Record<string, number> = {};
+		for (const [k, xs] of arms) if (xs.length === runs) row[k] = xs.filter(Boolean).length / xs.length;
+		if (Object.keys(row).length) out[id] = row;
+	}
 	return out;
 }
 
-/** A lesson's effect in company: full minus removed, paired per case, seeded bootstrap interval; null with no case. */
-export function inCompany(cells: Record<string, { full: number; removed: number }>, seed: number): (Band & { n: number }) | null {
-	const ids = Object.keys(cells);
-	if (!ids.length) return null;
-	const d = pairedDiff(new Map(ids.map((id) => [id, cells[id].full])), new Map(ids.map((id) => [id, cells[id].removed])), seed);
-	return { n: ids.length, mean: r3(d.mean), lo: r3(d.lo), hi: r3(d.hi) };
+/** A lesson's removal effect in company: full minus removed over the cases where both arms finished; null with none. */
+export function inCompany(cases: readonly LooCase[], cells: LooCells, id: string, seed: number): (Band & { n: number }) | null {
+	const done = cases.filter((c) => c.lessons.includes(id) && cells[c.id]?.full !== undefined && cells[c.id]?.[armKey([id])] !== undefined).map((c) => c.id);
+	if (!done.length) return null;
+	const d = pairedDiff(new Map(done.map((c) => [c, cells[c].full])), new Map(done.map((c) => [c, cells[c][armKey([id])]])), seed);
+	return { n: done.length, mean: r3(d.mean), lo: r3(d.lo), hi: r3(d.hi) };
 }
 
-/** Floating-point slack when two bands are compared (rates are multiples of 1/5; sums of three such numbers drift). */
-const EPS = 1e-9;
-
 /**
- * The pairs (see the header, step 5): every pair of lessons in `results.rates` (by id number) that shares at least LOO_PAIR_MIN
- * cases. `joint` is the seeded bootstrap band of the per-case sum of the two removal effects; `sum` the two solo effects added (mean,
- * lo and hi each added); `interacting` true when the bands do not overlap, false when they do, null when a solo effect is missing.
- * PURE: no I/O. `seed` is mixed with the pair's ids, so each pair has its own fixed resampling.
+ * The pairs (see the header, step 4): every pair of participants that takes part together on at least one case, by id number.
+ * `n` counts the shared cases. Not judged ("unfinished") when any of the four arms of any shared case is missing from `cells`, or
+ * ("too few cases") with fewer than LOO_PAIR_MIN shared cases; else `interaction` is the seeded interval of x and `interacting`
+ * says whether it lies wholly above or below 0. PURE. `seed` is mixed with the pair's ids, so each pair has its own resampling.
  */
-export function interactions(results: LooResults, seed: number): Pair[] {
-	const ids = Object.keys(results.rates).filter((id) => ENTRY_RE.test(id)).sort((a, b) => idNum(a) - idNum(b));
+export function interactions(cases: readonly LooCase[], cells: LooCells, seed: number): Pair[] {
+	const ids = [...new Set(cases.flatMap((c) => c.lessons))].filter((id) => ENTRY_RE.test(id)).sort(byNum);
 	const out: Pair[] = [];
 	for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
-		const a = ids[i], b = ids[j], A = results.rates[a], B = results.rates[b];
-		const shared = Object.keys(A).filter((c) => c in B).sort();
-		if (shared.length < LOO_PAIR_MIN) continue;
-		const joint = new Map(shared.map((c) => [c, (A[c].full - A[c].removed) + (B[c].full - B[c].removed)]));
-		const jd = pairedDiff(joint, new Map(shared.map((c) => [c, 0])), (seed ^ seedOf(`${a}+${b}`)) >>> 0);
-		const sa = results.solo[a], sb = results.solo[b];
-		const sum = sa && sb ? { mean: sa.mean + sb.mean, lo: sa.lo + sb.lo, hi: sa.hi + sb.hi } : null;
-		const interacting = sum ? jd.hi < sum.lo - EPS || jd.lo > sum.hi + EPS : null;
-		out.push({ a, b, n: shared.length, joint: { mean: r3(jd.mean), lo: r3(jd.lo), hi: r3(jd.hi) }, sum: sum ? { mean: r3(sum.mean), lo: r3(sum.lo), hi: r3(sum.hi) } : null, interacting });
+		const a = ids[i], b = ids[j];
+		const shared = cases.filter((c) => c.lessons.includes(a) && c.lessons.includes(b)).map((c) => c.id);
+		if (!shared.length) continue;
+		const keys = ["full", armKey([a]), armKey([b]), armKey([a, b])];
+		if (!shared.every((c) => keys.every((k) => cells[c]?.[k] !== undefined))) { out.push({ a, b, n: shared.length, interaction: null, interacting: null, why: "unfinished" }); continue; }
+		if (shared.length < LOO_PAIR_MIN) { out.push({ a, b, n: shared.length, interaction: null, interacting: null, why: "too few cases" }); continue; }
+		const [F, A, B, AB] = keys;
+		const x = new Map(shared.map((c) => { const r = cells[c]; return [c, (r[F] - r[AB]) - ((r[F] - r[A]) + (r[F] - r[B]))]; }));
+		const d = pairedDiff(x, new Map(shared.map((c) => [c, 0])), (seed ^ seedOf(`${a}+${b}`)) >>> 0);
+		out.push({ a, b, n: shared.length, interaction: { mean: r3(d.mean), lo: r3(d.lo), hi: r3(d.hi) }, interacting: d.lo > 0 || d.hi < 0 });
 	}
 	return out;
 }
@@ -223,41 +210,12 @@ export function interactions(results: LooResults, seed: number): Pair[] {
 /** The interacting pairs as entry ids joined with "+" (the LOG line's words). */
 export const interactingIds = (pairs: readonly Pair[]): string[] => pairs.filter((p) => p.interacting === true).map((p) => `${p.a}+${p.b}`);
 
-// ---- solo effects from the trials ------------------------------------------------------------------------------------------
-
-const finite = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
-const sameCombo = (h: Combo, c: Combo) => h.model === c.model && h.promptVersion === c.promptVersion && h.scorer === c.scorer && h.epoch === c.epoch;
-
-/**
- * A lesson's solo effect (see the header, step 4), or null: no history line for this id and hash under `combo` with a verdict other
- * than untested, or its night's plan and marker cannot be read, do not belong to it, or carry no open figures.
- */
-export function soloEffect(evalDir: string, id: string, hash: string, combo: Combo): Solo | null {
-	const hs = readHistory(evalDir).filter((h) => h.id === id && h.hash === hash && h.verdict !== "untested" && sameCombo(h, combo));
-	if (!hs.length) return null;
-	const night = hs.map((h) => h.night).sort().at(-1)!;
-	const dir = path.join(evalDir, "trials", "runs", night);
-	// The measurement that gave the verdict: its plan item (twins share one, ruling T3c), else the lesson's own id.
-	let itemId = id;
-	try {
-		const plan = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf8"));
-		const it = (Array.isArray(plan?.items) ? plan.items : []).find((x: any) => x?.id === id || (Array.isArray(x?.members) && x.members.includes(id)));
-		if (it && typeof it.id === "string" && /^[dm][1-9]\d{0,8}$/.test(it.id)) itemId = it.id;
-	} catch { /* no plan: the lesson's own marker */ }
-	let m: any;
-	try { m = JSON.parse(fs.readFileSync(path.join(dir, `${itemId}.complete.json`), "utf8")); } catch { return null; }
-	if (!m || m.version !== 1 || m.trial !== itemId || m.night !== night || m.lessonHash !== hash || !sameCombo(m, combo)) return null;
-	const o = m.verdict?.open;
-	if (!o || !Number.isSafeInteger(o.n) || o.n < 1 || !finite(o.mean) || !finite(o.lo) || !finite(o.hi)) return null;
-	return { mean: o.mean, lo: o.lo, hi: o.hi, n: o.n, night };
-}
-
 // ---- the result file ---------------------------------------------------------------------------------------------------------
 
 export type LooStatus = "ok" | "partial" | "none" | "off" | "cut" | "stopped" | "failed";
 export type LooResult = {
-	version: 1; night: string; at: string; status: LooStatus; why?: string; cases: number;
-	lessons: Record<string, { cases: number; exit: number | null; inCompany: (Band & { n: number }) | null; solo: Solo | null }>;
+	version: 1; night: string; at: string; status: LooStatus; why?: string; cases: number; exit?: number;
+	lessons: Record<string, { cases: number; inCompany: (Band & { n: number }) | null }>;
 	pairs: Pair[]; interacting: string[];
 } & Partial<Combo>;
 
@@ -282,7 +240,7 @@ function runnerCmd(): string[] {
 let child: ChildProcess | null = null;
 let stopping: string | null = null;
 
-/** Run one runner to its end; its stderr goes to `errFile` (mode 600), never to ours (it names cases). Resolves to the exit code. */
+/** Run the runner to its end; its stderr goes to `errFile` (mode 600), never to ours (it names cases). Resolves to the exit code. */
 function runOne(cmd: string[], args: string[], errFile: string): Promise<number> {
 	return new Promise((ok) => {
 		const fd = fs.openSync(errFile, "w", 0o600);
@@ -348,50 +306,44 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 	if (wl.held()) say(`loo: ${wl.held()} world snapshot warning(s) withheld (they name cases)`);
 	const head = { ...base, ...combo, cases: sel.cases.length };
 	if (!sel.cases.length) return { code: 0, result: { ...head, at: at(), status: "none", why: "no case matched by two lessons" } };
-	say(`loo: ${sel.cases.length} case(s), ${sel.lessons.length} lesson(s): ${sel.lessons.map((l) => l.id).join(", ")}`);
+	const arms = sel.cases.reduce((n, c) => n + 1 + c.lessons.length + (c.lessons.length * (c.lessons.length - 1)) / 2, 0);
+	say(`loo: ${sel.cases.length} case(s), ${sel.lessons.length} lesson(s) (${sel.lessons.map((l) => l.id).join(", ")}), ${arms} arm(s) of ${LOO_RUNS} run(s)`);
 
 	const runs = looRunsDir(o.evalDir, o.night), specs = path.join(runs, "specs");
 	dir700(runs); dir700(specs);
-	const cmd = runnerCmd();
-	const labelsFile = path.join(o.evalDir, LABELS_FILE);
-	const lessonOut: LooResult["lessons"] = {};
-	const rates: LooRates = {};
-	let status: LooStatus = "ok", why: string | undefined;
-	for (const l of sel.lessons) {
-		const ids = sel.cases.filter((c) => c.lessons.includes(l.id)).map((c) => c.id);
-		lessonOut[l.id] = { cases: ids.length, exit: null, inCompany: null, solo: soloEffect(o.evalDir, l.id, l.hash, combo) };
-		if (stopping) { status = "stopped"; why = `stopped by ${stopping}`; break; }
-		if (clock() >= deadline.getTime() - LOO_START_MARGIN_MS) { status = "cut"; why = `cut at ${o.until}`; break; }
-		const spec = path.join(specs, `${l.id}.json`);
-		writeAtomic600(spec, JSON.stringify({ version: 1, night: o.night, entries: path.resolve(o.entries), lesson: l, cases: ids }) + "\n");
-		const args = ["--trial", spec, "--cases", path.join(o.evalDir, "cases", "open"), ...(fs.existsSync(labelsFile) ? ["--labels", labelsFile] : []),
+	let status: LooStatus = "ok", why: string | undefined, exit: number | undefined;
+	if (clock() >= deadline.getTime() - LOO_START_MARGIN_MS) { status = "cut"; why = `cut at ${o.until} before the runner started`; }
+	else {
+		const spec = path.join(specs, "loo.json");
+		writeAtomic600(spec, JSON.stringify({ version: 1, kind: "loo", night: o.night, entries: path.resolve(o.entries), lessons: sel.lessons, cases: sel.cases }) + "\n");
+		const labelsFile = path.join(o.evalDir, LABELS_FILE);
+		const args = ["--loo", spec, "--cases", path.join(o.evalDir, "cases", "open"), ...(fs.existsSync(labelsFile) ? ["--labels", labelsFile] : []),
 			"--model", o.model, "--until", o.until, "--out", looDir(o.evalDir), "--eval-dir", o.evalDir, "--world", o.worldDir];
-		const rc = await runOne(cmd, args, path.join(runs, `${l.id}.err`));
-		lessonOut[l.id].exit = rc;
-		say(`loo: ${l.id}: exit ${rc}`);
-		if (stopping) { status = "stopped"; why = `stopped by ${stopping}`; break; }
-		if (rc === 6) { status = "cut"; why = `cut at ${o.until}`; break; }
-		if (rc === 3 || rc === 5) { status = "stopped"; why = "the agent was busy or unreadable"; break; }
-		if (rc !== 0) { status = "partial"; continue; }
-		// Only a whole trial counts: its marker (written last by the runner) for this lesson, night, hash and combination.
-		let m: any;
-		try { m = JSON.parse(fs.readFileSync(path.join(runs, `${l.id}.complete.json`), "utf8")); } catch { m = null; }
-		if (!m || m.version !== 1 || m.trial !== l.id || m.night !== o.night || m.lessonHash !== l.hash || !sameCombo(m, combo)) { status = "partial"; say(`loo: ${l.id}: no matching completion marker`); continue; }
-		let lines: any[] = [];
-		try { lines = fs.readFileSync(path.join(runs, `${l.id}.jsonl`), "utf8").split("\n").filter(Boolean).map((x) => { try { return JSON.parse(x); } catch { return null; } }); } catch { lines = []; }
-		rates[l.id] = ratesFromLines(lines, { trial: l.id, hash: l.hash, night: o.night }, Number.isSafeInteger(m.runs) ? m.runs : LOO_RUNS);
-		lessonOut[l.id].inCompany = inCompany(rates[l.id], seedOf(`${l.id}|loo|${o.night}`));
+		exit = await runOne(runnerCmd(), args, path.join(runs, "loo.err"));
+		say(`loo: runner exit ${exit}`);
+		if (stopping) { status = "stopped"; why = `stopped by ${stopping}`; }
+		else if (exit === 6) { status = "cut"; why = `cut at ${o.until}`; }
+		else if (exit === 3 || exit === 5) { status = "stopped"; why = "the agent was busy or unreadable"; }
+		else if (exit === 2) { status = "partial"; why = "a run was not scored; the arms after it did not run"; }
+		else if (exit !== 0) { status = "failed"; why = `the runner ended with exit ${exit}`; }
 	}
-	if (status !== "ok" && status !== "partial" && Object.keys(lessonOut).length < sel.lessons.length) why = `${why}; after ${Object.keys(rates).length} of ${sel.lessons.length} lessons`;
-	const solo = Object.fromEntries(Object.keys(rates).map((id) => [id, lessonOut[id].solo]));
-	const pairs = interactions({ rates, solo }, seedOf(`loo|${o.night}`));
-	const result: LooResult = { ...head, at: at(), status, ...(why ? { why } : status === "partial" ? { why: "a lesson's removal did not finish" } : {}), lessons: lessonOut, pairs, interacting: interactingIds(pairs) };
+	// Whatever finished counts, arm by arm; a pair with any unfinished arm is not judged (never a partial verdict).
+	let lines: any[] = [];
+	try { lines = fs.readFileSync(path.join(runs, "loo.jsonl"), "utf8").split("\n").filter(Boolean).map((x) => { try { return JSON.parse(x); } catch { return null; } }); } catch { lines = []; }
+	// The runner empties loo.jsonl when it starts; when it never started tonight (the margin) any file there is an earlier run's of
+	// the same night and is not read.
+	if (exit === undefined) lines = [];
+	const cells = cellsFromLines(lines, { night: o.night, ...combo });
+	const lessonOut: LooResult["lessons"] = {};
+	for (const l of sel.lessons) lessonOut[l.id] = { cases: sel.cases.filter((c) => c.lessons.includes(l.id)).length, inCompany: inCompany(sel.cases, cells, l.id, seedOf(`${l.id}|loo|${o.night}`)) };
+	const pairs = interactions(sel.cases, cells, seedOf(`loo|${o.night}`));
+	const result: LooResult = { ...head, at: at(), status, ...(why ? { why } : {}), ...(exit !== undefined ? { exit } : {}), lessons: lessonOut, pairs, interacting: interactingIds(pairs) };
 	return { code: stopping ? 143 : status === "cut" ? 6 : 0, result };
 }
 
 if (import.meta.main) {
 	for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
-		// A signal is passed on to the runner in hand (it stops between runs and writes no marker), then the result says stopped.
+		// A signal is passed on to the runner in hand (it stops between runs), then the result says stopped.
 		process.on(sig, () => { stopping = sig; try { child?.kill("SIGTERM"); } catch { /* gone */ } });
 	}
 	const argv = process.argv.slice(2);
@@ -411,7 +363,7 @@ if (import.meta.main) {
 		const judged = x.pairs.filter((p) => p.interacting !== null).length;
 		console.log(JSON.stringify({ status: x.status, cases: x.cases, lessons: Object.keys(x.lessons).length, pairs: x.pairs.length, judged, interacting: x.interacting.length }));
 		say(x.status === "off" ? "loo: done: off (e5 off)"
-			: `loo: done: ${x.status === "ok" ? "" : `${x.status}${x.why ? ` (${x.why})` : ""}; `}${x.cases} case(s), ${Object.keys(x.lessons).length} lesson(s), ${judged} pair(s) judged; interacting: ${x.interacting.length ? x.interacting.join(", ") : "none"}`);
+			: `loo: done: ${x.status === "ok" ? "" : `${x.status}${x.why ? ` (${x.why})` : ""}; `}${x.cases} case(s), ${Object.keys(x.lessons).length} lesson(s), ${judged} of ${x.pairs.length} pair(s) judged; interacting: ${x.interacting.length ? x.interacting.join(", ") : "none"}`);
 		code = r.code;
 	} catch (e: any) {
 		// stderr reaches the job log (outside the eval folder) and a module's message could quote a case or a lesson: a FIXED line,

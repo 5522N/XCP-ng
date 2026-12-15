@@ -1,5 +1,6 @@
-// eval-loo-test.ts: tests for experiment E5, the weekly leave-one-out (eval/loo.ts), RSI R1 Task 13 (design
-// docs/superpowers/specs/2026-12-15-rsi-r1-lesson-trials-design.md section 10, E5).
+// eval-loo-test.ts: tests for experiment E5, the weekly leave-one-out (eval/loo.ts, its arms eval/loo-arms.ts and the runner's
+// --loo mode in eval/run.ts), RSI R1 Task 13 (design docs/superpowers/specs/2026-12-15-rsi-r1-lesson-trials-design.md section 10,
+// E5; coordinator's rulings T13b: the pair arm and the interaction measure, T13c: the full arm once per case).
 // Run: node projects/management-agent/agent/tests/eval-loo-test.ts   (PASS/FAIL per check; exit 1 on a failure)
 //
 // Offline: the memory is written by the broker's own store (broker/memory.ts createMemory) over scratch folders with a fake
@@ -23,7 +24,8 @@ const { saveCase } = await import("../eval/cases.ts");
 const { writeEpoch } = await import("../eval/epoch.ts");
 const LOO = await import("../eval/loo.ts");
 const engine = await LOO.loadEngine();
-const { lessonsFrom } = await import("../eval/trials.ts");
+const { lessonsFrom, trialPrompts } = await import("../eval/trials.ts");
+const ARMS = await import("../eval/loo-arms.ts");
 const { SCORER_VERSION } = await import("../eval/run.ts");
 const { promptVersion } = await import("../eval/replay.ts");
 import type { Case } from "../eval/cases.ts";
@@ -85,88 +87,73 @@ const REV = { labels, spot: [] as any[] };
 	check("selection: with one current entry no case is selected", LOO.looCases(lessonsFrom([], one), cases, one, REV, () => null).cases.length === 0);
 }
 
-// ---- removal prompts ------------------------------------------------------------------------------------------------------
+// ---- removal prompts and arms ----------------------------------------------------------------------------------------------
 {
 	const m1 = lessons.find((l) => l.id === "m1")!, m2 = lessons.find((l) => l.id === "m2")!;
-	const p1 = LOO.removalPrompts(m1, cases[0], entries, null), p2 = LOO.removalPrompts(m2, cases[0], entries, null);
+	const p1 = LOO.removalPrompts(m1, cases[0], entries, null)!, p2 = LOO.removalPrompts(m2, cases[0], entries, null)!;
 	check("removal prompts: the full prompt shows both entries", /Alpha lesson/.test(p1.full) && /Beta lesson/.test(p1.full));
 	check("removal prompts: removing m1 drops m1's line and keeps m2's", !/Alpha lesson/.test(p1.removed) && /Beta lesson/.test(p1.removed));
 	check("removal prompts: removing m2 drops m2's line and keeps m1's", /Alpha lesson/.test(p2.removed) && !/Beta lesson/.test(p2.removed));
 	check("removal prompts: the full prompt is the same for every removal (one 'full memory' arm)", p1.full === p2.full);
 	check("removal prompts: the full prompt is the R0 as-of memory prompt (memoryLinesOfCase)", p1.full === engine.promptFor(cases[0], engine.memoryLinesOfCase(cases[0], entries, null)).text);
+	check("removal prompts: a single removal is exactly the trial engine's 'without' arm", p1.removed === trialPrompts(m1, cases[0], entries, null).without && p2.removed === trialPrompts(m2, cases[0], entries, null).without);
 	check("removal prompts: an entry not in the case's as-of memory has no removal (null)", LOO.removalPrompts(m2, cases[4], entries, null) === null);
+	const both = engine.armPrompt(cases[0], entries, null, ["m1", "m2"]).text;
+	check("pair arm (T13b): both removed together shows neither line", !/Alpha lesson/.test(both) && !/Beta lesson/.test(both) && both !== p1.removed && both !== p2.removed);
+	check("arms (T13c): full once, then the single removals, then the pairs, by id", JSON.stringify(ARMS.armList(["m7", "m3", "m5"]).map(ARMS.armKey)) === JSON.stringify(["full", "-m3", "-m5", "-m7", "-m3-m5", "-m3-m7", "-m5-m7"]));
+	const ca = ARMS.caseArms(cases[0], entries, null, ["m1", "m2"]);
+	check("arms: memory_search reads the copy without every participant in every arm", !ca.search.some((e) => e.id === "m1" || e.id === "m2") && ca.search.some((e) => e.id === "m3"));
 }
 
-// ---- interactions: constructed fixtures (pure) ----------------------------------------------------------------------------
-const solo = (mean: number, lo = mean, hi = mean) => ({ mean, lo, hi, n: 3, night: "2026-12-16" });
-const cells = (pairs: [string, number, number][]) => Object.fromEntries(pairs.map(([id, full, removed]) => [id, { full, removed }]));
+// ---- interactions: constructed run results (pure) -------------------------------------------------------------------------
+const C3: { id: string; lessons: string[] }[] = ["a", "b", "c"].map((id) => ({ id, lessons: ["m1", "m2"] }));
+const row = (F: number, A: number, B: number, AB: number) => ({ full: F, "-m1": A, "-m2": B, "-m1-m2": AB });
 {
-	// Redundant pair: either lesson alone is enough, so removing one in company costs nothing, while each helped by 1 alone.
-	const redundant = { rates: { m1: cells([["a", 1, 1], ["b", 1, 1], ["c", 1, 1]]), m2: cells([["a", 1, 1], ["b", 1, 1], ["c", 1, 1]]) }, solo: { m1: solo(1), m2: solo(1) } };
-	const r = LOO.interactions(redundant, 7);
-	check("interactions: a redundant pair (joint 0 in company, solo sum 2) is interacting", r.length === 1 && r[0].a === "m1" && r[0].b === "m2" && r[0].interacting === true && r[0].n === 3 && r[0].joint.mean === 0 && r[0].sum!.mean === 2,
-		JSON.stringify(r));
-	// Additive pair: m1 helps by 1 in company and alone, m2 does nothing in company and alone.
-	const additive = { rates: { m1: cells([["a", 1, 0], ["b", 1, 0], ["c", 1, 0]]), m2: cells([["a", 1, 1], ["b", 1, 1], ["c", 1, 1]]) }, solo: { m1: solo(1), m2: solo(0) } };
-	const a = LOO.interactions(additive, 7);
-	check("interactions: an additive pair (joint = solo sum) is not interacting", a.length === 1 && a[0].interacting === false && a[0].joint.mean === 1 && a[0].sum!.mean === 1, JSON.stringify(a));
-	// Noise: the solo figures' own interval counts; a joint inside the solo sum's band is not interacting.
-	const noisy = { rates: { m1: cells([["a", 1, 0], ["b", 0.6, 0.4], ["c", 1, 1]]), m2: cells([["a", 1, 1], ["b", 1, 1], ["c", 1, 1]]) }, solo: { m1: solo(0.6, 0.2, 1), m2: solo(0, -0.2, 0.2) } };
-	check("interactions: a joint effect inside the noise band of the solo sum is not interacting", LOO.interactions(noisy, 7)[0].interacting === false, JSON.stringify(LOO.interactions(noisy, 7)));
-	const unknown = { rates: redundant.rates, solo: { m1: solo(1), m2: null } };
-	const u = LOO.interactions(unknown, 7);
-	check("interactions: a pair with a lesson that has no solo effect on record is not judged (interacting null, no sum)", u.length === 1 && u[0].interacting === null && u[0].sum === null, JSON.stringify(u));
-	const few = { rates: { m1: cells([["a", 1, 1]]), m2: cells([["a", 1, 1], ["b", 1, 1]]) }, solo: { m1: solo(1), m2: solo(1) } };
-	check(`interactions: a pair sharing fewer than LOO_PAIR_MIN (${LOO.LOO_PAIR_MIN}) cases is not listed`, LOO.interactions(few, 7).length === 0);
-	check("interactions: the same results and seed give the same answer", JSON.stringify(LOO.interactions(noisy, 7)) === JSON.stringify(LOO.interactions(noisy, 7)));
-	const three = { rates: { m1: redundant.rates.m1, m2: redundant.rates.m2, m3: cells([["a", 1, 0], ["b", 1, 0]]) }, solo: { m1: solo(1), m2: solo(1), m3: solo(0) } };
-	check("interactions: pairs are listed once each, by id order (m1+m2, m1+m3, m2+m3)", LOO.interactions(three, 7).map((p) => `${p.a}+${p.b}`).join() === "m1+m2,m1+m3,m2+m3");
-	check("interactingIds: only the interacting pairs, entry ids joined with '+' (m3 adds up with both: worth 1 in company, 0 alone, beside lessons worth 1 alone and 0 in company)", LOO.interactingIds(LOO.interactions(three, 7)).join() === "m1+m2", LOO.interactingIds(LOO.interactions(three, 7)).join());
+	// Redundant: either lesson alone is enough; removing one costs nothing, removing both costs everything: x = 1 on every case.
+	const r = LOO.interactions(C3, { a: row(1, 1, 1, 0), b: row(1, 1, 1, 0), c: row(1, 1, 1, 0) }, 7);
+	check("interactions: a redundant pair (joint removal 1, singles 0 + 0) is interacting, interval wholly above 0",
+		r.length === 1 && r[0].a === "m1" && r[0].b === "m2" && r[0].interacting === true && r[0].n === 3 && r[0].interaction!.mean === 1 && r[0].interaction!.lo > 0, JSON.stringify(r));
+	// Additive: m1 is worth 1 alone and with m2; m2 is worth nothing: joint 1 = 1 + 0, x = 0.
+	const a = LOO.interactions(C3, { a: row(1, 0, 1, 0), b: row(1, 0, 1, 0), c: row(1, 0, 1, 0) }, 7);
+	check("interactions: an additive pair (joint = sum) is not interacting", a[0].interacting === false && a[0].interaction!.mean === 0, JSON.stringify(a));
+	// Additive within noise: x is +0.2, 0, -0.2 on the three cases; the interval crosses 0.
+	const n = LOO.interactions(C3, { a: row(1, 0, 1, 0), b: row(0.8, 0.2, 0.8, 0), c: row(1, 0, 1, 0.2) }, 7);
+	check("interactions: additive within the noise (an interval across 0) is not interacting", n[0].interacting === false && n[0].interaction!.lo < 0 && n[0].interaction!.hi > 0, JSON.stringify(n));
+	// Antagonistic: each alone is worth 1, both removed together costs only 1: x = -1, wholly below 0.
+	const b = LOO.interactions(C3, { a: row(1, 0, 0, 0), b: row(1, 0, 0, 0), c: row(1, 0, 0, 0) }, 7);
+	check("interactions: an interval wholly below 0 is interacting too", b[0].interacting === true && b[0].interaction!.hi < 0, JSON.stringify(b));
+	// A pair cut by the deadline: one shared case lacks its pair arm: not judged, never a partial verdict over the rest.
+	const cutR = LOO.interactions(C3, { a: row(1, 1, 1, 0), b: row(1, 1, 1, 0), c: { full: 1, "-m1": 1, "-m2": 1 } }, 7);
+	check("interactions: a pair with any unfinished arm (cut by the deadline) is not judged", cutR[0].interacting === null && cutR[0].why === "unfinished" && cutR[0].interaction === null, JSON.stringify(cutR));
+	const one = LOO.interactions([{ id: "a", lessons: ["m1", "m2"] }], { a: row(1, 1, 1, 0) }, 7);
+	check(`interactions: fewer than LOO_PAIR_MIN (${LOO.LOO_PAIR_MIN}) shared cases is not judged`, one[0].interacting === null && one[0].why === "too few cases");
+	check("interactions: the same results and seed give the same answer", JSON.stringify(LOO.interactions(C3, { a: row(1, 0, 1, 0), b: row(0.8, 0.2, 0.8, 0), c: row(1, 0, 1, 0.2) }, 7)) === JSON.stringify(n));
+	const three = [{ id: "a", lessons: ["m1", "m2", "m3"] }, { id: "b", lessons: ["m1", "m2", "m3"] }];
+	const r3 = (F: number, A: number, B: number, C: number, AB: number, AC: number, BC: number) => ({ full: F, "-m1": A, "-m2": B, "-m3": C, "-m1-m2": AB, "-m1-m3": AC, "-m2-m3": BC });
+	const t = LOO.interactions(three, { a: r3(1, 1, 1, 0, 0, 0, 0), b: r3(1, 1, 1, 0, 0, 0, 0) }, 7);
+	check("interactions: pairs listed once each by id order; only m1+m2 interacts (m3 adds up with both)", t.map((p) => `${p.a}+${p.b}`).join() === "m1+m2,m1+m3,m2+m3" && LOO.interactingIds(t).join() === "m1+m2", JSON.stringify(t));
+	check("inCompany: full minus removed over the finished cases", JSON.stringify(LOO.inCompany(C3, { a: row(1, 0, 1, 0), b: row(1, 0.4, 1, 0), c: { full: 1 } }, "m1", 7)) === JSON.stringify({ n: 2, mean: 0.8, lo: 0.6, hi: 1 }),
+		JSON.stringify(LOO.inCompany(C3, { a: row(1, 0, 1, 0), b: row(1, 0.4, 1, 0), c: { full: 1 } }, "m1", 7)));
 }
 
-// ---- rates from the runner's lines ----------------------------------------------------------------------------------------
-{
-	const line = (id: string, variant: string, pass: boolean, extra: object = {}) => ({ id, trial: "m1", lessonHash: "h", night: "2026-12-19", variant, run: 1, pass, ...extra });
-	const ls = [
-		...Array.from({ length: 5 }, () => line("a", "with", true)), ...Array.from({ length: 5 }, (_, i) => line("a", "without", i < 2)),
-		...Array.from({ length: 5 }, () => line("b", "with", true)), ...Array.from({ length: 4 }, () => line("b", "without", false)), // b is short a run
-		line("a", "with", false, { aborted: "busy" }), line("a", "with", false, { trial: "m2" }), line("a", "with", false, { night: "2026-12-12" }),
-	];
-	const r = LOO.ratesFromLines(ls, { trial: "m1", hash: "h", night: "2026-12-19" }, 5);
-	check("rates: full and removed pass rates per case from the whole block only; aborted, other trials and other nights ignored",
-		JSON.stringify(r) === JSON.stringify({ a: { full: 1, removed: 0.4 } }), JSON.stringify(r));
-}
-
-// ---- solo effects from the trials' history (same combination only) -------------------------------------------------------
+// ---- cells from the runner's lines ----------------------------------------------------------------------------------------
 const NIGHT = "2026-12-19"; // a Saturday
 const MODEL = "fake/model:1b";
 const evalDir = path.join(tmp, "home", ".local", "share", "vmh000-xcpng", "eval");
-fs.mkdirSync(evalDir, { recursive: true, mode: 0o700 });
+fs.mkdirSync(path.join(evalDir, "trials"), { recursive: true, mode: 0o700 });
 const PV = promptVersion();
 const EPOCH = "2026-12-14";
 const combo = { model: MODEL, promptVersion: PV, scorer: SCORER_VERSION, epoch: EPOCH };
-const hashOf = (id: string) => lessons.find((l) => l.id === id)!.hash;
-function writeSolo(night: string, id: string, mean: number, c: typeof combo, itemId = id, members = [id]) {
-	const dir = path.join(evalDir, "trials", "runs", night);
-	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const pf = path.join(dir, "plan.json");
-	const plan = fs.existsSync(pf) ? JSON.parse(fs.readFileSync(pf, "utf8")) : { version: 1, night, combo: c, items: [], untested: [], lessons: {} };
-	plan.items.push({ id: itemId, members, hash: hashOf(id), kind: "entry", cases: ["o-1", "o-2"], sealedCases: 0 });
-	fs.writeFileSync(pf, JSON.stringify(plan));
-	fs.writeFileSync(path.join(dir, `${itemId}.complete.json`), JSON.stringify({ version: 1, trial: itemId, kind: "entry", lessonHash: hashOf(id), night, ...c, runs: 5, cases: 2, sealedCases: 0,
-		verdict: { verdict: mean > 0 ? "helps" : "no clear effect", open: { n: 2, mean, lo: mean, hi: mean }, sealed: { tooFew: true, n: 0 }, floors: [], originKnown: true } }));
-	fs.appendFileSync(path.join(evalDir, "trials", "history.jsonl"), JSON.stringify({ night, id, verdict: mean > 0 ? "helps" : "no clear effect", cases: 2, sealedCases: 0, hash: hashOf(id), ...c }) + "\n");
-}
-writeSolo("2026-12-16", "m1", 1, combo);
-writeSolo("2026-12-16", "m2", 1, combo);
-writeSolo("2026-12-17", "m1", -1, { ...combo, model: "other/model:2b" });   // newer, but another model: counts for nothing
-writeSolo("2026-12-17", "m2", -1, { ...combo, scorer: "000000000000" });    // newer, but another scorer: counts for nothing
 {
-	const s1 = LOO.soloEffect(evalDir, "m1", hashOf("m1"), combo);
-	check("solo: the newest history line under the SAME model, prompt, scorer and epoch, read from its night's marker", !!s1 && s1.mean === 1 && s1.night === "2026-12-16" && s1.n === 2, JSON.stringify(s1));
-	check("solo: another model's or scorer's newer verdict counts for nothing", LOO.soloEffect(evalDir, "m2", hashOf("m2"), combo)?.mean === 1);
-	check("solo: a changed lesson (another hash) has no solo effect", LOO.soloEffect(evalDir, "m1", "f".repeat(64), combo) === null);
-	check("solo: another epoch has none", LOO.soloEffect(evalDir, "m1", hashOf("m1"), { ...combo, epoch: "2026-12-07" }) === null);
+	const line = (id: string, arm: string, pass: boolean, extra: object = {}) => ({ id, loo: true, arm, night: NIGHT, ...combo, run: 1, pass, ...extra });
+	const ls = [
+		...Array.from({ length: 5 }, () => line("a", "full", true)), ...Array.from({ length: 5 }, (_, i) => line("a", "-m1", i < 2)),
+		...Array.from({ length: 4 }, () => line("a", "-m1-m2", false)),                                                         // cut: 4 of 5
+		line("a", "full", false, { aborted: "busy" }), line("a", "full", false, { night: "2026-12-12" }), line("a", "full", false, { scorer: "000000000000" }), line("a", "full", false, { loo: undefined }),
+	];
+	const c = LOO.cellsFromLines(ls, { night: NIGHT, ...combo }, 5);
+	check("cells: whole blocks only; aborted lines, other nights, other combinations and non-loo lines ignored; a cut arm absent",
+		JSON.stringify(c) === JSON.stringify({ a: { full: 1, "-m1": 0.4 } }), JSON.stringify(c));
 }
 
 // ---- the child process: loo.ts end to end against fake servers ------------------------------------------------------------
@@ -213,6 +200,7 @@ writeEpoch(evalDir, { epoch: EPOCH, cases: [...cases.map((c) => ({ id: c.id, has
 // The trials' own files: the leave-one-out must leave every one of them byte for byte as it was.
 fs.writeFileSync(path.join(evalDir, "trials", "latest.json"), '{"sentinel":true}\n');
 fs.writeFileSync(path.join(evalDir, "trials", "queue-state.json"), '{"version":1,"lead":[]}\n');
+fs.writeFileSync(path.join(evalDir, "trials", "history.jsonl"), '{"sentinel":true}\n');
 const copies = path.join(tmp, "copies");
 fs.mkdirSync(copies, { mode: 0o700 });
 fs.copyFileSync(st.entriesFile, path.join(copies, "entries.jsonl"));
@@ -247,16 +235,23 @@ function runLoo(o: { night?: string; entries?: string; onSpawn?: (c: ReturnType<
 }
 const resultFile = path.join(evalDir, "loo", `${NIGHT}.json`);
 {
+	// Redundant world: an answer passes when the prompt shows Alpha OR Beta. full 1, -m1 1, -m2 1, -m1-m2 0: x = 1 on each case.
 	const r = await runLoo();
 	const lines = r.err.trim().split("\n");
 	const res = fs.existsSync(resultFile) ? JSON.parse(fs.readFileSync(resultFile, "utf8")) : {};
+	const looLines = fs.readFileSync(path.join(evalDir, "loo", "runs", NIGHT, "loo.jsonl"), "utf8").split("\n").filter(Boolean).map((x) => JSON.parse(x));
 	check("child: loo.ts runs as a real child process and exits 0 (no import cycle, no exit 13)", r.code === 0, JSON.stringify({ code: r.code, err: r.err.slice(-800) }));
-	check("child: its normal end line names the interacting pair", /^loo: done: 3 case\(s\), 2 lesson\(s\), 1 pair\(s\) judged; interacting: m1\+m2$/.test(lines.at(-1) ?? ""), lines.at(-1));
+	check("child: its normal end line names the interacting pair", /^loo: done: 3 case\(s\), 2 lesson\(s\), 1 of 1 pair\(s\) judged; interacting: m1\+m2$/.test(lines.at(-1) ?? ""), lines.at(-1));
 	check("child: every stderr line is its own (\"loo:\"), one line each; the runner's lines (which name cases) never pass through", lines.every((l) => l.startsWith("loo: ")) && !/o-\d|s-secret/.test(r.err), r.err.slice(-600));
 	check("child: stdout is one JSON line of counts", (() => { try { const j = JSON.parse(r.out.trim()); return r.out.trim().split("\n").length === 1 && j.cases === 3 && j.interacting === 1; } catch { return false; } })(), r.out);
-	check("child: 3 cases x 2 lessons x 5 runs x 2 arms = 60 model runs", modelReqs.filter((q) => q.url.endsWith("/chat/completions")).length === 60, String(modelReqs.length));
-	check("child: the result file says ok, the pair m1+m2 is interacting (joint 0 in company, solo sum 2)",
-		res.status === "ok" && JSON.stringify(res.interacting) === JSON.stringify(["m1+m2"]) && res.pairs?.[0]?.joint?.mean === 0 && res.pairs?.[0]?.sum?.mean === 2, JSON.stringify(res));
+	check("child (T13c): ONE runner, 3 cases x 4 arms (full once, -m1, -m2, -m1-m2) x 5 runs = 60 model runs", modelReqs.filter((q) => q.url.endsWith("/chat/completions")).length === 60, String(modelReqs.length));
+	check("child (T13c): the full arm ran 5 times per case, not once per lesson", ["o-1", "o-2", "o-3"].every((id) => looLines.filter((l) => l.id === id && l.arm === "full").length === 5));
+	check("child (T13b): run order newest case first, and in each case every single removal before any pair arm",
+		[...new Set(looLines.map((l) => l.id))].join() === "o-3,o-2,o-1" && ["o-1", "o-2", "o-3"].every((id) => { const ks = looLines.filter((l) => l.id === id).map((l) => l.arm); return ks.lastIndexOf("-m2") < ks.indexOf("-m1-m2") && ks.lastIndexOf("full") < ks.indexOf("-m1-m2"); }),
+		[...new Set(looLines.map((l) => l.id))].join());
+	check("child: the result file says ok, the pair m1+m2 is interacting (x = 1 on every case)",
+		res.status === "ok" && JSON.stringify(res.interacting) === JSON.stringify(["m1+m2"]) && res.pairs?.[0]?.interaction?.mean === 1 && res.pairs[0].interacting === true, JSON.stringify(res));
+	check("child: no solo figure anywhere (T13b: the trial markers are not read)", !/solo|sum/.test(JSON.stringify(res)));
 	check("child: the result file carries the night's combination (model, prompt version, scorer, epoch)", res.model === MODEL && res.promptVersion === PV && res.scorer === SCORER_VERSION && res.epoch === EPOCH);
 	check("child: the result file names no case (open or sealed)", !/o-\d|o-early|o-unrev|o-orig|s-secret/.test(JSON.stringify(res)));
 	check("child: the sealed case is never named anywhere under eval/loo (runs, specs, result)", (() => {
@@ -274,17 +269,14 @@ const resultFile = path.join(evalDir, "loo", `${NIGHT}.json`);
 	check("child: nothing written in the scratch HOME outside the eval folder", fs.readdirSync(path.join(tmp, "home")).join() === ".local" && fs.readdirSync(path.join(tmp, "home", ".local", "share", "vmh000-xcpng")).join() === "eval");
 }
 {
-	// An additive world: only "Alpha lesson" makes an answer pass. Solo m2 on record is 1 (made under the combination), so with
-	// m2's in-company effect 0 the pair m1+m2 IS interacting; with a solo of 0 for m2 it would not be. Here: a fresh night and
-	// solo figures that add up (m1 1, m2 0), so nothing interacts.
+	// Additive world: only "Alpha lesson" makes an answer pass. full 1, -m1 0, -m2 1, -m1-m2 0: x = 1 - (1 + 0) = 0.
 	good.titles = ["Alpha lesson"];
-	writeSolo("2026-12-18", "m1", 1, combo);
-	writeSolo("2026-12-18", "m2", 0, combo);
 	const night2 = "2026-12-26";
 	const r = await runLoo({ night: night2 });
 	const res = JSON.parse(fs.readFileSync(path.join(evalDir, "loo", `${night2}.json`), "utf8"));
-	check("child (additive): exit 0 and no interacting pair (joint 1 = solo sum 1)", r.code === 0 && res.status === "ok" && res.interacting.length === 0 && res.pairs[0].joint.mean === 1 && res.pairs[0].sum.mean === 1,
+	check("child (additive): exit 0 and no interacting pair (joint = sum, x = 0)", r.code === 0 && res.status === "ok" && res.interacting.length === 0 && res.pairs[0].interacting === false && res.pairs[0].interaction.mean === 0,
 		JSON.stringify({ code: r.code, res, err: r.err.slice(-400) }));
+	check("child (additive): in company m1 is worth 1 and m2 nothing", res.lessons.m1.inCompany.mean === 1 && res.lessons.m2.inCompany.mean === 0, JSON.stringify(res.lessons));
 	check("child (additive): the end line says none", /interacting: none$/.test(r.err.trim().split("\n").at(-1) ?? ""));
 }
 {
@@ -313,23 +305,26 @@ const resultFile = path.join(evalDir, "loo", `${NIGHT}.json`);
 	} });
 	good.delayMs = 0;
 	const res = fs.existsSync(path.join(evalDir, "loo", "2027-01-16.json")) ? JSON.parse(fs.readFileSync(path.join(evalDir, "loo", "2027-01-16.json"), "utf8")) : {};
-	check("TERM: passed on to the runner; loo.ts exits 143, the result says stopped, no further lesson started",
-		r.code === 143 && res.status === "stopped" && res.lessons?.m1?.exit !== 0 && res.lessons?.m2 === undefined && modelReqs.length - n0 === 1, JSON.stringify({ code: r.code, res, n: modelReqs.length - n0, err: r.err.slice(-300) }));
+	check("TERM: passed on to the runner; loo.ts exits 143, the result says stopped, no further run, every pair not judged",
+		r.code === 143 && res.status === "stopped" && res.exit !== 0 && modelReqs.length - n0 === 1 && res.pairs.every((p: any) => p.interacting === null && p.why === "unfinished") && res.interacting.length === 0,
+		JSON.stringify({ code: r.code, res, n: modelReqs.length - n0, err: r.err.slice(-300) }));
 }
 {
-	// The cut, the likeliest end of a real night. (a) loo.ts's own margin: with its clock 48 h back the 07:20 deadline has passed,
-	// so no runner starts. (b) The runner's own cut (exit 6): its deadline placed in the past (EVAL_UNTIL_AT, run.ts --trial only).
+	// The cut, the likeliest end of a real night. (a) loo.ts's own margin: its clock at 07:17, under 5 minutes before the 07:20
+	// deadline, so no runner starts. (b) The runner's own cut (exit 6): its deadline placed in the past (EVAL_UNTIL_AT, run.ts --trial and --loo).
 	const n0 = modelReqs.length;
 	const trialsBefore = snapshot();
-	const a = await runLoo({ night: "2027-01-23" }, { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
+	// loo.ts's clock at 07:17 local: inside the 5 minutes before the 07:20 deadline, so the runner is never started.
+	const at0717 = (() => { const d = new Date(); d.setHours(7, 17, 0, 0); return d.getTime(); })();
+	const a = await runLoo({ night: "2027-01-23" }, { EVAL_UNTIL_NOW: String(at0717) });
 	const ra = JSON.parse(fs.readFileSync(path.join(evalDir, "loo", "2027-01-23.json"), "utf8"));
-	check("cut (loo.ts margin): exit 6, status cut, no runner started, no pair, the trials' files untouched",
-		a.code === 6 && ra.status === "cut" && modelReqs.length === n0 && ra.pairs.length === 0 && ra.interacting.length === 0 && JSON.stringify(snapshot()) === JSON.stringify(trialsBefore)
-		&& /^loo: done: cut \(cut at 07:20; after 0 of 2 lessons\)/.test(a.err.trim().split("\n").at(-1) ?? ""), JSON.stringify({ code: a.code, ra, err: a.err.slice(-300) }));
+	check("cut (loo.ts margin): exit 6, status cut, no runner started, the pair not judged (unfinished), the trials' files untouched",
+		a.code === 6 && ra.status === "cut" && ra.exit === undefined && modelReqs.length === n0 && ra.pairs.length === 1 && ra.pairs[0].why === "unfinished" && ra.interacting.length === 0 && JSON.stringify(snapshot()) === JSON.stringify(trialsBefore)
+		&& /^loo: done: cut \(cut at 07:20 before the runner started\); .*0 of 1 pair\(s\) judged; interacting: none$/.test(a.err.trim().split("\n").at(-1) ?? ""), JSON.stringify({ code: a.code, ra, err: a.err.slice(-300) }));
 	const b = await runLoo({ night: "2027-01-30" }, { EVAL_UNTIL_AT: String(Date.now() - 1000) });
 	const rb = JSON.parse(fs.readFileSync(path.join(evalDir, "loo", "2027-01-30.json"), "utf8"));
-	check("cut (the runner's exit 6): exit 6, status cut, the next lesson not started, no pair from the unfinished lesson, the trials' files untouched",
-		b.code === 6 && rb.status === "cut" && rb.lessons.m1?.exit === 6 && rb.lessons.m1.inCompany === null && rb.lessons.m2 === undefined && rb.pairs.length === 0 && modelReqs.length === n0
+	check("cut (the runner's exit 6): exit 6, status cut, nothing in company, the pair not judged (never a partial verdict), the trials' files untouched",
+		b.code === 6 && rb.status === "cut" && rb.exit === 6 && rb.lessons.m1.inCompany === null && rb.pairs[0].interacting === null && rb.pairs[0].why === "unfinished" && modelReqs.length === n0
 		&& JSON.stringify(snapshot()) === JSON.stringify(trialsBefore), JSON.stringify({ code: b.code, rb, err: b.err.slice(-300) }));
 }
 {
