@@ -670,6 +670,9 @@ else
       done
       record_args=(record --eval-dir $eval_dir --night $night --ran $ran --entries $copies/entries.jsonl --now $(clock_s)000)
       [[ -f $copies/reports.json ]] && record_args+=(--reports $copies/reports.json)
+      # RSI R1 final review (ruling F3): the alert ledger lives in the agent's store (a session document), so the store's read-only
+      # copy above is the ledger's copy too; record reads it for the historian's quiet rule (none, or empty: no quiet proposal).
+      [[ -s $copies/agent.sqlite ]] && record_args+=(--store $copies/agent.sqlite)
       run_child $tn_prog $record_args > $copies/trials.json 2> $copies/trials.err
       record_rc=$child_rc
       relay_trials $copies/trials.err

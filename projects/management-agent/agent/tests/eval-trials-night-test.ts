@@ -455,10 +455,43 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 	const mkRep = (d: number) => ({ id: `r${d}`, opened: hnow.getTime() - d * 86400_000, items: [], insight: { memoryCited: [], memoryCheck: { removed: 0, reasons: [], uncited: ["m2", "m3", "m5"], checked: true } } });
 	const rf = path.join(hd, "reports.json");
 	fs.writeFileSync(rf, JSON.stringify({ version: 1, reports: [70, 6, 5, 4, 3, 2].map((d) => (d === 70 ? { id: "r70", opened: hnow.getTime() - 70 * 86400_000, items: [] } : mkRep(d))) }));
+	// Ruling F3: a scratch copy of the agent's store holding the alert ledger (a pi-durable session document: a base revision and a
+	// later delta, as the store keeps it; a retired older incarnation is ignored). `ledgerStore(entries)` writes one.
+	const { DatabaseSync } = await import("node:sqlite");
+	let storeN = 0;
+	const ledgerStore = (byId: Record<string, unknown>, opts: { delta?: [string, string[], unknown][] } = {}) => {
+		const f = path.join(hd, `store-${++storeN}.sqlite`);
+		const db = new DatabaseSync(f);
+		db.exec(`CREATE TABLE documents (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, family INTEGER NOT NULL, key_value TEXT NOT NULL, scope_kind TEXT NOT NULL, owner_id INTEGER NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER, record TEXT NOT NULL CHECK (json_valid(record))) STRICT;
+CREATE TABLE document_revisions (document_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL, content TEXT NOT NULL CHECK (json_valid(content)), PRIMARY KEY (document_id, seq)) STRICT;`);
+		db.prepare("INSERT INTO documents VALUES (1, 'vmh000.alert-ledger', 0, '', 'session', 0, 0, 1, '{}')").run();
+		db.prepare("INSERT INTO document_revisions VALUES (1, 1, 'base', 1, ?)").run(JSON.stringify({ byId: { stale: { id: "stale" } } }));
+		db.prepare("INSERT INTO documents VALUES (2, 'vmh000.alert-ledger', 0, '', 'session', 0, 1, NULL, '{}')").run();
+		db.prepare("INSERT INTO document_revisions VALUES (2, 1, 'base', 1, ?)").run(JSON.stringify({ byId }));
+		if (opts.delta) db.prepare("INSERT INTO document_revisions VALUES (2, 4, 'delta', 1, ?)").run(JSON.stringify(opts.delta));
+		db.close();
+		return f;
+	};
+	const quietLedger = ledgerStore({});
 	const notes: string[] = [];
-	const got = TN.historianList(rf, ent, hnow, (m) => notes.push(m));
+	const got = TN.historianList(rf, ent, hnow, (m) => notes.push(m), quietLedger);
 	check("historianList: the old quiet entry and the young ignored one are proposed; the suspended entry (not current) is not",
 		JSON.stringify(got) === JSON.stringify([{ id: "m1", rule: "quiet" }, { id: "m2", rule: "ignored" }]) && notes.length === 0, JSON.stringify(got));
+	// F3: a ledger entry matching m1 seen 10 days ago (a weekly benign alert that no longer opens a report) keeps m1 from quiet.
+	const seen = (days: number) => ({ id: "fp-c0ffee", duty: "hardware", scope: "host", pattern: "controller <n> hot", first_seen: "2026-01-01T00:00:00.000Z",
+		last_seen: new Date(hnow.getTime() - days * 86400_000).toISOString(), count: 30, hours: {}, base_rate: 0, state: "open", triaged: 1 });
+	const loud = ledgerStore({}, { delta: [["s", ["byId", "fp-c0ffee"], seen(10)]] });
+	check("F3: readLedgerCopy reads the live ledger document (base and a later delta), never a retired one",
+		JSON.stringify(Object.keys(TN.readLedgerCopy(loud)?.byId ?? {})) === JSON.stringify(["fp-c0ffee"]), JSON.stringify(TN.readLedgerCopy(loud)));
+	check("F3: a ledger sighting inside 90 days keeps the entry from 'quiet' (spec section 7: reports AND ledger)",
+		JSON.stringify(TN.historianList(rf, ent, hnow, undefined, loud)) === JSON.stringify([{ id: "m2", rule: "ignored" }]));
+	check("F3: a ledger sighting older than 90 days does not", JSON.stringify(TN.historianList(rf, ent, hnow, undefined, ledgerStore({ "fp-c0ffee": seen(120) })).map((x) => x.id)) === JSON.stringify(["m1", "m2"]));
+	const notes3: string[] = [];
+	const emptyStore = path.join(hd, "empty.sqlite"); fs.writeFileSync(emptyStore, "");
+	const noLedger = [undefined, emptyStore, path.join(hd, "nope.sqlite"), (fs.writeFileSync(path.join(hd, "junk.sqlite"), "not a database"), path.join(hd, "junk.sqlite"))];
+	check("F3: no store copy, an empty, missing or unreadable one: no QUIET proposal (said once per call, one line), the ignored rule still runs",
+		noLedger.every((f) => JSON.stringify(TN.historianList(rf, ent, hnow, (m) => notes3.push(m), f)) === JSON.stringify([{ id: "m2", rule: "ignored" }]))
+		&& notes3.length === 4 && notes3.every((m) => m === "trials: the historian read no alert ledger tonight; no quiet proposals"), JSON.stringify(notes3));
 	const notes2: string[] = [];
 	check("historianList: no reports copy or no entries copy: no proposals; an unreadable or torn copy: none and ONE fixed line, never thrown",
 		TN.historianList(undefined, ent, hnow).length === 0 && TN.historianList(rf, undefined, hnow).length === 0
@@ -466,7 +499,7 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 		&& (fs.writeFileSync(path.join(hd, "torn.jsonl"), "{not json\n"), TN.historianList(rf, path.join(hd, "torn.jsonl"), hnow, (m) => notes2.push(m)).length === 0)
 		&& notes2.length === 2 && notes2.every((m) => !/[\n\r]/.test(m) && !m.includes(hd)), JSON.stringify(notes2));
 	// recordNight carries the list into latest.json (the earlier plan of this test file is still on disk for NIGHT).
-	const r = TN.recordNight({ evalDir, night: NIGHT, ran: new Map(), now: NOW, reportsCopy: rf, entriesCopy: ent });
+	const r = TN.recordNight({ evalDir, night: NIGHT, ran: new Map(), now: NOW, reportsCopy: rf, entriesCopy: ent, storeCopy: quietLedger });
 	const lj = JSON.parse(fs.readFileSync(path.join(evalDir, "trials", "latest.json"), "utf8"));
 	check("record: --reports and --entries put the historian's list into latest.json (ids and rule words only), and the broker accepts it",
 		JSON.stringify(lj.historian) === JSON.stringify([{ id: "m1", rule: "quiet" }, { id: "m2", rule: "ignored" }]) && JSON.stringify(r.latest.historian) === JSON.stringify(lj.historian)

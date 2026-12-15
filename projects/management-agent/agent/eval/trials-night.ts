@@ -15,10 +15,12 @@
 //        --specs (the driver's scratch folder) and the night's plan to <eval>/trials/runs/<night>/plan.json. stdout: one line
 //        "<lesson id> <spec file>" per measurement, in queue order (nothing else); stderr: one line of counts (never a case id).
 //   node agent/eval/trials-night.ts record --eval-dir <dir> --night <date> --ran <file> [--now <ms>] [--reports <copy>] [--entries <copy>]
+//        [--store <copy>]
 //        Reads the plan, the runner's exits (--ran: lines "<lesson id> <exit code>", written by the driver) and the completion
 //        markers, writes <eval>/trials/latest.json (atomic, mode 600), appends <eval>/trials/history.jsonl and rewrites
 //        <eval>/trials/queue-state.json. stdout: ONE JSON line of counts for the LOG line. --reports (the agent's reports.json
 //        copy) and --entries (the memory copy) feed the historian (Task 6: latest.json `historian`); either missing = no proposals.
+//        --store (the copy of the agent's store, agent.sqlite) gives the quiet rule the alert ledger; without it, no quiet proposal.
 //
 // The queue (section 3, item 2): the lessons a cut trial left last night (queue-state.json `lead`) first; then open drafts with
 // no verdict yet (oldest first); then open drafts with an older verdict (oldest verdict first); then confirmed entries, current
@@ -81,6 +83,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+// The store's delta format (pi-durable documents), as extract.ts applies it to the names document.
+import { apply as applyDelta } from "@earendil-works/chord/delta";
 import { createMemory, currentOf, suspendedOf, type MemoryDraft } from "../../broker/memory.ts";
 import { activeEpoch, readEpoch } from "./epoch.ts";
 import { historian, type HistorianItem } from "./historian.ts";
@@ -535,14 +540,44 @@ function markerVerdict(evalDir: string, night: string, it: PlanItem, combo: Comb
 	return { v: { verdict: v.verdict, open: { n: o.n, mean: r3(o.mean), lo: r3(o.lo), hi: r3(o.hi) }, sealed: sealedAgg, floors: [...v.floors], cases: m.cases, sealedCases: m.sealedCases } };
 }
 
+/** The agent's alert ledger (src/ledger.ts Ledger: the session document of this kind in the agent's store). */
+const LEDGER_KIND = "vmh000.alert-ledger";
+
+/**
+ * RSI R1 final review (ruling F3): the recurring-alert ledger from the nightly's COPY of the agent's store (agent.sqlite, the
+ * read-only docker cp copy intake reads too; the ledger is a session document there, not a file of its own). Opened read-only;
+ * the newest live document of the ledger's kind, its newest base revision with every later delta applied (as extract.ts
+ * readNames reads the names document). Null when the copy is missing, empty or unreadable, or holds no ledger of the right
+ * shape: the caller then makes no QUIET proposal tonight (an absent ledger proves no quiet).
+ */
+export function readLedgerCopy(storeCopy: string | undefined): { byId: Record<string, unknown> } | null {
+	if (!storeCopy) return null;
+	let db: InstanceType<typeof DatabaseSync> | null = null;
+	try {
+		if (!fs.statSync(storeCopy).size) return null;
+		db = new DatabaseSync(storeCopy, { readOnly: true });
+		const doc: any = db.prepare("SELECT id FROM documents WHERE kind = ? AND retired_at IS NULL ORDER BY id DESC LIMIT 1").get(LEDGER_KIND);
+		if (!doc) return null;
+		const base: any = db.prepare("SELECT seq, content FROM document_revisions WHERE document_id = ? AND kind = 'base' ORDER BY seq DESC LIMIT 1").get(doc.id);
+		if (!base) return null;
+		let value: any = JSON.parse(base.content);
+		for (const r of db.prepare("SELECT content FROM document_revisions WHERE document_id = ? AND seq > ? ORDER BY seq").all(doc.id, base.seq) as any[]) value = applyDelta(value, JSON.parse(r.content));
+		return value && typeof value === "object" && value.byId && typeof value.byId === "object" && !Array.isArray(value.byId) ? value : null;
+	} catch { return null; }
+	finally { try { db?.close(); } catch { /* read-only */ } }
+}
+
 /**
  * Task 6: tonight's historian proposals (historian.ts) from the nightly's COPIES of the agent's reports.json and the memory's
  * entries.jsonl. Either copy missing or unreadable (or the memory copy failing its chain check): no proposals, said once,
  * never fatal (the trial verdicts are recorded either way). Only CURRENT entries count (currentOf leaves suspended and retracted
- * ones out). No ledger copy and no plan facts exist in the nightly, so the quiet rule rests on the reports alone and an entry
- * that names plans is never called quiet.
+ * ones out). No plan facts exist in the nightly, so an entry that names plans is never called quiet.
+ * RSI R1 final review (ruling F3, spec section 7 "no match in the kept history (reports, ledger)"): the quiet rule also reads the
+ * ledger from the store copy (`storeCopy`). Without a readable ledger NO quiet proposal is made tonight (said once): a weekly
+ * benign alert shows only in the ledger after its first report, so reports alone would call its lesson quiet falsely. The
+ * ignored rule needs only the reports and still runs.
  */
-export function historianList(reportsCopy: string | undefined, entriesCopy: string | undefined, now: Date, note?: (m: string) => void): HistorianItem[] {
+export function historianList(reportsCopy: string | undefined, entriesCopy: string | undefined, now: Date, note?: (m: string) => void, storeCopy?: string): HistorianItem[] {
 	if (!reportsCopy || !entriesCopy) return [];
 	try {
 		const raw = JSON.parse(fs.readFileSync(reportsCopy, "utf8"));
@@ -560,7 +595,11 @@ export function historianList(reportsCopy: string | undefined, entriesCopy: stri
 		}
 		const reinstatedAt = new Map<string, number>();
 		for (const e of chain) { const t = reAt.get(rootOf.get(e.id) ?? ""); if (t !== undefined && Number.isFinite(t)) reinstatedAt.set(e.id, t); }
-		return historian(facts.entries, reports, null, undefined, now.getTime(), reinstatedAt);
+		const ledger = readLedgerCopy(storeCopy);
+		const items = historian(facts.entries, reports, ledger, undefined, now.getTime(), reinstatedAt);
+		if (ledger) return items;
+		if (items.some((x) => x.rule === "quiet")) note?.("trials: the historian read no alert ledger tonight; no quiet proposals");
+		return items.filter((x) => x.rule !== "quiet");
 	} catch { note?.("trials: the historian read no reports or memory tonight"); return []; }
 }
 
@@ -576,7 +615,7 @@ function variantMarker(evalDir: string, night: string, it: VariantItem, combo: C
 }
 
 /** Record the night (see the header): latest.json, history.jsonl, queue-state.json. Throws when the night has no plan. */
-export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMap<string, number>; now: Date; note?: (m: string) => void; reportsCopy?: string; entriesCopy?: string }): { latest: Latest; counts: Counts } {
+export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMap<string, number>; now: Date; note?: (m: string) => void; reportsCopy?: string; entriesCopy?: string; storeCopy?: string }): { latest: Latest; counts: Counts } {
 	if (!isNight(o.night)) throw new Error("night must be a date such as 2026-12-16");
 	let plan: Plan;
 	try { plan = JSON.parse(fs.readFileSync(planFile(o.evalDir, o.night), "utf8")); } catch { throw new Error(`no trial plan for ${o.night}`); }
@@ -657,7 +696,7 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	catch { o.note?.("trials: lab candidates could not be checked for expiry tonight"); }
 
 	const latest: Latest = { version: 1, night: o.night, at: o.now.toISOString(), model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch,
-		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note), lab: labItems };
+		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note, o.storeCopy), lab: labItems };
 	dir700(trialsDir(o.evalDir));
 	writeAtomic600(path.join(trialsDir(o.evalDir), LATEST_FILE), JSON.stringify(latest, null, 2) + "\n");
 
@@ -721,7 +760,7 @@ if (import.meta.main) {
 			for (const n of q.notes) say(n);
 			if (q.lines.length) process.stdout.write(q.lines.join("\n") + "\n");
 		} else if (cmd === "record") {
-			const r = recordNight({ evalDir, night, ran: readRan(need("--ran")), now, note: say, reportsCopy: get("--reports"), entriesCopy: get("--entries") });
+			const r = recordNight({ evalDir, night, ran: readRan(need("--ran")), now, note: say, reportsCopy: get("--reports"), entriesCopy: get("--entries"), storeCopy: get("--store") });
 			console.log(JSON.stringify(r.counts));
 		} else {
 			say("usage: node agent/eval/trials-night.ts mode|queue|record ... (see the header)");

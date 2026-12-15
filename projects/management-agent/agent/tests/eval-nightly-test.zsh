@@ -489,6 +489,8 @@ fresh
 job_run EVAL_NOW_S=$MON_0200 EVAL_DOCKER=$S/fake-docker STUB_CTR=$S/ctr EVAL_TRIALS_CMD=$S/bin/stub-trials
 t "copies: reports.json copied from the container and handed to record" grep -qE -- "--reports $E/\.nightly-[A-Za-z0-9]+/reports\.json" $O.record-args
 t "copies: reports.json read through the same stub docker" grep -q 'docker cp vmh000-agent:/data/reports.json' $O.docker
+# Ruling F3: the store copy (which holds the alert ledger) is handed to record for the historian's quiet rule.
+t "F3: record is given the store copy (the ledger) from the same docker cp" grep -qE -- "--store $E/\.nightly-[A-Za-z0-9]+/agent\.sqlite" $O.record-args
 rm -f $S/ctr/reports.json
 fresh
 job_run EVAL_NOW_S=$MON_0200 EVAL_DOCKER=$S/fake-docker STUB_CTR=$S/ctr EVAL_TRIALS_CMD=$S/bin/stub-trials
