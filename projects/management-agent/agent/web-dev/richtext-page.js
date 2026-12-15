@@ -32,11 +32,12 @@ function stray(root) {
 	return bad;
 }
 
-/** Median render time (ms) of src over n runs, after one warm-up. */
-function timeRender(src, n = 5) {
+/** Median render time (ms) of src over n runs, after one warm-up; with `layout`, each run also forces style and layout. */
+function timeRender(src, n = 5, layout = false) {
 	show(src);
+	if (layout) void document.body.offsetHeight;
 	const ts = [];
-	for (let i = 0; i < n; i++) { const t = performance.now(); show(src); ts.push(performance.now() - t); }
+	for (let i = 0; i < n; i++) { const t = performance.now(); const r = show(src); if (layout) { void r.getBoundingClientRect(); void document.body.offsetHeight; } ts.push(performance.now() - t); }
 	return ts.sort((a, b) => a - b)[Math.floor(n / 2)];
 }
 

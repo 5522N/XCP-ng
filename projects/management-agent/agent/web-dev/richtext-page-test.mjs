@@ -180,10 +180,11 @@ try {
 		// The worst case for the highlighter: three fences just under HL_LIMIT, dense with tokens (about 200 KB in all).
 		const dense = ("\`\`\`ts\\n" + "let a = 1; // c\\n".repeat(4000) + "\`\`\`\\n\\n").repeat(3);
 		const r = { proseKB: prose.length >> 10, prose: __rt.timeRender(prose), fenceKB: fence.length >> 10, fence: __rt.timeRender(fence), oneKB: one.length >> 10, one: __rt.timeRender(one), denseKB: dense.length >> 10, dense: __rt.timeRender(dense), denseSpans: document.querySelectorAll("#out span[class^=hl-]").length, notes: [...document.querySelectorAll("#out .rt-note")].filter((x) => x.textContent === "not highlighted: this answer holds too much code").length };
-		// The 50 ms figures are DOM build and attach only; this one adds a forced layout (style and layout of the 200 KB message).
-		const t0 = performance.now(); __rt.show(prose); void document.body.offsetHeight; r.proseWithLayout = performance.now() - t0;
+		// The 50 ms figures are DOM build and attach only; these add a forced layout (fix round 3), median of 3 each.
+		r.proseWithLayout = __rt.timeRender(prose, 3, true); r.fenceWithLayout = __rt.timeRender(fence, 3, true); r.oneWithLayout = __rt.timeRender(one, 3, true); r.denseWithLayout = __rt.timeRender(dense, 3, true);
 		return r; })()`);
-	check("time: the 200 KB message with a forced layout takes under 200 ms", timing.proseWithLayout < 200, timing.proseWithLayout.toFixed(1));
+	check("time: each 200 KB message with a forced layout takes under 150 ms", timing.proseWithLayout < 150 && timing.fenceWithLayout < 150 && timing.oneWithLayout < 150 && timing.denseWithLayout < 150,
+		JSON.stringify({ prose: timing.proseWithLayout, fence: timing.fenceWithLayout, one: timing.oneWithLayout, dense: timing.denseWithLayout }));
 	check("time: a 200 KB message renders in under 50 ms (median of 5, DOM build and attach)", timing.prose < 50 && timing.fence < 50 && timing.one < 50 && timing.dense < 50 && timing.denseSpans <= 24000 && timing.notes === 2, JSON.stringify(timing));
 	const MB = 1 << 20;
 	const big = await ev(`(() => { const out = {}; const cases = { brackets: "[".repeat(${MB}), stars: "*a ".repeat(${MB / 3}), quotes: Array.from({ length: 3000 }, (_, i) => ">".repeat(i + 1) + " q").join("\\n"),
@@ -203,11 +204,28 @@ try {
 		const K = 200 * 1024; const all = R.repeat(K), alt = ("a" + R).repeat(K / 2), altCode = "\`\`\`ts\\n" + ("a" + R).repeat(K / 2) + "\\n\`\`\`";
 		const res = { one, raw1: BIDI.test(r1.textContent) };
 		for (const [k, v] of Object.entries({ all, alt, altCode })) { res[k] = __rt.timeRender(v); const h = document.querySelector("#out .rich"); res[k + "Spans"] = h.querySelectorAll("span.rt-bidi").length; res[k + "Raw"] = BIDI.test(h.textContent); res[k + "Stray"] = __rt.stray(h).length; }
-		res.altText = document.querySelector("#out .rich").textContent.includes("a" + String.fromCharCode(0x27e8) + "U+202E" + String.fromCharCode(0x27e9) + "a"); return res; })()`);
+		res.altEscapes = document.querySelector("#out .rich").textContent.split(String.fromCharCode(0x27e8) + "U+202E" + String.fromCharCode(0x27e9)).length - 1; return res; })()`);
 	check("bidi: one escape span per run of controls, with its count or its groups", runs.one.join("|") === "\u27e8U+202E \u00d7200\u27e9|\u27e8U+202E \u00d72 U+2066\u27e9" && !runs.raw1, JSON.stringify(runs.one));
-	check("bidi: 200 KB of U+202E and 200 KB alternating control/letter each build in under 50 ms, escape spans capped, no raw control",
+	check("bidi: 200 KB of U+202E and 200 KB alternating control/letter each build in under 50 ms, escape spans capped, no raw control, no plain-text escape past the cap",
 		runs.all < 50 && runs.alt < 50 && runs.altCode < 50 && runs.allSpans === 1 && runs.altSpans <= 2000 && runs.altCodeSpans <= 2000 && !runs.allRaw && !runs.altRaw && !runs.altCodeRaw
-		&& runs.allStray + runs.altStray + runs.altCodeStray === 0 && runs.altText, JSON.stringify(runs));
+		&& runs.allStray + runs.altStray + runs.altCodeStray === 0 && runs.altEscapes === 2000, JSON.stringify(runs));
+
+	// ---- fix round 3: past the cap, controls are dropped with one note; build + forced layout stays fast -----------------------
+	const drop = await ev(`(() => { const R = __rt.RLO, LRI = String.fromCharCode(0x2066), BIDI = /[\\u202a-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]/, K = 200 * 1024;
+		const res = {};
+		for (const [k, v] of Object.entries({ aR: ("a" + R).repeat(K / 2), aRL: ("a" + R + LRI).repeat(Math.floor(K / 3)), pure: R.repeat(K) })) {
+			res[k] = __rt.timeRender(v, 3, true); const h = document.querySelector("#out .rich");
+			res[k + "Spans"] = h.querySelectorAll("span.rt-bidi").length; res[k + "Raw"] = BIDI.test(h.textContent);
+			res[k + "Notes"] = [...h.querySelectorAll("div.rt-note.rt-bidi-note")].map((x) => x.textContent); res[k + "Stray"] = __rt.stray(h).length; }
+		const small = __rt.show("a" + R + "b"); res.smallNotes = small.querySelectorAll(".rt-bidi-note").length;
+		const past = __rt.show(("a" + R).repeat(2100) + "\\n\\n" + "[lab" + R + "el](https://example.org/x) and https://example.org/y " + R + "\\n\\nclean https://example.org/z");
+		res.pastLinks = [...past.querySelectorAll("a")].map((a) => a.getAttribute("href")); res.pastNote = past.querySelector(".rt-bidi-note")?.textContent;
+		return res; })()`);
+	check("bidi: past the cap the controls are dropped with ONE note counting them; no raw control; spans capped",
+		drop.aRSpans === 2000 && drop.aRNotes.join() === "100400 more direction-control characters were removed" && drop.aRLSpans === 2000 && drop.aRLNotes.length === 1
+		&& drop.pureSpans === 1 && drop.pureNotes.length === 0 && drop.smallNotes === 0 && !drop.aRRaw && !drop.aRLRaw && !drop.pureRaw && drop.aRStray + drop.aRLStray + drop.pureStray === 0, JSON.stringify(drop));
+	check("bidi: a dropped control still blocks a link on its line range; a clean line still links", drop.pastLinks.join() === "https://example.org/z" && drop.pastNote === "102 more direction-control characters were removed", JSON.stringify({ links: drop.pastLinks, note: drop.pastNote }));
+	check("time: 200 KB of a<RLO>, a<RLO><LRI> and pure U+202E each build AND lay out in under 150 ms", drop.aR < 150 && drop.aRL < 150 && drop.pure < 150, JSON.stringify({ aR: drop.aR, aRL: drop.aRL, pure: drop.pure }));
 
 	check("page: no exception, error log or dialog", problems.length === 0 && dialogs.length === 0, [...problems, ...dialogs].join(" | "));
 } finally {

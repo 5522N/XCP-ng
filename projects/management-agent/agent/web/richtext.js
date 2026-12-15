@@ -522,17 +522,25 @@ export const INERT_CTX = Object.freeze({ streaming: true });
 
 export function renderRich(src, ctx = {}) {
 	const frag = document.createDocumentFragment();
-	const st = { spans: 0, bidi: 0 }; // spans made so far in this message (SPAN_BUDGET), bidi escape spans (BIDI_SPAN_CAP)
+	// spans made so far in this message (SPAN_BUDGET), bidi escape spans (BIDI_SPAN_CAP), bidi controls dropped past the cap
+	const st = { spans: 0, bidi: 0, dropped: 0 };
 	const outer = budget;
 	budget = st;
 	try { for (const b of parseRich(src)) frag.append(renderBlock(b, ctx ?? {}, st)); }
 	finally { budget = outer; }
+	if (st.dropped) {
+		const note = el("div", "rt-note rt-bidi-note");
+		note.append(document.createTextNode(`${st.dropped} more direction-control character${st.dropped === 1 ? " was" : "s were"} removed`));
+		frag.append(note);
+	}
 	return frag;
 }
 
 function el(tag, cls) { const e = document.createElement(tag); if (cls) e.className = cls; return e; }
-/** At most this many bidi escape spans per message (each also counts against SPAN_BUDGET); past it an escape is plain text
- *  inside the surrounding text node. Fix round 2: one span per control cost 131 ms for 200 KB of U+202E. */
+/** At most this many bidi escape spans per message (each also counts against SPAN_BUDGET). Past it the remaining controls
+ *  are DROPPED (never drawn, raw or escaped) and one note at the message's end counts them (fix round 3, lead's ruling:
+ *  escapes merged as plain text made Chrome's layout take 10-19 s on 200 KB). Link decisions are made on the parsed text,
+ *  so a dropped control still blocks a link on its line range. */
 export const BIDI_SPAN_CAP = 2000;
 const LANGLE = String.fromCharCode(0x27e8), RANGLE = String.fromCharCode(0x27e9), TIMES = String.fromCharCode(0xd7);
 // The message being rendered (set by renderRich for its synchronous run): its span count and bidi escape count.
@@ -553,20 +561,19 @@ function bidiLabel(run) {
 }
 
 /** Text for the page: a plain text node, or (when it holds bidi controls) text with each RUN of controls replaced by a
- *  visible escape: a span.rt-bidi while the message's caps allow, else the same escape as plain text. No raw control
- *  ever reaches the screen (review C1). */
+ *  visible escape in a span.rt-bidi while the message's caps allow; past them the run is dropped and counted for the
+ *  message's closing note. No raw control ever reaches the screen (review C1). */
 function txt(v) {
 	if (!BIDI.test(v)) return document.createTextNode(v);
 	const frag = document.createDocumentFragment();
 	let at = 0, pending = "";
 	for (const m of v.matchAll(BIDI_RUNS)) {
 		pending += v.slice(at, m.index);
-		const label = bidiLabel(m[0]);
 		at = m.index + m[0].length;
-		if (budget && (budget.bidi >= BIDI_SPAN_CAP || budget.spans >= SPAN_BUDGET)) { pending += label; continue; }
+		if (budget && (budget.bidi >= BIDI_SPAN_CAP || budget.spans >= SPAN_BUDGET)) { budget.dropped += m[0].length; continue; }
 		if (pending) { frag.append(document.createTextNode(pending)); pending = ""; }
 		const esc = el("span", "rt-bidi");
-		esc.append(document.createTextNode(label));
+		esc.append(document.createTextNode(bidiLabel(m[0])));
 		frag.append(esc);
 		if (budget) { budget.bidi++; budget.spans++; }
 	}
