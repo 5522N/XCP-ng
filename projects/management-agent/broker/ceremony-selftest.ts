@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAudit } from "./audit.ts";
 import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, DENY_PUSH_TITLE, denyPushText, DISMISS_PUSH_TITLE, dismissPushText, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_LOG_EVERY_MS, THROTTLE_TEXT, WITHDRAW_ON_CONSOLE } from "./ceremony.ts";
-import { batchHash, createMemory } from "./memory.ts";
+import { batchHash, createMemory, MemoryError } from "./memory.ts";
 import { createPlans, planDigest } from "./plans.ts";
 import { createWebAuthn, ORIGIN_BROKER, RP_ID } from "./webauthn.ts";
 
@@ -591,6 +591,7 @@ export async function ceremonySelftest(check: Check) {
 			const ss = createMemory(sdir, { now: () => new Date(t), scrub: (x: string) => x, planExists: () => false });
 			// RSI R1 Task 5: each card's TRIAL line comes from trialOf (here a fixed fake that the checks switch); never hashed.
 			let trialWord: string | null = "hurts";
+			let prepareBroken = false; // fix round 1, item 5: the dry run meets a broken file (a 500 from the store)
 			const sc = createCeremony({
 				plans: () => pp as any, wa: () => wa as any, audit: () => null, now, VerbError,
 				respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
@@ -598,7 +599,7 @@ export async function ceremonySelftest(check: Check) {
 				logmd: async () => {}, push: async () => {}, setTimer: () => ({}), clearTimer: () => {},
 				memory: () => ({ openDrafts: () => ss.openDrafts(), getDraft: (id: string) => ss.getDraft(id), validate: (c: unknown) => ss.validate(c), ownedDrafts: () => ss.ownedDraftIds(), current: () => ss.current(),
 					suspended: () => (ss as any).suspended(), setDraft: (id: string, status: any) => ss.setDraft(id, status),
-					prepare: (items: any[]) => ss.prepare(items as any),
+					prepare: (items: any[]) => { if (prepareBroken) throw new MemoryError(500, "memory file is broken: line 3 at /Users/someone/secret-path"); return ss.prepare(items as any); },
 					trialOf: (d: any) => (trialWord === null ? null : { state: "tested", verdict: trialWord, night: "2026-12-16", text: `${trialWord} · 3 cases · 2026.12.16`, warn: trialWord === "hurts", origin_unknown: false, earlier: [], draft: d.id }),
 					write: async (items: any[], rec: any) => {
 						const lines = ss.prepare(items as any);
@@ -649,6 +650,11 @@ export async function ceremonySelftest(check: Check) {
 				const hC = json((await SP("/ceremony/memory/options", { drafts: [{ id: dRei.id }] })).text)?.purpose_hash;
 				const noTrial = json((await rawHttp(sport, "GET", "/ceremony/memory/drafts", page)).text);
 				trialWord = "hurts";
+				prepareBroken = true;
+				const b500 = await SP("/ceremony/memory/options", { drafts: [{ id: dRei.id }] });
+				prepareBroken = false;
+				check("memory R1 T5 (fix 5): a broken file met by the review's dry run answers 500 'internal error' only (never a 409 carrying the store's message)",
+					b500.status === 500 && json(b500.text)?.error === "internal error" && !b500.text.includes("secret-path"), `${b500.status} ${b500.text.slice(0, 120)}`);
 				check("memory R1 T5: the trial line is NOT in the batch hash (hurts, helps and no trial line give one purpose hash); without a trial line a card has no trial field",
 					typeof hA === "string" && hA === hB && hB === hC && (noTrial?.drafts ?? []).every((x: any) => !("trial" in x)), `${hA} ${hB} ${hC}`);
 				const two = { drafts: [{ id: dRei.id }, supBody] };

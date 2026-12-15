@@ -382,7 +382,9 @@ export function createCeremony(d: CeremonyDeps) {
 		const items = drafts.map((dr: any, i: number) => ({ kind: dr.kind, content: repeatsHead(dr.kind) ? null : contents[i],
 			meta: { author: "owner", draft: dr.id, assertion: DRY_ASSERTION, ...(dr.target !== undefined ? { target: dr.target } : {}), ...(dr.reason !== undefined ? { reason: dr.reason } : {}) } }));
 		try { m.prepare(items); } catch (e: any) {
-			if (!(e instanceof MemoryError)) throw e;
+			// Fix round 1 (review item 5): a broken file (500) is rethrown unchanged, so this tokenless page answers only "internal
+			// error" (handle()) and never carries the store's message.
+			if (!(e instanceof MemoryError) || e.status >= 500) throw e;
 			const byTarget = new Map<string, string[]>();
 			for (const dr of drafts) if (dr.kind !== "entry" && typeof dr.target === "string") byTarget.set(dr.target, [...(byTarget.get(dr.target) ?? []), `${dr.id} (${dr.kind})`]);
 			const clash = [...byTarget.entries()].find(([, ds]) => ds.length > 1);

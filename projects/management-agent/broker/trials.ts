@@ -111,6 +111,11 @@ export function isNight(s: unknown): s is string {
 }
 /** Local midnight at the start of a night (the nightly's night is its local start date). */
 const nightStart = (night: string): number => { const [y, m, d] = night.split("-").map(Number); return new Date(y, m - 1, d).getTime(); };
+/** The local calendar date of a time, YYYY-MM-DD. */
+export const localDate = (t: Date) => `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+/** Fix round 1 (review item 2): the latest night the broker accepts: tomorrow's local date (one day of clock skew at most). A
+ *  done marker or a latest.json of a later night is refused: it would otherwise stand as "newest" for good, or never go stale. */
+export const latestAcceptedNight = (now: Date) => localDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12));
 /** "2026-12-16" as the cards write it: "2026.12.16". */
 const dotted = (night: string) => night.replace(/-/g, ".");
 
@@ -216,6 +221,7 @@ export function readTrialsView(evalDir: string, now: Date, scorer: () => string 
 	const v = validateLatest(text);
 	if ("why" in v) return { state: "refused", why: v.why, night: v.night };
 	const latest = v.latest;
+	if (latest.night > latestAcceptedNight(now)) return { state: "refused", why: "names a night in the future", night: latest.night };
 	if (!existsSync(doneMarker(evalDir, latest.night))) return { state: "waiting", night: latest.night };
 	const known = scorer();
 	if (!known || latest.scorer !== known) return { state: "refused", why: "was made by a scorer version the broker does not know", night: latest.night };
@@ -341,7 +347,7 @@ export type TrialState = {
 	/** per SUSPEND line id: the retract and reinstate drafts filed (or found open) for it (ruling T2a); filed once each */
 	pairs: Record<string, { retract?: string; reinstate?: string }>;
 	/** drafts the broker filed by its weak-harm or historian rules, and when the owner dismissed them (for the cooldowns) */
-	filed: { draft: string; entry: string; rule: "weak-harm" | "historian"; at: string; closed?: "dismissed" | "confirmed" | "expired"; closed_at?: string }[];
+	filed: { draft: string; entry: string; rule: "weak-harm" | "historian"; at: string; night?: string; closed?: "dismissed" | "confirmed" | "expired"; closed_at?: string }[];
 	/** weak-harm drafts refused on their night (the cap, a clash), tried again on later nights while the entry stays as it was */
 	weak: { entry: string; hash: string; night: string }[];
 	/** after a suspension answered 500: no new try before this time (ISO) */ retry_after?: string;
@@ -404,13 +410,19 @@ async function noteOnce(d: TrialsDeps, key: string, text: string): Promise<void>
 }
 const one = (t: string) => String(t).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").slice(0, 300);
 
-/** The newest done marker's night in <eval>/nightly (names of the form YYYY-MM-DD.done only), or null. */
-function newestMarker(evalDir: string): string | null {
+/** The newest done marker's night in <eval>/nightly (names of the form YYYY-MM-DD.done only, never later than `max`), or null;
+ *  `future` names the newest marker refused for being later than `max` (fix round 1, review item 2). */
+function newestMarker(evalDir: string, max: string): { best: string | null; future: string | null } {
 	let names: string[] = [];
-	try { names = readdirSync(join(evalDir, "nightly")); } catch { return null; }
-	let best: string | null = null;
-	for (const n of names) { const night = n.endsWith(".done") ? n.slice(0, -5) : ""; if (isNight(night) && (best === null || night > best)) best = night; }
-	return best;
+	try { names = readdirSync(join(evalDir, "nightly")); } catch { return { best: null, future: null }; }
+	let best: string | null = null, future: string | null = null;
+	for (const n of names) {
+		const night = n.endsWith(".done") ? n.slice(0, -5) : "";
+		if (!isNight(night)) continue;
+		if (night > max) { if (future === null || night > future) future = night; continue; }
+		if (best === null || night > best) best = night;
+	}
+	return { best, future };
 }
 
 /** Record the owner's dismissals (and other ends) of the drafts the broker filed, for the cooldowns. Returns whether it changed. */
@@ -475,7 +487,9 @@ export async function runTrialsTick(d: TrialsDeps): Promise<TrialsTickResult> {
 		}
 		// Dismissals are noticed on every tick (cheap: the store reads the drafts every minute anyway), while any filed draft is open.
 		if (state.filed.some((f) => !f.closed)) { try { dirty = sweepFiled(state, d.store.drafts(), d.now) || dirty; } catch { /* the drafts file is broken: next tick */ } }
-		const marker = newestMarker(d.evalDir);
+		const nm = newestMarker(d.evalDir, latestAcceptedNight(d.now));
+		if (nm.future) await noteOnce(d, `future|${nm.future}`, `Lesson trials marker refused** (broker): eval/nightly/${nm.future}.done names a night later than tomorrow; it is ignored (the clock or the file is wrong).`);
+		const marker = nm.best;
 		const save = () => { try { writeState(d.stateFile, state); } catch (e: any) { void noteOnce(d, `write|${e?.code ?? "failed"}`, `Lesson trials state not written** (broker): memory/trial-state.json could not be written (${one(e?.code ?? "write failed")}); the broker may look at the same night again.`); } };
 		if (!marker || marker === state.seen) { if (dirty) save(); return out; }
 		const view = readTrialsView(d.evalDir, d.now, d.scorer);
@@ -582,6 +596,9 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 	const current = new Map(d.store.current().map((e) => [e.id, e]));
 	const all = d.store.allEntries();
 	const weakWanted: { entry: string; hash: string; cases: number }[] = [];
+	// Fix round 1 (review items 1, 3): written at once after each suspension and each filed draft, so a fault or crash later in
+	// the same night loses neither a held push nor the count of drafts filed (the night's retry continues from there).
+	const saveNow = () => { try { writeState(d.stateFile, state); } catch { /* the final save, or the next try, writes it */ } };
 
 	// 1. Suspension (spec section 6), CURRENT confirmed entries only, from TONIGHT's verdict (never a history scan alone: an entry
 	//    the owner reinstated is not suspended again for an old night's verdict).
@@ -603,7 +620,8 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 			if (strong && !exempt) { rule = "trial-harm"; nights = last2.map((h) => h.night); }
 			// Weaker evidence (one night, fewer than 3 cases, or inside the reinstate exemption): a retract draft only. The sealed
 			// aggregate counts too: a sealed "hurts" tonight is weak evidence of harm on its own.
-			else if (t.verdict === "hurts" || (!("tooFew" in t.sealed) && t.sealed.verdict === "hurts")) weakWanted.push({ entry: id, hash, cases: t.cases + t.sealedCases });
+			// Ruling T5d: the sealed aggregate counts only when the open side gives no verdict of its own (harmNight).
+			else if (harmNight({ verdict: t.verdict, sealedVerdict: "tooFew" in t.sealed ? "too few" : t.sealed.verdict })) weakWanted.push({ entry: id, hash, cases: t.cases + t.sealedCases });
 		}
 		if (!rule) continue;
 		try {
@@ -619,12 +637,16 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 		// first tick inside the window; kept in the state file so a restart does not lose or repeat it).
 		if (pushWindow(d.now)) d.push(trialSuspendTitle(id), TRIAL_SUSPEND_TEXT);
 		else state.held_pushes = [...(state.held_pushes ?? []).filter((x) => x !== id), id];
+		saveNow();
 		await Promise.resolve(d.log(`Lesson suspended** (broker, trial rule ${rule}): ${id} is withheld from triage (${rule === "trial-floor" ? `a floor breach with the lesson on ${nights[0]}` : `hurts on ${nights.join(" and ")}`}); a retract and a reinstate draft follow for the owner. Nothing is deleted: one Touch ID reinstates it.`)).catch(() => false);
 	}
 
 	// 2. The drafts every suspension is owed (ruling T2a): see owePairs.
 	const f = filer(d, out);
-	const { openOf, file } = f;
+	const { file } = f;
+	// Spec Resolved item 7 (ruling T5f): a weak-harm or historian retract is skipped while ANY open draft names the entry,
+	// whatever its kind (the T2a pair is filed together in owePairs and is exempt from this).
+	const openAny = (target: string) => f.drafts.some((x) => x.status === "open" && x.target === target);
 	await owePairs(d, state, f);
 
 	// 3. Weak harm (spec section 6): one retract draft by "trial" per entry, never while a retract draft for it is open, and not
@@ -638,22 +660,24 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 	for (const w of weak.values()) {
 		const e = current.get(w.entry);
 		if (!e || entryLesson(e, false).hash !== w.hash) continue;
-		if (openOf("retract", w.entry) || inCooldown(state, w.entry, "weak-harm", d.now)) continue;
+		if (openAny(w.entry) || inCooldown(state, w.entry, "weak-harm", d.now)) continue;
 		const r = await file("retract", w.entry, "trial", TRIAL_CONVERSATION, weakHarmReason(w.entry, w.night, w.cases ?? L.lessons[w.entry]?.cases ?? 0));
 		if (r === "later") nextWeak.push({ entry: w.entry, hash: w.hash, night: w.night });
-		else if (r !== "refused") state.filed.push({ draft: r, entry: w.entry, rule: "weak-harm", at: d.now.toISOString() });
+		else if (r !== "refused") { state.filed.push({ draft: r, entry: w.entry, rule: "weak-harm", at: d.now.toISOString(), night: L.night }); saveNow(); }
 	}
 	state.weak = nextWeak;
 
 	// 4. The historian (spec section 7): a retract draft by "historian" per listed CURRENT entry, at most 3 a night, never while a
 	//    retract draft for it is open, not again for 90 days after a dismissal. Never a suspension. The list is recomputed every
 	//    night, so a refused one is simply proposed again by the next night's list.
-	let hist = 0;
+	// Fix round 1 (review item 1): the cap counts the historian drafts already filed for THIS night (a night retried part-way
+	// through starts from there), each recorded and saved as soon as it is filed.
+	let hist = state.filed.filter((x) => x.rule === "historian" && x.night === L.night).length;
 	for (const h of L.historian) {
 		if (hist >= HISTORIAN_PER_NIGHT) break;
-		if (!current.has(h.id) || openOf("retract", h.id) || inCooldown(state, h.id, "historian", d.now)) continue;
+		if (!current.has(h.id) || openAny(h.id) || inCooldown(state, h.id, "historian", d.now)) continue;
 		const r = await file("retract", h.id, "historian", HISTORIAN_CONVERSATION, historianReason(h.rule));
-		if (r !== "later" && r !== "refused") { state.filed.push({ draft: r, entry: h.id, rule: "historian", at: d.now.toISOString() }); hist++; }
+		if (r !== "later" && r !== "refused") { state.filed.push({ draft: r, entry: h.id, rule: "historian", at: d.now.toISOString(), night: L.night }); hist++; saveNow(); }
 	}
 
 	// 5. The lab list (E1, roadmap RSI R1 Task 12) is not acted on yet: Task 12 files its drafts (by "lab", at most 3 a week).

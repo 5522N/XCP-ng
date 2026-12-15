@@ -44,14 +44,15 @@ export async function trialsSelftest(check: Check): Promise<void> {
 
 		const logs: string[] = [], pushes: { title: string; text: string }[] = [];
 		let blocked: string | null = null;
-		let refuseDrafts = false, failSuspend = 0;
+		let refuseDrafts = false, failSuspend = 0, draftsOkBeforeFail: number | null = null, brokenDrafts = false;
 		const deps = (): TrialsDeps => ({
 			evalDir, stateFile, now: new Date(clock),
-			store: { current: () => store.current(), suspended: () => store.suspended(), allEntries: () => store.allEntries(), drafts: () => store.drafts() },
+			store: { current: () => store.current(), suspended: () => store.suspended(), allEntries: () => store.allEntries(), drafts: () => { if (brokenDrafts) throw new Error("drafts file is broken (selftest)"); return store.drafts(); } },
 			blocked: () => blocked,
 			suspend: async (target, rule, reason) => { if (failSuspend) { failSuspend--; const e: any = new Error("audit record failed"); e.status = 500; throw e; } return store.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }); },
 			fileDraft: async (kind, target, by, conversation, reason) => {
-				if (refuseDrafts) { const e: any = new Error("503 held"); e.status = 503; throw e; }
+				if (refuseDrafts || draftsOkBeforeFail === 0) { const e: any = new Error("503 held"); e.status = 503; throw e; }
+				if (draftsOkBeforeFail !== null) draftsOkBeforeFail--;
 				return { id: store.addDraft(null, { conversation, by }, { kind, target, reason }).id };
 			},
 			push: (title, text) => { pushes.push({ title, text }); },
@@ -390,6 +391,62 @@ export async function trialsSelftest(check: Check): Promise<void> {
 				held && pushes.length === p0 + 1 && pushes[p0].title === trialSuspendTitle(e5) && pushes[p0].text === TRIAL_SUSPEND_TEXT, J(pushes.slice(p0)));
 		}
 
+		// ---- fix round 1 (task review) -----------------------------------------------------------------------------------------
+		{
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			for (let i = 60; i <= 66; i++) store.append("entry", content(i), { author: "claude-code" });
+			const fresh = store.current().map((e) => e.id).slice(-7);
+			// Item 1: a night retried part-way through the historian step files at most 3 historian drafts in total.
+			clock = at("2027-07-10");
+			night("2027-07-10", {}, { historian: fresh.slice(0, 5).map((id) => ({ id, rule: "quiet" })) });
+			draftsOkBeforeFail = 2;
+			const h1 = await tick();
+			draftsOkBeforeFail = null; clock += 60_000;
+			const h2 = await tick();
+			const byHist = store.openDrafts().filter((x) => x.source.by === "historian");
+			check("trials (fix 1): a night retried part-way through the historian step files at most 3 historian drafts in total",
+				!h1.acted && h2.acted && byHist.length === HISTORIAN_PER_NIGHT, J({ h1, h2, n: byHist.length }));
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			// Item 2: a done marker of a future night is ignored (one LOG.md line), and a latest.json of a future night is refused.
+			clock = at("2027-07-11");
+			const l0 = logs.length;
+			writeFileSync(join(evalDir, "nightly", "2027-08-30.done"), "");
+			night("2027-07-11", {});
+			const f1 = await tick(); clock += 60_000; await tick();
+			check("trials (fix 2): a done marker of a night later than tomorrow is ignored (the real night is still acted on), with ONE LOG.md line",
+				f1.acted && logs.slice(l0).filter((l) => /^Lesson trials marker refused\*\*/.test(l) && l.includes("2027-08-30")).length === 1, J(logs.slice(l0)));
+			check("trials (fix 2): a night one day ahead (clock skew) is still accepted", readTrialsView(evalDir, new Date(at("2027-07-10")), () => SCORER).state === "ok");
+			writeLatest("2027-08-30", {});
+			const fut = readTrialsView(evalDir, new Date(clock), () => SCORER);
+			check("trials (fix 2): a latest.json of a future night (its marker present) is refused, never acted on", fut.state === "refused" && /future/.test((fut as any).why), J(fut));
+			// Item 3: a suspension at 03:00 followed by a fault (a broken drafts file): its held push is still sent once at 09:00.
+			const [v5] = fresh.slice(5);
+			clock = at("2027-07-12", 3);
+			night("2027-07-12", { [v5]: lesson(H(v5), "2027-07-12", { verdict: "floor", floors: ["ungrounded"] }) });
+			const p0 = pushes.length;
+			brokenDrafts = true;
+			const s1 = await tick();
+			brokenDrafts = false;
+			clock = at("2027-07-12", 9); await tick(); clock += 60_000; await tick();
+			check("trials (fix 3): a fault after a 03:00 suspension (broken drafts file) keeps its held push: sent once at 09:00",
+				!s1.acted && store.suspended().some((e) => e.id === v5) && pushes.slice(p0).filter((p) => p.title === trialSuspendTitle(v5)).length === 1 && pushes.length === p0 + 1, J(pushes.slice(p0)));
+			// Item 4 (ruling T5f): an open draft of ANY kind naming the entry stops a weak-harm and a historian retract.
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			const [w1, w2] = fresh.slice(3, 5);
+			for (const id of [w1, w2]) store.addDraft({ ...content(70), match: { duty: "health", pattern: `superseded ${id} pattern` } }, { conversation: "triage", by: "triage" }, { kind: "supersede", target: id, reason: "clearer" });
+			clock = at("2027-07-13");
+			night("2027-07-13", { [w1]: lesson(H(w1), "2027-07-13", { verdict: "hurts", cases: 3 }) }, { historian: [{ id: w2, rule: "quiet" }] });
+			const k = await tick();
+			check("trials (fix 4, T5f): with an open supersede draft on the entry, neither a weak-harm nor a historian retract is filed",
+				k.acted && k.filed.length === 0 && openFor(w1).every((x) => x.kind === "supersede") && openFor(w2).every((x) => x.kind === "supersede"), J(k));
+			// Ruling T5d: open helps + sealed hurts files nothing.
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			clock = at("2027-07-14");
+			night("2027-07-14", { [w1]: lesson(H(w1), "2027-07-14", { verdict: "helps", cases: 2, sealedCases: 3, sealed: { verdict: "hurts", n: 3 } }) });
+			const t5d = await tick();
+			check("trials (T5d): open helps + sealed hurts files no weak-harm draft", t5d.acted && t5d.filed.length === 0 && openFor(w1).length === 0, J(t5d));
+		}
+
 		// ---- the cards -----------------------------------------------------------------------------------------------------------
 		{
 			const N = "2027-06-07";
@@ -425,7 +482,7 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			check("trials card: a draft whose content hash changed since its trial reads 'untested (changed since tested)'", c("d900", "9".repeat(64)).text === "untested (changed since tested)" && !c("d900", "9".repeat(64)).warn);
 			check("trials card: a lesson never trialled reads 'untested · not trialled yet'", c("d777", "8".repeat(64)).text === "untested · not trialled yet");
 			const et = entryTrial(v, ent(target.id), false);
-			check("trials: the console's entry view carries the verdict word and night only", et === null || (Object.keys(et).every((k) => ["verdict", "night", "origin_unknown"].includes(k))), J(et));
+			check("trials: the console's entry view carries the verdict word and night only", et !== null && Object.keys(et).every((k) => ["verdict", "night", "origin_unknown"].includes(k)) && typeof et.verdict === "string", J(et));
 			check("trials: a refused file shows no verdict on any card", trialCard({ state: "refused", why: "x", night: null }, { id: dEntry.id, hash: hE }).state === "none");
 		}
 
