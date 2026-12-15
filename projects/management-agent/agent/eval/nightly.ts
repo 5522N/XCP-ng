@@ -396,8 +396,9 @@ export function p90Baseline(logText: string, beforeNight: string): (Speed & { ni
 	const nights: Speed[] = [];
 	let day = "";
 	for (const line of logText.split("\n")) {
-		const h = /^## (\d{4}-\d{2}-\d{2})\s*$/.exec(line);
-		if (h) { day = h[1]; continue; }
+		// A day heading as log-append.py writes it ("## YYYY-MM-DD"); the date is read as a prefix, so a heading with text after
+		// the date still counts. Any other "## " heading ends the day (its lines are never read as that day's).
+		if (line.startsWith("## ")) { const h = /^## (\d{4}-\d{2}-\d{2})\b/.exec(line); day = h ? h[1] : ""; continue; }
 		if (!day || day >= beforeNight || !/^\*\*\d{2}:\d{2} Eval nightly\*\* \(eval job\): /.test(line)) continue;
 		const m = /live p90 owner (?:(\d+(?:\.\d+)?) s|no calls), triage (?:(\d+(?:\.\d+)?) s|no calls)/.exec(line);
 		if (!m || (m[1] === undefined && m[2] === undefined)) continue;

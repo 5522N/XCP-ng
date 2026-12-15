@@ -205,6 +205,9 @@ check("speed from the status body", JSON.stringify(speedOf({ speed: { owner: { p
 	check("p90Baseline: triage median over its own figures (30, 40, 50, 60, 70)", pb?.triage === 50, JSON.stringify(pb));
 	check("p90Baseline: lines on or after the start night are never read", p90Baseline(log, "2026-12-13")?.owner === null || p90Baseline(log, "2026-12-13") === null);
 	check("p90Baseline: fewer than 3 nights -> no baseline", p90Baseline(nl("2026-12-12", "8 s", "30 s") + nl("2026-12-13", "9 s", "31 s"), "2026-12-21") === null);
+	check("p90Baseline: a day heading with text after the date counts; another '## ' heading ends the day",
+		p90Baseline(["## 2026-12-12 (Saturday)", nl("x", "1", "1"), "## 2026-12-13 notes", "**07:30 Eval nightly** (eval job): live p90 owner 9 s, triage 9 s.", "## 2026-12-14", "**07:30 Eval nightly** (eval job): live p90 owner 9 s, triage 9 s.",
+			"## Appendix", "**07:30 Eval nightly** (eval job): live p90 owner 500 s, triage 500 s.", "## 2026-12-15", "**07:30 Eval nightly** (eval job): live p90 owner 9 s, triage 9 s."].join("\n"), "2026-12-21")?.owner === 9);
 	check("p90Baseline: the lab clause's 'p90 owner X s vs Y s' alone is never parsed", p90Baseline("## 2026-12-12\n**07:30 Eval nightly** (eval job): lab lane: concurrent, p90 owner 9 s vs 9 s, memory 1 %; live p90 unavailable.\n".repeat(3), "2026-12-21") === null);
 
 	// memory reader and argument

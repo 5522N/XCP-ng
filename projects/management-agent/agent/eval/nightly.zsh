@@ -138,6 +138,12 @@ lab=""
 lab_rc=""
 lab_mode=serial
 lab_started=no
+lab_cut_sent=0
+# Polling while a child runs: every 5 s (1 s in a dry run) for the cut; a memory reading at most once a minute (each reading starts
+# node, so a reading per poll over a six-hour baseline would be thousands of launches; every poll in a dry run).
+poll_s=5; mem_every_s=60
+(( dry )) && { poll_s=1; mem_every_s=0 }
+mem_last=-1000000
 mem_peak=""
 # The Mac's memory use in percent, or "unknown" (nightly.ts mem reads memory_pressure -Q; no sudo). A dry run reads only its stub.
 mem_pct() {
@@ -152,6 +158,7 @@ mem_pct() {
 # One reading, kept when it is the night's highest so far (the peak lab-end judges). Taken where the job already wakes: a separate
 # sampler would be one more process to end on a TERM.
 mem_sample() {
+  mem_last=$SECONDS
   local v=$(mem_pct)
   [[ $v == unknown ]] && return 0
   if [[ -z $mem_peak ]] || (( v > mem_peak )); then mem_peak=$v; fi
@@ -377,19 +384,29 @@ lab_start_child() {
   say "lab lane: started ($lab_mode)"
   mem_sample
 }
-# Join the lab child: wait for it, ending it (TERM) once the clock passes the cut. Polls (5 s live, 1 s in a dry run) so the job's
-# own TERM trap still runs between polls. Sets lab_rc ("cut" when the job ended it).
+# One poll step while a child runs: a memory reading when one is due, and the lab child's cut (TERM once the clock passes 07:20,
+# sent once). Used while waiting for the baseline beside the lab child (concurrent) and while joining the lab child.
+poll_step() {
+  (( SECONDS - mem_last >= mem_every_s )) && mem_sample
+  if [[ -n $lab ]] && (( ! lab_cut_sent )) && (( $(clock_s) >= lab_cut_s )) && kill -0 $lab 2>/dev/null; then
+    lab_cut_sent=1
+    say "lab lane: still running at the cut (07:20): ended"
+    kill -TERM $lab 2>/dev/null
+  fi
+  return 0
+}
+# Join the lab child: wait for it, polling (poll_step) so the cut is kept and the job's own TERM trap runs between polls. Sets
+# lab_rc ("cut" when the job ended it).
 lab_join() {
   [[ -z $lab ]] && return 0
-  local cut=0
   while kill -0 $lab 2>/dev/null; do
-    mem_sample
-    if (( $(clock_s) >= lab_cut_s )); then cut=1; say "lab lane: still running at the cut (07:20): ended"; kill -TERM $lab 2>/dev/null; break; fi
-    if (( dry )); then sleep 1; else sleep 5; fi
+    poll_step
+    (( lab_cut_sent )) && break
+    sleep $poll_s
   done
   wait $lab 2>/dev/null
   lab_rc=$?
-  (( cut )) && lab_rc=cut
+  (( lab_cut_sent )) && lab_rc=cut
   lab=""
   relay_lab $copies/lab.err
   say "lab lane: exit $lab_rc"
@@ -422,10 +439,16 @@ else
   run_args+=(--model $model --runs 5 --sealed --until 07:30 --resume)
   if [[ $lab_mode == concurrent ]]; then
     # E3: the baseline in the background, then the lab child beside it, then wait for the baseline (run_child's discipline: the
-    # pid in $child, so a TERM reaches it).
+    # pid in $child, so a TERM reaches it). The wait polls: memory is read while BOTH run (the lab model's load is the peak that
+    # matters), and the lab child is cut at 07:20 even while the baseline still runs. `wait` after the poll still returns the
+    # baseline's own exit (zsh keeps the status of a background job that has ended).
     $run_prog $run_args &
     child=$!
     lab_start_child
+    while kill -0 $child 2>/dev/null; do
+      poll_step
+      sleep $poll_s
+    done
     wait $child
     child_rc=$?
     child=""

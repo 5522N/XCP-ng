@@ -93,7 +93,11 @@ if [[ -n ${STUB_LAB_WAIT_RUN:-} ]]; then
   if [[ -s $STUB_ORDER.pid ]] && kill -0 $(cat $STUB_ORDER.pid) 2>/dev/null; then alive=yes; else alive=no; fi
 fi
 print -r -- "lab run-alive:$alive" >> $STUB_ORDER
+# STUB_LAB_MEM_DELAY: the rise comes that many seconds after the start (a model load), so no reading at the start catches it.
+[[ -n ${STUB_LAB_MEM_DELAY:-} ]] && sleep $STUB_LAB_MEM_DELAY
 [[ -n ${STUB_MEM_FILE:-} && -n ${STUB_LAB_MEM:-} ]] && print -r -- $STUB_LAB_MEM > $STUB_MEM_FILE
+# A transient peak: held for STUB_LAB_MEM_HOLD seconds, then back to STUB_LAB_MEM_AFTER (the model unloaded) before the run ends.
+if [[ -n ${STUB_LAB_MEM_AFTER:-} ]]; then sleep ${STUB_LAB_MEM_HOLD:-1}; print -r -- $STUB_LAB_MEM_AFTER > $STUB_MEM_FILE; fi
 print -u2 -r -- "lab: stub ran"
 print -u2 -r -- "case web-01 said something"
 [[ -n ${STUB_LAB_SLEEP:-} ]] && sleep $STUB_LAB_SLEEP
@@ -475,6 +479,29 @@ env -i PATH=$S/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbi
 t "E3 after the step back: the next night is serial, the lab child after the trial step" [ "$(cut -d' ' -f1 $S/next/order | tr '\n' ' ')" = "intake run trials-queue trial trial trials-record lab " ]
 t "E3 after the step back: the lane is serial in the lab child's arguments" grep -q -- '--lane serial --until 07:20$' $S/next/order.lab-args
 t "E3 after the step back: the line names it without stepping back again" grep -q 'lab lane: serial (stepped back on 2026-12-21: memory 76 % of RAM, over 75 %), p90 owner 12.5 s vs 12.5 s, memory 50 %; live p90' $L
+
+# A transient peak while both run: 76 % from 1 s to 3 s, back to 50 % before the baseline ends (6 s); the polled readings catch it.
+fresh_e3
+labjob EVAL_NOW_S=$MON_0200 STUB_RUN_SLEEP=6 STUB_LAB_MEM_DELAY=1 STUB_LAB_MEM=76 STUB_LAB_MEM_AFTER=50 STUB_LAB_MEM_HOLD=2
+t "E3 transient peak: memory back to 50 % before the run ended" [ "$(cat $S/mem-$n)" = 50 ]
+t "E3 transient peak: the polled readings caught 76 %, the step back was written" stepped_back
+
+# A concurrent night whose baseline is cut by its own deadline (exit 6): the exit survives the polled wait and the trials follow.
+fresh_e3
+labjob EVAL_NOW_S=$MON_0200 STUB_RUN_SLEEP=2 STUB_RUN_EXIT=6
+t "E3 concurrent, baseline exit 6: the marker holds run 6" grep -q '^run 6 ' $E/nightly/2026-12-21.done
+t "E3 concurrent, baseline exit 6: the trial step follows" grep -q '^trials-queue$' $O
+
+# The cut while the baseline still runs: the lab child is ended during the polled wait, not only at the join.
+fresh_e3
+labjob EVAL_NOW_S=$MON_0200 STUB_RUN_SLEEP=4 STUB_RUN_MARK_END=1 STUB_LAB_SLEEP=30 EVAL_LAB_CUT_S=$MON_0200
+cut_during_run() { [[ -s $O.labpid ]] && ! kill -0 $(cat $O.labpid) 2>/dev/null && [[ $(grep -n 'still running at the cut' $S/out-$n | cut -d: -f1) -lt $(grep -n 'nightly: run: ' $S/out-$n | cut -d: -f1) ]] }
+t "E3 cut during the baseline: the lab child was ended before the baseline finished" cut_during_run
+
+# The real placeholder (no EVAL_LAB_CMD): its fixed line reaches the job log, the night goes on.
+fresh
+job_run EVAL_NOW_S=$MON_0200
+t "placeholder: 'lab: work not built' said, serial after the run" grep -q 'lab: work not built (RSI R1 Task 12); nothing ran' $S/out-$n
 
 # Serial outside the week (no E3 start night): the lab child after the trial step, and no lab-lane clause.
 fresh
