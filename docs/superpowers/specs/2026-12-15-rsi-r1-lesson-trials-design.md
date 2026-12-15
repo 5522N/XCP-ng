@@ -1,6 +1,7 @@
 # RSI R1: lessons tested by replay (design)
 
-Status: draft for the owner's approval, 2026-12-15. Builds on R0 (the yardstick, deployed 2026-12-14 21:33, master 769a715;
+Status: draft for the owner's approval, 2026-12-15; widened the same day on the owner's "be more ambitious, use this plan to
+try out new possibilities" and "include all six" (section 10, experiments E1-E6). Builds on R0 (the yardstick, deployed 2026-12-14 21:33, master 769a715;
 design `2026-12-14-rsi-r0-yardstick-design.md`). Source: `docs/rsi-proposal.html`, rung R1, approved by the owner on
 2026-12-14 (decision d2: "R0 to R2 now").
 
@@ -27,11 +28,9 @@ and corrections become cases automatically." Gate: "every draft card shows helps
 
 ## Non-goals
 
-- Case variants (replaying a draft's own incident with the world altered: another VM, other figures, another time). Owner's
-  decision 2026-12-15: "show it as untested, add variants later". A later stage, if "untested" turns out to be the norm.
-- A separate lab lane or second model instance (proposal chapter 8). R1 runs inside the existing nightly job (owner's choice
-  2026-12-15: "extend the nightly job").
-- Prompt or procedure changes (that is R2), the coach, the critic, the blackboard.
+- Prompt or procedure changes (that is R2), the critic, the blackboard. (Variants and a lab lane, first excluded, are now
+  experiments E2 and E3: owner 2026-12-15.)
+- A lesson the lab model writes reaching triage without the owner's Touch ID: E1 only files drafts.
 - Any change to what memory may do: memory still never acts, quiets a push, or touches the host.
 
 ## Anti-goals (a failure even if it technically works)
@@ -47,7 +46,9 @@ and corrections become cases automatically." Gate: "every draft card shows helps
 ## Constraints (inherited)
 
 - Frozen core: the trial runner, its scoring, the suspension rule and the historian's rule are scoring/gating code and join
-  `frozen-core.txt`. An `Agent-Authored:` commit touching them is refused.
+  `frozen-core.txt`. An `Agent-Authored:` commit touching them is refused. So do E1's gate, its candidate validator and the
+  selection of failed cases, E2's rewrite rules and label-preserving table, E3's step-back rule, and `eval/experiments.json`'s
+  reader. E1's lab-model prompt is NOT frozen (it lives with the agent's prompts, the one place a later rung may edit).
 - Eval code runs on the Mac (`agent/eval/`, not in the image); `src/` never imports `broker/`.
 - The broker never runs model work; it only reads the results file and applies rules in its own code.
 - Draft text is model-written: rendered as text only on the broker's page (as today).
@@ -208,8 +209,90 @@ coverage (incident reports with an owner verdict, explain ratings, corrections) 
 
 - The nightly's LOG.md line gains one clause: "trials: N lessons (H helps, X hurts, U untested), S suspended".
 - `cli.ts eval trials` (read-only: verdicts by lesson id, counts only for sealed).
-- The weekly digest gains "Lesson trials" rows (verdict counts, suspensions); no case or lesson text beyond titles already shown.
+- The weekly digest gains the experiments' lines (section 10) and "Lesson trials" rows (verdict counts, suspensions); no case or lesson text beyond titles already shown.
 - MCP: `agent_memory` gains the verdict word per entry; nothing else.
+
+## 10. Experiments (owner 2026-12-15: "include all six")
+
+Each experiment has a question it answers, a measure written before it runs, an off switch that needs no code change
+(`eval/experiments.json`, read by the nightly; absent = the defaults below), and a weekly line in the digest. None adds a
+tool, a verb, a route to the host or a credential. Order of build: E6, the core trials (sections 1-9), E4, E2, E3, E1, E5.
+
+### E1. Lessons written from failures (the first closed loop; the headline)
+
+- **What.** After the baseline and the trials, the nightly picks up to 3 OPEN baseline cases that failed on all 5 runs for a
+  reason a lesson could address (wrong verdict or ungrounded claim; never budget-only, which is replay fidelity). A **lab
+  model** reads the case as the eval holds it (prompt, the replay's tool answers, the expected label and the scorer's reasons)
+  and writes ONE candidate lesson in the memory draft schema (match duty + pattern, title, cause, fix). Code validates it with
+  the broker's own validator plus: the pattern must not match more than 25 % of the manifest's cases (no catch-alls), and
+  clef's injection screen must not flag it.
+- **Gate (all in code).** The candidate is trialled like a draft on the OTHER cases it matches (origin excluded) and, as E2,
+  on variants of its origin. It is filed only if: open-case verdict `helps` (at least 2 cases), sealed aggregate not `hurts`
+  and no `floor`; or, with too few real cases, variants `helps` AND no `floor` anywhere, filed marked "variant evidence only".
+  Filed through the broker as a draft with `source.by: "lab"`, at most 3 a week; losers are kept in `eval/lab/` only.
+- **The improver never sees sealed cases**, never sees a case's sealing status, and never sees trial results per sealed case.
+- **Lab model.** Chosen per d4 by score, not name: the plan's first E1 task runs one R0 block (open cases only) for two pinned
+  candidates already in the agent's store (one large dense model, one of a different family from the live model) and keeps
+  the better, unless both score below the live model on the same block (then E1 uses the live model and says so). The model
+  digest is pinned in a reviewed file like `agent-llm-judge.json`; nothing is downloaded.
+- **Measure.** Candidates written, filed, confirmed by the owner, and their trial verdicts after confirmation (does a lab
+  lesson still help a month later?). Success: at least one owner-confirmed lab lesson with `helps` four weeks on.
+- **Off:** `"e1": false`.
+
+### E2. Case variants (separate evidence)
+
+- **What.** A variant is a world-model rewrite of one OPEN case: the VM the alerts name renamed to another real VM of the same
+  kind consistently through the snapshot, the prompt and the expected label; times shifted by a whole number of days; figures
+  scaled inside the range the metrics store has seen for that series. Rules are code, seeded per case, at most 3 variants a
+  case. A variant inherits the case's label only when the rewrite cannot change the right verdict (the rules list which label
+  fields each rewrite preserves; any other case gets no variant).
+- **Use.** Drafts and E1 candidates with too few real cases are trialled on variants of their origin and of matching cases.
+  Cards show variant evidence on its own line ("variants: helps · 6 variants of 2 cases"). Variants never count for
+  suspension, never enter the baseline, never become cases, and never derive from sealed cases.
+- **Measure.** Agreement between variant and real-case verdicts wherever a lesson has both (a confusion table in the weekly
+  digest). Success: agreement above 70 % over the first 20 lessons with both; below 50 %, variants are switched off.
+- **Off:** `"e2": false`.
+
+### E3. The lab lane, measured
+
+- **What.** For the first 7 nights after deploy, the trials and E1 run CONCURRENTLY with the baseline on the lab model, on
+  the same isolated agent Ollama (same proxy, pf anchor and token: no new port or isolation surface), with
+  `OLLAMA_MAX_LOADED_MODELS` raised from 2 to 3 in the agent-LLM LaunchAgent (owner deploy step). Different models are
+  probably served concurrently with `OLLAMA_NUM_PARALLEL` still 1 (each keeps its whole context): measured, not assumed.
+- **Measure.** Live p90 (the speed figures R0 already logs), nightly throughput (cases per hour per lane), and peak memory.
+  Each night's line reports them against the 7 nights before deploy.
+- **Automatic step back.** If the live p90 rises more than 25 % over its pre-deploy median on any night, or memory passes 75 %
+  of the Mac's RAM, the nightly switches the lab lane to serial (lab work only between live calls, as R0 does) for the rest
+  of the week and says so in LOG.md. After 7 nights the result goes to the owner as a decision (keep concurrent / serial).
+- **Off:** `"e3": "serial"`.
+
+### E4. Clef predicts the verdict (shadow)
+
+- **What.** Before each trial, clef is asked one typed question over the lesson and the titles of its trial cases' alerts:
+  "will adding this lesson make triage of these alerts better, the same, or worse?" (three options, calibrated
+  probabilities). Asked only while the agent is idle, in the nightly's existing clef burst, unloaded after.
+- **Measure.** Brier score and a reliability table against the trial verdicts, weekly in the digest. Success: Brier below
+  0.2 over 30 trials; then (a later decision, not R1) clef may order the trial queue. It never gates anything in R1.
+- **Off:** `"e4": false`.
+
+### E5. Weekly leave-one-out over all confirmed lessons
+
+- **What.** On Saturday nights the trial step is replaced by a leave-one-out run: the cases matched by at least two current
+  lessons are replayed with the full as-of memory and with each such lesson removed in turn (5 runs each).
+- **Measure.** Per lesson, the effect of removing it in company versus its solo trial effect; pairs whose joint effect
+  differs from the sum beyond the noise band are listed as "interacting" in the weekly digest (titles only). Report only:
+  never suspends, never files a draft.
+- **Off:** `"e5": false`.
+
+### E6. Matcher fix for per-VM lessons
+
+- **What.** The case's alert scope is taken from its world record (the alert's VM uuid as the agent saw it, added to the
+  world record by `world.ts` for new cases) and, for older cases, from the as-of VM list when exactly one VM name appears in
+  the alert text; otherwise "host" as today. `memory-asof.ts` then rebuilds fingerprints with that scope.
+- **Measure (first task of the plan, before the fix):** how many of the current entries match no case, and how many of those
+  match only by a per-VM fingerprint. After the fix the same count is taken again.
+- This changes `memory-asof.ts`, so the scorer version moves (R0 rule): the next nightly starts a fresh block series for the
+  memory run; the plain baseline is unaffected. Said in the deploy notes.
 
 ## Resolved after the builder check (Claude Code's calls, 2026-12-15)
 
