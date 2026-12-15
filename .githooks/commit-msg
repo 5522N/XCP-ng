@@ -124,8 +124,12 @@ LIST
 	if [[ -r $real ]]; then
 		frozen_match "$real" projects/management-agent/frozen-core.txt > /dev/null && print "PASS  the real list freezes itself" || { print "FAIL  the real list does not freeze itself"; fails=$((fails+1)); }
 		frozen_match "$real" projects/management-agent/agent/src/prompts/instructions.ts > /dev/null && { print "FAIL  the real list freezes src/prompts"; fails=$((fails+1)); } || print "PASS  the real list leaves src/prompts editable"
+		# RSI R1 Task 14: the lab model's prompt is an improvement loop's to edit, like every prompt text.
+		frozen_match "$real" projects/management-agent/agent/src/prompts/lab.ts > /dev/null && { print "FAIL  the real list freezes src/prompts/lab.ts"; fails=$((fails+1)); } || print "PASS  the real list leaves src/prompts/lab.ts editable"
 		local q
-		for q in projects/management-agent/broker/broker.ts projects/management-agent/agent/eval/score.ts projects/management-agent/agent/eval/world-replay.ts projects/management-agent/agent/eval/run.sh projects/management-agent/agent/eval/seed/labels/a.json projects/management-agent/agent/src/writes.ts projects/management-agent/agent/src/skills.ts projects/management-agent/agent/src/sandbox.ts .githooks/commit-msg .claude/hooks/secret-guard.sh; do
+		for q in projects/management-agent/broker/broker.ts projects/management-agent/agent/eval/score.ts projects/management-agent/agent/eval/world-replay.ts projects/management-agent/agent/eval/run.sh projects/management-agent/agent/eval/seed/labels/a.json projects/management-agent/agent/src/writes.ts projects/management-agent/agent/src/skills.ts projects/management-agent/agent/src/sandbox.ts .githooks/commit-msg .claude/hooks/secret-guard.sh \
+			projects/management-agent/agent/eval/trials.ts projects/management-agent/agent/eval/trials-night.ts projects/management-agent/agent/eval/lab.ts projects/management-agent/agent/eval/loo.ts \
+			projects/management-agent/agent/eval/variants.ts projects/management-agent/agent/eval/clef-brier.ts projects/management-agent/agent/eval/historian.ts projects/management-agent/agent/eval/nightly-clients.ts; do
 			frozen_match "$real" $q > /dev/null && print "PASS  the real list freezes $q" || { print "FAIL  the real list misses $q"; fails=$((fails+1)); }
 		done
 	else

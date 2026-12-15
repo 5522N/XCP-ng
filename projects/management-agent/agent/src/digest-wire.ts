@@ -36,8 +36,8 @@ import { restoresFacts, UNAVAILABLE as RESTORES_UNAVAILABLE, vmLabel as restoreL
 import { biosFacts, UNAVAILABLE as BIOS_UNAVAILABLE } from "./bios-view.ts";
 import { auditDigestFacts, auditFacts, UNAVAILABLE as AUDIT_UNAVAILABLE } from "./audit-view.ts";
 // Roadmap 3.3 Task 5: the incident memory's digest facts (ids and counts only).
-import { memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE } from "./memory-view.ts";
-import { entryInsights, idsToProbe, memoryDigestFacts, PLAN_READS_ALL_MAX, readPlanFacts, retractsOf, type PlanFact } from "./memory-insight.ts";
+import { memoryFacts, UNAVAILABLE as MEMORY_UNAVAILABLE, type MemoryFacts } from "./memory-view.ts";
+import { entryInsights, idsToProbe, memoryDigestFacts, PLAN_READS_ALL_MAX, readPlanFacts, retractsOf, type LessonTrialsDigest, type PlanFact } from "./memory-insight.ts";
 /** At most this many ?history reads for one digest's retract count (the store is small; past it the count is unknown). */
 const MEMORY_PROBES_MAX = 40;
 
@@ -482,7 +482,8 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		let coveredFrom: number | undefined;
 		try { coveredFrom = deps.reportsSince?.(); } catch { coveredFrom = undefined; }
 		const insights = entryInsights(f.entries, { ledger, reports: reportList, plans, now: to, ...(Number.isFinite(coveredFrom) ? { coveredFrom } : {}) });
-		return memoryDigestFacts({ current: f.entries, drafts_open: f.drafts_open, retracts, reports: reportList, insights }, from, to);
+		const trials = lessonTrialsFacts(f);
+		return { ...memoryDigestFacts({ current: f.entries, drafts_open: f.drafts_open, retracts, reports: reportList, insights }, from, to), ...(trials ? { trials } : {}) };
 	});
 	const restores = await restoresP;
 	const bios = await biosP;
@@ -524,6 +525,29 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 	}) : undefined;
 	return { reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
 		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, audit, memory, ...(explain !== undefined ? { explain } : {}), ...(trends ? { trends } : {}) } as DigestSources;
+}
+
+/**
+ * RSI R1 Task 14 (spec section 9 "Lesson trials" rows; ruling T14a): the buckets of the newest trial word per CURRENT entry and the
+ * suspended ids, from the memory facts the source already read (memory-view.ts memoryFacts: each word checked against TRIAL_WORDS,
+ * a suspended entry read field by field). Ids only, sorted by number; no title, cause, fix or pattern. Null (no rows) when no
+ * entry carries a word and the route listed no suspended entry: a broker before R1, or no trial file yet.
+ */
+export function lessonTrialsFacts(f: MemoryFacts): LessonTrialsDigest | null {
+	const sus = f.suspended ? f.suspended.map((e) => e.id) : null;
+	if (!f.entries.some((e) => e.trial) && !(sus && sus.length)) return null;
+	const out: LessonTrialsDigest = { current: f.entries.length, helps: [], hurts: [], floor: [], unclear: [], untested: [], stale: [], changed: [], none: [], origin_unknown: [], suspended: null };
+	const bucket: Record<string, keyof LessonTrialsDigest> = { helps: "helps", hurts: "hurts", floor: "floor", "no clear effect": "unclear", untested: "untested",
+		"untested (stale)": "stale", "untested (changed since tested)": "changed" };
+	for (const e of f.entries) {
+		const k = e.trial ? bucket[e.trial.verdict] : undefined;
+		(out[k ?? "none"] as string[]).push(e.id);
+		if (e.trial?.origin_unknown) out.origin_unknown.push(e.id);
+	}
+	const byNum = (xs: string[]) => [...new Set(xs)].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+	for (const k of ["helps", "hurts", "floor", "unclear", "untested", "stale", "changed", "none", "origin_unknown"] as const) out[k] = byNum(out[k]);
+	out.suspended = sus ? byNum(sus) : null;
+	return out;
 }
 
 /** Roadmap 2.2: a host_bios plan's { setting, value } from its resolved fields, only when both are of the catalogue's word

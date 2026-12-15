@@ -333,6 +333,48 @@ try {
 		check("eval: a missing eval folder is refused too, and an unknown subcommand is a usage error", (await cap(["status"], [], join(tmp, "nowhere"))).code === 1 && (await cap(["nosuch"])).code === 2);
 		check("eval packet without the SITE_* environment says so and writes nothing", process.env.SITE_DOM0 !== undefined || ((r) => r.code === 1 && /SITE_/.test(r.err.join()) && !existsSync(join(ev, "packets")))(await cap(["packet", "t-1"])));
 
+		// ---- RSI R1 Task 14: `cli.ts eval trials` (read only: eval/trials/latest.json as the broker reads it, verdicts by lesson id;
+		// sealed results as a count only, never a sealed verdict; origin unknown marked; older than 8 days reads "untested (stale)").
+		{
+			const { scorerVersion } = await import("../../broker/trials.ts");
+			const H64 = (c: string) => c.repeat(64);
+			const lesson = (o: Record<string, unknown>) => ({ hash: H64("a"), kind: "entry", night: "2026-12-11", originKnown: true, open: { n: 3, mean: 0.35, lo: 0.1, hi: 0.6 },
+				sealed: { tooFew: true, n: 1 }, floors: [], cases: 3, sealedCases: 1, ...o });
+			// The sealed aggregates carry the verdict "floor" (m3) and "hurts" (m7): neither word may be printed for them.
+			const latest = { version: 1, night: "2026-12-11", at: "2026-12-11T06:00:00.000Z", model: "live-model:1", promptVersion: "abcdef123456", scorer: scorerVersion(), epoch: "3",
+				lessons: {
+					m3: lesson({ verdict: "helps", originKnown: false, sealed: { verdict: "floor", n: 4 }, sealedCases: 4, cases: 7 }),
+					d12: lesson({ verdict: "untested", hash: H64("b"), open: { n: 0, mean: null, lo: null, hi: null }, cases: 0, sealedCases: 0, sealed: { tooFew: true, n: 0 } }),
+					m7: lesson({ verdict: "no clear effect", sealed: { verdict: "hurts", n: 3 }, sealedCases: 3, cases: 5, open: { n: 2, mean: -0.05, lo: -0.3, hi: 0.2 }, variants: { verdict: "helps", n: 6, of: 2 } }),
+				},
+				pending: ["d14"], historian: [{ id: "m9", rule: "quiet" }], lab: [] };
+			const tev = join(tmp, "evaltrials"); mkEval(tev);
+			mkdirSync(join(tev, "trials"), { mode: 0o700 }); mkdirSync(join(tev, "nightly"), { mode: 0o700 });
+			const capT = async (when: string, base = tev) => { const o: string[] = [], e: string[] = []; const code = await evalCommand(["trials"], base, [], (x) => o.push(x), (x) => e.push(x), () => new Date(when)); return { code, out: o, err: e }; };
+			const none = await capT("2026-12-11T12:00:00.000Z");
+			check("eval trials: no latest.json yet is one line, exit 0", none.code === 0 && none.out.length === 1 && /^trials: none yet/.test(none.out[0]), J(none));
+			writeFileSync(join(tev, "trials", "latest.json"), JSON.stringify(latest), { mode: 0o600 });
+			const wait = await capT("2026-12-11T12:00:00.000Z");
+			check("eval trials: a night with no done marker is not shown (the broker does not show it either)", wait.code === 0 && wait.out.length === 1 && /^trials: the night 2026-12-11 has no done marker yet/.test(wait.out[0]) && !/helps/.test(wait.out.join()), J(wait));
+			writeFileSync(join(tev, "nightly", "2026-12-11.done"), "", { mode: 0o600 });
+			const t = await capT("2026-12-11T12:00:00.000Z");
+			const row = (id: string) => t.out.find((l) => l.startsWith(`${id} `)) ?? "";
+			check("eval trials: a header naming the night and its combination, then one line per lesson id (drafts first, by number)",
+				t.code === 0 && /^trials: night 2026-12-11 · model live-model:1 · prompt abcdef123456 · scorer [0-9a-f]{12} · epoch 3$/.test(t.out[0]) && t.out.indexOf(row("d12")) < t.out.indexOf(row("m3")) && t.out.indexOf(row("m3")) < t.out.indexOf(row("m7")), J(t.out));
+			check("eval trials: the verdict, open cases and effect per lesson; origin unknown marked", /^m3 helps · 3 open cases · \+0\.35 \[\+0\.10, \+0\.60\] · 4 sealed cases · origin unknown/.test(row("m3")) && /^d12 untested · no trial case/.test(row("d12")) && !/origin unknown/.test(row("m7")), J(t.out));
+			check("eval trials: sealed results are a COUNT only (the sealed aggregates' 'floor' and 'hurts' are never printed)", !t.out.some((l) => /floor|hurts/.test(l)) && /3 sealed cases/.test(row("m7")) && t.out.some((l) => /^sealed trial cases: 7 in all/.test(l)), J(t.out));
+			check("eval trials: variant evidence on its own words; pending and historian ids", /variants: helps · 6 variants of 2 cases/.test(row("m7")) && t.out.some((l) => l === "pending (not tested tonight): d14") && t.out.some((l) => l === "historian proposals: m9 quiet"), J(t.out));
+			check("eval trials: every printed line is one line", t.out.every((l) => !/[\n\r\u0000-\u001f]/.test(l)) && t.err.length === 0, J(t));
+			const stale = await capT("2026-12-21T12:00:00.000Z");
+			check("eval trials: older than 8 days, every verdict reads 'untested (stale)' and the header says so", stale.code === 0 && /stale/.test(stale.out[0]) && /^m3 untested \(stale\)/.test(stale.out.find((l) => l.startsWith("m3 ")) ?? "") && !stale.out.some((l) => /helps|no clear effect/.test(l) && !/^trials:/.test(l)), J(stale.out));
+			writeFileSync(join(tev, "trials", "latest.json"), JSON.stringify({ ...latest, scorer: "000000000000" }), { mode: 0o600 });
+			const ref = await capT("2026-12-11T12:00:00.000Z");
+			check("eval trials: a file the broker would refuse is refused here too (exit 1, one line naming the reason)", ref.code === 1 && ref.err.length === 1 && /refused: .*scorer version/.test(ref.err[0]) && !ref.out.length, J(ref));
+			const looseT = join(tmp, "evaltrialsloose"); mkEval(looseT); chmodSync(looseT, 0o755);
+			const lr = await capT("2026-12-11T12:00:00.000Z", looseT);
+			check("eval trials: refuses an eval folder that is not mode 700", lr.code === 1 && /mode 755, not 700/.test(lr.err.join()), J(lr));
+		}
+
 		// as a real program: HOME is the scratch folder, so the eval folder is <tmp>/.local/share/vmh000-xcpng/eval; no Keychain read, no request
 		const home = join(tmp, ".local", "share", "vmh000-xcpng", "eval");
 		mkEval(home); chmodSync(home, 0o755);

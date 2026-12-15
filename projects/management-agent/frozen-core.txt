@@ -18,6 +18,12 @@ projects/management-agent/agent/eval/memory-asof.ts  # decides which memory entr
 projects/management-agent/agent/eval/run.sh  # the harness entry point
 projects/management-agent/agent/eval/nightly.{zsh,ts}  # the nightly job: it picks the baseline's model, cases folder, --sealed and repeats, and writes the morning line
 projects/management-agent/agent/eval/nightly-clients.ts  # the nightly's busy and clef clients, moved out of nightly.ts (R1 Task 12 fix round 1): frozen as nightly.ts is
+projects/management-agent/agent/eval/{trials,trials-night,seed,experiments,historian}.ts  # RSI R1 lesson trials: which cases a lesson is tried on (origin exclusion), the with/without prompts, the night's verdict and its seed, latest.json and history.jsonl that the broker suspends and files drafts from, the experiments' switches, the historian's retire rules
+projects/management-agent/agent/eval/{variants,variant-agreement}.ts  # RSI R1 E2: the variant rewrites and which label fields each preserves, and the agreement figure that switches E2 off
+projects/management-agent/agent/eval/{lab,lab-select}.ts  # RSI R1 E1 and the lab model's choice: the failure pick, the candidate checks (validator, breadth, injection screen) and the gate that decides which lab lessons are filed
+projects/management-agent/agent/eval/{loo,loo-arms}.ts  # RSI R1 E5: the leave-one-out arms and the interacting-pair rule
+projects/management-agent/agent/eval/match-census.ts  # RSI R1 E6: the matcher census, the before/after measure of the matcher fix
+projects/management-agent/agent/eval/{clef,clef-types,clef-brier}.ts  # the clef client (shadow ordering and the injection screen that gates E1 candidates), its types, and E4's Brier scoring
 projects/management-agent/launchd/local.vmh000.eval-nightly.plist  # when and how the nightly job runs
 projects/management-agent/agent/eval/seed/labels/**  # the owner's reviewed labels are the ground truth
 projects/management-agent/agent/src/writes.ts  # the change tools: what the agent may ask the host to do

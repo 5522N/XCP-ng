@@ -33,7 +33,7 @@ import { SKIP_TEXT, type RestoresFacts } from "./restores-view.ts";
 // Roadmap 3.2: the audit trail's digest facts (pure; imports nothing from broker/).
 import { approvalFailureWords, INTACT_WORDS, type AuditDigest } from "./audit-view.ts";
 // Roadmap 3.3 Task 5: the incident memory's digest facts (a type only: digest.ts stays free of the memory modules at run time).
-import type { MemoryDigest } from "./memory-insight.ts";
+import type { LessonTrialsDigest, MemoryDigest } from "./memory-insight.ts";
 // Roadmap 3.6 (Explain this): which series get unusual marks (so which departures can have an explanation key).
 import { JUDGED_SERIES } from "./explain.ts";
 
@@ -544,7 +544,7 @@ export function buildDigest(kind: DigestKind, from: number, to: number, src: Dig
 		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section,
 			unusual: unusual.section, runway: runwaySection(s.capacity, s.restores), handled: handledSection(handledWithoutYou(s, from, to)), ...(trends ? { trends: trends.section } : {}),
 			decisions: decisionsSection(s.decisions, to), ...(s.audit !== undefined ? { audit: auditSection(s.audit) } : {}),
-			...(s.memory !== undefined ? { memory: memorySection(s.memory) } : {}),
+			...(s.memory !== undefined ? { memory: memorySection(s.memory, kind) } : {}),
 			...explanationsPart(s.explain, kind, from, to, unusual.list) },
 		spoken: spokenOf(kind, inc, w, g, bk, cap),
 		summary: null,
@@ -601,7 +601,7 @@ const memCount = (xs: unknown, what: string, many = what): string => {
  * obsolete). Entry ids and counts in fixed words only: no title, cause, fix or triage reason ever reaches a line (the lines
  * pass whole to MCP). Not one of the model's facts (SECTION_KEYS), as the audit section.
  */
-function memorySection(m: unknown): Section {
+function memorySection(m: unknown, kind: DigestKind = "daily"): Section {
 	const bad = problem(m, "object");
 	if (bad) return { lines: [unreadableLine("the incident memory", bad)] };
 	const x = m as MemoryDigest;
@@ -612,7 +612,26 @@ function memorySection(m: unknown): Section {
 	];
 	if (Array.isArray(x.may_not_hold) && x.may_not_hold.length) lines.push(`Fixes that may not hold (computed from the kept reports): ${memCount(x.may_not_hold, "entry", "entries")}.`);
 	if (Array.isArray(x.obsolete) && x.obsolete.length) lines.push(`Possibly obsolete (at least 90 days old, every plan older, no match in the kept history: reports 90 days, ledger 30 days; never retracted by itself): ${memCount(x.obsolete, "entry", "entries")}.`);
+	if (kind === "weekly" && isObj(x.trials)) lines.push(...lessonTrialLines(x.trials));
 	return { lines };
+}
+
+/**
+ * RSI R1 Task 14 (spec section 9: "The weekly digest gains ... 'Lesson trials' rows (verdict counts, suspensions)"): fixed words,
+ * counts and entry ids only (hurts and floor named by id, as they are the ones to look at). Built from the broker's trial words on
+ * GET /v1/memory (digest-wire.ts lessonTrialsFacts), never from the eval folder, so nothing per case and nothing sealed. E4's
+ * Brier figure, E1's lab lessons, E2's agreement, E3's lab lane and E5's interacting lessons are in the nightly's LOG.md line on
+ * the Mac, not here (rulings T8a, T13a). "Suspended ... now": the list is the broker's current one, not the week's suspensions.
+ */
+function lessonTrialLines(t: LessonTrialsDigest): string[] {
+	const n = (xs: unknown) => (Array.isArray(xs) ? xs.length : 0);
+	const parts = [`${n(t.helps)} helps`, `${n(t.hurts)} hurts${n(t.hurts) ? ` (${memIds(t.hurts)})` : ""}`, `${n(t.floor)} floor${n(t.floor) ? ` (${memIds(t.floor)})` : ""}`,
+		`${n(t.unclear)} no clear effect`, ...(n(t.untested) ? [`${n(t.untested)} untested`] : []), ...(n(t.stale) ? [`${n(t.stale)} untested (stale)`] : []),
+		...(n(t.changed) ? [`${n(t.changed)} untested (changed since tested)`] : []), ...(n(t.none) ? [`${n(t.none)} with no verdict`] : [])];
+	const lines = [`Lesson trials (newest verdict per current entry): ${parts.join(", ")}.`];
+	if (n(t.origin_unknown)) lines.push(`Origin unknown (the trial may include the incident the lesson came from): ${memCount(t.origin_unknown, "entry", "entries")}.`);
+	if (Array.isArray(t.suspended)) lines.push(`Suspended by the trial rule now: ${t.suspended.length ? `${memCount(t.suspended, "entry", "entries")}` : "none"}.`);
+	return lines;
 }
 
 /** The verdict words as a line says them. */

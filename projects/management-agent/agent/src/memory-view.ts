@@ -360,7 +360,7 @@ export function citationsOf(x: unknown): Citation[] {
 
 // ---- surfaces ------------------------------------------------------------------------------------------------------------
 /** MCP agent_memory (spec "Surfaces": facts only). Ids, kinds, the entry a supersede replaces, authors, dates, the match's
- *  fingerprints and duty (shapes checked), plan ids and counts; the TEXT of title, cause, fix, pattern, subject and refs is
+ *  fingerprints and duty (shapes checked), plan ids and counts, and (RSI R1) the newest lesson-trial verdict word; the TEXT of title, cause, fix, pattern, subject and refs is
  *  given as its length only (an MCP client must not take memory text into its context as instructions). */
 export function memoryMcpView(f: MemoryFacts) {
 	if (f.error) return { error: UNAVAILABLE };
@@ -370,6 +370,10 @@ export function memoryMcpView(f: MemoryFacts) {
 			id: e.id, kind: e.kind, ...(e.target ? { replaces: e.target } : {}), author: e.author, date: e.date,
 			match: { fingerprints: e.match.fingerprints, duty: e.match.duty, pattern_chars: e.match.pattern?.length ?? 0, subject_chars: e.match.subject?.length ?? 0 },
 			title_chars: e.title.length, cause_chars: e.cause.length, fix_chars: e.fix.length, plans: e.plans, refs: e.refs.length,
+			// RSI R1 Task 14 (spec section 9: "agent_memory gains the verdict word per entry; nothing else"): the broker's newest
+			// trial word (already checked against TRIAL_WORDS by trialOf), and the origin-unknown flag (ruling T3a: marked on every
+			// surface). No night, counts, effect or sealed figure; an entry with no word has no field.
+			...(e.trial ? { trial: e.trial.verdict, ...(e.trial.origin_unknown ? { trial_origin_unknown: true } : {}) } : {}),
 		})),
 		note: "facts only: the text of each entry is given as its length; read it in the console's Memory tab or with cli.ts memory show <id>",
 	};

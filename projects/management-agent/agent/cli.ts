@@ -51,8 +51,12 @@
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
 //                                          agent's store (a repeat stays quiet / a return is investigated again),
 //                                          never a change on the host
-//        node cli.ts eval status|queue|label|spot-check|packet   (RSI R0, Task 7; local files only, no agent and no Keychain; each refuses an
-//                                          eval folder that is not mode 700)
+//        node cli.ts eval status|queue|label|spot-check|packet|trials   (RSI R0, Task 7; local files only, no agent and no Keychain; each
+//                                          refuses an eval folder that is not mode 700)
+//                                          trials (RSI R1 Task 14): eval/trials/latest.json read exactly as the broker reads it (only
+//                                          after its night's done marker; refused for a bad shape or an unknown scorer version): the
+//                                          verdict per lesson id, open cases and effect, "origin unknown" marked, sealed cases as a
+//                                          COUNT only (never a sealed verdict); older than 8 days every verdict reads "untested (stale)"
 //                                          status: one line per figure; queue: the cases waiting to join an epoch, uncertain ones first;
 //                                          label ID VERDICT [--forbid PHRASE]... [--budget N] [--note TEXT]: Claude Code's first-pass label
 //                                          (stamped reviewed_by claude-code; a triage or owner case takes expected|fault|unclear, an
@@ -763,19 +767,74 @@ const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr 
  *  the only characters that can leave the literal. Pure: the unit test checks the exact text. */
 export const openLocationScript = (href: string) => `open location "${href.replace(/[\\"]/g, (c) => `\\${c}`)}"\n`;
 
+/** The view of broker/trials.ts readTrialsView, as a type only (no import at load). */
+type TrialsViewT = import("../broker/trials.ts").TrialsView;
+/**
+ * RSI R1 Task 14: `cli.ts eval trials` lines from the broker's own view of eval/trials/latest.json (readTrialsView). Read only.
+ * Per lesson id (drafts d<n> first, then entries m<n>, by number): the verdict word, the open cases and the open effect with its
+ * interval, the number of SEALED cases (a count only: the sealed aggregate's verdict is never printed, so no sealed result can
+ * be read per lesson here or inferred per case), floor kinds, variant evidence on its own words, and "origin unknown" (ruling
+ * T3a: the trial may include the incident the lesson came from). A file older than 8 days (the broker's TRIALS_STALE_MS) shows
+ * every verdict as "untested (stale)" with no figures. `refused` is the one line to print on stderr (exit 1). Pure.
+ */
+export function trialsLines(view: TrialsViewT): { out: string[]; refused?: string } {
+	if (view.state === "none") return { out: ["trials: none yet (no eval/trials/latest.json)"] };
+	if (view.state === "waiting") return { out: [`trials: the night ${view.night} has no done marker yet (the nightly is still running or was cut): not shown, as the broker does not show it`] };
+	if (view.state === "refused") return { out: [], refused: `cli.ts: eval/trials/latest.json${view.night ? ` (night ${view.night})` : ""} is refused: it ${view.why}` };
+	const l = view.latest;
+	const out = [`trials: night ${l.night} · model ${l.model} · prompt ${l.promptVersion} · scorer ${l.scorer} · epoch ${l.epoch}${view.stale ? " · stale (older than 8 days): every verdict reads untested (stale)" : ""}`];
+	const num = (x: number | null) => (x === null ? "?" : `${x >= 0 ? "+" : "-"}${Math.abs(x).toFixed(2)}`);
+	const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+	const ids = Object.keys(l.lessons).sort((a, b) => (a[0] === b[0] ? Number(a.slice(1)) - Number(b.slice(1)) : a[0] === "d" ? -1 : 1));
+	let sealedAll = 0;
+	for (const id of ids) {
+		const x = l.lessons[id];
+		sealedAll += x.sealedCases;
+		if (view.stale) { out.push(`${id} untested (stale)`); continue; }
+		const parts = [`${id} ${x.verdict}`];
+		if (x.open.n === 0 && x.sealedCases === 0) parts.push("no trial case");
+		else {
+			parts.push(plural(x.open.n, "open case"));
+			if (x.open.mean !== null) parts.push(`${num(x.open.mean)} [${num(x.open.lo)}, ${num(x.open.hi)}]`);
+			if (x.sealedCases) parts.push(plural(x.sealedCases, "sealed case"));
+		}
+		if (x.verdict === "floor" && x.floors.length) parts.push(`floor kinds: ${x.floors.join(", ")}`);
+		if (x.variants) parts.push(`variants: ${x.variants.verdict} · ${plural(x.variants.n, "variant")} of ${plural(x.variants.of, "case")}`);
+		if (!x.originKnown) parts.push("origin unknown");
+		out.push(parts.join(" · "));
+	}
+	if (!ids.length) out.push("no lesson was tried that night");
+	out.push(`sealed trial cases: ${sealedAll} in all, summed over the lessons (counts only; their results stay in the eval folder as aggregates)`);
+	if (l.pending.length) out.push(`pending (not tested tonight): ${l.pending.join(", ")}`);
+	if (l.historian.length) out.push(`historian proposals: ${l.historian.map((h) => `${h.id} ${h.rule}`).join(", ")}`);
+	if (l.lab.length) {
+		const c = (o: string) => l.lab.filter((x) => x.outcome === o).length;
+		out.push(`lab candidates gated: ${l.lab.length} (${c("file")} to file, ${c("file-variant-only")} to file on variant evidence only, ${c("drop")} dropped)`);
+	}
+	return { out };
+}
+
 /** `cli.ts eval ...` (RSI R0 Task 7): the review commands over the local eval folder. Returns the exit code; prints through `write`
  *  and `fail` (one line each, control characters replaced). `lines` is where spot-check reads the owner's keys. Never touches the
  *  agent, the network or the Keychain. */
 export async function evalCommand(args: string[], base: string = EVAL_BASE, lines: AsyncIterable<string> | Iterable<string> = [], write: (s: string) => void = out, fail: (s: string) => void = err, now: () => Date = () => new Date()): Promise<number> {
-	const usage = "usage: cli.ts eval status | queue | label ID VERDICT [--forbid PHRASE]... [--budget N] [--note TEXT] | spot-check | packet ID";
+	const usage = "usage: cli.ts eval status | queue | label ID VERDICT [--forbid PHRASE]... [--budget N] [--note TEXT] | spot-check | packet ID | trials";
 	const sub = args.shift();
-	if (!["status", "queue", "label", "spot-check", "packet"].includes(sub ?? "")) { fail(usage); return 2; }
+	if (!["status", "queue", "label", "spot-check", "packet", "trials"].includes(sub ?? "")) { fail(usage); return 2; }
 	const chk = evalDirCheck(base);
 	if (!chk.ok) { fail(oneLineText(`cli.ts: ${chk.why}`)); return 1; }
 	try {
 		if (sub === "status" || sub === "queue") {
 			if (args.length) { fail(usage); return 2; }
 			for (const l of sub === "status" ? statusLines(base, now()) : queueLines(base)) write(l);
+		} else if (sub === "trials") {
+			if (args.length) { fail(usage); return 2; }
+			// broker/trials.ts is import-safe (node built-ins and broker/memory.ts only; it starts nothing), imported lazily so only
+			// this command loads it: the SAME validation and staleness rule as the broker's cards (one judge of latest.json).
+			const tr = await import("../broker/trials.ts");
+			const r = trialsLines(tr.readTrialsView(base, now(), tr.scorerVersion));
+			for (const l of r.out) write(oneLine(l));
+			if (r.refused) { fail(oneLine(r.refused)); return 1; }
 		} else if (sub === "label") {
 			const id = args.shift(), verdict = args.shift(), forbid: string[] = [];
 			let budget: number | undefined, note: string | undefined;
@@ -1008,7 +1067,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | memory [list|show ID|drafts] | audit [verify] | conversations | archive NAME… | restore NAME… | explain KEY|list|rate|export-cases | eval status|queue|label|spot-check|packet | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | memory [list|show ID|drafts] | audit [verify] | conversations | archive NAME… | restore NAME… | explain KEY|list|rate|export-cases | eval status|queue|label|spot-check|packet|trials | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

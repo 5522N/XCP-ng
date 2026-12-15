@@ -334,3 +334,67 @@ context `model.conf` held at the time.
 `SETMODEL_SKIP_EVAL=1` (exactly 1) is the owner's override: `set-model.sh` prints "eval gate skipped by
 SETMODEL_SKIP_EVAL=1" and appends that line to `projects/xcpng-migration/LOG.md` through `log-append.py`. Needed
 until the first eval results exist.
+
+## Lesson trials and the experiments (RSI R1)
+
+Design `docs/superpowers/specs/2026-12-15-rsi-r1-lesson-trials-design.md`. The incident memory's lessons (owner drafts and
+confirmed entries) are tried against the past cases they would have been shown on, so a lesson that does not help is known
+before, or after, the owner confirms it.
+
+**A trial** (`trials.ts`, `trials-night.ts`, `run.ts --trial`): after the baseline, nightly step 6b builds the queue from copies of
+the broker's `drafts.jsonl` and `entries.jsonl`. Each lesson is tried on at most 8 cases it matches (newest first, cases that
+count as reviewed, never a case it came from), 5 runs WITH the lesson and 5 WITHOUT, on the LIVE model, cut at 07:20. A night's
+verdict uses only that night's runs: `helps` / `hurts` when the open cases' paired bootstrap interval (seeded per lesson and night,
+`seed.ts`) lies wholly above / below 0 with at least 2 open cases; `no clear effect` otherwise; `untested` with no case; `floor`
+when on one case at least 2 of 5 "with" runs break a floor and no "without" run does. Sealed cases give a separate aggregate (at
+least 3, else "too few") that never appears per case on any surface. A lesson with no draft or plans behind it is tried on every
+matching case and marked `origin unknown` (it may include the incident it came from). A verdict is tied to the model, prompt
+version, scorer version and epoch.
+
+**Files:** `<eval>/trials/latest.json` (atomic, mode 600: verdicts, counts, effect and interval, floor kinds, the lesson's content
+hash; no case text, no sealed case id, no alert text, no model output), `history.jsonl`, `queue-state.json` and `runs/<night>/`.
+`latest.json` is the only file of the eval folder the broker reads (`broker/trials.ts`), and only after that night's done marker:
+it shows TRIAL lines on the owner's draft cards, gives each entry its verdict word on `GET /v1/memory`, suspends an entry on strong
+evidence (a floor, or hurts on its last two nights with at least 3 cases), files retract drafts on weak evidence and from the
+historian (`historian.ts`: quiet 90 days, or ignored in 5 consecutive reports), and files E1's winners as drafts by `lab`. A file
+older than 8 days reads `untested (stale)`; a bad shape or an unknown scorer version is refused (one LOG.md line).
+
+**Reading it:**
+
+    node projects/management-agent/agent/cli.ts eval trials
+
+On the Mac, read only, through the broker's own validation (`broker/trials.ts readTrialsView`; the eval folder must be mode 700).
+One header line (night, model, prompt, scorer, epoch), then one line per lesson id: the verdict, the open cases, the open effect
+with its interval, the NUMBER of sealed cases (never a sealed verdict), floor kinds, variant evidence on its own words, and
+`origin unknown`; then the sealed total, pending ids, historian proposals and the lab candidates gated. A night without its done
+marker is not shown; older than 8 days every verdict reads `untested (stale)`.
+
+**Surfaces.** The nightly LOG.md line gains "trials: N lessons (H helps, X hurts, U untested), S suspended". The console's Memory
+tab shows each entry's verdict and night and the suspended entries in their own group; MCP `agent_memory` gives the verdict word
+per entry (nothing else); the weekly digest has "Lesson trials" rows (verdict counts with the hurts and floor ids, origin unknown,
+suspended now). These three read only `GET /v1/memory`: the agent's container never reads this folder.
+
+**The experiments** (`experiments.json` in the eval folder; absent = the defaults; a bad file turns every one off):
+
+| Key | Experiment | Where its result is |
+|---|---|---|
+| `e1` | Lessons written from failures (`lab.ts`; lab model chosen by `lab-select.ts`, pinned by the owner) | nightly line "lab: ..." each night; Mondays "Lab lessons: W written, F filed, C confirmed" |
+| `e2` | Case variants, separate evidence (`variants.ts`, `variant-agreement.ts`) | the card's variants line; Mondays the agreement clause; switched off by itself below 50 % over 20 lessons |
+| `e3` | The lab lane, measured (`"concurrent"` or `"serial"`; the owner sets `e3_start`) | "lab lane: ..." each night of its week, then "decision due" once |
+| `e4` | Clef predicts the verdict, shadow only (`clef.ts predict`, `clef-brier.ts`) | Mondays "Clef verdict prediction: Brier B over N trials" |
+| `e5` | Saturday leave-one-out, report only (`loo.ts`, `loo-arms.ts`; replaces the trial step) | Saturdays "Interacting lessons: ..." and `<eval>/loo/<night>.json` |
+
+The experiments' weekly figures are in the nightly's LOG.md line on the Mac, NOT in the console digest (rulings T8a and T13a; the
+spec asked for the digest, but the digest is built in the container, which cannot and must not read this folder). For the same
+reason `src/digest-wire.ts` was NOT changed for E5, although the plan's Task 13 file list named it; it gained only the "Lesson
+trials" rows (RSI R1 Task 14), built from `GET /v1/memory`.
+
+**Frozen core.** Every R1 module that computes or gates a result is in `projects/management-agent/frozen-core.txt`: `trials`,
+`trials-night`, `seed`, `experiments`, `historian`, `variants`, `variant-agreement`, `lab`, `lab-select`, `loo`, `loo-arms`,
+`match-census`, `clef`, `clef-types`, `clef-brier` and `nightly-clients` (the broker side is under `broker/**`). The lab model's
+prompt `agent/src/prompts/lab.ts` stays open.
+
+**Trust note (accepted design limit, spec section 4):** anyone able to write this folder can make a lesson look good or bad on the
+card, can make the broker file a retract draft, and can suspend a lesson. A suspension only withholds advice from triage and is
+fully audited and reversible by the owner; a retract draft still needs the owner's Touch ID. The same person can already edit the
+case set.

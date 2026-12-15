@@ -625,7 +625,18 @@ export type MemoryDigest = {
 	/** entries the context gave an investigation that its answer did not cite (summed over the period's reports) */ uncited: number;
 	/** citations the code check removed in the period */ removed: number;
 	drafts_open: number | null; may_not_hold: string[]; obsolete: string[];
+	/** RSI R1 Task 14: the "Lesson trials" rows' facts (digest-wire.ts lessonTrialsFacts), absent when the broker named no trial. */
+	trials?: LessonTrialsDigest;
 };
+/**
+ * RSI R1 Task 14 (spec section 9, ruling T14a): the weekly digest's "Lesson trials" facts, built ONLY from what GET /v1/memory
+ * already serves the agent (each current entry's newest trial word, broker trials.ts entryTrial, and the suspended list); the
+ * container never reads the Mac's eval folder. Entry ids per verdict bucket, never text; sealed results never reach the route.
+ * `unclear` = "no clear effect"; `stale` / `changed` = "untested (stale)" / "untested (changed since tested)"; `none` = a current
+ * entry with no trial word; `suspended` = the entries the trial rule holds suspended NOW, or null when the route did not list them.
+ */
+export type LessonTrialsDigest = { current: number; helps: string[]; hurts: string[]; floor: string[]; unclear: string[]; untested: string[]; stale: string[]; changed: string[];
+	none: string[]; origin_unknown: string[]; suspended: string[] | null };
 const ids = (xs: Iterable<string>) => [...new Set([...xs].filter((x) => MEMORY_ID_RE.test(x)))].sort((a, b) => idNum(a) - idNum(b));
 
 /**
