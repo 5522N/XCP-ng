@@ -367,7 +367,9 @@ On the Mac, read only, through the broker's own validation (`broker/trials.ts re
 One header line (night, model, prompt, scorer, epoch), then one line per lesson id: the verdict, the open cases, the open effect
 with its interval, the NUMBER of sealed cases (never a sealed verdict), floor kinds, variant evidence on its own words, and
 `origin unknown`; then the sealed total, pending ids, historian proposals and the lab candidates gated. A night without its done
-marker is not shown; older than 8 days every verdict reads `untested (stale)`.
+marker is not shown; older than 8 days every verdict reads `untested (stale)`. It reads latest.json only, not the memory, so it
+cannot say "changed since tested": a draft edited after its trial still shows the old verdict here, where the owner's card and
+the Memory tab say `untested (changed since tested)`.
 
 **Surfaces.** The nightly LOG.md line gains "trials: N lessons (H helps, X hurts, U untested), S suspended". The console's Memory
 tab shows each entry's verdict and night and the suspended entries in their own group; MCP `agent_memory` gives the verdict word

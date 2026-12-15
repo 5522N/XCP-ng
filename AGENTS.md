@@ -207,7 +207,10 @@ built to be trusted (design `docs/superpowers/specs/2026-12-14-rsi-r0-yardstick-
 - **Review.** Only cases that count as reviewed enter a figure: an owner label always, a Claude Code first-pass label (from
   scrubbed packets only, in a session the owner opens) while the owner agrees with at least 80 % of the last 20 spot-checks. `cli.ts eval spot-check` shows full unscrubbed cases and records owner labels, so it is the owner's alone and refuses to run unless stdin and stdout are a terminal.
 - **Clef in shadow.** The clef decision model orders the review queue and screens tool text for instructions to an AI. It never
-  labels, passes or gates; it is asked only by the nightly job, only while the agent is not busy, loaded for one burst and unloaded.
+  labels, passes or gates a case or a model; it is asked only by the nightly job, only while the agent is not busy, loaded for one
+  burst and unloaded. Since RSI R1 two exceptions: its injection screen must pass an E1 lab candidate before that candidate can be
+  trialled and filed (a candidate clef could not screen is not passed), and with E4 on it predicts each trial's verdict (shadow
+  only: the Brier score is reported, nothing reads the prediction).
 - **The nightly job** (`agent/eval/nightly.zsh`, LaunchAgent `local.vmh000.eval-nightly`, 01:00 local, `RunAtLoad` false; log
   `~/Library/Logs/vmh000-eval-nightly.log`): `eval/OFF` present ends it at once (no work, no line); its own lock (one at a time);
   the Monday promotion; intake from `docker cp` copies (read only) with clef; the baseline `run.sh --runs 5 --sealed --until 07:30
@@ -372,6 +375,8 @@ memory code quiets a push, closes or acknowledges an alert, changes the ledger, 
   - `GET /v1/memory` (the agent's token): `{ current, drafts_open }`, each entry in MemoryEntry's field names without
     `assertion`, `prev` and `hash`; `?search=&duty=&fingerprint=`, `?match=<JSON alerts>` (the triage context) and
     `?history=<m-id>` (`{ history }`, the whole chain). Drafts are only COUNTED here: their text never reaches the agent.
+    Since RSI R1 the plain list (no query) also gives each entry's newest lesson-trial word and night (`trial`, broker
+    `trials.ts entryTrial`) and the entries the trial rule suspended (`suspended`); `?match` and `?search` never do.
   - `POST /v1/memory/drafts` (the agent's token): one draft, 201 `{ id }`; `source.by` is set by the broker from the
     conversation name: `explain` for `explain-<10 hex>` (an Explain this lesson), `triage` for every other. Besides a new
     entry (`kind` absent or `entry`) it takes `kind: "supersede"` with `target` (a current `m<n>`) and an optional `reason` (at
