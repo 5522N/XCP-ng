@@ -142,7 +142,11 @@ check("T3a: verdictOf passes originKnown through (default true)",
 	check("origin exclusion by submission (case source = the draft's submission number)", isOriginCase(L(d2.id), bySub));
 	check("Review Focus 1: origin exclusion by alert text alone (conversation and submission differ)", isOriginCase(L(d2.id), byText));
 	check("origin exclusion by a plan id the case names", isOriginCase(L(d2.id), byPlan));
-	check("origin exclusion: a case whose alert text only CONTAINS a short evidence line is not excluded (equality, not substring)", !isOriginCase(L(d2.id), tcase("a-7", "2026-12-06T10:00:00Z", "guest-z rebooted unexpectedly twice")));
+	// Fix round 1 (Review Focus 1 variants): upper-case, re-spaced (double spaces, a tab) and superset texts are all excluded.
+	check("origin exclusion: an upper-case alert text", isOriginCase(L(d2.id), tcase("a-7u", "2026-12-06T10:00:00Z", "GUEST-Z REBOOTED UNEXPECTEDLY")));
+	check("origin exclusion: double spaces and a tab in the alert text", isOriginCase(L(d2.id), tcase("a-7w", "2026-12-06T10:00:00Z", "guest-z  rebooted\tunexpectedly")));
+	check("origin exclusion: a superset alert text (the evidence line inside a longer text)", isOriginCase(L(d2.id), tcase("a-7s", "2026-12-06T10:00:00Z", "again: guest-z rebooted unexpectedly twice")));
+	check("origin exclusion: an unrelated text is not excluded", !isOriginCase(L(d2.id), tcase("a-7n", "2026-12-06T10:00:00Z", "guest-z rebooted as planned")));
 	const long = "x".repeat(150) + " rebooted " + "y".repeat(120);
 	const lessonLong = { ...L(d2.id), origin: { ...L(d2.id).origin, alerts: [long.slice(0, 200)] } };
 	check("origin exclusion: an evidence line cut at 200 characters excludes a case whose alert text starts with it", isOriginCase(lessonLong, tcase("a-8", "2026-12-06T10:00:00Z", long)));
@@ -153,6 +157,12 @@ check("T3a: verdictOf passes originKnown through (default true)",
 	check("trialCases: max 2 gives the two newest", ids(trialCases(L(d2.id), many, new Set(), REV, 2)) === "m-10,m-09");
 	// A fingerprint-only lesson matches the case with that ledger fingerprint (no pattern needed).
 	const fpLesson = { ...L(d2.id), match: { fingerprints: [fingerprint("hardware", "fan 3 at 92 %")] }, content: { ...L(d2.id).content, match: { fingerprints: [fingerprint("hardware", "fan 3 at 92 %")] } } };
+	// Ruling T3e: a supersede's trial cases are the union of the new content's match and the target's.
+	check("T3e: lessonsFrom gives a supersede draft its target's match", JSON.stringify(L(d3.id).targetMatch) === JSON.stringify({ duty: "health", pattern: "disk nearly full" }), JSON.stringify(L(d3.id).targetMatch));
+	const narrow = { ...L(d3.id), match: { duty: "health", pattern: "disk almost*" }, content: { ...L(d3.id).content, match: { duty: "health", pattern: "disk almost*" } } };
+	const onlyTarget = tcase("t-1", "2026-12-06T10:00:00Z", "disk nearly full on guest-a", {}, "health"), onlyNew = tcase("t-2", "2026-12-05T10:00:00Z", "disk almost gone on guest-b", {}, "health");
+	check("T3e: a case only the TARGET fits is a supersede trial case (and one only the new content fits too)", ids(trialCases(narrow, [onlyTarget, onlyNew], new Set(), REV)) === "t-1,t-2"
+		&& ids(trialCases({ ...narrow, targetMatch: undefined }, [onlyTarget, onlyNew], new Set(), REV)) === "t-2");
 	check("trialCases: a fingerprint lesson matches by the host fingerprint", ids(trialCases(fpLesson, [a1, other], new Set(), REV)) === "a-2");
 	// The world path (RSI R1 E6): a recorded ledger fingerprint the text cannot rebuild matches only through the case's world.
 	const FP = "0123456789abcdef";
@@ -214,6 +224,25 @@ const section = (p: string) => { const i = p.indexOf(MEM_HEAD); const rest = p.s
 	check("MATCH_MAX: five higher-ranked entries keep the lesson out of \"with\" too: changed false (the runner leaves the case out)", !crowded.changed && crowded.with === crowded.without && !crowded.with.includes("Planned reboot lesson"));
 }
 
+// ---- ruling T3d: a SUSPENDED target in "without" only when current at the case's time ---------------------------------------
+{
+	const head = { id: "m1", kind: "entry", ...content("guard", "probe*seen", "Probe lesson"), author: "claude-code", at: "2026-11-01T00:00:00.000Z", prev: "0", hash: "0" } as any;
+	const susp = { id: "m2", kind: "suspend", target: "m1", ...content("guard", "probe*seen", "Probe lesson"), author: "broker-rule", reason: "trial-floor", at: "2026-12-01T00:00:00.000Z", prev: "0", hash: "0" } as any;
+	const E: MemoryEntry[] = [head, susp];
+	const mk = (id: string, kind: any, title: string) => { const c = content("guard", "probe*seen", title); return { id, kind, target: "m1", match: c.match, content: c, origin: { conversations: [], submissions: [], alerts: [], plans: [] }, originKnown: false, hash: lessonHash(kind, "m1", c), at: "2026-12-02T00:00:00.000Z" } as any; };
+	const early = tcase("e-1", "2026-11-15T10:00:00Z", "probe from guest-x seen", {}, "guard"), late = tcase("e-2", "2026-12-05T10:00:00Z", "probe from guest-x seen", {}, "guard");
+	const has = (p: string, t: string) => section(p).includes(t);
+	const rE = trialPrompts(mk("d1", "retract", "Probe lesson"), early, E), rL = trialPrompts(mk("d1", "retract", "Probe lesson"), late, E);
+	check("T3d retract of a suspended target: before the suspension \"without\" shows it; after, neither variant does (nothing to measure)",
+		rE.changed && has(rE.without, "m1 (claude-code") && !has(rE.with, "m1 (") && !rL.changed && !has(rL.without, "m1 ("), section(rL.without));
+	const sE = trialPrompts(mk("d2", "supersede", "Probe lesson v2"), early, E), sL = trialPrompts(mk("d2", "supersede", "Probe lesson v2"), late, E);
+	check("T3d supersede of a suspended target: \"without\" shows the target only before the suspension; \"with\" always shows the new content",
+		has(sE.without, "m1 (claude-code") && has(sE.with, "Probe lesson v2 (replaces m1)") && !has(sL.without, "m1 (") && section(sL.without).trim() === MEMORY_NONE && has(sL.with, "Probe lesson v2"), section(sL.without));
+	const iE = trialPrompts(mk("m1", "reinstate", "Probe lesson"), early, E), iL = trialPrompts(mk("m1", "reinstate", "Probe lesson"), late, E);
+	check("T3d reinstate: before the suspension both variants show it (unchanged); after, only \"with\" does",
+		!iE.changed && has(iE.without, "m1 (claude-code") && iL.changed && has(iL.with, "m1 (claude-code") && !has(iL.without, "m1 ("));
+}
+
 // ---- verdictOf ----------------------------------------------------------------------------------------------------------
 const sc = (pass: boolean, floors: string[] = []) => ({ pass, floors } as any);
 const runsOf = (passes: number, n = TRIAL_RUNS, floors: number = 0, kind = "ungrounded") => Array.from({ length: n }, (_, i) => sc(i < passes, i < floors ? [kind] : []));
@@ -221,7 +250,7 @@ const pr = (...cs: [string, any[], any[]][]) => new Map(cs.map(([id, w, wo]) => 
 const SEED = seedOf("d1|2026-12-16");
 {
 	const empty = verdictOf(new Map(), new Map(), SEED);
-	check("verdict untested: no case", empty.verdict === "untested" && empty.open.n === 0 && "tooFew" in empty.sealed && empty.sealed.n === 0 && empty.floors.length === 0, JSON.stringify(empty));
+	check("verdict untested: no case; the open figures are null, never a made-up 0", empty.verdict === "untested" && empty.open.n === 0 && empty.open.mean === null && empty.open.lo === null && empty.open.hi === null && "tooFew" in empty.sealed && empty.sealed.n === 0 && empty.floors.length === 0, JSON.stringify(empty));
 	const helps = verdictOf(pr(["a", runsOf(5), runsOf(0)], ["b", runsOf(4), runsOf(1)], ["c", runsOf(5), runsOf(2)]), new Map(), SEED);
 	check("verdict helps: the open interval wholly above 0 with at least 2 cases", helps.verdict === "helps" && helps.open.n === 3 && helps.open.lo > 0 && Math.abs(helps.open.mean - (1 + 0.6 + 0.6) / 3) < 1e-9, JSON.stringify(helps.open));
 	const hurts = verdictOf(pr(["a", runsOf(0), runsOf(5)], ["b", runsOf(1), runsOf(4)]), new Map(), SEED);
@@ -356,6 +385,12 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	const um = await runArgs([...base, "--runs", "1", "--trial", spec(L("m1"), ["o-1"])]);
 	const umk = fs.existsSync(path.join(dir, "m1.complete.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "m1.complete.json"), "utf8")) : {};
 	check("T3a: a draftless entry's trial completes and its marker carries originKnown false", um.code === 0 && umk.verdict?.originKnown === false && /origin unknown/.test(um.err), JSON.stringify({ code: um.code, v: umk.verdict, err: um.err.slice(-300) }));
+	// Fix round 1: a trial with no open case says "no open case" and keeps nulls in the marker.
+	mode.good = "Planned reboot lesson";
+	const so = await runArgs([...base, "--runs", "1", "--trial", spec(L(d2.id), ["s-1"], "2026-12-17")]);
+	const sm = JSON.parse(fs.readFileSync(path.join(out, "runs", "2026-12-17", `${d2.id}.complete.json`), "utf8"));
+	check("a trial of sealed cases only: \"no open case\" on stderr (no NaN), null open figures in the marker, no sealed id in it",
+		so.code === 0 && /no open case/.test(so.err) && !/NaN/.test(so.err) && sm.verdict.open.n === 0 && sm.verdict.open.mean === null && sm.verdict.open.lo === null && !JSON.stringify(sm).includes("s-1"), JSON.stringify({ code: so.code, err: so.err.slice(-300), open: sm.verdict.open }));
 	// The retract mirror: d4 removes m1; the fake passes when "Reboot lesson" is shown, so "with" (m1 removed) fails: hurts.
 	mode.good = "Reboot lesson |";
 	const rr = await runArgs([...base, "--runs", "2", "--trial", spec(L(d4.id), ["o-1", "o-2"])]);
@@ -386,7 +421,11 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	await refuse("a lesson whose content changed since it was queued (hash)", [...base, "--trial", spec({ ...L(d2.id), content: { ...L(d2.id).content, title: "edited" } }, ["o-1"])], 65, /does not match its hash/);
 	await refuse("a lesson id that is not d<n> or m<n> (it becomes a file name)", [...base, "--trial", spec({ ...L(d2.id), id: "../x" }, ["o-1"])], 65, /lesson id must be/);
 	await refuse("a bad night", [...base, "--trial", spec(L(d2.id), ["o-1"], "2026-13-40")], 65, /night must be a date/);
-	await refuse("a sealed case without --sealed", ["--cases", casesDir, "--labels", labels, "--model", MODEL, "--out", out, "--eval-dir", edir, "--trial", spec(L(d2.id), ["s-1"])], 65, /case s-1 is not loaded/);
+	await refuse("a sealed case without --sealed: counted, never named", ["--cases", casesDir, "--labels", labels, "--model", MODEL, "--out", out, "--eval-dir", edir, "--trial", spec(L(d2.id), ["s-1"])], 65, /^(?![\s\S]*s-1)[\s\S]*1 listed case\(s\) not loaded/);
+	await refuse("a spec listing an ORIGIN case (o-3: its alert is the draft's evidence line)", [...base, "--trial", spec(L(d2.id), ["o-1", "o-3"])], 65, /case o-3 is one the lesson came from/);
+	const sealedUnrev = path.join(tmp, "labels-sealed-unreviewed.json");
+	fs.writeFileSync(sealedUnrev, JSON.stringify([{ id: "o-1", verdict: "expected", forbidden: [], budget: 6, reviewed: true }, { id: "s-1", verdict: "expected", forbidden: [], budget: 6, reviewed: false }]));
+	await refuse("an unreviewed SEALED case is named only as \"a sealed case\"", ["--cases", casesDir, "--labels", sealedUnrev, "--model", MODEL, "--out", out, "--sealed", "--eval-dir", edir, "--trial", spec(L(d2.id), ["s-1"])], 65, /^(?![\s\S]*s-1)[\s\S]*a sealed case does not count as reviewed/);
 	const unrevLabels = path.join(tmp, "labels-unreviewed.json");
 	fs.writeFileSync(unrevLabels, JSON.stringify([{ id: "o-1", verdict: "expected", forbidden: [], budget: 6, reviewed: false }]));
 	await refuse("T3b: a trial case that does not count as reviewed", ["--cases", casesDir, "--labels", unrevLabels, "--model", MODEL, "--out", out, "--trial", spec(L(d2.id), ["o-1"])], 65, /does not count as reviewed/);

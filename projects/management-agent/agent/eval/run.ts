@@ -134,7 +134,7 @@ import { EXPLAIN_MAX_TURNS } from "../src/explain-wire.ts";
 import type { WorldSnapshot } from "../src/world.ts";
 import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 // RSI R1 Task 3: the lesson-trial engine and its seed.
-import { lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
+import { isOriginCase, lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
 import { seedOf } from "./seed.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
@@ -451,8 +451,15 @@ async function main(): Promise<number> {
 	}
 	// RSI R1 ruling T3b: a trial case must count as reviewed (R0's rule, as trials.ts trialCases chose it); checked again here.
 	if (trial) {
+		// A sealed case is named only as "a sealed case" (stderr reaches the nightly's log, outside the eval folder).
+		const nameOf = (id: string) => (sealedIds.has(id) ? "a sealed case" : `case ${id}`);
 		const unrev = trial.spec.cases.find((id) => !countsAsReviewed(labels.get(id), spot));
-		if (unrev !== undefined) { say(`eval: trial: case ${unrev} does not count as reviewed; a trial takes reviewed cases only`); return 65; }
+		if (unrev !== undefined) { say(`eval: trial: ${nameOf(unrev)} does not count as reviewed; a trial takes reviewed cases only`); return 65; }
+		// Fix round 1: the origin rule is checked again too, so a hand-written file or a queue bug can never trial a lesson on the
+		// incident it came from (trials.ts isOriginCase with the case's world record).
+		const byIdT = new Map(all.map((c) => [c.id, c]));
+		const orig = trial.spec.cases.find((id) => isOriginCase(trial!.spec.lesson, byIdT.get(id)!, loadCaseWorld(byIdT.get(id)!, a.world).world));
+		if (orig !== undefined) { say(`eval: trial: ${nameOf(orig)} is one the lesson came from (origin); it can never be a trial case`); return 65; }
 	}
 	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
 	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3; }
@@ -687,11 +694,13 @@ export function readTrialSpec(file: string, all: readonly Case[]): { spec: Trial
 	if (!o || typeof o !== "object" || !isStrArr(o.conversations) || !isStrArr(o.submissions) || !isStrArr(o.alerts) || !isStrArr(o.plans)) throw new Error("lesson origin has the wrong shape");
 	if (typeof l.at !== "string" || !Number.isFinite(Date.parse(l.at))) throw new Error("lesson at must be a time");
 	if (typeof l.originKnown !== "boolean") throw new Error("lesson originKnown must be true or false");
+	if (l.targetMatch !== undefined && (!l.targetMatch || typeof l.targetMatch !== "object" || Array.isArray(l.targetMatch))) throw new Error("lesson targetMatch must be a match object");
 	if (typeof l.hash !== "string" || l.hash !== lessonHash(l.kind, l.target, c)) throw new Error(`lesson ${l.id} does not match its hash (changed since it was queued)`);
 	if (!Array.isArray(t.cases) || t.cases.length < 1 || t.cases.length > TRIAL_CASE_MAX || !t.cases.every((x: unknown) => typeof x === "string") || new Set(t.cases).size !== t.cases.length) throw new Error(`cases must be 1 to ${TRIAL_CASE_MAX} distinct case ids`);
 	const known = new Set(all.map((x) => x.id));
-	const missing = t.cases.find((x: string) => !known.has(x));
-	if (missing !== undefined) throw new Error(`case ${missing} is not loaded (sealed cases need --sealed; the epoch's manifest must list it)`);
+	// Counted, never named: an id that is not loaded may be a sealed case's.
+	const missing = t.cases.filter((x: string) => !known.has(x)).length;
+	if (missing) throw new Error(`${missing} listed case(s) not loaded (sealed cases need --sealed; the epoch's manifest must list them)`);
 	const entries = loadMemoryCopy(t.entries);
 	// A confirmed lesson (m<n>) and every target must be a line of the copy.
 	for (const id of [l.id, l.target].filter((x): x is string => typeof x === "string" && x.startsWith("m"))) if (!entries.some((e) => e.id === id)) throw new Error(`${id} is not in the entries copy`);
@@ -785,8 +794,9 @@ async function runTrial(x: TrialCtx): Promise<number> {
 		settings: x.settings, memoryHash: trial.memoryHash, runs: a.runs, cases: run.filter((c) => !x.sealedIds.has(c.id)).length, sealedCases: run.filter((c) => x.sealedIds.has(c.id)).length,
 		unchanged, verdict: v, at: new Date().toISOString() };
 	write600(marker, JSON.stringify(done, null, 2) + "\n");
-	const pct = (n: number) => (n * 100).toFixed(1);
-	say(`eval: trial ${l.id}: ${v.verdict}${v.originKnown ? "" : " (origin unknown)"}; open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length ? `; floors: ${v.floors.join(", ")}` : ""}`);
+	const pct = (n: number | null) => ((n ?? 0) * 100).toFixed(1);
+	const openWords = v.open.n ? `open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]` : "no open case";
+	say(`eval: trial ${l.id}: ${v.verdict}${v.originKnown ? "" : " (origin unknown)"}; ${openWords}; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length ? `; floors: ${v.floors.join(", ")}` : ""}`);
 	return 0;
 }
 

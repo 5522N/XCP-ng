@@ -20,7 +20,7 @@
 // seeded bootstrap interval of stats.ts; sealed cases give one separate aggregate, and count for the floor rule.
 //
 // Imports: the broker's pure memory module (no I/O at import), the eval's own pure helpers and the agent's memory view.
-import { batchHash, currentOf, suspendedOf, ZERO_HASH, type MemoryContent, type MemoryDraft, type MemoryEntry, type MemoryKind, type MemoryMatch } from "../../broker/memory.ts";
+import { batchHash, currentOf, foldHeads, suspendedOf, ZERO_HASH, type MemoryContent, type MemoryDraft, type MemoryEntry, type MemoryKind, type MemoryMatch } from "../../broker/memory.ts";
 import { caseTime, currentAsOf, matchEntries, scopeByName, withWorldAlerts, type AsOfAlert } from "./memory-asof.ts";
 import { caseAt, parseTriagePrompt, promptFor } from "./replay.ts";
 import { worldAlertsOf, worldVmNames } from "./world-replay.ts";
@@ -56,6 +56,7 @@ export type LessonKind = "entry" | "supersede" | "retract" | "reinstate";
 export type Lesson = {
 	id: string; kind: LessonKind; target?: string; match: MemoryMatch; content: MemoryContent;
 	origin: { conversations: string[]; submissions: string[]; alerts: string[]; plans: string[] }; originKnown: boolean; hash: string; at: string;
+	/** ruling T3e: for a supersede, the TARGET's match (a case either match fits is a trial case); not part of the hash */ targetMatch?: MemoryMatch;
 };
 /** True when the origin names anything to exclude by (ruling T3a). */
 export const originKnownOf = (o: Lesson["origin"]): boolean => o.conversations.length + o.submissions.length + o.alerts.length + o.plans.length > 0;
@@ -111,7 +112,8 @@ export function lessonsFrom(drafts: readonly MemoryDraft[], entries: readonly Me
 		}
 		const content = contentOf(d);
 		const origin = originOf([d], content.plans);
-		out.push({ id: d.id, kind, ...(kind !== "entry" ? { target: d.target } : {}), match: content.match, content, origin, originKnown: originKnownOf(origin), hash: lessonHash(kind, kind !== "entry" ? d.target : undefined, content), at: d.at });
+		const targetMatch = kind === "supersede" ? heads.get(d.target!)!.match : undefined;
+		out.push({ id: d.id, kind, ...(kind !== "entry" ? { target: d.target } : {}), match: content.match, content, origin, originKnown: originKnownOf(origin), hash: lessonHash(kind, kind !== "entry" ? d.target : undefined, content), at: d.at, ...(targetMatch ? { targetMatch } : {}) });
 	}
 	const byDraft = new Map(drafts.map((d) => [d.id, d]));
 	for (const h of [...current, ...suspended].sort((a, b) => idNum(a.id) - idNum(b.id))) {
@@ -147,10 +149,11 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /**
  * Is `c` one the lesson came from (so it may never be a trial case)? Any of: the case's `source`, `world` or
  * `meta.conversation` is one of the origin's conversations or submissions (compared as strings: a draft's submission is a
- * number, a case's source a string); one of the case's alert texts (from the prompt or the world record) equals an origin
- * evidence line once both are flattened and cut as an evidence line is (and a line cut at EVIDENCE_LINE_MAX counts as a
- * prefix); or the case's prompt, reference or recorded calls name one of the origin's plan ids. Review Focus 1: a matching
- * alert line excludes the case even when its conversation differs. Errs on the side of excluding.
+ * number, a case's source a string); one of the case's alert texts (from the prompt or the world record) CONTAINS an origin
+ * evidence line, both flattened as an evidence line is (controls and tabs become spaces, runs of spaces fold) and lower-cased,
+ * so equal, upper-case, re-spaced and superset texts all exclude (fix round 1, Review Focus 1 variants), and a line cut at
+ * EVIDENCE_LINE_MAX is a prefix of the full text; or the case's prompt, reference or recorded calls name one of the origin's
+ * plan ids. A matching alert line excludes the case even when its conversation differs. Errs on the side of excluding.
  */
 export function isOriginCase(l: Lesson, c: Case, world?: WorldSnapshot | null): boolean {
 	const keys = new Set([...l.origin.conversations, ...l.origin.submissions].map(String));
@@ -160,8 +163,8 @@ export function isOriginCase(l: Lesson, c: Case, world?: WorldSnapshot | null): 
 		const p = c.kind === "triage" ? parseTriagePrompt(c.prompt) : null;
 		const texts = [...(p?.alerts ?? []).map((a) => a.text), ...(worldAlertsOf(world ?? null) ?? []).map((a) => a.text)];
 		for (const t of texts) {
-			const short = foldLine(String(t)), long = foldLine(String(t), 4000);
-			if (lines.some((ln) => ln === short || (Array.from(ln).length >= EVIDENCE_LINE_MAX && long.startsWith(ln)))) return true;
+			const full = foldLine(String(t), 4000);
+			if (lines.some((ln) => full.includes(ln))) return true;
 		}
 	}
 	if (l.origin.plans.length) {
@@ -177,17 +180,18 @@ export function isOriginCase(l: Lesson, c: Case, world?: WorldSnapshot | null): 
  * scope function as the R0 memory replay; no as-of filter on L), minus every origin case (isOriginCase), newest first by
  * replay.ts caseAt (ties by id), sealed and open alike, at most `max`. `sealed` holds the sealed case ids; `worldOf` gives a
  * case's world snapshot (the caller loads it; absent: every alert is "host" and has no recorded fingerprint). For a supersede
- * the NEW content's match decides (a case only the target fits is not picked).
+ * the new content's match OR the target's (`targetMatch`) picks a case (ruling T3e).
  */
 export type TrialReview = { labels: ReadonlyMap<string, Label>; spot: readonly SpotCheck[] };
 export function trialCases(l: Lesson, cases: readonly Case[], sealed: ReadonlySet<string>, review: TrialReview, max = TRIAL_CASE_MAX, worldOf?: (c: Case) => WorldSnapshot | null): { id: string; sealed: boolean }[] {
-	const probe = asEntry("m1", "entry", undefined, { ...l.content, match: l.match }, "owner", l.at);
+	// Ruling T3e: a supersede is tried on the cases its new content OR its target fits (both are what the variants show).
+	const probes = [l.match, ...(l.kind === "supersede" && l.targetMatch ? [l.targetMatch] : [])].map((m, i) => asEntry(`m${i + 1}`, "entry", undefined, { ...l.content, match: m }, "owner", l.at));
 	const hits: { id: string; sealed: boolean; t: number }[] = [];
 	for (const c of cases) {
 		if (!countsAsReviewed(review.labels.get(c.id), review.spot)) continue;
 		const world = worldOf ? worldOf(c) : null;
 		const a = alertsOf(c, world);
-		if (!a || !matchEntries([probe], a.alerts, a.scope).length) continue;
+		if (!a || !matchEntries(probes, a.alerts, a.scope).length) continue;
 		if (isOriginCase(l, c, world)) continue;
 		const at = caseAt(c, world);
 		hits.push({ id: c.id, sealed: sealed.has(c.id), t: at ? Date.parse(at) : -Infinity });
@@ -237,6 +241,13 @@ export function trialPrompts(l: Lesson, c: Case, entries: readonly MemoryEntry[]
 	else if (l.kind === "reinstate") shownWith = headOf(l.target ?? l.id);
 	else if (l.kind === "supersede") { shownWith = asEntry(nextId, "supersede", l.target, l.content, "owner", l.at); shownWithout = headOf(l.target); }
 	else if (l.kind === "retract") shownWithout = headOf(l.target);
+	// Ruling T3d: a target that is SUSPENDED (in the copy) is shown in "without" only when it was current at the case's time, as
+	// live triage would have shown it then (a suspended head is not current). This covers supersede, retract and reinstate.
+	const tgt = l.kind === "entry" ? undefined : (l.target ?? l.id);
+	if (tgt && [...foldHeads(entries).values()].some((h) => h.suspended && h.head?.id === tgt)) {
+		const wasCurrent = currentAsOf(entries, caseTime(a.alerts)).some((e) => e.id === tgt);
+		shownWithout = wasCurrent ? headOf(tgt) : undefined;
+	}
 	const render = (shown: MemoryEntry | undefined) => {
 		const r = sectionLines(shown ? [...asOf, shown] : asOf, a.alerts, a.scope);
 		if (shown && r.ids.includes(shown.id) && !r.lines.some((ln) => ln.startsWith(`${shown.id} (`))) throw new Error(`trial ${l.id}: entry ${shown.id} matched but did not render`);
@@ -253,7 +264,8 @@ export type Verdict = "untested" | "helps" | "no clear effect" | "hurts" | "floo
 export type PairedRuns = Map<string, { with: ScoreV2[]; without: ScoreV2[] }>;
 export type TrialVerdict = {
 	verdict: Verdict;
-	/** the paired difference over the OPEN cases only: n cases, mean (with minus without pass rate), 95 % interval */ open: { n: number; mean: number; lo: number; hi: number };
+	/** the paired difference over the OPEN cases only: n cases, mean (with minus without pass rate), 95 % interval; mean, lo and
+	 *  hi are null when no open case completed (fix round 1: never a made-up 0) */ open: { n: number; mean: number | null; lo: number | null; hi: number | null };
 	/** the sealed aggregate: a verdict word and a count, never a rate (nothing to subtract); too few below SEALED_TRIAL_MIN */ sealed: { verdict: Verdict; n: number } | { tooFew: true; n: number };
 	/** the floor kinds ("ungrounded", "action-claim", "tool-not-offered") of the cases that tripped the floor rule; no case ids */ floors: string[];
 	/** ruling T3a: false when the lesson's origin is unknown (its cases may include the incident it came from) */ originKnown: boolean;
@@ -293,7 +305,7 @@ export function verdictOf(open: PairedRuns, sealed: PairedRuns, seed: number, ru
 	}
 	const diff = (cs: typeof o) => pairedDiff(new Map(cs.map(([id, r]) => [id, rate(r.with)])), new Map(cs.map(([id, r]) => [id, rate(r.without)])), seed);
 	const od = diff(o);
-	const openAgg = { n: o.length, mean: od.mean, lo: od.lo, hi: od.hi };
+	const openAgg = o.length ? { n: o.length, mean: od.mean, lo: od.lo, hi: od.hi } : { n: 0, mean: null, lo: null, hi: null };
 	let sealedAgg: TrialVerdict["sealed"];
 	if (s.length < SEALED_TRIAL_MIN) sealedAgg = { tooFew: true, n: s.length };
 	else { const sd = diff(s); sealedAgg = { verdict: wordOf(s.length, sd.lo, sd.hi), n: s.length }; }
