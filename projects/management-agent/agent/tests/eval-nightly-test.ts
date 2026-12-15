@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, newestSummary, runNote, speedOf, unansweredByClass, type LineInput } from "../eval/nightly.ts";
+import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, newestSummary, runNote, speedOf, trialsFromFile, unansweredByClass, type LineInput } from "../eval/nightly.ts";
 import type { ClefClient } from "../eval/clef-types.ts";
 
 let fails = 0;
@@ -29,6 +29,21 @@ check("late start and failed intake are named", /\(run skipped: started after 07
 const l5 = formatLine({ ...base, summary: null, maxRun: 0, unanswered: { world: null, tape: null }, speed: { owner: null, triage: 3 } });
 check("no results yet", l5.startsWith("epoch 2026-12-21, block none yet; open no figures yet; sealed no figures yet; unanswered world n/a, tape n/a;") && /owner no calls, triage 3 s\.$/.test(l5), l5);
 check("one line, no control characters", [l1, l2, l3, l4, l5].every((l) => !/[\u0000-\u001f]/.test(l)));
+// RSI R1 Task 4: the trials clause (spec section 9), before the live speed figures; none when the step did not run.
+{
+	const t1 = formatLine({ ...base, trials: { lessons: 6, helps: 2, hurts: 1, untested: 3, suspended: 1 } });
+	check("trials clause: 'trials: N lessons (H helps, X hurts, U untested), S suspended' before the speed figures",
+		t1 === l1.replace("; live p90", "; trials: 6 lessons (2 helps, 1 hurts, 3 untested), 1 suspended; live p90"), t1);
+	const t2 = formatLine({ ...base, trials: { failed: "queue exit 1\nsecond line" } });
+	check("trials clause: a failed step is named, on one line", t2 === l1.replace("; live p90", "; trials failed (queue exit 1 second line); live p90"), t2);
+	check("trials clause: none when the step did not run (null or absent): the R0 line is unchanged", formatLine({ ...base, trials: null }) === l1 && formatLine(base) === l1);
+	const f = path.join(scratch, "trials-counts.json");
+	fs.writeFileSync(f, 'a note\n{"lessons":4,"helps":1,"hurts":0,"untested":2,"suspended":0,"pending":1}\n');
+	check("trialsFromFile: the counts from the record step's last line", JSON.stringify(trialsFromFile(f)) === JSON.stringify({ lessons: 4, helps: 1, hurts: 0, untested: 2, suspended: 0 }));
+	fs.writeFileSync(f, '{"lessons":"four"}\n');
+	check("trialsFromFile: an unreadable result is a failure, never made-up counts", JSON.stringify(trialsFromFile(f)) === JSON.stringify({ failed: "unreadable result" })
+		&& JSON.stringify(trialsFromFile(path.join(scratch, "none.json"))) === JSON.stringify({ failed: "unreadable result" }));
+}
 check("run notes", runNote(0) === "" && runNote(2) === "run ended with cases unscored" && runNote(3).includes("unreadable") && runNote(5).includes("busy") && runNote(9) === "run failed (exit 9)");
 check("speed from the status body", JSON.stringify(speedOf({ speed: { owner: { p90_s: 1.5 }, triage: { p90_s: null } } })) === '{"owner":1.5,"triage":null}' && speedOf({ busy: false }) === null);
 

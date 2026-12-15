@@ -45,7 +45,38 @@ print -r -- "{\"version\":2,\"block\":1,\"runs\":5,\"complete\":true,\"at\":\"$a
 print -r -- "{\"id\":\"a\",\"run\":1,\"class\":\"world\",\"sources\":{\"world\":9,\"none\":1}}" > $EVAL_DIR/results/test-model__abcdefabcdef__e$ep.jsonl
 print -r -- "{\"id\":\"b\",\"run\":2,\"class\":\"tape\",\"sources\":{\"tape\":3,\"none\":1}}" >> $EVAL_DIR/results/test-model__abcdefabcdef__e$ep.jsonl
 exit ${STUB_RUN_EXIT:-0}' > $S/bin/stub-run
-chmod 755 $S/bin/stub-intake $S/bin/stub-run
+# RSI R1 Task 4: the trial-step stub (EVAL_TRIALS_CMD): every call of the step comes here with its real arguments. `queue` prints
+# two good run lines and two hostile ones (a path outside the specs folder, a bad id) that the driver must refuse; `--trial <spec>`
+# exits 6 for the lesson named in STUB_TRIAL_CUT; `record` prints the counts line. Each call is recorded in order.
+print -r -- '#!/bin/zsh
+case $1 in
+  queue)
+    print -r -- "trials-queue" >> $STUB_ORDER
+    print -r -- "$*" > $STUB_ORDER.queue-args
+    i=${@[(i)--drafts]}; [[ -s ${@[i+1]} ]] && print -r -- "drafts-copy:present" >> $STUB_ORDER.queue-args
+    i=${@[(i)--specs]}; sp=${@[i+1]}
+    [[ -n ${STUB_QUEUE_FAIL:-} ]] && exit 4
+    print -r -- "d1 $sp/d1.json"
+    print -r -- "../evil $sp/../evil.json"
+    print -r -- "m2 /etc/passwd"
+    print -r -- "m3 $sp/m3.json"
+    print -u2 -r -- "trials queue: 3 lessons, 2 to run (2 measurements), 1 untested (no trial case), 0 suspended" ;;
+  --trial)
+    id=${2:t:r}
+    print -r -- "trial $id" >> $STUB_ORDER
+    print -r -- "$*" >> $STUB_ORDER.trial-args
+    [[ $id == ${STUB_TRIAL_CUT:-none} ]] && exit 6
+    exit 0 ;;
+  record)
+    print -r -- "trials-record" >> $STUB_ORDER
+    print -r -- "$*" > $STUB_ORDER.record-args
+    i=${@[(i)--ran]}; cat ${@[i+1]} > $STUB_ORDER.ran
+    print -r -- "{\"lessons\":2,\"helps\":1,\"hurts\":0,\"untested\":1,\"suspended\":0,\"pending\":1}" ;;
+  *) exit 9 ;;
+esac' > $S/bin/stub-trials
+print -r -- '#!/bin/zsh
+print -r -- "loo $*" >> $STUB_ORDER' > $S/bin/stub-loo
+chmod 755 $S/bin/stub-intake $S/bin/stub-run $S/bin/stub-trials $S/bin/stub-loo
 print -r -- '{"busy":false,"speed":{"owner":{"n":9,"p50_s":4,"p90_s":12.5},"triage":{"n":3,"p50_s":20,"p90_s":40}}}' > $S/status.json
 
 ts() { date -j -f '%Y-%m-%d %H:%M' "$1" +%s }
@@ -53,6 +84,8 @@ MON_0200=$(ts '2026-12-21 02:00')
 TUE_0200=$(ts '2026-12-22 02:00')
 MON_0810=$(ts '2026-12-21 08:10')
 MON_0725=$(ts '2026-12-21 07:25')
+MON_0716=$(ts '2026-12-21 07:16')
+SAT_0200=$(ts '2026-12-19 02:00')
 
 # A fresh scenario: its own eval folder (mode 700), LOG.md with one earlier entry, order file.
 n=0
@@ -256,6 +289,92 @@ fresh
 job_run EVAL_NOW_S=$MON_0200 EVAL_DOCKER=$S/fake-docker STUB_CTR=$S/ctr STUB_DOCKER_FAIL_STORE=1
 store_failed() { [[ ! -e $O.args ]] && grep -q '^run ' $O && grep -q 'new cases: intake failed (store copy failed)' $L }
 t "store copy failed: intake not run, baseline runs, line names it" store_failed
+
+# 11. RSI R1 Task 4: the trial step. The memory drafts the broker keeps beside its entries (a copy goes to queue).
+mkdir -p $S/home/.local/share/vmh000-xcpng/memory
+print -r -- '{"id":"d1"}' > $S/home/.local/share/vmh000-xcpng/memory/drafts.jsonl
+order_is() { [[ "$(cut -d' ' -f1 $O | tr '\n' ' ')" == "$1" ]] }
+# Checks of two conditions are functions, so BOTH count for the PASS (a `t ... && cond` would ignore the second).
+no_trials_seen() { [[ -z "$(grep trials $O)" ]] && ! grep -q 'trials' $L }
+queue_failed() { order_is "intake run trials-queue " && grep -q '; trials failed (queue exit 4); live p90' $L }
+loo_instead() { order_is "intake run loo " && grep -q "^loo --eval-dir $E --night 2026-12-19 --model test-model --until 07:20\$" $O }
+one_line_no_clause() { [[ "$(lines_of)" == 1 ]] && ! grep -q 'trials' $L }
+loo_placeholder() { order_is "intake run " && grep -q 'leave-one-out not built' $S/out-$n }
+trials_not_loo() { grep -q '^trials-queue$' $O && ! grep -q '^loo' $O }
+bad_exp_once() { [[ "$(grep -c 'every experiment is off' $S/out-$n)" == 1 ]] && grep -q '^trials-queue$' $O }
+no_reports() { grep -q 'no reports copy' $S/out-$n && ! grep -q -- '--reports' $O.record-args }
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials
+t "trials: queue, then each lesson, then record, after the baseline run" order_is "intake run trials-queue trial trial trials-record "
+t "trials: queue given the copies, the night (the marker's date), the model and the prompt version" \
+  grep -qE -- "^queue --eval-dir $E --drafts $E/\.nightly-[A-Za-z0-9]+/drafts\.jsonl --entries $E/\.nightly-[A-Za-z0-9]+/entries\.jsonl --night 2026-12-21 --model test-model --specs $E/\.nightly-[A-Za-z0-9]+/trials --now ${MON_0200}000 --pv abcdefabcdef\$" $O.queue-args
+t "trials: the drafts copy was there when queue ran" grep -q '^drafts-copy:present$' $O.queue-args
+t "trials: each lesson runs with --until 07:20 (the 10-minute margin), its own spec, sealed cases and the trials folder" \
+  grep -qE -- "^--trial $E/\.nightly-[A-Za-z0-9]+/trials/d1\.json --cases $E/cases/open --model test-model --sealed --until 07:20 --out $E/trials\$" $O.trial-args
+t "trials: hostile queue lines never reach the runner" [ "$(grep -c '^trial ' $O)" = 2 -a -z "$(grep -E 'evil|passwd' $O.trial-args)" ]
+t "trials: the refusals are said in the job log" [ "$(grep -c 'a queue line was refused' $S/out-$n)" = 2 ]
+t "trials: record told each lesson's exit" [ "$(cat $O.ran)" = $'d1 0\nm3 0' ]
+t "trials: the LOG line carries the clause before the speed figures" grep -q '; delegated labels counted; trials: 2 lessons (1 helps, 0 hurts, 1 untested), 0 suspended; live p90 owner 12.5 s, triage 40 s\.$' $L
+t "trials: one LOG line, the marker after it" [ "$(lines_of)" = 1 -a -f $E/nightly/2026-12-21.done ]
+t "trials: no forbidden call" no_forbidden
+
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_TRIAL_CUT=d1
+t "trials cut at 07:20 (exit 6): the next lesson is not started, record still runs" order_is "intake run trials-queue trial trials-record "
+t "trials cut: record told the cut lesson's exit 6" [ "$(cat $O.ran)" = "d1 6" ]
+t "trials cut: the job log says it leads tomorrow" grep -q 'trials: cut at 07:20; d1 leads tomorrow' $S/out-$n
+
+fresh
+mkdir -p -m 700 $E/trials && print -r -- sentinel > $E/trials/latest.json
+job_run EVAL_NOW_S=$MON_0810 EVAL_TRIALS_CMD=$S/bin/stub-trials
+t "trials: skipped when the baseline was skipped late (no queue, no clause)" no_trials_seen
+t "trials skipped: latest.json is left as it was" [ "$(cat $E/trials/latest.json)" = sentinel ]
+
+fresh
+job_run EVAL_NOW_S=$MON_0716 EVAL_TRIALS_CMD=$S/bin/stub-trials
+t "07:16: the baseline still starts, but no trial (a 07:20 deadline must not roll over)" order_is "intake run "
+t "07:16: the job log says why" grep -q 'trials skipped: under 15 minutes before 07:30' $S/out-$n
+
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_RUN_EXIT=2
+t "a baseline that did not end (exit 2): no trials" order_is "intake run "
+
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_RUN_EXIT=6
+t "a baseline cut by its own deadline (exit 6): the trial step may follow" grep -q '^trials-queue$' $O
+
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_QUEUE_FAIL=1
+t "a failed queue: no lesson, no record, the LOG line names it" queue_failed
+t "a failed queue: the marker is still written" [ -f $E/nightly/2026-12-21.done ]
+
+fresh
+job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_LOO_CMD=$S/bin/stub-loo
+t "Saturday: the leave-one-out hook runs instead of the trials" loo_instead
+t "Saturday: no trials clause in the LOG line" one_line_no_clause
+fresh
+job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials
+t "Saturday without E5 built: the placeholder says so and nothing runs" loo_placeholder
+fresh
+print -r -- '{"e5": false}' > $E/experiments.json
+job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_LOO_CMD=$S/bin/stub-loo
+t "Saturday with e5 off: the ordinary trials run" trials_not_loo
+fresh
+print -r -- 'not json' > $E/experiments.json
+job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_LOO_CMD=$S/bin/stub-loo
+t "a bad experiments.json: every experiment off (trials run on Saturday), said once in the job log" bad_exp_once
+
+# The reports copy through the stub docker: present = handed to record; absent = said, record runs without it.
+print -r -- '{"reports":[]}' > $S/ctr/reports.json
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_DOCKER=$S/fake-docker STUB_CTR=$S/ctr EVAL_TRIALS_CMD=$S/bin/stub-trials
+t "copies: reports.json copied from the container and handed to record" grep -qE -- "--reports $E/\.nightly-[A-Za-z0-9]+/reports\.json" $O.record-args
+t "copies: reports.json read through the same stub docker" grep -q 'docker cp vmh000-agent:/data/reports.json' $O.docker
+rm -f $S/ctr/reports.json
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_DOCKER=$S/fake-docker STUB_CTR=$S/ctr EVAL_TRIALS_CMD=$S/bin/stub-trials
+t "copies: no reports.json in the container: said, record runs without --reports" no_reports
+t "copies with trials: no forbidden call" no_forbidden
 
 # 10. --bootstrap places cases and writes the first manifest (scratch only), then the nightly's epoch is that one.
 fresh

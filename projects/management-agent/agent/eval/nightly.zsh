@@ -22,6 +22,15 @@
 #      skipped ("run skipped: started after 07:30").
 #   6. the baseline: run.sh --cases <eval>/cases/open [--labels <eval>/labels.json] --model <current model> --runs 5 --sealed
 #      --until 07:30 --resume (run.sh loads its own tokens and yields to the live agent; exit 6 = cut at 07:30, a normal night).
+#   6b. the lesson trials (RSI R1 Task 4, design 2026-12-15-rsi-r1-lesson-trials section 3): ONLY after the baseline ended (exit 0)
+#      or was cut by its own deadline (exit 6), and only while a trial can still start before 07:15 (TRIAL_LAST_START: run.ts
+#      computes --until 07:20 when it starts, and a deadline computed after 07:20 would roll over to TOMORROW's 07:20). On a
+#      Saturday night with experiment e5 on, E5's leave-one-out replaces it (trials-night.ts mode; E5 is built in Task 13: until
+#      then the hook only says "leave-one-out not built"). Otherwise trials-night.ts queue (from the copies of the broker's
+#      drafts.jsonl and entries.jsonl), then run.sh --trial <spec> ... --until 07:20 --out <eval>/trials once per queue line in
+#      order (the clock checked before each; exit 6 = cut: the rest waits for tomorrow, the cut lesson first), then
+#      trials-night.ts record (latest.json, history.jsonl, queue-state.json, BEFORE the done marker). A failed queue or record is
+#      named in the LOG line; latest.json is left as it was whenever the step did not run.
 #   7. ONE LOG.md line through log-append.py (nightly.ts line; a fixed fallback line if that step fails).
 #   8. the done marker <eval dir>/nightly/<date>.done, LAST (it holds run.sh's exit or the reason the run did not run).
 # It holds no ops lock: it changes nothing on the host. It never loads anything while the agent is busy (run.sh's and clef's
@@ -34,7 +43,10 @@
 # NEEDS EVAL_DIR and EVAL_LOG_FILE (scratch paths: a dry run never falls back to the live eval folder or LOG.md) and honours, for
 # the test only: EVAL_NOW_S (the clock, epoch seconds), EVAL_DOCKER (a stub docker: the copy code then runs against it; without it
 # no copies are made), EVAL_INTAKE_CMD and EVAL_RUN_CMD (stub commands for the intake and run steps, given the real arguments),
-# EVAL_STATUS_FILE (a GET /api/status body), EVAL_MODEL and EVAL_PV. None of these is read outside a dry run.
+# EVAL_STATUS_FILE (a GET /api/status body), EVAL_MODEL and EVAL_PV, and (RSI R1 Task 4) EVAL_TRIALS_CMD (a stub given every
+# trial-step call with its real arguments: `queue ...`, `--trial <spec> ...` and `record ...`; without it the trial step does not run
+# in a dry run, which has no SITE_* values) and EVAL_LOO_CMD (a stub for E5's leave-one-out on a Saturday). None of these is read
+# outside a dry run.
 emulate -L zsh
 # pipe_fail: a failing log-append.py is seen through the print pipe. NOT extended_glob: site.sh, model.sh and secrets.sh are
 # sourced here as run.sh sources them (without it); the name checks below use regular expressions (=~) instead.
@@ -187,6 +199,8 @@ if (( copy )); then
   $docker_cmd cp vmh000-agent:/data/agent.sqlite-shm $copies/agent.sqlite-shm >/dev/null 2>&1
   # explanations.json may not exist yet (no explanation kept): intake then reads none.
   $docker_cmd cp vmh000-agent:/data/explanations.json $copies/explanations.json >/dev/null 2>&1 || print -r -- '{}' > $copies/explanations.json
+  # RSI R1 Task 4: the incident reports (for the historian, Task 6). None yet, or a failed copy: no reports tonight (never fatal).
+  $docker_cmd cp vmh000-agent:/data/reports.json $copies/reports.json >/dev/null 2>&1 || { rm -f -- $copies/reports.json; say "no reports copy (the historian reads none tonight)" }
   # The world snapshots: listed by NAME, each checked against a strict pattern (no path, no dot files), only new ones copied.
   mkdir -p -m 700 $eval_dir/world
   wn=0
@@ -210,6 +224,9 @@ fi
 # The memory entries: a COPY (never the live file).
 mem=$HOME/.local/share/vmh000-xcpng/memory/entries.jsonl
 if [[ -r $mem ]]; then \cp -f $mem $copies/entries.jsonl && chmod 600 $copies/entries.jsonl; else : > $copies/entries.jsonl; fi
+# RSI R1 Task 4: the memory drafts (the trial queue's lessons and the origins of confirmed ones): a COPY; none = an empty file.
+drafts_file=$HOME/.local/share/vmh000-xcpng/memory/drafts.jsonl
+if [[ -r $drafts_file ]]; then \cp -f $drafts_file $copies/drafts.jsonl && chmod 600 $copies/drafts.jsonl; else : > $copies/drafts.jsonl; fi
 # The clef model: pinned in agent-llm-judge.json (what the agent's Ollama verifies), else model.conf's judge. Clef only inside the
 # window and with a sane model name. (A dry run only hands the flag to its stub intake: it has no tokens and loads nothing.)
 clef_model=""
@@ -279,12 +296,91 @@ else
 fi
 say "run: $run_rc"
 
-# ---- 7. the LOG line ----
+# The prompt version (the trial step and the line both name it).
 pv=""
 if (( dry )); then pv=${EVAL_PV:-}; else pv=$(node $here/prompt-version.ts 2>/dev/null); fi
+
+# ---- 6b. the lesson trials (RSI R1 Task 4) ----
+# The night is the job's start date: the same date as the done marker, which the broker keys its once-a-night read on.
+night=$(date -r $start_s +%F)
+# 0 when a trial may still START (01:00 <= t < 07:15 local). run.ts turns --until 07:20 into a deadline when it starts; one
+# computed after 07:20 would be TOMORROW's 07:20 (untilDeadline rolls over), so the last start keeps 5 minutes for run.sh's
+# start-up (its Keychain load) before 07:20.
+trial_window() {
+  local hm=$(date -r $1 +%H%M)
+  (( 10#$hm >= 100 && 10#$hm < 715 ))
+}
+trials_state=""   # "" = the step did not run (no clause), "ok" = counts in $copies/trials.json, "failed" = $trials_why
+trials_why=""
+tn_prog=(node $here/trials-night.ts)
+trial_prog=(zsh $here/run.sh)
+loo_prog=()       # E5's leave-one-out: built in Task 13 (until then the hook says so and does nothing)
+if (( dry )); then
+  if [[ -n ${EVAL_TRIALS_CMD:-} ]]; then tn_prog=(${=EVAL_TRIALS_CMD}); trial_prog=(${=EVAL_TRIALS_CMD}); else tn_prog=(); fi
+  [[ -n ${EVAL_LOO_CMD:-} ]] && loo_prog=(${=EVAL_LOO_CMD})
+fi
+if [[ $run_rc != 0 && $run_rc != 6 ]]; then
+  say "trials skipped: the baseline did not end ($run_rc)"
+elif ! trial_window $(clock_s); then
+  say "trials skipped: under 15 minutes before 07:30"
+elif (( ${#tn_prog} == 0 )); then
+  say "trials skipped: dry run without EVAL_TRIALS_CMD"
+else
+  tmode=$(node $here/trials-night.ts mode --eval-dir $eval_dir --night $night 2> $copies/mode.err)
+  mode_rc=$?
+  for m in ${(f)"$(<$copies/mode.err)"}; do say "$m"; done
+  if (( mode_rc != 0 )); then
+    trials_state=failed; trials_why="mode exit $mode_rc"
+  elif [[ $tmode == loo ]]; then
+    if (( ${#loo_prog} )); then
+      run_child $loo_prog --eval-dir $eval_dir --night $night --model $model --until 07:20
+      say "leave-one-out: exit $child_rc"
+    else
+      say "leave-one-out not built: no trials and no leave-one-out tonight (Saturday)"
+    fi
+  else
+    mkdir -p -m 700 $eval_dir/trials $copies/trials
+    queue_args=(queue --eval-dir $eval_dir --drafts $copies/drafts.jsonl --entries $copies/entries.jsonl --night $night --model $model --specs $copies/trials --now $(clock_s)000)
+    [[ -n $pv ]] && queue_args+=(--pv $pv)
+    run_child $tn_prog $queue_args > $copies/trial-queue.txt 2> $copies/trial-queue.err
+    queue_rc=$child_rc
+    for m in ${(f)"$(<$copies/trial-queue.err)"}; do say "$m"; done
+    if (( queue_rc != 0 )); then
+      trials_state=failed; trials_why="queue exit $queue_rc"
+    else
+      ran=$copies/trials-ran.txt
+      : > $ran
+      trial_args=(--cases $eval_dir/cases/open)
+      [[ -f $eval_dir/labels.json ]] && trial_args+=(--labels $eval_dir/labels.json)
+      trial_args+=(--model $model --sealed --until 07:20 --out $eval_dir/trials)
+      for qline in ${(f)"$(<$copies/trial-queue.txt)"}; do
+        tid=${qline%% *}
+        tspec=${qline#* }
+        # Only a lesson id and the spec file queue wrote for it in the scratch folder: anything else is refused.
+        if [[ ! $tid =~ '^[dm][1-9][0-9]{0,8}$' || $tspec != $copies/trials/$tid.json ]]; then say "trials: a queue line was refused"; continue; fi
+        if ! trial_window $(clock_s); then say "trials: no more trials tonight (under 15 minutes before 07:30); the rest wait"; break; fi
+        run_child $trial_prog --trial $tspec $trial_args
+        print -r -- "$tid $child_rc" >> $ran
+        say "trial $tid: exit $child_rc"
+        if (( child_rc == 6 )); then say "trials: cut at 07:20; $tid leads tomorrow"; break; fi
+        if (( child_rc == 3 || child_rc == 5 )); then say "trials: stopped, the agent is busy or unreadable"; break; fi
+      done
+      record_args=(record --eval-dir $eval_dir --night $night --ran $ran --now $(clock_s)000)
+      [[ -f $copies/reports.json ]] && record_args+=(--reports $copies/reports.json)
+      run_child $tn_prog $record_args > $copies/trials.json 2> $copies/trials.err
+      record_rc=$child_rc
+      for m in ${(f)"$(<$copies/trials.err)"}; do say "$m"; done
+      if (( record_rc != 0 )); then trials_state=failed; trials_why="record exit $record_rc"
+      else trials_state=ok; say "trials: $(head -c 300 $copies/trials.json | tr -d '\n')"; fi
+    fi
+  fi
+fi
+
+# ---- 7. the LOG line ----
 line_args=(--eval-dir $eval_dir --results $eval_dir/results --model $model --run-exit $run_rc --started ${start_s}000)
 [[ -n $pv ]] && line_args+=(--pv $pv)
 if (( intake_rc == 0 )); then line_args+=(--intake $copies/intake.json); else line_args+=(--intake-failed $intake_why); fi
+if [[ $trials_state == ok ]]; then line_args+=(--trials $copies/trials.json); elif [[ $trials_state == failed ]]; then line_args+=(--trials-failed $trials_why); fi
 if (( dry )); then
   line_args+=(--now ${now_s}000)
   [[ -n ${EVAL_STATUS_FILE:-} ]] && line_args+=(--status-file $EVAL_STATUS_FILE)

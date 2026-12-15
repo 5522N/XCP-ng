@@ -9,7 +9,8 @@
 //        environment, and with review packets when the SITE_* environment is complete. Prints ONE JSON line (the counts) on
 //        stdout; messages go to stderr, one line each.
 //   node agent/eval/nightly.ts line      --eval-dir <dir> --model <id> --results <dir> --run-exit <n|skipped-late|skipped-short|skipped-off-window|dryrun>
-//        --started <ms> [--pv <version>] [--intake <file with intake's JSON line> | --intake-failed <why>] [--status-file <json>] [--now <ms>]
+//        --started <ms> [--pv <version>] [--intake <file with intake's JSON line> | --intake-failed <why>]
+//        [--trials <file with trials-night.ts record's JSON line> | --trials-failed <why>] [--status-file <json>] [--now <ms>]
 //        Prints the text of the morning LOG.md line (without its "**HH:MM Eval nightly** (eval job): " head, which the
 //        driver adds with log-append.py). Reads the newest Summary v2 file of this model and epoch, the result lines of its
 //        block (unanswered share per class), the review queue, the spot-checks and the agent's speed figures.
@@ -155,6 +156,9 @@ export type LineInput = {
 	queue: number; spotDue: number;
 	delegated: { agreement: number | null; counted: boolean };
 	speed: { owner: number | null; triage: number | null } | null;
+	/** RSI R1 Task 4 (spec section 9): the trial step's counts (trials-night.ts record), or why it failed; null or absent when the
+	 *  step did not run tonight (the baseline did not end, too late, a leave-one-out night, a dry run without a stub): no clause. */
+	trials?: { lessons: number; helps: number; hurts: number; untested: number; suspended: number } | { failed: string } | null;
 };
 
 const f2 = (x: number) => x.toFixed(2);
@@ -208,8 +212,23 @@ export function formatLine(i: LineInput): string {
 	const newCases = "failed" in i.intake ? `new cases: intake failed (${i.intake.failed})` : `new cases ${i.intake.added}`;
 	const deleg = i.delegated.counted ? "counted" : `not counted (agreement ${i.delegated.agreement === null ? "n/a" : `${Math.round(i.delegated.agreement * 100)} %`})`;
 	const speed = i.speed ? `live p90 owner ${secs(i.speed.owner)}, triage ${secs(i.speed.triage)}` : "live p90 unavailable";
+	// RSI R1 Task 4: one clause for the lesson trials, only when the step ran (or failed) tonight.
+	const t = i.trials;
+	const trials = !t ? "" : "failed" in t ? `trials failed (${t.failed}); `
+		: `trials: ${t.lessons} lessons (${t.helps} helps, ${t.hurts} hurts, ${t.untested} untested), ${t.suspended} suspended; `;
 	return oneLineText(`${head}${notes.length ? ` (${notes.join("; ")})` : ""}; ${figures}; unanswered world ${pct(i.unanswered.world)}, tape ${pct(i.unanswered.tape)}; `
-		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${speed}.`);
+		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${speed}.`);
+}
+
+/** RSI R1 Task 4: the trial step's counts from the record step's output file (its LAST line, one JSON object), or
+ *  `{ failed: "unreadable result" }` when the file is missing or the counts are not whole numbers (never made-up counts). */
+export function trialsFromFile(file: string): NonNullable<LineInput["trials"]> {
+	try {
+		const j = JSON.parse(fs.readFileSync(file, "utf8").trim().split("\n").pop() ?? "");
+		const keys = ["lessons", "helps", "hurts", "untested", "suspended"] as const;
+		if (j && keys.every((k) => Number.isSafeInteger(j[k]) && j[k] >= 0)) return { lessons: j.lessons, helps: j.helps, hurts: j.hurts, untested: j.untested, suspended: j.suspended };
+	} catch { /* below */ }
+	return { failed: "unreadable result" };
 }
 
 /** The speed figures from a GET /api/status body (`speed.owner.p90_s`, `speed.triage.p90_s`), or null when absent. */
@@ -240,7 +259,7 @@ function newestResultsBase(resultsDir: string, model: string, epoch: string): st
 }
 
 /** Gather the line's inputs from the eval folder (pure apart from reading files). */
-export function gatherLine(o: { evalDir: string; resultsDir: string; model: string; pv?: string; startedMs: number; now: Date; run: LineInput["run"]; intake: LineInput["intake"]; status: any }): LineInput {
+export function gatherLine(o: { evalDir: string; resultsDir: string; model: string; pv?: string; startedMs: number; now: Date; run: LineInput["run"]; intake: LineInput["intake"]; status: any; trials?: LineInput["trials"] }): LineInput {
 	const epoch = activeEpoch(o.evalDir, o.now);
 	const found = newestSummary(o.resultsDir, o.model, epoch, o.pv);
 	// The result lines of this model, prompt version and epoch (open and sealed), read WHETHER OR NOT a summary file exists: a
@@ -258,7 +277,7 @@ export function gatherLine(o: { evalDir: string; resultsDir: string; model: stri
 	const spotDue = queue.filter((e) => e.owner_check === "pending" && labels.get(e.id)?.reviewed === true && (labels.get(e.id) as any)?.reviewed_by === "claude-code").length;
 	const d = delegatedStatus(readSpotChecks(path.join(o.evalDir, SPOT_FILE)));
 	return { epoch, summary: s, fresh: !!s && Date.parse(s.at) >= o.startedMs, maxRun, run: o.run, unanswered, intake: o.intake, queue: queue.length, spotDue,
-		delegated: { agreement: d.agreement, counted: d.counted }, speed: speedOf(o.status) };
+		delegated: { agreement: d.agreement, counted: d.counted }, speed: speedOf(o.status), trials: o.trials ?? null };
 }
 
 // ---- bootstrap (Ruling 9: by hand, once) ---------------------------------------------------------------------------------
@@ -345,7 +364,10 @@ if (import.meta.main) {
 					if (r.ok) status = await r.json();
 				} catch { status = null; }
 			}
-			const inp = gatherLine({ evalDir, resultsDir: need("--results"), model: need("--model"), pv: get("--pv") || undefined, startedMs: Number(need("--started")), now, run, intake: intakeIn, status });
+			// RSI R1 Task 4: the trial step's counts (or why it failed); neither flag = the step did not run (no clause).
+			const tf = get("--trials-failed"), tfile = get("--trials");
+			const trials: LineInput["trials"] = tf ? { failed: tf } : tfile ? trialsFromFile(tfile) : null;
+			const inp = gatherLine({ evalDir, resultsDir: need("--results"), model: need("--model"), pv: get("--pv") || undefined, startedMs: Number(need("--started")), now, run, intake: intakeIn, status, trials });
 			console.log(formatLine(inp));
 		} else if (cmd === "bootstrap") {
 			const cases = all("--cases");

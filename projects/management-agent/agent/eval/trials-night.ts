@@ -1,0 +1,381 @@
+// trials-night.ts: the nightly's lesson-trial step (RSI R1 Task 4; design docs/superpowers/specs/2026-12-15-rsi-r1-lesson-trials-design.md
+// sections 3 "Order and budget" and 4 "The results file", "Resolved after the builder check" items 2, 7, 8 and 9). nightly.zsh
+// is the driver: after the baseline it asks `mode`, then `queue`, then runs `run.sh --trial <spec> --until 07:20 ...` once per
+// line `queue` printed (stopping at the deadline), then `record`. The engine (lessons, trial cases, prompts, verdicts) is
+// trials.ts; the runner is run.ts --trial; this module only orders, writes the specs and reads the markers.
+//
+//   node agent/eval/trials-night.ts mode   --eval-dir <dir> --night <YYYY-MM-DD>
+//        Prints one word: "loo" on a Saturday night while experiment e5 is on (E5's weekly leave-one-out replaces the trial
+//        step), else "trials". A bad experiments.json (every experiment off) is said once on stderr. Needs no SITE_* values.
+//   node agent/eval/trials-night.ts queue  --eval-dir <dir> --drafts <copy> --entries <copy> --night <date> --model <id> --specs <dir>
+//        [--pv <prompt version>] [--now <ms>] [--world <dir>] [--seed-dir <dir>]
+//        Builds tonight's queue from the COPIES (never the broker's own files) and writes one trial file per measurement into
+//        --specs (the driver's scratch folder) and the night's plan to <eval>/trials/runs/<night>/plan.json. stdout: one line
+//        "<lesson id> <spec file>" per measurement, in queue order (nothing else); stderr: one line of counts (never a case id).
+//   node agent/eval/trials-night.ts record --eval-dir <dir> --night <date> --ran <file> [--now <ms>] [--reports <copy>]
+//        Reads the plan, the runner's exits (--ran: lines "<lesson id> <exit code>", written by the driver) and the completion
+//        markers, writes <eval>/trials/latest.json (atomic, mode 600), appends <eval>/trials/history.jsonl and rewrites
+//        <eval>/trials/queue-state.json. stdout: ONE JSON line of counts for the LOG line. --reports (the agent's reports.json
+//        copy) is accepted for the historian (Task 6); nothing reads it yet.
+//
+// The queue (section 3, item 2): the lessons a cut trial left last night (queue-state.json `lead`) first; then open drafts with
+// no verdict yet (oldest first); then open drafts with an older verdict (oldest verdict first); then confirmed entries, current
+// and suspended (Resolved item 8: a suspended one is trialled as "reinstated"), by oldest last trial (never trialled first).
+// "A verdict" here is a history line for the SAME lesson hash under tonight's model, prompt version, scorer version and epoch
+// (section 2: history made under another combination counts towards no rule). Each lesson's trial cases are trials.ts
+// trialCases over the CURRENT EPOCH MANIFEST's case set (open and sealed, the manifest's sealed flags; controller's ruling),
+// loaded as run.sh gives them to run.ts (the tracked seed cases, cases/open, cases/sealed; the seed labels, then labels.json;
+// spot-checks.jsonl; the world folder), so the runner accepts every spec it is handed. No manifest: no trial cases (said once).
+// A lesson with no trial case is `untested` at once and costs no run. Two lessons with the same hash, the same trial cases and
+// the same two prompts on every case (a suspended entry and its reinstate draft: ruling T3c) are ONE measurement: it runs once
+// under the first lesson's id and its verdict is recorded under each id, each with its own hash and originKnown.
+//
+// The verdict (section 3, item 3; controller's ruling): ONLY from <eval>/trials/runs/<night>/<id>.complete.json, the marker the
+// runner writes last and only for a whole trial, and only when the driver recorded exit 0 for that id tonight; the marker must
+// name tonight's night, the lesson's hash and tonight's combination. Partial lines without a marker are never read. A lesson cut
+// by --until (exit 6) gets no verdict and leads the next night's queue; a lead not reached at all stays a lead.
+//
+// latest.json (section 4; the only file of the eval folder the broker reads, after that night's done marker):
+//   { version: 1, night, at, model, promptVersion, scorer, epoch,
+//     lessons: { "<id>": { verdict, hash, kind, night, originKnown, open: { n, mean, lo, hi }, sealed: { verdict, n } | { tooFew, n },
+//                          floors: [kind...], cases, sealedCases } },
+//     pending: [ids queued tonight with no verdict tonight (cut, failed or not reached)], historian: [], lab: [] }
+// It names no case (open or sealed), holds no case, alert, lesson or model text: figures, words and ids of lessons only. A lesson
+// with no verdict tonight is NOT in `lessons` (its older verdicts are in history.jsonl); `originKnown` false means its cases may
+// include the incident it came from (ruling T3a: surfaces say "origin unknown").
+// history.jsonl: one line per verdict made tonight (the 0-case `untested` ones included: they are that night's verdict),
+//   { night, id, verdict, cases, sealedCases, hash, model, promptVersion, scorer, epoch }; a night recorded twice adds nothing.
+//
+// Safety: reads copies and the eval folder only; writes only under the eval folder and the driver's --specs folder (folders 700,
+// files 600); never prints a case id, a lesson's text or a marker's content; every printed message is one line.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createMemory, suspendedOf, type MemoryDraft } from "../../broker/memory.ts";
+import { activeEpoch, readEpoch } from "./epoch.ts";
+import { loadCases, loadLabels, type Case, type Label } from "./cases.ts";
+import { LABELS_FILE, oneLineText, readSpotChecks, SPOT_FILE, writeAtomic600 } from "./review.ts";
+import { loadMemoryCopy } from "./memory-asof.ts";
+import { readExperiments } from "./experiments.ts";
+// trials.ts, run.ts and replay.ts load the agent's prompt stack, which needs the SITE_* environment: they are imported lazily,
+// inside queue only, so `mode` and `record` run without it.
+import type { Lesson, Verdict } from "./trials.ts";
+
+/** One stderr line, control characters replaced. */
+const say = (m: string) => process.stderr.write(oneLineText(m) + "\n");
+
+/** The tracked seed cases (run.sh always adds them; the epoch manifest lists them). Same folder as intake.ts SEED_DIR. */
+export const SEED_DIR = path.join(import.meta.dirname, "seed");
+/** The runner's deadline for a trial (07:30 minus the nightly's 10-minute margin; section 3, item 3). The driver passes it. */
+export const TRIAL_UNTIL = "07:20";
+const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ID_RE = /^[dm][1-9]\d{0,8}$/;
+const VERDICTS: readonly Verdict[] = ["untested", "helps", "no clear effect", "hurts", "floor"];
+
+export const trialsDir = (evalDir: string) => path.join(evalDir, "trials");
+export const planFile = (evalDir: string, night: string) => path.join(trialsDir(evalDir), "runs", night, "plan.json");
+export const LATEST_FILE = "latest.json";
+export const HISTORY_FILE = "history.jsonl";
+export const QUEUE_STATE_FILE = "queue-state.json";
+
+/** A real calendar date in YYYY-MM-DD (it becomes a folder name). */
+export function isNight(s: unknown): s is string {
+	if (typeof s !== "string" || !NIGHT_RE.test(s)) return false;
+	const d = new Date(`${s}T00:00:00Z`);
+	return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/** Make a folder (and its parents) and keep it mode 700. */
+function dir700(d: string): void {
+	fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+	fs.chmodSync(d, 0o700);
+}
+
+export type Combo = { model: string; promptVersion: string; scorer: string; epoch: string };
+export type HistoryLine = { night: string; id: string; verdict: Verdict; cases: number; sealedCases: number; hash: string } & Combo;
+
+/** history.jsonl's lines (a missing file is none; a line that does not have the shape is skipped). */
+export function readHistory(evalDir: string): HistoryLine[] {
+	let text = "";
+	try { text = fs.readFileSync(path.join(trialsDir(evalDir), HISTORY_FILE), "utf8"); } catch { return []; }
+	const out: HistoryLine[] = [];
+	for (const line of text.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			const h = JSON.parse(line);
+			if (h && isNight(h.night) && typeof h.id === "string" && VERDICTS.includes(h.verdict) && typeof h.hash === "string") out.push(h);
+		} catch { /* a torn line: skipped */ }
+	}
+	return out;
+}
+
+/** The lesson ids a cut trial left for the next night (queue-state.json `lead`), or none. */
+export function readQueueState(evalDir: string): string[] {
+	try {
+		const s = JSON.parse(fs.readFileSync(path.join(trialsDir(evalDir), QUEUE_STATE_FILE), "utf8"));
+		return Array.isArray(s?.lead) ? s.lead.filter((x: unknown): x is string => typeof x === "string" && ID_RE.test(x)) : [];
+	} catch { return []; }
+}
+
+const sameCombo = (h: Combo, c: Combo) => h.model === c.model && h.promptVersion === c.promptVersion && h.scorer === c.scorer && h.epoch === c.epoch;
+const idNum = (id: string) => Number(id.slice(1));
+
+/**
+ * The queue order (see the header). `lead` first (ids that are no lesson any more are ignored), then drafts (d<n>) with no
+ * verdict for their current hash under `combo` (by draft number), then drafts with one (oldest newest-verdict night first, ties
+ * by number), then entries (m<n>) by their newest verdict's night, never trialled first (ties by number). Pure.
+ */
+export function orderLessons<T extends { id: string; hash: string }>(lessons: readonly T[], history: readonly HistoryLine[], combo: Combo, lead: readonly string[]): T[] {
+	const byId = new Map(lessons.map((l) => [l.id, l]));
+	const last = new Map<string, string>();
+	for (const h of history) {
+		const l = byId.get(h.id);
+		if (!l || h.hash !== l.hash || !sameCombo(h, combo)) continue;
+		if (!last.has(h.id) || h.night > last.get(h.id)!) last.set(h.id, h.night);
+	}
+	const led = [...new Set(lead)].filter((id) => byId.has(id)).map((id) => byId.get(id)!);
+	const ledIds = new Set(led.map((l) => l.id));
+	const rest = lessons.filter((l) => !ledIds.has(l.id));
+	const byNum = (a: T, b: T) => idNum(a.id) - idNum(b.id);
+	const byLast = (a: T, b: T) => (last.get(a.id) ?? "").localeCompare(last.get(b.id) ?? "") || byNum(a, b);
+	const drafts = rest.filter((l) => l.id.startsWith("d")), entries = rest.filter((l) => l.id.startsWith("m"));
+	return [...led, ...drafts.filter((l) => !last.has(l.id)).sort(byNum), ...drafts.filter((l) => last.has(l.id)).sort(byLast), ...entries.sort(byLast)];
+}
+
+/**
+ * The drafts of a COPY, read by the broker's own store (createMemory: its parser, its folded statuses, its expiry by the clock
+ * and its reconcile with owner entries). The store appends status lines, so it is pointed at a private scratch folder holding
+ * copies of the two copies, next to the drafts copy, removed after. No drafts file: no drafts. A file the parser refuses
+ * throws: without drafts the origins of confirmed entries are unknown, so no trial may run (section 1: no origin case may enter).
+ */
+export function readDraftsCopy(draftsCopy: string, entriesCopy: string, now: Date): MemoryDraft[] {
+	if (!fs.existsSync(draftsCopy)) return [];
+	const scratch = fs.mkdtempSync(path.join(path.dirname(draftsCopy), ".trials-mem-"));
+	try {
+		fs.chmodSync(scratch, 0o700);
+		fs.copyFileSync(entriesCopy, path.join(scratch, "entries.jsonl"));
+		fs.copyFileSync(draftsCopy, path.join(scratch, "drafts.jsonl"));
+		const store = createMemory(scratch, { now: () => now, scrub: (t) => t, planExists: () => true });
+		try { return store.drafts(); }
+		catch (e: any) { throw new Error(`drafts copy unreadable: ${oneLineText(e?.message ?? e).slice(0, 160)}`); }
+	} finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+}
+
+export type PlanItem = { id: string; members: string[]; hash: string; kind: string; cases: string[]; sealedCases: number };
+export type Plan = {
+	version: 1; night: string; at: string; combo: Combo;
+	/** one per measurement, in queue order; `cases` holds case ids (sealed ones too): the plan stays in the eval folder */ items: PlanItem[];
+	/** lessons with no trial case tonight */ untested: { id: string; hash: string; kind: string }[];
+	/** every lesson's own hash, kind and originKnown */ lessons: Record<string, { hash: string; kind: string; originKnown: boolean }>;
+	/** entries suspended in the copy */ suspended: number;
+};
+export type QueueOpts = { evalDir: string; draftsCopy: string; entriesCopy: string; night: string; model: string; pv?: string; now: Date; specsDir: string; worldDir?: string; seedDir?: string };
+
+/** Build tonight's queue: the plan, the spec files and the driver's run lines (see the header). Throws on a broken copy. */
+export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: string[]; notes: string[] }> {
+	if (!isNight(o.night)) throw new Error("night must be a date such as 2026-12-16");
+	const notes: string[] = [];
+	const entries = loadMemoryCopy(o.entriesCopy);
+	const drafts = readDraftsCopy(o.draftsCopy, o.entriesCopy, o.now);
+	const { lessonsFrom, trialCases, trialPrompts, TRIAL_CASE_MAX } = await import("./trials.ts");
+	const { SCORER_VERSION } = await import("./run.ts");
+	const { loadCaseWorld } = await import("./world-replay.ts");
+	const pv = o.pv ?? (await import("./replay.ts")).promptVersion();
+	const combo: Combo = { model: o.model, promptVersion: pv, scorer: SCORER_VERSION, epoch: activeEpoch(o.evalDir, o.now) };
+	const lessons = lessonsFrom(drafts, entries);
+
+	// The case set as run.sh hands it to run.ts (seed + open + sealed), restricted to the epoch manifest (its sealed flags).
+	const seedDir = o.seedDir ?? SEED_DIR;
+	const loaded: Case[] = [...loadCases(seedDir), ...loadCases(path.join(o.evalDir, "cases", "open")), ...loadCases(path.join(o.evalDir, "cases", "sealed"))];
+	if (new Set(loaded.map((c) => c.id)).size !== loaded.length) throw new Error("a case id is found twice in the cases folders (the runner would refuse every trial)");
+	const labels = new Map<string, Label>([...loadLabels(path.join(seedDir, "labels", "labels.json")), ...loadLabels(path.join(o.evalDir, LABELS_FILE))]);
+	const spot = readSpotChecks(path.join(o.evalDir, SPOT_FILE));
+	const manifest = readEpoch(o.evalDir, combo.epoch);
+	let caseSet: Case[] = [];
+	const sealed = new Set<string>();
+	if (!manifest) notes.push(`trials: no epoch manifest for ${combo.epoch}: no trial cases tonight, every lesson untested`);
+	else {
+		const listed = new Map(manifest.cases.map((k) => [k.id, k.sealed]));
+		caseSet = loaded.filter((c) => listed.has(c.id));
+		for (const [id, s] of listed) if (s) sealed.add(id);
+	}
+	const worldDir = o.worldDir ?? path.join(o.evalDir, "world");
+	const worlds = new Map<string, ReturnType<typeof loadCaseWorld>["world"]>();
+	const worldOf = (c: Case) => { if (!worlds.has(c.id)) worlds.set(c.id, loadCaseWorld(c, worldDir).world); return worlds.get(c.id)!; };
+	const caseById = new Map(caseSet.map((c) => [c.id, c]));
+
+	const ordered = orderLessons(lessons, readHistory(o.evalDir), combo, readQueueState(o.evalDir));
+	const items: PlanItem[] = [];
+	const lessonOf = new Map<string, Lesson>();
+	const untested: Plan["untested"] = [];
+	// Ruling T3c: the same measurement only when every prompt of every case is the same text (an equal hash is not enough: an
+	// entry-kind draft renders under another id than a confirmed entry, and origins can differ).
+	const samePrompts = (a: Lesson, b: Lesson, ids: string[]): boolean => {
+		try {
+			return ids.every((id) => {
+				const c = caseById.get(id)!, w = worldOf(c);
+				const pa = trialPrompts(a, c, entries, w), pb = trialPrompts(b, c, entries, w);
+				return pa.with === pb.with && pa.without === pb.without;
+			});
+		} catch { return false; }
+	};
+	for (const l of ordered) {
+		const tc = trialCases(l, caseSet, sealed, { labels, spot }, TRIAL_CASE_MAX, worldOf);
+		if (!tc.length) { untested.push({ id: l.id, hash: l.hash, kind: l.kind }); continue; }
+		const ids = tc.map((x) => x.id);
+		const twin = items.find((it) => it.hash === l.hash && it.cases.join("\n") === ids.join("\n") && samePrompts(lessonOf.get(it.id)!, l, ids));
+		if (twin) { twin.members.push(l.id); continue; }
+		items.push({ id: l.id, members: [l.id], hash: l.hash, kind: l.kind, cases: ids, sealedCases: tc.filter((x) => x.sealed).length });
+		lessonOf.set(l.id, l);
+	}
+
+	const plan: Plan = { version: 1, night: o.night, at: o.now.toISOString(), combo, items, untested,
+		lessons: Object.fromEntries(lessons.map((l) => [l.id, { hash: l.hash, kind: l.kind, originKnown: l.originKnown }])), suspended: suspendedOf(entries).length };
+	dir700(trialsDir(o.evalDir));
+	dir700(path.dirname(planFile(o.evalDir, o.night)));
+	writeAtomic600(planFile(o.evalDir, o.night), JSON.stringify(plan, null, 2) + "\n");
+	dir700(o.specsDir);
+	const entriesAbs = path.resolve(o.entriesCopy);
+	const lines: string[] = [];
+	for (const it of items) {
+		const file = path.join(o.specsDir, `${it.id}.json`);
+		// run.ts TrialSpec version 1 (readTrialSpec checks every field again).
+		writeAtomic600(file, JSON.stringify({ version: 1, night: o.night, entries: entriesAbs, lesson: lessonOf.get(it.id), cases: it.cases }) + "\n");
+		lines.push(`${it.id} ${file}`);
+	}
+	const toRun = items.reduce((n, it) => n + it.members.length, 0);
+	notes.push(`trials queue: ${lessons.length} lessons, ${toRun} to run (${items.length} measurements), ${untested.length} untested (no trial case), ${plan.suspended} suspended`);
+	return { plan, lines, notes };
+}
+
+/** The driver's record of the runner's exits: lines "<lesson id> <exit code>" (a later line wins; any other line is ignored). */
+export function readRan(file: string): Map<string, number> {
+	const out = new Map<string, number>();
+	let text = "";
+	try { text = fs.readFileSync(file, "utf8"); } catch { return out; }
+	for (const line of text.split("\n")) {
+		const m = /^([dm][1-9]\d{0,8}) (\d{1,3})$/.exec(line.trim());
+		if (m) out.set(m[1], Number(m[2]));
+	}
+	return out;
+}
+
+export type LatestLesson = {
+	verdict: Verdict; hash: string; kind: string; night: string; originKnown: boolean;
+	open: { n: number; mean: number | null; lo: number | null; hi: number | null };
+	sealed: { verdict: Verdict; n: number } | { tooFew: true; n: number };
+	floors: string[]; cases: number; sealedCases: number;
+};
+export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: { id: string; rule: "quiet" | "ignored" }[]; lab: { file: string }[] } & Combo;
+export type Counts = { lessons: number; helps: number; hurts: number; untested: number; suspended: number; pending: number };
+
+const nat = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+const numOrNull = (x: unknown): x is number | null => x === null || (typeof x === "number" && Number.isFinite(x));
+const r3 = (x: number | null) => (x === null ? null : Math.round(x * 1000) / 1000);
+
+/** A marker's verdict, checked against tonight's plan item and combination and copied field by field (an extra field never
+ *  travels on), or null with the reason (never the marker's content). */
+function markerVerdict(evalDir: string, night: string, it: PlanItem, combo: Combo): { v: Omit<LatestLesson, "hash" | "kind" | "night" | "originKnown"> } | { why: string } {
+	let m: any;
+	try { m = JSON.parse(fs.readFileSync(path.join(trialsDir(evalDir), "runs", night, `${it.id}.complete.json`), "utf8")); } catch { return { why: "no completion marker" }; }
+	if (!m || m.version !== 1 || m.trial !== it.id || m.night !== night || m.lessonHash !== it.hash) return { why: "the marker is not this lesson's for tonight" };
+	if (m.model !== combo.model || m.promptVersion !== combo.promptVersion || m.scorer !== combo.scorer || m.epoch !== combo.epoch) return { why: "the marker was made under another model, prompt, scorer or epoch" };
+	const v = m.verdict, o = v?.open, s = v?.sealed;
+	if (!v || !VERDICTS.includes(v.verdict) || !o || !nat(o.n) || !numOrNull(o.mean) || !numOrNull(o.lo) || !numOrNull(o.hi)) return { why: "the marker's verdict has the wrong shape" };
+	let sealedAgg: LatestLesson["sealed"];
+	if (s && s.tooFew === true && nat(s.n)) sealedAgg = { tooFew: true, n: s.n };
+	else if (s && VERDICTS.includes(s.verdict) && nat(s.n)) sealedAgg = { verdict: s.verdict, n: s.n };
+	else return { why: "the marker's sealed aggregate has the wrong shape" };
+	if (!Array.isArray(v.floors) || !v.floors.every((f: unknown) => typeof f === "string" && /^[a-z][a-z-]{0,39}$/.test(f))) return { why: "the marker's floors have the wrong shape" };
+	if (!nat(m.cases) || !nat(m.sealedCases)) return { why: "the marker's counts have the wrong shape" };
+	return { v: { verdict: v.verdict, open: { n: o.n, mean: r3(o.mean), lo: r3(o.lo), hi: r3(o.hi) }, sealed: sealedAgg, floors: [...v.floors], cases: m.cases, sealedCases: m.sealedCases } };
+}
+
+/** Record the night (see the header): latest.json, history.jsonl, queue-state.json. Throws when the night has no plan. */
+export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMap<string, number>; now: Date; note?: (m: string) => void }): { latest: Latest; counts: Counts } {
+	if (!isNight(o.night)) throw new Error("night must be a date such as 2026-12-16");
+	let plan: Plan;
+	try { plan = JSON.parse(fs.readFileSync(planFile(o.evalDir, o.night), "utf8")); } catch { throw new Error(`no trial plan for ${o.night}`); }
+	if (plan?.version !== 1 || plan.night !== o.night || !Array.isArray(plan.items) || !Array.isArray(plan.untested) || !plan.combo || !plan.lessons) throw new Error(`the trial plan for ${o.night} has the wrong shape`);
+	const combo = plan.combo;
+	const lessons: Record<string, LatestLesson> = {};
+	const pending: string[] = [];
+	const cut = new Set<string>();
+	const own = (id: string) => plan.lessons[id] ?? { hash: "", kind: "entry", originKnown: false };
+	for (const it of plan.items) {
+		const rc = o.ran.get(it.id);
+		const got = rc === 0 ? markerVerdict(o.evalDir, o.night, it, combo) : null;
+		if (got && "v" in got) {
+			// Ruling T3c: one measurement, recorded under each id with that id's own hash, kind and originKnown.
+			for (const id of it.members) lessons[id] = { ...got.v, hash: own(id).hash, kind: own(id).kind, night: o.night, originKnown: own(id).originKnown };
+			continue;
+		}
+		if (got && "why" in got) o.note?.(`trials: ${it.id}: no verdict tonight (${got.why})`);
+		pending.push(...it.members);
+		if (rc === 6) for (const id of it.members) cut.add(id);
+	}
+	for (const u of plan.untested) lessons[u.id] = { verdict: "untested", hash: u.hash, kind: u.kind, night: o.night, originKnown: own(u.id).originKnown,
+		open: { n: 0, mean: null, lo: null, hi: null }, sealed: { tooFew: true, n: 0 }, floors: [], cases: 0, sealedCases: 0 };
+
+	const latest: Latest = { version: 1, night: o.night, at: o.now.toISOString(), model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch,
+		lessons, pending, historian: [], lab: [] };
+	dir700(trialsDir(o.evalDir));
+	writeAtomic600(path.join(trialsDir(o.evalDir), LATEST_FILE), JSON.stringify(latest, null, 2) + "\n");
+
+	// History: one line per verdict made tonight, never twice for the same night and lesson.
+	const seen = new Set(readHistory(o.evalDir).map((h) => `${h.night}\t${h.id}`));
+	const add = Object.entries(lessons).filter(([id]) => !seen.has(`${o.night}\t${id}`))
+		.map(([id, l]) => JSON.stringify({ night: o.night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases, hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
+	const hf = path.join(trialsDir(o.evalDir), HISTORY_FILE);
+	if (add.length) { fs.appendFileSync(hf, add.join(""), { mode: 0o600 }); fs.chmodSync(hf, 0o600); }
+
+	// The next night's leads: tonight's cut lessons, and last night's leads that did not run at all tonight, in queue order.
+	const prev = new Set(readQueueState(o.evalDir));
+	const lead = plan.items.flatMap((it) => it.members.filter((id) => cut.has(id) || (prev.has(id) && !o.ran.has(it.id))));
+	writeAtomic600(path.join(trialsDir(o.evalDir), QUEUE_STATE_FILE), JSON.stringify({ version: 1, night: o.night, lead }) + "\n");
+
+	const vs = Object.values(lessons);
+	const counts: Counts = { lessons: vs.length, helps: vs.filter((l) => l.verdict === "helps").length, hurts: vs.filter((l) => l.verdict === "hurts").length,
+		untested: vs.filter((l) => l.verdict === "untested").length, suspended: Number.isSafeInteger(plan.suspended) ? plan.suspended : 0, pending: pending.length };
+	return { latest, counts };
+}
+
+/**
+ * Tonight's step: "loo" on a Saturday (the night's date, local calendar: the same date as the done marker) while experiment e5
+ * is on (E5, spec section 10: the weekly leave-one-out replaces the trial step), else "trials". With e5 off, or a bad
+ * experiments.json (every experiment off), a Saturday runs the ordinary trials. `note` hears a bad file once.
+ */
+export function nightMode(evalDir: string, night: string, note?: (m: string) => void): "loo" | "trials" {
+	if (!isNight(night)) throw new Error("night must be a date such as 2026-12-16");
+	const exp = readExperiments(evalDir, note);
+	const [y, m, d] = night.split("-").map(Number);
+	return new Date(y, m - 1, d).getDay() === 6 && exp.e5 ? "loo" : "trials";
+}
+
+// ---- command line --------------------------------------------------------------------------------------------------------
+
+if (import.meta.main) {
+	const [cmd, ...a] = process.argv.slice(2);
+	const get = (k: string) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
+	const need = (k: string) => { const v = get(k); if (!v) { say(`trials-night.ts ${cmd}: missing ${k}`); process.exit(64); } return v; };
+	const evalDir = get("--eval-dir") ?? path.join(os.homedir(), ".local", "share", "vmh000-xcpng", "eval");
+	const now = new Date(Number(get("--now")) || Date.now());
+	const night = need("--night");
+	if (!isNight(night)) { say(`trials-night.ts ${cmd}: --night must be a date such as 2026-12-16`); process.exit(64); }
+	try {
+		if (cmd === "mode") {
+			console.log(nightMode(evalDir, night, say));
+		} else if (cmd === "queue") {
+			const q = await buildQueue({ evalDir, draftsCopy: need("--drafts"), entriesCopy: need("--entries"), night, model: need("--model"), pv: get("--pv") || undefined, now,
+				specsDir: need("--specs"), worldDir: get("--world"), seedDir: get("--seed-dir") });
+			for (const n of q.notes) say(n);
+			if (q.lines.length) process.stdout.write(q.lines.join("\n") + "\n");
+		} else if (cmd === "record") {
+			const r = recordNight({ evalDir, night, ran: readRan(need("--ran")), now, note: say });
+			console.log(JSON.stringify(r.counts));
+		} else {
+			say("usage: node agent/eval/trials-night.ts mode|queue|record ... (see the header)");
+			process.exit(64);
+		}
+	} catch (e: any) { say(`trials-night.ts ${cmd}: failed: ${String(e?.message ?? e).slice(0, 200)}`); process.exit(1); }
+}
