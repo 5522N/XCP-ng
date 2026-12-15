@@ -12,11 +12,11 @@
 //        Builds tonight's queue from the COPIES (never the broker's own files) and writes one trial file per measurement into
 //        --specs (the driver's scratch folder) and the night's plan to <eval>/trials/runs/<night>/plan.json. stdout: one line
 //        "<lesson id> <spec file>" per measurement, in queue order (nothing else); stderr: one line of counts (never a case id).
-//   node agent/eval/trials-night.ts record --eval-dir <dir> --night <date> --ran <file> [--now <ms>] [--reports <copy>]
+//   node agent/eval/trials-night.ts record --eval-dir <dir> --night <date> --ran <file> [--now <ms>] [--reports <copy>] [--entries <copy>]
 //        Reads the plan, the runner's exits (--ran: lines "<lesson id> <exit code>", written by the driver) and the completion
 //        markers, writes <eval>/trials/latest.json (atomic, mode 600), appends <eval>/trials/history.jsonl and rewrites
 //        <eval>/trials/queue-state.json. stdout: ONE JSON line of counts for the LOG line. --reports (the agent's reports.json
-//        copy) is accepted for the historian (Task 6); nothing reads it yet.
+//        copy) and --entries (the memory copy) feed the historian (Task 6: latest.json `historian`); either missing = no proposals.
 //
 // The queue (section 3, item 2): the lessons a cut trial left last night (queue-state.json `lead`) first; then open drafts with
 // no verdict yet (oldest first); then open drafts with an older verdict (oldest verdict first); then confirmed entries, current
@@ -55,8 +55,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createMemory, suspendedOf, type MemoryDraft } from "../../broker/memory.ts";
+import { createMemory, currentOf, suspendedOf, type MemoryDraft } from "../../broker/memory.ts";
 import { activeEpoch, readEpoch } from "./epoch.ts";
+import { historian, type HistorianItem } from "./historian.ts";
+import { memoryFacts } from "../src/memory-view.ts";
 import { loadCases, loadLabels, type Case, type Label } from "./cases.ts";
 import { LABELS_FILE, oneLineText, readSpotChecks, SPOT_FILE, writeAtomic600 } from "./review.ts";
 import { loadMemoryCopy } from "./memory-asof.ts";
@@ -280,7 +282,7 @@ export type LatestLesson = {
 	sealed: { verdict: Verdict; n: number } | { tooFew: true; n: number };
 	floors: string[]; cases: number; sealedCases: number;
 };
-export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: { id: string; rule: "quiet" | "ignored" }[]; lab: { file: string }[] } & Combo;
+export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: HistorianItem[]; lab: { file: string }[] } & Combo;
 export type Counts = { lessons: number; helps: number; hurts: number; untested: number; suspended: number; pending: number };
 
 const nat = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
@@ -305,8 +307,26 @@ function markerVerdict(evalDir: string, night: string, it: PlanItem, combo: Comb
 	return { v: { verdict: v.verdict, open: { n: o.n, mean: r3(o.mean), lo: r3(o.lo), hi: r3(o.hi) }, sealed: sealedAgg, floors: [...v.floors], cases: m.cases, sealedCases: m.sealedCases } };
 }
 
+/**
+ * Task 6: tonight's historian proposals (historian.ts) from the nightly's COPIES of the agent's reports.json and the memory's
+ * entries.jsonl. Either copy missing or unreadable (or the memory copy failing its chain check): no proposals, said once,
+ * never fatal (the trial verdicts are recorded either way). Only CURRENT entries count (currentOf leaves suspended and retracted
+ * ones out). No ledger copy and no plan facts exist in the nightly, so the quiet rule rests on the reports alone and an entry
+ * that names plans is never called quiet.
+ */
+export function historianList(reportsCopy: string | undefined, entriesCopy: string | undefined, now: Date, note?: (m: string) => void): HistorianItem[] {
+	if (!reportsCopy || !entriesCopy) return [];
+	try {
+		const raw = JSON.parse(fs.readFileSync(reportsCopy, "utf8"));
+		const reports = Array.isArray(raw) ? raw : raw?.reports;
+		const facts = memoryFacts({ current: currentOf(loadMemoryCopy(entriesCopy)) });
+		if (facts.error) throw new Error("memory view");
+		return historian(facts.entries, reports, null, undefined, now.getTime());
+	} catch { note?.("trials: the historian read no reports or memory tonight"); return []; }
+}
+
 /** Record the night (see the header): latest.json, history.jsonl, queue-state.json. Throws when the night has no plan. */
-export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMap<string, number>; now: Date; note?: (m: string) => void }): { latest: Latest; counts: Counts } {
+export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMap<string, number>; now: Date; note?: (m: string) => void; reportsCopy?: string; entriesCopy?: string }): { latest: Latest; counts: Counts } {
 	if (!isNight(o.night)) throw new Error("night must be a date such as 2026-12-16");
 	let plan: Plan;
 	try { plan = JSON.parse(fs.readFileSync(planFile(o.evalDir, o.night), "utf8")); } catch { throw new Error(`no trial plan for ${o.night}`); }
@@ -334,7 +354,7 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 		open: { n: 0, mean: null, lo: null, hi: null }, sealed: { tooFew: true, n: 0 }, floors: [], cases: 0, sealedCases: 0 };
 
 	const latest: Latest = { version: 1, night: o.night, at: o.now.toISOString(), model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch,
-		lessons, pending, historian: [], lab: [] };
+		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note), lab: [] };
 	dir700(trialsDir(o.evalDir));
 	writeAtomic600(path.join(trialsDir(o.evalDir), LATEST_FILE), JSON.stringify(latest, null, 2) + "\n");
 
@@ -390,7 +410,7 @@ if (import.meta.main) {
 			for (const n of q.notes) say(n);
 			if (q.lines.length) process.stdout.write(q.lines.join("\n") + "\n");
 		} else if (cmd === "record") {
-			const r = recordNight({ evalDir, night, ran: readRan(need("--ran")), now, note: say });
+			const r = recordNight({ evalDir, night, ran: readRan(need("--ran")), now, note: say, reportsCopy: get("--reports"), entriesCopy: get("--entries") });
 			console.log(JSON.stringify(r.counts));
 		} else {
 			say("usage: node agent/eval/trials-night.ts mode|queue|record ... (see the header)");

@@ -20,14 +20,14 @@
 //                entry drafts only, so the target id rides in refs and the title; `source.kind`/`source.target` say what it is
 //                for, though the broker's route keeps only conversation, submission and by).
 //   ambition 5   memoryDigestFacts(): the digest's Memory section facts (ids and counts only, never cause or fix text).
-//   ambition 8   obsolete(): entries with no match in the kept history for 180 days and every plan older (never retracted).
+//   ambition 8   obsolete(): entries with no match in the kept history for 90 days and every plan older (never retracted).
 //
 // Retention (read this before trusting a figure): the ledger keeps hourly buckets for 7 days and drops entries 30 days after
 // they were last seen; the incident reports keep 90 days (at most 500 reports of 200 items). So the sightings come from the
 // reports' alert items (repeats included), and the ledger only adds a "seen since" lower bound. A window the stores do not
 // cover, or a plan whose record cannot be read, gives "unknown", never 0 or "holding". "Possibly obsolete" can only mean "no
-// match in the KEPT history": 180 days is longer than any store, so the rule also needs the entry itself (and its plans) to
-// be older than 180 days.
+// match in the KEPT history": 90 days is as long as the reports are kept, so the rule also needs the entry itself (and its plans) to
+// be older than 90 days (RSI R1 Task 6 lowered it from 180: the owner's lab changes monthly; the historian proposes these).
 //
 // Pure apart from readPlanFacts (an injected getter) and the draft-key file (draftKeysAt, a path the wiring gives): no clock
 // (callers pass `now`), no model, nothing started on import (the tests and the digest import it).
@@ -46,7 +46,7 @@ const DAY = 24 * 3600_000;
 /** Ambition 1: the window before the last fix plan finished. */
 export const FIX_BEFORE_MS = 14 * DAY;
 /** Ambition 8: an entry with no match (and every plan finished) this long ago is "possibly obsolete". */
-export const OBSOLETE_MS = 180 * DAY;
+export const OBSOLETE_MS = 90 * DAY;
 /** The reports' retention (reports.ts KEEP_REPORTS_MS, repeated: reports.ts imports nothing heavy, but this keeps the rule
  *  readable here). A window reaching further back than this is not covered by the kept reports. */
 export const REPORTS_KEPT_MS = 90 * DAY;
@@ -322,9 +322,9 @@ export function fixHoldWords(h: FixHold): string {
 // ------------------------------------------------------------------------------------------------ ambition 8: possibly obsolete
 
 /**
- * Ambition 8: the ids of current entries that look obsolete IN THE KEPT HISTORY: the entry itself was written more than 180
- * days before `now`; no kept report item and no ledger entry matched it in the last 180 days; and every plan it names
- * finished (or, unknown to the broker any more, cannot show recent use) more than 180 days ago. An entry with plans whose
+ * Ambition 8: the ids of current entries that look obsolete IN THE KEPT HISTORY: the entry itself was written more than 90
+ * days before `now`; no kept report item and no ledger entry matched it in the last 90 days; and every plan it names
+ * finished (or, unknown to the broker any more, cannot show recent use) more than 90 days ago. An entry with plans whose
  * records could not be read (or with plans and no `plans` given) is never listed. Listed for the owner only; never retracted.
  * `extra.reports` absent: the reports could not be read, so nothing is listed (absence of sightings proves nothing).
  */

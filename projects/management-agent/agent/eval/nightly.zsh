@@ -381,7 +381,7 @@ else
         if (( child_rc == 6 )); then say "trials: cut at 07:20; $tid leads tomorrow"; break; fi
         if (( child_rc == 3 || child_rc == 5 )); then say "trials: stopped, the agent is busy or unreadable"; break; fi
       done
-      record_args=(record --eval-dir $eval_dir --night $night --ran $ran --now $(clock_s)000)
+      record_args=(record --eval-dir $eval_dir --night $night --ran $ran --entries $copies/entries.jsonl --now $(clock_s)000)
       [[ -f $copies/reports.json ]] && record_args+=(--reports $copies/reports.json)
       run_child $tn_prog $record_args > $copies/trials.json 2> $copies/trials.err
       record_rc=$child_rc

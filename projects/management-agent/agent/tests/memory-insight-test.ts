@@ -138,16 +138,16 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 {
 	const now = Date.parse("2026-12-13T12:00:00Z");
 	const at = (days: number) => new Date(now - days * DAY).toISOString();
-	const e181 = view({ id: "m1", at: at(181) }), e179 = MV.memoryFacts({ current: [{ id: "m2", kind: "entry", author: "owner", at: at(179), match: { duty: "hardware", pattern: "controller * hot" }, title: "t", cause: "c", fix: "f", plans: [], refs: [] }] }).entries[0];
-	check("obsolete: an entry written 181 days ago with no match in the kept history is listed; one of 179 days is not", J(MI.obsolete([e181, e179], { byId: {} }, now, { reports: [] })) === J(["m1"]));
-	check("obsolete: the last-match boundary: a match 179 days ago keeps it off, one 181 days ago does not",
-		J(MI.obsolete([e181], { byId: {} }, now, { reports: [report([now - 179 * DAY])] })) === "[]" && J(MI.obsolete([e181], { byId: {} }, now, { reports: [report([now - 181 * DAY])] })) === J(["m1"]));
-	check("obsolete: a match in a kept report within 180 days keeps it off the list; unreadable reports list nothing",
-		J(MI.obsolete([e181], { byId: {} }, now, { reports: [report([now - 30 * DAY])] })) === "[]" && J(MI.obsolete([e181], { byId: {} }, now, {})) === "[]");
+	const e91 = view({ id: "m1", at: at(91) }), e89 = MV.memoryFacts({ current: [{ id: "m2", kind: "entry", author: "owner", at: at(89), match: { duty: "hardware", pattern: "controller * hot" }, title: "t", cause: "c", fix: "f", plans: [], refs: [] }] }).entries[0];
+	check("obsolete: an entry written 91 days ago with no match in the kept history is listed; one of 89 days is not", J(MI.obsolete([e91, e89], { byId: {} }, now, { reports: [] })) === J(["m1"]));
+	check("obsolete: the last-match boundary: a match 89 days ago keeps it off, one 91 days ago does not",
+		J(MI.obsolete([e91], { byId: {} }, now, { reports: [report([now - 89 * DAY])] })) === "[]" && J(MI.obsolete([e91], { byId: {} }, now, { reports: [report([now - 91 * DAY])] })) === J(["m1"]));
+	check("obsolete: a match in a kept report within 90 days keeps it off the list; unreadable reports list nothing",
+		J(MI.obsolete([e91], { byId: {} }, now, { reports: [report([now - 30 * DAY])] })) === "[]" && J(MI.obsolete([e91], { byId: {} }, now, {})) === "[]");
 	const withPlan = view({ id: "m3", at: at(300), plans: ["p-fixplan0001"] });
-	check("obsolete: a plan finished within 180 days keeps it off; one finished 200 days ago does not; an unreadable plan keeps it off",
+	check("obsolete: a plan finished within 90 days keeps it off; one finished 100 days ago does not; an unreadable plan keeps it off",
 		J(MI.obsolete([withPlan], { byId: {} }, now, { reports: [], plans: new Map([["p-fixplan0001", { status: "done", finished: now - 10 * DAY }]]) })) === "[]"
-		&& J(MI.obsolete([withPlan], { byId: {} }, now, { reports: [], plans: new Map([["p-fixplan0001", { status: "done", finished: now - 200 * DAY }]]) })) === J(["m3"])
+		&& J(MI.obsolete([withPlan], { byId: {} }, now, { reports: [], plans: new Map([["p-fixplan0001", { status: "done", finished: now - 100 * DAY }]]) })) === J(["m3"])
 		&& J(MI.obsolete([withPlan], { byId: {} }, now, { reports: [], plans: new Map() })) === "[]");
 }
 
@@ -353,7 +353,7 @@ const older = [FIX - 20 * DAY]; // outside the 14 days: not counted
 		"Cited by incident reports: 1 matched (m7), 1 contradicted (m9); an estimated 1 given in context but not cited; 2 citations removed by the check.",
 		"Drafts waiting for your Touch ID: 3.",
 		"Fixes that may not hold (computed from the kept reports): 1 entry (m7).",
-		"Possibly obsolete (at least 180 days old, every plan older, no match in the kept history: reports 90 days, ledger 30 days; never retracted by itself): 1 entry (m9).",
+		"Possibly obsolete (at least 90 days old, every plan older, no match in the kept history: reports 90 days, ledger 30 days; never retracted by itself): 1 entry (m9).",
 	]), J(sec?.lines));
 	const unk = buildDigest("daily", from, to, { memory: { ...facts, retracted: null, drafts_open: null } } as any, to).sections.memory!;
 	check("digest: an unknown retract count and drafts are said as unknown, never 0", (unk.lines[0] as string).endsWith("retracted unknown.") && unk.lines[2] === "Drafts waiting for your Touch ID: unknown.", J(unk.lines));

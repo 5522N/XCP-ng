@@ -420,6 +420,42 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 	check("broker trials.ts validateLatest accepts the latest.json recordNight wrote", "latest" in v, JSON.stringify(v).slice(0, 200));
 }
 
+// ---- the historian list (Task 6): from the copies of reports.json and entries.jsonl ----------------------------------------
+{
+	const hd = path.join(tmp, "historian"); fs.mkdirSync(hd);
+	const hnow = new Date("2026-12-16T03:00:00.000Z");
+	let hclock = new Date("2026-06-01T09:00:00.000Z");
+	const hs = createMemory(path.join(hd, "store"), { now: () => hclock, scrub: (t) => t, planExists: () => true });
+	hs.append("entry", content("hardware", "controller * hot", "Old lesson"), { author: "claude-code" });                // m1: 198 days old, quiet
+	hclock = new Date("2026-12-10T09:00:00.000Z");
+	hs.append("entry", content("logs", "zebra crossing", "Young lesson"), { author: "claude-code" });                   // m2: young, ignored below
+	hclock = new Date("2026-06-02T09:00:00.000Z");
+	hs.append("entry", content("hardware", "fan * slow", "Old suspended lesson"), { author: "claude-code" });           // m3: old but suspended
+	hs.append("suspend" as any, null, { author: "broker-rule", target: "m3", reason: "trial-floor" } as any);
+	const ent = path.join(hd, "entries.jsonl"); fs.copyFileSync(hs.entriesFile, ent);
+	const mkRep = (d: number) => ({ id: `r${d}`, opened: hnow.getTime() - d * 86400_000, items: [], insight: { memoryCited: [], memoryCheck: { removed: 0, reasons: [], uncited: ["m2", "m3"], checked: true } } });
+	const rf = path.join(hd, "reports.json");
+	fs.writeFileSync(rf, JSON.stringify({ version: 1, reports: [6, 5, 4, 3, 2].map(mkRep) }));
+	const notes: string[] = [];
+	const got = TN.historianList(rf, ent, hnow, (m) => notes.push(m));
+	check("historianList: the old quiet entry and the young ignored one are proposed; the suspended entry (not current) is not",
+		JSON.stringify(got) === JSON.stringify([{ id: "m1", rule: "quiet" }, { id: "m2", rule: "ignored" }]) && notes.length === 0, JSON.stringify(got));
+	const notes2: string[] = [];
+	check("historianList: no reports copy or no entries copy: no proposals; an unreadable or torn copy: none and ONE fixed line, never thrown",
+		TN.historianList(undefined, ent, hnow).length === 0 && TN.historianList(rf, undefined, hnow).length === 0
+		&& TN.historianList(path.join(hd, "nope.json"), ent, hnow, (m) => notes2.push(m)).length === 0
+		&& (fs.writeFileSync(path.join(hd, "torn.jsonl"), "{not json\n"), TN.historianList(rf, path.join(hd, "torn.jsonl"), hnow, (m) => notes2.push(m)).length === 0)
+		&& notes2.length === 2 && notes2.every((m) => !/[\n\r]/.test(m) && !m.includes(hd)), JSON.stringify(notes2));
+	// recordNight carries the list into latest.json (the earlier plan of this test file is still on disk for NIGHT).
+	const r = TN.recordNight({ evalDir, night: NIGHT, ran: new Map(), now: NOW, reportsCopy: rf, entriesCopy: ent });
+	const lj = JSON.parse(fs.readFileSync(path.join(evalDir, "trials", "latest.json"), "utf8"));
+	check("record: --reports and --entries put the historian's list into latest.json (ids and rule words only), and the broker accepts it",
+		JSON.stringify(lj.historian) === JSON.stringify([{ id: "m1", rule: "quiet" }, { id: "m2", rule: "ignored" }]) && JSON.stringify(r.latest.historian) === JSON.stringify(lj.historian)
+		&& "latest" in (await import("../../broker/trials.ts")).validateLatest(JSON.stringify(lj)));
+	TN.recordNight({ evalDir, night: NIGHT, ran: new Map(), now: NOW });
+	check("record: without the copies the list is empty (no reports tonight is never fatal)", JSON.parse(fs.readFileSync(path.join(evalDir, "trials", "latest.json"), "utf8")).historian.length === 0);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `FAILED ${fails}` : "ALL PASS");
 process.exit(fails ? 1 : 0);

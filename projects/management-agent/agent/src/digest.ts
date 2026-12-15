@@ -611,7 +611,7 @@ function memorySection(m: unknown): Section {
 		`Drafts waiting for your Touch ID: ${isNum(x.drafts_open) ? x.drafts_open : "unknown"}.`,
 	];
 	if (Array.isArray(x.may_not_hold) && x.may_not_hold.length) lines.push(`Fixes that may not hold (computed from the kept reports): ${memCount(x.may_not_hold, "entry", "entries")}.`);
-	if (Array.isArray(x.obsolete) && x.obsolete.length) lines.push(`Possibly obsolete (at least 180 days old, every plan older, no match in the kept history: reports 90 days, ledger 30 days; never retracted by itself): ${memCount(x.obsolete, "entry", "entries")}.`);
+	if (Array.isArray(x.obsolete) && x.obsolete.length) lines.push(`Possibly obsolete (at least 90 days old, every plan older, no match in the kept history: reports 90 days, ledger 30 days; never retracted by itself): ${memCount(x.obsolete, "entry", "entries")}.`);
 	return { lines };
 }
 
