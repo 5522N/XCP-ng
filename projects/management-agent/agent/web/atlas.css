@@ -35,6 +35,17 @@
   --atlas-coral: #FF918D;
   --atlas-blue: #A8CFFF;
   --atlas-cyan: #86DDFF;
+  /* The categorical palette (fix round 1, lead's ruling T1-b): six colours for multi-series charts (series 3 and up) and
+     the 3D flow kinds, because the blue ramp above made them indistinguishable. Chosen so that every pair differs by
+     CIEDE2000 ΔE ≥ 20 (worst pair 23.0, violet and pink), each differs from every role colour (mint, amber, coral, blue,
+     live cyan; and ink) by ΔE ≥ 15 (worst 19.4, orange to amber), and each holds ≥ 3:1 as a line on the canvas and the
+     surface (worst 5.08:1, olive on surface). ui-test.mjs recomputes all three rules from the resolved properties. */
+  --atlas-cat-1: #F08A3C; /* orange */
+  --atlas-cat-2: #A57CFF; /* violet */
+  --atlas-cat-3: #8FD14F; /* green */
+  --atlas-cat-4: #F05FA8; /* pink */
+  --atlas-cat-5: #2FA8A0; /* teal */
+  --atlas-cat-6: #9C8A2E; /* olive */
 
   /* Surfaces: surface mixed with the hairline for the stronger card, the frame and the on-card fill. */
   --canvas: var(--atlas-canvas);
@@ -100,6 +111,17 @@
   --data-6: color-mix(in srgb, var(--atlas-blue) 40%, var(--atlas-canvas));
   /* The 3D scene's server and VM blocks: the hairline mixed into the surface. */
   --node-fill: color-mix(in srgb, var(--atlas-hairline) 70%, var(--atlas-surface));
+}
+/* Categories (lead's ruling T1-b). app.css gives every theme --series-3..6 and --flow-* from its own data tokens (light and
+   dark keep their mapping); Atlas points them at the categorical palette instead. html[…] outranks app.css's later :root. */
+html[data-theme="atlas"] {
+  --cat-1: var(--atlas-cat-1); --cat-2: var(--atlas-cat-2); --cat-3: var(--atlas-cat-3);
+  --cat-4: var(--atlas-cat-4); --cat-5: var(--atlas-cat-5); --cat-6: var(--atlas-cat-6);
+  /* Chart series 1 and 2 stay ink and mint (the highlighted series); 3 to 6 take the categories in order. */
+  --series-3: var(--cat-1); --series-4: var(--cat-2); --series-5: var(--cat-3); --series-6: var(--cat-4);
+  /* The 3D flow kinds, one category each: sandbox egress no longer shares the live cyan. */
+  --flow-control: var(--cat-2); --flow-inventory: var(--cat-5); --flow-backup: var(--cat-3);
+  --flow-patch: var(--cat-6); --flow-egress: var(--cat-1);
 }
 /* Form controls and scroll bars in their dark form (html[…] outranks the vendored bundle's later :root rule). */
 html[data-theme="atlas"] { color-scheme: dark; }

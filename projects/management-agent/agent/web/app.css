@@ -30,6 +30,14 @@
 /* Atlas (atlas.css) as dark: the tokens as they are (success and info are --ink-2 there; amber and coral hold 4.5:1). */
 [data-theme="dark"], [data-theme="atlas"] { --success-text: var(--success); --warning-text: var(--warning); --error-text: var(--error); --info-text: var(--info); }
 
+/* Chart series 3-6 and the 3D flow kinds (fix round 1 of Atlas phase 1 Task 1, lead's ruling T1-b): named roles, so a theme
+   can give them a categorical palette. Light and dark keep their mapping (series N = --data-N; the flows as before, egress
+   on --live); atlas.css points them at its categorical colours. */
+:root {
+  --series-3: var(--data-3); --series-4: var(--data-4); --series-5: var(--data-5); --series-6: var(--data-6);
+  --flow-control: var(--data-4); --flow-inventory: var(--data-3); --flow-backup: var(--data-5); --flow-patch: var(--data-6); --flow-egress: var(--live);
+}
+
 /* Tabular lining figures everywhere: numbers line up in every table, counter, timestamp and metric, and prose is
    unharmed (Instrument Sans's tabular figures are only slightly wider). */
 body { font-variant-numeric: tabular-nums lining-nums; }
@@ -489,8 +497,8 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .ch-grid { stroke: var(--data-grid); stroke-width: 1; }
 .ch-tick, .ch-unit, .ch-mk-label { font-family: var(--font-mono); font-size: 10px; fill: var(--muted); font-variant-numeric: tabular-nums lining-nums; }
 .ch-unit { fill: var(--ink-2); }
-.ch-line.d1 { stroke: var(--data-1); } .ch-line.d2 { stroke: var(--data-2); } .ch-line.d3 { stroke: var(--data-3); }
-.ch-line.d4 { stroke: var(--data-4); } .ch-line.d5 { stroke: var(--data-5); } .ch-line.d6 { stroke: var(--data-6); }
+.ch-line.d1 { stroke: var(--data-1); } .ch-line.d2 { stroke: var(--data-2); } .ch-line.d3 { stroke: var(--series-3); }
+.ch-line.d4 { stroke: var(--series-4); } .ch-line.d5 { stroke: var(--series-5); } .ch-line.d6 { stroke: var(--series-6); }
 /* up to two series (metrics.js seriesClass): the first is the lime highlight, a little heavier; the second is grey */
 .ch-line.dh { stroke: var(--data-accent); stroke-width: 2; } .ch-line.dg { stroke: var(--data-muted-3); }
 .ch-marker line { stroke: var(--data-muted-3); stroke-width: 1; stroke-dasharray: 3 3; }
@@ -517,8 +525,8 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .spark-band.up { fill: var(--warning); fill-opacity: 0.2; } .spark-band.down { fill: var(--info); fill-opacity: 0.2; }
 .trend-legend { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); margin: 0; padding: 0; list-style: none; font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); }
 .trend-legend .sw { display: inline-block; width: 10px; height: 2px; vertical-align: middle; background: var(--data-1); }
-.trend-legend .d2 .sw { background: var(--data-2); } .trend-legend .d3 .sw { background: var(--data-3); } .trend-legend .d4 .sw { background: var(--data-4); }
-.trend-legend .d5 .sw { background: var(--data-5); } .trend-legend .d6 .sw { background: var(--data-6); }
+.trend-legend .d2 .sw { background: var(--data-2); } .trend-legend .d3 .sw { background: var(--series-3); } .trend-legend .d4 .sw { background: var(--series-4); }
+.trend-legend .d5 .sw { background: var(--series-5); } .trend-legend .d6 .sw { background: var(--series-6); }
 .trend-legend .dh .sw { background: var(--data-accent); height: 3px; } .trend-legend .dg .sw { background: var(--data-muted-3); }
 /* the chart's window card ([>_] trends · [ FIG. 1 ] · range): the bundle's bar text is --muted on --frame, 4.2:1 in
    light, so the bar's words step up to --ink-2 */

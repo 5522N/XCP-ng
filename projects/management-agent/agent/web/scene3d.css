@@ -38,8 +38,9 @@
 .s3-leg .s3-glyph { width: 1.1em; text-align: center; }
 .s3-leg.bad .s3-glyph { color: var(--error); } .s3-leg.warn .s3-glyph { color: var(--warning); } .s3-leg.muted .s3-glyph { color: var(--muted); }
 .s3-swatch { width: 14px; height: 0; border-top: 2px dotted currentColor; }
-.s3-leg.f-control { color: var(--data-4); } .s3-leg.f-inventory { color: var(--data-3); } .s3-leg.f-backup { color: var(--data-5); }
-.s3-leg.f-patch { color: var(--data-6); } .s3-leg.f-egress { color: var(--live); } .s3-leg.f-net { color: var(--ink-2); }
+/* The flow kinds' own roles (app.css; a categorical palette in Atlas, fix round 1 of Atlas phase 1 Task 1). */
+.s3-leg.f-control { color: var(--flow-control); } .s3-leg.f-inventory { color: var(--flow-inventory); } .s3-leg.f-backup { color: var(--flow-backup); }
+.s3-leg.f-patch { color: var(--flow-patch); } .s3-leg.f-egress { color: var(--flow-egress); } .s3-leg.f-net { color: var(--ink-2); }
 .s3-leg.flow span:last-child { color: var(--ink-2); }
 .s3-leg-note { font-size: 10px; }
 

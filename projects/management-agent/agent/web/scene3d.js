@@ -76,11 +76,11 @@ const GLYPH = Object.fromEntries(MARKS.map(([k, g]) => [k, g]));
 const WORD = Object.fromEntries(MARKS.map(([k, , w]) => [k, w]));
 /** The flows, their colour roles and what they mean (legend and cards). */
 const FLOWS = {
-	control: { role: "data-4", title: "plans and jobs", what: "the agent asks the broker, the broker drives Xen Orchestra, Xen Orchestra drives the host" },
-	inventory: { role: "data-3", title: "inventory collection", what: "the broker reads each guest over SSH (read-only), every 6 h" },
-	backup: { role: "data-5", title: "backup run", what: "VM disks copied to the backup target on the host" },
-	patch: { role: "data-6", title: "patch run", what: "the monthly guest patching, VM by VM" },
-	egress: { role: "live", title: "sandbox egress", what: "sandbox traffic leaves only through the gateway and its allow-list" },
+	control: { role: "flow-control", title: "plans and jobs", what: "the agent asks the broker, the broker drives Xen Orchestra, Xen Orchestra drives the host" },
+	inventory: { role: "flow-inventory", title: "inventory collection", what: "the broker reads each guest over SSH (read-only), every 6 h" },
+	backup: { role: "flow-backup", title: "backup run", what: "VM disks copied to the backup target on the host" },
+	patch: { role: "flow-patch", title: "patch run", what: "the monthly guest patching, VM by VM" },
+	egress: { role: "flow-egress", title: "sandbox egress", what: "sandbox traffic leaves only through the gateway and its allow-list" },
 	net: { role: "net", title: "network traffic", what: "a VM's measured send and receive rate (vm-stats), on its own network" },
 };
 
@@ -134,6 +134,8 @@ function readPalette() {
 		fence: withA(t("--ink-2"), 0.7), fencePanel: withA(t("--ink"), 0.045), post: t("--muted"), glass: withA(t("--ink"), dark ? 0.1 : 0.12), tank: t("--data-muted-3"),
 		gauge: t("--ink-2"), success: t("--success"), warning: t("--warning"), error: t("--error"), info: t("--info"), muted: t("--muted"), ink: t("--ink"), accent: t("--accent"),
 		"data-3": t("--data-3"), "data-4": t("--data-4"), "data-5": t("--data-5"), "data-6": t("--data-6"), live: t("--live"), net: t("--ink-2"),
+		// The flow kinds' roles (app.css; Atlas maps them to its categorical palette, light and dark to the tokens above).
+		"flow-control": t("--flow-control"), "flow-inventory": t("--flow-inventory"), "flow-backup": t("--flow-backup"), "flow-patch": t("--flow-patch"), "flow-egress": t("--flow-egress"),
 	};
 	// Which tokens fell back to muted ("" when none): a test hook and a visible sign of a theme the scene cannot read.
 	const st = document.getElementById("s3-stage"); if (st) st.dataset.paletteMiss = [...new Set(paletteMiss)].join(",");

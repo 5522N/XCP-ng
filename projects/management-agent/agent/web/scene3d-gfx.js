@@ -8,7 +8,7 @@
 // Look (Intersect, and the anatomy skill's "crafted technical object" direction): flat, calm, matte solids lit by one
 // key light and a sky/ground fill, so every block shows three face tones; hairline edges on everything; the canvas
 // colour as background with fog into it; ONE lime accent, on the selected component only; the error and warning colours
-// only for problems; data colours (--data-3…6) only for flows. Every colour is read from the page's CSS custom
+// only for problems; the flow roles (--flow-*, app.css; a categorical palette in Atlas) only for flows. Every colour is read from the page's CSS custom
 // properties (setPalette), so both themes work and a theme switch recolours the scene in place.
 //
 // Updates are DIFFED, never rebuilt: setModel() compares keys (VM names, lane keys, flow keys) with what is on screen.

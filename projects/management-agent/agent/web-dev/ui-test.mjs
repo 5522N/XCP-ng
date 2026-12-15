@@ -1120,11 +1120,65 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 {
 	// atlas.css holds the spec's Atlas literals and nothing else: every other colour is a color-mix() of them (spec §8 and the
 	// lead's ruling on open decision 3: live dots #86DDFF).
-	const ALLOWED = ["#05141d", "#0a1b26", "#051019", "#75f5d2", "#ffcc73", "#ff918d", "#a8cfff", "#edf8ff", "#9eb8c7", "#213c4b", "#86ddff"];
+	// Fix round 1 (lead's ruling T1-b) adds the six categorical colours.
+	const ALLOWED = ["#05141d", "#0a1b26", "#051019", "#75f5d2", "#ffcc73", "#ff918d", "#a8cfff", "#edf8ff", "#9eb8c7", "#213c4b", "#86ddff",
+		"#f08a3c", "#a57cff", "#8fd14f", "#f05fa8", "#2fa8a0", "#9c8a2e"];
 	const src = existsSync(join(DEV, "../web/atlas.css")) ? readFileSync(join(DEV, "../web/atlas.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "") : "";
 	const lits = [...src.matchAll(/#[0-9a-fA-F]{3,8}\b/g)].map((m) => m[0].toLowerCase());
 	check("theme: atlas.css uses only the Atlas literals (all others are color-mix() of them) and no rgb()/hsl()",
 		!!src && lits.length > 0 && lits.every((l) => ALLOWED.includes(l)) && !/\b(rgba?|hsla?)\(/.test(src), `${lits.filter((l) => !ALLOWED.includes(l)).join(",") || (src ? "ok" : "no atlas.css")}`);
+}
+{
+	// Fix round 1 (lead's ruling T1-b): Atlas has a categorical palette (--cat-1..6) for chart series 3+ and the 3D flow kinds.
+	// Computed here from the RESOLVED custom properties (a probe element's computed colour, painted on a 1x1 canvas and read
+	// back as sRGB): every pair differs by CIEDE2000 ΔE ≥ 20, each differs from every role colour (mint selection, amber
+	// attention, coral fault, blue comparison, live) by ΔE ≥ 15, and each holds ≥ 3:1 against the canvas and the surface.
+	// Series 3-6 and the five flow kinds each take a distinct category; light and dark keep their mapping.
+	const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+	const lab = (c) => { const [r, g, b] = c.map(lin); const X = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047, Y = 0.2126729 * r + 0.7151522 * g + 0.072175 * b, Z = (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883;
+		const f = (t) => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116); return [116 * f(Y) - 16, 500 * (f(X) - f(Y)), 200 * (f(Y) - f(Z))]; };
+	// CIEDE2000 (Sharma, Wu and Dalal 2005), kL = kC = kH = 1.
+	const de2000 = (p, q) => { const [L1, a1, b1] = lab(p), [L2, a2, b2] = lab(q), rad = Math.PI / 180;
+		const Cb = (Math.hypot(a1, b1) + Math.hypot(a2, b2)) / 2, G = 0.5 * (1 - Math.sqrt(Cb ** 7 / (Cb ** 7 + 25 ** 7)));
+		const ap1 = (1 + G) * a1, ap2 = (1 + G) * a2, C1 = Math.hypot(ap1, b1), C2 = Math.hypot(ap2, b2);
+		const hue = (x, y) => { if (x === 0 && y === 0) return 0; const h = Math.atan2(y, x) / rad; return h < 0 ? h + 360 : h; }, h1 = hue(ap1, b1), h2 = hue(ap2, b2);
+		let dh = 0; if (C1 * C2 !== 0) { dh = h2 - h1; if (dh > 180) dh -= 360; else if (dh < -180) dh += 360; }
+		const dL = L2 - L1, dC = C2 - C1, dH = 2 * Math.sqrt(C1 * C2) * Math.sin(dh * rad / 2), Lb = (L1 + L2) / 2, Cbp = (C1 + C2) / 2;
+		let hb = h1 + h2; if (C1 * C2 !== 0) { if (Math.abs(h1 - h2) > 180) hb = hb < 360 ? hb + 360 : hb - 360; hb /= 2; }
+		const T = 1 - 0.17 * Math.cos((hb - 30) * rad) + 0.24 * Math.cos(2 * hb * rad) + 0.32 * Math.cos((3 * hb + 6) * rad) - 0.2 * Math.cos((4 * hb - 63) * rad);
+		const dT = 30 * Math.exp(-(((hb - 275) / 25) ** 2)), RC = 2 * Math.sqrt(Cbp ** 7 / (Cbp ** 7 + 25 ** 7));
+		const SL = 1 + 0.015 * (Lb - 50) ** 2 / Math.sqrt(20 + (Lb - 50) ** 2), SC = 1 + 0.045 * Cbp, SH = 1 + 0.015 * Cbp * T, RT = -Math.sin(2 * dT * rad) * RC;
+		return Math.sqrt((dL / SL) ** 2 + (dC / SC) ** 2 + (dH / SH) ** 2 + RT * (dC / SC) * (dH / SH)); };
+	const wcag = (p, q) => { const L = (c) => { const [r, g, b] = c.map(lin); return 0.2126 * r + 0.7152 * g + 0.0722 * b; }; const x = L(p), y = L(q); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+	// In the page: each custom property's resolved colour as [r, g, b].
+	const resolve = (names) => ev(`(() => { const k = document.createElement("canvas"); k.width = k.height = 1; const x = k.getContext("2d", { willReadFrequently: true }); const p = document.createElement("span"); document.body.append(p);
+		const out = {}; for (const n of ${JSON.stringify(names)}) { p.style.color = "var(" + n + ")"; x.clearRect(0, 0, 1, 1); x.fillStyle = getComputedStyle(p).color; x.fillRect(0, 0, 1, 1); out[n] = [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); }
+		p.remove(); return out; })()`);
+	const CAT = [1, 2, 3, 4, 5, 6].map((i) => `--cat-${i}`), ROLES = ["--accent", "--warning", "--error", "--data-3", "--live"], BGS = ["--canvas", "--surface"];
+	const SERIES = ["--series-3", "--series-4", "--series-5", "--series-6"], FLOWS = ["--flow-control", "--flow-inventory", "--flow-backup", "--flow-patch", "--flow-egress"];
+	await go(`file://${MOCK}#theme=atlas&tab=fleet`, 2200);
+	const c = await resolve([...CAT, ...ROLES, ...BGS, ...SERIES, ...FLOWS]);
+	const pairs = [], roleD = [], con = [];
+	CAT.forEach((a, i) => CAT.slice(i + 1).forEach((b) => pairs.push([`${a}/${b}`, de2000(c[a], c[b])])));
+	for (const a of CAT) for (const r of ROLES) roleD.push([`${a}/${r}`, de2000(c[a], c[r])]);
+	for (const a of CAT) for (const g of BGS) con.push([`${a}/${g}`, wcag(c[a], c[g])]);
+	const worst = (l) => l.reduce((m, x) => (x[1] < m[1] ? x : m), ["none", Infinity]);
+	const fmt = (x) => `${x[0]} ${x[1].toFixed(1)}`;
+	check(`atlas categories: every pair of --cat-1..6 differs by CIEDE2000 ΔE ≥ 20 (worst ${fmt(worst(pairs))})`, pairs.length === 15 && pairs.every((x) => x[1] >= 20));
+	check(`atlas categories: each differs from mint, amber, coral, blue and live by ΔE ≥ 15 (worst ${fmt(worst(roleD))})`, roleD.length === 30 && roleD.every((x) => x[1] >= 15));
+	check(`atlas categories: each holds ≥ 3:1 against the canvas and the surface (worst ${fmt(worst(con))})`, con.length === 12 && con.every((x) => x[1] >= 3));
+	const key = (n) => c[n].join(","), catKeys = CAT.map(key);
+	check("atlas categories: chart series 3-6 and the five flow kinds each take a distinct category",
+		SERIES.every((n) => catKeys.includes(key(n))) && new Set(SERIES.map(key)).size === 4 && FLOWS.every((n) => catKeys.includes(key(n))) && new Set(FLOWS.map(key)).size === 5,
+		JSON.stringify(Object.fromEntries([...SERIES, ...FLOWS].map((n) => [n, key(n)]))));
+	let same = true; const why = [];
+	for (const t of ["dark", "light"]) {
+		await go(`file://${MOCK}#theme=${t}&tab=fleet`, 2200);
+		const d = await resolve(["--series-3", "--data-3", "--series-6", "--data-6", "--flow-control", "--data-4", "--flow-inventory", "--flow-egress", "--live"]);
+		const eq = (a, b) => d[a].join() === d[b].join();
+		if (!(eq("--series-3", "--data-3") && eq("--series-6", "--data-6") && eq("--flow-control", "--data-4") && eq("--flow-inventory", "--data-3") && eq("--flow-egress", "--live"))) { same = false; why.push(t); }
+	}
+	check("atlas categories: light and dark keep their mapping (series N = --data-N, flows as before, egress on --live)", same, why.join(","));
 }
 await forget();
 
