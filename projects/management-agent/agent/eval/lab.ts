@@ -40,7 +40,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { batchHash, createMemory, type MemoryContent } from "../../broker/memory.ts";
 import { loadCases, loadLabels, type Case, type Label } from "./cases.ts";
-import { caseHash } from "./case-facts.ts";
+import { caseHash, labelHash } from "./case-facts.ts";
 import { countsAsReviewed, LABELS_FILE, oneLineText, readSpotChecks, SPOT_FILE, writeAtomic600 } from "./review.ts";
 import { activeEpoch, readEpoch, untilDeadline } from "./epoch.ts";
 import { blockRuns, readResults } from "./results.ts";
@@ -134,7 +134,7 @@ export function reasonsOf(lines: readonly any[]): string[] {
  * picked, whatever the caller passed); `labels` the labels that COUNT AS REVIEWED (the caller applies countsAsReviewed). A case is
  * picked when it is a triage case with a label, it is not sealed and not in `opts.exclude` (cases a recent candidate came from),
  * every run of `opts.runs` (default: the runs present) has a current scored line (the last line per run, not aborted, the case's
- * hash as the case is now), EVERY one of them failed, and every failure has a reason a lesson could address (a wrong verdict or
+ * hash and the label's hash as they are now), EVERY one of them failed, and every failure has a reason a lesson could address (a wrong verdict or
  * an ungrounded claim): a run that failed only on its budget, a forbidden phrase or another floor makes the case ineligible. In
  * case id order (deterministic), at most `max`.
  */
@@ -159,8 +159,10 @@ export function pickFailures(lines: readonly any[], cases: readonly Case[], seal
 		const want = opts.runs ?? [...runs.keys()];
 		const ls = want.map((r) => runs.get(r));
 		if (ls.some((l) => !l)) continue; // a run of the block is missing: not "failed on every run"
-		const h = caseHash(c);
+		const h = caseHash(c), lh = labelHash(label);
 		if (ls.some((l) => typeof l.caseHash === "string" && l.caseHash !== h)) continue; // scored on an older version of the case
+		// Scored against an older label (corrected since): its reasons would contradict the label the lab model is shown.
+		if (ls.some((l) => typeof l.labelHash === "string" && l.labelHash !== lh)) continue;
 		if (!ls.every((l) => l.pass === false && addressable(l))) continue;
 		out.push({ case: c, label, lines: ls, reasons: reasonsOf(ls) });
 	}
@@ -342,12 +344,18 @@ export function nextCandidateNumber(evalDir: string): number {
 	return listCandidates(evalDir).reduce((m, x) => Math.max(m, Number(x.cand.id.slice(1))), 0) + 1;
 }
 
-/** Open cases a candidate was written from in the last LAB_RECENT_DAYS nights (before `night`, or that night itself). */
+/** Drop reasons that say nothing about the lesson (the lab model or clef could not be asked): such a candidate does not lock its
+ *  case out (recentOrigins), so the case is written from again on a later night. */
+export const INFRA_DROPS = ["the lab model gave no answer", "not screened"];
+const infraDrop = (c: LabCandidate) => c.status === "dropped" && typeof c.why === "string" && INFRA_DROPS.some((w) => c.why!.startsWith(w));
+
+/** Open cases a candidate was written from in the last LAB_RECENT_DAYS nights (before `night`, or that night itself), leaving out
+ *  candidates dropped for an infrastructure reason (INFRA_DROPS). */
 export function recentOrigins(evalDir: string, night: string): Set<string> {
 	const out = new Set<string>();
 	for (const x of listCandidates(evalDir)) {
 		const n = nightsFrom(x.night, night);
-		if (n !== null && n >= 0 && n < LAB_RECENT_DAYS && typeof x.cand.originCase === "string") out.add(x.cand.originCase);
+		if (n !== null && n >= 0 && n < LAB_RECENT_DAYS && typeof x.cand.originCase === "string" && !infraDrop(x.cand)) out.add(x.cand.originCase);
 	}
 	return out;
 }
@@ -398,7 +406,7 @@ export function candidateLesson(c: LabCandidate & { content: MemoryContent; hash
 // ---- 5. the lab child ----------------------------------------------------------------------------------------------------
 
 /** The lab model client: one chat call (null on any failure) and an unload. */
-export type LabLlm = { write(model: string, system: string, user: string): Promise<string | null>; unload(model: string): Promise<void> };
+export type LabLlm = { write(model: string, system: string, user: string, signal?: AbortSignal): Promise<string | null>; unload(model: string): Promise<void> };
 
 /** The lab model through the agent LLM's token proxy (OpenAI-compatible chat completions; the proxy passes any model name with the
  *  agent token). `url` is the proxy's /v1 base. Never throws. */
@@ -409,10 +417,11 @@ export function labLlm(o: { url: string; token: string; fetchFn?: typeof fetch; 
 	const headers = { "content-type": "application/json", ...(o.token ? { authorization: `Bearer ${o.token}` } : {}) };
 	const used = new Set<string>();
 	return {
-		async write(model, system, user) {
+		async write(model, system, user, signal) {
 			used.add(model);
 			try {
-				const r = await f(`${v1}/chat/completions`, { method: "POST", headers, signal: AbortSignal.timeout(o.timeoutMs ?? WRITE_TIMEOUT_MS),
+				const tmo = AbortSignal.timeout(o.timeoutMs ?? WRITE_TIMEOUT_MS);
+				const r = await f(`${v1}/chat/completions`, { method: "POST", headers, signal: signal ? AbortSignal.any([tmo, signal]) : tmo,
 					body: JSON.stringify({ model, stream: false, temperature: 0.2, messages: [{ role: "system", content: system }, { role: "user", content: user }] }) });
 				if (!r.ok) return null;
 				const j: any = await r.json();
@@ -454,6 +463,7 @@ export type LabRunOpts = {
 	/** the case matcher with the world record (trials.ts matchFits + caseWorldFor); tests pass their own */ fits: (content: MemoryContent, c: Case) => boolean;
 	/** alert lines of a case (replay.ts parseTriagePrompt), for the candidate's origin and evidence */ alertsOf: (c: Case) => string[];
 	seedDir: string; log?: (m: string) => void; busyStepMs?: number; busyMaxMs?: number; sleep?: (ms: number) => Promise<void>;
+	/** while a lab model call runs, the agent's busy flag is read this often; busy aborts the call (default 5 s) */ busyPollMs?: number;
 	/** set by the TERM handler: stop before the next model call */ stop?: () => boolean;
 };
 
@@ -494,6 +504,9 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 	counts.picked = failures.length;
 	if (!failures.length) { log(`lab: no new failure to write from (block ${found.s.block}); nothing written`); return counts; }
 	const breadth = [...openCases, ...sealedCases].filter((c) => c.kind === "triage");
+	// Without clef no candidate could pass the injection screen: the lab model is not asked at all, and nothing is written (so no
+	// failure is used up on a night that could not have produced a candidate).
+	if (!o.clef) { counts.stopped = "no clef to screen candidates"; log("lab: no clef model or token to screen candidates; the lab model was not asked"); return counts; }
 
 	// Write one candidate per failure, the lab model asked only while the agent is idle and before the deadline.
 	const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -516,7 +529,18 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 		for (const f of failures) {
 			const why = await waitIdle();
 			if (why) { counts.stopped = why; log(`lab: stopped before a candidate: ${why}; the rest wait`); break; }
-			const raw = await o.llm.write(o.labModel, LAB_INSTRUCTIONS, labPrompt(labInputOf(f)));
+			// The agent's busy flag is read while the call runs: an owner or triage submission arriving aborts it (the live model
+			// comes first), and the night's lab work stops there without using up the failure.
+			const ac = new AbortController();
+			let polling = false;
+			const poll = setInterval(async () => {
+				if (polling || ac.signal.aborted) return;
+				polling = true;
+				try { if (await o.isBusy()) ac.abort(); } catch { ac.abort(); } finally { polling = false; }
+			}, o.busyPollMs ?? 5_000);
+			let raw: string | null;
+			try { raw = await o.llm.write(o.labModel, LAB_INSTRUCTIONS, labPrompt(labInputOf(f)), ac.signal); } finally { clearInterval(poll); }
+			if (ac.signal.aborted) { counts.stopped = "the agent became busy"; log("lab: the agent became busy during a lab model call; it was ended and the rest wait"); break; }
 			const base = { version: 1 as const, night: o.night, at: o.now().toISOString(), liveModel: o.model, labModel: o.labModel, labPrompt: pv, originCase: f.case.id };
 			const w = parseWritten(raw);
 			if (!w) { made.push({ f, cand: { ...base, status: "dropped", why: raw === null ? "the lab model gave no answer" : "the answer is not one JSON object with the five fields", ...(raw ? { raw: raw.slice(0, RAW_KEEP) } : {}) } }); continue; }
@@ -595,8 +619,8 @@ if (import.meta.main) {
 		if (stopping) return;
 		stopping = true;
 		say("lab: TERM received; unloading and stopping");
-		try { await llm.unload(labModel); } catch { /* best effort */ }
-		try { await clef?.unload(); } catch { /* best effort */ }
+		// Both at once (each is bounded at 15 s), well inside the nightly's 30 s grace before KILL.
+		await Promise.allSettled([llm.unload(labModel), clef?.unload() ?? Promise.resolve()]);
 		process.exit(143);
 	};
 	process.on("SIGTERM", () => { void onTerm(); });

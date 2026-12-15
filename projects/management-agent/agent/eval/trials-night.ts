@@ -69,7 +69,8 @@
 // RSI R1 Task 12 (E1, lessons written from failures; eval/lab.ts): the lab child's VALID candidates (eval/lab/<night>/c<n>.json of a
 // night whose done.json exists, not gated yet, at most LAB_PENDING_NIGHTS old) are trialled FIRST, on the live model, as new-entry
 // lessons with ids c<n> (their origin case excluded like a draft's), and, with E2, on variants (they take part in the variant step
-// like any lesson with fewer than 2 open cases). Candidates are NEVER in latest.json `lessons`, `pending`, history.jsonl, the
+// like any lesson with fewer than 2 open cases; their "-v" lines follow the candidates' real lines, ahead of every other lesson's
+// trials, so a candidate gated on variants is not starved). Candidates are NEVER in latest.json `lessons`, `pending`, history.jsonl, the
 // queue-state leads or E4's predictions (the broker reads those by draft and entry id only): plan.json keeps them in `lab`, and
 // record gates each one whose measurements finished (eval/lab.ts gate), writes its c<n>.gate.json beside it and lists the outcome
 // in latest.json `lab` ({ file: "<night>/c<n>.json", hash, outcome }: no text). A candidate whose trial did not finish stays
@@ -366,21 +367,23 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	writeAtomic600(planFile(o.evalDir, o.night), JSON.stringify(plan, null, 2) + "\n");
 	dir700(o.specsDir);
 	const entriesAbs = path.resolve(o.entriesCopy);
-	const lines: string[] = [];
+	const realLines: { id: string; line: string }[] = [], varLines: { id: string; line: string }[] = [];
 	for (const it of items) {
 		const file = path.join(o.specsDir, `${it.id}.json`);
 		// run.ts TrialSpec version 1 (readTrialSpec checks every field again).
 		writeAtomic600(file, JSON.stringify({ version: 1, night: o.night, entries: entriesAbs, lesson: lessonOf.get(it.id), cases: it.cases }) + "\n");
-		lines.push(`${it.id} ${file}`);
+		realLines.push({ id: it.id, line: `${it.id} ${file}` });
 	}
-	// RSI R1 Task 9: the variant measurements come last (they run only after every real trial, inside the same deadline).
+	// RSI R1 Task 9: the variant measurements come after the real ones (inside the same deadline); RSI R1 Task 12: a lab candidate's
+	// right after the candidates' real trials (queueLineOrder).
 	const vdirAbs = path.resolve(variantsNightDir(o.evalDir, o.night));
 	for (const { item, lesson } of variantSpecs) {
 		const vid = `${item.id}${VARIANT_SUFFIX}`;
 		const file = path.join(o.specsDir, `${vid}.json`);
 		writeAtomic600(file, JSON.stringify({ version: 1, night: o.night, entries: entriesAbs, lesson, cases: item.cases, variants: { dir: vdirAbs } }) + "\n");
-		lines.push(`${vid} ${file}`);
+		varLines.push({ id: item.id, line: `${vid} ${file}` });
 	}
+	const lines = queueLineOrder(realLines, varLines);
 	const toRun = toRunCount(items);
 	notes.push(`trials queue: ${lessons.length} lessons, ${toRun} to run (${items.length} measurements), ${untested.length} untested (no trial case), ${plan.suspended} suspended`);
 	if (labPlan.length) notes.push(`trials lab: ${labPlan.length} lab candidate(s) queued first (${labPlan.filter((x) => !x.real).length} with no real trial case)`);
@@ -469,6 +472,16 @@ async function buildVariants(o: { evalDir: string; night: string; fewOpen: { l: 
 		writeAtomic600(path.join(vdir, "labels.json"), JSON.stringify([...used].map((id) => vLabels.get(id)), null, 1) + "\n");
 	}
 	return { items, written: used.size, sources: allSources.size };
+}
+
+/**
+ * RSI R1 Task 12: the run lines' order. The lab candidates' real trials first, then THEIR variant trials (a candidate with fewer
+ * than 2 open cases is gated on its variants, so they must not wait behind every other lesson's trials and expire unmeasured),
+ * then every other lesson's real trials, then their variant trials (Task 9's rule: variants after the real ones). Pure.
+ */
+export function queueLineOrder(real: readonly { id: string; line: string }[], variants: readonly { id: string; line: string }[]): string[] {
+	const c = (x: { id: string }) => isCand(x.id.replace(/-v$/, ""));  // a variant may be named by its lesson id or "<id>-v"
+	return [...real.filter(c), ...variants.filter(c), ...real.filter((x) => !c(x)), ...variants.filter((x) => !c(x))].map((x) => x.line);
 }
 
 /** The driver's record of the runner's exits: lines "<lesson id> <exit code>" (a later line wins; any other line is ignored). */

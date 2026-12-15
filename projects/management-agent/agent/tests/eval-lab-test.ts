@@ -16,10 +16,10 @@ const LAB = await import("../eval/lab.ts");
 const TN = await import("../eval/trials-night.ts");
 const { createMemory } = await import("../../broker/memory.ts");
 const { saveCase, loadCases } = await import("../eval/cases.ts");
-const { caseHash } = await import("../eval/case-facts.ts");
+const { caseHash, labelHash } = await import("../eval/case-facts.ts");
 const { writeEpoch } = await import("../eval/epoch.ts");
 const { triagePrompt } = await import("../src/triage-prompt.ts");
-const { matchFits, lessonHash } = await import("../eval/trials.ts");
+const { matchFits, lessonHash, trialPrompts } = await import("../eval/trials.ts");
 const { readTrialSpec, SCORER_VERSION } = await import("../eval/run.ts");
 const { LAB_INSTRUCTIONS, labPrompt } = await import("../src/prompts/lab.ts");
 const { modelFileKey } = await import("../eval/gate.ts");
@@ -76,6 +76,9 @@ const RUNS = [1, 2, 3, 4, 5];
 	check("pickFailures: a case without a counted label, an excluded case (a recent candidate's), a case scored on an older version and a non-triage case are not picked",
 		!/u-unlabelled|x-excluded|h-stale|o-owner/.test(ids));
 	check("pickFailures: at most `max`", LAB.pickFailures(lines, cases, new Set([S.id]), labels, 1, { runs: RUNS }).length === 1);
+	check("pickFailures: a block scored against another label (labelHash differs) is not picked; the same label's hash is",
+		LAB.pickFailures(block(A, () => ({ labelHash: "0".repeat(16) })), [A], new Set(), labels, 3, { runs: RUNS }).length === 0
+		&& LAB.pickFailures(block(A, () => ({ labelHash: labelHash(label(A.id)) })), [A], new Set(), labels, 3, { runs: RUNS }).length === 1);
 	check("pickFailures: a block with a run missing is not 'failed on every run'", LAB.pickFailures(block(A).slice(0, 4), [A], new Set(), labels, 3, { runs: RUNS }).length === 0);
 	check("pickFailures: the reasons are fixed words with counts", got[0].reasons.join("|") === "wrong verdict: the answer said fault (in 5 of 5 runs)"
 		&& got[1].reasons[0].startsWith("ungrounded claims") && got[1].reasons[0].includes("198.51.100.7") && got[1].reasons[0].endsWith("(in 5 of 5 runs)"), JSON.stringify(got.map((f) => f.reasons)));
@@ -203,10 +206,36 @@ const runOpts = (over: object = {}) => ({ evalDir, night: NIGHT, model: MODEL, l
 	check("runLab: an injection-flagged candidate (clef 0.7) is dropped and kept", r1.valid === 0 && r1.dropped === 1 && c1.status === "dropped" && c1.why.startsWith("flagged by clef's injection screen"), JSON.stringify(c1));
 	fs.rmSync(path.join(ev2, "lab"), { recursive: true, force: true });
 	const r2 = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm([JSON.stringify(W())], { written: [], unloads: [] }), clef: fakeClef(null, []) }) as any);
-	check("runLab: a candidate clef could not screen (busy, off, failed) is not passed", r2.valid === 0 && JSON.parse(fs.readFileSync(path.join(LAB.labNightDir(ev2, NIGHT), "c1.json"), "utf8")).why.startsWith("not screened"));
+		check("runLab: a candidate clef could not screen (busy, off, failed) is not passed", r2.valid === 0 && JSON.parse(fs.readFileSync(path.join(LAB.labNightDir(ev2, NIGHT), "c1.json"), "utf8")).why.startsWith("not screened"));
+	// An infrastructure drop ("not screened", "no answer") does not use up its case: the next run writes from it again.
+	const r2b = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm([JSON.stringify(W())], { written: [], unloads: [] }), clef: fakeClef(0.1, []) }) as any);
+	check("runLab: a case whose candidate was dropped as not screened is picked again (c2 written, valid)", r2b.picked === 1 && r2b.valid === 1 && fs.existsSync(path.join(LAB.labNightDir(ev2, NIGHT), "c2.json")), JSON.stringify(r2b));
 	fs.rmSync(path.join(ev2, "lab"), { recursive: true, force: true });
-	const r3 = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm([JSON.stringify(W())], { written: [], unloads: [] }), clef: undefined }) as any);
-	check("runLab: no clef at all: not screened, not passed", r3.valid === 0 && r3.dropped === 1);
+	const r2c = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm([null], { written: [], unloads: [] }), clef: fakeClef(0.1, []) }) as any);
+	const r2d = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm([JSON.stringify(W())], { written: [], unloads: [] }), clef: fakeClef(0.1, []) }) as any);
+	check("runLab: a case whose lab call gave no answer is picked again the next run", r2c.valid === 0 && r2d.picked === 1 && r2d.valid === 1, JSON.stringify([r2c, r2d]));
+	fs.rmSync(path.join(ev2, "lab"), { recursive: true, force: true });
+	const c3: Calls = { written: [], unloads: [] };
+	const r3 = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm([JSON.stringify(W())], c3), clef: undefined }) as any);
+	check("runLab: no clef at all: the lab model is never asked and nothing is written (a candidate could not be screened)",
+		c3.written.length === 0 && r3.written === 0 && r3.stopped === "no clef to screen candidates" && !fs.existsSync(path.join(LAB.labNightDir(ev2, NIGHT), "c1.json")), JSON.stringify(r3));
+	// The agent becomes busy DURING a lab model call: the call is aborted, nothing is written from it, the model is unloaded.
+	fs.rmSync(path.join(ev2, "lab"), { recursive: true, force: true });
+	let polls = 0, aborted = false;
+	const cb: Calls = { written: [], unloads: [] };
+	const slowLlm = {
+		write(model: string, system: string, user: string, signal?: AbortSignal) {
+			cb.written.push({ model, system, user });
+			return new Promise<string | null>((res) => {
+				const t = setTimeout(() => res(JSON.stringify(W())), 5_000);
+				signal?.addEventListener("abort", () => { aborted = true; clearTimeout(t); res(null); });
+			});
+		},
+		async unload(m: string) { cb.unloads.push(m); },
+	};
+	const rb = await LAB.runLab(runOpts({ evalDir: ev2, llm: slowLlm, clef: fakeClef(0.1, []), isBusy: async () => polls++ > 0, busyPollMs: 10 }) as any);
+	check("runLab: the agent becoming busy mid-call aborts the lab call, writes nothing and still unloads the lab model",
+		cb.written.length === 1 && aborted && rb.stopped === "the agent became busy" && rb.written === 0 && !fs.existsSync(path.join(LAB.labNightDir(ev2, NIGHT), "c1.json")) && cb.unloads.includes("lab-mod"), JSON.stringify(rb));
 	fs.rmSync(path.join(ev2, "lab"), { recursive: true, force: true });
 	const r4 = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm(["I would rather not."], { written: [], unloads: [] }), clef: fakeClef(0.1, []) }) as any);
 	const c4 = JSON.parse(fs.readFileSync(path.join(LAB.labNightDir(ev2, NIGHT), "c1.json"), "utf8"));
@@ -252,6 +281,17 @@ check("queue: plan.lab names the candidate file and hash; the candidate is never
 	let refused = false;
 	try { readTrialSpec(path.join(tmp, "bad-spec.json"), all); } catch { refused = true; }
 	check("run.ts readTrialSpec: a candidate id with another kind than entry is refused", refused);
+}
+{
+	const spec = JSON.parse(fs.readFileSync(path.join(specsDir, "c1.json"), "utf8"));
+	const tp = trialPrompts(spec.lesson, K.t1, [], null);
+	check("trialPrompts: a c<n> candidate is new memory: the prompt changes, its title is in the 'with' prompt and not in the 'without' one",
+		tp.changed === true && tp.with.includes(spec.lesson.content.title) && !tp.without.includes(spec.lesson.content.title), JSON.stringify({ changed: tp.changed, how: tp.how }));
+}
+{
+	const L = (id: string) => ({ id, line: `${id} line` });
+	const order = TN.queueLineOrder([L("m1"), L("c2"), L("d3"), L("c4")], [L("m1-v"), L("c2-v")]).map((x: string) => x.split(" ")[0]).join(",");
+	check("queueLineOrder: candidate real lines, then candidate variant lines, then the other real lines, then the other variants", order === "c2,c4,c2-v,m1,d3,m1-v", order);
 }
 check("readRan: candidate lines are read ('c1 0', 'c1-v 6')", (() => { const f = path.join(tmp, "ran.txt"); fs.writeFileSync(f, "c1 0\nc1-v 6\n"); const m = TN.readRan(f); return m.get("c1") === 0 && m.get("c1-v") === 6; })());
 
