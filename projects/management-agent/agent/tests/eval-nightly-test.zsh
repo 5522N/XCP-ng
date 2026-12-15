@@ -308,7 +308,11 @@ fresh
 job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials
 t "trials: queue, then each lesson, then record, after the baseline run" order_is "intake run trials-queue trial trial trials-record "
 t "trials: queue given the copies, the night (the marker's date), the model and the prompt version" \
-  grep -qE -- "^queue --eval-dir $E --drafts $E/\.nightly-[A-Za-z0-9]+/drafts\.jsonl --entries $E/\.nightly-[A-Za-z0-9]+/entries\.jsonl --night 2026-12-21 --model test-model --specs $E/\.nightly-[A-Za-z0-9]+/trials --now ${MON_0200}000 --pv abcdefabcdef\$" $O.queue-args
+  grep -qE -- "^queue --eval-dir $E --drafts $E/\.nightly-[A-Za-z0-9]+/drafts\.jsonl --entries $E/\.nightly-[A-Za-z0-9]+/entries\.jsonl --night 2026-12-21 --model test-model --specs $E/\.nightly-[A-Za-z0-9]+/trials --now ${MON_0200}000 --pv abcdefabcdef( --clef)?\$" $O.queue-args
+qclef=0; iclef=0
+grep -q -- ' --clef$' $O.queue-args && qclef=1
+grep -q -- '--clef' $O.args && iclef=1
+t "trials: queue is handed --clef exactly when intake is (E4, RSI R1: the same clef switch)" [ $qclef = $iclef ]
 t "trials: the drafts copy was there when queue ran" grep -q '^drafts-copy:present$' $O.queue-args
 t "trials: each lesson runs with --until 07:20 (the 10-minute margin), its own spec, sealed cases and the trials folder" \
   grep -qE -- "^--trial $E/\.nightly-[A-Za-z0-9]+/trials/d1\.json --cases $E/cases/open --model test-model --sealed --until 07:20 --out $E/trials\$" $O.trial-args

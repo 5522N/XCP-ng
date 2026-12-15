@@ -356,6 +356,8 @@ else
     mkdir -p -m 700 $eval_dir/trials $copies/trials
     queue_args=(queue --eval-dir $eval_dir --drafts $copies/drafts.jsonl --entries $copies/entries.jsonl --night $night --model $model --specs $copies/trials --now $(clock_s)000)
     [[ -n $pv ]] && queue_args+=(--pv $pv)
+    # E4 (RSI R1, shadow): the same clef switch as intake's (model known, inside 01:00-07:30); trials-night.ts asks only while e4 is on.
+    queue_args+=($clef_args)
     run_child $tn_prog $queue_args > $copies/trial-queue.txt 2> $copies/trial-queue.err
     queue_rc=$child_rc
     relay_trials $copies/trial-queue.err

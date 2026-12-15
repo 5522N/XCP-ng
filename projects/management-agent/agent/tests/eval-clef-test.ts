@@ -166,6 +166,76 @@ const items = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `c${i}`,
 	const after = await c3.verdict(items(1));
 	check("busy at the first call, then free after unload: the burst restarts", [...after.values()].every((v) => v !== null));
 }
+// RSI R1 Task 8 (E4): predict(). Batches of at most 12, busy gives nulls and halts, a bad option is null for that item only, the
+// question text is fixed in code, and a state over the character budget is cut.
+{
+	const pitems = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `l${i}`, lesson: `lesson ${i}`, alerts: [`patch: guest-${i} rebooted`] }));
+	const f = fake((b) => good(b, "better", ["better", "same", "worse"]));
+	const c = mk(f);
+	const got = await c.predict(pitems(30));
+	const sizes = f.calls().map((q) => Object.keys(q.body.questions).length);
+	check("predict: 30 items go in 3 calls of at most 12", sizes.length === 3 && sizes.every((s) => s <= 12) && sizes.reduce((a, b) => a + b) === 30, sizes.join(","));
+	check("predict: every item answered with its choice and the three probabilities", got.size === 30 && got.get("l29")?.choice === "better" && J(Object.keys(got.get("l0")!.probs)) === J(["better", "same", "worse"]) && got.get("l0")!.probs.better === 0.8);
+	const body = f.calls()[0].body;
+	check("predict: the question text and options are fixed in code (better, same, worse), the lesson and alerts only in the state",
+		Object.values<any>(body.questions).every((q) => /^Will adding the lesson of Q\d\d make triage of its alerts better, the same, or worse\?$/.test(q.instructions) && J(Object.keys(q.criteria)) === J(["better", "same", "worse"]))
+		&& body.state.includes("LESSON: lesson 0 ALERTS: patch: guest-0 rebooted") && !JSON.stringify(body.questions).includes("guest-0"));
+	await c.unload();
+	check("predict: one unload after the burst", f.unloads().length === 1);
+}
+{
+	const f = fake((b) => ({ json: { usage: { input_tokens: 900 }, answers: { Q00: { choice: "better", probabilities: { better: 0.6, same: 0.3, worse: 0.1 } }, Q01: { choice: "expected", probabilities: { better: 0.6, same: 0.3, worse: 0.1 } }, Q02: { choice: "same", probabilities: { better: 0.6, same: 0.3 } } } } }));
+	const got = await mk(f).predict([0, 1, 2, 3].map((i) => ({ id: `l${i}`, lesson: "x", alerts: [] })));
+	check("predict: a bad option, a missing probability and a missing answer are null for that item only",
+		got.get("l0")?.choice === "better" && got.get("l1") === null && got.get("l2") === null && got.get("l3") === null);
+}
+{
+	const f = fake((b) => good(b, "same", ["better", "same", "worse"]));
+	let busyCalls = 0;
+	const c = mk(f, async () => ++busyCalls > 1);
+	const got = await c.predict(Array.from({ length: 30 }, (_, i) => ({ id: `l${i}`, lesson: "x", alerts: [] })));
+	check("predict: busy before the second call halts the burst (one call made, 18 nulls) and unload still goes out once",
+		f.calls().length === 1 && [...got.values()].filter((v) => v !== null).length === 12 && [...got.values()].filter((v) => v === null).length === 18 && (await c.unload(), f.unloads().length === 1));
+	const f2 = fake((b) => good(b));
+	const idle = mk(f2, async () => true);
+	const none = await idle.predict([{ id: "a", lesson: "x", alerts: [] }]);
+	check("predict: a busy agent gets no request at all and a null answer", f2.reqs.length === 0 && none.get("a") === null);
+	const f3 = fake((b) => good(b, "same", ["better", "same", "worse"], 14_000));
+	check("predict: usage at the input limit gives null", (await mk(f3).predict([{ id: "a", lesson: "x", alerts: [] }])).get("a") === null);
+	const f4 = fake(() => "throw");
+	check("predict: a transport failure gives null and never throws", (await mk(f4).predict([{ id: "a", lesson: "x", alerts: [] }])).get("a") === null);
+}
+{
+	const f = fake((b) => good(b, "same", ["better", "same", "worse"]));
+	await mk(f).predict([{ id: "a", lesson: "y".repeat(60_000), alerts: ["z".repeat(60_000)] }]);
+	check("predict: an oversized lesson and alerts are cut from the middle (state under 30,000 characters)", String(f.calls()[0].body.state).length < 30_000);
+}
+// Brier score (clef-brier.ts): a known set.
+{
+	const { brierOne, clefBrier, clefClause } = await import("../eval/clef-brier.ts");
+	check("brier: one prediction against the realised option", Math.abs(brierOne({ better: 0.7, same: 0.2, worse: 0.1 }, "better") - (0.09 + 0.04 + 0.01)) < 1e-9);
+	const now = new Date(2026, 11, 21, 1, 0);
+	const hist = [
+		{ night: "2026-12-20", id: "m1", verdict: "helps", clef: { better: 0.7, same: 0.2, worse: 0.1 } },                  // 0.14
+		{ night: "2026-12-19", id: "m2", verdict: "hurts", clef: { better: 0.1, same: 0.2, worse: 0.7 } },                   // 0.14
+		{ night: "2026-12-18", id: "m3", verdict: "no clear effect", clef: { better: 0.2, same: 0.6, worse: 0.2 } },         // 0.24
+		{ night: "2026-12-18", id: "m4", verdict: "floor", clef: { better: 1, same: 0, worse: 0 } },                         // excluded
+		{ night: "2026-12-18", id: "m5", verdict: "untested", clef: { better: 1, same: 0, worse: 0 } },                      // excluded
+		{ night: "2026-12-18", id: "m6", verdict: "helps" },                                                                  // no prediction
+		{ night: "2026-12-17", id: "m7", verdict: "helps", clef: { better: 0.5, same: 0.5 } },                                // bad shape
+		{ night: "2026-12-10", id: "m8", verdict: "hurts", clef: { better: 1, same: 0, worse: 0 } },                          // older than 7 nights
+	];
+	const r = clefBrier(hist, now)!;
+	check("brier: mean over the trials with a prediction and a mappable verdict in the last 7 nights", r.n === 3 && Math.abs(r.brier - (0.14 + 0.14 + 0.24) / 3) < 1e-9, JSON.stringify(r));
+	check("brier: no trial counted gives null (no line)", clefBrier([hist[3], hist[4], hist[5]], now) === null && clefBrier([], now) === null);
+	const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+	const d = fs.mkdtempSync(path.join(os.tmpdir(), "t8-brier-"));
+	fs.mkdirSync(path.join(d, "trials"));
+	fs.writeFileSync(path.join(d, "trials", "history.jsonl"), hist.map((h) => JSON.stringify(h)).join("\n") + "\ntorn{");
+	check("clause: Monday only, 'Clef verdict prediction: Brier B over N trials' with two decimals",
+		clefClause(d, now) === "Clef verdict prediction: Brier 0.17 over 3 trials; " && clefClause(d, new Date(2026, 11, 22, 1, 0)) === "" && clefClause(path.join(d, "none"), now) === "");
+	fs.rmSync(d, { recursive: true, force: true });
+}
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);
 function J(x: any) { return JSON.stringify(x instanceof Map ? [...x] : x); }

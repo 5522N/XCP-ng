@@ -8,7 +8,9 @@
 //        Prints one word: "loo" on a Saturday night while experiment e5 is on (E5's weekly leave-one-out replaces the trial
 //        step), else "trials". A bad experiments.json (every experiment off) is said once on stderr. Needs no SITE_* values.
 //   node agent/eval/trials-night.ts queue  --eval-dir <dir> --drafts <copy> --entries <copy> --night <date> --model <id> --specs <dir>
-//        [--pv <prompt version>] [--now <ms>] [--world <dir>] [--seed-dir <dir>]
+//        [--pv <prompt version>] [--now <ms>] [--world <dir>] [--seed-dir <dir>] [--clef]
+//        --clef (RSI R1 E4, shadow): while experiment e4 is on, clef predicts each lesson's verdict before the runs (plan.json `clef`,
+//        then latest.json and history.jsonl `clef` beside the verdict); open trial cases' alert lines only, never a sealed case's.
 //        Builds tonight's queue from the COPIES (never the broker's own files) and writes one trial file per measurement into
 //        --specs (the driver's scratch folder) and the night's plan to <eval>/trials/runs/<night>/plan.json. stdout: one line
 //        "<lesson id> <spec file>" per measurement, in queue order (nothing else); stderr: one line of counts (never a case id).
@@ -63,6 +65,8 @@ import { loadCases, loadLabels, type Case, type Label } from "./cases.ts";
 import { LABELS_FILE, oneLineText, readSpotChecks, SPOT_FILE, writeAtomic600 } from "./review.ts";
 import { loadMemoryCopy } from "./memory-asof.ts";
 import { readExperiments } from "./experiments.ts";
+import type { ClefClient } from "./clef-types.ts";
+import { validProbs, type ClefProbs } from "./clef-brier.ts";
 // trials.ts, run.ts and replay.ts load the agent's prompt stack, which needs the SITE_* environment: they are imported lazily,
 // inside queue only, so `mode` and `record` run without it.
 import type { Lesson, Verdict } from "./trials.ts";
@@ -103,7 +107,7 @@ function dir700(d: string): void {
 }
 
 export type Combo = { model: string; promptVersion: string; scorer: string; epoch: string };
-export type HistoryLine = { night: string; id: string; verdict: Verdict; cases: number; sealedCases: number; hash: string; sealedVerdict?: Verdict | "too few"; originKnown?: boolean } & Combo;
+export type HistoryLine = { night: string; id: string; verdict: Verdict; cases: number; sealedCases: number; hash: string; sealedVerdict?: Verdict | "too few"; originKnown?: boolean; clef?: ClefProbs } & Combo;
 
 /** history.jsonl's lines (a missing file is none; a line that does not have the shape is skipped). */
 export function readHistory(evalDir: string): HistoryLine[] {
@@ -179,8 +183,14 @@ export type Plan = {
 	/** lessons with no trial case tonight */ untested: { id: string; hash: string; kind: string }[];
 	/** every lesson's own hash, kind and originKnown */ lessons: Record<string, { hash: string; kind: string; originKnown: boolean }>;
 	/** entries suspended in the copy */ suspended: number;
+	/** RSI R1 E4 (shadow): clef's predicted probabilities per lesson id (every member of a measurement), when asked tonight */ clef?: Record<string, ClefProbs>;
 };
-export type QueueOpts = { evalDir: string; draftsCopy: string; entriesCopy: string; night: string; model: string; pv?: string; now: Date; specsDir: string; worldDir?: string; seedDir?: string };
+export type QueueOpts = { evalDir: string; draftsCopy: string; entriesCopy: string; night: string; model: string; pv?: string; now: Date; specsDir: string; worldDir?: string; seedDir?: string;
+	/** RSI R1 E4: the shadow clef client (nightly.ts lazyClef); absent = nothing is asked. Asked only while experiment e4 is on. */ clef?: ClefClient };
+
+/** Alert lines handed to clef per lesson (E4), each cut to 200 characters. */
+const CLEF_ALERTS_MAX = 8;
+const toRunCount = (items: readonly { members: string[] }[]) => items.reduce((n, it) => n + it.members.length, 0);
 
 /** Build tonight's queue: the plan, the spec files and the driver's run lines (see the header). Throws on a broken copy. */
 export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: string[]; notes: string[] }> {
@@ -245,7 +255,35 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 		lessonOf.set(l.id, l);
 	}
 
-	const plan: Plan = { version: 1, night: o.night, at: o.now.toISOString(), combo, items, untested,
+	// RSI R1 E4 (shadow): before the trial runs, clef predicts each measurement's verdict. The state is the lesson's title, cause and
+	// fix and the alert lines of its OPEN trial cases only: a sealed case's text never leaves the sealed handling (a lesson with only
+	// sealed cases is asked with its own text alone). A null answer is absent. Never gates, never throws, always unloads.
+	let clefPlan: Record<string, ClefProbs> | undefined;
+	if (o.clef && items.length && readExperiments(o.evalDir, (m) => notes.push(m)).e4) {
+		try {
+			const { parseTriagePrompt } = await import("./replay.ts");
+			const asked = items.map((it) => {
+				const l = lessonOf.get(it.id)!;
+				const seen = new Set<string>(), alerts: string[] = [];
+				for (const t of trialCases(l, caseSet, sealed, { labels, spot }, TRIAL_CASE_MAX, worldOf)) {
+					if (t.sealed) continue;
+					const c = caseById.get(t.id), p = c && c.kind === "triage" ? parseTriagePrompt(c.prompt) : null;
+					for (const a of p?.alerts ?? []) { const line = oneLineText(`${a.duty}: ${a.text}`).slice(0, 200); if (!seen.has(line)) { seen.add(line); alerts.push(line); } }
+				}
+				return { id: it.id, lesson: oneLineText(`${l.content.title}. Cause: ${l.content.cause} Fix: ${l.content.fix}`), alerts: alerts.slice(0, CLEF_ALERTS_MAX) };
+			});
+			const got = await o.clef.predict(asked);
+			clefPlan = {};
+			for (const it of items) {
+				const p = got.get(it.id) ? validProbs(got.get(it.id)!.probs) : null;
+				if (p) for (const id of it.members) clefPlan[id] = p;
+			}
+			notes.push(`trials: clef predicted ${Object.keys(clefPlan).length} of ${toRunCount(items)} lessons`);
+		} catch { notes.push("trials: clef prediction failed; the trials go on without it"); }
+		finally { try { await o.clef.unload(); } catch { /* best effort */ } }
+	}
+
+	const plan: Plan = { version: 1, night: o.night, at: o.now.toISOString(), combo, items, untested, ...(clefPlan ? { clef: clefPlan } : {}),
 		lessons: Object.fromEntries(lessons.map((l) => [l.id, { hash: l.hash, kind: l.kind, originKnown: l.originKnown }])), suspended: suspendedOf(entries).length };
 	dir700(trialsDir(o.evalDir));
 	dir700(path.dirname(planFile(o.evalDir, o.night)));
@@ -259,7 +297,7 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 		writeAtomic600(file, JSON.stringify({ version: 1, night: o.night, entries: entriesAbs, lesson: lessonOf.get(it.id), cases: it.cases }) + "\n");
 		lines.push(`${it.id} ${file}`);
 	}
-	const toRun = items.reduce((n, it) => n + it.members.length, 0);
+	const toRun = toRunCount(items);
 	notes.push(`trials queue: ${lessons.length} lessons, ${toRun} to run (${items.length} measurements), ${untested.length} untested (no trial case), ${plan.suspended} suspended`);
 	return { plan, lines, notes };
 }
@@ -281,6 +319,7 @@ export type LatestLesson = {
 	open: { n: number; mean: number | null; lo: number | null; hi: number | null };
 	sealed: { verdict: Verdict; n: number } | { tooFew: true; n: number };
 	floors: string[]; cases: number; sealedCases: number;
+	/** RSI R1 E4 (shadow): clef's probabilities for this lesson's verdict, when it was asked and answered; never read by a rule */ clef?: ClefProbs;
 };
 export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: HistorianItem[]; lab: { file: string }[] } & Combo;
 export type Counts = { lessons: number; helps: number; hurts: number; untested: number; suspended: number; pending: number };
@@ -354,7 +393,10 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 			// Ruling T3c: one measurement, recorded under each id with that id's own hash and kind. Ruling T4a: its originKnown is
 			// false for every member when any member's is (they share the cases, so an unexcluded origin affects them all).
 			const pairKnown = it.members.every((id) => own(id).originKnown);
-			for (const id of it.members) lessons[id] = { ...got.v, hash: own(id).hash, kind: own(id).kind, night: o.night, originKnown: pairKnown };
+			for (const id of it.members) {
+				const cp = validProbs(plan.clef?.[id]);
+				lessons[id] = { ...got.v, hash: own(id).hash, kind: own(id).kind, night: o.night, originKnown: pairKnown, ...(cp ? { clef: { better: r3(cp.better)!, same: r3(cp.same)!, worse: r3(cp.worse)! } } : {}) };
+			}
 			continue;
 		}
 		if (got && "why" in got) o.note?.(`trials: ${it.id}: no verdict tonight (${got.why})`);
@@ -373,7 +415,7 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	const seen = new Set(readHistory(o.evalDir).map((h) => `${h.night}\t${h.id}`));
 	const add = Object.entries(lessons).filter(([id]) => !seen.has(`${o.night}\t${id}`))
 		.map(([id, l]) => JSON.stringify({ night: o.night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases,
-			sealedVerdict: "tooFew" in l.sealed ? "too few" : l.sealed.verdict, originKnown: l.originKnown, hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
+			sealedVerdict: "tooFew" in l.sealed ? "too few" : l.sealed.verdict, originKnown: l.originKnown, ...(l.clef ? { clef: l.clef } : {}), hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
 	const hf = path.join(trialsDir(o.evalDir), HISTORY_FILE);
 	if (add.length) { fs.appendFileSync(hf, add.join(""), { mode: 0o600 }); fs.chmodSync(hf, 0o600); }
 
@@ -416,8 +458,10 @@ if (import.meta.main) {
 		if (cmd === "mode") {
 			console.log(nightMode(evalDir, night, say));
 		} else if (cmd === "queue") {
+			// E4: --clef asks the shadow clef client (tokens and model from the environment, as intake's) before the runs.
+			const clef = a.includes("--clef") ? (await import("./nightly.ts")).clefFromEnv() : undefined;
 			const q = await buildQueue({ evalDir, draftsCopy: need("--drafts"), entriesCopy: need("--entries"), night, model: need("--model"), pv: get("--pv") || undefined, now,
-				specsDir: need("--specs"), worldDir: get("--world"), seedDir: get("--seed-dir") });
+				specsDir: need("--specs"), worldDir: get("--world"), seedDir: get("--seed-dir"), clef });
 			for (const n of q.notes) say(n);
 			if (q.lines.length) process.stdout.write(q.lines.join("\n") + "\n");
 		} else if (cmd === "record") {

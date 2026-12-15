@@ -35,6 +35,7 @@ import path from "node:path";
 import { intake, promoteEpoch, SEED_DIR, isSealed, type IntakeResult } from "./intake.ts";
 import { clefClient } from "./clef.ts";
 import type { ClefClient } from "./clef-types.ts";
+import { clefClause } from "./clef-brier.ts";
 import { activeEpoch, latestMonday, EPOCH_START_HOUR, readEpoch } from "./epoch.ts";
 import { blockRuns, readResults, type Summary } from "./results.ts";
 import { modelFileKey } from "./gate.ts";
@@ -99,6 +100,7 @@ export function lazyClef(o: { ollamaUrl: string; model: string; token: string; i
 	return {
 		async verdict(items) { return (await warm()) ? inner.verdict(items) : new Map(items.map((i) => [i.id, null])); },
 		async injection(items) { return (await warm()) ? inner.injection(items) : new Map(items.map((i) => [i.id, null])); },
+		async predict(items) { return (await warm()) ? inner.predict(items) : new Map(items.map((i) => [i.id, null])); },
 		async unload() {
 			try { await inner.unload(); } catch { /* best effort */ }
 			if (sent) {
@@ -110,6 +112,16 @@ export function lazyClef(o: { ollamaUrl: string; model: string; token: string; i
 		},
 		probe: () => inner.probe(),
 	};
+}
+
+/** The shadow clef client as the nightly's environment describes it (AGENT_API_TOKEN, AGENT_LLM_TOKEN, EVAL_CLEF_MODEL, optional
+ *  AGENT_URL and EVAL_LLM_URL), or undefined with one line said when a value is missing. Shared by `intake` and trials-night's
+ *  `queue` (RSI R1 E4), so both ask in the same way: lazy warm-up, busy check before every call, unload at the end. */
+export function clefFromEnv(env: NodeJS.ProcessEnv = process.env): ClefClient | undefined {
+	const agentUrl = env.AGENT_URL ?? "http://localhost:8470";
+	const apiToken = env.AGENT_API_TOKEN ?? "", llmToken = env.AGENT_LLM_TOKEN ?? "", model = env.EVAL_CLEF_MODEL ?? "";
+	if (!apiToken || !llmToken || !model) { say("clef: off (no agent token, LLM token or clef model); the step goes on without clef"); return undefined; }
+	return lazyClef({ ollamaUrl: env.EVAL_LLM_URL ?? "http://127.0.0.1:11435/v1", model, token: llmToken, isBusy: () => agentBusy(agentUrl, apiToken) });
 }
 
 // ---- the morning line ----------------------------------------------------------------------------------------------------
@@ -159,6 +171,9 @@ export type LineInput = {
 	/** RSI R1 Task 4 (spec section 9): the trial step's counts (trials-night.ts record), or why it failed; null or absent when the
 	 *  step did not run tonight (the baseline did not end, too late, a leave-one-out night, a dry run without a stub): no clause. */
 	trials?: { lessons: number; helps: number; hurts: number; untested: number; suspended: number } | { failed: string } | null;
+	/** RSI R1 Task 8 (E4): Mondays only, the weekly clause "Clef verdict prediction: Brier B over N trials; " (clef-brier.ts), or
+	 *  "" / absent when it is not Monday or no trial has both a prediction and a verdict. */
+	clefClause?: string;
 };
 
 const f2 = (x: number) => x.toFixed(2);
@@ -217,7 +232,7 @@ export function formatLine(i: LineInput): string {
 	const trials = !t ? "" : "failed" in t ? `trials failed (${t.failed}); `
 		: `trials: ${t.lessons} lessons (${t.helps} helps, ${t.hurts} hurts, ${t.untested} untested), ${t.suspended} suspended; `;
 	return oneLineText(`${head}${notes.length ? ` (${notes.join("; ")})` : ""}; ${figures}; unanswered world ${pct(i.unanswered.world)}, tape ${pct(i.unanswered.tape)}; `
-		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${speed}.`);
+		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.clefClause ?? ""}${speed}.`);
 }
 
 /** RSI R1 Task 4: the trial step's counts from the record step's output file (its LAST line, one JSON object), or
@@ -277,7 +292,7 @@ export function gatherLine(o: { evalDir: string; resultsDir: string; model: stri
 	const spotDue = queue.filter((e) => e.owner_check === "pending" && labels.get(e.id)?.reviewed === true && (labels.get(e.id) as any)?.reviewed_by === "claude-code").length;
 	const d = delegatedStatus(readSpotChecks(path.join(o.evalDir, SPOT_FILE)));
 	return { epoch, summary: s, fresh: !!s && Date.parse(s.at) >= o.startedMs, maxRun, run: o.run, unanswered, intake: o.intake, queue: queue.length, spotDue,
-		delegated: { agreement: d.agreement, counted: d.counted }, speed: speedOf(o.status), trials: o.trials ?? null };
+		delegated: { agreement: d.agreement, counted: d.counted }, speed: speedOf(o.status), trials: o.trials ?? null, clefClause: clefClause(o.evalDir, o.now) };
 }
 
 // ---- bootstrap (Ruling 9: by hand, once) ---------------------------------------------------------------------------------
@@ -331,12 +346,7 @@ if (import.meta.main) {
 			console.log(e ? `promote: epoch ${e}` : "promote: none");
 		} else if (cmd === "intake") {
 			let clef: ClefClient | undefined;
-			if (a.includes("--clef")) {
-				const agentUrl = process.env.AGENT_URL ?? "http://localhost:8470";
-				const apiToken = process.env.AGENT_API_TOKEN ?? "", llmToken = process.env.AGENT_LLM_TOKEN ?? "", model = process.env.EVAL_CLEF_MODEL ?? "";
-				if (!apiToken || !llmToken || !model) say("clef: off (no agent token, LLM token or clef model); intake goes on without clef");
-				else clef = lazyClef({ ollamaUrl: process.env.EVAL_LLM_URL ?? "http://127.0.0.1:11435/v1", model, token: llmToken, isBusy: () => agentBusy(agentUrl, apiToken) });
-			}
+			if (a.includes("--clef")) clef = clefFromEnv();
 			// Packets only with a complete site environment (packet.ts refuses a thin one; intake then counts no_packet per case).
 			let site: any;
 			if (process.env.SITE_HOST_NAME) {

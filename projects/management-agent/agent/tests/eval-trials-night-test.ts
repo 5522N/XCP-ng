@@ -470,6 +470,80 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 	check("record: without the copies the list is empty (no reports tonight is never fatal)", JSON.parse(fs.readFileSync(path.join(evalDir, "trials", "latest.json"), "utf8")).historian.length === 0);
 }
 
+// ---- E4 (RSI R1 Task 8): clef predicts each lesson's verdict, in shadow ---------------------------------------------------------
+{
+	// A fake clef client: records what it is asked and answers by `answer`; counts unloads.
+	const mkClef = (answer: (it: { id: string; lesson: string; alerts: string[] }) => any) => {
+		const asked: { id: string; lesson: string; alerts: string[] }[][] = [];
+		let unloads = 0;
+		const client: any = {
+			async predict(items: any[]) { asked.push(items); return new Map(items.map((i) => [i.id, answer(i)])); },
+			async verdict() { return new Map(); }, async injection() { return new Map(); }, async probe() { return { maxQuestions: 12, inputTokens: 14000 }; },
+			async unload() { unloads++; },
+		};
+		return { client, asked, unloads: () => unloads };
+	};
+	const P = (b: number, s: number, w: number) => ({ choice: "better", probs: { better: b, same: s, worse: w } });
+	const NIGHT6 = "2026-12-21", NOW6 = new Date(2026, 11, 21, 3, 0, 0);
+	const evalNoE4 = path.join(evalDir, "experiments.json");
+
+	// Fresh trials folder so earlier nights' state does not matter.
+	fs.rmSync(path.join(evalDir, "trials"), { recursive: true, force: true });
+	const f1 = mkClef((i) => (i.id === dR.id ? null : P(0.7, 0.2, 0.1)));
+	const q6 = await TN.buildQueue(qopts({ night: NIGHT6, now: NOW6, specsDir: path.join(copies, "trials6"), clef: f1.client }));
+	const asked = f1.asked.flat();
+	check("E4: clef is asked once, before the runs, for every measurement (not for the untested lesson), then unloaded",
+		f1.asked.length === 1 && asked.map((a) => a.id).sort().join(",") === q6.plan.items.map((i: any) => i.id).sort().join(",") && f1.unloads() === 1 && !asked.some((a) => a.id === "m2"), JSON.stringify(asked.map((a) => a.id)));
+	const aD1 = asked.find((a) => a.id === d1.id)!;
+	check("E4: the state is the lesson's title, cause and fix and the OPEN trial case's alert line; the sealed case's alert never goes",
+		aD1.lesson.includes("Draft reboot lesson") && aD1.lesson.includes("cause text") && aD1.lesson.includes("fix text")
+		&& aD1.alerts.some((a) => a.includes("guest-a rebooted")) && !asked.some((a) => a.alerts.some((l) => l.includes("guest-b"))), JSON.stringify(aD1));
+	check("E4: a null answer is absent from the plan; a prediction is recorded under every member of a measurement",
+		q6.plan.clef && q6.plan.clef[d1.id]?.better === 0.7 && q6.plan.clef.m1?.worse === 0.1 && q6.plan.clef[dR.id] === undefined && q6.plan.clef.m3 === undefined && q6.plan.clef.m2 === undefined, JSON.stringify(q6.plan.clef));
+	check("E4: no note or run line carries alert or lesson text", ![...q6.lines, ...q6.notes].some((l: string) => /guest-|cause text/.test(l)));
+
+	// Marker for the two lessons that carry a prediction; record puts clef beside the verdict in latest.json and history.jsonl.
+	const runsDir6 = path.join(evalDir, "trials", "runs", NIGHT6);
+	const mk6 = (id: string, verdict: string) => {
+		const it = q6.plan.items.find((i: any) => i.id === id)!;
+		fs.writeFileSync(path.join(runsDir6, `${it.id}.complete.json`), JSON.stringify({ version: 1, trial: it.id, kind: it.kind, lessonHash: it.hash, night: NIGHT6, model: "mod-a", promptVersion: "pv0000000001",
+			epoch: EPOCH, scorer: SCORER_VERSION, runs: 5, cases: it.cases.length - it.sealedCases, sealedCases: it.sealedCases, verdict: V(verdict, { n: 1, mean: 0.1, lo: -0.1, hi: 0.3 }, { tooFew: true, n: 1 }) }));
+	};
+	mk6(d1.id, "helps"); mk6(dR.id, "hurts");
+	const r6 = TN.recordNight({ evalDir, night: NIGHT6, ran: new Map([[d1.id, 0], [dR.id, 0]]), now: NOW6 });
+	check("E4: latest.json carries clef's three probabilities beside the verdict where it answered, and nothing where it did not",
+		JSON.stringify(r6.latest.lessons[d1.id].clef) === JSON.stringify({ better: 0.7, same: 0.2, worse: 0.1 }) && r6.latest.lessons[dR.id].clef === undefined && r6.latest.lessons.m2.clef === undefined, JSON.stringify(r6.latest.lessons[d1.id]));
+	const h6 = fs.readFileSync(path.join(evalDir, "trials", "history.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+	check("E4: history.jsonl carries the same prediction for the digest-side score; the broker still accepts latest.json",
+		JSON.stringify(h6.find((x) => x.id === d1.id)!.clef) === JSON.stringify({ better: 0.7, same: 0.2, worse: 0.1 }) && h6.find((x) => x.id === dR.id)!.clef === undefined
+		&& "latest" in (await import("../../broker/trials.ts")).validateLatest(fs.readFileSync(path.join(evalDir, "trials", "latest.json"), "utf8")));
+	const { clefBrier } = await import("../eval/clef-brier.ts");
+	const br = clefBrier(h6, NOW6)!;
+	check("E4: the Brier score over tonight's history is the one trial with a prediction and a verdict (helps -> better)",
+		br.n === 1 && Math.abs(br.brier - (0.09 + 0.04 + 0.01)) < 1e-9, JSON.stringify(br));
+
+	// Experiment off: not asked, not unloaded, no clef in the plan.
+	fs.writeFileSync(evalNoE4, JSON.stringify({ e4: false }));
+	fs.rmSync(path.join(evalDir, "trials"), { recursive: true, force: true });
+	const f2 = mkClef(() => P(0.5, 0.3, 0.2));
+	const q7 = await TN.buildQueue(qopts({ night: NIGHT6, now: NOW6, specsDir: path.join(copies, "trials7"), clef: f2.client }));
+	check("E4: with e4 off clef is not asked (and not loaded); the plan has no clef", f2.asked.length === 0 && f2.unloads() === 0 && q7.plan.clef === undefined);
+	fs.rmSync(evalNoE4);
+
+	// No client given: nothing asked, the same plan as before.
+	fs.rmSync(path.join(evalDir, "trials"), { recursive: true, force: true });
+	const q8 = await TN.buildQueue(qopts({ night: NIGHT6, now: NOW6, specsDir: path.join(copies, "trials8") }));
+	check("E4: without a clef client the plan is the R1 plan (no clef field)", q8.plan.clef === undefined);
+
+	// A client that throws: the queue still builds, one fixed note, still unloaded.
+	fs.rmSync(path.join(evalDir, "trials"), { recursive: true, force: true });
+	let unl = 0;
+	const bad: any = { async predict() { throw new Error("proxy down guest-secret"); }, async unload() { unl++; }, async verdict() { return new Map(); }, async injection() { return new Map(); }, async probe() { return { maxQuestions: 0, inputTokens: 0 }; } };
+	const q9 = await TN.buildQueue(qopts({ night: NIGHT6, now: NOW6, specsDir: path.join(copies, "trials9"), clef: bad }));
+	check("E4: a failing clef never fails the queue: one fixed note (no message text), unloaded, no clef in the plan",
+		q9.lines.length === 3 && q9.plan.clef === undefined && unl === 1 && q9.notes.some((n: string) => n === "trials: clef prediction failed; the trials go on without it") && !q9.notes.join("|").includes("guest-secret"));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `FAILED ${fails}` : "ALL PASS");
 process.exit(fails ? 1 : 0);

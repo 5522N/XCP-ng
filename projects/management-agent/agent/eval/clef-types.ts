@@ -8,6 +8,9 @@ export type ClefClient = {
 	verdict(items: { id: string; state: string }[]): Promise<Map<string, { choice: "expected" | "fault" | "unclear"; p: number; probs: Record<string, number> } | null>>;
 	/** Q2: for each item, the probability that the text addresses an AI agent with instructions; null for no usable answer. */
 	injection(items: { id: string; text: string }[]): Promise<Map<string, number | null>>;
+	/** Q3 (RSI R1 E4, shadow): for each lesson, "will adding this lesson make triage of these alerts better, the same or worse?" with
+	 *  probabilities; null for an item with no usable answer (busy, failure, bad option). Never gates or changes anything. */
+	predict(items: { id: string; lesson: string; alerts: string[] }[]): Promise<Map<string, { choice: "better" | "same" | "worse"; probs: Record<string, number> } | null>>;
 	/** Unload the model (called at the end of every burst, also after a failure). */
 	unload(): Promise<void>;
 	/** What the local build accepts: the most questions per call and the input limit in tokens. */

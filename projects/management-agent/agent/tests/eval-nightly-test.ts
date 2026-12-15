@@ -37,6 +37,11 @@ check("one line, no control characters", [l1, l2, l3, l4, l5].every((l) => !/[\u
 	const t2 = formatLine({ ...base, trials: { failed: "queue exit 1\nsecond line" } });
 	check("trials clause: a failed step is named, on one line", t2 === l1.replace("; live p90", "; trials failed (queue exit 1 second line); live p90"), t2);
 	check("trials clause: none when the step did not run (null or absent): the R0 line is unchanged", formatLine({ ...base, trials: null }) === l1 && formatLine(base) === l1);
+	// RSI R1 Task 8 (E4): the Monday clause sits after the trials clause and before the speed figures; absent or empty adds nothing.
+	const cl = "Clef verdict prediction: Brier 0.17 over 3 trials; ";
+	check("E4 clause: 'Clef verdict prediction: Brier B over N trials' after the trials clause, before the speed figures; empty or absent changes nothing",
+		formatLine({ ...base, trials: { lessons: 1, helps: 1, hurts: 0, untested: 0, suspended: 0 }, clefClause: cl }).includes(`0 suspended; ${cl}live p90`)
+		&& formatLine({ ...base, clefClause: "" }) === l1 && formatLine({ ...base, clefClause: cl }) === l1.replace("; live p90", `; ${cl}live p90`));
 	const f = path.join(scratch, "trials-counts.json");
 	fs.writeFileSync(f, 'a note\n{"lessons":4,"helps":1,"hurts":0,"untested":2,"suspended":0,"pending":1}\n');
 	check("trialsFromFile: the counts from the record step's last line", JSON.stringify(trialsFromFile(f)) === JSON.stringify({ lessons: 4, helps: 1, hurts: 0, untested: 2, suspended: 0 }));
