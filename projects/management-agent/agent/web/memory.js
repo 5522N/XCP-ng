@@ -71,7 +71,7 @@ function insightRows(e) {
 		typeof x.words === "string" && x.words ? row("fix check", x.words) : null,
 		// "a supersede draft waits" only when the broker accepted one (fix round 1: supersede_filed, from the reports' record).
 		contra.length ? row("contradicted", `triage said the facts contradict this entry in ${contra.join(", ")}${x.supersede_filed === true ? "; a supersede draft waits on the broker page" : ""}`) : null,
-		x.obsolete === true ? row("obsolete?", "at least 180 days old, every plan older, and no match in the kept history (reports 90 days, ledger 30 days): listed for you only, never retracted by itself") : null,
+		x.obsolete === true ? row("obsolete?", "at least 90 days old, every plan older, and no match in the kept history (reports 90 days, ledger 30 days): listed for you only, never retracted by itself") : null,
 	];
 }
 
