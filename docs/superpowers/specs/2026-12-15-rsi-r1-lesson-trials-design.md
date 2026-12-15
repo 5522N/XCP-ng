@@ -333,3 +333,11 @@ E3 above says "the trials and E1 run CONCURRENTLY with the baseline on the lab m
 measures a lesson on the LIVE model, so trials run on the live model after the baseline, as section 3 says. The lab lane is
 the LAB model's own work (E1's model selection and candidate writing), and that is what runs concurrently with the baseline
 during the E3 week and is measured. Plan Ruling 1.
+
+## Addendum (2026-12-15, final review, ruling F7)
+
+Section 4 says `latest.json` "is the only new file the broker reads from the eval folder". Since E1 (Task 12) the broker also
+reads the winning candidates' files `eval/lab/<night>/c<n>.json` that `latest.json` names (`broker/trials.ts readLabCandidate`:
+strict name, plain file, size cap, the content hash latest.json names). The trust note covers them: an eval-folder writer can put
+a validated new-entry text on the owner's page, at most 3 a week, as a draft that still needs the owner's Touch ID. AGENTS.md says
+so in its trust note.

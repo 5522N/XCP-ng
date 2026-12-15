@@ -399,4 +399,21 @@ prompt `agent/src/prompts/lab.ts` stays open.
 **Trust note (accepted design limit, spec section 4):** anyone able to write this folder can make a lesson look good or bad on the
 card, can make the broker file a retract draft, and can suspend a lesson. A suspension only withholds advice from triage and is
 fully audited and reversible by the owner; a retract draft still needs the owner's Touch ID. The same person can already edit the
-case set.
+case set. The broker also reads the winning lab candidates' files `lab/<night>/c<n>.json` that latest.json names (checked strictly).
+
+**Accepted limits (final review).**
+
+- A TERM to the nightly between `trials-night.ts record` and the done marker (on a serial night the lab join sits in that window)
+  leaves that night's `latest.json` without its done marker: the broker reads it as `waiting`, so the cards say "no trial results
+  yet" until the next trial night writes a new `latest.json` and its marker. The night's history lines are already written and
+  count on later nights as usual. Accepted (ruling F9): the cards are a night late, nothing is lost.
+- On a serial night with E1 on (and a usable lab pin) the trial step starts no new trial at or after 06:30, so the lab child gets
+  its slot before the 07:15 last start (ruling F1). The lessons not reached wait (pending). A lab child stopped or cut at 07:20
+  writes what it finished and `done.json` with `status: "stopped"`; those candidates are trialled the next night like any others.
+- E5's measure: removing a lesson that was shown under the 5-entry cap lets a sixth one in, so a removal arm can show a lesson
+  the full arm did not. Report only; never acts.
+- A trial-rule version (`trialRule`, a hash of `trials.ts` and `seed.ts`) is on latest.json and every history line from the final
+  review on. History lines without it, or with another, count for no rule: after the deploy the two-night harm rule starts again.
+- The runner's per-run lines (baseline and trials) stay in the night's scratch folder (removed at the end); the job log gets the
+  plan, the block summary, each trial's plan and verdict, and a count of the lines withheld. No line names or describes a sealed
+  case.
