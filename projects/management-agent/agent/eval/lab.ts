@@ -605,7 +605,11 @@ if (import.meta.main) {
 		const { matchFits, caseWorldFor } = await import("./trials.ts");
 		const { parseTriagePrompt } = await import("./replay.ts");
 		const worldDir = path.join(evalDir, "world");
-		const fits = (content: MemoryContent, c: Case) => matchFits(content, c, caseWorldFor(c, worldDir, false).world);
+		// Each world is loaded once. `sealed: true` for every case: the breadth rule loads sealed cases' worlds too, and a world that
+		// does not fit its case is then said in ONE generic line that names no case (the nightly withholds non-"lab" lines anyway).
+		const worlds = new Map<string, any>();
+		const worldOf = (c: Case) => { if (!worlds.has(c.id)) worlds.set(c.id, caseWorldFor(c, worldDir, true).world); return worlds.get(c.id); };
+		const fits = (content: MemoryContent, c: Case) => matchFits(content, c, worldOf(c));
 		const alertsOf = (c: Case) => (c.kind === "triage" ? (parseTriagePrompt(c.prompt)?.alerts ?? []).map((x) => x.text) : []);
 		const r = await runLab({ evalDir, night, model, labModel, now: () => new Date(), deadline, llm, clef, isBusy: () => agentBusy(process.env.AGENT_URL ?? "http://localhost:8470", apiToken),
 			fits, alertsOf, seedDir: path.join(import.meta.dirname, "seed"), stop: () => stopping });
