@@ -14,9 +14,9 @@
 // dock preferences, so one scripted view never inherits another's: dock=agent|inspector (default agent), split=1 (default
 // off), dw=<px> the width of the mode named by dock= (the other mode's width back to its default).
 
-import { setTransport, hooks, $, media, reducedMotion } from "./core.js";
+import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC } from "./fixtures.js";
-import { mockApi, mockStream, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
+import { mockApi, mockStream, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -48,7 +48,8 @@ document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout"))
 // Ruling M: a file:// page has no agent to ask for a boot screenshot: the fixture's placeholder PNG, as a data: URL (img-src allows data:).
 media.restoreShot = (uuid) => { shotLog.push(uuid); return MOCK_RESTORE_SHOT; };
 // Final review I4: memoryLog (history queries) and openMemory (a report citation's link, for an entry that is not current).
-window.__mock = { reducedMotion, explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
+// (Atlas Task 2 fix round 1: renameVm, and selection() reads the workspace selection, a module-scoped value in the bundle.)
+window.__mock = { reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
 
 // A visible marker in the top bar, and the scripted view once the console has started.
 setTimeout(() => {

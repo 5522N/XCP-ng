@@ -191,7 +191,7 @@ export const selection = {
 // app.js sets these at start; modules call them instead of importing app.js (no import cycles, and the mock-up bundle
 // can concatenate the modules in a fixed order).
 //   showTab(name)          switch the workspace's view
-//   openInspector(name)    an EXPLICIT open: select the VM and switch the dock to the Inspector (Atlas Task 2; Enter on a row,
+//   openInspector(vm)      an EXPLICIT open (vm = a name or { uuid, name }; uuid first): select the VM and switch the dock to the Inspector (Atlas Task 2; Enter on a row,
 //                          the 3D card's "open in inspector", a network chip); a plain selection is selection.set()
 //   setDockMode(mode)      show the dock's "agent" or "inspector" (dock.js sets it; it also leaves focus mode)
 //   askAbout(names, text?) pre-fill the composer with a question about these VMs and focus it

@@ -567,7 +567,7 @@ function vmCard(r, head, acts, go) {
 			st ? ["cpu (1 min)", `${st.cpu.toFixed(1)} % over ${r.vcpus} vCPU · net ↑${st.tx.toFixed(2)} ↓${st.rx.toFixed(2)} MiB/s`] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (no stats yet)` : null],
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
-		acts(go("open in inspector", () => { const n = r.name; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([r.name]))),
+		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([r.name]))),
 	];
 }
 function laneCard(k, head) {

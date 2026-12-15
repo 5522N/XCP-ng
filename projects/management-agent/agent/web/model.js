@@ -12,7 +12,9 @@
 
 import { view, ageS } from "./core.js";
 
-export const fleet = { rows: [], byName: new Map(), networks: [], inventory: null, loadedAt: 0, error: null };
+// byUuid (Atlas Task 2 fix round 1): the workspace selection is keyed by uuid, so a guest renamed in Xen Orchestra is still
+// found (and followed) by its uuid; byName serves names typed or shown (search, chips, the mock-up's &vm=).
+export const fleet = { rows: [], byName: new Map(), byUuid: new Map(), networks: [], inventory: null, loadedAt: 0, error: null };
 
 /** Issue keys, in the order of the compliance strip. `label` is the strip's text, `hint` its tooltip. A VM counts
  *  once per issue, so the strip's figures are VM counts, worked out here so that they match the filter exactly. The
@@ -96,6 +98,7 @@ export async function loadFleet() {
 	fleet.networks = networks;
 	fleet.rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? invByName.get(v.name)));
 	fleet.byName = new Map(fleet.rows.map((r) => [r.name, r]));
+	fleet.byUuid = new Map(fleet.rows.filter((r) => r.uuid).map((r) => [r.uuid, r]));
 	fleet.loadedAt = Date.now();
 	return fleet;
 }

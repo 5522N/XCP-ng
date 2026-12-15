@@ -220,7 +220,7 @@ function buildRow({ r, sig, others }) {
 	// Atlas Task 2: a click SELECTS (the Inspector follows in the dock's background; the dock never switches); a double-click
 	// is an explicit open (as Enter): it also brings the Inspector forward.
 	tr.addEventListener("click", (ev) => { if (ev.target.closest("input")) return; setCursor(r.name, true); selection.set({ uuid: r.uuid, name: r.name }, "fleet"); });
-	tr.addEventListener("dblclick", (ev) => { if (ev.target.closest("input")) return; hooks.openInspector(r.name); });
+	tr.addEventListener("dblclick", (ev) => { if (ev.target.closest("input")) return; hooks.openInspector({ uuid: r.uuid, name: r.name }); });
 	return tr;
 }
 

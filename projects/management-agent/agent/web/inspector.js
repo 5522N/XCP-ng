@@ -24,9 +24,25 @@ import { setDockLabel } from "./dock.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone } from "./fleet.js";
 
 const TABS = { overview: "overview", patch: "patch", processes: "processes", performance: "performance", snapshots: "snapshots", activity: "activity", safety: "safety", history: "history" };
-const insp = { name: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), statsTimer: 0, seq: 0 };
+const insp = { name: null, uuid: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), statsTimer: 0, seq: 0 };
 
 export const inspectorOpen = () => insp.name;
+/** The fleet row of the guest on show: by uuid first (a rename keeps it), by name only when no uuid is known. Null when the
+ *  guest is gone. */
+const shownRow = () => (insp.uuid ? fleet.byUuid.get(insp.uuid) ?? null : fleet.byName.get(insp.name) ?? null);
+/** The guest on show was renamed in Xen Orchestra (same uuid, new name): carry the new name everywhere (inspector state, the
+ *  selection, the dock's label, the table's open row) instead of treating it as gone. Returns the row, or null when gone. */
+function followRename() {
+	const r = shownRow();
+	if (r && r.name !== insp.name) {
+		insp.name = r.name;
+		selection.set({ uuid: r.uuid, name: r.name }, "rename"); // follow() sees the same uuid and only relabels
+		setOpen(r.name); setDockLabel(r.name);
+		$("#inspector")?.setAttribute("aria-label", `VM inspector: ${r.name}`);
+		rebuildHeader(r);
+	}
+	return r;
+}
 
 // ---- small builders ----------------------------------------------------------------------------------------------
 const meta = (rows) => h("dl", { class: "insp-dl" }, rows.filter(Boolean).map(([k, v, cls]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { class: cls, text: v === null || v === undefined || v === "" ? "—" : String(v) }))));
@@ -325,7 +341,7 @@ function tabBar() {
 
 /** Paint the current tab into the body. `keepScroll`: a refresh (keep the reader's place). */
 async function paintTab(keepScroll) {
-	const r = fleet.byName.get(insp.name);
+	const r = followRename();
 	const body = $("#insp-body");
 	if (!r) { vmGone(insp.name); return; }
 	const seq = ++insp.seq, top = body.scrollTop;
@@ -339,7 +355,9 @@ async function paintTab(keepScroll) {
 		if (seq !== insp.seq) return;
 		// 404: the VM was deleted (or renamed) while the drawer was open. The agent answers 404 for an unknown VM and
 		// 400 for a malformed name since phase 9; neither can be fixed by retrying, so the drawer closes with a note.
-		if (e.status === 404 || e.status === 400) { vmGone(insp.name, e.message); return; }
+		// Gone only when the uuid itself left the fleet model: a 404 for a name the guest no longer has (a rename) is shown as
+		// an error until the next refresh brings the new name.
+		if ((e.status === 404 || e.status === 400) && !(insp.uuid && fleet.byUuid.has(insp.uuid))) { vmGone(insp.name, e.message); return; }
 		body.replaceChildren(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Could not load ${insp.tab}: ${e.message}` })));
 	}
 }
@@ -362,10 +380,13 @@ function armStats() {
 /** Draw the inspector on a VM (the selection's listener calls this; it never moves the keyboard focus: an explicit open
  *  focuses the title itself). Unknown names are ignored. */
 export function openInspector(name) {
-	const r = fleet.byName.get(name);
+	openRow(fleet.byName.get(name));
+}
+/** Draw the inspector on a fleet row (a uuid or name look-up already done). */
+function openRow(r) {
 	if (!r) return;
-	const box = $("#inspector");
-	insp.name = name;
+	const name = r.name, box = $("#inspector");
+	insp.name = name; insp.uuid = r.uuid ?? null;
 	box.replaceChildren(header(r), tabBar(), h("div", { class: "insp-body", id: "insp-body", role: "tabpanel", "aria-labelledby": `itab-${insp.tab}`, tabindex: "0" }));
 	box.setAttribute("aria-label", `VM inspector: ${name}`);
 	setOpen(name); setDockLabel(name);
@@ -390,15 +411,22 @@ export function closeInspector(refocus = true) {
 	if (refocus && hooks.currentTab() === "fleet") focusCursorRow();
 }
 /** The selection's listener: follow it (draw the VM, or the empty state). */
-function follow(vm) {
-	if (vm) { if (vm.name !== insp.name || !$("#insp-title")) openInspector(vm.name); return; }
+function follow(vm, source) {
+	if (vm) {
+		// The same guest under a new name: followRename() already relabelled it and rebuilt the header; the body is kept.
+		if (source === "rename" && vm.uuid && vm.uuid === insp.uuid) return;
+		const r = vm.uuid ? fleet.byUuid.get(vm.uuid) ?? fleet.byName.get(vm.name) : fleet.byName.get(vm.name);
+		if (r && (r.uuid !== insp.uuid || r.name !== insp.name || !$("#insp-title"))) openRow(r);
+		return;
+	}
 	if (!insp.name) return;
-	insp.name = null; clearInterval(insp.statsTimer); insp.seq++;
+	insp.name = null; insp.uuid = null; clearInterval(insp.statsTimer); insp.seq++;
 	paintEmpty(); setOpen(null); setDockLabel("");
 }
 /** Start following the workspace selection (app.js calls this once at start). */
 export function initInspector() { selection.on(follow); if (!insp.name) paintEmpty(); }
 function step(delta) {
+	followRename();
 	const order = visibleOrder(), i = order.indexOf(insp.name);
 	const r = fleet.byName.get(order[i + delta]);
 	if (r) selection.set({ uuid: r.uuid, name: r.name }, "step");
@@ -417,23 +445,25 @@ export function inspectorKey(ev) {
 	if (/^[1-8]$/.test(ev.key) && k) { showInspectorTab(k); return true; }
 	return false;
 }
+/** Rebuild the header (name, prev/next counts, facts) but keep the refresh outcome text and the keyboard focus. */
+function rebuildHeader(r) {
+	const box = $("#inspector"), old = box?.querySelector(".insp-head");
+	if (!old) return;
+	const fresh = header(r);
+	const outOld = old.querySelector("#insp-out"), outNew = fresh.querySelector("#insp-out");
+	outNew.className = outOld.className; outNew.textContent = outOld.textContent;
+	const focusables = (el) => [...el.querySelectorAll("button, h2")];
+	const fi = focusables(old).indexOf(document.activeElement);
+	box.replaceChild(fresh, old);
+	if (fi >= 0) focusables(fresh)[fi]?.focus({ preventScroll: true });
+}
 /** After a fleet refresh: repaint the header and the model-based tabs in place (scroll kept). The safety tab is left
  *  alone while its reason field holds text; the fetched tabs refresh on their own schedule or on tab change. */
 export function refreshInspector() {
 	if (!insp.name) return;
-	const r = fleet.byName.get(insp.name);
-	const box = $("#inspector");
+	const r = followRename();
 	if (!r) { vmGone(insp.name); return; }
-	if (r) {
-		// Rebuild the header (prev/next counts, facts) but keep the refresh outcome text and the keyboard focus.
-		const old = box.querySelector(".insp-head"), fresh = header(r);
-		const outOld = old.querySelector("#insp-out"), outNew = fresh.querySelector("#insp-out");
-		outNew.className = outOld.className; outNew.textContent = outOld.textContent;
-		const focusables = (el) => [...el.querySelectorAll("button, h2")];
-		const fi = focusables(old).indexOf(document.activeElement);
-		box.replaceChild(fresh, old);
-		if (fi >= 0) focusables(fresh)[fi]?.focus({ preventScroll: true });
-	}
+	rebuildHeader(r);
 	const reason = $("#insp-body .stop-panel input");
 	if (insp.tab === "safety" && reason && (reason.value || document.activeElement === reason)) return;
 	if (["overview", "patch", "processes", "safety"].includes(insp.tab) || !r) paintTab(true);

@@ -274,11 +274,14 @@ hooks.notify = notify;
 /** An EXPLICIT open of a guest (Enter on a row, a double-click, the 3D card's button, a network chip, the mock-up's &vm=):
  *  select it AND switch the dock to the Inspector (leaving focus mode), then put the keyboard focus on its title. A plain
  *  selection (a row click, a 3D pick) is selection.set() and never switches the dock (spec §12, 001-03). */
-hooks.openInspector = async (name) => {
+// `vm` is a name or { uuid, name }: by uuid first (a renamed guest is still found), by name when no uuid is known or matches.
+hooks.openInspector = async (vm) => {
+	const uuid = typeof vm === "object" && vm ? vm.uuid ?? null : null, name = typeof vm === "string" ? vm : vm?.name ?? null;
+	const find = () => (uuid ? fleet.byUuid.get(uuid) : null) ?? (name ? fleet.byName.get(name) : null);
 	// The inspector reads the fleet model: load it first if this tab has not (the network tab loads it too).
 	// The fleet table must exist too (prev/next walk its order), even when the fleet tab has never been shown.
-	if (!fleetReady() || !fleet.byName.has(name)) await renderFleet().catch(() => {});
-	const r = fleet.byName.get(name);
+	if (!fleetReady() || !find()) await renderFleet().catch(() => {});
+	const r = find();
 	if (!r) return;
 	selection.set({ uuid: r.uuid, name: r.name }, "open");
 	setDockMode("inspector");

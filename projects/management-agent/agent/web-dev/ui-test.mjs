@@ -355,6 +355,25 @@ check("dock: Esc clears the selection and returns focus to the table row",
 	await ev(`document.querySelector("#dock-split")?.click(), true`); await wait(200);
 	await send("Emulation.clearDeviceMetricsOverride"); await wait(400);
 }
+// Fix round 1 (review 001-03): the selection is keyed by uuid. A guest renamed while selected stays selected (same uuid), the
+// inspector's heading and the dock's label follow the new name, and no "no longer in Xen Orchestra" note appears; a guest whose
+// uuid is really gone still clears the selection with that note.
+await go(`file://${MOCK}#theme=dark&tab=fleet&dock=agent`);
+await ev(`document.querySelector('tr.vrow[data-vm="cache-01"]')?.click(), true`); await wait(400);
+{
+	const u0 = await ev(`window.__mock.selection?.()?.uuid ?? null`);
+	await ev(`window.__mock.renameVm("cache-01", "cache-01b")`);
+	await ev(`document.dispatchEvent(new Event("visibilitychange")), true`);
+	for (let t0 = Date.now(); Date.now() - t0 < 5000 && !(await ev(`!!document.querySelector('tr.vrow[data-vm="cache-01b"]')`)); ) await wait(100);
+	await wait(400);
+	const s1 = { title: await inspTitle(), label: await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`), uuid: await ev(`window.__mock.selection?.()?.uuid ?? null`), name: await ev(`window.__mock.selection?.()?.name ?? null`), note: await ev(`document.querySelector("#panel-notice")?.textContent ?? null`) };
+	check("dock: a guest renamed while selected keeps the selection and the inspector follows the new name",
+		!!u0 && s1.uuid === u0 && s1.name === "cache-01b" && s1.title === "cache-01b" && s1.label === "Inspector · cache-01b" && !/no longer/.test(s1.note ?? ""), JSON.stringify({ u0, ...s1 }));
+	await ev(`window.__mock.removeVm("cache-01b")`);
+	await ev(`document.dispatchEvent(new Event("visibilitychange")), true`); await wait(1500);
+	check("dock: a guest whose uuid is gone clears the selection with the note", (await inspTitle()) === null && (await ev(`window.__mock.selection?.() ?? null`)) === null
+		&& /cache-01b is no longer in Xen Orchestra/.test(await ev(`document.querySelector("#panel-notice")?.textContent ?? ""`)), await ev(`document.querySelector("#panel-notice")?.textContent ?? ""`));
+}
 await go(`file://${MOCK}?reload=t2b`);
 // (back in the old flow: the stop reason below is typed into the Inspector, so the dock shows it)
 await ev(`document.querySelector("#dock-insp-btn")?.click(), true`); await wait(200);

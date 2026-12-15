@@ -550,6 +550,9 @@ export function storageFail(on, proto = globalThis.Storage?.prototype) {
 }
 /** Test hook: delete a VM from the fixtures (as if destroyed while the console is open). */
 export function removeVm(vm) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const i = a.findIndex((x) => (x.name ?? x.vm) === vm); if (i >= 0) a.splice(i, 1); } return true; }
+/** Test hook (Atlas Task 2 fix round 1): rename a VM in the fixtures (XO list and inventory), keeping its uuid, so the next
+ *  refresh shows the same guest under a new name. */
+export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const x = a.find((v) => (v.name ?? v.vm) === from); if (x) { if ("name" in x) x.name = to; else x.vm = to; } } return true; }
 /** Test hook (web-dev/scene3d-test.mjs via mock-sim.js): view verbs that answer 502, to test a failing source. */
 export const simFailing = new Set();
 /** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
