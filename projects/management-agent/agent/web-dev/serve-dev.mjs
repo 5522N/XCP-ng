@@ -67,7 +67,13 @@ createServer(async (req, res) => {
 		// with no answer, so the page's fetch() rejects with a TypeError as on a real network failure.
 		let r;
 		try { r = await mockApi(p + url.search, { method: req.method, body: body || undefined }); }
-		catch { res.destroy(); return; }
+		catch (e) {
+			if (e instanceof TypeError && e.message === "Failed to fetch") { res.destroy(); return; }
+			// Any other throw is a bug in the fixtures: say so in one line and answer 500, never hide it.
+			console.error(`serve-dev: mockApi failed for ${req.method} ${p}: ${String(e?.message ?? e).replace(/[\r\n]+/g, " ").slice(0, 200)}`);
+			res.writeHead(500, { "content-type": "application/json; charset=utf-8", ...SECURITY_HEADERS }); res.end(JSON.stringify({ error: "mock: fixture error" }));
+			return;
+		}
 		res.writeHead(r.status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS });
 		res.end(JSON.stringify(r.body));
 		return;
