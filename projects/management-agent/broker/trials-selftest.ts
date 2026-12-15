@@ -62,14 +62,17 @@ export async function trialsSelftest(check: Check): Promise<void> {
 		const writeLatest = (night: string, lessons: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
 			writeFileSync(join(evalDir, "trials", "latest.json"), J({ version: 1, night, at: `${night}T06:00:00.000Z`, ...COMBO, lessons, pending: [], historian: [], lab: [], ...extra }));
 		const history: string[] = [];
-		const addHistory = (night: string, id: string, l: any) => { history.push(J({ night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases, hash: l.hash, ...COMBO })); writeFileSync(join(evalDir, "trials", "history.jsonl"), history.join("\n") + "\n"); };
+		// History lines as trials-night.ts writes them since ruling T5a (the sealed word and originKnown).
+		const addHistory = (night: string, id: string, l: any) => { history.push(J({ night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases,
+			sealedVerdict: l.sealed?.tooFew ? "too few" : l.sealed?.verdict, originKnown: l.originKnown, hash: l.hash, ...COMBO })); writeFileSync(join(evalDir, "trials", "history.jsonl"), history.join("\n") + "\n"); };
 		/** One night: latest.json + history lines, then (unless `noMarker`) the done marker, as the nightly writes them. */
 		const night = (n: string, lessons: Record<string, any>, extra: Record<string, unknown> = {}, noMarker = false) => {
 			writeLatest(n, lessons, extra);
 			for (const [id, l] of Object.entries(lessons)) addHistory(n, id, l);
 			if (!noMarker) writeFileSync(join(evalDir, "nightly", `${n}.done`), "");
 		};
-		const at = (n: string, hh = 9) => Date.parse(`${n}T${String(hh).padStart(2, "0")}:00:00Z`);
+		// LOCAL clock times (the push window, ruling T5b, is local 09:00-21:30): 09:00 local by default.
+		const at = (n: string, hh = 9) => { const [y, m, dd] = n.split("-").map(Number); return new Date(y, m - 1, dd, hh, 0, 0).getTime(); };
 		const openFor = (target: string) => store.openDrafts().filter((x) => x.target === target);
 
 		// ---- validation --------------------------------------------------------------------------------------------------
@@ -343,6 +346,48 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			const real = validateLatest(JSON.stringify({ version: 1, night: "2027-06-27", at: "2027-06-27T06:00:00Z", model: "qwen3.8:27b-mlx", promptVersion: "e634c69b4b35", scorer: "66f02ad8b2f3", epoch: "2026-12-14", lessons: {}, pending: [], historian: [], lab: [] }));
 			const hf = validateLatest(JSON.stringify({ version: 1, night: "2027-06-27", at: "2027-06-27T06:00:00Z", model: "hf.co/someone/model-x:Q4_K_M", promptVersion: "e634c69b4b35", scorer: "66f02ad8b2f3", epoch: "2026-12-14", lessons: {}, pending: [], historian: [], lab: [] }));
 			check("trials: real id shapes pass validation (model qwen3.8:27b-mlx or hf.co/…:Q4_K_M, epoch 2026-12-14)", "latest" in real && "latest" in hf, JSON.stringify([real, hf]).slice(0, 200));
+		}
+
+		// ---- controller's rulings T5a (sealed hurts counts; origin from history) and T5b (push held to 09:00-21:30) -----------------
+		{
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			const [a, b] = store.current().map((e) => e.id);
+			const sealedHurts = (h: string, n: string) => lesson(h, n, { verdict: "no clear effect", cases: 1, sealedCases: 3, open: { n: 1, mean: -0.1, lo: -0.6, hi: 0.4 }, sealed: { verdict: "hurts", n: 3 } });
+			clock = at("2027-06-28");
+			night("2027-06-28", { [a]: sealedHurts(H(a), "2027-06-28"), [b]: lesson(H(b), "2027-06-28", { verdict: "hurts", cases: 3 }) });
+			const n1 = await tick();
+			clock = at("2027-06-29");
+			night("2027-06-29", { [a]: sealedHurts(H(a), "2027-06-29"), [b]: sealedHurts(H(b), "2027-06-29") });
+			const n2 = await tick();
+			check("trials (T5a): sealed hurts on two nights (the open side no clear effect, at least 3 cases each) suspends the entry",
+				n1.suspended.length === 0 && n2.suspended.includes(a) && store.suspended().some((e) => e.id === a), J([n1, n2]));
+			check("trials (T5a): open hurts one night + sealed hurts the other night suspends too", n2.suspended.includes(b), J(n2));
+			// An old history line (no sealed word): counts by its open verdict only.
+			const [c] = store.current().map((e) => e.id);
+			history.push(J({ night: "2027-06-29", id: c, verdict: "no clear effect", cases: 1, sealedCases: 3, hash: H(c), ...COMBO }));
+			clock = at("2027-06-30", 3);
+			night("2027-06-30", { [c]: sealedHurts(H(c), "2027-06-30") });
+			const n3 = await tick();
+			check("trials (T5a): a history line written before the ruling (no sealed word) does not count as hurts: no suspension", n3.acted && n3.suspended.length === 0, J(n3));
+			// Origin from history: the newest verdict from an older night says "origin unknown", an old line "origin not recorded".
+			const vh = readTrialsView(evalDir, new Date(clock), () => SCORER);
+			history.push(J({ night: "2027-06-29", id: "d950", verdict: "helps", cases: 3, sealedCases: 0, sealedVerdict: "too few", originKnown: false, hash: "6".repeat(64), ...COMBO }));
+			history.push(J({ night: "2027-06-29", id: "d951", verdict: "helps", cases: 3, sealedCases: 0, hash: "7".repeat(64), ...COMBO }));
+			writeFileSync(join(evalDir, "trials", "history.jsonl"), history.join("\n") + "\n");
+			const vh2 = readTrialsView(evalDir, new Date(clock), () => SCORER);
+			const o1 = trialCard(vh2, { id: "d950", hash: "6".repeat(64) }), o2 = trialCard(vh2, { id: "d951", hash: "7".repeat(64) });
+			check("trials (T5a): a verdict from an older night shows 'origin unknown' from history; a line without the field 'origin not recorded'",
+				vh.state === "ok" && o1.text.endsWith("· origin unknown") && o1.origin_unknown && o2.text.endsWith("· origin not recorded") && !o2.origin_unknown, `${o1.text} | ${o2.text}`);
+			// T5b: a suspension at 03:00 is written at once; its push waits for 09:00 and is sent once.
+			const p0 = pushes.length;
+			clock = at("2027-07-01", 3);
+			const [e5] = store.current().map((e) => e.id);
+			night("2027-07-01", { [e5]: lesson(H(e5), "2027-07-01", { verdict: "floor", floors: ["ungrounded"] }) });
+			const q1 = await tick(); clock = at("2027-07-01", 8); await tick();
+			const held = pushes.length === p0 && q1.suspended.join() === e5 && store.suspended().some((e) => e.id === e5);
+			clock = at("2027-07-01", 9); await tick(); clock += 60_000; await tick(); clock = at("2027-07-01", 14); await tick();
+			check("trials (T5b): a suspension at 03:00 is written at once but its push is held; at 09:00 it is sent once ('Lesson suspended: m<n>'), never again",
+				held && pushes.length === p0 + 1 && pushes[p0].title === trialSuspendTitle(e5) && pushes[p0].text === TRIAL_SUSPEND_TEXT, J(pushes.slice(p0)));
 		}
 
 		// ---- the cards -----------------------------------------------------------------------------------------------------------

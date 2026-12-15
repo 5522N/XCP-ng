@@ -45,7 +45,10 @@
 // with no verdict tonight is NOT in `lessons` (its older verdicts are in history.jsonl); `originKnown` false means its cases may
 // include the incident it came from (ruling T3a: surfaces say "origin unknown").
 // history.jsonl: one line per verdict made tonight (the 0-case `untested` ones included: they are that night's verdict),
-//   { night, id, verdict, cases, sealedCases, hash, model, promptVersion, scorer, epoch }; a night recorded twice adds nothing.
+//   { night, id, verdict, cases, sealedCases, sealedVerdict, originKnown, hash, model, promptVersion, scorer, epoch }; a night
+//   recorded twice adds nothing. Controller's ruling T5a: `sealedVerdict` is the sealed aggregate's word or "too few" (an
+//   aggregate only, never a sealed case id) and `originKnown` the lesson's T3a flag, so the broker's two-night harm rule can count
+//   a sealed "hurts" and its cards can say "origin unknown" for an older night. Lines written before the ruling lack both.
 //
 // Safety: reads copies and the eval folder only; writes only under the eval folder and the driver's --specs folder (folders 700,
 // files 600); never prints a case id, a lesson's text or a marker's content; every printed message is one line.
@@ -98,7 +101,7 @@ function dir700(d: string): void {
 }
 
 export type Combo = { model: string; promptVersion: string; scorer: string; epoch: string };
-export type HistoryLine = { night: string; id: string; verdict: Verdict; cases: number; sealedCases: number; hash: string } & Combo;
+export type HistoryLine = { night: string; id: string; verdict: Verdict; cases: number; sealedCases: number; hash: string; sealedVerdict?: Verdict | "too few"; originKnown?: boolean } & Combo;
 
 /** history.jsonl's lines (a missing file is none; a line that does not have the shape is skipped). */
 export function readHistory(evalDir: string): HistoryLine[] {
@@ -338,7 +341,8 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	// History: one line per verdict made tonight, never twice for the same night and lesson.
 	const seen = new Set(readHistory(o.evalDir).map((h) => `${h.night}\t${h.id}`));
 	const add = Object.entries(lessons).filter(([id]) => !seen.has(`${o.night}\t${id}`))
-		.map(([id, l]) => JSON.stringify({ night: o.night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases, hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
+		.map(([id, l]) => JSON.stringify({ night: o.night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases,
+			sealedVerdict: "tooFew" in l.sealed ? "too few" : l.sealed.verdict, originKnown: l.originKnown, hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
 	const hf = path.join(trialsDir(o.evalDir), HISTORY_FILE);
 	if (add.length) { fs.appendFileSync(hf, add.join(""), { mode: 0o600 }); fs.chmodSync(hf, 0o600); }
 

@@ -3841,11 +3841,11 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			const L = (hash: string, verdict: string, floors: string[] = []) => ({ verdict, hash, kind: "entry", night: N, originKnown: false, open: { n: 3, mean: 0.2, lo: 0.1, hi: 0.3 }, sealed: { tooFew: true, n: 0 }, floors, cases: 3, sealedCases: 0 });
 			writeNight({ m1: L(h1, "floor", ["ungrounded"]), m2: L(h2, "helps") });
 			const c0 = chainCount();
-			const noMarker = await trialsTick(dn, new Date(`${N}T09:00:00Z`), logRec);
+			const noMarker = await trialsTick(dn, new Date(2026, 11, 16, 9, 0), logRec);
 			check("trials R1 T5: before the night's done marker the tick does nothing (no suspension, no record, no draft)",
 				!noMarker.acted && memory!.current().length === 2 && chainCount() === c0 && memory!.drafts().length === 0, JSON.stringify(noMarker));
 			writeFileSync(join(dn, "eval", "nightly", `${N}.done`), "");
-			const r = await trialsTick(dn, new Date(`${N}T09:01:00Z`), logRec);
+			const r = await trialsTick(dn, new Date(2026, 11, 16, 9, 1), logRec);
 			const rec = (audit!.view(1, { credentials: [], retiredError: null }) as any).records ?? [];
 			const v = verifyNow();
 			const drafts = memory!.openDrafts().filter((x) => x.target === "m1");
@@ -3868,7 +3868,7 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 				cm.length === 2 && cm.every((x: any) => x.trial?.text === "untested · not trialled yet" && x.trial?.warn === false), JSON.stringify(cm.map((x: any) => x.trial)));
 			const both = await rawHttp(port, "POST", "/ceremony/memory/options", { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" }, { drafts: cm.map((x: any) => ({ id: x.id })) });
 			check("trials R1 T5 (T2d): the real page refuses the retract + reinstate pair of m1 at review (409, before any challenge)", both.status === 409 && /rule each other out/.test(both.text) && !/challenge/.test(both.text), `${both.status} ${both.text.slice(0, 160)}`);
-			const again = await trialsTick(dn, new Date(`${N}T09:02:00Z`), logRec);
+			const again = await trialsTick(dn, new Date(2026, 11, 16, 9, 2), logRec);
 			check("trials R1 T5: the next minute's tick does nothing more (once per night)", !again.acted && chainCount() === c0 + 1 && memory!.drafts().length === 2, JSON.stringify(again));
 			const routes = await Promise.all(["/v1/trials", "/v1/memory/trials", "/v1/memory/suspend", "/v1/admin/memory/trials"].map(async (p) => (await fetch(`http://127.0.0.1:${port}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: "{}" })).status));
 			check("trials R1 T5: no route runs the tick or writes a suspension (POST /v1/trials, /v1/memory/trials, /v1/memory/suspend, /v1/admin/memory/trials: none answers 2xx) and nothing changed",

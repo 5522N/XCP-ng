@@ -208,6 +208,11 @@ const hist = fs.readFileSync(path.join(evalDir, "trials", "history.jsonl"), "utf
 check("record: history.jsonl gains one line per verdict (the cut lesson none), in the brief's fields",
 	hist.map((x) => x.id).sort().join(",") === [d1.id, dR.id, "m2", "m3"].sort().join(",")
 	&& hist.every((x) => x.night === NIGHT && x.model === "mod-a" && x.promptVersion === "pv0000000001" && x.scorer === SCORER_VERSION && x.epoch === EPOCH && typeof x.hash === "string" && typeof x.cases === "number" && typeof x.verdict === "string"), JSON.stringify(hist));
+// Controller's ruling T5a: each history line carries the sealed aggregate's word (or "too few") and originKnown, matching
+// latest.json, and never a sealed case id.
+check("record (T5a): history lines carry sealedVerdict (the aggregate word or 'too few') and originKnown, equal to latest.json's, and no case id",
+	hist.every((x) => { const l = latest.lessons[x.id]; const want = "tooFew" in l.sealed ? "too few" : l.sealed.verdict; return x.sealedVerdict === want && x.originKnown === l.originKnown; })
+	&& hist.some((x) => x.sealedVerdict === "too few") && !/c-\d|s-/.test(JSON.stringify(hist.map((x) => ({ sv: x.sealedVerdict, ok: x.originKnown })))) && !JSON.stringify(hist).includes("c-2"), JSON.stringify(hist.map((x) => [x.id, x.sealedVerdict, x.originKnown])));
 check("record: the queue state puts the cut lesson first for the next night", JSON.stringify(TN.readQueueState(evalDir)) === JSON.stringify(["m1"]));
 TN.recordNight({ evalDir, night: NIGHT, ran: new Map([[d1.id, 0], [dR.id, 0], ["m1", 6]]), now: NOW });
 {

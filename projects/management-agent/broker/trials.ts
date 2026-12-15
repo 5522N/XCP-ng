@@ -81,7 +81,10 @@ export type TrialsLatest = {
 	version: 1; night: string; at: string; model: string; promptVersion: string; scorer: string; epoch: string;
 	lessons: Record<string, TrialLesson>; pending: string[]; historian: { id: string; rule: HistorianRule }[];
 };
-export type TrialsHistoryLine = { night: string; id: string; verdict: TrialVerdict; cases: number; sealedCases: number; hash: string; model: string; promptVersion: string; scorer: string; epoch: string };
+/** Controller's ruling T5a: `sealedVerdict` (the sealed aggregate's word or "too few") and `originKnown`; absent on lines written
+ *  before the ruling ("not recorded": such a night counts by its open verdict only, and a card says "origin not recorded"). */
+export type TrialsHistoryLine = { night: string; id: string; verdict: TrialVerdict; cases: number; sealedCases: number; hash: string; model: string; promptVersion: string; scorer: string; epoch: string;
+	sealedVerdict?: TrialVerdict | "too few"; originKnown?: boolean };
 /** What the broker knows of the trials now: `ok` (a validated latest.json whose night's done marker exists), `none` (no file),
  *  `waiting` (a file whose night has no done marker yet: never shown or acted on), `refused` (bad shape or unknown scorer). */
 export type TrialsView =
@@ -176,7 +179,8 @@ export function parseHistory(text: string): TrialsHistoryLine[] {
 		if (!isObj(h) || !isNight(h.night) || typeof h.id !== "string" || !LESSON_ID_RE.test(h.id) || !isVerdict(h.verdict) || typeof h.hash !== "string" || !HEX64_RE.test(h.hash)) continue;
 		if (!nat(h.cases) || !nat(h.sealedCases)) continue;
 		if (!["model", "promptVersion", "scorer", "epoch"].every((k) => typeof h[k] === "string" && COMBO_RE.test(h[k]))) continue;
-		out.push({ night: h.night, id: h.id, verdict: h.verdict, cases: h.cases, sealedCases: h.sealedCases, hash: h.hash, model: h.model, promptVersion: h.promptVersion, scorer: h.scorer, epoch: h.epoch });
+		out.push({ night: h.night, id: h.id, verdict: h.verdict, cases: h.cases, sealedCases: h.sealedCases, hash: h.hash, model: h.model, promptVersion: h.promptVersion, scorer: h.scorer, epoch: h.epoch,
+			...(isVerdict(h.sealedVerdict) || h.sealedVerdict === "too few" ? { sealedVerdict: h.sealedVerdict } : {}), ...(typeof h.originKnown === "boolean" ? { originKnown: h.originKnown } : {}) });
 	}
 	return out;
 }
@@ -259,7 +263,8 @@ function nightsOf(view: Extract<TrialsView, { state: "ok" }>, id: string, hash: 
 	for (const h of view.history) if (h.id === id && h.hash === hash && sameCombo(h, view.latest)) by.set(h.night, h);
 	// Tonight's verdict is latest.json's (history.jsonl may lag behind if its append failed).
 	const t = view.latest.lessons[id];
-	if (t && t.hash === hash) by.set(t.night, { night: t.night, id, verdict: t.verdict, cases: t.cases, sealedCases: t.sealedCases, hash, ...comboOf(view.latest) });
+	if (t && t.hash === hash) by.set(t.night, { night: t.night, id, verdict: t.verdict, cases: t.cases, sealedCases: t.sealedCases, hash, ...comboOf(view.latest),
+		sealedVerdict: "tooFew" in t.sealed ? "too few" : t.sealed.verdict, originKnown: t.originKnown });
 	return [...by.values()].sort((a, b) => (a.night < b.night ? -1 : a.night > b.night ? 1 : 0));
 }
 const comboOf = (l: TrialsLatest) => ({ model: l.model, promptVersion: l.promptVersion, scorer: l.scorer, epoch: l.epoch });
@@ -294,7 +299,9 @@ export function trialCard(view: TrialsView, lesson: { id: string; hash: string }
 	}
 	const earlier = nights.slice(-3, -1).reverse().map((h) => ({ verdict: h.verdict, night: h.night }));
 	const pre = opts.retract ? "removing it: " : "";
-	const origin = t && t.hash === lesson.hash && !t.originKnown ? " · origin unknown" : "";
+	// Ruling T5a: from tonight's lesson, or from the newest history line (an older line without the field: "not recorded").
+	const known = t && t.hash === lesson.hash && t.night === newest.night ? t.originKnown : newest.originKnown;
+	const origin = known === false ? " · origin unknown" : known === undefined ? " · origin not recorded" : "";
 	const total = newest.cases + newest.sealedCases;
 	const casesWords = `${plural(total, "case")}${newest.sealedCases ? ` (${newest.sealedCases} sealed)` : ""}`;
 	let text: string;
@@ -310,7 +317,7 @@ export function trialCard(view: TrialsView, lesson: { id: string; hash: string }
 		}
 	} else text = `${pre}${newest.verdict} · ${casesWords}`; // an older night's verdict: history carries no figures
 	return { state: newest.verdict === "untested" ? "untested" : "tested", verdict: newest.verdict, night: newest.night, text: `${text} · ${dotted(newest.night)}${origin}`,
-		warn: newest.verdict === "hurts" || newest.verdict === "floor", origin_unknown: origin !== "", earlier };
+		warn: newest.verdict === "hurts" || newest.verdict === "floor", origin_unknown: known === false, earlier };
 }
 /** The console's word per confirmed entry (GET /v1/memory): the verdict and night only, plus the origin-unknown flag (ruling
  *  T3a). No counts, effect, sealed aggregate or floors: those stay on the owner's approval page. Null: nothing to show. */
@@ -338,6 +345,7 @@ export type TrialState = {
 	/** weak-harm drafts refused on their night (the cap, a clash), tried again on later nights while the entry stays as it was */
 	weak: { entry: string; hash: string; night: string }[];
 	/** after a suspension answered 500: no new try before this time (ISO) */ retry_after?: string;
+	/** ruling T5b: suspensions whose push waits for 09:00-21:30 (entry ids) */ held_pushes?: string[];
 };
 const emptyState = (): TrialState => ({ version: 1, seen: null, acted: null, pairs: {}, filed: [], weak: [] });
 
@@ -347,7 +355,8 @@ function readState(file: string): TrialState | null {
 		const j = JSON.parse(readFileSync(file, "utf8"));
 		if (!isObj(j) || j.version !== 1 || !isObj(j.pairs) || !Array.isArray(j.filed) || !Array.isArray(j.weak)) return null;
 		if (!(j.seen === null || isNight(j.seen)) || !(j.acted === null || isNight(j.acted))) return null;
-		return { version: 1, seen: j.seen, acted: j.acted, pairs: j.pairs, filed: j.filed.filter(isObj), weak: j.weak.filter(isObj), ...(typeof j.retry_after === "string" ? { retry_after: j.retry_after } : {}) } as TrialState;
+		return { version: 1, seen: j.seen, acted: j.acted, pairs: j.pairs, filed: j.filed.filter(isObj), weak: j.weak.filter(isObj), ...(typeof j.retry_after === "string" ? { retry_after: j.retry_after } : {}),
+			...(Array.isArray(j.held_pushes) ? { held_pushes: j.held_pushes.filter((x: unknown) => typeof x === "string") } : {}) } as TrialState;
 	} catch { return null; }
 }
 /** Atomic write, mode 600 (folder 700): a temporary file in the same folder, then rename. */
@@ -424,6 +433,14 @@ function sweepFiled(state: TrialState, drafts: MemoryDraft[], now: Date): boolea
 const inCooldown = (state: TrialState, entry: string, rule: "weak-harm" | "historian", now: Date) =>
 	state.filed.some((f) => f.entry === entry && f.rule === rule && f.closed === "dismissed" && now.getTime() - Date.parse(f.closed_at ?? f.at) < (rule === "historian" ? HISTORIAN_COOLDOWN_MS : WEAK_HARM_COOLDOWN_MS));
 
+/** Controller's ruling T5a: a night counts as "hurts" for the harm rule when its open verdict is hurts, OR when the open side
+ *  gives no verdict of its own ("no clear effect": too few open cases or an interval across 0) and the sealed aggregate is
+ *  hurts (the spec: the sealed aggregate also counts for the sustained-harm rule). A line without the sealed word (written
+ *  before the ruling) counts by its open verdict only. */
+export const harmNight = (h: { verdict: string; sealedVerdict?: string }) => h.verdict === "hurts" || (h.verdict === "no clear effect" && h.sealedVerdict === "hurts");
+/** Controller's ruling T5b: the suspension push waits for the same window as the drafts-waiting push (09:00-21:30 local). */
+export const pushWindow = (now: Date) => { const m = now.getHours() * 60 + now.getMinutes(); return m >= 9 * 60 && m < 21 * 60 + 30; };
+
 /** The fixed retract and reinstate reasons (ids, rule names and nights only: never lesson text). */
 export const suspendReason = (rule: "trial-floor" | "trial-harm", nights: string[], floors: string[]) => rule === "trial-floor"
 	? `Trial rule floor: with this lesson at least 2 of 5 runs on a case broke a hard floor (${floors.join(", ") || "floor"}) and none without it, on ${nights.join(", ")}.`
@@ -449,6 +466,13 @@ export async function runTrialsTick(d: TrialsDeps): Promise<TrialsTickResult> {
 		const state = readState(d.stateFile);
 		if (!state) { await noteOnce(d, "state|unreadable", "Lesson trials held** (broker): memory/trial-state.json cannot be read; the broker acts on no trial result until it is repaired or removed."); return out; }
 		let dirty = false;
+		// Ruling T5b: held suspension pushes go out at the first tick inside the window, once each (state written first).
+		if ((state.held_pushes ?? []).length && pushWindow(d.now)) {
+			const ids = state.held_pushes!.filter((x) => /^m[1-9]\d{0,8}$/.test(x));
+			state.held_pushes = [];
+			try { writeState(d.stateFile, state); for (const id of ids) d.push(trialSuspendTitle(id), TRIAL_SUSPEND_TEXT); }
+			catch { state.held_pushes = ids; } // not written: kept (never sent twice)
+		}
 		// Dismissals are noticed on every tick (cheap: the store reads the drafts every minute anyway), while any filed draft is open.
 		if (state.filed.some((f) => !f.closed)) { try { dirty = sweepFiled(state, d.store.drafts(), d.now) || dirty; } catch { /* the drafts file is broken: next tick */ } }
 		const marker = newestMarker(d.evalDir);
@@ -572,7 +596,7 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 		else {
 			const ns = nightsOf(view, id, hash);
 			const last2 = ns.slice(-2);
-			const strong = last2.length === 2 && last2.every((h) => h.verdict === "hurts" && h.cases + h.sealedCases >= HARM_MIN_CASES)
+			const strong = last2.length === 2 && last2.every((h) => harmNight(h) && h.cases + h.sealedCases >= HARM_MIN_CASES)
 				&& last2[0].night !== last2[1].night && last2[1].night === L.night;
 			const lastReinstate = all.filter((x) => x.kind === "reinstate" && x.target === id).map((x) => Date.parse(x.at)).filter(Number.isFinite).sort((a, b) => a - b).pop();
 			const exempt = lastReinstate !== undefined && now - lastReinstate < REINSTATE_HARM_EXEMPT_MS;
@@ -591,7 +615,10 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 		}
 		out.suspended.push(id);
 		current.delete(id);
-		d.push(trialSuspendTitle(id), TRIAL_SUSPEND_TEXT);
+		// Ruling T5b: the suspension is written at once; its push goes now inside 09:00-21:30, else it is held (sent once, at the
+		// first tick inside the window; kept in the state file so a restart does not lose or repeat it).
+		if (pushWindow(d.now)) d.push(trialSuspendTitle(id), TRIAL_SUSPEND_TEXT);
+		else state.held_pushes = [...(state.held_pushes ?? []).filter((x) => x !== id), id];
 		await Promise.resolve(d.log(`Lesson suspended** (broker, trial rule ${rule}): ${id} is withheld from triage (${rule === "trial-floor" ? `a floor breach with the lesson on ${nights[0]}` : `hurts on ${nights.join(" and ")}`}); a retract and a reinstate draft follow for the owner. Nothing is deleted: one Touch ID reinstates it.`)).catch(() => false);
 	}
 
