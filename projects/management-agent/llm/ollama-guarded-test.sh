@@ -68,6 +68,40 @@ p=$(freeport); out=$(run $p); rc=$?
 [[ $rc == 1 && $out == *"REFUSING TO START"*"judge model: j:t: manifest CHANGED"* && -e $scratch/state/agent-llm-failclosed ]] && ok "a shadow judge changed since it was pinned is refused, though the agent's model is intact" || bad "judge changed: rc $rc, $out"
 \rm -f $scratch/state/agent-llm-judge.json $scratch/state/agent-llm-failclosed
 
+# 5c. The lab model (RSI R1 Task 11, E1: the model that writes candidate lessons) pinned in agent-llm-lab.json: held to the
+# judge's rule. Intact = verified (with and without a judge pin); changed or an unusable pin = refused, marker kept.
+lb=$scratch/models/blobs/z; print -n lab-weights > $lb
+lh=$(/usr/bin/shasum -a 256 $lb | /usr/bin/awk '{ print $1 }'); \mv -f $lb $scratch/models/blobs/sha256-$lh
+mkdir -p $scratch/models/manifests/registry.ollama.ai/library/l
+print -r -- "{\"config\":{\"digest\":\"sha256:$lh\"},\"layers\":[{\"digest\":\"sha256:$lh\"}]}" > $scratch/models/manifests/registry.ollama.ai/library/l/t
+/usr/bin/python3 -I $here/model-digest.py record $scratch/models l:t $scratch/state/agent-llm-lab.json >/dev/null
+print -r -- "test stop" > $scratch/state/agent-llm-failclosed
+p=$(freeport); out=$(run $p); rc=$?
+[[ $out == *"model verified"*"lab: l:t"* && ! -e $scratch/state/agent-llm-failclosed ]] && ok "with a pinned lab model (no judge), both models are verified before serving" || bad "lab intact: rc $rc, $out"
+print -r -- "{\"config\":{\"digest\":\"sha256:$jh\"},\"layers\":[{\"digest\":\"sha256:$jh\"}]}" > $scratch/models/manifests/registry.ollama.ai/library/j/t
+/usr/bin/python3 -I $here/model-digest.py record $scratch/models j:t $scratch/state/agent-llm-judge.json >/dev/null
+print -r -- "test stop" > $scratch/state/agent-llm-failclosed
+p=$(freeport); out=$(run $p); rc=$?
+[[ $out == *"model verified"*"judge: j:t"*"lab: l:t"* && ! -e $scratch/state/agent-llm-failclosed ]] && ok "with a pinned judge and lab model, all three models are verified before serving" || bad "judge+lab intact: rc $rc, $out"
+print -r -- "{\"config\":{\"digest\":\"sha256:$lh\"},\"layers\":[]}" > $scratch/models/manifests/registry.ollama.ai/library/l/t
+print -r -- "test stop" > $scratch/state/agent-llm-failclosed
+p=$(freeport); out=$(run $p); rc=$?
+[[ $rc == 1 && $out == *"REFUSING TO START"*"lab model: l:t: manifest CHANGED"* && -e $scratch/state/agent-llm-failclosed ]] && ok "a lab model changed since it was pinned is refused, though the agent's model and the judge are intact" || bad "lab changed: rc $rc, $out"
+print -r -- "{\"config\":{\"digest\":\"sha256:$lh\"},\"layers\":[{\"digest\":\"sha256:$lh\"}]}" > $scratch/models/manifests/registry.ollama.ai/library/l/t
+print -r -- "not json" > $scratch/state/agent-llm-lab.json
+print -r -- "test stop" > $scratch/state/agent-llm-failclosed
+p=$(freeport); out=$(run $p); rc=$?
+[[ $rc == 1 && $out == *"REFUSING TO START"*"lab model: no usable pinned digest"* && -e $scratch/state/agent-llm-failclosed ]] && ok "an unusable lab pin that exists is refused (never skipped)" || bad "lab pin unusable: rc $rc, $out"
+\rm -f $scratch/state/agent-llm-lab.json $scratch/state/agent-llm-judge.json $scratch/state/agent-llm-failclosed
+
+# 5d. Without a lab pin the refusal reads exactly as before (no lab wording anywhere).
+print -r -- "{\"config\":{\"digest\":\"sha256:$h\"},\"layers\":[]}" > $scratch/models/manifests/registry.ollama.ai/library/m/t
+print -r -- "test stop" > $scratch/state/agent-llm-failclosed
+p=$(freeport); out=$(run $p); rc=$?
+[[ $rc == 1 && $out == *"REFUSING TO START: model check failed after a fail-closed stop: m:t: manifest CHANGED"* && $out != *"lab model"* && $out != *"lab:"* && $out != *agent-llm-lab* ]] && ok "without a lab pin the refusal is unchanged (no lab wording)" || bad "no lab pin refusal: rc $rc, $out"
+print -r -- "{\"config\":{\"digest\":\"sha256:$h\"},\"layers\":[{\"digest\":\"sha256:$h\"}]}" > $scratch/models/manifests/registry.ollama.ai/library/m/t
+\rm -f $scratch/state/agent-llm-failclosed
+
 # 6. The watchdog itself: against an accepting port it writes the marker and stops the watched pid at once.
 probe=$(/usr/bin/awk "/^PROBE='\$/{f=1;next} f&&/^'\$/{exit} f" $G)
 p=$(freeport)

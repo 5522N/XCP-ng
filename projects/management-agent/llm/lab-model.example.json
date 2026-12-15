@@ -1,0 +1,6 @@
+{
+  "_about": "EXAMPLE of the lab model's pin (RSI R1 Task 11, E1). The real file is ~/.local/share/vmh000-xcpng/agent-llm-lab.json (local only, never in git), the same shape as agent-llm-judge.json. It is written ONLY by the owner at deploy with: python3 -I projects/management-agent/llm/model-digest.py record ~/.ollama-agent/models <model> ~/.local/share/vmh000-xcpng/agent-llm-lab.json, for the model agent/eval/lab-select.ts chose by score (owner decision d4: by score, never by name). When both candidates scored below the live model, the pin names the live model itself. ollama-guarded.sh verifies it after a fail-closed stop like the judge pin (absent = no lab model; a mismatch refuses to start); the nightly reads its 'model' for the lab child (absent or unreadable = lab work off, one line). Nothing downloads a model: the candidates must already be in the agent's store. This '_about' key is not part of the real pin.",
+  "model": "example-lab-model:32b",
+  "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "recorded_at": "2026-12-15T12:00:00"
+}
