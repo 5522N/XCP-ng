@@ -224,6 +224,7 @@ const emptySeed = path.join(tmp, "seed-empty");
 fs.mkdirSync(path.join(emptySeed, "labels"), { recursive: true });
 
 const runTs = new URL("../eval/run.ts", import.meta.url).pathname;
+const NOON = (() => { const d = new Date(); d.setHours(12, 0, 0, 0); return d.getTime(); })();
 /** `o.night` and `o.entries` replace the defaults (the command line takes the first of a repeated option). */
 function runLoo(o: { night?: string; entries?: string; onSpawn?: (c: ReturnType<typeof spawn>) => void } = {}, env: Record<string, string> = {}) {
 	return new Promise<{ code: number | null; out: string; err: string }>((ok) => {
@@ -231,6 +232,8 @@ function runLoo(o: { night?: string; entries?: string; onSpawn?: (c: ReturnType<
 			"--entries", o.entries ?? path.join(copies, "entries.jsonl"), "--drafts", path.join(copies, "drafts.jsonl"), "--seed-dir", emptySeed], {
 			env: { PATH: process.env.PATH ?? "", HOME: path.join(tmp, "home"), ...SITE_ENV, EVAL_LLM_URL: `http://127.0.0.1:${mPort}/v1`, AGENT_URL: `http://127.0.0.1:${aPort}`,
 				AGENT_LLM_TOKEN: "dummy-llm-token", AGENT_API_TOKEN: "dummy-api-token", EVAL_BUSY_STEP_MS: "50", EVAL_DRYRUN: "1",
+				// The deadline counts from today's noon (loo.ts and run.ts both honour it in a dry run): no flake at 07:15-07:20.
+				EVAL_UNTIL_NOW: String(NOON),
 				// The runner as run.sh would start it, minus run.sh's Keychain and site loading: no LOG.md, no metrics store.
 				EVAL_LOO_RUN_CMD: `${process.execPath} ${runTs} --log ${path.join(tmp, "no-LOG.md")} --metrics ${path.join(tmp, "no-metrics.db")}`, ...env },
 			stdio: ["ignore", "pipe", "pipe"],
@@ -314,10 +317,28 @@ const resultFile = path.join(evalDir, "loo", `${NIGHT}.json`);
 		r.code === 143 && res.status === "stopped" && res.lessons?.m1?.exit !== 0 && res.lessons?.m2 === undefined && modelReqs.length - n0 === 1, JSON.stringify({ code: r.code, res, n: modelReqs.length - n0, err: r.err.slice(-300) }));
 }
 {
+	// The cut, the likeliest end of a real night. (a) loo.ts's own margin: with its clock 48 h back the 07:20 deadline has passed,
+	// so no runner starts. (b) The runner's own cut (exit 6): its deadline placed in the past (EVAL_UNTIL_AT, run.ts --trial only).
+	const n0 = modelReqs.length;
+	const trialsBefore = snapshot();
+	const a = await runLoo({ night: "2027-01-23" }, { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
+	const ra = JSON.parse(fs.readFileSync(path.join(evalDir, "loo", "2027-01-23.json"), "utf8"));
+	check("cut (loo.ts margin): exit 6, status cut, no runner started, no pair, the trials' files untouched",
+		a.code === 6 && ra.status === "cut" && modelReqs.length === n0 && ra.pairs.length === 0 && ra.interacting.length === 0 && JSON.stringify(snapshot()) === JSON.stringify(trialsBefore)
+		&& /^loo: done: cut \(cut at 07:20; after 0 of 2 lessons\)/.test(a.err.trim().split("\n").at(-1) ?? ""), JSON.stringify({ code: a.code, ra, err: a.err.slice(-300) }));
+	const b = await runLoo({ night: "2027-01-30" }, { EVAL_UNTIL_AT: String(Date.now() - 1000) });
+	const rb = JSON.parse(fs.readFileSync(path.join(evalDir, "loo", "2027-01-30.json"), "utf8"));
+	check("cut (the runner's exit 6): exit 6, status cut, the next lesson not started, no pair from the unfinished lesson, the trials' files untouched",
+		b.code === 6 && rb.status === "cut" && rb.lessons.m1?.exit === 6 && rb.lessons.m1.inCompany === null && rb.lessons.m2 === undefined && rb.pairs.length === 0 && modelReqs.length === n0
+		&& JSON.stringify(snapshot()) === JSON.stringify(trialsBefore), JSON.stringify({ code: b.code, rb, err: b.err.slice(-300) }));
+}
+{
 	// The runner override is honoured only in a dry run: without EVAL_DRYRUN=1 the live run.sh is the runner (here it would load
 	// the Keychain, so the check stops before any run: the selection is empty with one entry).
 	const src = fs.readFileSync(new URL("../eval/loo.ts", import.meta.url), "utf8");
 	check("source: EVAL_LOO_RUN_CMD is read only together with EVAL_DRYRUN=1", /EVAL_DRYRUN === "1"[^\n]*EVAL_LOO_RUN_CMD|EVAL_LOO_RUN_CMD[^\n]*EVAL_DRYRUN === "1"/.test(src));
+	check("source: the signal handlers are installed only when loo.ts runs as a program (an importer keeps TERM's default)",
+		/if \(import\.meta\.main\) \{\s*for \(const sig of \["SIGTERM", "SIGHUP", "SIGINT"\]/.test(src) && process.listenerCount("SIGTERM") === 0);
 	check("source: loo.ts imports neither nightly.ts nor anything that files drafts (no broker route, no addDraft, no append)",
 		!/from "\.\/nightly\.ts"|import\("\.\/nightly\.ts"\)/.test(src) && !/\/v1\/|addDraft|\.append\(|suspend/.test(src.replace(/\/\/.*$/gm, "")));
 }

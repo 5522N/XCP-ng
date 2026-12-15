@@ -277,12 +277,10 @@ function runnerCmd(): string[] {
 	return ["zsh", path.join(import.meta.dirname, "run.sh")];
 }
 
+// The runner in hand and the signal that asked us to stop. The handlers are installed only when this file runs as a program (the
+// command line below): an importer (a test) keeps the default behaviour of TERM, HUP and INT.
 let child: ChildProcess | null = null;
 let stopping: string | null = null;
-for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
-	// A signal is passed on to the runner in hand (it stops between runs and writes no marker), then the result says stopped.
-	process.on(sig, () => { stopping = sig; try { child?.kill("SIGTERM"); } catch { /* gone */ } });
-}
 
 /** Run one runner to its end; its stderr goes to `errFile` (mode 600), never to ours (it names cases). Resolves to the exit code. */
 function runOne(cmd: string[], args: string[], errFile: string): Promise<number> {
@@ -324,7 +322,12 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 	if (!readExperiments(o.evalDir, say).e5) return { code: 0, result: { ...base, at: at(), status: "off", why: "e5 off" } };
 	const E = await loadEngine();
 	const now = new Date();
-	const deadline = untilDeadline(now, o.until);
+	// EVAL_UNTIL_NOW (tests only, honoured only with EVAL_DRYRUN=1, as run.ts takes it): the instant --until counts from, so a test
+	// can place the deadline in the past (a cut) or far ahead (no flake when the suite runs at 07:15-07:20).
+	const untilNow = process.env.EVAL_DRYRUN === "1" && Number(process.env.EVAL_UNTIL_NOW) > 0 ? new Date(Number(process.env.EVAL_UNTIL_NOW)) : now;
+	const deadline = untilDeadline(untilNow, o.until);
+	/** The clock the margin is checked against: the real one, moved by the test's offset when EVAL_UNTIL_NOW is honoured. */
+	const clock = () => untilNow.getTime() + (Date.now() - now.getTime());
 	const combo: Combo = { model: o.model, promptVersion: o.pv ?? E.promptVersion(), scorer: E.SCORER_VERSION, epoch: activeEpoch(o.evalDir, now) };
 	const entries = loadMemoryCopy(o.entries);
 	const lessons = E.lessonsFrom(readDraftsCopy(o.drafts, o.entries, now), entries);
@@ -358,7 +361,7 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 		const ids = sel.cases.filter((c) => c.lessons.includes(l.id)).map((c) => c.id);
 		lessonOut[l.id] = { cases: ids.length, exit: null, inCompany: null, solo: soloEffect(o.evalDir, l.id, l.hash, combo) };
 		if (stopping) { status = "stopped"; why = `stopped by ${stopping}`; break; }
-		if (Date.now() >= deadline.getTime() - LOO_START_MARGIN_MS) { status = "cut"; why = `cut at ${o.until}`; break; }
+		if (clock() >= deadline.getTime() - LOO_START_MARGIN_MS) { status = "cut"; why = `cut at ${o.until}`; break; }
 		const spec = path.join(specs, `${l.id}.json`);
 		writeAtomic600(spec, JSON.stringify({ version: 1, night: o.night, entries: path.resolve(o.entries), lesson: l, cases: ids }) + "\n");
 		const args = ["--trial", spec, "--cases", path.join(o.evalDir, "cases", "open"), ...(fs.existsSync(labelsFile) ? ["--labels", labelsFile] : []),
@@ -387,6 +390,10 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 }
 
 if (import.meta.main) {
+	for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
+		// A signal is passed on to the runner in hand (it stops between runs and writes no marker), then the result says stopped.
+		process.on(sig, () => { stopping = sig; try { child?.kill("SIGTERM"); } catch { /* gone */ } });
+	}
 	const argv = process.argv.slice(2);
 	const get = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
 	const evalDir = get("--eval-dir") ?? path.join(os.homedir(), ".local", "share", "vmh000-xcpng", "eval");
