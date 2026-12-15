@@ -29,8 +29,15 @@
                                              runner does NOT enforce it (a 113k-token prompt was accepted), so
                                              the agent bounds its own context; memory figures in LOG.md
     OLLAMA_KEEP_ALIVE       -1               never unload the agent's model (no cold start on a 3 a.m. duty)
-    OLLAMA_MAX_LOADED_MODELS 2               the agent's model AND the log sweep's shadow judge (clef-flash, 2026-12-08),
-                                             so asking the judge never unloads the agent's model (about 30 GB together)
+    OLLAMA_MAX_LOADED_MODELS 3               the agent's model AND the log sweep's shadow judge (clef-flash, 2026-12-08),
+                                             so asking the judge never unloads the agent's model (about 30 GB together);
+                                             raised from 2 to 3 for RSI R1 E3 (the lab lane): the eval's LAB model can be
+                                             loaded beside both, so its work runs concurrently with the nightly baseline on
+                                             the same isolated Ollama (same proxy, pf anchor and token). Whether different
+                                             models are served concurrently with NUM_PARALLEL 1 is measured, not assumed:
+                                             the nightly steps the lab lane back to serial when the live p90 rises more than
+                                             25 % or memory passes 75 % of RAM. Deployed BY THE OWNER (bootout + bootstrap);
+                                             back: set it to 2 again
     OLLAMA_NUM_PARALLEL     1                one request slot, so the whole context goes to that request
   Fail closed (team lead, 2026-12-02): the program is llm/ollama-guarded.sh, which starts Ollama only after proving the pf
   rule refuses this account's own connection to port 11436, re-proves it every 5 s and stops Ollama if it ever does not.
@@ -52,7 +59,7 @@
     <key>OLLAMA_MODELS</key><string>/Users/zombie.pilot/.ollama-agent/models</string>
     <key>OLLAMA_CONTEXT_LENGTH</key><string>131072</string>
     <key>OLLAMA_KEEP_ALIVE</key><string>-1</string>
-    <key>OLLAMA_MAX_LOADED_MODELS</key><string>2</string>
+    <key>OLLAMA_MAX_LOADED_MODELS</key><string>3</string>
     <key>OLLAMA_NUM_PARALLEL</key><string>1</string>
   </dict>
   <!-- Start at login and restart if it exits. -->

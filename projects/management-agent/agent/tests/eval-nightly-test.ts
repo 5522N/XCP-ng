@@ -5,7 +5,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, newestSummary, runNote, speedOf, trialsFromFile, unansweredByClass, type LineInput } from "../eval/nightly.ts";
+import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, newestSummary, runNote, speedOf, trialsFromFile, unansweredByClass, type LineInput,
+	labLaneCheck, labStart, labEnd, p90Baseline, memPctFromPressure, memArg, LAB_P90_RISE, LAB_MEM_LIMIT } from "../eval/nightly.ts";
+import { readE3, nightsBetween, stepBackE3, markE3DecisionDue, readExperiments, switchOffE2, E3_WEEK_NIGHTS } from "../eval/experiments.ts";
 import type { ClefClient } from "../eval/clef-types.ts";
 
 let fails = 0;
@@ -162,6 +164,142 @@ check("speed from the status body", JSON.stringify(speedOf({ speed: { owner: { p
 		await t.c.unload();
 		check("a refused warm-up: no questions, unload still sent", v.get("x") === null && t.calls.length === 2 && t.calls[1].body.keep_alive === 0 && t.logs.some((l) => /HTTP 403/.test(l)));
 	}
+}
+
+
+// ---- RSI R1 Task 10 (E3): the lab lane, measured -------------------------------------------------------------------------
+{
+	check("E3 constants: 25 % p90 rise, 75 % memory, 7 nights", LAB_P90_RISE === 0.25 && LAB_MEM_LIMIT === 75 && E3_WEEK_NIGHTS === 7);
+	// labLaneCheck: the pure rule.
+	const bl = { owner: 10, triage: 40 };
+	const a = labLaneCheck({ owner: 12.6, triage: 40 }, bl, 60);
+	check("labLaneCheck: p90 +26 % -> serial, tripped by p90, the owner class named", a.mode === "serial" && a.trip === "p90" && a.p90?.cls === "owner" && a.reason === "p90 +26 % over the pre-deploy median", JSON.stringify(a));
+	const b = labLaneCheck({ owner: 12.5, triage: 40 }, bl, 60);
+	check("labLaneCheck: exactly +25 % is not 'more than 25 %' -> concurrent", b.mode === "concurrent" && b.trip === null, JSON.stringify(b));
+	const c = labLaneCheck({ owner: 10, triage: 40 }, bl, 76);
+	check("labLaneCheck: memory 76 % -> serial, tripped by memory", c.mode === "serial" && c.trip === "memory" && /memory 76 % of RAM, over 75 %/.test(c.reason), JSON.stringify(c));
+	check("labLaneCheck: memory exactly 75 % does not pass 75 %", labLaneCheck({ owner: 10, triage: 40 }, bl, 75).mode === "concurrent");
+	const d = labLaneCheck(null, bl, 60);
+	check("labLaneCheck: p90 unavailable (agent down) -> serial, nothing tripped, 'unknown' named (Review Focus 5)", d.mode === "serial" && d.trip === null && /^p90 unknown \(agent status unreadable\)$/.test(d.reason), JSON.stringify(d));
+	const e = labLaneCheck({ owner: null, triage: 52 }, bl, 60);
+	check("labLaneCheck: owner 'no calls' tonight: the triage class alone is compared (+30 % trips)", e.trip === "p90" && e.p90?.cls === "triage", JSON.stringify(e));
+	const f = labLaneCheck({ owner: null, triage: null }, bl, 60);
+	check("labLaneCheck: no class with figures -> unknown, serial", f.mode === "serial" && f.trip === null && /p90 unknown/.test(f.reason));
+	const g = labLaneCheck({ owner: 10, triage: 40 }, bl, null);
+	check("labLaneCheck: memory unknown -> serial, nothing tripped", g.mode === "serial" && g.trip === null && g.reason === "memory unknown");
+	check("labLaneCheck: no baseline -> unknown", /no pre-deploy baseline/.test(labLaneCheck({ owner: 10, triage: 40 }, null, 60).reason));
+
+	// p90Baseline: the median of the last 7 nightly lines before the start night, anchored on "live p90 owner".
+	const nl = (day: string, o: string, t: string, extra = "") => `## ${day}\n\n**07:30 Eval nightly** (eval job): epoch x, block 1 complete; ${extra}live p90 owner ${o}, triage ${t}.\n`;
+	const log = [
+		nl("2026-12-10", "100 s", "100 s"), // older than the last 7: ignored
+		nl("2026-12-12", "8 s", "30 s"), nl("2026-12-13", "9 s", "no calls"), nl("2026-12-14", "10 s", "40 s"),
+		"## 2026-12-15\n\n**07:31 Eval nightly** (eval job): epoch x; live p90 unavailable.\n**09:00 Other** (x): live p90 owner 500 s, triage 500 s.\n",
+		nl("2026-12-16", "11 s", "50 s"), nl("2026-12-17", "12 s", "no calls"), nl("2026-12-18", "no calls", "no calls"), nl("2026-12-19", "13 s", "60 s"), nl("2026-12-20", "14 s", "70 s"),
+		// on or after the start night: never part of the baseline, even with the lab clause's own "p90 owner X s vs Y s"
+		nl("2026-12-21", "99 s", "99 s", "lab lane: concurrent (E3 night 1 of 7), p90 owner 99 s vs 10 s, memory 50 %; "),
+	].join("\n");
+	const pb = p90Baseline(log, "2026-12-21");
+	// last 7 nights with a figure: 12-13 .. 12-20 minus the unavailable one and the all-"no calls" one = 13,14,16,17,19,20 (+12-12 makes 7)
+	check("p90Baseline: owner median of the last 7 nights before the start (no-calls, unavailable and other entries skipped)", pb?.owner === 11 && pb?.nights === 7, JSON.stringify(pb));
+	check("p90Baseline: triage median over its own figures (30, 40, 50, 60, 70)", pb?.triage === 50, JSON.stringify(pb));
+	check("p90Baseline: lines on or after the start night are never read", p90Baseline(log, "2026-12-13")?.owner === null || p90Baseline(log, "2026-12-13") === null);
+	check("p90Baseline: fewer than 3 nights -> no baseline", p90Baseline(nl("2026-12-12", "8 s", "30 s") + nl("2026-12-13", "9 s", "31 s"), "2026-12-21") === null);
+	check("p90Baseline: the lab clause's 'p90 owner X s vs Y s' alone is never parsed", p90Baseline("## 2026-12-12\n**07:30 Eval nightly** (eval job): lab lane: concurrent, p90 owner 9 s vs 9 s, memory 1 %; live p90 unavailable.\n".repeat(3), "2026-12-21") === null);
+
+	// memory reader and argument
+	check("memPctFromPressure: 100 - the free percentage", memPctFromPressure("The system has 1 (1 pages).\nSystem-wide memory free percentage: 87%\n") === 13 && memPctFromPressure("garbage") === null);
+	check("memArg: a percentage or unknown", memArg("76") === 76 && memArg("75.5") === 75.5 && memArg("unknown") === null && memArg("101") === null && memArg(undefined) === null && memArg("1e3") === null);
+
+	// experiments.ts: the week, the step back, the decision mark.
+	const ed = path.join(scratch, "e3");
+	fs.mkdirSync(ed, { mode: 0o700 });
+	const exf = path.join(ed, "experiments.json");
+	const write = (v: any) => fs.writeFileSync(exf, JSON.stringify(v));
+	check("nightsBetween counts calendar dates (across the clock change and month end)", nightsBetween("2026-12-21", "2026-12-27") === 6 && nightsBetween("2026-03-28", "2026-03-30") === 2 && nightsBetween("2026-12-21", "2026-12-20") === -1 && nightsBetween("2026-02-30", "2026-03-01") === null);
+	write({ e3_start: "2026-12-21", e2: false, note: "keep me" });
+	check("readE3: nights 1 and 7 are in the week, night 8 after it, the night before 'before'", readE3(ed, "2026-12-21").phase === "week" && readE3(ed, "2026-12-21").index === 0
+		&& readE3(ed, "2026-12-27").index === 6 && readE3(ed, "2026-12-28").phase === "after" && readE3(ed, "2026-12-20").phase === "before");
+	write({ e3_start: "21 Dec" });
+	let noted = 0;
+	check("readE3: a malformed start night is no E3 week (said)", readE3(ed, "2026-12-21", () => noted++).phase === "none" && noted === 1);
+	fs.rmSync(exf);
+	check("readE3: no file -> no E3 week, e3 concurrent by default", readE3(ed, "2026-12-21").phase === "none" && readE3(ed, "2026-12-21").setting === "concurrent");
+
+	// labStart: tonight's mode.
+	const status = (o: number | null, t: number | null) => ({ busy: false, speed: { owner: { p90_s: o }, triage: { p90_s: t } } });
+	const logBase = [nl("2026-12-16", "10 s", "40 s"), nl("2026-12-17", "10 s", "40 s"), nl("2026-12-18", "10 s", "40 s")].join("\n");
+	write({ e3_start: "2026-12-21", e2: false, note: "keep me" });
+	const s1 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: 50 });
+	check("labStart: inside the week with everything known -> concurrent, night 2 of 7, baseline from LOG.md", s1.mode === "concurrent" && s1.why === "E3 night 2 of 7" && s1.baseline?.owner === 10, JSON.stringify(s1));
+	const s2 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: null, mem: 50 });
+	check("labStart: p90 unavailable (agent down) -> serial tonight only, says unknown, writes nothing (Review Focus 5)",
+		s2.mode === "serial" && /p90 unknown \(agent status unreadable\); serial tonight only/.test(s2.why) && JSON.parse(fs.readFileSync(exf, "utf8")).e3 === undefined, JSON.stringify(s2));
+	const s3 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: null });
+	check("labStart: memory unreadable -> serial tonight only", s3.mode === "serial" && /memory unknown; serial tonight only/.test(s3.why), JSON.stringify(s3));
+	const s4 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: 76 });
+	check("labStart: memory 76 % at the start -> serial tonight, no write", s4.mode === "serial" && /memory 76 % of RAM, over 75 % at the start/.test(s4.why) && JSON.parse(fs.readFileSync(exf, "utf8")).e3 === undefined, JSON.stringify(s4));
+	const s5 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(13, 40), mem: 50 });
+	check("labStart: a p90 rise before tonight's lab work is not judged at the start -> concurrent", s5.mode === "concurrent", JSON.stringify(s5));
+	const s6 = labStart({ evalDir: ed, night: "2026-12-22", logText: "", status: status(10, 40), mem: 50 });
+	check("labStart: no pre-deploy baseline in LOG.md -> serial tonight", s6.mode === "serial" && /no pre-deploy baseline/.test(s6.why), JSON.stringify(s6));
+	check("labStart: outside the week -> serial, no clause later", labStart({ evalDir: ed, night: "2026-12-20", logText: logBase, status: status(10, 40), mem: 50 }).mode === "serial");
+	write({ e3_start: "2026-12-21", e1: false });
+	check("labStart: E1 off -> off (no lab work)", labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: 50 }).mode === "off");
+	write({ e3_start: "2026-12-21", e3: "serial" });
+	const s7 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: 50 });
+	check("labStart: the owner's own e3 serial is named as such", s7.mode === "serial" && s7.why === "e3 is serial in experiments.json", JSON.stringify(s7));
+
+	// labEnd: the step back on a concurrent night that tripped, written to experiments.json, said once.
+	write({ e3_start: "2026-12-21", e2: false, note: "keep me" });
+	const st = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: 50 });
+	const clause = labEnd({ evalDir: ed, state: st, status: status(12.6, 40), mem: 60, now: new Date("2026-12-22T06:30:00Z") });
+	const after = JSON.parse(fs.readFileSync(exf, "utf8"));
+	check("labEnd: p90 +26 % on a concurrent night -> the clause says stepped back, with the figures",
+		clause === "lab lane: concurrent, stepped back to serial for the rest of the week (p90 +26 % over the pre-deploy median), p90 owner 12.6 s vs 10 s, memory 60 %; ", clause);
+	check("labEnd: the step back is written into experiments.json (e3 serial, reason, night), every other key kept",
+		after.e3 === "serial" && after.e3_off?.night === "2026-12-22" && /p90 \+26 %/.test(after.e3_off?.reason) && after.e2 === false && after.note === "keep me" && after.e3_start === "2026-12-21"
+		&& (fs.statSync(exf).mode & 0o777) === 0o600 && readExperiments(ed).e3 === "serial", JSON.stringify(after));
+	const st2 = labStart({ evalDir: ed, night: "2026-12-23", logText: logBase, status: status(10, 40), mem: 50 });
+	const c2 = labEnd({ evalDir: ed, state: st2, status: status(10, 40), mem: 50, now: new Date() });
+	check("the rest of the week is serial, the step back named but not said again", st2.mode === "serial" && c2 === "lab lane: serial (stepped back on 2026-12-22: p90 +26 % over the pre-deploy median), p90 owner 10 s vs 10 s, memory 50 %; ", c2);
+	write({ e3_start: "2026-12-21" });
+	const st3 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: 50 });
+	const c3 = labEnd({ evalDir: ed, state: st3, status: status(10, 40), mem: 76, now: new Date() });
+	check("labEnd: peak memory 76 % on a concurrent night -> serial for the rest of the week, written", /stepped back to serial for the rest of the week \(memory 76 % of RAM, over 75 %\)/.test(c3) && readExperiments(ed).e3 === "serial", c3);
+	write({ e3_start: "2026-12-21" });
+	const c4 = labEnd({ evalDir: ed, state: st3, status: null, mem: 50, now: new Date() });
+	check("labEnd: p90 unavailable at the end judges nothing (no write), says unknown", c4 === "lab lane: concurrent (E3 night 2 of 7; p90 unknown (agent status unreadable) at the end, not judged), p90 unknown, memory 50 %; " && readExperiments(ed).e3 === "concurrent", c4);
+	const c5 = labEnd({ evalDir: ed, state: s2, status: null, mem: 50, now: new Date() });
+	check("labEnd: a night serial because p90 was unknown says why, no write", /^lab lane: serial \(p90 unknown \(agent status unreadable\); serial tonight only\), p90 unknown, memory 50 %; $/.test(c5) && readExperiments(ed).e3 === "concurrent", c5);
+	const c6 = labEnd({ evalDir: ed, state: { ...st3, mode: "concurrent" }, status: status(10, 40), mem: 50, now: new Date() });
+	check("labEnd: a concurrent night within the limits", c6 === "lab lane: concurrent (E3 night 2 of 7), p90 owner 10 s vs 10 s, memory 50 %; ", c6);
+	write({ e3_start: "2026-12-21" });
+	const c7 = labEnd({ evalDir: ed, state: { ...st3, mode: "concurrent" }, status: status(20, 40), mem: 90, now: new Date(), started: false });
+	check("labEnd: a concurrent night whose lab child never started is not judged (no write)", c7 === "lab lane: concurrent (E3 night 2 of 7; not started tonight, not judged), p90 owner 20 s vs 10 s, memory 90 %; " && readExperiments(ed).e3 === "concurrent", c7);
+
+	// After 7 nights: "decision due" once, with a cli.ts decision add suggestion; never a decision.
+	write({ e3_start: "2026-12-21", keep: 1 });
+	const s8 = labStart({ evalDir: ed, night: "2026-12-28", logText: logBase, status: status(10, 40), mem: 50 });
+	const c8 = labEnd({ evalDir: ed, state: s8, status: status(10, 40), mem: 50, now: new Date() });
+	check("after 7 nights: the clause says decision due and suggests cli.ts decision add (text only)",
+		s8.mode === "serial" && c8 === 'lab lane: decision due (the E3 week from 2026-12-21 has ended: keep concurrent or serial? Suggested: cli.ts decision add 2026-12-28 "E3 lab lane: keep concurrent or serial"); ', c8);
+	const ex8 = JSON.parse(fs.readFileSync(exf, "utf8"));
+	check("after 7 nights: said once (e3_due_said), no decision made (e3 unchanged)", ex8.e3_due_said === "2026-12-28" && ex8.e3 === undefined && ex8.keep === 1);
+	const s9 = labStart({ evalDir: ed, night: "2026-12-30", logText: logBase, status: status(10, 40), mem: 50 });
+	check("after 7 nights: the next night says nothing", labEnd({ evalDir: ed, state: s9, status: status(10, 40), mem: 50, now: new Date() }) === "");
+	check("no E3 week: no clause", labEnd({ evalDir: ed, state: { ...s9, phase: "none" }, status: null, mem: null, now: new Date() }) === "");
+
+	// The writers never touch a bad file; E2's writer still keeps E3's keys.
+	fs.writeFileSync(exf, "not json");
+	check("stepBackE3 and markE3DecisionDue refuse a bad file", !stepBackE3(ed, "x", "2026-12-22", new Date()) && !markE3DecisionDue(ed, "2026-12-28") && fs.readFileSync(exf, "utf8") === "not json");
+	write({ e3_start: "2026-12-21", e3_off: { reason: "r", night: "2026-12-22", at: "t" }, e3: "serial" });
+	check("switchOffE2 keeps E3's keys", switchOffE2(ed, "agreement 40 %", new Date()) && JSON.parse(fs.readFileSync(exf, "utf8")).e3_start === "2026-12-21" && JSON.parse(fs.readFileSync(exf, "utf8")).e3_off?.night === "2026-12-22");
+
+	// formatLine: the clause sits before the speed figures; absent changes nothing.
+	const lc = "lab lane: concurrent (E3 night 2 of 7), p90 owner 10 s vs 10 s, memory 50 %; ";
+	check("formatLine: the lab-lane clause before 'live p90'; empty or absent: the line is unchanged",
+		formatLine({ ...base, labClause: lc }) === l1.replace("; live p90", `; ${lc}live p90`) && formatLine({ ...base, labClause: "" }) === l1);
 }
 
 // ---- bootstrap ---------------------------------------------------------------------------------------------------------

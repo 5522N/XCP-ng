@@ -35,6 +35,18 @@
 #      interrupted lesson gets no verdict and no lead (it keeps its ordinary place in the next night's queue).
 #      RSI R1 Task 9 (E2): queue lists variant measurements ("<lesson id>-v", experiment e2) after every real one; they run in the
 #      same loop and deadline, and record adds their verdict beside the real one (latest.json `variants`, never used by a rule).
+#   6c. the lab lane (RSI R1 Task 10, E3; spec "E3. The lab lane, measured" and its 2026-12-15 correction): the LAB model's own
+#      work (E1's candidate writing and model selection; built in Tasks 11-12: until then the program only says "lab work not
+#      built"). Before the baseline, nightly.ts lab-start decides tonight's mode from experiments.json (e3, the owner's e3_start
+#      night, e1), the live p90 against its pre-deploy median from LOG.md, and the Mac's memory: "concurrent" only inside the
+#      owner's 7-night E3 week with everything readable (anything unknown = serial tonight only). Concurrent: the lab child starts
+#      right after the baseline child, in the background, while the baseline runs. Serial (every other night): it starts after
+#      the trial step. Either way it never starts before 01:00 or at or after 07:15 (it is given --until 07:20, like a trial),
+#      its pid is tracked, a TERM to the job is passed on to it as to the baseline, and the job joins it before the LOG line,
+#      ending it (TERM) if it is still running at 07:20. Memory is read at the points the job already wakes (lab-start, after
+#      the lab child starts, the baseline's end, before each trial, the join); lab-end judges a concurrent night on the
+#      end-of-night p90 and that peak, writes the automatic step back into experiments.json when it trips, and gives the LOG
+#      line its "lab lane: ..." clause (none outside the week, except "decision due" once after it).
 #   7. ONE LOG.md line through log-append.py (nightly.ts line; a fixed fallback line if that step fails).
 #   8. the done marker <eval dir>/nightly/<date>.done, LAST (it holds run.sh's exit or the reason the run did not run).
 # It holds no ops lock: it changes nothing on the host. It never loads anything while the agent is busy (run.sh's and clef's
@@ -49,8 +61,10 @@
 # no copies are made), EVAL_INTAKE_CMD and EVAL_RUN_CMD (stub commands for the intake and run steps, given the real arguments),
 # EVAL_STATUS_FILE (a GET /api/status body), EVAL_MODEL and EVAL_PV, and (RSI R1 Task 4) EVAL_TRIALS_CMD (a stub given every
 # trial-step call with its real arguments: `queue ...`, `--trial <spec> ...` and `record ...`; without it the trial step does not run
-# in a dry run, which has no SITE_* values) and EVAL_LOO_CMD (a stub for E5's leave-one-out on a Saturday). None of these is read
-# outside a dry run.
+# in a dry run, which has no SITE_* values) and EVAL_LOO_CMD (a stub for E5's leave-one-out on a Saturday), and (RSI R1 Task 10)
+# EVAL_LAB_CMD (a stub lab-lane program, given the real arguments; without it the placeholder runs), EVAL_MEM_CMD (a stub that
+# prints the memory percentage; without it memory is "unknown": a dry run never reads the real Mac's memory) and EVAL_LAB_CUT_S
+# (the lab child's cut time in epoch seconds, instead of 07:20 of the night). None of these is read outside a dry run.
 emulate -L zsh
 # pipe_fail: a failing log-append.py is seen through the print pipe. NOT extended_glob: site.sh, model.sh and secrets.sh are
 # sourced here as run.sh sources them (without it); the name checks below use regular expressions (=~) instead.
@@ -117,6 +131,44 @@ run_child() {
   child=""
 }
 
+# ---- RSI R1 Task 10 (E3): the lab lane's child, memory readings ----
+# The lab child is an EXTERNAL program backgrounded directly (never a shell function: `$!` of a function is its wrapper
+# subshell, so a TERM would miss the real process). Its pid is in $lab until it is joined; on_signal passes a TERM on to it.
+lab=""
+lab_rc=""
+lab_mode=serial
+lab_started=no
+mem_peak=""
+# The Mac's memory use in percent, or "unknown" (nightly.ts mem reads memory_pressure -Q; no sudo). A dry run reads only its stub.
+mem_pct() {
+  local v
+  if (( dry )); then
+    if [[ -n ${EVAL_MEM_CMD:-} ]]; then v=$(${=EVAL_MEM_CMD} 2>/dev/null); else v=unknown; fi
+  else
+    v=$(node $here/nightly.ts mem 2>/dev/null)
+  fi
+  [[ $v =~ '^[0-9]{1,3}(\.[0-9]+)?$' ]] && print -r -- $v || print -r -- unknown
+}
+# One reading, kept when it is the night's highest so far (the peak lab-end judges). Taken where the job already wakes: a separate
+# sampler would be one more process to end on a TERM.
+mem_sample() {
+  local v=$(mem_pct)
+  [[ $v == unknown ]] && return 0
+  if [[ -z $mem_peak ]] || (( v > mem_peak )); then mem_peak=$v; fi
+  return 0
+}
+# Relay the lab child's stderr file to the job log, only its own lines ("lab:" or "lab <word>"): the lab model reads cases, and the
+# job log lives outside the eval folder. Other lines are counted, never shown.
+relay_lab() {
+  local m held=0
+  [[ -r $1 ]] || return 0
+  for m in ${(f)"$(<$1)"}; do
+    if [[ $m =~ '^lab[ :]' ]]; then say "$m"; else held=$((held+1)); fi
+  done
+  (( held == 0 )) || say "lab: $held other message line(s) withheld (they may name cases)"
+  return 0
+}
+
 # ---- 1. the OFF switch (before anything else, the lock included) ----
 if [[ -e $eval_dir/OFF ]]; then
   say "eval/OFF present: nothing done"
@@ -146,7 +198,12 @@ cleanup() {
 trap cleanup EXIT
 # A signal: pass it on to the child in hand, wait for it, then exit (the EXIT trap frees the lock after the child is gone).
 on_signal() {
-  if [[ -n $child ]]; then kill -TERM $child 2>/dev/null; wait $child 2>/dev/null; fi
+  if [[ -n $child ]]; then kill -TERM $child 2>/dev/null; fi
+  # RSI R1 Task 10: the lab child too (concurrent with the baseline, or alone after the trials); both are waited for before the
+  # EXIT trap frees the lock.
+  if [[ -n $lab ]]; then kill -TERM $lab 2>/dev/null; fi
+  [[ -n $child ]] && wait $child 2>/dev/null
+  [[ -n $lab ]] && wait $lab 2>/dev/null
   exit 143
 }
 trap on_signal TERM HUP INT
@@ -283,6 +340,62 @@ else
   say "intake: $(head -c 400 $copies/intake.json | tr -d '\n')"
 fi
 
+# The night is the job's start date: the same date as the done marker, which the broker keys its once-a-night read on.
+night=$(date -r $start_s +%F)
+# 0 when a trial (or the lab child) may still START (01:00 <= t < 07:15 local). run.ts turns --until 07:20 into a deadline when it
+# starts; one computed after 07:20 would be TOMORROW's 07:20 (untilDeadline rolls over), so the last start keeps 5 minutes for
+# run.sh's start-up (its Keychain load) before 07:20.
+trial_window() {
+  local hm=$(date -r $1 +%H%M)
+  (( 10#$hm >= 100 && 10#$hm < 715 ))
+}
+
+# ---- 5a. the lab lane's mode for tonight (RSI R1 Task 10, E3) ----
+# The lab program: E1's lab work (Tasks 11-12 fill it in); until then the placeholder says "lab work not built" and exits 0.
+lab_prog=(node $here/nightly.ts lab-placeholder)
+(( dry )) && [[ -n ${EVAL_LAB_CMD:-} ]] && lab_prog=(${=EVAL_LAB_CMD})
+# The cut: 07:20 of the night (a dry run may give its own).
+if (( dry )) && [[ ${EVAL_LAB_CUT_S:-} == <-> ]]; then lab_cut_s=$EVAL_LAB_CUT_S
+else lab_cut_s=$(date -j -f '%Y-%m-%d %H:%M:%S' "$night 07:20:00" +%s); fi
+status_args=()
+(( dry )) && [[ -n ${EVAL_STATUS_FILE:-} ]] && status_args=(--status-file $EVAL_STATUS_FILE)
+mem_sample
+mem_now=${mem_peak:-unknown}
+lab_mode=$(node $here/nightly.ts lab-start --eval-dir $eval_dir --night $night --log-file $log_file --mem $mem_now --state $copies/lab-lane.json $status_args 2> $copies/lab-start.err)
+lab_start_rc=$?
+for m in ${(f)"$(<$copies/lab-start.err)"}; do say "$m"; done
+if (( lab_start_rc != 0 )) || [[ $lab_mode != (concurrent|serial|off) ]]; then
+  say "lab lane: lab-start failed (exit $lab_start_rc); serial tonight"
+  lab_mode=serial
+fi
+# Start the lab child in the background (stdout and stderr into the scratch folder). Only inside 01:00-07:15.
+lab_start_child() {
+  if ! trial_window $(clock_s); then say "lab lane: not started (outside 01:00-07:15)"; return 0; fi
+  $lab_prog --eval-dir $eval_dir --night $night --model $model --lane $lab_mode --until 07:20 > $copies/lab.out 2> $copies/lab.err &
+  lab=$!
+  lab_started=yes
+  say "lab lane: started ($lab_mode)"
+  mem_sample
+}
+# Join the lab child: wait for it, ending it (TERM) once the clock passes the cut. Polls (5 s live, 1 s in a dry run) so the job's
+# own TERM trap still runs between polls. Sets lab_rc ("cut" when the job ended it).
+lab_join() {
+  [[ -z $lab ]] && return 0
+  local cut=0
+  while kill -0 $lab 2>/dev/null; do
+    mem_sample
+    if (( $(clock_s) >= lab_cut_s )); then cut=1; say "lab lane: still running at the cut (07:20): ended"; kill -TERM $lab 2>/dev/null; break; fi
+    if (( dry )); then sleep 1; else sleep 5; fi
+  done
+  wait $lab 2>/dev/null
+  lab_rc=$?
+  (( cut )) && lab_rc=cut
+  lab=""
+  relay_lab $copies/lab.err
+  say "lab lane: exit $lab_rc"
+  return 0
+}
+
 # ---- 5 and 6. the window, then the baseline ----
 run_rc=""
 window $(clock_s)
@@ -307,7 +420,19 @@ else
   run_args=(--cases $eval_dir/cases/open)
   [[ -f $eval_dir/labels.json ]] && run_args+=(--labels $eval_dir/labels.json)
   run_args+=(--model $model --runs 5 --sealed --until 07:30 --resume)
-  run_child $run_prog $run_args
+  if [[ $lab_mode == concurrent ]]; then
+    # E3: the baseline in the background, then the lab child beside it, then wait for the baseline (run_child's discipline: the
+    # pid in $child, so a TERM reaches it).
+    $run_prog $run_args &
+    child=$!
+    lab_start_child
+    wait $child
+    child_rc=$?
+    child=""
+    mem_sample
+  else
+    run_child $run_prog $run_args
+  fi
   run_rc=$child_rc
 fi
 say "run: $run_rc"
@@ -317,15 +442,7 @@ pv=""
 if (( dry )); then pv=${EVAL_PV:-}; else pv=$(node $here/prompt-version.ts 2>/dev/null); fi
 
 # ---- 6b. the lesson trials (RSI R1 Task 4) ----
-# The night is the job's start date: the same date as the done marker, which the broker keys its once-a-night read on.
-night=$(date -r $start_s +%F)
-# 0 when a trial may still START (01:00 <= t < 07:15 local). run.ts turns --until 07:20 into a deadline when it starts; one
-# computed after 07:20 would be TOMORROW's 07:20 (untilDeadline rolls over), so the last start keeps 5 minutes for run.sh's
-# start-up (its Keychain load) before 07:20.
-trial_window() {
-  local hm=$(date -r $1 +%H%M)
-  (( 10#$hm >= 100 && 10#$hm < 715 ))
-}
+# (night and trial_window are set before the baseline: the lab lane uses them too.)
 trials_state=""   # "" = the step did not run (no clause), "ok" = counts in $copies/trials.json, "failed" = $trials_why
 trials_why=""
 tn_prog=(node $here/trials-night.ts)
@@ -381,6 +498,7 @@ else
         # queue prints them after every real one, so they run only once the real trials are done, inside the same deadline.
         if [[ ! $tid =~ '^[dm][1-9][0-9]{0,8}(-v)?$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
         if ! trial_window $(clock_s); then say "trials: no more trials tonight (under 15 minutes before 07:30); the rest wait"; break; fi
+        mem_sample
         run_child $trial_prog --trial $tspec $trial_args
         print -r -- "$tid $child_rc" >> $ran
         say "trial $tid: exit $child_rc"
@@ -401,11 +519,20 @@ else
   fi
 fi
 
+# ---- 6c. the lab lane: serial nights start it now; every night joins it before the line (RSI R1 Task 10) ----
+if [[ $lab_mode == serial ]]; then lab_start_child; fi
+lab_join
+mem_sample
+lab_end_args=(lab-end --eval-dir $eval_dir --state $copies/lab-lane.json --mem ${mem_peak:-unknown} --started $lab_started --now $(clock_s)000 $status_args)
+node $here/nightly.ts $lab_end_args > $copies/lab-clause.txt 2> $copies/lab-end.err || { say "lab lane: lab-end failed; no lab-lane clause"; : > $copies/lab-clause.txt; }
+for m in ${(f)"$(<$copies/lab-end.err)"}; do say "$m"; done
+
 # ---- 7. the LOG line ----
 line_args=(--eval-dir $eval_dir --results $eval_dir/results --model $model --run-exit $run_rc --started ${start_s}000)
 [[ -n $pv ]] && line_args+=(--pv $pv)
 if (( intake_rc == 0 )); then line_args+=(--intake $copies/intake.json); else line_args+=(--intake-failed $intake_why); fi
 if [[ $trials_state == ok ]]; then line_args+=(--trials $copies/trials.json); elif [[ $trials_state == failed ]]; then line_args+=(--trials-failed $trials_why); fi
+[[ -s $copies/lab-clause.txt ]] && line_args+=(--lab-clause-file $copies/lab-clause.txt)
 if (( dry )); then
   line_args+=(--now ${now_s}000)
   [[ -n ${EVAL_STATUS_FILE:-} ]] && line_args+=(--status-file $EVAL_STATUS_FILE)

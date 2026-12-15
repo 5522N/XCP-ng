@@ -11,9 +11,20 @@
 //   node agent/eval/nightly.ts line      --eval-dir <dir> --model <id> --results <dir> --run-exit <n|skipped-late|skipped-short|skipped-off-window|dryrun>
 //        --started <ms> [--pv <version>] [--intake <file with intake's JSON line> | --intake-failed <why>]
 //        [--trials <file with trials-night.ts record's JSON line> | --trials-failed <why>] [--status-file <json>] [--now <ms>]
+//        [--lab-clause-file <file with lab-end's clause>]
 //        Prints the text of the morning LOG.md line (without its "**HH:MM Eval nightly** (eval job): " head, which the
 //        driver adds with log-append.py). Reads the newest Summary v2 file of this model and epoch, the result lines of its
 //        block (unanswered share per class), the review queue, the spot-checks and the agent's speed figures.
+//   node agent/eval/nightly.ts lab-start --eval-dir <dir> --night <YYYY-MM-DD> --log-file <LOG.md> --mem <percent|unknown> --state <file>
+//        [--status-file <json>]
+//        RSI R1 Task 10 (E3): tonight's lab lane before the baseline starts. Prints ONE word on stdout: concurrent, serial or off
+//        (E1 off: no lab work); writes the night's state (phase, mode, why, the pre-deploy p90 baseline) to --state for lab-end.
+//   node agent/eval/nightly.ts lab-end   --eval-dir <dir> --state <file> --mem <peak percent|unknown> [--started yes|no] [--status-file <json>] [--now <ms>]
+//        After the lab child was joined: judges a concurrent night (labLaneCheck), writes the automatic step back into
+//        experiments.json when it trips, and prints the LOG line's lab-lane clause (empty outside the E3 week, apart from the
+//        "decision due" night). The memory reading for --mem comes from `nightly.ts mem` (or the dry run's stub).
+//   node agent/eval/nightly.ts mem       prints the Mac's memory use in percent (100 - memory_pressure's free percentage), or "unknown".
+//   node agent/eval/nightly.ts lab-placeholder ...   the lab lane's program until E1's lab work is built (RSI R1 Task 12): says so, exit 0.
 //   node agent/eval/nightly.ts bootstrap --eval-dir <dir> --cases <dir>... [--labels <file>]... [--now <ms>]
 //        ONE-OFF, BY HAND, at deploy (Ruling 9; never run by the nightly itself): places the existing hand-extracted cases
 //        under cases/open or cases/sealed by the sealing rule (seed cases are skipped: they stay open, in the repository),
@@ -44,6 +55,9 @@ import { modelFileKey } from "./gate.ts";
 import { delegatedStatus, oneLineText, readQueue, readLabels, readSpotChecks, SPOT_FILE, upsertLabel } from "./review.ts";
 import { loadCases, loadLabels, saveCase } from "./cases.ts";
 import { caseHash } from "./case-facts.ts";
+// RSI R1 Task 10 (E3): the lab lane's week, its automatic step back and the "decision due" said once.
+import { readE3, stepBackE3, markE3DecisionDue, E3_WEEK_NIGHTS } from "./experiments.ts";
+import { execFileSync } from "node:child_process";
 
 /** One stderr line, control characters replaced (every printed message is one line). */
 const say = (m: string) => process.stderr.write(oneLineText(m) + "\n");
@@ -179,6 +193,8 @@ export type LineInput = {
 	clefClause?: string;
 	/** RSI R1 Task 9 (E2): Mondays only, "Variant agreement: ...; " (variant-agreement.ts variantClause), or "" / absent. */
 	variantClause?: string;
+	/** RSI R1 Task 10 (E3): "lab lane: ...; " (labEnd), or "" / absent outside the E3 week. */
+	labClause?: string;
 };
 
 const f2 = (x: number) => x.toFixed(2);
@@ -239,7 +255,7 @@ export function formatLine(i: LineInput): string {
 			// RSI R1 Task 9: said once, on the night E2's own rule switched variants off.
 			+ (t.e2Off ? `variants switched off (${t.e2Off}); ` : "");
 	return oneLineText(`${head}${notes.length ? ` (${notes.join("; ")})` : ""}; ${figures}; unanswered world ${pct(i.unanswered.world)}, tape ${pct(i.unanswered.tape)}; `
-		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.clefClause ?? ""}${i.variantClause ?? ""}${speed}.`);
+		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.clefClause ?? ""}${i.variantClause ?? ""}${i.labClause ?? ""}${speed}.`);
 }
 
 /** RSI R1 Task 4: the trial step's counts from the record step's output file (its LAST line, one JSON object), or
@@ -306,6 +322,171 @@ export function gatherLine(o: { evalDir: string; resultsDir: string; model: stri
 		variantClause: variantClause(o.evalDir, o.now) };
 }
 
+// ---- E3: the lab lane, measured (RSI R1 Task 10) --------------------------------------------------------------------------
+// Spec "E3. The lab lane, measured" with its correction (2026-12-15): the lab lane is the LAB model's own work (E1's candidate
+// writing and model selection); trials stay on the live model after the baseline. During the owner's E3 week the lane runs as a
+// second child CONCURRENTLY with the baseline; every other night it runs serially after the trial step.
+//
+// Two decision points share one pure rule (labLaneCheck):
+//   - lab-start (before the baseline): tonight's mode. Concurrent only inside the week, with e3 "concurrent", E1 on, and the live
+//     p90, the pre-deploy baseline and the memory reading all readable, and memory not over 75 % already. Anything unknown means
+//     serial FOR TONIGHT ONLY (plan Review Focus 5), never a write. A p90 rise seen here is NOT judged: it measures the hours before
+//     tonight's lab work (on the first E3 night, nights with no lab lane at all), so it would step back without a measurement.
+//   - lab-end (after the lab child was joined, before the LOG line): a night that RAN concurrently is judged on the end-of-night p90
+//     and the night's peak memory; a trip writes the step back into experiments.json (stepBackE3) for the rest of the week, said
+//     once in tonight's line. An unknown reading at the end judges nothing.
+// The live p90 is the agent's own 24-hour figure (GET /api/status speed.owner/triage.p90_s, what R0's line already logs), so the
+// end-of-night figure also holds the previous day's calls: a coarse measure, the one the spec names.
+
+/** The step-back thresholds (plan Global Constraints, E3): p90 more than 25 % over the pre-deploy median; memory over 75 % of RAM. */
+export const LAB_P90_RISE = 0.25;
+export const LAB_MEM_LIMIT = 75;
+/** The pre-deploy baseline: the median of the last 7 nightly lines dated before the E3 start, each class apart; fewer than 3 nights
+ *  with a figure for a class leaves that class without a baseline (too few to call a median "normal"). */
+export const LAB_BASELINE_NIGHTS = 7;
+export const LAB_BASELINE_MIN = 3;
+
+export type Speed = { owner: number | null; triage: number | null };
+export type LabCheck = {
+	mode: "concurrent" | "serial";
+	/** fixed words: why */ reason: string;
+	/** what tripped the step-back rule (null: nothing tripped, or the figures were unknown) */ trip: "p90" | "memory" | null;
+	/** the class that decided (the largest rise among the classes with both figures), or null when none can be compared */
+	p90: { cls: "owner" | "triage"; now: number; base: number } | null;
+	mem: number | null;
+};
+
+/**
+ * The lab lane's rule (spec E3 "Automatic step back"): serial when memory is over LAB_MEM_LIMIT % or the live p90 (owner or triage,
+ * whichever rose most) is more than LAB_P90_RISE over its pre-deploy median; serial with `trip` null when the p90 cannot be compared
+ * (agent status unreadable, no baseline, "no calls" in every class) or memory is unknown; otherwise concurrent. Pure.
+ */
+export function labLaneCheck(speedNow: Speed | null, baseline: Speed | null, memPct: number | null): LabCheck {
+	let p90: LabCheck["p90"] = null;
+	for (const cls of ["owner", "triage"] as const) {
+		const now = speedNow?.[cls], base = baseline?.[cls];
+		if (typeof now !== "number" || typeof base !== "number" || !(base > 0)) continue;
+		if (!p90 || now / base > p90.now / p90.base) p90 = { cls, now, base };
+	}
+	const mem = typeof memPct === "number" && Number.isFinite(memPct) ? memPct : null;
+	if (mem !== null && mem > LAB_MEM_LIMIT) return { mode: "serial", reason: `memory ${Math.round(mem)} % of RAM, over ${LAB_MEM_LIMIT} %`, trip: "memory", p90, mem };
+	if (p90 && p90.now > p90.base * (1 + LAB_P90_RISE)) {
+		return { mode: "serial", reason: `p90 +${Math.round((p90.now / p90.base - 1) * 100)} % over the pre-deploy median`, trip: "p90", p90, mem };
+	}
+	if (!p90) {
+		const why = !speedNow ? "agent status unreadable" : !baseline ? "no pre-deploy baseline" : "no class with figures tonight and before";
+		return { mode: "serial", reason: `p90 unknown (${why})`, trip: null, p90, mem };
+	}
+	if (mem === null) return { mode: "serial", reason: "memory unknown", trip: null, p90, mem };
+	return { mode: "concurrent", reason: "within limits", trip: null, p90, mem };
+}
+
+/** "p90 owner X s vs Y s, memory Z %" (the clause's figures). */
+export function labFigures(c: Pick<LabCheck, "p90" | "mem">): string {
+	return `${c.p90 ? `p90 ${c.p90.cls} ${c.p90.now} s vs ${c.p90.base} s` : "p90 unknown"}, memory ${c.mem === null ? "unknown" : `${Math.round(c.mem)} %`}`;
+}
+
+/**
+ * The pre-deploy p90 baseline from LOG.md's text: the nightly lines ("**HH:MM Eval nightly** (eval job): ... live p90 owner X s,
+ * triage Y s") under day headings ("## YYYY-MM-DD") BEFORE `beforeNight`; the last LAB_BASELINE_NIGHTS lines that carry a figure;
+ * per class the median of its figures, null below LAB_BASELINE_MIN. The parser is anchored on "live p90 owner": the lab-lane
+ * clause's own "p90 owner X s vs Y s" never matches it. Returns null when no class has a baseline.
+ */
+export function p90Baseline(logText: string, beforeNight: string): (Speed & { nights: number }) | null {
+	const nights: Speed[] = [];
+	let day = "";
+	for (const line of logText.split("\n")) {
+		const h = /^## (\d{4}-\d{2}-\d{2})\s*$/.exec(line);
+		if (h) { day = h[1]; continue; }
+		if (!day || day >= beforeNight || !/^\*\*\d{2}:\d{2} Eval nightly\*\* \(eval job\): /.test(line)) continue;
+		const m = /live p90 owner (?:(\d+(?:\.\d+)?) s|no calls), triage (?:(\d+(?:\.\d+)?) s|no calls)/.exec(line);
+		if (!m || (m[1] === undefined && m[2] === undefined)) continue;
+		nights.push({ owner: m[1] === undefined ? null : Number(m[1]), triage: m[2] === undefined ? null : Number(m[2]) });
+	}
+	const last = nights.slice(-LAB_BASELINE_NIGHTS);
+	const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); const k = s.length >> 1; return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2; };
+	const cls = (k: keyof Speed) => { const xs = last.map((n) => n[k]).filter((x): x is number => typeof x === "number"); return xs.length >= LAB_BASELINE_MIN ? Math.round(median(xs) * 10) / 10 : null; };
+	const out = { owner: cls("owner"), triage: cls("triage"), nights: last.length };
+	return out.owner === null && out.triage === null ? null : out;
+}
+
+/** Memory use in percent from `memory_pressure -Q`'s "System-wide memory free percentage: N%" (100 - N), or null. The free
+ *  percentage counts reclaimable file cache as free, so this is the memory the system could NOT give back (a plain
+ *  total-minus-free from vm_stat sits near 60 % on file cache alone). Probably close to the "Memory used" the owner sees. */
+export function memPctFromPressure(text: string): number | null {
+	const m = /System-wide memory free percentage:\s*(\d{1,3})\s*%/.exec(text);
+	if (!m) return null;
+	const free = Number(m[1]);
+	return free >= 0 && free <= 100 ? 100 - free : null;
+}
+
+/** A --mem argument: a whole or decimal percentage 0-100, else null (unknown). */
+export function memArg(x: string | undefined): number | null {
+	if (!x || !/^\d{1,3}(\.\d+)?$/.test(x)) return null;
+	const v = Number(x);
+	return v <= 100 ? v : null;
+}
+
+export type LabStartState = {
+	night: string; phase: "none" | "before" | "week" | "after"; index: number | null; start: string | null;
+	mode: "concurrent" | "serial" | "off"; why: string; baseline: Speed | null; dueSaid: string | null; setting: "concurrent" | "serial";
+	off: { reason: string; night: string } | null;
+};
+
+/** Tonight's lab lane before the baseline (see the block's header). `logText` is LOG.md's text (the pre-deploy baseline). */
+export function labStart(o: { evalDir: string; night: string; logText: string; status: any; mem: number | null; note?: (m: string) => void }): LabStartState {
+	const e3 = readE3(o.evalDir, o.night, o.note);
+	const baseline = e3.start ? p90Baseline(o.logText, e3.start) : null;
+	const base = { night: o.night, phase: e3.phase, index: e3.index, start: e3.start, baseline: baseline ? { owner: baseline.owner, triage: baseline.triage } : null,
+		dueSaid: e3.dueSaid, setting: e3.setting, off: e3.off };
+	if (e3.bad) return { ...base, mode: "off", why: "experiments.json is bad (every experiment off)" };
+	if (!e3.e1) return { ...base, mode: "off", why: "e1 is off" };
+	if (e3.phase !== "week") return { ...base, mode: "serial", why: e3.phase === "none" ? "no E3 week" : e3.phase === "before" ? "before the E3 week" : "after the E3 week" };
+	if (e3.setting === "serial") {
+		return { ...base, mode: "serial", why: e3.off ? `stepped back on ${e3.off.night}: ${e3.off.reason}` : "e3 is serial in experiments.json" };
+	}
+	const c = labLaneCheck(speedOf(o.status), base.baseline, o.mem);
+	// Memory over the limit, or any figure unknown: serial tonight only (no write). A p90 rise before tonight's lab work is NOT
+	// judged here (see the header): with every figure known and memory within the limit, the night runs concurrently.
+	if (c.trip === "memory") return { ...base, mode: "serial", why: `${c.reason} at the start; serial tonight only` };
+	if (c.p90 === null || c.mem === null) {
+		const why = c.p90 === null ? (c.trip === null ? c.reason : "p90 unknown") : "memory unknown";
+		return { ...base, mode: "serial", why: `${why}; serial tonight only` };
+	}
+	return { ...base, mode: "concurrent", why: `E3 night ${(e3.index ?? 0) + 1} of ${E3_WEEK_NIGHTS}` };
+}
+
+/**
+ * The LOG line's lab-lane clause after the lab child was joined, with the night's two writes (see the header): the step back
+ * (a concurrent night that tripped) and the "decision due" mark (the first night after the week). Empty outside the week except
+ * that night. `mem` is the night's peak reading.
+ */
+export function labEnd(o: { evalDir: string; state: LabStartState; status: any; mem: number | null; now: Date;
+	/** whether the lab child was started tonight (false: a start after 07:15, or a baseline that never started); only a night whose
+	 *  lab child RAN concurrently is judged. Default true. */ started?: boolean }): string {
+	const st = o.state;
+	if (st.phase === "after" && !st.dueSaid && st.mode !== "off") {
+		markE3DecisionDue(o.evalDir, st.night);
+		return oneLineText(`lab lane: decision due (the E3 week from ${st.start} has ended: keep concurrent or serial? Suggested: cli.ts decision add ${st.night} "E3 lab lane: keep concurrent or serial"); `);
+	}
+	if (st.phase !== "week") return "";
+	const c = labLaneCheck(speedOf(o.status), st.baseline, o.mem);
+	const figures = labFigures(c);
+	const started = o.started !== false;
+	if (st.mode === "concurrent" && started && c.trip) {
+		stepBackE3(o.evalDir, c.reason, st.night, o.now);
+		return oneLineText(`lab lane: concurrent, stepped back to serial for the rest of the week (${c.reason}), ${figures}; `);
+	}
+	const why = !started ? `${st.why}; not started tonight, not judged`
+		: st.mode === "concurrent" && c.trip === null && c.mode === "serial" ? `${st.why}; ${c.reason} at the end, not judged` : st.why;
+	return oneLineText(`lab lane: ${st.mode} (${why}), ${figures}; `);
+}
+
+/** The Mac's memory use (memPctFromPressure over /usr/bin/memory_pressure -Q; no sudo), or null when it cannot be read. */
+export function readMemPct(): number | null {
+	try { return memPctFromPressure(execFileSync("/usr/bin/memory_pressure", ["-Q"], { encoding: "utf8", timeout: 20_000 })); } catch { return null; }
+}
+
 // ---- bootstrap (Ruling 9: by hand, once) ---------------------------------------------------------------------------------
 
 /** Place existing cases by the sealing rule, merge their labels, and write the first manifest dated the latest Monday. Returns the
@@ -344,6 +525,16 @@ export function bootstrap(o: { evalDir: string; cases: string[]; labels: string[
 
 // ---- command line --------------------------------------------------------------------------------------------------------
 
+/** The agent's GET /api/status body: from a file (the dry run's), else live with AGENT_API_TOKEN, else null (unreadable). */
+async function readStatus(file: string | undefined): Promise<any> {
+	if (file) { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } }
+	if (!process.env.AGENT_API_TOKEN) return null;
+	try {
+		const r = await fetch(`${(process.env.AGENT_URL ?? "http://localhost:8470").replace(/\/+$/, "")}/api/status`, { headers: { authorization: `Bearer ${process.env.AGENT_API_TOKEN}` }, signal: AbortSignal.timeout(15_000) });
+		return r.ok ? await r.json() : null;
+	} catch { return null; }
+}
+
 if (import.meta.main) {
 	const [cmd, ...a] = process.argv.slice(2);
 	const get = (k: string) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
@@ -366,6 +557,24 @@ if (import.meta.main) {
 			}
 			const r: IntakeResult = await intake({ evalDir, storeCopy: need("--store"), worldDir: need("--world"), explanations: need("--explanations"), memoryCopy: need("--memory"), clef, site, now });
 			console.log(JSON.stringify(r));
+		} else if (cmd === "mem") {
+			const m = readMemPct();
+			console.log(m === null ? "unknown" : String(m));
+		} else if (cmd === "lab-placeholder") {
+			// Until E1's lab work exists (RSI R1 Task 12 fills the lab lane in): a fixed line, nothing loaded, exit 0.
+			say("lab: work not built (RSI R1 Task 12); nothing ran");
+		} else if (cmd === "lab-start") {
+			let logText = "";
+			try { logText = fs.readFileSync(need("--log-file"), "utf8"); } catch { logText = ""; }
+			const st = labStart({ evalDir, night: need("--night"), logText, status: await readStatus(get("--status-file")), mem: memArg(get("--mem")), note: say });
+			const file = need("--state");
+			fs.writeFileSync(file, JSON.stringify(st) + "\n", { mode: 0o600 });
+			say(`lab lane: ${st.mode} (${st.why})`);
+			console.log(st.mode);
+		} else if (cmd === "lab-end") {
+			let st: LabStartState;
+			try { st = JSON.parse(fs.readFileSync(need("--state"), "utf8")); } catch { say("lab-end: no lab-start state; no lab-lane clause"); process.exit(0); }
+			console.log(labEnd({ evalDir, state: st!, status: await readStatus(get("--status-file")), mem: memArg(get("--mem")), now, started: get("--started") !== "no" }));
 		} else if (cmd === "line") {
 			const runArg = need("--run-exit");
 			const run: LineInput["run"] = runArg === "skipped-late" || runArg === "skipped-short" || runArg === "skipped-off-window" || runArg === "dryrun" ? runArg : Number.isInteger(Number(runArg)) ? Number(runArg) : 1;
@@ -376,27 +585,25 @@ if (import.meta.main) {
 				try { const j = JSON.parse(fs.readFileSync(file, "utf8").trim().split("\n").pop() ?? ""); intakeIn = typeof j?.added === "number" ? { added: j.added } : { failed: "unreadable result" }; }
 				catch { intakeIn = { failed: "unreadable result" }; }
 			}
-			let status: any = null;
-			const sf = get("--status-file");
-			if (sf) { try { status = JSON.parse(fs.readFileSync(sf, "utf8")); } catch { status = null; } }
-			else if (process.env.AGENT_API_TOKEN) {
-				try {
-					const r = await fetch(`${(process.env.AGENT_URL ?? "http://localhost:8470").replace(/\/+$/, "")}/api/status`, { headers: { authorization: `Bearer ${process.env.AGENT_API_TOKEN}` }, signal: AbortSignal.timeout(15_000) });
-					if (r.ok) status = await r.json();
-				} catch { status = null; }
-			}
+			const status = await readStatus(get("--status-file"));
 			// RSI R1 Task 4: the trial step's counts (or why it failed); neither flag = the step did not run (no clause).
 			const tf = get("--trials-failed"), tfile = get("--trials");
 			const trials: LineInput["trials"] = tf ? { failed: tf } : tfile ? trialsFromFile(tfile) : null;
+			// RSI R1 Task 10 (E3): lab-end's clause, from the file the driver saved it in (absent or empty: no clause).
+			let labClause = "";
+			const lf = get("--lab-clause-file");
+			if (lf) {
+				try { labClause = oneLineText(fs.readFileSync(lf, "utf8").trim()).slice(0, 400).replace(/;\s*$/, ""); if (labClause) labClause += "; "; } catch { labClause = ""; }
+			}
 			const inp = gatherLine({ evalDir, resultsDir: need("--results"), model: need("--model"), pv: get("--pv") || undefined, startedMs: Number(need("--started")), now, run, intake: intakeIn, status, trials });
-			console.log(formatLine(inp));
+			console.log(formatLine({ ...inp, labClause }));
 		} else if (cmd === "bootstrap") {
 			const cases = all("--cases");
 			if (!cases.length) { say("nightly.ts bootstrap: give at least one --cases <dir>"); process.exit(64); }
 			const r = bootstrap({ evalDir, cases, labels: all("--labels"), now });
 			console.log(`bootstrap: placed ${r.placed} (sealed ${r.sealed}), skipped ${r.skipped}, labels merged ${r.labels}, ${r.epoch ? `first epoch ${r.epoch} written` : "epoch manifest already in force (none written)"}`);
 		} else {
-			say("usage: node agent/eval/nightly.ts promote|intake|line|bootstrap ... (see the header)");
+			say("usage: node agent/eval/nightly.ts promote|intake|line|lab-start|lab-end|mem|lab-placeholder|bootstrap ... (see the header)");
 			process.exit(64);
 		}
 	} catch (e: any) { say(`nightly.ts ${cmd}: failed: ${String(e?.message ?? e).slice(0, 200)}`); process.exit(1); }
