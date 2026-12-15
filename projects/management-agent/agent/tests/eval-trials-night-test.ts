@@ -432,10 +432,24 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 	hclock = new Date("2026-06-02T09:00:00.000Z");
 	hs.append("entry", content("hardware", "fan * slow", "Old suspended lesson"), { author: "claude-code" });           // m3: old but suspended
 	hs.append("suspend" as any, null, { author: "broker-rule", target: "m3", reason: "trial-floor" } as any);
+	// m5: young, in context of 5 reports; suspended and REINSTATED 3.5 days before tonight, so only the 2 reports after it count.
+	hclock = new Date("2026-12-01T09:00:00.000Z");
+	hs.append("entry", content("logs", "ostrich crossing", "Reinstated lesson"), { author: "claude-code" });              // m5 (m4 is the suspend line of m3)
+	hs.append("suspend" as any, null, { author: "broker-rule", target: "m5", reason: "trial-floor" } as any);
+	hclock = new Date(hnow.getTime() - 3.5 * 86400_000);
 	const ent = path.join(hd, "entries.jsonl"); fs.copyFileSync(hs.entriesFile, ent);
-	const mkRep = (d: number) => ({ id: `r${d}`, opened: hnow.getTime() - d * 86400_000, items: [], insight: { memoryCited: [], memoryCheck: { removed: 0, reasons: [], uncited: ["m2", "m3"], checked: true } } });
+	{ // the owner's reinstate line is written by hand into the COPY (a real one needs a passkey assertion; loadMemoryCopy checks the chain and hashes only)
+		const { entryHash } = await import("../../broker/memory.ts");
+		const lines = fs.readFileSync(ent, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+		const head = lines[lines.length - 2], last = lines[lines.length - 1]; // the m5 entry, then its suspend line
+		const ri: any = { id: `m${lines.length + 1}`, kind: "reinstate", target: "m5", author: "owner", at: new Date(hnow.getTime() - 3.5 * 86400_000).toISOString(), draft: "d1", assertion: {},
+			match: head.match, title: head.title, cause: head.cause, fix: head.fix, plans: head.plans, refs: head.refs, prev: last.hash };
+		ri.hash = entryHash(ri);
+		fs.appendFileSync(ent, JSON.stringify(ri) + "\n");
+	}
+	const mkRep = (d: number) => ({ id: `r${d}`, opened: hnow.getTime() - d * 86400_000, items: [], insight: { memoryCited: [], memoryCheck: { removed: 0, reasons: [], uncited: ["m2", "m3", "m5"], checked: true } } });
 	const rf = path.join(hd, "reports.json");
-	fs.writeFileSync(rf, JSON.stringify({ version: 1, reports: [6, 5, 4, 3, 2].map(mkRep) }));
+	fs.writeFileSync(rf, JSON.stringify({ version: 1, reports: [70, 6, 5, 4, 3, 2].map((d) => (d === 70 ? { id: "r70", opened: hnow.getTime() - 70 * 86400_000, items: [] } : mkRep(d))) }));
 	const notes: string[] = [];
 	const got = TN.historianList(rf, ent, hnow, (m) => notes.push(m));
 	check("historianList: the old quiet entry and the young ignored one are proposed; the suspended entry (not current) is not",

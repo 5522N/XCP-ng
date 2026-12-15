@@ -319,9 +319,20 @@ export function historianList(reportsCopy: string | undefined, entriesCopy: stri
 	try {
 		const raw = JSON.parse(fs.readFileSync(reportsCopy, "utf8"));
 		const reports = Array.isArray(raw) ? raw : raw?.reports;
-		const facts = memoryFacts({ current: currentOf(loadMemoryCopy(entriesCopy)) });
+		const chain = loadMemoryCopy(entriesCopy);
+		const facts = memoryFacts({ current: currentOf(chain) });
 		if (facts.error) throw new Error("memory view");
-		return historian(facts.entries, reports, null, undefined, now.getTime());
+		// Each chain's latest reinstate time, keyed by the chain's current head id (a reinstated lesson's streak starts again).
+		const rootOf = new Map<string, string>(), reAt = new Map<string, number>();
+		for (const e of chain) {
+			const root = e.kind === "entry" ? e.id : rootOf.get(e.target!);
+			if (root === undefined) continue;
+			rootOf.set(e.id, root);
+			if (e.kind === "reinstate") reAt.set(root, Date.parse(e.at));
+		}
+		const reinstatedAt = new Map<string, number>();
+		for (const e of chain) { const t = reAt.get(rootOf.get(e.id) ?? ""); if (t !== undefined && Number.isFinite(t)) reinstatedAt.set(e.id, t); }
+		return historian(facts.entries, reports, null, undefined, now.getTime(), reinstatedAt);
 	} catch { note?.("trials: the historian read no reports or memory tonight"); return []; }
 }
 

@@ -1,7 +1,7 @@
 // eval-historian-test.ts: tests for the lesson historian (eval/historian.ts), RSI R1 Task 6 (spec section 7).
 // Run: node projects/management-agent/agent/tests/eval-historian-test.ts   (PASS/FAIL per check; exit 1 on a failure)
 // Pure code under test: fixtures only, no files, no clock, no network. Generic names, no addresses.
-import { historian, IGNORED_AFTER } from "../eval/historian.ts";
+import { historian, IGNORED_AFTER, QUIET_COVERAGE_MIN_MS } from "../eval/historian.ts";
 import { memoryFacts } from "../src/memory-view.ts";
 import { OBSOLETE_MS } from "../src/memory-insight.ts";
 
@@ -22,22 +22,41 @@ const rep = (daysAgo: number, cited: string[], uncited: string[], checked = true
 });
 const alertItem = (daysAgo: number, text: string) => ({ at: new Date(now - daysAgo * DAY).toISOString(), level: "alert", duty: "hardware", text, fingerprint: "" });
 
+const COVER = rep(70, [], []); // the oldest kept report is 70 days old: the store covers the window
 check("OBSOLETE_MS is 90 days (the quiet rule)", OBSOLETE_MS === 90 * DAY);
 
 // ---- quiet ---------------------------------------------------------------------------------------------------------------
 {
 	check("quiet: an entry 91 days old with no match in the kept reports is proposed; at 89 days it is not",
-		J(historian(views(entry("m1", 91)), [], null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]) && J(historian(views(entry("m2", 89)), [], null, undefined, now)) === "[]");
+		J(historian(views(entry("m1", 91)), [COVER], null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]) && J(historian(views(entry("m2", 89)), [COVER], null, undefined, now)) === "[]");
 	check("quiet: a match 89 days ago keeps it off, one 91 days ago does not",
-		J(historian(views(entry("m1", 200)), [rep(1, [], [], true, [alertItem(89, "controller 71 C hot")])], null, undefined, now)) === "[]"
-		&& J(historian(views(entry("m1", 200)), [rep(1, [], [], true, [alertItem(91, "controller 71 C hot")])], null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]));
+		J(historian(views(entry("m1", 200)), [COVER, rep(1, [], [], true, [alertItem(89, "controller 71 C hot")])], null, undefined, now)) === "[]"
+		&& J(historian(views(entry("m1", 200)), [COVER, rep(1, [], [], true, [alertItem(91, "controller 71 C hot")])], null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]));
 	const withPlan = views(entry("m3", 300, "controller * hot", ["p-fixplan0001"]));
 	check("quiet: a plan finished 10 days ago keeps it off; 100 days ago does not; plan facts unknown (undefined) keep it off",
-		J(historian(withPlan, [], null, new Map([["p-fixplan0001", { status: "done", finished: now - 10 * DAY }]]), now)) === "[]"
-		&& J(historian(withPlan, [], null, new Map([["p-fixplan0001", { status: "done", finished: now - 100 * DAY }]]), now)) === J([{ id: "m3", rule: "quiet" }])
-		&& J(historian(withPlan, [], null, undefined, now)) === "[]");
+		J(historian(withPlan, [COVER], null, new Map([["p-fixplan0001", { status: "done", finished: now - 10 * DAY }]]), now)) === "[]"
+		&& J(historian(withPlan, [COVER], null, new Map([["p-fixplan0001", { status: "done", finished: now - 100 * DAY }]]), now)) === J([{ id: "m3", rule: "quiet" }])
+		&& J(historian(withPlan, [COVER], null, undefined, now)) === "[]");
 	const led = { byId: { "0123456789abcdef": { id: "0123456789abcdef", duty: "hardware", scope: "host", pattern: "controller <n> C hot", last_seen: ago(5), first_seen: ago(50), count: 2, hours: {}, base_rate: 1, state: "open", triaged: 1 } } };
-	check("quiet: a recent ledger sighting keeps it off", J(historian(views(entry("m1", 200)), [], led, undefined, now)) === "[]");
+	check("quiet: a recent ledger sighting keeps it off", J(historian(views(entry("m1", 200)), [COVER], led, undefined, now)) === "[]");
+}
+
+// ---- coverage (fix round 1, item 1) --------------------------------------------------------------------------------------
+{
+	const old = views(entry("m1", 400));
+	check("coverage: QUIET_COVERAGE_MIN_MS is 60 days", QUIET_COVERAGE_MIN_MS === 60 * DAY);
+	check("coverage: an empty reports store proposes no quiet entry (a volume reset must not retire every old lesson)", J(historian(old, [], null, undefined, now)) === "[]");
+	check("coverage: a history only 30 days old proposes no quiet entry", J(historian(old, [rep(30, [], [])], null, undefined, now)) === "[]");
+	check("coverage: an oldest report 70 days old and an unmatched entry: quiet; 61 days: quiet; 59 days: not",
+		J(historian(old, [rep(70, [], [])], null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]) && J(historian(old, [rep(61, [], [])], null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]) && J(historian(old, [rep(59, [], [])], null, undefined, now)) === "[]");
+	const young = views(entry("m2", 20)), five = [6, 5, 4, 3, 2].map((d) => rep(d, [], ["m2"]));
+	check("coverage: the ignored rule still works on a short history", J(historian(young, five, null, undefined, now)) === J([{ id: "m2", rule: "ignored" }]));
+	// reinstate (item 2): only reports opened after the latest reinstate count
+	const re = new Map([["m2", now - 3.5 * DAY]]); // reports 6,5,4 days ago are before; 3 and 2 days ago are after
+	check("reinstate: a reinstated entry's streak counts only reports opened after its latest reinstate (2 of 5: not ignored)", J(historian(young, five, null, undefined, now, re)) === "[]");
+	const more = [...five, rep(1.5, [], ["m2"]), rep(1.2, [], ["m2"]), rep(1, [], ["m2"])];
+	check("reinstate: 5 uncited reports after the reinstate make it ignored again; a reinstate for another entry changes nothing",
+		J(historian(young, more, null, undefined, now, re)) === J([{ id: "m2", rule: "ignored" }]) && J(historian(young, five, null, undefined, now, new Map([["m9", now]]))) === J([{ id: "m2", rule: "ignored" }]));
 }
 
 // ---- unreadable reports ---------------------------------------------------------------------------------------------------
@@ -70,13 +89,13 @@ check("unreadable reports (null, an object, a string) propose nothing: absence o
 // ---- order and the cap ---------------------------------------------------------------------------------------------------
 {
 	const es = views(entry("m10", 100), entry("m2", 400), entry("m3", 20), entry("m1", 200), entry("m4", 30));
-	const five = [6, 5, 4, 3, 2].map((d) => rep(d, [], ["m3", "m4"]));
+	const five = [COVER, ...[6, 5, 4, 3, 2].map((d) => rep(d, [], ["m3", "m4"]))];
 	const out = historian(es, five, null, undefined, now);
 	check("order: quiet first, the longest quiet entry first, then ignored by id number", J(out) === J([{ id: "m2", rule: "quiet" }, { id: "m1", rule: "quiet" }, { id: "m10", rule: "quiet" }, { id: "m3", rule: "ignored" }, { id: "m4", rule: "ignored" }]), J(out));
 	check("order: the same inputs in another order give the same answer (deterministic)", J(historian([...es].reverse(), [...five].reverse(), null, undefined, now)) === J(out));
 	check("no cap here: every candidate is returned (the broker's 3 a night counts what is filed and skips entries with open drafts)", out.length === 5);
 	const both = views(entry("m1", 200));
-	check("an entry that is both quiet and ignored is named once, as quiet", J(historian(both, five.map((r) => ({ ...r, insight: { ...r.insight, memoryCheck: { ...r.insight.memoryCheck, uncited: ["m1"] } } })), null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]));
+	check("an entry that is both quiet and ignored is named once, as quiet", J(historian(both, five.map((r) => ({ ...r, insight: { ...r.insight, memoryCited: [], memoryCheck: { ...r.insight.memoryCheck, uncited: ["m1"] } } })), null, undefined, now)) === J([{ id: "m1", rule: "quiet" }]));
 	check("no entries: nothing", J(historian([], five, null, undefined, now)) === "[]");
 }
 
