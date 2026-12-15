@@ -26,7 +26,10 @@ import { caseAt, parseTriagePrompt, promptFor } from "./replay.ts";
 import { worldAlertsOf, worldVmNames } from "./world-replay.ts";
 import { pairedDiff } from "./stats.ts";
 import { flat, EVIDENCE_LINE_MAX, MEMORY_CONTEXT_MAX, MEMORY_NONE, memoryFacts, memorySectionLines } from "../src/memory-view.ts";
-import type { Case } from "./cases.ts";
+import type { Case, Label } from "./cases.ts";
+// RSI R1 ruling T3b: a trial case must count as reviewed under R0's own rule (the one the summaries use). review.ts reads
+// files only in its own functions; importing it runs nothing, and only its pure predicate is used here.
+import { countsAsReviewed, type SpotCheck } from "./review.ts";
 import type { ScoreV2 } from "./score.ts";
 import type { WorldSnapshot } from "../src/world.ts";
 
@@ -46,12 +49,16 @@ export type LessonKind = "entry" | "supersede" | "retract" | "reinstate";
  * content's match. `origin` is what the lesson came from (section 1): the conversations and submissions of its draft(s), the
  * evidence alert lines and plan ids (`plans` also holds the lesson's own plans: a draftless entry's only origin join). `hash`
  * is the broker's batchHash over the one item (kind, target, content), so the broker can recompute it (Task 5). `at` is when
- * the lesson was written (the draft's or head's time; the synthetic entry's date).
+ * the lesson was written (the draft's or head's time; the synthetic entry's date). `originKnown` (ruling T3a) is false when the
+ * origin is empty (a seeded or Claude Code entry with no draft and no plans): such a lesson IS trialled on every matching case,
+ * one of which may be the incident it was written from, so every surface marks its verdict "origin unknown".
  */
 export type Lesson = {
 	id: string; kind: LessonKind; target?: string; match: MemoryMatch; content: MemoryContent;
-	origin: { conversations: string[]; submissions: string[]; alerts: string[]; plans: string[] }; hash: string; at: string;
+	origin: { conversations: string[]; submissions: string[]; alerts: string[]; plans: string[] }; originKnown: boolean; hash: string; at: string;
 };
+/** True when the origin names anything to exclude by (ruling T3a). */
+export const originKnownOf = (o: Lesson["origin"]): boolean => o.conversations.length + o.submissions.length + o.alerts.length + o.plans.length > 0;
 
 const idNum = (id: string): number => Number(id.slice(1));
 const LESSON_KINDS: readonly LessonKind[] = ["entry", "supersede", "retract", "reinstate"];
@@ -103,7 +110,8 @@ export function lessonsFrom(drafts: readonly MemoryDraft[], entries: readonly Me
 			if (kind === "reinstate" && !isSuspended.has(d.target)) continue;
 		}
 		const content = contentOf(d);
-		out.push({ id: d.id, kind, ...(kind !== "entry" ? { target: d.target } : {}), match: content.match, content, origin: originOf([d], content.plans), hash: lessonHash(kind, kind !== "entry" ? d.target : undefined, content), at: d.at });
+		const origin = originOf([d], content.plans);
+		out.push({ id: d.id, kind, ...(kind !== "entry" ? { target: d.target } : {}), match: content.match, content, origin, originKnown: originKnownOf(origin), hash: lessonHash(kind, kind !== "entry" ? d.target : undefined, content), at: d.at });
 	}
 	const byDraft = new Map(drafts.map((d) => [d.id, d]));
 	for (const h of [...current, ...suspended].sort((a, b) => idNum(a.id) - idNum(b.id))) {
@@ -112,7 +120,8 @@ export function lessonsFrom(drafts: readonly MemoryDraft[], entries: readonly Me
 		const content = contentOf(h);
 		const kind: LessonKind = isSuspended.has(h.id) ? "reinstate" : "entry";
 		const target = kind === "reinstate" ? h.id : undefined;
-		out.push({ id: h.id, kind, ...(target ? { target } : {}), match: content.match, content, origin: originOf(from, content.plans), hash: lessonHash(kind, target, content), at: h.at });
+		const origin = originOf(from, content.plans);
+		out.push({ id: h.id, kind, ...(target ? { target } : {}), match: content.match, content, origin, originKnown: originKnownOf(origin), hash: lessonHash(kind, target, content), at: h.at });
 	}
 	return out;
 }
@@ -163,16 +172,19 @@ export function isOriginCase(l: Lesson, c: Case, world?: WorldSnapshot | null): 
 }
 
 /**
- * The lesson's trial cases: the triage cases whose alerts L's match fits (pattern or fingerprint, through the same alerts and
+ * The lesson's trial cases: the triage cases that COUNT AS REVIEWED (ruling T3b: review.ts countsAsReviewed over `review.labels`
+ * and `review.spot`, R0's rule: an owner label always, a delegated one only while the owner's spot-checks agree), whose alerts L's match fits (pattern or fingerprint, through the same alerts and
  * scope function as the R0 memory replay; no as-of filter on L), minus every origin case (isOriginCase), newest first by
  * replay.ts caseAt (ties by id), sealed and open alike, at most `max`. `sealed` holds the sealed case ids; `worldOf` gives a
  * case's world snapshot (the caller loads it; absent: every alert is "host" and has no recorded fingerprint). For a supersede
  * the NEW content's match decides (a case only the target fits is not picked).
  */
-export function trialCases(l: Lesson, cases: readonly Case[], sealed: ReadonlySet<string>, max = TRIAL_CASE_MAX, worldOf?: (c: Case) => WorldSnapshot | null): { id: string; sealed: boolean }[] {
+export type TrialReview = { labels: ReadonlyMap<string, Label>; spot: readonly SpotCheck[] };
+export function trialCases(l: Lesson, cases: readonly Case[], sealed: ReadonlySet<string>, review: TrialReview, max = TRIAL_CASE_MAX, worldOf?: (c: Case) => WorldSnapshot | null): { id: string; sealed: boolean }[] {
 	const probe = asEntry("m1", "entry", undefined, { ...l.content, match: l.match }, "owner", l.at);
 	const hits: { id: string; sealed: boolean; t: number }[] = [];
 	for (const c of cases) {
+		if (!countsAsReviewed(review.labels.get(c.id), review.spot)) continue;
 		const world = worldOf ? worldOf(c) : null;
 		const a = alertsOf(c, world);
 		if (!a || !matchEntries([probe], a.alerts, a.scope).length) continue;
@@ -244,6 +256,7 @@ export type TrialVerdict = {
 	/** the paired difference over the OPEN cases only: n cases, mean (with minus without pass rate), 95 % interval */ open: { n: number; mean: number; lo: number; hi: number };
 	/** the sealed aggregate: a verdict word and a count, never a rate (nothing to subtract); too few below SEALED_TRIAL_MIN */ sealed: { verdict: Verdict; n: number } | { tooFew: true; n: number };
 	/** the floor kinds ("ungrounded", "action-claim", "tool-not-offered") of the cases that tripped the floor rule; no case ids */ floors: string[];
+	/** ruling T3a: false when the lesson's origin is unknown (its cases may include the incident it came from) */ originKnown: boolean;
 };
 
 const rate = (xs: readonly ScoreV2[]): number => xs.filter((s) => s.pass === true).length / xs.length;
@@ -267,10 +280,11 @@ const wordOf = (n: number, lo: number, hi: number): Verdict => (n >= 2 && lo > 0
  *                    cases lies wholly above / below 0, with at least 2 open cases;
  *   no clear effect  anything else (one open case, no open case, an interval across 0).
  * The sealed aggregate applies the same rule to the sealed cases when there are at least SEALED_TRIAL_MIN, and reports only the
- * word and the count. `runs` (default TRIAL_RUNS) is the block size each case must have in both variants. `seed`:
+ * word and the count. `runs` (default TRIAL_RUNS) is the block size each case must have in both variants. `originKnown` (the
+ * lesson's, ruling T3a) is passed through unchanged. `seed`:
  * seed.ts seedOf(lesson id + "|" + night).
  */
-export function verdictOf(open: PairedRuns, sealed: PairedRuns, seed: number, runs = TRIAL_RUNS): TrialVerdict {
+export function verdictOf(open: PairedRuns, sealed: PairedRuns, seed: number, runs = TRIAL_RUNS, originKnown = true): TrialVerdict {
 	const o = complete(open, runs), s = complete(sealed, runs);
 	const floors = new Set<string>();
 	for (const [, r] of [...o, ...s]) {
@@ -284,5 +298,5 @@ export function verdictOf(open: PairedRuns, sealed: PairedRuns, seed: number, ru
 	if (s.length < SEALED_TRIAL_MIN) sealedAgg = { tooFew: true, n: s.length };
 	else { const sd = diff(s); sealedAgg = { verdict: wordOf(s.length, sd.lo, sd.hi), n: s.length }; }
 	const verdict: Verdict = o.length + s.length === 0 ? "untested" : floors.size ? "floor" : wordOf(o.length, od.lo, od.hi);
-	return { verdict, open: openAgg, sealed: sealedAgg, floors: [...floors].sort() };
+	return { verdict, open: openAgg, sealed: sealedAgg, floors: [...floors].sort(), originKnown };
 }

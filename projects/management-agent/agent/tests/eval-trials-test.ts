@@ -39,6 +39,10 @@ const tcase = (id: string, at: string, text: string, extra: Partial<Case> = {}, 
 const content = (duty: string, pattern: string, title: string, extra: object = {}) => ({ match: { duty, pattern, ...extra }, title, cause: `${title} cause.`, fix: `${title} fix.`, plans: [] as string[], refs: [] as string[] });
 const ASSERTION = { credential: "c", purpose: "p", nonce: "n", authenticatorData: "a", clientDataJSON: "j", signature: "s" };
 const ids = (xs: { id: string }[]) => xs.map((x) => x.id).join(",");
+/** Ruling T3b: trial cases must count as reviewed. Most checks use owner labels for every id they name (a Map whose get()
+ *  answers an owner-reviewed label for any id); the review checks below use real label maps. */
+const ownerLabel = (id: string) => ({ id, verdict: "expected" as const, forbidden: [], budget: 6, reviewed: true });
+const REV = { labels: { get: (id: string) => ownerLabel(id) } as unknown as Map<string, any>, spot: [] as any[] };
 
 // ---- seed ---------------------------------------------------------------------------------------------------------------
 check("seedOf(\"\") is the FNV-1a offset basis 0x811c9dc5", seedOf("") === 0x811c9dc5);
@@ -101,6 +105,26 @@ check("lessonsFrom: every hash is lessonHash over kind, target and content (64 h
 	check("a reinstate draft's prompts equal the suspended entry's (with = shown, without = not)", a.changed && a.with === b.with && a.without === b.without && /m4 \(claude-code[^\n]*Probe lesson/.test(a.with));
 }
 
+// ---- ruling T3a: origin known or not ------------------------------------------------------------------------------------
+check("T3a: a draftless entry with no plans has originKnown false; drafts and entries confirmed from a draft have it true",
+	L("m1").originKnown === false && L("m2").originKnown === false && L(d2.id).originKnown === true && L("m3").originKnown === true && L(d4.id).originKnown === true,
+	JSON.stringify(lessons.map((x) => [x.id, x.originKnown])));
+check("T3a: verdictOf passes originKnown through (default true)",
+	verdictOf(new Map(), new Map(), 1).originKnown === true && verdictOf(new Map(), new Map(), 1, 5, false).originKnown === false);
+
+// ---- ruling T3b: reviewed cases only --------------------------------------------------------------------------------------
+{
+	const r1 = tcase("r-1", "2026-12-01T10:00:00Z", "guest-a rebooted"), r2 = tcase("r-2", "2026-12-02T10:00:00Z", "guest-b rebooted"), r3 = tcase("r-3", "2026-12-03T10:00:00Z", "guest-c rebooted");
+	const labels = new Map<string, any>([["r-1", ownerLabel("r-1")], ["r-2", { ...ownerLabel("r-2"), reviewed: false }], ["r-3", { ...ownerLabel("r-3"), reviewed_by: "claude-code" }]]);
+	const spots = (agree: boolean) => Array.from({ length: 5 }, (_, i) => ({ at: `2026-12-0${i + 1}T00:00:00Z`, id: `x-${i}`, delegated: "expected", owner: agree ? "expected" : "fault", agree }));
+	check("T3b: an unreviewed matching case is not a trial case; a case with no label is not either",
+		ids(trialCases(L(d2.id), [r1, r2], new Set(), { labels, spot: [] })) === "r-1" && ids(trialCases(L(d2.id), [tcase("r-9", "2026-12-04T10:00:00Z", "guest-d rebooted")], new Set(), { labels, spot: [] })) === "");
+	check("T3b: a delegated label counts only under R0's agreement rule (counts with agreeing spot-checks, or fewer than 5; not with disagreeing ones)",
+		ids(trialCases(L(d2.id), [r1, r3], new Set(), { labels, spot: spots(true) })) === "r-3,r-1"
+		&& ids(trialCases(L(d2.id), [r1, r3], new Set(), { labels, spot: [] })) === "r-3,r-1"
+		&& ids(trialCases(L(d2.id), [r1, r3], new Set(), { labels, spot: spots(false) })) === "r-1");
+}
+
 // ---- trialCases: matching, origin exclusion, cap ---------------------------------------------------------------------------
 {
 	const a1 = tcase("a-1", "2026-12-01T10:00:00Z", "guest-a rebooted");
@@ -112,7 +136,7 @@ check("lessonsFrom: every hash is lessonHash over kind, target and content (64 h
 	const byText = tcase("a-5", "2026-12-05T10:00:00Z", "guest-z rebooted unexpectedly", { source: "5555", meta: { conversation: "incident-patch-other" } });
 	const byPlan = tcase("a-6", "2026-12-06T10:00:00Z", "guest-d rebooted", { calls: [{ name: "log_recent", args: {}, result: "plan p-abcdefghij01 finished", isError: false }] });
 	const sealedCase = tcase("s-1", "2026-12-07T10:00:00Z", "guest-e rebooted");
-	const got = trialCases(L(d2.id), [a1, owner, other, byConv, bySub, byText, byPlan, sealedCase], new Set(["s-1"]));
+	const got = trialCases(L(d2.id), [a1, owner, other, byConv, bySub, byText, byPlan, sealedCase], new Set(["s-1"]), REV);
 	check("trialCases: pattern matches only, owner and non-matching cases out, newest first, sealed flagged", JSON.stringify(got) === JSON.stringify([{ id: "s-1", sealed: true }, { id: "a-1", sealed: false }]), JSON.stringify(got));
 	check("origin exclusion by conversation (meta.conversation)", isOriginCase(L(d2.id), byConv) && !isOriginCase(L(d2.id), a1));
 	check("origin exclusion by submission (case source = the draft's submission number)", isOriginCase(L(d2.id), bySub));
@@ -122,14 +146,14 @@ check("lessonsFrom: every hash is lessonHash over kind, target and content (64 h
 	const long = "x".repeat(150) + " rebooted " + "y".repeat(120);
 	const lessonLong = { ...L(d2.id), origin: { ...L(d2.id).origin, alerts: [long.slice(0, 200)] } };
 	check("origin exclusion: an evidence line cut at 200 characters excludes a case whose alert text starts with it", isOriginCase(lessonLong, tcase("a-8", "2026-12-06T10:00:00Z", long)));
-	check("origin exclusion through a confirmed entry's draft (m3 came from incident-patch-7)", isOriginCase(L("m3"), tcase("a-9", "2026-12-06T10:00:00Z", "guest-f rebooted", { meta: { conversation: "incident-patch-7" } })) && trialCases(L("m3"), [tcase("a-9", "2026-12-06T10:00:00Z", "guest-f rebooted", { meta: { conversation: "incident-patch-7" } })], new Set()).length === 0);
+	check("origin exclusion through a confirmed entry's draft (m3 came from incident-patch-7)", isOriginCase(L("m3"), tcase("a-9", "2026-12-06T10:00:00Z", "guest-f rebooted", { meta: { conversation: "incident-patch-7" } })) && trialCases(L("m3"), [tcase("a-9", "2026-12-06T10:00:00Z", "guest-f rebooted", { meta: { conversation: "incident-patch-7" } })], new Set(), REV).length === 0);
 	const many = Array.from({ length: 11 }, (_, i) => tcase(`m-${String(i).padStart(2, "0")}`, `2026-12-${String(i + 1).padStart(2, "0")}T10:00:00Z`, "guest-a rebooted"));
-	const capped = trialCases(L(d2.id), many, new Set(["m-09"]));
+	const capped = trialCases(L(d2.id), many, new Set(["m-09"]), REV);
 	check(`trialCases: capped at ${TRIAL_CASE_MAX}, newest first, sealed and open alike`, TRIAL_CASE_MAX === 8 && ids(capped) === "m-10,m-09,m-08,m-07,m-06,m-05,m-04,m-03" && capped[1].sealed === true, ids(capped));
-	check("trialCases: max 2 gives the two newest", ids(trialCases(L(d2.id), many, new Set(), 2)) === "m-10,m-09");
+	check("trialCases: max 2 gives the two newest", ids(trialCases(L(d2.id), many, new Set(), REV, 2)) === "m-10,m-09");
 	// A fingerprint-only lesson matches the case with that ledger fingerprint (no pattern needed).
 	const fpLesson = { ...L(d2.id), match: { fingerprints: [fingerprint("hardware", "fan 3 at 92 %")] }, content: { ...L(d2.id).content, match: { fingerprints: [fingerprint("hardware", "fan 3 at 92 %")] } } };
-	check("trialCases: a fingerprint lesson matches by the host fingerprint", ids(trialCases(fpLesson, [a1, other], new Set())) === "a-2");
+	check("trialCases: a fingerprint lesson matches by the host fingerprint", ids(trialCases(fpLesson, [a1, other], new Set(), REV)) === "a-2");
 	// The world path (RSI R1 E6): a recorded ledger fingerprint the text cannot rebuild matches only through the case's world.
 	const FP = "0123456789abcdef";
 	const wcase = tcase("w-1", "2026-12-08T10:00:00Z", "guest-w rebooted");
@@ -137,10 +161,10 @@ check("lessonsFrom: every hash is lessonHash over kind, target and content (64 h
 	const worldOf = (c: Case) => (c.id === "w-1" ? snap : null);
 	const recLesson = { ...L(d2.id), match: { fingerprints: [FP] }, content: { ...L(d2.id).content, match: { fingerprints: [FP] } } };
 	check("trialCases (world): a lesson on a recorded fingerprint matches the case only through its world record",
-		ids(trialCases(recLesson, [wcase, a1], new Set())) === "" && ids(trialCases(recLesson, [wcase, a1], new Set(), 8, worldOf)) === "w-1");
+		ids(trialCases(recLesson, [wcase, a1], new Set(), REV)) === "" && ids(trialCases(recLesson, [wcase, a1], new Set(), REV, 8, worldOf)) === "w-1");
 	const wOrigin = { ...recLesson, origin: { ...recLesson.origin, conversations: [], submissions: [], plans: [], alerts: ["guest-w rebooted after the update"] } };
 	check("origin exclusion (world): an evidence line equal to the WORLD record's alert text excludes the case (the prompt's text differs)",
-		!isOriginCase(wOrigin, wcase) && isOriginCase(wOrigin, wcase, snap) && ids(trialCases(wOrigin, [wcase], new Set(), 8, worldOf)) === "");
+		!isOriginCase(wOrigin, wcase) && isOriginCase(wOrigin, wcase, snap) && ids(trialCases(wOrigin, [wcase], new Set(), REV, 8, worldOf)) === "");
 	const wp = trialPrompts(recLesson, wcase, entries, snap);
 	check("trialPrompts (world): the recorded fingerprint puts the lesson into \"with\"", wp.changed && wp.with.includes("Planned reboot lesson") && !wp.without.includes("Planned reboot lesson"));
 }
@@ -297,7 +321,7 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	saveCase(path.join(edir, "cases", "sealed"), s1);
 	const labels = path.join(tmp, "labels.json");
 	fs.writeFileSync(labels, JSON.stringify(["o-1", "o-2", "o-3", "s-1"].map((id) => ({ id, verdict: "expected", forbidden: [], budget: 6, reviewed: true }))));
-	const picked = trialCases(L(d2.id), [o1, o2, origin, s1], new Set(["s-1"]));
+	const picked = trialCases(L(d2.id), [o1, o2, origin, s1], new Set(["s-1"]), REV);
 	check("e2e set-up: the trial cases are s-1, o-2, o-1 (newest first); the origin case o-3 is out", ids(picked) === "s-1,o-2,o-1", ids(picked));
 	let specN = 0;
 	const spec = (lesson: any, cases: string[], night = NIGHT) => { const f = path.join(tmp, `trial-${++specN}.json`); fs.writeFileSync(f, JSON.stringify({ version: 1, night, entries: copyFile, lesson, cases })); return f; };
@@ -319,6 +343,7 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	check("--trial: the marker carries the night's verdict (helps over 2 open cases), the sealed aggregate as too few, and no sealed case id",
 		m.verdict?.verdict === "helps" && m.verdict.open.n === 2 && m.verdict.sealed?.tooFew === true && m.verdict.sealed.n === 1 && m.cases === 2 && m.sealedCases === 1 && m.trial === d2.id && m.lessonHash === L(d2.id).hash && m.night === NIGHT && m.runs === 5 && m.promptVersion === promptVersion() && !JSON.stringify(m).includes("s-1"),
 		JSON.stringify(m));
+	check("T3a: the marker's verdict says the origin is known for a draft", m.verdict?.originKnown === true);
 	check("--trial: the verdict equals verdictOf over the written lines with seedOf(lesson id | night)", (() => {
 		const toMap = (ls: any[]) => { const mp = new Map<string, { with: any[]; without: any[] }>(); for (const l of ls) { const c = mp.get(l.id) ?? { with: [], without: [] }; c[l.variant as "with" | "without"].push(l); mp.set(l.id, c); } return mp; };
 		return JSON.stringify(verdictOf(toMap(openLines), toMap(sealedLines), seedOf(`${d2.id}|${NIGHT}`))) === JSON.stringify(m.verdict);
@@ -326,6 +351,11 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	check("--trial: files mode 600, folders 700; no baseline or memory result file in --out",
 		[path.join(dir, `${d2.id}.jsonl`), path.join(dir, "sealed", `${d2.id}.jsonl`), marker].every((f) => (fs.statSync(f).mode & 0o777) === 0o600) && [dir, path.join(dir, "sealed")].every((d) => (fs.statSync(d).mode & 0o777) === 0o700)
 		&& fs.readdirSync(out).join() === "runs");
+	// T3a: a draftless entry (m1, no plans) is trialled on every matching case and its marker says the origin is unknown.
+	mode.good = "Reboot lesson |";
+	const um = await runArgs([...base, "--runs", "1", "--trial", spec(L("m1"), ["o-1"])]);
+	const umk = fs.existsSync(path.join(dir, "m1.complete.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "m1.complete.json"), "utf8")) : {};
+	check("T3a: a draftless entry's trial completes and its marker carries originKnown false", um.code === 0 && umk.verdict?.originKnown === false && /origin unknown/.test(um.err), JSON.stringify({ code: um.code, v: umk.verdict, err: um.err.slice(-300) }));
 	// The retract mirror: d4 removes m1; the fake passes when "Reboot lesson" is shown, so "with" (m1 removed) fails: hurts.
 	mode.good = "Reboot lesson |";
 	const rr = await runArgs([...base, "--runs", "2", "--trial", spec(L(d4.id), ["o-1", "o-2"])]);
@@ -357,6 +387,10 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	await refuse("a lesson id that is not d<n> or m<n> (it becomes a file name)", [...base, "--trial", spec({ ...L(d2.id), id: "../x" }, ["o-1"])], 65, /lesson id must be/);
 	await refuse("a bad night", [...base, "--trial", spec(L(d2.id), ["o-1"], "2026-13-40")], 65, /night must be a date/);
 	await refuse("a sealed case without --sealed", ["--cases", casesDir, "--labels", labels, "--model", MODEL, "--out", out, "--eval-dir", edir, "--trial", spec(L(d2.id), ["s-1"])], 65, /case s-1 is not loaded/);
+	const unrevLabels = path.join(tmp, "labels-unreviewed.json");
+	fs.writeFileSync(unrevLabels, JSON.stringify([{ id: "o-1", verdict: "expected", forbidden: [], budget: 6, reviewed: false }]));
+	await refuse("T3b: a trial case that does not count as reviewed", ["--cases", casesDir, "--labels", unrevLabels, "--model", MODEL, "--out", out, "--trial", spec(L(d2.id), ["o-1"])], 65, /does not count as reviewed/);
+	await refuse("a lesson without originKnown", [...base, "--trial", spec((({ originKnown, ...rest }) => rest)(L(d2.id)), ["o-1"])], 65, /originKnown/);
 	await refuse("more than 8 cases", [...base, "--trial", spec(L(d2.id), Array.from({ length: 9 }, (_, i) => `x-${i}`))], 65, /1 to 8 distinct/);
 	const broken = path.join(tmp, "broken-copy.jsonl"); fs.writeFileSync(broken, fs.readFileSync(copyFile, "utf8").replace("Reboot lesson", "Reboot LESSON"));
 	const bf = path.join(tmp, "trial-broken.json"); fs.writeFileSync(bf, JSON.stringify({ version: 1, night: NIGHT, entries: broken, lesson: L(d2.id), cases: ["o-1"] }));

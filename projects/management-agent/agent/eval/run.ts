@@ -449,6 +449,11 @@ async function main(): Promise<number> {
 		try { trial = readTrialSpec(a.trial, all); }
 		catch (e: any) { say(`eval: trial: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
 	}
+	// RSI R1 ruling T3b: a trial case must count as reviewed (R0's rule, as trials.ts trialCases chose it); checked again here.
+	if (trial) {
+		const unrev = trial.spec.cases.find((id) => !countsAsReviewed(labels.get(id), spot));
+		if (unrev !== undefined) { say(`eval: trial: case ${unrev} does not count as reviewed; a trial takes reviewed cases only`); return 65; }
+	}
 	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
 	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3; }
 
@@ -681,6 +686,7 @@ export function readTrialSpec(file: string, all: readonly Case[]): { spec: Trial
 	const o = l.origin;
 	if (!o || typeof o !== "object" || !isStrArr(o.conversations) || !isStrArr(o.submissions) || !isStrArr(o.alerts) || !isStrArr(o.plans)) throw new Error("lesson origin has the wrong shape");
 	if (typeof l.at !== "string" || !Number.isFinite(Date.parse(l.at))) throw new Error("lesson at must be a time");
+	if (typeof l.originKnown !== "boolean") throw new Error("lesson originKnown must be true or false");
 	if (typeof l.hash !== "string" || l.hash !== lessonHash(l.kind, l.target, c)) throw new Error(`lesson ${l.id} does not match its hash (changed since it was queued)`);
 	if (!Array.isArray(t.cases) || t.cases.length < 1 || t.cases.length > TRIAL_CASE_MAX || !t.cases.every((x: unknown) => typeof x === "string") || new Set(t.cases).size !== t.cases.length) throw new Error(`cases must be 1 to ${TRIAL_CASE_MAX} distinct case ids`);
 	const known = new Set(all.map((x) => x.id));
@@ -774,13 +780,13 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	}
 	if (infra || aborted) { say(`eval: trial ${l.id}: stopped after a run that was not scored (${infra ? "the model run failed" : "aborted"}); no verdict tonight`); return 2; }
 	if (cut) { say(`eval: trial ${l.id}: stopped at --until ${a.until}; no verdict tonight (its runs are discarded)`); return 6; }
-	const v = verdictOf(open, sealed, seedOf(`${l.id}|${spec.night}`), a.runs);
+	const v = verdictOf(open, sealed, seedOf(`${l.id}|${spec.night}`), a.runs, l.originKnown);
 	const done = { version: 1, trial: l.id, kind: l.kind, lessonHash: l.hash, night: spec.night, model: a.model, promptVersion: pv, epoch: today.epoch, scorer: SCORER_VERSION,
 		settings: x.settings, memoryHash: trial.memoryHash, runs: a.runs, cases: run.filter((c) => !x.sealedIds.has(c.id)).length, sealedCases: run.filter((c) => x.sealedIds.has(c.id)).length,
 		unchanged, verdict: v, at: new Date().toISOString() };
 	write600(marker, JSON.stringify(done, null, 2) + "\n");
 	const pct = (n: number) => (n * 100).toFixed(1);
-	say(`eval: trial ${l.id}: ${v.verdict}; open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length ? `; floors: ${v.floors.join(", ")}` : ""}`);
+	say(`eval: trial ${l.id}: ${v.verdict}${v.originKnown ? "" : " (origin unknown)"}; open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length ? `; floors: ${v.floors.join(", ")}` : ""}`);
 	return 0;
 }
 
