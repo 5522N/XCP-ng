@@ -136,6 +136,7 @@ export function chooseUnits(series) {
  *               of each fast-rise marker (kind trend; key rise:<at>:<trend key>, from the label's first word).
  *    onSelect   (key, mark) called when a band or a rise is selected (click, or keyboard focus).
  *    selected   the key drawn as selected.
+ *    timeFmt    (ms, spanMs) -> the time axis's label (default fmtTime, browser-local; chart blocks pass a UTC one).
  *    trendKey   (label) -> "trend:ctrl" | "trend:inlet" | null: a rise whose label gives none gets no [?].
  *    highlight  { series?: names, markers?: ms, points?: [{ series, at }] } applied at once; highlight(h) on the result
  *               re-applies another (null clears): named series bold (is-hl) and the others dimmed (is-dim), markers in the same
@@ -146,12 +147,15 @@ export function chart(container, series, markers, range, opts = {}) {
 	const shown = series.filter((sr) => units.includes(unitOf(sr.name)));
 	const svg = s("svg", { class: "trend-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "history chart", preserveAspectRatio: "xMidYMid meet" });
 	const { from, to } = range, span = Math.max(1, to - from);
+	// opts.timeFmt (Atlas Task 14): the time-axis label maker, (ms, spanMs) -> text; the chat's chart blocks pass a UTC one so
+	// the axis agrees with their UTC caption. Default: fmtTime (browser-local), so the host tab's chart is unchanged.
+	const tfmt = typeof opts.timeFmt === "function" ? opts.timeFmt : fmtTime;
 	const x = (t) => L + ((t - from) / span) * (W - L - R);
 	// Plot area frame and time ticks.
 	svg.append(s("rect", { class: "ch-frame", x: L, y: T, width: W - L - R, height: H - T - B }));
 	for (let i = 0; i <= 4; i++) {
 		const t = from + (span * i) / 4, px = x(t);
-		svg.append(s("line", { class: "ch-grid", x1: px, x2: px, y1: T, y2: H - B }), s("text", { class: "ch-tick ch-x", x: px, y: H - 8, "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle", text: fmtTime(t, span) }));
+		svg.append(s("line", { class: "ch-grid", x1: px, x2: px, y1: T, y2: H - B }), s("text", { class: "ch-tick ch-x", x: px, y: H - 8, "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle", text: tfmt(t, span) }));
 	}
 	// One y scale per unit, from the values of the series in that unit (padded 5 %, a flat series gets a unit either side).
 	const scales = units.map((u, ui) => {
