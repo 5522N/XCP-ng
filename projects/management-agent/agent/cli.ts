@@ -690,7 +690,8 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 		} catch (e: any) { memView = null; memNot = `the memory file could not be read (${String(e?.code ?? e?.message ?? e).slice(0, 80)})`; }
 	}
 	const r = audit.verifyChain(c.records, pubText, credentials, anchors, { retiredError, memory: memView });
-	const memWords = (k: Record<string, number>, mf: string) => `memory ${k.memory ?? 0} (owner ${k.memory_owner ?? 0}, Claude Code ${k.claude_code ?? 0}), entries.jsonl ${mf === "checked" ? "checked" : `not checked: ${memNot}`}`;
+	// RSI R1 Task 2: the broker's suspensions (approval via broker-rule) are named only when there are any.
+	const memWords = (k: Record<string, number>, mf: string) => `memory ${k.memory ?? 0} (owner ${k.memory_owner ?? 0}, Claude Code ${k.claude_code ?? 0}${k.memory_broker ? `, broker rule ${k.memory_broker}` : ""}), entries.jsonl ${mf === "checked" ? "checked" : `not checked: ${memNot}`}`;
 	const rfLine = retiredError ? [oneLine(`note: ${retiredError}`)] : [];
 	if (!r.ok) {
 		// Final review I2b, approval follow-up F1: integrity apart from the two approval kinds, each said in its own words
@@ -742,7 +743,7 @@ export function formatMemoryShow(j: any, id: string): { code: number; lines: str
 	return { code: 0, lines: [memoryHead(e), `  cause: ${e.cause || "not given"}`, `  fix: ${e.fix || "not given"}`, `  plans: ${e.plans.join(", ") || "none"}`,
 		`  refs: ${e.refs.join("; ") || "none"}`,
 		`  match: ${[m.fingerprints.length ? `fingerprints ${m.fingerprints.join(", ")}` : "", m.duty ? `duty ${m.duty}` : "", m.pattern ? `pattern "${m.pattern}"` : "", m.subject ? `subject ${m.subject}` : ""].filter(Boolean).join("; ") || "none"}`,
-		`  written: ${e.at ?? "unknown"} by ${e.author === "owner" ? "the owner (Touch ID)" : "Claude Code"}`].map(oneLine) };
+		`  written: ${e.at ?? "unknown"} by ${e.author === "owner" ? "the owner (Touch ID)" : "Claude Code"}`].map(oneLine) }; // a current entry is never broker-rule's (suspend lines are not current)
 }
 /** `memory drafts`: the count only (the agent never sees a draft's text) and where the owner confirms them. */
 export function formatMemoryDrafts(j: any): string[] {

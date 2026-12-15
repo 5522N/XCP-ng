@@ -42,6 +42,9 @@ export const PATTERN_MIN_LITERAL = 3;
 export const REF_SHAPES: readonly RegExp[] = [/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, /^[0-9a-f]{7,40}$/, /^p-[a-z0-9]{10,40}$/, /^m[1-9]\d*$/];
 
 export type MemoryAuthor = "owner" | "claude-code";
+/** RSI R1 Task 2: who may appear on a HISTORY row: the two authors of entries, and the broker's trial rule, which writes the
+ *  `suspend` lines (never a current entry: a suspended entry is not current, so it never reaches the context). */
+export type MemoryHistoryAuthor = MemoryAuthor | "broker-rule";
 export type MemoryMatchView = { fingerprints: string[]; duty: string | null; pattern: string | null; subject: string | null };
 export type MemoryEntryView = {
 	/** "m<digits>" */ id: string; kind: "entry" | "supersede";
@@ -349,9 +352,11 @@ export function memoryMcpView(f: MemoryFacts) {
 
 // ---- history (final review I4: the console's Memory tab shows an entry's chain) --------------------------------------------
 /** One line of an entry's chain as the console shows it: the entry, each supersede and a retract (with its reason), oldest
- *  first. Text flattened and cut like the current view's; a retract repeats its target's content (broker memory.ts build). */
+ *  first. Text flattened and cut like the current view's; a retract repeats its target's content (broker memory.ts build).
+ *  RSI R1 Task 2: also a suspension (kind suspend, author broker-rule, its fixed reason) and the owner's reinstate; both
+ *  repeat the content of the head they name. */
 export type MemoryHistoryRow = {
-	id: string; kind: "entry" | "supersede" | "retract"; target: string | null; author: MemoryAuthor; at: string | null; date: string | null;
+	id: string; kind: "entry" | "supersede" | "retract" | "suspend" | "reinstate"; target: string | null; author: MemoryHistoryAuthor; at: string | null; date: string | null;
 	title: string; cause: string; fix: string; /** a supersede's or retract's reason (broker: at most 500 characters) */ reason: string;
 };
 /** The broker's reason limit (memory.ts REASON_MAX; the citation REASON_MAX above is another, shorter limit). */
@@ -365,8 +370,8 @@ export function memoryHistoryFacts(raw: unknown): { history: MemoryHistoryRow[];
 		if (!isObj(e)) continue;
 		const id = idOf(e.id);
 		const kind = e.kind === undefined ? "entry" : e.kind;
-		const author = e.author === "owner" || e.author === "claude-code" ? e.author : null;
-		if (!id || seen.has(id) || !author || (kind !== "entry" && kind !== "supersede" && kind !== "retract")) continue;
+		const author = e.author === "owner" || e.author === "claude-code" || e.author === "broker-rule" ? e.author : null;
+		if (!id || seen.has(id) || !author || (kind !== "entry" && kind !== "supersede" && kind !== "retract" && kind !== "suspend" && kind !== "reinstate")) continue;
 		seen.add(id);
 		const at = iso(e.at);
 		out.push({ id, kind, target: kind === "entry" ? null : idOf(e.target), author, at, date: at ? at.slice(0, 10) : null,

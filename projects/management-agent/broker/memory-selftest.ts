@@ -3,11 +3,14 @@
 // fail-closed reads of a hand-edited or torn file. Offline: a scratch folder under the OS temp folder, removed at the end,
 // a fixed clock and a stub scrubber; nothing reads the live state folder. Called from broker.ts --selftest with the
 // self-test's check(); also runnable alone: `node memory-selftest.ts` (exit 1 on any FAIL).
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as memoryModule from "./memory.ts";
 import { contentHash, createMemory, entryHash, globMatch, MemoryError, searchEntries, ZERO_HASH, type MemoryContent } from "./memory.ts";
+// RSI R1 Task 2: read through the namespace so this file still loads (and reports FAIL) before suspendedOf exists.
+const suspendedOf = (memoryModule as any).suspendedOf;
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const J = JSON.stringify;
@@ -299,6 +302,141 @@ export async function memorySelftest(check: Check): Promise<void> {
 			const fv = es.verifyFile();
 			check("fail closed: a malformed line with a recomputed hash is refused (verifyFile names it; reads throw 500)",
 				!fv.ok && /not an entry/.test(fv.why ?? "") && thrown(() => es.matching([{ duty: "hardware", text: "x", fingerprint: "0" }])) === "500", J(fv));
+		}
+
+		// ---- RSI R1 Task 2: suspend and reinstate ----------------------------------------------------------------------
+		// The head model: a chain's head stays its last CONTENT line (entry or supersede); a `suspend` line (broker-rule only)
+		// marks the head suspended and a `reinstate` line (owner only) clears the mark. Supersede and retract may target a head
+		// that is current or suspended; suspend only a current one; reinstate only a suspended one.
+		{
+			const sd = join(dir, "suspend");
+			const ss = createMemory(sd, deps);
+			const br = { author: "broker-rule" as const };
+			const own = (d: string) => ({ author: "owner" as const, draft: d, assertion: ASSERTION });
+			const fpContent = (n: number, fp: string) => content(n, { match: { duty: "hardware", pattern: `sensor ${n} reads high`, fingerprints: [fp] } });
+			const s1 = ss.append("entry", fpContent(1, "1111111111111111"), cc); // m1, Claude Code's
+			const s2 = ss.append("entry", content(2), own("d1")); // m2, the owner's
+			const alertOf = (n: number) => ({ duty: "hardware", text: `sensor ${n} reads high`, fingerprint: "0" });
+			check("suspend: before, m1 is current and matched", J(ss.current().map((e) => e.id)) === J(["m1", "m2"]) && ss.matching([alertOf(1)]).some((e) => e.id === "m1"));
+			const sus = ss.append("suspend" as any, null, { ...br, target: "m1", reason: "trial-floor: floor verdict on 2026.12.16" } as any);
+			check("suspend: one line m3 of kind suspend, author broker-rule, target m1, the reason, the target's content repeated, no draft or assertion",
+				sus.id === "m3" && sus.kind === "suspend" && sus.author === "broker-rule" && sus.target === "m1" && sus.reason === "trial-floor: floor verdict on 2026.12.16"
+				&& sus.title === s1.title && J(sus.match) === J(s1.match) && sus.draft === undefined && sus.assertion === undefined && ss.verifyFile().ok, J(sus).slice(0, 200));
+			check("suspend: the entry leaves current(), matching() and search(), and stays in history()",
+				J(ss.current().map((e) => e.id)) === J(["m2"]) && !ss.matching([{ ...alertOf(1), fingerprint: "1111111111111111" }]).length && !ss.search({ text: "Lesson 1" }).length
+				&& J(ss.history("m1").map((e) => e.id)) === J(["m1", "m3"]) && J(ss.history("m3").map((e) => e.id)) === J(["m1", "m3"]));
+			check("suspend: suspended() and suspendedOf() name the suspended head m1 (its content line, not the suspend line)",
+				J((ss as any).suspended?.().map((e: any) => e.id)) === J(["m1"]) && J((suspendedOf as any)?.(ss.allEntries()).map((e: any) => e.id)) === J(["m1"]));
+			check("suspend: a suspended head is refused 409; the suspend line itself is no head (409); an unknown id 404",
+				thrown(() => ss.append("suspend" as any, null, { ...br, target: "m1", reason: "again" } as any)) === "409"
+				&& thrown(() => ss.append("suspend" as any, null, { ...br, target: "m3", reason: "line" } as any)) === "409"
+				&& thrown(() => ss.append("suspend" as any, null, { ...br, target: "m99", reason: "none" } as any)) === "404");
+			check("suspend: needs a reason (400) and carries no content (400)",
+				thrown(() => ss.append("suspend" as any, null, { ...br, target: "m2" } as any)) === "400"
+				&& thrown(() => ss.append("suspend" as any, content(9), { ...br, target: "m2", reason: "x" } as any)) === "400");
+			check("suspend: only broker-rule writes it: Claude Code and the owner are refused 400",
+				thrown(() => ss.append("suspend" as any, null, { ...cc, target: "m2", reason: "x" })) === "400"
+				&& thrown(() => ss.append("suspend" as any, null, { ...own("d2"), target: "m2", reason: "x" })) === "400");
+			check("suspend: broker-rule writes nothing else (entry, supersede, retract, reinstate 400) and carries no draft or assertion (400)",
+				thrown(() => ss.append("entry", content(9), br as any)) === "400"
+				&& thrown(() => ss.append("supersede", content(9), { ...br, target: "m2" } as any)) === "400"
+				&& thrown(() => ss.append("retract", null, { ...br, target: "m2", reason: "x" } as any)) === "400"
+				&& thrown(() => ss.append("reinstate" as any, null, { ...br, target: "m1" } as any)) === "400"
+				&& thrown(() => ss.append("suspend" as any, null, { ...br, target: "m2", reason: "x", draft: "d3" } as any)) === "400"
+				&& thrown(() => ss.append("suspend" as any, null, { ...br, target: "m2", reason: "x", assertion: ASSERTION } as any)) === "400");
+			check("reinstate: only the owner (Claude Code 400); a current, not suspended head 409; nothing written by the refusals",
+				thrown(() => ss.append("reinstate" as any, null, { ...cc, target: "m1" })) === "400"
+				&& thrown(() => ss.append("reinstate" as any, null, { ...own("d2"), target: "m2" })) === "409"
+				&& thrown(() => ss.append("reinstate" as any, content(9), { ...own("d2"), target: "m1" })) === "400" && ss.verifyFile().count === 3);
+			const rei = ss.append("reinstate" as any, null, { ...own("d2"), target: "m1", reason: "the floor was the scorer's" });
+			check("reinstate: line m4 (owner, draft, assertion, target m1, content repeated) makes m1 current again; nothing is suspended",
+				rei.id === "m4" && rei.kind === "reinstate" && rei.target === "m1" && rei.draft === "d2" && rei.title === s1.title && rei.reason === "the floor was the scorer's"
+				&& J(ss.current().map((e) => e.id)) === J(["m1", "m2"]) && (ss as any).suspended().length === 0 && ss.matching([alertOf(1)]).some((e) => e.id === "m1")
+				&& J(ss.history("m1").map((e) => e.id)) === J(["m1", "m3", "m4"]));
+			// Supersede of a suspended head (Resolved item 1): allowed, and the new head is current and not suspended. Claude Code may
+			// supersede its OWN suspended entry (pinned here; the report names it as a concern for the owner).
+			ss.append("suspend" as any, null, { ...br, target: "m1", reason: "trial-harm" } as any); // m5
+			const sup = ss.append("supersede", fpContent(11, "1111111111111111"), { ...cc, target: "m1", reason: "rewritten" }); // m6
+			check("suspended head: Claude Code supersedes its own suspended entry; the new head m6 is current, nothing suspended",
+				sup.id === "m6" && J(ss.current().map((e) => e.id)) === J(["m2", "m6"]) && (ss as any).suspended().length === 0);
+			// An owner entry suspended: Claude Code can neither supersede nor retract it (owner_entry); the owner can retract it.
+			ss.append("suspend" as any, null, { ...br, target: "m2", reason: "trial-floor" } as any); // m7
+			let reason: unknown;
+			try { ss.append("retract", null, { ...cc, target: "m2", reason: "x" }); } catch (e) { reason = (e as MemoryError).reason; }
+			check("suspended owner head: Claude Code's supersede and retract are refused 409 owner_entry",
+				reason === "owner_entry" && thrown(() => ss.append("supersede", content(12), { ...cc, target: "m2" })) === "409");
+			const ret = ss.append("retract", null, { ...own("d3"), target: "m2", reason: "owner retracts" }); // m8
+			check("suspended head: the owner's retract closes it: neither current nor suspended; a later reinstate 409",
+				ret.id === "m8" && J(ss.current().map((e) => e.id)) === J(["m6"]) && (ss as any).suspended().length === 0
+				&& thrown(() => ss.append("reinstate" as any, null, { ...own("d4"), target: "m2" })) === "409" && ss.verifyFile().ok);
+
+			// ---- load(): the kind/author rules hold for lines written by hand with a recomputed hash ----
+			const good = readFileSync(ss.entriesFile, "utf8");
+			const last = JSON.parse(good.trimEnd().split("\n").pop()!);
+			const forge = (name: string, line: Record<string, unknown>, want: RegExp) => {
+				const fd = join(dir, `forge-${name.replace(/[^a-z0-9]+/gi, "-")}`);
+				mkdirSync(fd, { recursive: true });
+				const fs2 = createMemory(fd, deps);
+				const l: any = { id: `m${last.id.slice(1) * 1 + 1}`, prev: last.hash, ...line };
+				delete l.hash; l.hash = entryHash(l);
+				writeFileSync(join(fd, "entries.jsonl"), `${good}${JSON.stringify(l)}\n`);
+				const v = fs2.verifyFile();
+				check(`load: ${name} fails the file`, !v.ok && want.test(v.why ?? ""), J(v));
+			};
+			const body = { match: s1.match, title: s1.title, cause: s1.cause, fix: s1.fix, plans: [], refs: [], at: "2026-12-13T12:00:00.000Z" };
+			forge("a broker-rule suspend with a draft", { kind: "suspend", target: "m6", reason: "x", ...body, author: "broker-rule", draft: "d9" }, /not an entry/);
+			forge("a broker-rule suspend with an assertion", { kind: "suspend", target: "m6", reason: "x", ...body, author: "broker-rule", assertion: ASSERTION }, /not an entry/);
+			forge("a suspend by Claude Code", { kind: "suspend", target: "m6", reason: "x", ...body, author: "claude-code" }, /suspend/);
+			forge("a broker-rule entry", { kind: "entry", ...body, author: "broker-rule" }, /broker-rule/);
+			forge("a reinstate by Claude Code", { kind: "reinstate", target: "m6", ...body, author: "claude-code" }, /reinstate/);
+			forge("a reinstate of a head that is not suspended", { kind: "reinstate", target: "m6", ...body, author: "owner", draft: "d9", assertion: ASSERTION }, /not a suspended entry/);
+			forge("a suspend without a reason", { kind: "suspend", target: "m6", ...body, author: "broker-rule" }, /not an entry/);
+			forge("a suspend of a retracted chain", { kind: "suspend", target: "m2", reason: "x", ...body, author: "broker-rule" }, /not a current entry/);
+			forge("an unknown author", { kind: "entry", ...body, author: "trial" }, /unknown author/);
+
+			// ---- drafts: new authors and the reinstate kind ----
+			const dd = createMemory(join(dir, "suspend-drafts"), deps);
+			dd.append("entry", fpContent(1, "2222222222222222"), cc); // m1
+			dd.append("entry", fpContent(2, "3333333333333333"), cc); // m2
+			dd.append("suspend" as any, null, { ...br, target: "m1", reason: "trial-floor" } as any); // m3
+			const src = (by: string, conversation = "trials") => ({ conversation, by } as any);
+			check("drafts: source.by trial, historian and lab are accepted; an unknown by is 400; a draft of kind suspend is 400",
+				thrown(() => dd.addDraft(content(20), src("trial"))) === "ok" && thrown(() => dd.addDraft(content(21), src("historian"))) === "ok"
+				&& thrown(() => dd.addDraft(content(22), src("lab"))) === "ok" && thrown(() => dd.addDraft(content(23), src("nightly"))) === "400"
+				&& thrown(() => dd.addDraft(null, src("trial"), { kind: "suspend" as any, target: "m2", reason: "x" })) === "400"
+				&& J(dd.openDrafts().map((d) => d.source.by)) === J(["trial", "historian", "lab"]));
+			check("drafts: an explain-<10 hex> conversation cannot file as trial, historian or lab (400)",
+				["trial", "historian", "lab"].every((by) => thrown(() => dd.addDraft(content(24), src(by, "explain-0123456789"))) === "400"));
+			const rd = dd.addDraft(null, src("trial"), { kind: "retract", target: "m1", reason: "Suspended by the trial rule: floor." });
+			const ri = dd.addDraft(null, src("trial"), { kind: "reinstate" as any, target: "m1" });
+			check("drafts: a retract and a reinstate draft of one suspended head are both open (no fingerprint_open between them); the reinstate repeats the head, no reason needed",
+				rd.kind === "retract" && rd.target === "m1" && ri.kind === "reinstate" && ri.target === "m1" && ri.title === "Lesson 1" && ri.reason === undefined
+				&& J(ri.match.fingerprints) === J(["2222222222222222"]), J(ri).slice(0, 200));
+			let r2: unknown, r3: unknown;
+			try { dd.addDraft(null, src("trial"), { kind: "reinstate" as any, target: "m1" }); } catch (e) { r2 = (e as MemoryError).reason; }
+			try { dd.addDraft(null, src("historian"), { kind: "retract", target: "m1", reason: "another" }); } catch (e) { r3 = (e as MemoryError).reason; }
+			check("drafts: a second reinstate draft of the same head is 409 target_open; a second retract still clashes on the fingerprint (409 fingerprint_open, unchanged)",
+				r2 === "target_open" && r3 === "fingerprint_open", `${String(r2)} ${String(r3)}`);
+			check("drafts: a reinstate draft of a current (not suspended) entry 409, of an unknown one 404, with content 400",
+				thrown(() => dd.addDraft(null, src("trial"), { kind: "reinstate" as any, target: "m2" })) === "409"
+				&& thrown(() => dd.addDraft(null, src("trial"), { kind: "reinstate" as any, target: "m42" })) === "404"
+				&& thrown(() => dd.addDraft(content(25), src("trial"), { kind: "reinstate" as any, target: "m1" })) === "400");
+			check("drafts: a supersede draft may target the suspended head (another fingerprint)",
+				thrown(() => dd.addDraft(fpContent(26, "4444444444444444"), src("trial"), { kind: "supersede", target: "m1", reason: "better" })) === "ok");
+			// A reinstate draft filed while another draft of the same fingerprint is open but for ANOTHER target still clashes.
+			const dx = createMemory(join(dir, "suspend-drafts-2"), deps);
+			dx.append("entry", fpContent(1, "5555555555555555"), cc);
+			dx.append("suspend" as any, null, { ...br, target: "m1", reason: "trial-floor" } as any);
+			dx.addDraft(fpContent(2, "5555555555555555"), src("triage", "incident-1")); // a new-entry draft, same fingerprint
+			let r4: unknown;
+			try { dx.addDraft(null, src("trial"), { kind: "reinstate" as any, target: "m1" }); } catch (e) { r4 = (e as MemoryError).reason; }
+			check("drafts: the reinstate exemption is only against a draft of the SAME target: an unrelated draft with the fingerprint still clashes", r4 === "fingerprint_open", String(r4));
+			// A hand-edited drafts file with a draft of kind suspend fails closed.
+			const dh = createMemory(join(dir, "suspend-drafts-3"), deps);
+			dh.append("entry", content(1), cc);
+			const d0 = dh.addDraft(content(2), src("trial"));
+			appendFileSync(dh.draftsFile, `${JSON.stringify({ ...d0, id: "d2", kind: "suspend", target: "m1" })}\n`);
+			check("drafts: a drafts line of kind suspend (hand edit) fails closed (500)", thrown(() => dh.openDrafts()) === "500");
 		}
 
 		// ---- fail closed: torn last line ------------------------------------------------------------------------------

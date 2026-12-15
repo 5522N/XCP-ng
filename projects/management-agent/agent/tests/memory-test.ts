@@ -265,6 +265,17 @@ try {
 		check("console (I4): memoryHistoryFacts keeps entry, supersede and retract rows oldest first, with target, author, date and reason (cut to 500), flattened text; other kinds, authors and duplicate ids are skipped",
 			!hf.error && J(hf.history.map((r) => `${r.id}:${r.kind}:${r.target}:${r.author}:${r.date}`)) === J(["m1:entry:null:owner:2026-12-10", "m4:supersede:m1:claude-code:2026-12-11", "m6:retract:m4:owner:2026-12-12"])
 			&& hf.history[0].title === "First wording" && hf.history[0].cause === "c1 second line" && hf.history[1].reason === "clearer <b>x</b>" && hf.history[2].reason.length === 500, J(hf));
+		// RSI R1 Task 2: a chain's suspend (by the broker's rule) and reinstate (by the owner) lines are history rows too.
+		const hs = memoryHistoryFacts({ history: [
+			{ id: "m1", kind: "entry", author: "claude-code", at: "2026-12-10T10:00:00Z", title: "Lesson", cause: "c", fix: "f" },
+			{ id: "m3", kind: "suspend", target: "m1", reason: "trial-floor: floor on 2026.12.16", author: "broker-rule", at: "2026-12-16T09:00:00Z", title: "Lesson", cause: "c", fix: "f" },
+			{ id: "m5", kind: "reinstate", target: "m1", reason: "the scorer was wrong", author: "owner", at: "2026-12-17T10:00:00Z", title: "Lesson", cause: "c", fix: "f" },
+			{ id: "m6", kind: "suspend", target: "m1", author: "trial", at: "2026-12-18T10:00:00Z", title: "x" }] });
+		check("R1: memoryHistoryFacts keeps suspend (broker-rule) and reinstate (owner) rows with their target and reason; an author it does not know is skipped",
+			!hs.error && J(hs.history.map((r) => `${r.id}:${r.kind}:${r.target}:${r.author}:${r.reason}`)) === J(["m1:entry:null:claude-code:", "m3:suspend:m1:broker-rule:trial-floor: floor on 2026.12.16", "m5:reinstate:m1:owner:the scorer was wrong"]), J(hs));
+		const cs = MV.memoryFacts({ current: [entry({ id: "m1" }), { ...entry({ id: "m3" }), kind: "suspend", target: "m1", author: "broker-rule" }, { ...entry({ id: "m4" }), kind: "reinstate", target: "m1" }, { ...entry({ id: "m7" }), author: "broker-rule" }], drafts_open: 0 });
+		check("R1: a suspend or reinstate line, or a broker-rule author, is never a current entry (skipped in memoryFacts: the triage context, memory_search, the CLI and MCP)",
+			J(cs.entries.map((e) => e.id)) === J(["m1"]), J(cs.entries.map((e) => e.id)));
 		check("console (I4): an answer of another shape is error true, never a throw; an unknown id is an empty list",
 			memoryHistoryFacts({ current: [] }).error === true && memoryHistoryFacts(null).error === true && J(memoryHistoryFacts({ history: [] })) === J({ history: [], error: false }));
 	}

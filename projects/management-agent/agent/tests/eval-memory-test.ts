@@ -180,6 +180,52 @@ check("before the first entry, and with an unreadable or missing time: nothing (
 	check("SCORER_VERSION moved with memory-asof.ts (pre-E6 value 686bf419d8fc)", /^[0-9a-f]{12}$/.test(SCORER_VERSION) && SCORER_VERSION !== "686bf419d8fc", SCORER_VERSION);
 }
 
+// ---- RSI R1 Task 2: suspend and reinstate in the copy and in the as-of view ----------------------------------------------
+{
+	let t5 = new Date("2026-12-01T10:00:00.000Z");
+	const sdir = path.join(tmp, "store-suspend");
+	const ss = createMemory(sdir, { now: () => t5, scrub: (x) => x, planExists: () => true });
+	const set = (iso: string) => { t5 = new Date(iso); };
+	const ASSERTION = { credential: "c", purpose: "p", nonce: "n", authenticatorData: "a", clientDataJSON: "j", signature: "s" };
+	ss.append("entry", content("health", "disk nearly full", "Disk lesson"), { author: "claude-code" });                        // m1 12-01
+	ss.append("entry", content("health", "fan*", "Fan lesson"), { author: "claude-code" });                                       // m2 12-01
+	set("2026-12-05T10:00:00.000Z");
+	ss.append("suspend" as any, null, { author: "broker-rule", target: "m1", reason: "trial-floor: floor on 2026.12.05" } as any); // m3 12-05
+	set("2026-12-08T10:00:00.000Z");
+	ss.append("reinstate" as any, null, { author: "owner", draft: "d1", target: "m1", assertion: ASSERTION });                     // m4 12-08
+	set("2026-12-09T10:00:00.000Z");
+	ss.append("suspend" as any, null, { author: "broker-rule", target: "m2", reason: "trial-harm" } as any);                     // m5 12-09
+	set("2026-12-10T10:00:00.000Z");
+	ss.append("supersede", content("health", "fan*", "Fan lesson v2"), { author: "claude-code", target: "m2" });                  // m6 12-10
+	const scopy = path.join(tmp, "entries-suspend.jsonl");
+	fs.copyFileSync(ss.entriesFile, scopy);
+	let loaded: any[] = [], err = "";
+	try { loaded = loadMemoryCopy(scopy); } catch (e: any) { err = String(e?.message); }
+	check("R1: loadMemoryCopy accepts suspend and reinstate lines (6 lines)", loaded.length === 6 && loaded.map((e) => e.kind).join() === "entry,entry,suspend,reinstate,suspend,supersede", err);
+	check("R1: as of 12-04 (before the suspension) m1 and m2 are current", ids(currentAsOf(loaded, "2026-12-04T00:00:00.000Z")) === "m1,m2");
+	check("R1: as of 12-06 the suspended m1 is hidden from a case (m2 only)", ids(currentAsOf(loaded, "2026-12-06T00:00:00.000Z")) === "m2");
+	check("R1: as of 12-08 10:00 the reinstated m1 is current again (the head, not the reinstate line)", ids(currentAsOf(loaded, "2026-12-08T10:00:00.000Z")) === "m1,m2");
+	check("R1: as of 12-09 m2 is suspended (m1 only); as of 12-10 the supersede m6 of the suspended m2 is current", ids(currentAsOf(loaded, "2026-12-09T12:00:00.000Z")) === "m1" && ids(currentAsOf(loaded, "2026-12-10T12:00:00.000Z")) === "m1,m6");
+	// The as-of fold and the broker's own fold agree at every line of the chain (the store limited to the first n lines).
+	const agree = [1, 2, 3, 4, 5, 6].every((n) => {
+		const d = path.join(tmp, `store-suspend-${n}`); fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+		const lines = fs.readFileSync(scopy, "utf8").split("\n").filter(Boolean).slice(0, n);
+		fs.writeFileSync(path.join(d, "entries.jsonl"), `${lines.join("\n")}\n`, { mode: 0o600 });
+		const live = createMemory(d, { now: () => new Date(), scrub: (x) => x, planExists: () => true });
+		return ids(live.current()) === ids(currentAsOf(loaded.slice(0, n), "2026-12-31T00:00:00.000Z"));
+	});
+	check("R1: currentAsOf and the broker's current() agree after every line of a chain with suspensions and a reinstate", agree);
+	const alert = [{ duty: "health", text: "disk nearly full on lab-host" }];
+	check("R1: a case recorded while m1 was suspended gets none matching; one after the reinstate sees m1",
+		ids(matchEntries(currentAsOf(loaded, "2026-12-06T00:00:00.000Z"), alert)) === "" && ids(matchEntries(currentAsOf(loaded, "2026-12-08T12:00:00.000Z"), alert)) === "m1");
+	// A hand-written copy line of an unknown kind is still refused.
+	const ls = fs.readFileSync(scopy, "utf8").split("\n").filter(Boolean);
+	const f = path.join(tmp, "bad-kind.jsonl");
+	fs.writeFileSync(f, `${[ls[0], ls[1], ls[2].replace('"kind":"suspend"', '"kind":"mute"')].join("\n")}\n`);
+	let msg = ""; try { loadMemoryCopy(f); } catch (e: any) { msg = String(e?.message); }
+	check("R1: a copy line of an unknown kind is still refused", /line 3 (has an unknown kind|does not match its hash)/.test(msg), msg);
+}
+
 // ---- a broken copy fails closed ----------------------------------------------------------------------------------------
 {
 	const text = fs.readFileSync(copy, "utf8");

@@ -39,12 +39,18 @@ function rows(pairs) {
 	return el("dl", "rows", undefined, pairs.map(([k, v]) => el("div", "meta-row", undefined, el("dt", "", k), el("dd", "", visible(v, true)))));
 }
 
+/** RSI R1 Task 2: the draft kinds whose content repeats the entry they name (never edited here): a retract, and a reinstate of a
+ *  suspended entry. */
+const repeatsHead = (kind) => kind === "retract" || kind === "reinstate";
+/** The tag's colour per kind: a retract removes (bad), a supersede changes (warn), a reinstate gives a suspended entry back (ok). */
+const kindTag = (kind) => (kind === "retract" ? "bad" : kind === "supersede" ? "warn" : kind === "reinstate" ? "ok" : "");
+
 function draftBlock(x) {
 	const pick = el("input", "pick"); pick.type = "checkbox"; pick.value = x.id; pick.setAttribute("aria-label", `select ${x.id}`);
 	const src = x.source ?? {};
 	const head = el("div", "row", undefined, pick,
 		el("span", "draft-id", visible(`${x.id} · ${x.kind}${x.target ? ` of ${x.target}` : ""}`)),
-		el("span", `tag ${x.kind === "retract" ? "bad" : x.kind === "supersede" ? "warn" : ""}`, x.kind));
+		el("span", `tag ${kindTag(x.kind)}`, x.kind));
 	const meta = el("p", "label nocase muted draft-meta", visible(`from ${src.by === "explain" ? "an explanation" : (src.by ?? "?")} · conversation ${src.conversation ?? "?"}${src.submission !== undefined ? ` · submission ${src.submission}` : ""} · filed ${fmtTime(x.at)} · expires ${fmtTime(x.expires)} (${left(x.expires)})`));
 	// Fix round 1 (spec's console link, controller's ruling): this page links to no other origin, so the investigation is named
 	// as text with a fixed hint.
@@ -53,15 +59,20 @@ function draftBlock(x) {
 	const f = {};
 	if (x.reason) parts.push(rows([["reason", x.reason]]));
 	// Fix round 1 (review I1): a supersede or retract shows the CURRENT entry it replaces, from the broker's own file, read-only.
+	// RSI R1 Task 2: or the SUSPENDED entry it names (a reinstate always names a suspended one).
 	if (x.kind !== "entry") {
 		const r = x.replaces;
 		parts.push(el("div", "section-label replaces-label", visible(`replaces ${x.target ?? "?"}`)));
 		parts.push(r ? el("div", "replaces", undefined, rows([["title", r.title], ["cause", r.cause], ["fix", r.fix || "—"], ["match", JSON.stringify(r.match ?? {})],
 				["plans", (r.plans ?? []).join(", ") || "—"], ["written", `${r.author ?? "?"} · ${fmtTime(r.at)}`]]))
-			: callout("warn", "gone", `${visible(x.target ?? "?")} is no longer current (superseded or retracted since this draft was filed): this draft cannot be confirmed. Dismiss it.`));
+			: callout("warn", "gone", x.kind === "reinstate"
+				? `${visible(x.target ?? "?")} is no longer suspended (reinstated, superseded or retracted since this draft was filed): this draft cannot be confirmed. Dismiss it.`
+				: `${visible(x.target ?? "?")} is no longer current (superseded or retracted since this draft was filed): this draft cannot be confirmed. Dismiss it.`));
 	}
 	if (x.kind === "retract") {
 		parts.push(el("p", "body-sm", `Confirming this retracts ${visible(x.target ?? "?")}: triage stops seeing it.`));
+	} else if (x.kind === "reinstate") {
+		parts.push(el("p", "body-sm", `Confirming this reinstates ${visible(x.target ?? "?")}: triage sees it again.`));
 	} else {
 		const m = x.match ?? {};
 		const add = (label, name, value, multi, r) => { const q = field(label, name, value, multi, r); f[name] = q.box; parts.push(q.wrap); };
@@ -97,10 +108,10 @@ const review = el("button", "btn", "review selected"); review.type = "button";
 const confirm = el("button", "btn accent", "confirm with touch id"); confirm.type = "button"; confirm.disabled = true;
 const hex = el("span", "purpose-hex", "--------"); hex.title = "first 8 hex of the content hash your Touch ID signs";
 
-/** A draft's edited content as the page sends it (a retract sends none). */
+/** A draft's edited content as the page sends it (a retract or a reinstate sends none). */
 function contentOf(id) {
 	const g = forms.get(id);
-	if (!g || g.kind === "retract") return undefined;
+	if (!g || repeatsHead(g.kind)) return undefined;
 	const f = g.fields;
 	const match = {};
 	const fps = split(f.fingerprints.value);
@@ -113,7 +124,7 @@ function contentOf(id) {
 /** Put the broker's cleaned content back into a draft's fields. */
 function writeBack(id, c) {
 	const g = forms.get(id);
-	if (!g || g.kind === "retract" || !c) return;
+	if (!g || repeatsHead(g.kind) || !c) return;
 	const f = g.fields;
 	f.title.value = c.title ?? ""; f.cause.value = c.cause ?? ""; f.fix.value = c.fix ?? ""; f.plans.value = (c.plans ?? []).join(", ");
 	f.fingerprints.value = (c.match?.fingerprints ?? []).join(", "); f.duty.value = c.match?.duty ?? ""; f.pattern.value = c.match?.pattern ?? ""; f.subject.value = c.match?.subject ?? "";
@@ -135,7 +146,7 @@ async function doReview() {
 	if (!ids.length) { out.replaceChildren(callout("warn", "nothing selected", "Tick the drafts to confirm first.")); return; }
 	review.disabled = true;
 	try {
-		const sent = ids.map((id) => ({ id, ...(forms.get(id)?.kind === "retract" ? {} : { content: contentOf(id) }) }));
+		const sent = ids.map((id) => ({ id, ...(repeatsHead(forms.get(id)?.kind) ? {} : { content: contentOf(id) }) }));
 		const o = await api("/ceremony/memory/options", { drafts: sent });
 		const back = new Map((o.drafts ?? []).map((x) => [x.id, x]));
 		let changed = [];
@@ -149,7 +160,7 @@ async function doReview() {
 			out.replaceChildren(callout("warn", "cleaned", `The broker will store ${changed.join(", ")} as now shown (it removed or folded some characters). Read the fields again, then review again. Nothing was confirmed.`));
 			return;
 		}
-		prepared = { options: o, sent: (o.ids ?? []).map((id) => ({ id, ...(back.get(id)?.kind === "retract" ? {} : { content: back.get(id)?.content }) })), hash: o.purpose_hash };
+		prepared = { options: o, sent: (o.ids ?? []).map((id) => ({ id, ...(repeatsHead(back.get(id)?.kind) ? {} : { content: back.get(id)?.content }) })), hash: o.purpose_hash };
 		hex.textContent = String(o.purpose_hash ?? "").slice(0, 8);
 		confirm.disabled = false; freeze(true);
 		out.replaceChildren(callout("note", "review", `${o.ids.length} draft${o.ids.length === 1 ? "" : "s"} (${o.ids.join(", ")}), content ${hex.textContent}. Confirm with Touch ID within two minutes, or edit again.`));

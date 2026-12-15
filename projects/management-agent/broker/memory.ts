@@ -19,6 +19,11 @@
 //                   - kind entry starts a chain; supersede names the CURRENT head of a live chain (target) and carries a full
 //                     new content; retract names the current head and a reason, and repeats that head's content (so every
 //                     line has the same shape, and a retract line says what it retracted without a look-up).
+//                   - RSI R1 Task 2: suspend (author "broker-rule" only: the broker's lesson-trial rule, no draft or assertion,
+//                     a fixed reason) names a CURRENT head and repeats its content; the head stays the chain's head but is no
+//                     longer current (not served to triage, matching or search; still in history). reinstate (the owner only,
+//                     through a draft and Touch ID) names a SUSPENDED head and makes it current again. Supersede and retract may
+//                     name a current or a suspended head. load() re-checks who may write which kind on every read.
 //   drafts.jsonl    append-only too: a full draft line { id:"d<n>", kind, …content, at, expires, source, status:"open" } when a
 //                   draft is filed, and a status line { set:"d<n>", status, at } when it is confirmed, dismissed or expires.
 //                   Read by folding the status lines over the drafts. Drafts are model-written data: they are never part of
@@ -40,15 +45,27 @@ import { canonicalJson } from "./canonical.ts";
 
 export type MemoryMatch = { fingerprints?: string[]; duty?: string; pattern?: string; subject?: string };
 export type MemoryContent = { match: MemoryMatch; title: string; cause: string; fix: string; plans: string[]; refs: string[] };
-export type MemoryKind = "entry" | "supersede" | "retract";
-export type MemoryAuthor = "owner" | "claude-code";
+/** RSI R1 Task 2 (design 2026-12-15-rsi-r1-lesson-trials, section 6): `suspend` (written ONLY by the broker's trial rule,
+ *  author "broker-rule") withholds a current head from every read that serves triage, and `reinstate` (ONLY the owner, through
+ *  a draft and Touch ID) gives it back. Both name the chain's HEAD (its last content line, entry or supersede) as target and
+ *  repeat its content, as a retract does; neither moves the head. */
+export type MemoryKind = "entry" | "supersede" | "retract" | "suspend" | "reinstate";
+/** "broker-rule": the broker's own trial rule (RSI R1), the author of `suspend` lines and of nothing else. */
+export type MemoryAuthor = "owner" | "claude-code" | "broker-rule";
 export type MemoryEntry = MemoryContent & {
 	id: string; kind: MemoryKind; target?: string; reason?: string; author: MemoryAuthor; at: string; draft?: string;
 	assertion?: object; prev: string; hash: string;
 };
 /** The owner's explanation conversations (roadmap 3.6): the only conversations a draft may name with by "explain". */
 export const EXPLAIN_CONV_RE = /^explain-[0-9a-f]{10}$/;
-export type DraftSource = { conversation: string; submission?: number; by: "triage" | "claude-code" | "explain" };
+/** RSI R1 Task 2: `trial` (the broker files a draft from a lesson trial's verdict), `historian` (the nightly's historian rules)
+ *  and `lab` (E1: a lesson the lab model wrote from a failed case) are the broker's own filers; none may name an explain-*
+ *  conversation. Only `explain` may (Ruling M of roadmap 3.6). */
+export type DraftSource = { conversation: string; submission?: number; by: "triage" | "claude-code" | "explain" | "trial" | "historian" | "lab" };
+/** The `source.by` values addDraft accepts. */
+export const DRAFT_BY: readonly DraftSource["by"][] = ["triage", "claude-code", "explain", "trial", "historian", "lab"];
+/** RSI R1 Task 2: the kinds a DRAFT may have (never `suspend`: only the broker's rule writes that, straight to the chain). */
+export const DRAFT_KINDS: readonly MemoryKind[] = ["entry", "supersede", "retract", "reinstate"];
 export type DraftStatus = "open" | "confirmed" | "dismissed" | "expired";
 export type MemoryDraft = MemoryContent & {
 	id: string; kind: MemoryKind; target?: string; reason?: string; at: string; expires: string; source: DraftSource; status: DraftStatus;
@@ -222,7 +239,41 @@ function entryShapeWhy(e: Record<string, unknown>): string | null {
 	if (e.kind !== "entry" && !isStr(e.target)) return "a supersede or retract without a target";
 	if (e.author === "owner" && (!isStr(e.draft) || assertionWhy(e.assertion))) return "an owner entry without its draft id or a usable assertion";
 	if (e.author === "claude-code" && (e.draft !== undefined || e.assertion !== undefined)) return "a Claude Code entry with a draft or assertion";
+	// RSI R1 Task 2: the broker's rule confirms nothing with a draft or a passkey; its proof is the broker-signed audit record.
+	if (e.author === "broker-rule" && (e.draft !== undefined || e.assertion !== undefined)) return "a broker-rule line with a draft or assertion";
+	// A suspension always says why (the rule and the nights, fixed text from the broker).
+	if (e.kind === "suspend" && (!isStr(e.reason) || !e.reason)) return "a suspend without a reason";
 	return null;
+}
+
+/** RSI R1 Task 2: the one fold of a verified chain list (the store's current and suspended views; agent/eval/memory-asof.ts keeps
+ *  the same rule over a copy, and tests/eval-memory-test.ts compares them). Per chain root: its head, the last CONTENT line
+ *  (entry or supersede), or null once retracted; and whether the head is suspended (its last line is a `suspend` that no
+ *  `reinstate`, supersede or retract has followed). A suspend or reinstate line never becomes the head itself, so a draft
+ *  filed against the head before a suspension still names it afterwards. Assumes a list load() accepted (targets exist). */
+export function foldHeads(entries: readonly MemoryEntry[]): Map<string, { head: MemoryEntry | null; suspended: boolean }> {
+	const out = new Map<string, { head: MemoryEntry | null; suspended: boolean }>();
+	const rootOf = new Map<string, string>();
+	for (const e of entries) {
+		const root = e.kind === "entry" ? e.id : rootOf.get(e.target!);
+		if (root === undefined) continue; // cannot happen in a verified list
+		rootOf.set(e.id, root);
+		const st = out.get(root) ?? { head: null, suspended: false };
+		if (e.kind === "entry" || e.kind === "supersede") out.set(root, { head: e, suspended: false });
+		else if (e.kind === "retract") out.set(root, { head: null, suspended: false });
+		else if (e.kind === "suspend") out.set(root, { head: st.head, suspended: true });
+		else if (e.kind === "reinstate") out.set(root, { head: st.head, suspended: false });
+	}
+	return out;
+}
+/** The current view of a verified list: every chain's head that is neither retracted nor suspended, in id order. */
+export function currentOf(entries: readonly MemoryEntry[]): MemoryEntry[] {
+	return [...foldHeads(entries).values()].filter((x) => x.head && !x.suspended).map((x) => x.head!).sort((a, b) => idNum(a.id) - idNum(b.id));
+}
+/** RSI R1 Task 2: the suspended heads of a verified list (chains whose last line is `suspend`), in id order: the CONTENT line
+ *  the suspension withholds (a reinstate, supersede or retract targets this id), never the suspend line itself. */
+export function suspendedOf(entries: readonly MemoryEntry[]): MemoryEntry[] {
+	return [...foldHeads(entries).values()].filter((x) => x.head && x.suspended).map((x) => x.head!).sort((a, b) => idNum(a.id) - idNum(b.id));
 }
 
 // ---- file I/O ---------------------------------------------------------------------------------------------------------
@@ -382,6 +433,7 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		const entries: MemoryEntry[] = [];
 		const heads = new Map<string, string>(); // chain root -> current head id (absent once retracted)
 		const rootOf = new Map<string, string>();
+		const suspended = new Set<string>(); // chain roots whose head is suspended (RSI R1 Task 2)
 		let prev = ZERO_HASH;
 		for (let i = 0; i < lines.length; i++) {
 			const e = lines[i] as unknown as MemoryEntry;
@@ -389,17 +441,28 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			if (e.id !== `m${i + 1}`) return { entries, why: `${where}: id ${String(e.id)} out of order (expected m${i + 1})` };
 			if (e.prev !== prev) return { entries, why: `${where} (${e.id}): broken hash link (prev does not match the line before)` };
 			if (typeof e.hash !== "string" || entryHash(e) !== e.hash) return { entries, why: `${where} (${e.id}): hash does not match its content (edited by hand?)` };
-			if (e.kind !== "entry" && e.kind !== "supersede" && e.kind !== "retract") return { entries, why: `${where} (${e.id}): unknown kind` };
-			if (e.author !== "owner" && e.author !== "claude-code") return { entries, why: `${where} (${e.id}): unknown author` };
+			if (e.kind !== "entry" && e.kind !== "supersede" && e.kind !== "retract" && e.kind !== "suspend" && e.kind !== "reinstate") return { entries, why: `${where} (${e.id}): unknown kind` };
+			if (e.author !== "owner" && e.author !== "claude-code" && e.author !== "broker-rule") return { entries, why: `${where} (${e.id}): unknown author` };
+			// RSI R1 Task 2: who may write which kind, re-checked on every read (a hand-written line with a recomputed hash fails
+			// closed): a suspend only by broker-rule, broker-rule nothing else, a reinstate only by the owner.
+			if ((e.kind === "suspend") !== (e.author === "broker-rule")) return { entries, why: `${where} (${e.id}): a suspend line must be written by broker-rule, and broker-rule writes only suspend lines` };
+			if (e.kind === "reinstate" && e.author !== "owner") return { entries, why: `${where} (${e.id}): a reinstate line must be the owner's` };
 			const shape = entryShapeWhy(lines[i]);
 			if (shape) return { entries, why: `${where} (${e.id}): not an entry (${shape})` };
 			if (e.kind === "entry") {
 				heads.set(e.id, e.id); rootOf.set(e.id, e.id);
 			} else {
+				// Every other kind names its chain's HEAD (current or suspended: supersede, retract; current only: suspend;
+				// suspended only: reinstate).
 				const root = typeof e.target === "string" ? rootOf.get(e.target) : undefined;
 				if (!root || heads.get(root) !== e.target) return { entries, why: `${where} (${e.id}): target ${String(e.target)} is not a current entry` };
+				if (e.kind === "suspend" && suspended.has(root)) return { entries, why: `${where} (${e.id}): target ${String(e.target)} is not a current entry (already suspended)` };
+				if (e.kind === "reinstate" && !suspended.has(root)) return { entries, why: `${where} (${e.id}): target ${String(e.target)} is not a suspended entry` };
 				rootOf.set(e.id, root);
-				if (e.kind === "supersede") heads.set(root, e.id); else heads.delete(root);
+				if (e.kind === "supersede") { heads.set(root, e.id); suspended.delete(root); }
+				else if (e.kind === "retract") { heads.delete(root); suspended.delete(root); }
+				else if (e.kind === "suspend") suspended.add(root);
+				else suspended.delete(root); // reinstate
 			}
 			entries.push(e);
 			prev = e.hash;
@@ -412,41 +475,46 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		if (why) throw new MemoryError(500, `memory file is broken: ${why}`);
 		return entries;
 	};
-	/** The current view: the latest line of each chain that is not retracted, in id order of those heads. */
-	const currentOf = (entries: MemoryEntry[]): MemoryEntry[] => {
-		const head = new Map<string, MemoryEntry | null>(); // root -> head (null = retracted)
-		const rootOf = new Map<string, string>();
-		for (const e of entries) {
-			const root = e.kind === "entry" ? e.id : rootOf.get(e.target!)!;
-			rootOf.set(e.id, root);
-			head.set(root, e.kind === "retract" ? null : e);
-		}
-		return [...head.values()].filter((e): e is MemoryEntry => !!e).sort((a, b) => idNum(a.id) - idNum(b.id));
-	};
+	// The current view (latest content line of each chain neither retracted nor suspended) is the module's currentOf above.
 
 	/** Build (never write) the line that appending one entry after `entries` would write. kind entry needs content; supersede
 	 *  needs content and a target that is a CURRENT entry; retract needs a current target and a reason, and repeats the target's
-	 *  content. An owner entry carries the draft id and the passkey assertion it was confirmed with; a Claude Code entry carries
+	 *  content. RSI R1 Task 2: supersede and retract may also name a SUSPENDED head; suspend (broker-rule only) names a current
+	 *  head with a reason; reinstate (owner only) names a suspended head; both repeat the head's content. An owner entry carries the draft id and the passkey assertion it was confirmed with; a Claude Code entry carries
 	 *  neither. Throws a MemoryError on bad input. Task 2 fix round 1 (I2): split out of append() so the broker can build and
 	 *  check a write's audit record BEFORE anything is written (prepare / appendPrepared). */
 	const build = (entries: MemoryEntry[], kind: MemoryKind, content: MemoryContent | null, meta: MemoryMeta): MemoryEntry => {
-		if (kind !== "entry" && kind !== "supersede" && kind !== "retract") throw new MemoryError(400, "kind must be entry, supersede or retract");
-		if (meta?.author !== "owner" && meta?.author !== "claude-code") throw new MemoryError(400, "author must be owner or claude-code");
+		if (kind !== "entry" && kind !== "supersede" && kind !== "retract" && kind !== "suspend" && kind !== "reinstate") throw new MemoryError(400, "kind must be entry, supersede, retract, suspend or reinstate");
+		if (meta?.author !== "owner" && meta?.author !== "claude-code" && meta?.author !== "broker-rule") throw new MemoryError(400, "author must be owner, claude-code or broker-rule");
+		// RSI R1 Task 2 (the same pairing load() re-checks): only the broker's rule suspends and it does nothing else; only the
+		// owner reinstates (a draft confirmed with Touch ID). Claude Code's admin token can write neither.
+		if ((kind === "suspend") !== (meta.author === "broker-rule")) throw new MemoryError(400, "only the broker's rule (broker-rule) writes a suspend, and it writes nothing else");
+		if (kind === "reinstate" && meta.author !== "owner") throw new MemoryError(400, "only the owner reinstates an entry (a draft confirmed with Touch ID)");
+		if (meta.author === "broker-rule" && (meta.assertion !== undefined || meta.draft !== undefined)) throw new MemoryError(400, "a broker-rule line carries no draft or assertion");
 		if (meta.author === "owner") {
 			if (typeof meta.draft !== "string" || !/^d[1-9]\d*$/.test(meta.draft)) throw new MemoryError(400, "an owner entry needs the draft id it was confirmed from");
 			const aw = assertionWhy(meta.assertion);
 			if (aw) throw new MemoryError(400, `an owner entry needs the passkey assertion it was confirmed with: ${aw}`);
 		}
 		if (meta.author === "claude-code" && (meta.assertion !== undefined || meta.draft !== undefined)) throw new MemoryError(400, "a Claude Code entry carries no draft or assertion");
-		const current = currentOf(entries);
+		const folded = foldHeads(entries);
+		/** RSI R1 Task 2: the chain heads a target may name, by state (a suspended head is not current but stays a head). */
+		const heads = [...folded.values()].filter((x) => x.head).map((x) => ({ e: x.head!, suspended: x.suspended }));
 		let body: MemoryContent;
 		let target: string | undefined, reason: string | undefined;
 		if (kind === "entry") {
 			if (meta.target !== undefined || meta.reason !== undefined) throw new MemoryError(400, "a new entry has no target or reason");
 			body = check(content);
 		} else {
-			const t = current.find((e) => e.id === meta.target);
-			if (!t) throw new MemoryError(entries.some((e) => e.id === meta.target) ? 409 : 404, `${String(meta.target)} is not a current entry`);
+			// Supersede and retract: a head that is current OR suspended (design, Resolved item 1). Suspend: a current head only (a
+			// suspended one is 409). Reinstate: a suspended head only (a current one is 409).
+			const h = heads.find((x) => x.e.id === meta.target);
+			const fits = !!h && (kind === "suspend" ? !h.suspended : kind === "reinstate" ? h.suspended : true);
+			if (!fits) {
+				const status = entries.some((e) => e.id === meta.target) ? 409 : 404;
+				throw new MemoryError(status, `${String(meta.target)} is not a ${kind === "reinstate" ? "suspended" : "current"} entry`);
+			}
+			const t = h!.e;
 			// Final review I1 (controller's ruling): Claude Code (the Mac-only admin token) supersedes or retracts only entries
 			// it wrote itself. An entry the owner confirmed with Touch ID changes only by the owner's Touch ID: Claude Code files
 			// a draft for the owner instead (addDraft takes any current target). Checked here, in build, so no batch or route
@@ -459,8 +527,10 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 				body = check(content);
 				if (meta.reason !== undefined) reason = text(meta.reason, "reason", REASON_MAX);
 			} else {
-				if (content !== null && content !== undefined) throw new MemoryError(400, "a retract carries no content");
-				reason = text(meta.reason, "reason", REASON_MAX, { required: true });
+				// Retract, suspend and reinstate repeat the head's content (so every line has one shape and says what it names).
+				if (content !== null && content !== undefined) throw new MemoryError(400, `a ${kind} carries no content`);
+				// A retract and a suspend need a reason (a suspend's is the broker's fixed text); a reinstate may give one.
+				reason = kind === "reinstate" && meta.reason === undefined ? undefined : text(meta.reason, "reason", REASON_MAX, { required: kind !== "reinstate" });
 				body = { match: t.match, title: t.title, cause: t.cause, fix: t.fix, plans: t.plans, refs: t.refs };
 			}
 		}
@@ -617,6 +687,9 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	const allEntries = (): MemoryEntry[] => entriesOrThrow();
 
 	const current = (): MemoryEntry[] => currentOf(readEntries());
+	/** RSI R1 Task 2: the suspended heads (covered entries only, as current()): never served to triage, kept for the owner's page
+	 *  (a reinstate, retract or supersede draft shows the head it names) and the trial queue. */
+	const suspended = (): MemoryEntry[] => suspendedOf(readEntries());
 
 	/** Every line of the chain that `id` belongs to (any member id), oldest first; empty for an unknown id. */
 	const history = (id: string): MemoryEntry[] => {
@@ -693,7 +766,8 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 				// Task 3: evidence, when present, must be { alerts: text[], plans: text[] } (a hand edit of another shape fails closed).
 				const ev = l.evidence;
 				const evBad = ev !== undefined && !(isObj(ev) && strList(ev.alerts) && strList(ev.plans));
-				const shape = evBad ? "bad evidence" : entryShapeWhy({ ...l, author: "claude-code", draft: undefined, assertion: undefined });
+				// RSI R1 Task 2: a draft's kind is one a draft may have (a hand-written suspend draft fails closed).
+				const shape = evBad ? "bad evidence" : !DRAFT_KINDS.includes(l.kind as MemoryKind) ? "unknown kind" : entryShapeWhy({ ...l, author: "claude-code", draft: undefined, assertion: undefined });
 				if (shape || !isStr(l.expires) || !Number.isFinite(Date.parse(l.expires))) throw new MemoryError(500, `drafts file is broken: line ${i + 1} (${l.id}) is not a draft (${shape ?? "bad expiry"})`);
 				// A draft line is written open; one stored with any other status was edited by hand and reads as expired.
 				byId.set(l.id, { ...(l as unknown as MemoryDraft), status: l.status === "open" ? "open" : "expired" });
@@ -756,14 +830,17 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	};
 	const addDraft = (c: MemoryContent | null, source: DraftSource, opts: { kind?: MemoryKind; target?: string; reason?: string; evidence?: unknown } = {}): MemoryDraft => {
 		const kind = opts.kind ?? "entry";
-		if (kind !== "entry" && kind !== "supersede" && kind !== "retract") throw new MemoryError(400, "kind must be entry, supersede or retract");
-		if (!isObj(source) || (source.by !== "triage" && source.by !== "claude-code" && source.by !== "explain")) throw new MemoryError(400, "source.by must be triage, claude-code or explain");
+		// RSI R1 Task 2: a draft may also be a reinstate (of a suspended head); never a suspend (only the broker's rule writes one).
+		if (!DRAFT_KINDS.includes(kind)) throw new MemoryError(400, "kind must be entry, supersede, retract or reinstate");
+		if (!isObj(source) || !DRAFT_BY.includes(source.by)) throw new MemoryError(400, "source.by must be triage, claude-code, explain, trial, historian or lab");
 		const conversation = text(source.conversation, "source.conversation", CONVERSATION_MAX, { required: true });
 		// Explain this (roadmap 3.6, Ruling M): "explain" belongs to the owner's explanation conversations only, and those
 		// conversations never file as triage, so the page's "from an explanation" label cannot be claimed or dodged.
 		const isExplainConv = EXPLAIN_CONV_RE.test(conversation);
 		if (source.by === "explain" && !isExplainConv) throw new MemoryError(400, "source.by explain needs an explain-<10 hex> conversation");
 		if (source.by === "triage" && isExplainConv) throw new MemoryError(400, "an explain-<10 hex> conversation cannot file as triage");
+		// RSI R1 Task 2: the broker's own filers (trial, historian, lab) never name an explanation conversation either.
+		if ((source.by === "trial" || source.by === "historian" || source.by === "lab") && isExplainConv) throw new MemoryError(400, `an explain-<10 hex> conversation cannot file as ${source.by}`);
 		if (source.submission !== undefined && !(Number.isSafeInteger(source.submission) && source.submission >= 0)) throw new MemoryError(400, "source.submission must be a whole number");
 		let body: MemoryContent;
 		let target: string | undefined, reason: string | undefined;
@@ -771,11 +848,19 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			if (opts.target !== undefined) throw new MemoryError(400, "a new entry draft has no target");
 			body = check(c);
 		} else {
-			const t = current().find((e) => e.id === opts.target);
-			if (!t) throw new MemoryError(404, `${String(opts.target)} is not a current entry`);
+			// RSI R1 Task 2: supersede and retract drafts may name a current or a suspended head; a reinstate draft a suspended one
+			// only (a current or retracted entry 409, an unknown id 404). Read from the COVERED entries, as current() is.
+			const es = readEntries();
+			const cur = currentOf(es), sus = suspendedOf(es);
+			const t = (kind === "reinstate" ? sus : [...cur, ...sus]).find((e) => e.id === opts.target);
+			if (!t) {
+				if (kind === "reinstate" && es.some((e) => e.id === opts.target)) throw new MemoryError(409, `${String(opts.target)} is not a suspended entry`);
+				throw new MemoryError(404, `${String(opts.target)} is not a current entry`);
+			}
 			target = t.id;
-			if (kind === "retract") {
-				reason = text(opts.reason, "reason", REASON_MAX, { required: true });
+			if (kind === "retract" || kind === "reinstate") {
+				if (kind === "reinstate" && c !== null && c !== undefined) throw new MemoryError(400, "a reinstate draft carries no content (it repeats the suspended entry)");
+				reason = kind === "reinstate" && opts.reason === undefined ? undefined : text(opts.reason, "reason", REASON_MAX, { required: kind === "retract" });
 				body = { match: t.match, title: t.title, cause: t.cause, fix: t.fix, plans: t.plans, refs: t.refs };
 			} else {
 				body = check(c);
@@ -788,7 +873,13 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		if (open.length >= DRAFTS_OPEN_MAX) throw new MemoryError(409, `${open.length} drafts are already open (at most ${DRAFTS_OPEN_MAX})`, "open_limit");
 		// Task 3 (controller's ruling): ONE open supersede draft per target, whoever filed it.
 		if (kind === "supersede" && open.some((d) => d.kind === "supersede" && d.target === target)) throw new MemoryError(409, `a supersede draft for ${target} is already open`, "target_open");
-		const clash = open.find((d) => d.match.fingerprints?.some((f) => body.match.fingerprints?.includes(f)));
+		// RSI R1 Task 2: and ONE open reinstate draft per suspended head.
+		if (kind === "reinstate" && open.some((d) => d.kind === "reinstate" && d.target === target)) throw new MemoryError(409, `a reinstate draft for ${target} is already open`, "target_open");
+		// Ruling T2a: the broker files a retract AND a reinstate draft for a suspended head (the owner chooses one); a reinstate
+		// draft and another draft naming the SAME target do not clash on the fingerprint (it is the same entry's). Every other
+		// pair is judged as before (a retract and a supersede of one target still clash when they share a fingerprint).
+		const exempt = (d: MemoryDraft) => target !== undefined && d.target === target && (d.kind === "reinstate") !== (kind === "reinstate");
+		const clash = open.find((d) => !exempt(d) && d.match.fingerprints?.some((f) => body.match.fingerprints?.includes(f)));
 		if (clash) throw new MemoryError(409, `draft ${clash.id} is already open for this fingerprint`, "fingerprint_open");
 		const now = deps.now();
 		const next = ds.reduce((n, d) => Math.max(n, idNum(d.id)), 0) + 1;
@@ -830,5 +921,5 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		return d;
 	};
 
-	return { validate, append, prepare, appendPrepared, truncateTo, setAsideTail, entriesSize, serveUpTo, withhold, isHeld: () => held, ownedDraftIds, heldFile, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
+	return { validate, append, prepare, appendPrepared, truncateTo, setAsideTail, entriesSize, serveUpTo, withhold, isHeld: () => held, ownedDraftIds, heldFile, allEntries, current, suspended, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
 }

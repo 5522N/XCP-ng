@@ -23,6 +23,7 @@ function howOf(r) {
 		: r.via === "policy" ? `policy${r.rule_id ? ` ${r.rule_id}` : ""}${r.rule ? ` (${r.rule})` : ""}`
 		: r.via === "unproven" ? "unproven (approved before the trail began)"
 		: r.via === "claude-code" ? "Claude Code (admin token)"
+		: r.via === "broker-rule" ? `broker rule${r.rule ? ` ${r.rule}` : ""} (lesson suspended)`
 		: r.via === "none" ? "none" : "unknown";
 	return r.refused ? `refused at run time after ${base}` : base;
 }
@@ -31,7 +32,7 @@ function howOf(r) {
 function memoryWhatOf(r) {
 	const m = r.memory;
 	if (!m || typeof m !== "object") return "memory write";
-	return `memory write ${m.first === m.last ? m.first : `${m.first}-${m.last}`} (${m.count} entr${m.count === 1 ? "y" : "ies"}) by ${m.author === "owner" ? "the owner" : "Claude Code"}`;
+	return `memory write ${m.first === m.last ? m.first : `${m.first}-${m.last}`} (${m.count} entr${m.count === 1 ? "y" : "ies"}) by ${m.author === "owner" ? "the owner" : m.author === "broker-rule" ? "the broker's trial rule" : "Claude Code"}`;
 }
 /** A status tag's tone for a record's outcome. */
 const toneOf = (o) => (o === "done" ? "ok" : o === "failed" || o === "interrupted" ? "fail" : o === "denied" || o === "expired" || o === "gap" ? "warn" : "info");
@@ -84,7 +85,7 @@ function verifyBlock(v) {
 			h("span", { class: `au-count${["refused", "unproven", "gap"].includes(k) && Number(c[k]) > 0 ? " au-flag" : ""}`, "data-k": k },
 				h("span", { class: "label muted", text: k }), h("span", { class: "num", text: String(c[k] ?? 0) })))),
 		// Final review I3: the incident memory's records, and whether the broker compared entries.jsonl with them.
-		h("div", { id: "au-memory", class: "hint mono", text: `memory ${Number(c.memory) || 0} (owner ${Number(c.memory_owner) || 0}, Claude Code ${Number(c.claude_code) || 0})${v.memory_file === "checked" || v.memory_file === "not checked" ? ` · entries.jsonl ${v.memory_file}` : ""}` }), rf);
+		h("div", { id: "au-memory", class: "hint mono", text: `memory ${Number(c.memory) || 0} (owner ${Number(c.memory_owner) || 0}, Claude Code ${Number(c.claude_code) || 0}${Number(c.memory_broker) ? `, broker rule ${Number(c.memory_broker)}` : ""})${v.memory_file === "checked" || v.memory_file === "not checked" ? ` · entries.jsonl ${v.memory_file}` : ""}` }), rf);
 }
 
 /** The whole tab. `a`: the console's view (or null when the read failed; an older agent answers 404). */

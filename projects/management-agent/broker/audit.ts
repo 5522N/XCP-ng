@@ -26,6 +26,8 @@
 // content hash. verifyChain compares those with entries.jsonl (read with the memory store's own reader), so an unkeyed rewrite
 // or append of the entries file is caught; an owner record's passkey assertion is checked against memory:<drafts>:<content_hash>
 // at the broker's origin only; a Claude Code record carries approval { via: "claude-code" } and rests on the broker's signature.
+// RSI R1 Task 2: a lesson the broker's trial rule suspends is one record with approval { via: "broker-rule", rule } (also resting
+// on the broker's signature alone: no owner or token is involved, and nothing new is signed).
 //
 // Gap records: a gap is written only for a plan id that another record (the per-VM activity log) names, that is not in the
 // chain, and whose plan file is gone. The broker never deletes plan files and keeps no plan index, so in practice a gap
@@ -68,7 +70,14 @@ export type Approval = (PasskeyApproval & { refused?: true })
 	| { via: "policy"; rule: string; rule_id: string; refused?: true; sealed?: boolean }
 	| { via: "none" } | { via: "unproven"; by: string }
 	// Roadmap 3.3: a Claude Code write to the incident memory (the Mac-only admin token). Valid ONLY on a memory record.
-	| { via: "claude-code" };
+	| { via: "claude-code" }
+	// RSI R1 Task 2: the broker's own trial rule suspending a lesson. Valid ONLY on a memory record whose single entry is a
+	// `suspend` line by author broker-rule; its proof is the broker's signature (no owner, no token), like every record's.
+	| { via: "broker-rule"; rule: BrokerRule };
+/** RSI R1 Task 2: the broker's suspension rules (design section 6): a floor verdict, or sustained harm. */
+export const BROKER_RULES = ["trial-floor", "trial-harm"] as const;
+export type BrokerRule = typeof BROKER_RULES[number];
+const isBrokerRule = (x: unknown): x is BrokerRule => typeof x === "string" && (BROKER_RULES as readonly string[]).includes(x);
 
 /** Fix round 1 (5): the broker's ONLY policy approval paths (plans.ts markApproved with a rule id), and the verbs each may
  *  approve. A policy record whose rule id is not here, or whose verb its rule cannot approve, fails verification: a plan-file
@@ -249,11 +258,13 @@ export const memoryPurpose = (drafts: readonly string[], contentHashHex: string)
  *    drafts        owner only: the DRAFT ids confirmed (d<n>), which the purpose names;
  *    assertion     owner only: the verified passkey assertion (PasskeyApproval, origin the broker's). */
 export type MemoryAuditInput = {
-	ids: string[]; entry_hashes: string[]; content_hash: string; author: "owner" | "claude-code";
+	ids: string[]; entry_hashes: string[]; content_hash: string; author: "owner" | "claude-code" | "broker-rule";
 	drafts?: string[]; assertion?: PasskeyApproval;
+	/** RSI R1 Task 2: broker-rule only, the rule that suspended (it goes into the approval). */
+	rule?: BrokerRule;
 };
 /** The `resolved` part of a memory record. */
-export type MemoryResolved = { ids: string[]; entry_hashes: string[]; content_hash: string; author: "owner" | "claude-code"; drafts?: string[] };
+export type MemoryResolved = { ids: string[]; entry_hashes: string[]; content_hash: string; author: "owner" | "claude-code" | "broker-rule"; drafts?: string[] };
 /** The content part of an entry line (what batchHash covers, with the kind and target), in the store's fixed key set. */
 export const entryContent = (e: Record<string, any>): MemoryContent => ({ match: e.match, title: e.title, cause: e.cause, fix: e.fix, plans: e.plans, refs: e.refs });
 
@@ -276,19 +287,27 @@ export function buildMemoryRecord(e: MemoryAuditInput, prev: string, seq: number
 		approval = { via: "passkey", credential: a.credential, purpose: a.purpose, nonce: a.nonce, origin: a.origin, authenticatorData: a.authenticatorData,
 			clientDataJSON: a.clientDataJSON, signature: a.signature, ...(typeof a.approved_at === "string" ? { approved_at: a.approved_at } : {}) };
 	} else if (e.author === "claude-code") {
-		if (e.assertion !== undefined || e.drafts !== undefined) throw new Error("a Claude Code memory record carries no drafts or assertion");
+		if (e.assertion !== undefined || e.drafts !== undefined || e.rule !== undefined) throw new Error("a Claude Code memory record carries no drafts or assertion");
 		approval = { via: "claude-code" };
-	} else throw new Error("a memory record's author must be owner or claude-code");
+	} else if (e.author === "broker-rule") {
+		// RSI R1 Task 2: one suspension per record, by one of the broker's rules, with nothing the owner or a token signed.
+		if (e.assertion !== undefined || e.drafts !== undefined) throw new Error("a broker-rule memory record carries no drafts or assertion");
+		if (!isBrokerRule(e.rule)) throw new Error(`a broker-rule memory record needs its rule (${BROKER_RULES.join(" or ")})`);
+		if (ids.length !== 1) throw new Error("a broker-rule memory record covers exactly one entry (one suspension)");
+		approval = { via: "broker-rule", rule: e.rule };
+	} else throw new Error("a memory record's author must be owner, claude-code or broker-rule");
+	if (e.author !== "broker-rule" && e.rule !== undefined) throw new Error("only a broker-rule memory record names a rule");
 	const resolved: MemoryResolved = { ids: [...ids], entry_hashes: [...hashes], content_hash: e.content_hash, author: e.author, ...(drafts ? { drafts } : {}) };
+	const by = e.author === "owner" ? "the owner (Touch ID)" : e.author === "claude-code" ? "Claude Code" : `the broker's rule ${e.rule}`;
 	return {
 		v: 1, seq, at: now.toISOString(), prev, plan: null, verb: "memory", digest: e.content_hash,
-		summary: `memory: ${ids.length === 1 ? ids[0] : `${ids[0]}-${ids[ids.length - 1]}`} written by ${e.author === "owner" ? "the owner (Touch ID)" : "Claude Code"}`,
+		summary: `memory: ${ids.length === 1 ? ids[0] : `${ids[0]}-${ids[ids.length - 1]}`} written by ${by}`,
 		resolved, approval, outcome: "memory", exit: null, final_line: "", finished_at: null,
 	};
 }
 /** The entries file as the audit verifier reads it (the memory store's own reader, wired in broker.ts): every line in file order
  *  with its id, hash and content, or `why` when the file does not verify (a broken or torn file is an integrity failure). */
-export type MemoryFileView = { entries: { id: string; hash: string; kind: MemoryKind; target?: string; content: MemoryContent }[]; why: string | null };
+export type MemoryFileView = { entries: { id: string; hash: string; kind: MemoryKind; target?: string; content: MemoryContent; /** RSI R1 Task 2 */ author?: string }[]; why: string | null };
 /** The MemoryFileView of a memory store, read ONLY through the store's own reader: verifyFile says whether the whole file
  *  verifies; allEntries gives every verified line in file order, IGNORING the store's read limit (serveUpTo), because the
  *  verifier must see entries no audit record covers. */
@@ -296,7 +315,8 @@ export function memoryFileViewOf(store: { verifyFile(): { ok: boolean; why?: str
 	const v = store.verifyFile();
 	if (!v.ok) return { entries: [], why: v.why ?? "the memory file does not verify" };
 	try {
-		return { entries: store.allEntries().map((e) => ({ id: String(e.id), hash: String(e.hash), kind: e.kind, ...(typeof e.target === "string" ? { target: e.target } : {}), content: entryContent(e) })), why: null };
+		return { entries: store.allEntries().map((e) => ({ id: String(e.id), hash: String(e.hash), kind: e.kind, ...(typeof e.target === "string" ? { target: e.target } : {}), content: entryContent(e),
+			...(typeof e.author === "string" ? { author: e.author } : {}) })), why: null };
 	} catch (e: any) { return { entries: [], why: oneLine(e?.message ?? e, 200) || "the memory file cannot be read" }; }
 }
 /** Roadmap 3.3 fix round 2: every record's seq is its place, its prev the record before's hash, and its hash its content. */
@@ -434,6 +454,10 @@ export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
  *     Code record is approval { via: "claude-code" } (the broker's signature is its proof); with the entries file given, the
  *     content_hash must equal batchHash of the written entries (kind, target, contents) (a content swapped under a kept owner assertion is
  *     proof-failed). Approval via "claude-code" on any other record is proof-failed.
+ *     RSI R1 Task 2: a broker-rule record (a lesson suspended by the trial rule) is approval { via: "broker-rule", rule } with a
+ *     known rule, no drafts and ONE entry id; with the file given that line must be a `suspend` by broker-rule, a suspend line
+ *     under any other record and a reinstate line under a record that is not the owner's are proof-failed. Counted under
+ *     `memory` and `memory_broker`. Approval via "broker-rule" on a plan record is an unknown kind (proof-failed).
  *   - INTEGRITY, with `opts.memory` (the entries file through the memory store's reader; controller ruling 1): the file must
  *     verify, every id and entry hash the memory records name must be the file's line at that place, and every line of the file
  *     must be covered by a record. A rewrite or an append without the broker is named by the seq of the record it disagrees
@@ -454,7 +478,7 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 	// counts the passkey approvals proven only by a RETIRED credential (they rest on passkeys-retired.json).
 	// Roadmap 3.3: `memory` counts memory records that prove out, `memory_owner` / `claude_code` by author (an owner's memory
 	// confirmation is NOT counted under `passkey`, which stays the plans' passkey approvals).
-	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0, retired: 0, memory: 0, memory_owner: 0, claude_code: 0 };
+	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0, retired: 0, memory: 0, memory_owner: 0, claude_code: 0, memory_broker: 0 };
 	// Roadmap 3.3: the memory file as given (null/undefined: not compared), the memory records' (seq, id, hash) in chain order,
 	// and the next entry id a memory record must start at.
 	const memFile = opts.memory ?? null;
@@ -499,14 +523,43 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 			}
 			return null;
 		};
+		/** RSI R1 Task 2, with the file given: the kinds only their own writer may write. A suspend line (and any broker-rule line)
+		 *  only under a broker-rule record, whose one line must be exactly that; a reinstate line only under an owner record.
+		 *  (Without the file, load()'s same pairing is the guard: the file a verify reads must load first.) */
+		const kindProblem = () => {
+			if (!memFile || memFile.why) return null;
+			const lines = ids.map((id) => memFile.entries[idNumber(id) - 1]);
+			if (!lines.every((l, i) => l && l.id === ids[i] && l.hash === hashes[i])) return null; // named by the file comparison after the walk
+			const author = res!.author;
+			if (author === "broker-rule") {
+				const l = lines[0]!;
+				if (lines.length !== 1 || l.kind !== "suspend" || (l.author !== undefined && l.author !== "broker-rule")) return proof("a broker-rule approval over a line that is not one suspend line by broker-rule");
+				return null;
+			}
+			if (lines.some((l) => l!.kind === "suspend" || l!.author === "broker-rule")) return proof(`a suspend line under a ${author === "owner" ? "owner" : "Claude Code"} record: only the broker's rule writes one`);
+			if (author !== "owner" && lines.some((l) => l!.kind === "reinstate")) return proof("a reinstate line under a record that is not the owner's");
+			return null;
+		};
+		if (res!.author === "broker-rule") {
+			if (!a || a.via !== "broker-rule" || !isBrokerRule(a.rule)) return proof("a broker-rule memory record without a broker-rule approval naming a known rule (trial-floor, trial-harm)");
+			if (res!.drafts !== undefined || ids.length !== 1) return proof("a broker-rule memory record with draft ids or more than one entry");
+			const kp = kindProblem();
+			if (kp) return kp;
+			const cp = contentProblem();
+			if (cp) return cp;
+			counts.memory++; counts.memory_broker++;
+			return null;
+		}
 		if (res!.author === "claude-code") {
 			if (!a || a.via !== "claude-code" || res!.drafts !== undefined) return proof("a Claude Code memory record with another approval or with drafts");
+			const kp = kindProblem();
+			if (kp) return kp;
 			const cp = contentProblem();
 			if (cp) return cp;
 			counts.memory++; counts.claude_code++;
 			return null;
 		}
-		if (res!.author !== "owner") return proof("a memory record whose author is neither the owner nor Claude Code");
+		if (res!.author !== "owner") return proof("a memory record whose author is neither the owner, Claude Code nor the broker's rule");
 		if (!a || a.via !== "passkey") return proof("an owner memory record without the owner's passkey approval");
 		if (a.origin !== MEMORY_ORIGIN) return proof(`an owner memory confirmation at origin ${oneLine(a.origin, 60)}: only the broker's origin confirms memory`);
 		const drafts = Array.isArray(res!.drafts) ? res!.drafts : [];
@@ -520,6 +573,8 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 		const t = [a.approved_at, r.at].find((x) => typeof x === "string" && Number.isFinite(Date.parse(x))) ?? null;
 		const tp = credentialTimeProblem(cred, t);
 		if (tp) return tp;
+		const kp = kindProblem();
+		if (kp) return kp;
 		const cp = contentProblem();
 		if (cp) return cp;
 		counts.memory++; counts.memory_owner++;
@@ -776,16 +831,17 @@ export function lightApproval(a: Approval | undefined | null): Record<string, un
 	return a?.via === "passkey" ? { via: a.via, origin: a.origin, passkey_id: `${String(a.credential).slice(0, 8)}…`, ...refused }
 		: a?.via === "policy" ? { via: a.via, rule: a.rule, rule_id: (a as any).rule_id, ...(typeof (a as any).sealed === "boolean" ? { sealed: (a as any).sealed } : {}), ...refused }
 		: a?.via === "unproven" ? { via: a.via, by: (a as any).by }
-		: a?.via === "claude-code" ? { via: "claude-code" } : { via: a?.via ?? "none" };
+		: a?.via === "claude-code" ? { via: "claude-code" }
+		: a?.via === "broker-rule" ? { via: "broker-rule", rule: isBrokerRule((a as any).rule) ? (a as any).rule : "unknown" } : { via: a?.via ?? "none" };
 }
 /** Final review I3: a memory record's facts for the light view (the agent's Audit tab, agent_audit, the CLI): who wrote it, the
  *  first and last entry id and how many, from the record's `resolved` (no entry text, no assertion). Empty for any other record
  *  or a memory record of another shape (the verifier, not the view, judges those). */
-export function lightMemory(r: AuditRecord): { memory?: { author: "owner" | "claude-code"; first: string; last: string; count: number } } {
+export function lightMemory(r: AuditRecord): { memory?: { author: "owner" | "claude-code" | "broker-rule"; first: string; last: string; count: number } } {
 	const res = (r as any)?.resolved;
 	if (r?.outcome !== "memory" || !res || typeof res !== "object") return {};
 	const ids = Array.isArray(res.ids) ? res.ids.filter((x: unknown) => typeof x === "string" && /^m[1-9]\d{0,8}$/.test(x)) : [];
-	if (!ids.length || (res.author !== "owner" && res.author !== "claude-code")) return {};
+	if (!ids.length || (res.author !== "owner" && res.author !== "claude-code" && res.author !== "broker-rule")) return {};
 	return { memory: { author: res.author, first: ids[0], last: ids[ids.length - 1], count: ids.length } };
 }
 export function createAudit(d: AuditDeps) {

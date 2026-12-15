@@ -52,9 +52,10 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
 export const VIEW_RECORDS = 20;
 
 /** How a plan was approved, as each surface names it. `refused`: an approval the broker refused to run on (nothing ran). */
-export type AuditVia = "passkey" | "policy" | "none" | "unproven" | "claude-code" | "unknown";
+/** RSI R1 Task 2: "broker-rule" is the broker's trial rule suspending a lesson (a memory record only). */
+export type AuditVia = "passkey" | "policy" | "none" | "unproven" | "claude-code" | "broker-rule" | "unknown";
 /** A memory record's facts (final review I3): who wrote it, the first and last entry id, how many entries. */
-export type AuditMemory = { author: "owner" | "claude-code"; first: string; last: string; count: number };
+export type AuditMemory = { author: "owner" | "claude-code" | "broker-rule"; first: string; last: string; count: number };
 export type AuditRow = {
 	seq: number; at: string | null; plan: string | null; verb: string | null; outcome: string; exit: number | null;
 	finished_at: string | null; late: boolean; via: AuditVia; refused: boolean;
@@ -68,7 +69,7 @@ export type AuditRow = {
 	memory: AuditMemory | null;
 };
 /** The verifier's counts (broker audit.ts verifyChain). */
-export const COUNT_KEYS = ["records", "passkey", "policy", "none", "refused", "unproven", "late", "genesis", "gap", "retired", "memory", "memory_owner", "claude_code"] as const;
+export const COUNT_KEYS = ["records", "passkey", "policy", "none", "refused", "unproven", "late", "genesis", "gap", "retired", "memory", "memory_owner", "claude_code", "memory_broker"] as const;
 /** Approval follow-up F1: the fixed words every surface uses (web/audit.js and broker approve-web/common.js hold copies). */
 export const PROOF_FAILED_WORDS = "NOT proven: looks like a rewrite by someone holding the broker's audit key";
 export const KEY_MISSING_WORDS = "cannot be checked: signed by a passkey that is no longer registered or retired";
@@ -119,13 +120,15 @@ const PASSKEY_RE = /^([A-Za-z0-9_-]{1,8})…?$/;
 const ORIGINS = new Set(["http://localhost:8470", "http://localhost:8471"]);
 /** A policy rule id (broker audit.ts POLICY_RULES keys: lower-case words joined by hyphens). */
 const RULE_ID_RE = /^[a-z][a-z-]{0,30}$/;
-const VIAS = new Set<AuditVia>(["passkey", "policy", "none", "unproven", "claude-code"]);
+const VIAS = new Set<AuditVia>(["passkey", "policy", "none", "unproven", "claude-code", "broker-rule"]);
+/** RSI R1 Task 2: the broker's suspension rules (broker audit.ts BROKER_RULES). */
+const BROKER_RULE_RE = /^trial-(floor|harm)$/;
 /** An entry id as the broker writes them (memory.ts: m1, m2, …). */
 const MEM_ID_RE = /^m[1-9]\d{0,8}$/;
 /** A memory record's facts read field by field (the broker's light `memory`, or this module's own row's), else null. */
 function memoryOf(x: unknown): AuditMemory | null {
 	if (!isObj(x)) return null;
-	const author = x.author === "owner" || x.author === "claude-code" ? x.author : null;
+	const author = x.author === "owner" || x.author === "claude-code" || x.author === "broker-rule" ? x.author : null;
 	const first = pick(x.first, MEM_ID_RE), last = pick(x.last, MEM_ID_RE), count = nat(x.count);
 	return author && first && last && count !== null && count >= 1 && count <= 1000 ? { author, first, last, count } : null;
 }
@@ -185,7 +188,7 @@ function rowOf(r: unknown): AuditRow | null {
 		seq, at: iso(r.at), plan: pick(r.plan, PLAN_RE), verb: pick(r.verb, VERB_RE), outcome,
 		exit: typeof r.exit === "number" && Number.isInteger(r.exit) && r.exit >= -1 && r.exit <= 255 ? r.exit : null,
 		finished_at: iso(r.finished_at), late: r.late === true, via, refused,
-		rule: via === "policy" ? (clean(a ? a.rule : r.rule, 120) || null) : null,
+		rule: via === "policy" ? (clean(a ? a.rule : r.rule, 120) || null) : via === "broker-rule" ? pick(a ? a.rule : r.rule, BROKER_RULE_RE) : null,
 		rule_id: ruleId,
 		passkey: via === "passkey" && m ? m[1] : null,
 		origin: via === "passkey" && typeof origin === "string" && ORIGINS.has(origin) ? origin : null,
@@ -221,6 +224,7 @@ export function howText(r: AuditRow): string {
 		: r.via === "policy" ? `policy${r.rule_id ? ` ${r.rule_id}` : ""}${r.rule ? ` (${r.rule})` : ""}`
 		: r.via === "unproven" ? "unproven (approved before the trail began)"
 		: r.via === "claude-code" ? "Claude Code (admin token)"
+		: r.via === "broker-rule" ? `broker rule${r.rule ? ` ${r.rule}` : ""} (lesson suspended)`
 		: r.via === "none" ? "none" : "unknown";
 	return r.refused ? `refused at run time after ${base}` : base;
 }
@@ -230,7 +234,7 @@ export function howText(r: AuditRow): string {
 export function memoryWhat(r: AuditRow): string {
 	const m = r.memory;
 	if (!m) return "memory write";
-	return `memory write ${m.first === m.last ? m.first : `${m.first}-${m.last}`} (${m.count} entr${m.count === 1 ? "y" : "ies"}) by ${m.author === "owner" ? "the owner" : "Claude Code"}`;
+	return `memory write ${m.first === m.last ? m.first : `${m.first}-${m.last}`} (${m.count} entr${m.count === 1 ? "y" : "ies"}) by ${m.author === "owner" ? "the owner" : m.author === "broker-rule" ? "the broker's trial rule" : "Claude Code"}`;
 }
 /** The one-word kind of approval (MCP and tests): passkey, policy, none, unproven, claude-code, refused or unknown. */
 export const howWord = (r: AuditRow): string => (r.refused ? "refused" : r.via);
@@ -264,7 +268,8 @@ export function verifyText(v: AuditVerify | null): string | null {
 	}
 	const c = v.counts;
 	// Final review I3: the memory records' counts, and whether the broker compared entries.jsonl with them.
-	const mem = `; memory ${c.memory} (owner ${c.memory_owner}, Claude Code ${c.claude_code})${v.memory_file ? `, entries.jsonl ${v.memory_file}` : ""}`;
+	// RSI R1 Task 2: the broker's suspensions are named only when there are any (the line is unchanged otherwise).
+	const mem = `; memory ${c.memory} (owner ${c.memory_owner}, Claude Code ${c.claude_code}${c.memory_broker ? `, broker rule ${c.memory_broker}` : ""})${v.memory_file ? `, entries.jsonl ${v.memory_file}` : ""}`;
 	return `verifies: head ${v.head ? `seq ${v.head.seq} hash ${v.head.hash}` : "none"}; ${c.records} records: passkey ${c.passkey}, policy ${c.policy}, none ${c.none}, refused ${c.refused}, unproven ${c.unproven}, genesis ${c.genesis}, gap ${c.gap}, late ${c.late}${mem}; ${v.anchors} anchor${v.anchors === 1 ? "" : "s"} checked`
 		+ `${c.retired ? `; ${c.retired} approval${c.retired === 1 ? " rests" : "s rest"} on retired passkeys` : ""}${rf}`;
 }

@@ -73,7 +73,7 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
-import { activityPlanIds, anchorText, buildMemoryRecord, createAudit, entryContent, memoryPurpose, ZERO_HASH, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
+import { activityPlanIds, anchorText, BROKER_RULES, buildMemoryRecord, createAudit, entryContent, memoryPurpose, ZERO_HASH, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type BrokerRule, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
 import { batchHash, compareDraftIds, EXPLAIN_CONV_RE, createMemory, MEMORY_WITHHELD, MemoryError, MATCH_ALERTS_MAX, sortDraftIds, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
 import { deriveSealKey } from "./policyseal.ts";
 import { auditSelftest } from "./audit-selftest.ts";
@@ -2436,9 +2436,21 @@ export type MemoryWriteItem = { kind: MemoryKind; content: MemoryContent | null;
  *     line and one fixed-text push. The cut entries were never acknowledged or served. If even the cut fails, the uncovered
  *     tail is never served (reads are limited to covered entries) and the next write or start cuts it.
  * Owner batches: one item per draft, in draft-id order, with meta { author: "owner", draft, assertion }.
+ * RSI R1 Task 2: the third writer is the broker's own trial rule (`{ author: "broker-rule", rule }`): exactly ONE `suspend` item
+ * with meta { author: "broker-rule", target, reason } (the reason is the caller's fixed text), one audit record approved
+ * { via: "broker-rule", rule }. No route reaches it: only the broker's trial tick (Task 5) calls it.
+ * Every item's meta.author must be the record's author (refused 400 before anything is written).
  */
 export async function memoryWrite(items: MemoryWriteItem[],
-	rec: { author: "claude-code" } | { author: "owner"; drafts: string[]; assertion: PasskeyApproval; content_hash: string }): Promise<MemoryEntry[]> {
+	rec: { author: "claude-code" } | { author: "owner"; drafts: string[]; assertion: PasskeyApproval; content_hash: string }
+		| { author: "broker-rule"; rule: BrokerRule }): Promise<MemoryEntry[]> {
+	// RSI R1 Task 2: the record's writer and its items' writers are one (checked before the audit gate, so a malformed call is a
+	// 400 whatever the trail's state); a broker-rule write is one suspension by a known rule.
+	if (!Array.isArray(items) || items.some((it) => it?.meta?.author !== rec?.author)) throw new VerbError(400, "every entry's author must be the write's author; nothing was written");
+	if (rec.author === "broker-rule") {
+		if (!(BROKER_RULES as readonly string[]).includes((rec as any).rule)) throw new VerbError(400, `a broker-rule write names its rule (${BROKER_RULES.join(" or ")}); nothing was written`);
+		if (items.length !== 1 || items[0].kind !== "suspend") throw new VerbError(400, "a broker-rule write is exactly one suspend; nothing was written");
+	}
 	await memoryWritable();
 	const m = MEM();
 	// Fix round 2: an owner batch is one item per confirmed draft, in the same order as rec.drafts (the purpose binds only
@@ -2455,7 +2467,9 @@ export async function memoryWrite(items: MemoryWriteItem[],
 	if (rec.author === "owner" && rec.content_hash !== ch) throw new VerbError(409, "the confirmed content hash does not match the entries to be written; nothing was written");
 	const input: MemoryAuditInput = rec.author === "owner"
 		? { ids: lines.map((e) => e.id), entry_hashes: lines.map((e) => e.hash), content_hash: ch, author: "owner", drafts: rec.drafts, assertion: rec.assertion }
-		: { ids: lines.map((e) => e.id), entry_hashes: lines.map((e) => e.hash), content_hash: ch, author: "claude-code" };
+		: rec.author === "broker-rule"
+			? { ids: lines.map((e) => e.id), entry_hashes: lines.map((e) => e.hash), content_hash: ch, author: "broker-rule", rule: rec.rule }
+			: { ids: lines.map((e) => e.id), entry_hashes: lines.map((e) => e.hash), content_hash: ch, author: "claude-code" };
 	try { buildMemoryRecord(input, ZERO_HASH, 0, new Date()); }
 	catch (e: any) { throw new VerbError(400, `the audit record for this write would not verify (${String(e?.message ?? e).slice(0, 160)}); nothing was written`); }
 	const before = m.verifyFile().count;
@@ -2564,6 +2578,7 @@ export function ceremonyMemoryOf(m: MemoryStore): CeremonyMemory {
 	const r = <T>(fn: () => T): T => { memoryHoldRefresh(m); return fn(); };
 	return { openDrafts: () => r(() => m.openDrafts()), getDraft: (id: string) => r(() => m.getDraft(id)), validate: (c: unknown) => m.validate(c),
 		setDraft: (id, status) => r(() => m.setDraft(id, status)), ownedDrafts: () => r(() => m.ownedDraftIds()), current: () => r(() => m.current()),
+		suspended: () => r(() => m.suspended()), // RSI R1 Task 2: a draft may name a suspended head
 		write: (items, rec) => memoryWrite(items as MemoryWriteItem[], rec as any) };
 }
 /**
@@ -3614,6 +3629,113 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			check("memory T3 fix 2 (N5): with the entries file unreadable, dismissing a draft is refused (409, the same fixed text) and the draft stays open",
 				disBroken.status === 409 && J(disBroken.text)?.error === MEMORY_WITHHELD && mm.getDraft(dB.id)?.status === "open", `${disBroken.status} ${disBroken.text.slice(0, 120)}`);
 		} finally { memory = savedMem; audit = savedAudit; rmSync(dn, { recursive: true, force: true }); }
+	}
+	// ---- RSI R1 Task 2: suspend (the broker's rule) and reinstate (the owner's Touch ID), through the REAL write path
+	// (memoryWrite, a scratch audit trail with the broker-rule approval, memoryRepair) and the real server's routes and ceremony.
+	{
+		const savedMem = memory, savedAudit = audit, savedPush = pushSenderOne;
+		const rp: string[] = [];
+		pushSenderOne = { send: async (_p: number, title: string) => { rp.push(title); return "sent"; }, flush: async () => {} } as any;
+		const dn = join(tmpdir(), `vmh000-memory-r1-selftest-${process.pid}`);
+		rmSync(dn, { recursive: true, force: true });
+		mkdirSync(join(dn, "audit"), { recursive: true }); mkdirSync(join(dn, "plans"), { recursive: true });
+		const kn = generateKeyPairSync("ed25519").privateKey;
+		writeFileSync(join(dn, "audit", "key.pub"), publicPem(kn));
+		const chain = join(dn, "audit", "chain.jsonl");
+		let failNext = false;
+		const io = { write: (fd: number, b: Buffer) => { if (failNext) { failNext = false; return 0; } return writeSync(fd, b); } };
+		const startAudit = (key: any = kn) => { const a = createAudit({ file: chain, pubFile: join(dn, "audit", "key.pub"), key, keyNote: "no audit key (selftest)", planDir: join(dn, "plans"), scrub: (t: string) => scrub(t),
+			logmd: async () => true, logText: () => "", warn: () => {}, memory: auditMemoryView, verifyCacheMs: 0, appendIo: io }); a.start(); audit = a; return a; };
+		const verifyNow = () => (audit!.view(1, { credentials: passkeyCredentials(), retiredError: null }) as any).verify;
+		const cc = (n: number, fp?: string) => ({ match: { duty: "health", pattern: `suspend case ${n}`, ...(fp ? { fingerprints: [fp] } : {}) }, title: `Suspend case ${n}`, cause: `Cause ${n}.`, fix: "", plans: [], refs: [] });
+		const sus = (target: string, rule: "trial-floor" | "trial-harm" = "trial-floor") => memoryWrite([{ kind: "suspend", content: null, meta: { author: "broker-rule", target, reason: `${rule}: selftest nights` } }], { author: "broker-rule", rule });
+		const status = async (fn: () => Promise<unknown>) => { try { await fn(); return 0; } catch (e: any) { return e?.status ?? -1; } };
+		const T = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+		const AH = { authorization: `Bearer ${adminToken!.toString()}`, "content-type": "application/json" };
+		const postJ = async (path: string, h: Record<string, string>, body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: h, body: JSON.stringify(body) }); return { status: r.status, text: await r.text() }; };
+		try {
+			memory = memoryStoreAt(join(dn, "memory"), join(dn, "plans"));
+			const mm = memory;
+			startAudit();
+			await memoryRepair("selftest start");
+			await memoryWrite([{ kind: "entry", content: cc(1, "7777777777777777") as any, meta: { author: "claude-code" } }], { author: "claude-code" }); // m1
+			const c0 = chainCount();
+			const [s2] = await sus("m1");
+			const last = (audit!.view(1, { credentials: [], retiredError: null }) as any).records?.[0];
+			const g = J((await get("/v1/memory")).text), gh = J((await get("/v1/memory?history=m1")).text);
+			const gm = J((await get(`/v1/memory?match=${encodeURIComponent(JSON.stringify([{ duty: "health", text: "suspend case 1", fingerprint: "7777777777777777" }]))}`)).text);
+			const v1 = verifyNow();
+			check("memory R1: a suspension through memoryWrite is ONE line (m2 suspend of m1 by broker-rule) and ONE audit record approved via broker-rule (trial-floor); the full verify passes both ways (memory_broker 1)",
+				s2?.id === "m2" && s2.kind === "suspend" && s2.author === "broker-rule" && s2.target === "m1" && chainCount() === c0 + 1 && last?.outcome === "memory" && last?.approval?.via === "broker-rule"
+					&& last?.approval?.rule === "trial-floor" && last?.memory?.author === "broker-rule" && v1?.ok === true && v1?.memory_file === "checked" && v1?.counts?.memory_broker === 1,
+				`${JSON.stringify(last).slice(0, 200)} ${JSON.stringify(v1).slice(0, 200)}`);
+			check("memory R1: GET /v1/memory serves no suspended entry (current, ?match); ?history=m1 shows the entry and its suspension",
+				Array.isArray(g?.current) && g.current.length === 0 && Array.isArray(gm?.current) && gm.current.length === 0 && (gh?.history ?? []).map((x: any) => `${x.id}:${x.kind}`).join() === "m1:entry,m2:suspend",
+				`${JSON.stringify(g).slice(0, 120)} ${JSON.stringify(gh).slice(0, 160)}`);
+			const size1 = statSync(mm.entriesFile).size, c1 = chainCount();
+			const refused = [
+				await status(() => sus("m1")), // already suspended
+				await status(() => memoryWrite([{ kind: "suspend", content: null, meta: { author: "broker-rule", target: "m1", reason: "x" } }, { kind: "suspend", content: null, meta: { author: "broker-rule", target: "m1", reason: "y" } }], { author: "broker-rule", rule: "trial-floor" })),
+				await status(() => memoryWrite([{ kind: "entry", content: cc(5) as any, meta: { author: "broker-rule" } }], { author: "broker-rule", rule: "trial-floor" })),
+				await status(() => memoryWrite([{ kind: "suspend", content: null, meta: { author: "claude-code", target: "m1", reason: "x" } }], { author: "broker-rule", rule: "trial-floor" })),
+				await status(() => memoryWrite([{ kind: "suspend", content: null, meta: { author: "broker-rule", target: "m1", reason: "x" } }], { author: "broker-rule", rule: "trial-whim" } as any)),
+				await status(() => memoryWrite([{ kind: "suspend", content: null, meta: { author: "broker-rule", target: "m1", reason: "x" } }], { author: "claude-code" })),
+				await status(() => memoryWrite([{ kind: "suspend", content: null, meta: { author: "claude-code", target: "m1", reason: "x" } }], { author: "claude-code" })),
+				await status(() => memoryWrite([{ kind: "reinstate", content: null, meta: { author: "claude-code", target: "m1" } }], { author: "claude-code" })),
+			];
+			check("memory R1: memoryWrite refuses a second suspension (409), two items, another kind, an item author other than broker-rule, an unknown rule, and any suspend or reinstate by Claude Code (400); nothing written, no record",
+				refused.join() === "409,400,400,400,400,400,400,400" && statSync(mm.entriesFile).size === size1 && chainCount() === c1, refused.join());
+			const routes = [
+				await postJ("/v1/admin/memory/draft", AH, { kind: "reinstate", target: "m1" }), await postJ("/v1/admin/memory/draft", AH, { kind: "suspend", target: "m1", reason: "x" }),
+				await postJ("/v1/memory/drafts", T, { kind: "reinstate", target: "m1", source: { conversation: "triage" } }), await postJ("/v1/memory/drafts", T, { kind: "suspend", target: "m1", reason: "x", source: { conversation: "triage" } }),
+				await postJ("/v1/admin/memory/suspend", AH, { target: "m1", reason: "x" }), await postJ("/v1/admin/memory/reinstate", AH, { target: "m1" }),
+			];
+			check("memory R1: no route writes a suspend or a reinstate: the admin and agent draft routes answer 400 for both kinds, the admin routes have no suspend or reinstate verb (404); nothing written",
+				routes.map((r) => r.status).join() === "400,400,400,400,404,404" && statSync(mm.entriesFile).size === size1 && mm.drafts().length === 0, routes.map((r) => `${r.status} ${r.text.slice(0, 60)}`).join(" | "));
+			// Review Focus 3 through the real ceremony: a retract, a reinstate and a supersede draft of the suspended m1.
+			const src = { conversation: "trials", by: "trial" } as any;
+			const dRet = mm.addDraft(null, src, { kind: "retract", target: "m1", reason: "Suspended by the trial rule." });
+			const dRei = mm.addDraft(null, src, { kind: "reinstate", target: "m1" });
+			const dSup = mm.addDraft(cc(11) as any, src, { kind: "supersede", target: "m1", reason: "clearer" });
+			const supItem = { id: dSup.id, content: { match: dSup.match, title: dSup.title, cause: dSup.cause, fix: dSup.fix, plans: dSup.plans } };
+			const three = [{ id: dRet.id }, { id: dRei.id }, supItem];
+			const o3 = J((await post("/ceremony/memory/options", { drafts: three })).text);
+			const c3 = await post("/ceremony/memory/confirm", { drafts: three, assertion: softAssertion(kr, o3?.publicKey?.challenge, ORIGIN_BROKER) });
+			check("memory R1 (Review Focus 3): the three drafts in ONE batch prepare in order and the later ones no longer name a head: 409, nothing written, no record, all three open; the verify still passes both ways",
+				c3.status === 409 && statSync(mm.entriesFile).size === size1 && chainCount() === c1 && [dRet, dRei, dSup].every((d) => mm.getDraft(d.id)?.status === "open") && verifyNow()?.ok === true,
+				`${c3.status} ${c3.text.slice(0, 160)}`);
+			const two = [{ id: dRei.id }, supItem];
+			const o2 = J((await post("/ceremony/memory/options", { drafts: two })).text);
+			const c2 = await post("/ceremony/memory/confirm", { drafts: two, assertion: softAssertion(kr, o2?.publicKey?.challenge, ORIGIN_BROKER) });
+			const v2 = verifyNow();
+			const lastOwner = (audit!.view(1, { credentials: [], retiredError: null }) as any).records?.[0];
+			check("memory R1 (Review Focus 3): the reinstate + supersede pair is ONE owner record (m3 reinstate, m4 supersede of m1); m4 current, nothing suspended; the full verify passes both ways (memory 3: broker 1, owner 1, Claude Code 1)",
+				c2.status === 200 && chainCount() === c1 + 1 && lastOwner?.approval?.via === "passkey" && lastOwner?.memory?.author === "owner" && lastOwner?.memory?.count === 2
+					&& mm.allEntries().map((e) => `${e.id}:${e.kind}`).join() === "m1:entry,m2:suspend,m3:reinstate,m4:supersede" && mm.current().map((e) => e.id).join() === "m4" && mm.suspended().length === 0
+					&& v2?.ok === true && v2?.counts?.memory === 3 && v2?.counts?.memory_broker === 1 && v2?.counts?.memory_owner === 1 && v2?.counts?.claude_code === 1,
+				`${c2.status} ${c2.text.slice(0, 160)} ${JSON.stringify(v2).slice(0, 200)}`);
+			const oLeft = await post("/ceremony/memory/options", { drafts: [{ id: dRet.id }] });
+			check("memory R1: the retract draft of m1 left over is refused (409, target gone) and stays open", oLeft.status === 409 && mm.getDraft(dRet.id)?.status === "open", `${oLeft.status}`);
+			mm.setDraft(dRet.id, "dismissed");
+			// An audit record that fails after the suspend line was appended: the line is cut back, m4 is current again, one push.
+			const size2 = statSync(mm.entriesFile).size;
+			failNext = true;
+			const sf = await status(() => sus("m4", "trial-harm"));
+			check("memory R1: a suspension whose audit record fails is cut back (500, same size), m4 stays current and served, one fixed-text push; the verify passes",
+				sf === 500 && statSync(mm.entriesFile).size === size2 && mm.current().map((e) => e.id).join() === "m4" && rp.filter((t) => t === MEMORY_CUT_PUSH_TITLE).length === 1 && verifyNow()?.ok === true, `${sf} ${rp.join("|")}`);
+			// A suspend line on disk with no record (a crash between the two writes): cut aside at the next repair, m4 current again.
+			mm.append("suspend", null, { author: "broker-rule", target: "m4", reason: "crash between the writes" });
+			const held = mm.current().length === 1; // the uncovered line is never served: reads stop at the covered entries
+			startAudit(); // the next broker start: the chain (now an existing file) is read whole, so its coverage may be trusted for a cut
+			const r = await memoryRepair("broker start");
+			check("memory R1: an uncovered suspend line (no audit record) never takes effect: reads ignore it, the next repair cuts it aside, m4 stays current and the verify passes",
+				held && r === null && mm.verifyFile().count === 4 && mm.current().map((e) => e.id).join() === "m4" && verifyNow()?.ok === true, `${r} ${mm.verifyFile().count}`);
+			// No audit key: every write is refused with 503 before anything is written, a suspension included.
+			startAudit(null);
+			const size3 = statSync(mm.entriesFile).size;
+			const s503 = await status(() => sus("m4"));
+			check("memory R1: with no audit key a suspension is refused 503 and nothing is written", s503 === 503 && statSync(mm.entriesFile).size === size3, String(s503));
+		} finally { memory = savedMem; audit = savedAudit; pushSenderOne = savedPush; rmSync(dn, { recursive: true, force: true }); }
 	}
 }
 

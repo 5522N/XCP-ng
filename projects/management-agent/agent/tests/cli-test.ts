@@ -731,6 +731,32 @@ try {
 			const m5 = await verifyAuditFiles(paths);
 			check("audit verify (I2): without the memory folder the OK line says entries.jsonl was not checked", m5.code === 0 && /entries\.jsonl not checked: no memory folder was given/.test(m5.lines[0]), JSON.stringify(m5));
 			check("auditPaths (I2): the memory folder is the state folder's memory/", auditPaths({}).memory.endsWith(".local/share/vmh000-xcpng/memory"));
+			// RSI R1 Task 2: a lesson suspended by the broker's trial rule (approval via broker-rule) verifies here too, and the OK line
+			// counts it; a suspend line no record covers fails.
+			{
+				const sdir = join(home, "memory-suspend");
+				const ss = mem.createMemory(sdir, deps);
+				const s1 = ss.append("entry", content(1), { author: "claude-code" });
+				const s2 = ss.append("suspend" as any, null, { author: "broker-rule", target: "m1", reason: "trial-floor: floor on 2026.12.16" } as any);
+				const recsS = [...recs];
+				const addS = (u: any) => { recsS.push(audit.sealRecord({ ...u, seq: recsS.length, prev: recsS[recsS.length - 1].hash }, key)); };
+				addS(audit.buildMemoryRecord({ ids: [s1.id], entry_hashes: [s1.hash], content_hash: mem.batchHash([s1]), author: "claude-code" }, "", 0, new Date("2026-12-13T10:03:00.000Z")));
+				addS(audit.buildMemoryRecord({ ids: [s2.id], entry_hashes: [s2.hash], content_hash: mem.batchHash([s2]), author: "broker-rule", rule: "trial-floor" } as any, "", 0, new Date("2026-12-13T10:04:00.000Z")));
+				writeChain(recsS);
+				writeFileSync(logmd, anchorLine(4, recsS[4].hash));
+				const v1 = await verifyAuditFiles({ ...paths, memory: sdir });
+				check("audit verify (R1): a Claude Code entry and its suspension by the broker's rule verify with entries.jsonl; the line counts the broker rule",
+					v1.code === 0 && /; memory 2 \(owner 0, Claude Code 1, broker rule 1\), entries\.jsonl checked; 1 LOG\.md anchor checked$/.test(v1.lines[0]), JSON.stringify(v1));
+				const hdir = join(home, "memory-suspend-hand");
+				const hs = mem.createMemory(hdir, deps);
+				hs.append("entry", content(1), { author: "claude-code" });
+				hs.append("suspend" as any, null, { author: "broker-rule", target: "m1", reason: "trial-floor: floor on 2026.12.16" } as any);
+				writeChain(recsM); // covers m1 only (the same line: same content and clock)
+				writeFileSync(logmd, anchorLine(3, recsM[3].hash));
+				const v2 = await verifyAuditFiles({ ...paths, memory: hdir });
+				check("audit verify (R1): a suspend line no audit record covers (written beside the broker) fails, exit 1",
+					v2.code === 1 && /does NOT verify/.test(v2.lines[0]) && /m2/.test(v2.lines[0]), JSON.stringify(v2));
+			}
 			writeChain(recs);
 			writeFileSync(logmd, anchorLine(2, recs[2].hash));
 		}

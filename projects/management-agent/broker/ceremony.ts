@@ -176,7 +176,10 @@ export type CeremonyMemory = {
 	/** The current entries (memory.ts current): a supersede or retract draft shows the entry it replaces from here, and is
 	 *  refused when that entry is no longer current (fix round 1, review I1). */
 	current: () => any[];
-	write: (items: { kind: "entry" | "supersede" | "retract"; content: MemoryContent | null; meta: Record<string, unknown> }[],
+	/** RSI R1 Task 2: the suspended heads (memory.ts suspended): a retract, supersede or reinstate draft may name one, and the page
+	 *  shows it as the entry the draft replaces. Optional: a store without it has none (every target must then be current). */
+	suspended?: () => any[];
+	write: (items: { kind: "entry" | "supersede" | "retract" | "reinstate"; content: MemoryContent | null; meta: Record<string, unknown> }[],
 		rec: { author: "owner"; drafts: string[]; assertion: Record<string, unknown>; content_hash: string }) => Promise<any[]>;
 };
 export type CeremonyDeps = {
@@ -335,11 +338,12 @@ export function createCeremony(d: CeremonyDeps) {
 	let memQueue: Promise<unknown> = Promise.resolve();
 	const serial = <T>(fn: () => Promise<T> | T): Promise<T> => { const r = memQueue.then(fn, fn); memQueue = r.then(() => {}, () => {}); return r; };
 	/** The page's view of one draft (memory.ts MemoryDraft without anything else): the text fields as stored, the source as text. */
-	function draftCard(x: any, current: Map<string, any>) {
+	function draftCard(x: any, current: Map<string, any>, suspended: Map<string, any> = new Map()) {
 		const src = x?.source && typeof x.source === "object" ? x.source : {};
 		// Fix round 1 (review I1): a supersede or retract draft carries the CURRENT entry it replaces, from the broker's own file
 		// (the owner reads what the Touch ID replaces); null when that entry is no longer current (the draft cannot be confirmed).
-		const t = x.kind !== "entry" && typeof x.target === "string" ? current.get(x.target) : undefined;
+		// RSI R1 Task 2: or the SUSPENDED head it names (a reinstate draft only a suspended one): headFor decides.
+		const t = x.kind !== "entry" ? headFor(x, current, suspended) : undefined;
 		const replaces = x.kind === "entry" ? undefined : t
 			? { id: t.id, kind: t.kind, title: t.title, cause: t.cause, fix: t.fix, match: t.match ?? {}, plans: t.plans ?? [], refs: t.refs ?? [], author: t.author, at: t.at }
 			: null;
@@ -351,6 +355,16 @@ export function createCeremony(d: CeremonyDeps) {
 			...(x.evidence && typeof x.evidence === "object" ? { evidence: { alerts: Array.isArray(x.evidence.alerts) ? x.evidence.alerts : [], plans: Array.isArray(x.evidence.plans) ? x.evidence.plans : [] } } : {}) };
 	}
 	const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
+	/** RSI R1 Task 2: the head a supersede, retract or reinstate draft names, as the store's build() would accept it NOW: supersede
+	 *  and retract a current or a suspended head, reinstate a suspended one only; undefined when the draft cannot be confirmed. */
+	function headFor(x: any, current: Map<string, any>, suspended: Map<string, any>): any {
+		if (typeof x?.target !== "string") return undefined;
+		if (x.kind === "reinstate") return suspended.get(x.target);
+		return current.get(x.target) ?? suspended.get(x.target);
+	}
+	/** A draft kind whose content is the head's, never the owner's edit (retract; RSI R1 Task 2: reinstate). */
+	const repeatsHead = (kind: unknown) => kind === "retract" || kind === "reinstate";
+	const suspendedMap = (m: CeremonyMemory) => new Map<string, any>((m.suspended ? m.suspended() : []).map((e: any) => [e.id, e]));
 	/**
 	 * One batch as the broker would write it NOW, from the request's `drafts: [{ id, content }]` and the drafts as stored:
 	 *   - ids: d<n>, none twice (refused, never silently merged), 1 to MEMORY_BATCH_MAX, put in THE draft order (sortDraftIds);
@@ -373,6 +387,7 @@ export function createCeremony(d: CeremonyDeps) {
 		}
 		const ids = sortDraftIds([...sent.keys()]);
 		const current = new Map<string, any>(m.current().map((e: any) => [e.id, e]));
+		const suspended = suspendedMap(m);
 		// Fix round 3 (re-review N6): "already confirmed" is decided from the covered entries only, as reconciliation is; while it is
 		// not known which entries the trail covers, nothing is decided (409, the fixed text GET /v1/memory uses too).
 		const owned = m.ownedDrafts();
@@ -382,15 +397,17 @@ export function createCeremony(d: CeremonyDeps) {
 			if (!x) throw new CeremonyError(404, `no draft ${id}`);
 			if (x.status !== "open") throw new CeremonyError(409, `draft ${id} is ${x.status}, not open: nothing was confirmed`);
 			if (owned.has(id)) throw new CeremonyError(409, `draft ${id} was already confirmed into an entry`);
-			// Fix round 1 (review I1): what a supersede or retract replaces must still be current (the page showed it).
-			if (x.kind !== "entry" && !current.has(x.target)) throw new CeremonyError(409, targetGone(id, x.target));
+			// Fix round 1 (review I1): what a supersede or retract replaces must still be current (the page showed it). RSI R1 Task 2:
+			// or suspended (a reinstate: suspended only). Each draft is judged against the memory as it stands before the batch; the
+			// write prepares the batch in order, so drafts that name the same head may still be refused there (nothing written).
+			if (x.kind !== "entry" && !headFor(x, current, suspended)) throw new CeremonyError(409, targetGone(id, x.target));
 			return x;
 		});
 		const contents: MemoryContent[] = drafts.map((x) => {
 			const c = sent.get(x.id);
-			if (x.kind === "retract") {
-				if (c !== undefined && c !== null) throw new CeremonyError(400, `draft ${x.id} is a retract: its content cannot be edited`);
-				return entryContent(current.get(x.target)); // the retract line repeats the CURRENT target's content
+			if (repeatsHead(x.kind)) {
+				if (c !== undefined && c !== null) throw new CeremonyError(400, `draft ${x.id} is a ${x.kind}: its content cannot be edited`);
+				return entryContent(headFor(x, current, suspended)); // the line repeats the head's content (current or suspended)
 			}
 			if (!isObj(c)) throw new CeremonyError(400, `draft ${x.id} needs its content`);
 			const v = m.validate({ match: c.match, title: c.title, cause: c.cause, fix: c.fix, plans: c.plans, refs: x.refs });
@@ -450,7 +467,8 @@ export function createCeremony(d: CeremonyDeps) {
 			const order = sortDraftIds(open.map((x: any) => x.id));
 			const byId = new Map(open.map((x: any) => [x.id, x]));
 			const current = new Map<string, any>(memCall(() => m.current()).map((e: any) => [e.id, e]));
-			return { origin, rp_id: RP_ID, drafts: order.map((id) => draftCard(byId.get(id), current)),
+			const suspended = memCall(() => suspendedMap(m));
+			return { origin, rp_id: RP_ID, drafts: order.map((id) => draftCard(byId.get(id), current, suspended)),
 				limits: { title: TITLE_MAX, cause: CAUSE_MAX, fix: FIX_MAX, batch: MEMORY_BATCH_MAX }, audit: footer() };
 		}],
 	];
@@ -515,7 +533,7 @@ export function createCeremony(d: CeremonyDeps) {
 			// Kept on every entry of the batch and on its audit record, as plans keep theirs (plans.ts keepAssertion).
 			const kept = { credential: v.credential.id, purpose: v.purpose, nonce: v.nonce, origin,
 				authenticatorData: v.raw.authenticatorData, clientDataJSON: v.raw.clientDataJSON, signature: v.raw.signature };
-			const items = x.drafts.map((dr: any, i: number) => ({ kind: dr.kind, content: dr.kind === "retract" ? null : x.contents[i],
+			const items = x.drafts.map((dr: any, i: number) => ({ kind: dr.kind, content: repeatsHead(dr.kind) ? null : x.contents[i],
 				meta: { author: "owner", draft: dr.id, assertion: kept, ...(dr.target !== undefined ? { target: dr.target } : {}), ...(dr.reason !== undefined ? { reason: dr.reason } : {}) } }));
 			const written = await m.write(items, { author: "owner", drafts: x.ids, assertion: { via: "passkey", ...kept, approved_at: new Date(now()).toISOString() }, content_hash: x.hash });
 			// The entries are written and covered by their audit record: the drafts are now confirmed (the write order stays:

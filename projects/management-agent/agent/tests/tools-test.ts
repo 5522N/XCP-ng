@@ -1557,6 +1557,18 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		check("audit-view (I3): the verify line names the memory counts and that the broker checked entries.jsonl; the counts are kept",
 			verifyText(fm.verify) === `verifies: head seq 9 hash ${H64.slice(0, 16)}; 10 records: passkey 2, policy 1, none 1, refused 0, unproven 0, genesis 1, gap 0, late 0; memory 2 (owner 1, Claude Code 1), entries.jsonl checked; 2 anchors checked`
 				&& fm.verify?.ok === true && (fm.verify as any).counts.claude_code === 1, String(verifyText(fm.verify)));
+		// RSI R1 Task 2: a suspension by the broker's trial rule reads as such (never "unknown"), with its rule; the verify line
+		// names the broker-rule count only when there is one.
+		const fr = auditFacts({ ...raw, records: [
+			{ seq: 10, at: "2026-12-16T09:00:00.000Z", plan: null, verb: "memory", digest: D64, summary: "memory: m4 written by the broker's rule trial-floor", outcome: "memory", exit: null, final_line: "", finished_at: null, late: false,
+				approval: { via: "broker-rule", rule: "trial-floor" }, memory: { author: "broker-rule", first: "m4", last: "m4", count: 1 }, hash: H64 },
+			{ seq: 9, at: "2026-12-16T09:00:00.000Z", plan: null, verb: "memory", digest: D64, summary: "x", outcome: "memory", exit: null, final_line: "", finished_at: null, late: false,
+				approval: { via: "broker-rule", rule: "<b>whim</b>" }, memory: { author: "broker-rule", first: "m3", last: "m3", count: 1 }, hash: H64 }],
+			verify: { ok: true, head: { seq: 10, hash: H64 }, counts: { records: 11, passkey: 2, policy: 1, none: 1, refused: 0, unproven: 0, late: 0, genesis: 1, gap: 0, memory: 3, memory_owner: 1, claude_code: 1, memory_broker: 1 }, anchors: 2, memory_file: "checked" } });
+		check("audit-view (R1): a broker-rule memory record reads 'broker rule trial-floor (lesson suspended)' and 'by the broker's trial rule'; an unknown rule text is dropped; the verify line names 'broker rule 1'",
+			fr.records[0].via === "broker-rule" && howText(fr.records[0]) === "broker rule trial-floor (lesson suspended)" && memoryWhat(fr.records[0]) === "memory write m4 (1 entry) by the broker's trial rule"
+				&& fr.records[1].rule === null && howText(fr.records[1]) === "broker rule (lesson suspended)"
+				&& / memory 3 \(owner 1, Claude Code 1, broker rule 1\), entries\.jsonl checked;/.test(String(verifyText(fr.verify))), JSON.stringify([fr.records.map((r) => howText(r)), verifyText(fr.verify)]));
 		check("audit-view (I3): the memory reading is a fixed point (console -> CLI) and MCP carries the facts (no text)",
 			JSON.stringify(auditFacts(auditConsoleView(fm))) === JSON.stringify(fm) && JSON.stringify(auditMcpView(fm).records[0].memory) === JSON.stringify({ author: "claude-code", first: "m3", last: "m3", count: 1 }) && auditMcpView(fm).records[0].approved === "claude-code");
 	}

@@ -23,9 +23,9 @@ import {
 	activityPlanIds, anchorText, appendRecord, AUDIT_ORIGINS, buildRecord, createAudit, genesisRecord, loadAuditKey, parseAnchors, publicPem,
 	readChain, recordHash, replayLate, sealRecord, verifyChain, ZERO_HASH, type AuditRecord, type PlanLike, type UnsealedRecord,
 	lightApproval, policyRuleOf, VERIFY_CACHE_MS, approvalOf,
-	buildMemoryRecord, memoryPurpose, memoryFileViewOf, MEMORY_ORIGIN, type MemoryFileView,
+	buildMemoryRecord, memoryPurpose, memoryFileViewOf, MEMORY_ORIGIN, type MemoryFileView, lightMemory,
 } from "./audit.ts";
-import { batchHash, createMemory, entryHash, type MemoryContent } from "./memory.ts";
+import { batchHash, batchHash as batchHashOf, createMemory, entryHash, type MemoryContent } from "./memory.ts";
 /** Roadmap 3.3 Task 3 fix round 1: a record's content hash covers each entry's kind (and target) with its content; these
  *  fixtures write new entries only. */
 const contentHash = (cs: MemoryContent[]) => batchHash(cs.map((x) => ({ kind: "entry" as const, ...x })));
@@ -712,6 +712,65 @@ async function memoryRecordChecks(check: Check, root: string, key: KeyObject, ot
 			buildMemoryRecord({ ids: [s2.id, s3.id], entry_hashes: [s2.hash, s3.hash], content_hash: batchHash, author: "owner", drafts: ["d1", "d2"], assertion }, "", 0, now)], key);
 		const r = verifyChain(swChain, pub, creds, [], { memory: memoryFileViewOf(sw) });
 		check("memory 3.3: other content written under the owner's kept assertion is proof-failed (the content hash is not the written entries')", !r.ok && r.kind === "proof-failed" && r.seq === liveChain.length + 1 && /content hash/.test(r.why), failText(r));
+	}
+	{
+		// ---- RSI R1 Task 2: a suspension is ONE record with approval { via: "broker-rule", rule }; a reinstate is an owner record ----
+		const su = createMemory(join(root, "memory-suspend"), { now: () => now, scrub: (t) => t, planExists: () => true });
+		const rec = (es: any[], extra: Record<string, unknown>) => buildMemoryRecord({ ids: es.map((e) => e.id), entry_hashes: es.map((e) => e.hash), content_hash: batchHashOf(es), ...extra } as any, "", 0, now);
+		const a1 = su.append("entry", c(1), { author: "claude-code" }); // m1
+		const a2 = su.append("suspend" as any, null, { author: "broker-rule", target: "m1", reason: "trial-floor: floor on 2026.12.16" } as any); // m2
+		const rb = rec([a2], { author: "broker-rule", rule: "trial-floor" });
+		// m3: the owner's reinstate (draft d1) and m4: the owner's supersede of the same head (draft d2) in ONE batch (Review Focus 3:
+		// prepared in order, the reinstate first; the supersede still names the head m1).
+		const prep = su.prepare([{ kind: "reinstate" as any, content: null, meta: { author: "owner", draft: "d1", target: "m1", assertion: { via: "passkey", credential: "x", purpose: "x", nonce: "x", authenticatorData: "x", clientDataJSON: "x", signature: "x" } } },
+			{ kind: "supersede", content: c(11), meta: { author: "owner", draft: "d2", target: "m1", assertion: { via: "passkey", credential: "x", purpose: "x", nonce: "x", authenticatorData: "x", clientDataJSON: "x", signature: "x" } } }]);
+		const bh = batchHashOf(prep);
+		const va = pk.approve(memoryPurpose(["d1", "d2"], bh), ORIGIN_BROKER);
+		const asr = { via: "passkey" as const, credential: va.credential.id, purpose: va.purpose, nonce: va.nonce, origin: ORIGIN_BROKER, ...va.raw, approved_at: now.toISOString() };
+		const a3 = su.append("reinstate" as any, null, { author: "owner", draft: "d1", target: "m1", assertion: asr });
+		const a4 = su.append("supersede", c(11), { author: "owner", draft: "d2", target: "m1", assertion: asr });
+		const a5 = su.append("suspend" as any, null, { author: "broker-rule", target: "m4", reason: "trial-harm: hurts on 2026.12.16 and 2026.12.17" } as any); // m5
+		const sChain = chainOf([...liveChain.map(({ hash: _h, sig: _s, ...u }) => u as UnsealedRecord), rec([a1], { author: "claude-code" }), rb,
+			rec([a3, a4], { author: "owner", drafts: ["d1", "d2"], assertion: asr }), rec([a5], { author: "broker-rule", rule: "trial-harm" })], key);
+		const sv = memoryFileViewOf(su);
+		const ok = verifyChain(sChain, pub, creds, [], { memory: sv });
+		const i0 = liveChain.length; // the Claude Code record; +1 the first suspension, +2 the owner batch, +3 the second suspension
+		check("suspend R1: a suspension record carries approval { via: broker-rule, rule } (no drafts, no assertion) and names the broker in its summary",
+			rb.approval.via === "broker-rule" && (rb.approval as any).rule === "trial-floor" && (rb.resolved as any).author === "broker-rule" && (rb.resolved as any).drafts === undefined
+			&& /broker/.test(rb.summary) && rb.outcome === "memory" && rb.verb === "memory" && rb.plan === null, JSON.stringify(rb).slice(0, 300));
+		check("suspend R1: Claude Code entry, suspension, owner reinstate + supersede batch, second suspension verify both ways (memory 4: broker 2, owner 1, Claude Code 1)",
+			ok.ok && ok.memory_file === "checked" && ok.counts.memory === 4 && ok.counts.memory_broker === 2 && ok.counts.memory_owner === 1 && ok.counts.claude_code === 1, `${failText(ok)} ${JSON.stringify((ok as any).counts)}`);
+		check("suspend R1: the light views name the broker's rule (lightApproval keeps the rule; lightMemory keeps the author)",
+			JSON.stringify(lightApproval(rb.approval)) === JSON.stringify({ via: "broker-rule", rule: "trial-floor" })
+			&& lightMemory(sChain[i0 + 1]).memory?.author === "broker-rule" && lightMemory(sChain[i0 + 1]).memory?.count === 1, JSON.stringify(lightApproval(rb.approval)));
+		const bad = (name: string, t: AuditRecord[], at: number, want: RegExp, withFile = true) => {
+			const r = verifyChain(reseal(t, key, at), pub, creds, [], withFile ? { memory: sv } : {});
+			check(`suspend R1: ${name}`, !r.ok && r.kind === "proof-failed" && r.seq === at && want.test(r.why), failText(r));
+		};
+		{ const t = clone(sChain); (t[i0 + 1].approval as any).rule = "trial-whim"; bad("a broker-rule approval with an unknown rule is proof-failed (with or without the file)", t, i0 + 1, /rule/); bad("(the same, without the file)", t, i0 + 1, /rule/, false); }
+		{ const t = clone(sChain); t[i0 + 1].approval = { via: "claude-code" }; bad("a suspension re-labelled as a Claude Code approval is proof-failed", t, i0 + 1, /Claude Code|broker/); }
+		{ const t = clone(sChain); (t[i0 + 1].resolved as any).author = "claude-code"; t[i0 + 1].approval = { via: "claude-code" }; t[i0 + 1].summary = "memory: m2 written by Claude Code";
+			bad("a suspend line under a Claude Code record (author and approval both claude-code) is proof-failed against the file", t, i0 + 1, /suspend/); }
+		{ const t = clone(sChain); (t[i0].resolved as any).author = "broker-rule"; t[i0].approval = { via: "broker-rule", rule: "trial-floor" } as any;
+			bad("a broker-rule approval over an ENTRY line (not a suspend) is proof-failed against the file", t, i0, /suspend/); }
+		{ const t = clone(sChain); t[1].approval = { via: "broker-rule", rule: "trial-floor" } as any; bad("a broker-rule approval on a PLAN record is proof-failed", t, 1, /approval kind|broker-rule/); }
+		{ const t = clone(sChain); (t[i0 + 1].resolved as any).drafts = ["d1"]; bad("a broker-rule record with draft ids is proof-failed", t, i0 + 1, /draft/); }
+		let e1s = "", e2s = "", e3s = "", e4s = "";
+		try { buildMemoryRecord({ ids: [a2.id], entry_hashes: [a2.hash], content_hash: batchHashOf([a2]), author: "broker-rule", rule: "trial-floor", drafts: ["d1"] } as any, "", 0, now); } catch (e: any) { e1s = String(e?.message); }
+		try { buildMemoryRecord({ ids: [a2.id], entry_hashes: [a2.hash], content_hash: batchHashOf([a2]), author: "broker-rule", rule: "trial-floor", assertion: asr } as any, "", 0, now); } catch (e: any) { e2s = String(e?.message); }
+		try { buildMemoryRecord({ ids: [a2.id], entry_hashes: [a2.hash], content_hash: batchHashOf([a2]), author: "broker-rule", rule: "nope" } as any, "", 0, now); } catch (e: any) { e3s = String(e?.message); }
+		try { buildMemoryRecord({ ids: [a2.id, a3.id], entry_hashes: [a2.hash, a3.hash], content_hash: batchHashOf([a2, a3]), author: "broker-rule", rule: "trial-harm" } as any, "", 0, now); } catch (e: any) { e4s = String(e?.message); }
+		check("suspend R1: buildMemoryRecord refuses a broker-rule record with drafts, with an assertion, with an unknown rule, or over more than one entry",
+			/no drafts or assertion/.test(e1s) && /no drafts or assertion/.test(e2s) && /rule/.test(e3s) && /one entry/.test(e4s), `${e1s} | ${e2s} | ${e3s} | ${e4s}`);
+		// A suspend line appended without the broker's record (the store's own append, as a hand edit would): an integrity failure.
+		const sh = createMemory(join(root, "memory-suspend-hand"), { now: () => now, scrub: (t) => t, planExists: () => true });
+		const h1 = sh.append("entry", c(1), { author: "claude-code" });
+		const hChain = chainOf([...liveChain.map(({ hash: _h, sig: _s, ...u }) => u as UnsealedRecord), rec([h1], { author: "claude-code" })], key);
+		const hOk = verifyChain(hChain, pub, creds, [], { memory: memoryFileViewOf(sh) });
+		sh.append("suspend" as any, null, { author: "broker-rule", target: "m1", reason: "by hand" } as any);
+		const hBad = verifyChain(hChain, pub, creds, [], { memory: memoryFileViewOf(sh) });
+		check("suspend R1: a suspend line with no audit record (written beside the broker) is an integrity failure naming it",
+			hOk.ok && !hBad.ok && hBad.kind === "integrity" && /m2/.test(hBad.why) && /no audit memory record/.test(hBad.why), `${failText(hOk)} | ${failText(hBad)}`);
 	}
 	let threw = "";
 	try { buildMemoryRecord({ ids: ["m4"], entry_hashes: [e1.hash], content_hash: batchHash, author: "owner", drafts: ["d1"], assertion: { ...assertion, origin: CONSOLE } }, "", 0, now); } catch (e: any) { threw = String(e?.message); }

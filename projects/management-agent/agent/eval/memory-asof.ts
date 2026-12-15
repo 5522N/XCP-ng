@@ -31,7 +31,7 @@
 // that do not parse carry no time and are replayed without memory (both variants read "none matching").
 import fs from "node:fs";
 import { createHash } from "node:crypto";
-import { cleanText, entryHash, globMatch, MATCH_MAX, ZERO_HASH, type MemoryEntry } from "../../broker/memory.ts";
+import { cleanText, currentOf, entryHash, globMatch, MATCH_MAX, ZERO_HASH, type MemoryEntry } from "../../broker/memory.ts";
 import { fingerprint, normaliseAlert } from "../src/ledger.ts";
 import { flat, MATCH_TEXT_MAX, MEMORY_CONTEXT_MAX, MEMORY_NONE, MEMORY_SECTION, memoryFacts, memorySectionLines } from "../src/memory-view.ts";
 
@@ -121,7 +121,8 @@ export function loadMemoryCopy(file: string): MemoryEntry[] {
 		let e: unknown;
 		try { e = JSON.parse(line); } catch { throw new Error(`memory copy is broken: line ${n} is not JSON (torn or edited)`); }
 		if (!isObj(e) || typeof e.id !== "string" || !/^m[1-9]\d{0,8}$/.test(e.id) || typeof e.at !== "string") throw new Error(`memory copy is broken: line ${n} is not an entry`);
-		if (e.kind !== "entry" && e.kind !== "supersede" && e.kind !== "retract") throw new Error(`memory copy is broken: line ${n} has an unknown kind`);
+		// RSI R1 Task 2: suspend (the broker's trial rule) and reinstate (the owner) are chain lines too.
+		if (e.kind !== "entry" && e.kind !== "supersede" && e.kind !== "retract" && e.kind !== "suspend" && e.kind !== "reinstate") throw new Error(`memory copy is broken: line ${n} has an unknown kind`);
 		if (e.id !== `m${n}`) throw new Error(`memory copy is broken: line ${n} has id ${String(e.id).slice(0, 12)}, expected m${n}`);
 		if (e.prev !== prev) throw new Error(`memory copy is broken: line ${n} does not follow line ${n - 1} (hash link)`);
 		if (e.hash !== entryHash(e as unknown as MemoryEntry)) throw new Error(`memory copy is broken: line ${n} does not match its hash (edited)`);
@@ -138,21 +139,15 @@ export function memoryHashOf(file: string): string {
 }
 
 /**
- * The entries that were CURRENT at `atIso`: only lines written at or before it count, then the broker's own fold (the latest
- * line of each chain that is not retracted, in id order). A time that does not parse gives none (never "everything").
+ * The entries that were CURRENT at `atIso`: only lines written at or before it count, then the broker's own fold (broker
+ * memory.ts currentOf: the latest content line of each chain that is neither retracted nor suspended, in id order; RSI R1 Task 2:
+ * a lesson suspended at the case's time is hidden from it, a reinstated one is back). A time that does not parse gives none
+ * (never "everything"). A line whose chain started after the cut is skipped by the fold (cannot happen in a verified copy).
  */
 export function currentAsOf(all: readonly MemoryEntry[], atIso: string | null): MemoryEntry[] {
 	const t = atIso === null ? NaN : Date.parse(atIso);
 	if (!Number.isFinite(t)) return [];
-	const head = new Map<string, MemoryEntry | null>(), rootOf = new Map<string, string>();
-	for (const e of all) {
-		if (!(Date.parse(e.at) <= t)) continue; // written after the case: never visible to it
-		const root = e.kind === "entry" ? e.id : rootOf.get(e.target!);
-		if (root === undefined) continue; // its chain started after the cut (cannot happen in a verified copy, kept for safety)
-		rootOf.set(e.id, root);
-		head.set(root, e.kind === "retract" ? null : e);
-	}
-	return [...head.values()].filter((e): e is MemoryEntry => !!e).sort((a, b) => idNum(a.id) - idNum(b.id));
+	return currentOf(all.filter((e) => Date.parse(e.at) <= t)); // written after the case: never visible to it
 }
 
 /**

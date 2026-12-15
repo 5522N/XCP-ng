@@ -580,6 +580,76 @@ export async function ceremonySelftest(check: Check) {
 			} finally { await new Promise<void>((r) => ms.close(() => r())); }
 		}
 
+		// ---- RSI R1 Task 2: a SUSPENDED head on the confirm page (scratch store, store-only write; the real memoryWrite with its
+		// broker-rule and owner audit records is proven by the broker self-test). Review Focus 3: one suspended head named by a
+		// retract, a reinstate and a supersede draft. Each draft alone is confirmable (its target is a head); the three in ONE
+		// batch prepare in order and the later ones no longer name a head, so the batch is refused with nothing written; the
+		// reinstate + supersede pair (in draft order) prepares and is written; the retract left over is refused (target gone) and
+		// stays open.
+		{
+			const sdir = join(dir, "memory-r1"); mkdirSync(sdir, { recursive: true });
+			const ss = createMemory(sdir, { now: () => new Date(t), scrub: (x: string) => x, planExists: () => false });
+			const sc = createCeremony({
+				plans: () => pp as any, wa: () => wa as any, audit: () => null, now, VerbError,
+				respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
+				readBody: (req: IncomingMessage) => new Promise((resolve, reject) => { let x = ""; req.on("data", (c) => { x += c; }); req.on("end", () => { try { resolve(x ? JSON.parse(x) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
+				logmd: async () => {}, push: async () => {}, setTimer: () => ({}), clearTimer: () => {},
+				memory: () => ({ openDrafts: () => ss.openDrafts(), getDraft: (id: string) => ss.getDraft(id), validate: (c: unknown) => ss.validate(c), ownedDrafts: () => ss.ownedDraftIds(), current: () => ss.current(),
+					suspended: () => (ss as any).suspended(), setDraft: (id: string, status: any) => ss.setDraft(id, status),
+					write: async (items: any[], rec: any) => {
+						const lines = ss.prepare(items as any);
+						if (batchHash(lines) !== rec.content_hash) throw new VerbError(409, "content hash mismatch");
+						ss.appendPrepared(lines);
+						return lines;
+					} }),
+			} as any);
+			const srv = createServer((req, res) => { void sc.handle(req, res, new URL(req.url ?? "/", "http://broker")); });
+			await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+			const sport = (srv.address() as any).port;
+			const SP = (p: string, body: unknown = {}) => rawHttp(sport, "POST", p, writer, body);
+			try {
+				const fp = "6666666666666666";
+				ss.append("entry", { match: { duty: "health", pattern: "suspended lesson one", fingerprints: [fp] }, title: "Suspended lesson", cause: "Cause.", fix: "Fix.", plans: [], refs: [] } as any, { author: "claude-code" }); // m1
+				ss.append("suspend" as any, null, { author: "broker-rule", target: "m1", reason: "trial-floor: floor on 2026.12.16" } as any); // m2
+				const src = { conversation: "trials", by: "trial" } as any;
+				const dRet = ss.addDraft(null, src, { kind: "retract", target: "m1", reason: "Suspended by the trial rule." });
+				const dRei = ss.addDraft(null, src, { kind: "reinstate" as any, target: "m1" });
+				const dSup = ss.addDraft({ match: { duty: "health", pattern: "suspended lesson one, rewritten" }, title: "Rewritten lesson", cause: "Better cause.", fix: "", plans: [], refs: [] } as any, src, { kind: "supersede", target: "m1", reason: "clearer" });
+				const list = json((await rawHttp(sport, "GET", "/ceremony/memory/drafts", page)).text);
+				const card = (id: string) => (list?.drafts ?? []).find((x: any) => x.id === id);
+				check("memory R1: the page shows each draft naming a SUSPENDED head with the entry it replaces (never 'gone'); the reinstate card is kind reinstate, from trial",
+					[dRet.id, dRei.id, dSup.id].every((id) => card(id)?.replaces?.id === "m1" && card(id)?.replaces?.title === "Suspended lesson")
+					&& card(dRei.id)?.kind === "reinstate" && card(dRei.id)?.source?.by === "trial", JSON.stringify(list?.drafts ?? list).slice(0, 300));
+				const supBody = { id: dSup.id, content: { match: dSup.match, title: dSup.title, cause: dSup.cause, fix: dSup.fix, plans: dSup.plans } };
+				const edit = await SP("/ceremony/memory/options", { drafts: [{ id: dRei.id, content: { match: dSup.match, title: "x", cause: "x", fix: "", plans: [] } }] });
+				check("memory R1: a reinstate draft's content cannot be edited (400, as a retract's)", edit.status === 400 && /reinstate/.test(edit.text), `${edit.status} ${edit.text.slice(0, 120)}`);
+				const size0 = ss.entriesSize();
+				const three = { drafts: [{ id: dRet.id }, { id: dRei.id }, supBody] };
+				const o3 = json((await SP("/ceremony/memory/options", three)).text);
+				const c3 = await SP("/ceremony/memory/confirm", { ...three, assertion: softAssertion(k1, o3?.publicKey?.challenge, ORIGIN_BROKER) });
+				check("memory R1 (Review Focus 3): retract + reinstate + supersede of one suspended head in ONE batch: options 200, confirm 409 (prepared in order, the later drafts no longer name a head), nothing written, all three open",
+					typeof o3?.purpose_hash === "string" && c3.status === 409 && ss.entriesSize() === size0 && [dRet.id, dRei.id, dSup.id].every((id) => ss.getDraft(id)?.status === "open"), `${c3.status} ${c3.text.slice(0, 160)}`);
+				const two = { drafts: [{ id: dRei.id }, supBody] };
+				const o2 = json((await SP("/ceremony/memory/options", two)).text);
+				const c2 = await SP("/ceremony/memory/confirm", { ...two, assertion: softAssertion(k1, o2?.publicKey?.challenge, ORIGIN_BROKER) });
+				const cj = json(c2.text);
+				check("memory R1 (Review Focus 3): reinstate + supersede of the suspended head in one batch prepare in draft order: m3 reinstate of m1, m4 supersede of m1; m4 current, nothing suspended",
+					c2.status === 200 && cj?.entries?.[0]?.id === "m3" && cj.entries[0].kind === "reinstate" && cj.entries[0].target === "m1" && cj.entries[1]?.id === "m4" && cj.entries[1].kind === "supersede"
+					&& JSON.stringify(ss.current().map((e) => e.id)) === '["m4"]' && (ss as any).suspended().length === 0 && ss.getDraft(dRei.id)?.status === "confirmed", `${c2.status} ${c2.text.slice(0, 200)}`);
+				const left = await SP("/ceremony/memory/options", { drafts: [{ id: dRet.id }] });
+				check("memory R1: the retract draft left over no longer names a head: options 409 (target gone), and it stays open until dismissed or expired",
+					left.status === 409 && /no longer current/.test(left.text) && ss.getDraft(dRet.id)?.status === "open", `${left.status} ${left.text.slice(0, 120)}`);
+				const list2 = json((await rawHttp(sport, "GET", "/ceremony/memory/drafts", page)).text);
+				check("memory R1: its card says the entry is gone (replaces null)", (list2?.drafts ?? []).find((x: any) => x.id === dRet.id)?.replaces === null);
+				// A reinstate draft of a head that is current again (after the owner's reinstate) is refused at options (409).
+				ss.append("suspend" as any, null, { author: "broker-rule", target: "m4", reason: "trial-harm" } as any); // m5
+				const dRei2 = ss.addDraft(null, src, { kind: "reinstate" as any, target: "m4" });
+				ss.append("reinstate" as any, null, { author: "owner", draft: "d99", target: "m4", assertion: { credential: "x", purpose: "x", nonce: "x", authenticatorData: "x", clientDataJSON: "x", signature: "x" } }); // m6
+				const stale = await SP("/ceremony/memory/options", { drafts: [{ id: dRei2.id }] });
+				check("memory R1: a reinstate draft whose head is no longer suspended is refused at options (409), nothing written", stale.status === 409 && ss.verifyFile().count === 6, `${stale.status} ${stale.text.slice(0, 120)}`);
+			} finally { await new Promise<void>((r) => srv.close(() => r())); }
+		}
+
 		// ---- a fault is a 500 with the headers, not a crash ------------------------------------------------------------------
 		listThrows = true;
 		const boom = await GET("/ceremony/plans");
