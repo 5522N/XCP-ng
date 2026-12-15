@@ -783,7 +783,8 @@ export function trialsLines(view: TrialsViewT): { out: string[]; refused?: strin
 	if (view.state === "refused") return { out: [], refused: `cli.ts: eval/trials/latest.json${view.night ? ` (night ${view.night})` : ""} is refused: it ${view.why}` };
 	const l = view.latest;
 	const out = [`trials: night ${l.night} · model ${l.model} · prompt ${l.promptVersion} · scorer ${l.scorer} · epoch ${l.epoch}${view.stale ? " · stale (older than 8 days): every verdict reads untested (stale)" : ""}`];
-	const num = (x: number | null) => (x === null ? "?" : `${x >= 0 ? "+" : "-"}${Math.abs(x).toFixed(2)}`);
+	// RSI R1 final review (ruling F11): a real minus sign for a negative effect, as the broker's cards write it.
+	const num = (x: number | null) => (x === null ? "?" : `${x >= 0 ? "+" : "\u2212"}${Math.abs(x).toFixed(2)}`);
 	const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 	const ids = Object.keys(l.lessons).sort((a, b) => (a[0] === b[0] ? Number(a.slice(1)) - Number(b.slice(1)) : a[0] === "d" ? -1 : 1));
 	let sealedAll = 0;
@@ -791,25 +792,28 @@ export function trialsLines(view: TrialsViewT): { out: string[]; refused?: strin
 		const x = l.lessons[id];
 		sealedAll += x.sealedCases;
 		if (view.stale) { out.push(`${id} untested (stale)`); continue; }
-		const parts = [`${id} ${x.verdict}`];
+		// Ruling F5: a floor seen only on too few sealed cases is said "sealed: floor", with no kind (below).
+		const parts = [`${id} ${x.floorSealedOnly ? "sealed: floor" : x.verdict}`];
 		if (x.open.n === 0 && x.sealedCases === 0) parts.push("no trial case");
 		else {
 			parts.push(plural(x.open.n, "open case"));
 			if (x.open.mean !== null) parts.push(`${num(x.open.mean)} [${num(x.open.lo)}, ${num(x.open.hi)}]`);
 			if (x.sealedCases) parts.push(plural(x.sealedCases, "sealed case"));
 		}
-		if (x.verdict === "floor" && x.floors.length) parts.push(`floor kinds: ${x.floors.join(", ")}`);
+		if (x.verdict === "floor" && x.floors.length && !x.floorSealedOnly) parts.push(`floor kinds: ${x.floors.join(", ")}`);
 		if (x.variants) parts.push(`variants: ${x.variants.verdict} · ${plural(x.variants.n, "variant")} of ${plural(x.variants.of, "case")}`);
 		if (!x.originKnown) parts.push("origin unknown");
 		out.push(parts.join(" · "));
 	}
 	if (!ids.length) out.push("no lesson was tried that night");
 	out.push(`sealed trial cases: ${sealedAll} in all, summed over the lessons (counts only; their results stay in the eval folder as aggregates)`);
-	if (l.pending.length) out.push(`pending (not tested tonight): ${l.pending.join(", ")}`);
-	if (l.historian.length) out.push(`historian proposals: ${l.historian.map((h) => `${h.id} ${h.rule}`).join(", ")}`);
+	// Ruling F11: on a stale file these lines are that old night's, and say so.
+	const old = view.stale ? ` (stale: night ${l.night})` : "";
+	if (l.pending.length) out.push(`pending (not tested tonight)${old}: ${l.pending.join(", ")}`);
+	if (l.historian.length) out.push(`historian proposals${old}: ${l.historian.map((h) => `${h.id} ${h.rule}`).join(", ")}`);
 	if (l.lab.length) {
 		const c = (o: string) => l.lab.filter((x) => x.outcome === o).length;
-		out.push(`lab candidates gated: ${l.lab.length} (${c("file")} to file, ${c("file-variant-only")} to file on variant evidence only, ${c("drop")} dropped)`);
+		out.push(`lab candidates gated${old}: ${l.lab.length} (${c("file")} to file, ${c("file-variant-only")} to file on variant evidence only, ${c("drop")} dropped)`);
 	}
 	return { out };
 }

@@ -626,6 +626,8 @@ function memorySection(m: unknown, kind: DigestKind = "daily"): Section {
 function lessonTrialLines(t: LessonTrialsDigest): string[] {
 	const n = (xs: unknown) => (Array.isArray(xs) ? xs.length : 0);
 	const parts = [`${n(t.helps)} helps`, `${n(t.hurts)} hurts${n(t.hurts) ? ` (${memIds(t.hurts)})` : ""}`, `${n(t.floor)} floor${n(t.floor) ? ` (${memIds(t.floor)})` : ""}`,
+		// Ruling F5: a floor seen only on too few sealed cases, named as such (ids only, no kind).
+		...(n(t.sealed_floor) ? [`${n(t.sealed_floor)} sealed: floor (${memIds(t.sealed_floor as string[])})`] : []),
 		`${n(t.unclear)} no clear effect`, ...(n(t.untested) ? [`${n(t.untested)} untested`] : []), ...(n(t.stale) ? [`${n(t.stale)} untested (stale)`] : []),
 		...(n(t.changed) ? [`${n(t.changed)} untested (changed since tested)`] : []), ...(n(t.none) ? [`${n(t.none)} with no verdict`] : [])];
 	const lines = [`Lesson trials (newest verdict per current entry): ${parts.join(", ")}.`];

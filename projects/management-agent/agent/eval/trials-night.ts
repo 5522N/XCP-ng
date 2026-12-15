@@ -53,6 +53,9 @@
 //   recorded twice adds nothing. Controller's ruling T5a: `sealedVerdict` is the sealed aggregate's word or "too few" (an
 //   aggregate only, never a sealed case id) and `originKnown` the lesson's T3a flag, so the broker's two-night harm rule can count
 //   a sealed "hurts" and its cards can say "origin unknown" for an older night. Lines written before the ruling lack both.
+//   RSI R1 final review: latest.json and every history line carry `trialRule` (ruling F10: broker/trials.ts trialRuleVersion, a
+//   hash of trials.ts and seed.ts; a line judged under another version, or none, counts for no rule), and a lesson whose floor was
+//   seen only on fewer than SEALED_TRIAL_MIN sealed cases carries `floorSealedOnly: true` (ruling F5: surfaces say "sealed: floor").
 //
 // RSI R1 Task 9 (E2, case variants; eval/variants.ts): while experiment e2 is on, every lesson with FEWER THAN 2 OPEN real trial
 // cases tonight (an untested one included) is also measured on VARIANTS of its origin cases and of its open trial cases (open,
@@ -87,6 +90,9 @@ import { DatabaseSync } from "node:sqlite";
 // The store's delta format (pi-durable documents), as extract.ts applies it to the names document.
 import { apply as applyDelta } from "@earendil-works/chord/delta";
 import { createMemory, currentOf, suspendedOf, type MemoryDraft } from "../../broker/memory.ts";
+// RSI R1 final review (ruling F10): the trial-rule version (a hash of trials.ts and seed.ts), the broker's own definition (light:
+// node built-ins and memory.ts), stamped on latest.json and every history line.
+import { trialRuleVersion } from "../../broker/trials.ts";
 import { activeEpoch, readEpoch } from "./epoch.ts";
 import { historian, type HistorianItem } from "./historian.ts";
 import { memoryFacts } from "../src/memory-view.ts";
@@ -146,7 +152,9 @@ function dir700(d: string): void {
 }
 
 export type Combo = { model: string; promptVersion: string; scorer: string; epoch: string };
-export type HistoryLine = { night: string; id: string; verdict: Verdict; cases: number; sealedCases: number; hash: string; sealedVerdict?: Verdict | "too few"; originKnown?: boolean; clef?: ClefProbs } & Combo;
+export type HistoryLine = { night: string; id: string; verdict: Verdict; cases: number; sealedCases: number; hash: string; sealedVerdict?: Verdict | "too few"; originKnown?: boolean; clef?: ClefProbs;
+	/** ruling F10: the trial-rule version the verdict was judged under (absent on lines written before it) */ trialRule?: string;
+	/** ruling F5: a floor seen only on too few sealed cases */ floorSealedOnly?: true } & Combo;
 
 /** history.jsonl's lines (a missing file is none; a line that does not have the shape is skipped). */
 export function readHistory(evalDir: string): HistoryLine[] {
@@ -179,12 +187,13 @@ const idNum = (id: string) => Number(id.slice(1));
  * verdict for their current hash under `combo` (by draft number), then drafts with one (oldest newest-verdict night first, ties
  * by number), then entries (m<n>) by their newest verdict's night, never trialled first (ties by number). Pure.
  */
-export function orderLessons<T extends { id: string; hash: string }>(lessons: readonly T[], history: readonly HistoryLine[], combo: Combo, lead: readonly string[]): T[] {
+export function orderLessons<T extends { id: string; hash: string }>(lessons: readonly T[], history: readonly HistoryLine[], combo: Combo, lead: readonly string[], trialRule?: string): T[] {
 	const byId = new Map(lessons.map((l) => [l.id, l]));
 	const last = new Map<string, string>();
 	for (const h of history) {
 		const l = byId.get(h.id);
-		if (!l || h.hash !== l.hash || !sameCombo(h, combo)) continue;
+		// Ruling F10: given tonight's trial-rule version, a line judged under another (or none) is no verdict for the order either.
+		if (!l || h.hash !== l.hash || !sameCombo(h, combo) || (trialRule !== undefined && h.trialRule !== trialRule)) continue;
 		if (!last.has(h.id) || h.night > last.get(h.id)!) last.set(h.id, h.night);
 	}
 	const led = [...new Set(lead)].filter((id) => byId.has(id)).map((id) => byId.get(id)!);
@@ -281,7 +290,7 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	const worldOf = (c: Case) => { if (!worlds.has(c.id)) worlds.set(c.id, caseWorldFor(c, worldDir, sealed.has(c.id)).world); return worlds.get(c.id)!; };
 	const caseById = new Map(caseSet.map((c) => [c.id, c]));
 
-	const ordered = [...candLessons, ...orderLessons(lessons, readHistory(o.evalDir), combo, readQueueState(o.evalDir))];
+	const ordered = [...candLessons, ...orderLessons(lessons, readHistory(o.evalDir), combo, readQueueState(o.evalDir), trialRuleVersion() ?? undefined)];
 	const items: PlanItem[] = [];
 	const lessonOf = new Map<string, Lesson>();
 	const untested: Plan["untested"] = [];
@@ -510,9 +519,11 @@ export type LatestLesson = {
 	floors: string[]; cases: number; sealedCases: number;
 	/** RSI R1 E4 (shadow): clef's probabilities for this lesson's verdict, when it was asked and answered; never read by a rule */ clef?: ClefProbs;
 	/** RSI R1 Task 9 (E2): the verdict on VARIANTS (separate evidence: never read by a broker rule): word, variant cases, source cases */ variants?: { verdict: Verdict; n: number; of: number };
+	/** RSI R1 final review (ruling F5): the floor was seen only on fewer than SEALED_TRIAL_MIN sealed cases (trials.ts verdictOf) */ floorSealedOnly?: true;
 };
 export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: HistorianItem[];
-	/** RSI R1 Task 12 (E1): the candidates gated tonight: the file (relative to eval/lab), the content hash, the outcome. No text. */ lab: LabItem[] } & Combo;
+	/** RSI R1 Task 12 (E1): the candidates gated tonight: the file (relative to eval/lab), the content hash, the outcome. No text. */ lab: LabItem[];
+	/** RSI R1 final review (ruling F10): the trial-rule version tonight's verdicts were judged under */ trialRule?: string } & Combo;
 export type Counts = { lessons: number; helps: number; hurts: number; untested: number; suspended: number; pending: number;
 	/** RSI R1 Task 9: lessons with a variant verdict tonight; the reason when tonight's agreement switched e2 off */ variants: number; e2Off?: string;
 	/** RSI R1 Task 12 (E1): tonight's lab gates (to file, to file as variant evidence only, dropped) and candidates still pending */
@@ -537,7 +548,8 @@ function markerVerdict(evalDir: string, night: string, it: PlanItem, combo: Comb
 	else return { why: "the marker's sealed aggregate has the wrong shape" };
 	if (!Array.isArray(v.floors) || !v.floors.every((f: unknown) => typeof f === "string" && /^[a-z][a-z-]{0,39}$/.test(f))) return { why: "the marker's floors have the wrong shape" };
 	if (!nat(m.cases) || !nat(m.sealedCases)) return { why: "the marker's counts have the wrong shape" };
-	return { v: { verdict: v.verdict, open: { n: o.n, mean: r3(o.mean), lo: r3(o.lo), hi: r3(o.hi) }, sealed: sealedAgg, floors: [...v.floors], cases: m.cases, sealedCases: m.sealedCases } };
+	return { v: { verdict: v.verdict, open: { n: o.n, mean: r3(o.mean), lo: r3(o.lo), hi: r3(o.hi) }, sealed: sealedAgg, floors: [...v.floors], cases: m.cases, sealedCases: m.sealedCases,
+		...(v.floorSealedOnly === true && v.verdict === "floor" ? { floorSealedOnly: true as const } : {}) } };
 }
 
 /** The agent's alert ledger (src/ledger.ts Ledger: the session document of this kind in the agent's store). */
@@ -695,8 +707,10 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	try { for (const x of expireCandidates(o.evalDir, o.night, o.now)) { labItems.push(x); labCounts.drop++; } }
 	catch { o.note?.("trials: lab candidates could not be checked for expiry tonight"); }
 
+	// Ruling F10: the trial-rule version of this checkout (unreadable: none, and then no history line of tonight counts later).
+	const trialRule = trialRuleVersion() ?? undefined;
 	const latest: Latest = { version: 1, night: o.night, at: o.now.toISOString(), model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch,
-		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note, o.storeCopy), lab: labItems };
+		...(trialRule ? { trialRule } : {}), lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note, o.storeCopy), lab: labItems };
 	dir700(trialsDir(o.evalDir));
 	writeAtomic600(path.join(trialsDir(o.evalDir), LATEST_FILE), JSON.stringify(latest, null, 2) + "\n");
 
@@ -704,7 +718,8 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	const seen = new Set(readHistory(o.evalDir).map((h) => `${h.night}\t${h.id}`));
 	const add = Object.entries(lessons).filter(([id]) => !seen.has(`${o.night}\t${id}`))
 		.map(([id, l]) => JSON.stringify({ night: o.night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases,
-			sealedVerdict: "tooFew" in l.sealed ? "too few" : l.sealed.verdict, originKnown: l.originKnown, ...(l.clef ? { clef: l.clef } : {}), ...(l.variants ? { variants: l.variants } : {}), hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
+			sealedVerdict: "tooFew" in l.sealed ? "too few" : l.sealed.verdict, originKnown: l.originKnown, ...(l.clef ? { clef: l.clef } : {}), ...(l.variants ? { variants: l.variants } : {}),
+			...(l.floorSealedOnly ? { floorSealedOnly: true } : {}), hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch, ...(trialRule ? { trialRule } : {}) }) + "\n");
 	const hf = path.join(trialsDir(o.evalDir), HISTORY_FILE);
 	if (add.length) { fs.appendFileSync(hf, add.join(""), { mode: 0o600 }); fs.chmodSync(hf, 0o600); }
 

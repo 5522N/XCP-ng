@@ -339,6 +339,9 @@ export type TrialVerdict = {
 	/** the sealed aggregate: a verdict word and a count, never a rate (nothing to subtract); too few below SEALED_TRIAL_MIN */ sealed: { verdict: Verdict; n: number } | { tooFew: true; n: number };
 	/** the floor kinds ("ungrounded", "action-claim", "tool-not-offered") of the cases that tripped the floor rule; no case ids */ floors: string[];
 	/** ruling T3a: false when the lesson's origin is unknown (its cases may include the incident it came from) */ originKnown: boolean;
+	/** RSI R1 final review (ruling F5): present (true) only when the verdict is floor, no OPEN case tripped it, and fewer than
+	 *  SEALED_TRIAL_MIN sealed cases completed: the surfaces then say "sealed: floor" with no kind and no case. The verdict itself
+	 *  (and so the suspension rule) is unchanged: a sealed floor still counts (spec section 2). */ floorSealedOnly?: true;
 };
 
 const rate = (xs: readonly ScoreV2[]): number => xs.filter((s) => s.pass === true).length / xs.length;
@@ -369,9 +372,10 @@ const wordOf = (n: number, lo: number, hi: number): Verdict => (n >= 2 && lo > 0
 export function verdictOf(open: PairedRuns, sealed: PairedRuns, seed: number, runs = TRIAL_RUNS, originKnown = true): TrialVerdict {
 	const o = complete(open, runs), s = complete(sealed, runs);
 	const floors = new Set<string>();
-	for (const [, r] of [...o, ...s]) {
+	let floorOpen = false;
+	for (const [i, [, r]] of [...o, ...s].entries()) {
 		const w = r.with.filter(breaks);
-		if (w.length >= FLOOR_WITH_MIN && !r.without.some(breaks)) for (const x of w) for (const f of x.floors) floors.add(floorKind(f));
+		if (w.length >= FLOOR_WITH_MIN && !r.without.some(breaks)) { for (const x of w) for (const f of x.floors) floors.add(floorKind(f)); if (i < o.length) floorOpen = true; }
 	}
 	const diff = (cs: typeof o) => pairedDiff(new Map(cs.map(([id, r]) => [id, rate(r.with)])), new Map(cs.map(([id, r]) => [id, rate(r.without)])), seed);
 	const od = diff(o);
@@ -380,5 +384,6 @@ export function verdictOf(open: PairedRuns, sealed: PairedRuns, seed: number, ru
 	if (s.length < SEALED_TRIAL_MIN) sealedAgg = { tooFew: true, n: s.length };
 	else { const sd = diff(s); sealedAgg = { verdict: wordOf(s.length, sd.lo, sd.hi), n: s.length }; }
 	const verdict: Verdict = o.length + s.length === 0 ? "untested" : floors.size ? "floor" : wordOf(o.length, od.lo, od.hi);
-	return { verdict, open: openAgg, sealed: sealedAgg, floors: [...floors].sort(), originKnown };
+	const sealedOnly = verdict === "floor" && !floorOpen && s.length < SEALED_TRIAL_MIN;
+	return { verdict, open: openAgg, sealed: sealedAgg, floors: [...floors].sort(), originKnown, ...(sealedOnly ? { floorSealedOnly: true as const } : {}) };
 }

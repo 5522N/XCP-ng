@@ -945,7 +945,8 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	write600(marker, JSON.stringify(done, null, 2) + "\n");
 	const pct = (n: number | null) => ((n ?? 0) * 100).toFixed(1);
 	const openWords = v.open.n ? `open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]` : "no open case";
-	say(`eval: trial ${l.id}: ${v.verdict}${v.originKnown ? "" : " (origin unknown)"}; ${openWords}; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length ? `; floors: ${v.floors.join(", ")}` : ""}`);
+	// Ruling F5: a floor seen only on too few sealed cases is said "sealed: floor", with no kind (this line reaches the job log).
+	say(`eval: trial ${l.id}: ${v.floorSealedOnly ? "sealed: floor" : v.verdict}${v.originKnown ? "" : " (origin unknown)"}; ${openWords}; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length && !v.floorSealedOnly ? `; floors: ${v.floors.join(", ")}` : ""}`);
 	return 0;
 }
 

@@ -85,6 +85,10 @@ const mode = (p: string) => (fs.statSync(p).mode & 0o777).toString(8);
 	check("orderLessons: a lesson cut last night leads (an id that is no lesson any more is ignored)", led === "m1,d1,d3,d2,d4,m2,m4,m3", led);
 	const ep = TN.orderLessons(ls, history, { ...combo, epoch: "2026-12-21" }, []).map((x) => x.id).join(",");
 	check("orderLessons: a new epoch makes every earlier verdict count as none (drafts then entries, by id)", ep === "d1,d2,d3,d4,m1,m2,m3,m4", ep);
+	// RSI R1 final review (ruling F10): given tonight's trial-rule version, a line without it, or with another, is no verdict either.
+	const ruled = history.map((x) => (x.id === "m1" ? { ...x, trialRule: "rule0000000b" } : { ...x, trialRule: "rule0000000a" }));
+	const tr = TN.orderLessons(ls, ruled, combo, [], "rule0000000a").map((x) => x.id).join(",");
+	check("F10: orderLessons with a trial-rule version: m1's verdict under another rule counts as none (m1 joins the never-trialled entries)", tr === "d1,d3,d2,d4,m1,m2,m4,m3", tr);
 }
 
 // ---- a scratch world: memory copies (the broker's store), cases, labels, an epoch manifest ---------------------------------
@@ -185,6 +189,8 @@ const marker = (id: string, verdict: object, over: object = {}) => {
 };
 const V = (verdict: string, open: object, sealed: object, floors: string[] = [], originKnown = true) => ({ verdict, open, sealed, floors, originKnown });
 marker(d1.id, V("helps", { n: 1, mean: 0.4123456, lo: 0.2000001, hi: 0.6 }, { tooFew: true, n: 1 }));
+// (ruling F5: a stray floorSealedOnly on a non-floor verdict is never carried on)
+marker(d1.id, { ...V("helps", { n: 1, mean: 0.4123456, lo: 0.2000001, hi: 0.6 }, { tooFew: true, n: 1 }), floorSealedOnly: true });
 marker(dR.id, V("hurts", { n: 1, mean: -0.6, lo: -0.8, hi: -0.4 }, { tooFew: true, n: 0 }, [], false));
 // m1 was cut at 07:20: partial lines on disk, no marker.
 fs.writeFileSync(path.join(runsDir, "m1.jsonl"), JSON.stringify({ id: "c-1", trial: "m1", variant: "with", run: 1, pass: true }) + "\n");
@@ -209,6 +215,22 @@ check("record: latest.json is mode 600 in a 700 folder", mode(latestFile) === "6
 // RSI R1 Task 9: `variants` (lessons with a variant verdict tonight) joined the counts.
 check("record: the counts for the LOG line", JSON.stringify(rec.counts) === JSON.stringify({ lessons: 4, helps: 1, hurts: 2, untested: 1, suspended: 1, pending: 1, variants: 0 }), JSON.stringify(rec.counts));
 const hist = fs.readFileSync(path.join(evalDir, "trials", "history.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+{
+	const { trialRuleVersion } = await import("../../broker/trials.ts");
+	check("F10: latest.json and every history line carry the trial-rule version of this checkout (12 hex)",
+		/^[0-9a-f]{12}$/.test(latest.trialRule ?? "") && latest.trialRule === trialRuleVersion() && fs.readFileSync(path.join(evalDir, "trials", "history.jsonl"), "utf8").trim().split("\n").every((l) => JSON.parse(l).trialRule === latest.trialRule), String(latest.trialRule));
+	check("F5: a floorSealedOnly mark on a non-floor verdict is not carried into latest.json", latest.lessons[d1.id].floorSealedOnly === undefined);
+	// A sealed-only floor marker: carried into latest.json (the broker accepts it); then the original marker and files are put back.
+	const keep = ["latest.json", "history.jsonl", "queue-state.json"].map((f) => [f, fs.readFileSync(path.join(evalDir, "trials", f), "utf8")] as const);
+	const keepMarker = fs.readFileSync(path.join(runsDir, `${dR.id}.complete.json`), "utf8");
+	marker(dR.id, { ...V("floor", { n: 0, mean: null, lo: null, hi: null }, { tooFew: true, n: 1 }, ["ungrounded"], false), floorSealedOnly: true });
+	const recF = TN.recordNight({ evalDir, night: NIGHT, ran: new Map([[d1.id, 0], [dR.id, 0], ["m1", 6]]), now: NOW });
+	const vF = (await import("../../broker/trials.ts")).validateLatest(fs.readFileSync(latestFile, "utf8"));
+	check("F5: a sealed-only floor marker is carried into latest.json (floorSealedOnly true) and the broker accepts the file",
+		recF.latest.lessons[dR.id]?.floorSealedOnly === true && "latest" in vF && vF.latest.lessons[dR.id].floorSealedOnly === true, JSON.stringify(recF.latest.lessons[dR.id]));
+	for (const [f, t] of keep) fs.writeFileSync(path.join(evalDir, "trials", f), t, { mode: 0o600 });
+	fs.writeFileSync(path.join(runsDir, `${dR.id}.complete.json`), keepMarker);
+}
 check("record: history.jsonl gains one line per verdict (the cut lesson none), in the brief's fields",
 	hist.map((x) => x.id).sort().join(",") === [d1.id, dR.id, "m2", "m3"].sort().join(",")
 	&& hist.every((x) => x.night === NIGHT && x.model === "mod-a" && x.promptVersion === "pv0000000001" && x.scorer === SCORER_VERSION && x.epoch === EPOCH && typeof x.hash === "string" && typeof x.cases === "number" && typeof x.verdict === "string"), JSON.stringify(hist));

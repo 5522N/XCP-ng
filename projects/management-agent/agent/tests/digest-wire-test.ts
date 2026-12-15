@@ -753,7 +753,7 @@ async function main() {
 		const W_FROM2 = at("2026-12-07T09:00:00Z"), W_TO2 = at("2026-12-14T09:00:00Z");
 		const s: any = await readSources(deps(scratch(), { broker: fakeBroker({ memory: memRoute(body) }).get }).d, W_FROM2, W_TO2);
 		check("lesson trials: the memory source carries the trial words' buckets as entry ids, the suspended ids, and no lesson text",
-			JSON.stringify(s.memory?.trials) === JSON.stringify({ current: 8, helps: ["m1"], hurts: ["m2"], floor: ["m6"], unclear: ["m5"], untested: [], stale: ["m3"], changed: ["m4"], none: ["m8", "m9"], origin_unknown: ["m2"], suspended: ["m7"] })
+			JSON.stringify(s.memory?.trials) === JSON.stringify({ current: 8, helps: ["m1"], hurts: ["m2"], floor: ["m6"], unclear: ["m5"], untested: [], stale: ["m3"], changed: ["m4"], none: ["m8", "m9"], origin_unknown: ["m2"], suspended: ["m7"], sealed_floor: [] })
 			&& !JSON.stringify(s.memory).includes(PLANT), JSON.stringify(s.memory?.trials));
 		const wk = buildDigest("weekly", W_FROM2, W_TO2, s, W_TO2).sections.memory?.lines as string[];
 		const trialLines = (wk ?? []).filter((l) => /^Lesson trials|^Suspended by the trial rule|^Origin unknown/.test(l));
@@ -768,6 +768,12 @@ async function main() {
 		check("lesson trials: no trial word and no suspended list (a broker before R1, or no trials yet) gives no field and no rows", !("trials" in (pre.memory ?? {}))
 			&& !(buildDigest("weekly", W_FROM2, W_TO2, pre, W_TO2).sections.memory?.lines as string[]).some((l) => /trial/i.test(l)), JSON.stringify(pre.memory));
 		const quiet0: any = await readSources(deps(scratch(), { broker: fakeBroker({ memory: memRoute({ drafts_open: 0, current: [e("m1", { verdict: "untested", night: "2026-12-13" })], suspended: [] }) }).get }).d, W_FROM2, W_TO2);
+		// RSI R1 final review (ruling F5): "sealed: floor" (a floor seen only on too few sealed cases) is its own bucket and row.
+		const sf: any = await readSources(deps(scratch(), { broker: fakeBroker({ memory: memRoute({ drafts_open: 0, current: [e("m1", { verdict: "sealed: floor", night: "2026-12-13" }), e("m2", { verdict: "floor", night: "2026-12-13" })], suspended: [] }) }).get }).d, W_FROM2, W_TO2);
+		const sfLines = buildDigest("weekly", W_FROM2, W_TO2, sf, W_TO2).sections.memory?.lines as string[];
+		check("F5: 'sealed: floor' is its own digest bucket and row (ids only), never counted as a floor with a kind",
+			JSON.stringify(sf.memory?.trials?.sealed_floor) === JSON.stringify(["m1"]) && JSON.stringify(sf.memory?.trials?.floor) === JSON.stringify(["m2"])
+			&& sfLines.some((l) => l.startsWith("Lesson trials (newest verdict per current entry): 0 helps, 0 hurts, 1 floor (m2), 1 sealed: floor (m1), 0 no clear effect")), JSON.stringify(sfLines));
 		check("lesson trials: an empty suspended list says 'none'", (buildDigest("weekly", W_FROM2, W_TO2, quiet0, W_TO2).sections.memory?.lines as string[]).includes("Suspended by the trial rule now: none."), JSON.stringify(quiet0.memory?.trials));
 	}
 	finished = true; clearInterval(keepAlive);

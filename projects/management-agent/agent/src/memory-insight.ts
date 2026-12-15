@@ -636,7 +636,9 @@ export type MemoryDigest = {
  * entry with no trial word; `suspended` = the entries the trial rule holds suspended NOW, or null when the route did not list them.
  */
 export type LessonTrialsDigest = { current: number; helps: string[]; hurts: string[]; floor: string[]; unclear: string[]; untested: string[]; stale: string[]; changed: string[];
-	none: string[]; origin_unknown: string[]; suspended: string[] | null };
+	none: string[]; origin_unknown: string[]; suspended: string[] | null;
+	/** RSI R1 final review (ruling F5): the word "sealed: floor" (a floor seen only on too few sealed cases); absent in digests stored before it */
+	sealed_floor?: string[] };
 const ids = (xs: Iterable<string>) => [...new Set([...xs].filter((x) => MEMORY_ID_RE.test(x)))].sort((a, b) => idNum(a) - idNum(b));
 
 /**

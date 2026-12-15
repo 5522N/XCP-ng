@@ -536,8 +536,9 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 export function lessonTrialsFacts(f: MemoryFacts): LessonTrialsDigest | null {
 	const sus = f.suspended ? f.suspended.map((e) => e.id) : null;
 	if (!f.entries.some((e) => e.trial) && !(sus && sus.length)) return null;
-	const out: LessonTrialsDigest = { current: f.entries.length, helps: [], hurts: [], floor: [], unclear: [], untested: [], stale: [], changed: [], none: [], origin_unknown: [], suspended: null };
-	const bucket: Record<string, keyof LessonTrialsDigest> = { helps: "helps", hurts: "hurts", floor: "floor", "no clear effect": "unclear", untested: "untested",
+	const out: LessonTrialsDigest = { current: f.entries.length, helps: [], hurts: [], floor: [], unclear: [], untested: [], stale: [], changed: [], none: [], origin_unknown: [], suspended: null, sealed_floor: [] };
+	// Ruling F5: "sealed: floor" is its own bucket (said as such, never as a floor with a kind).
+	const bucket: Record<string, keyof LessonTrialsDigest> = { helps: "helps", hurts: "hurts", floor: "floor", "sealed: floor": "sealed_floor", "no clear effect": "unclear", untested: "untested",
 		"untested (stale)": "stale", "untested (changed since tested)": "changed" };
 	for (const e of f.entries) {
 		const k = e.trial ? bucket[e.trial.verdict] : undefined;
@@ -545,7 +546,7 @@ export function lessonTrialsFacts(f: MemoryFacts): LessonTrialsDigest | null {
 		if (e.trial?.origin_unknown) out.origin_unknown.push(e.id);
 	}
 	const byNum = (xs: string[]) => [...new Set(xs)].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
-	for (const k of ["helps", "hurts", "floor", "unclear", "untested", "stale", "changed", "none", "origin_unknown"] as const) out[k] = byNum(out[k]);
+	for (const k of ["helps", "hurts", "floor", "unclear", "untested", "stale", "changed", "none", "origin_unknown", "sealed_floor"] as const) out[k] = byNum(out[k] ?? []);
 	out.suspended = sus ? byNum(sus) : null;
 	return out;
 }

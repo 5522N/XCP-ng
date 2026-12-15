@@ -346,6 +346,8 @@ try {
 					m3: lesson({ verdict: "helps", originKnown: false, sealed: { verdict: "floor", n: 4 }, sealedCases: 4, cases: 7 }),
 					d12: lesson({ verdict: "untested", hash: H64("b"), open: { n: 0, mean: null, lo: null, hi: null }, cases: 0, sealedCases: 0, sealed: { tooFew: true, n: 0 } }),
 					m7: lesson({ verdict: "no clear effect", sealed: { verdict: "hurts", n: 3 }, sealedCases: 3, cases: 5, open: { n: 2, mean: -0.05, lo: -0.3, hi: 0.2 }, variants: { verdict: "helps", n: 6, of: 2 } }),
+					// Ruling F5: a floor seen only on ONE sealed case: "sealed: floor", never its kind.
+					m11: lesson({ verdict: "floor", hash: H64("c"), floorSealedOnly: true, floors: ["ungrounded"], open: { n: 0, mean: null, lo: null, hi: null }, cases: 1, sealedCases: 1, sealed: { tooFew: true, n: 1 } }),
 				},
 				pending: ["d14"], historian: [{ id: "m9", rule: "quiet" }], lab: [] };
 			const tev = join(tmp, "evaltrials"); mkEval(tev);
@@ -362,10 +364,14 @@ try {
 			check("eval trials: a header naming the night and its combination, then one line per lesson id (drafts first, by number)",
 				t.code === 0 && /^trials: night 2026-12-11 · model live-model:1 · prompt abcdef123456 · scorer [0-9a-f]{12} · epoch 3$/.test(t.out[0]) && t.out.indexOf(row("d12")) < t.out.indexOf(row("m3")) && t.out.indexOf(row("m3")) < t.out.indexOf(row("m7")), J(t.out));
 			check("eval trials: the verdict, open cases and effect per lesson; origin unknown marked", /^m3 helps · 3 open cases · \+0\.35 \[\+0\.10, \+0\.60\] · 4 sealed cases · origin unknown/.test(row("m3")) && /^d12 untested · no trial case/.test(row("d12")) && !/origin unknown/.test(row("m7")), J(t.out));
-			check("eval trials: sealed results are a COUNT only (the sealed aggregates' 'floor' and 'hurts' are never printed)", !t.out.some((l) => /floor|hurts/.test(l)) && /3 sealed cases/.test(row("m7")) && t.out.some((l) => /^sealed trial cases: 7 in all/.test(l)), J(t.out));
+			check("eval trials: sealed results are a COUNT only (the sealed aggregates' 'floor' and 'hurts' are never printed)", !t.out.filter((l) => !l.startsWith("m11 ")).some((l) => /floor|hurts/.test(l)) && /3 sealed cases/.test(row("m7")) && t.out.some((l) => /^sealed trial cases: 8 in all/.test(l)), J(t.out));
+			check("F5: a floor seen only on too few sealed cases reads 'sealed: floor' with no kind", /^m11 sealed: floor · 0 open cases · 1 sealed case$/.test(row("m11")) && !/ungrounded|floor kinds/.test(row("m11")), row("m11"));
+			check("F11: a negative effect has a real minus sign", /^m7 no clear effect · 2 open cases · \u22120\.05 \[\u22120\.30, \+0\.20\]/.test(row("m7")), row("m7"));
 			check("eval trials: variant evidence on its own words; pending and historian ids", /variants: helps · 6 variants of 2 cases/.test(row("m7")) && t.out.some((l) => l === "pending (not tested tonight): d14") && t.out.some((l) => l === "historian proposals: m9 quiet"), J(t.out));
 			check("eval trials: every printed line is one line", t.out.every((l) => !/[\n\r\u0000-\u001f]/.test(l)) && t.err.length === 0, J(t));
 			const stale = await capT("2026-12-21T12:00:00.000Z");
+			check("F11: on a stale file the pending and historian lines say they are that old night's",
+				stale.out.includes("pending (not tested tonight) (stale: night 2026-12-11): d14") && stale.out.includes("historian proposals (stale: night 2026-12-11): m9 quiet"), J(stale.out));
 			check("eval trials: older than 8 days, every verdict reads 'untested (stale)' and the header says so", stale.code === 0 && /stale/.test(stale.out[0]) && /^m3 untested \(stale\)/.test(stale.out.find((l) => l.startsWith("m3 ")) ?? "") && !stale.out.some((l) => /helps|no clear effect/.test(l) && !/^trials:/.test(l)), J(stale.out));
 			writeFileSync(join(tev, "trials", "latest.json"), JSON.stringify({ ...latest, scorer: "000000000000" }), { mode: 0o600 });
 			const ref = await capT("2026-12-11T12:00:00.000Z");

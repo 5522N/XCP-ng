@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 import { createMemory, DRAFTS_OPEN_MAX, type MemoryContent, type MemoryEntry } from "./memory.ts";
 import {
 	draftLesson, entryLesson, entryTrial, HISTORIAN_PER_NIGHT, readTrialsView, runTrialsTick, scorerVersion, SCORER_FILES, TRIAL_SUSPEND_TEXT,
+	// RSI R1 final review (rulings F8, F10)
+	BROKER_DRAFTS_ROOM, TRIAL_RULE_FILES, trialRuleVersion,
 	trialCard, trialSuspendTitle, validateLatest, type TrialsDeps,
 	// RSI R1 Task 12 (E1)
 	LAB_CONVERSATION, LAB_VARIANT_CONVERSATION, lessonHashOf, readLabCandidate,
@@ -23,13 +25,15 @@ type Check = (name: string, ok: boolean, detail?: string) => void;
 const J = JSON.stringify;
 const DAY = 24 * 3600_000;
 const SCORER = "abcdef012345";
-const COMBO = { model: "mod-a", promptVersion: "pv0000000001", scorer: SCORER, epoch: "e1" };
+// RSI R1 final review (ruling F10): latest.json and every history line carry the trial-rule version, as trials-night.ts writes them.
+const RULE = "rule00000001";
+const COMBO = { model: "mod-a", promptVersion: "pv0000000001", scorer: SCORER, epoch: "e1", trialRule: RULE };
 
 /** A night's lesson as trials-night.ts records it (defaults: open helps over 3 cases, no sealed case). */
-function lesson(hash: string, night: string, o: Partial<{ verdict: string; kind: string; cases: number; sealedCases: number; originKnown: boolean; open: any; sealed: any; floors: string[] }> = {}) {
+function lesson(hash: string, night: string, o: Partial<{ verdict: string; kind: string; cases: number; sealedCases: number; originKnown: boolean; open: any; sealed: any; floors: string[]; floorSealedOnly: true }> = {}) {
 	return { verdict: o.verdict ?? "helps", hash, kind: o.kind ?? "entry", night, originKnown: o.originKnown ?? true,
 		open: o.open ?? { n: o.cases ?? 3, mean: 0.35, lo: 0.1, hi: 0.6 }, sealed: o.sealed ?? { tooFew: true, n: o.sealedCases ?? 0 },
-		floors: o.floors ?? [], cases: o.cases ?? 3, sealedCases: o.sealedCases ?? 0 };
+		floors: o.floors ?? [], cases: o.cases ?? 3, sealedCases: o.sealedCases ?? 0, ...(o.floorSealedOnly ? { floorSealedOnly: true } : {}) };
 }
 
 export async function trialsSelftest(check: Check): Promise<void> {
@@ -68,7 +72,7 @@ export async function trialsSelftest(check: Check): Promise<void> {
 		const history: string[] = [];
 		// History lines as trials-night.ts writes them since ruling T5a (the sealed word and originKnown).
 		const addHistory = (night: string, id: string, l: any) => { history.push(J({ night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases,
-			sealedVerdict: l.sealed?.tooFew ? "too few" : l.sealed?.verdict, originKnown: l.originKnown, hash: l.hash, ...COMBO })); writeFileSync(join(evalDir, "trials", "history.jsonl"), history.join("\n") + "\n"); };
+			sealedVerdict: l.sealed?.tooFew ? "too few" : l.sealed?.verdict, originKnown: l.originKnown, ...(l.floorSealedOnly ? { floorSealedOnly: true } : {}), hash: l.hash, ...COMBO })); writeFileSync(join(evalDir, "trials", "history.jsonl"), history.join("\n") + "\n"); };
 		/** One night: latest.json + history lines, then (unless `noMarker`) the done marker, as the nightly writes them. */
 		const night = (n: string, lessons: Record<string, any>, extra: Record<string, unknown> = {}, noMarker = false) => {
 			writeLatest(n, lessons, extra);
@@ -222,12 +226,21 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			const r = await tick();
 			check("trials: with 20 drafts open the suspension is still written (it never waits on its drafts); both drafts are refused for now",
 				r.suspended.join() === "m5" && openFor("m5").length === 0 && store.openDrafts().length === DRAFTS_OPEN_MAX, J(r));
+			// Ruling F8: 5 dismissed leaves 15 open, still no room for the broker's own drafts (below 15 only): held again, said once.
 			for (const id of fillers.slice(0, 5)) store.setDraft(id, "dismissed");
 			clock = at("2027-02-07");
 			night("2027-02-07", {});
+			const rHeld = await tick();
+			check("F8: with 15 drafts open the broker files none of its own (5 stay for triage); the pair is owed, one LOG.md line says why",
+				rHeld.acted && rHeld.filed.length === 0 && openFor("m5").length === 0 && store.openDrafts().length === BROKER_DRAFTS_ROOM && BROKER_DRAFTS_ROOM === 15
+				&& logs.filter((l) => l.startsWith("Lesson trials drafts held** (broker): 15 drafts are open")).length === 1, J({ rHeld, logs: logs.slice(-3) }));
+			// 13 open: room for exactly two more (13 -> 15), so the owed pair is filed.
+			for (const id of fillers.slice(5, 7)) store.setDraft(id, "dismissed");
+			clock = at("2027-02-08");
+			night("2027-02-08", {});
 			const r2 = await tick();
 			check("trials: the next night the owed retract and reinstate drafts are filed", openFor("m5").length === 2 && r2.filed.length === 2, J(r2));
-			for (const id of fillers.slice(5)) store.setDraft(id, "dismissed");
+			for (const id of fillers.slice(7)) store.setDraft(id, "dismissed");
 		}
 
 		// ---- the historian: at most 3 a night, 90-day cooldown, current entries only --------------------------------------------
@@ -628,6 +641,100 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			const r5b = await runTrialsTick(lDeps());
 			check("trials (R1 T12): a 503 while filing leaves the night not acted; the retry next minute files each winner once",
 				!r5a.acted && r5b.acted && labDrafts().length === n5 + 2 && labDrafts().filter((x) => x.title === "Lesson 92").length === 1, J([r5a, r5b]));
+		}
+
+		// ---- RSI R1 final review: rulings F5 (sealed-only floor), F8 (room for triage's drafts, the lab path) and F10 (trial rule) ------
+		{
+			const fdir = join(dir, "final-review");
+			let fclock = Date.parse("2027-10-04T09:00:00Z");
+			const fstore = createMemory(join(fdir, "memory"), { now: () => new Date(fclock), scrub: (t: string) => t, planExists: () => false });
+			const fEval = join(fdir, "eval");
+			mkdirSync(join(fEval, "trials"), { recursive: true }); mkdirSync(join(fEval, "nightly"), { recursive: true });
+			for (let i = 1; i <= 4; i++) fstore.append("entry", content(200 + i), { author: "claude-code" }); // m1..m4
+			const fent = (id: string) => fstore.allEntries().find((e) => e.id === id) as MemoryEntry;
+			const fH = (id: string) => entryLesson(fent(id), false).hash;
+			const fLogs: string[] = [];
+			let labFiled = 0;
+			const fDeps = (): TrialsDeps => ({
+				evalDir: fEval, stateFile: join(fdir, "memory", "trial-state.json"), now: new Date(fclock),
+				store: { current: () => fstore.current(), suspended: () => fstore.suspended(), allEntries: () => fstore.allEntries(), drafts: () => fstore.drafts() },
+				blocked: () => null,
+				suspend: async (target, rule, reason) => fstore.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }),
+				fileDraft: async (kind, target, by, conversation, reason) => ({ id: fstore.addDraft(null, { conversation, by }, { kind, target, reason }).id }),
+				fileLabDraft: async (c, evidence, conversation) => { labFiled++; return { id: fstore.addDraft(c, { conversation, by: "lab" }, { kind: "entry", evidence }).id }; },
+				push: () => {}, log: async (t) => { fLogs.push(t); return true; }, scorer: () => SCORER,
+			});
+			const fHist: string[] = [];
+			const fNight = (n: string, lessons: Record<string, any>, hist: Record<string, unknown>[] = [], extra: Record<string, unknown> = {}) => {
+				writeFileSync(join(fEval, "trials", "latest.json"), J({ version: 1, night: n, at: `${n}T06:00:00.000Z`, ...COMBO, lessons, pending: [], historian: [], lab: [], ...extra }));
+				for (const h of hist) fHist.push(J(h));
+				writeFileSync(join(fEval, "trials", "history.jsonl"), fHist.join("\n") + (fHist.length ? "\n" : ""));
+				writeFileSync(join(fEval, "nightly", `${n}.done`), "");
+			};
+			const hline = (n: string, id: string, verdict: string, extra: Record<string, unknown> = {}) => ({ night: n, id, verdict, cases: 5, sealedCases: 0, sealedVerdict: "too few", originKnown: true, hash: fH(id), ...COMBO, ...extra });
+			const fat = (n: string) => { const [y, m, dd] = n.split("-").map(Number); return new Date(y, m - 1, dd, 9, 0, 0).getTime(); };
+
+			// F10: the version is the hash of trials.ts and seed.ts (12 hex); latest.json and history lines keep it.
+			check("F10: trialRuleVersion() hashes agent/eval/trials.ts and seed.ts (12 hex)", /^[0-9a-f]{12}$/.test(trialRuleVersion() ?? "") && J(TRIAL_RULE_FILES) === J(["agent/eval/trials.ts", "agent/eval/seed.ts"]), String(trialRuleVersion()));
+			const v0 = { version: 1, night: "2027-10-04", at: "2027-10-04T06:00:00Z", ...COMBO, lessons: {}, pending: [], historian: [], lab: [] };
+			const withRule = validateLatest(J(v0)), noRule = validateLatest(J({ ...v0, trialRule: undefined })), badRule = validateLatest(J({ ...v0, trialRule: "bad rule" }));
+			check("F10: validateLatest keeps trialRule, accepts a file without it (older nights) and refuses a malformed one",
+				"latest" in withRule && withRule.latest.trialRule === RULE && "latest" in noRule && noRule.latest.trialRule === undefined && "why" in badRule, J([withRule, noRule, badRule]).slice(0, 300));
+			// F10: hurts tonight + hurts the night before judged under ANOTHER trial rule, or under none (an older line): no suspension.
+			fclock = fat("2027-10-05");
+			fNight("2027-10-05", { m1: lesson(fH("m1"), "2027-10-05", { verdict: "hurts", cases: 5 }), m2: lesson(fH("m2"), "2027-10-05", { verdict: "hurts", cases: 5 }) },
+				[hline("2027-10-04", "m1", "hurts", { trialRule: "rule00000002" }), { ...hline("2027-10-04", "m2", "hurts"), trialRule: undefined }]);
+			const r1 = await runTrialsTick(fDeps());
+			check("F10: a hurts night judged under another trial rule, or with none recorded, counts for no rule (nothing suspended)",
+				r1.acted && r1.suspended.length === 0 && fstore.current().some((e) => e.id === "m1") && fstore.current().some((e) => e.id === "m2"), J(r1));
+			fclock = fat("2027-10-06");
+			fNight("2027-10-06", { m1: lesson(fH("m1"), "2027-10-06", { verdict: "hurts", cases: 5 }) }, [hline("2027-10-05", "m1", "hurts")]);
+			const r2 = await runTrialsTick(fDeps());
+			check("F10: two hurts nights under the SAME trial rule suspend (trial-harm), as before", r2.suspended.join() === "m1", J(r2));
+
+			// F5: a floor seen only on ONE sealed case: the card and the entry word say "sealed: floor" (no kind); the suspension rule is
+			// unchanged (it still suspends) and its reason names no floor kind.
+			const sf = lesson(fH("m3"), "2027-10-07", { verdict: "floor", floors: ["ungrounded"], cases: 0, sealedCases: 1, open: { n: 0, mean: null, lo: null, hi: null }, sealed: { tooFew: true, n: 1 }, floorSealedOnly: true });
+			check("F5: validateLatest keeps floorSealedOnly on a floor verdict and refuses it on another verdict or with another value",
+				"latest" in validateLatest(J({ ...v0, lessons: { m3: { ...sf, night: v0.night } } })) && (validateLatest(J({ ...v0, lessons: { m3: { ...sf, night: v0.night } } })) as any).latest.lessons.m3.floorSealedOnly === true
+				&& "why" in validateLatest(J({ ...v0, lessons: { m3: { ...sf, night: v0.night, verdict: "hurts" } } })) && "why" in validateLatest(J({ ...v0, lessons: { m3: { ...sf, night: v0.night, floorSealedOnly: "yes" } } })));
+			fclock = fat("2027-10-07");
+			fNight("2027-10-07", { m3: sf });
+			const view = readTrialsView(fEval, new Date(fclock), () => SCORER);
+			const card = trialCard(view, { id: "m3", hash: fH("m3") });
+			const word = entryTrial(view, fent("m3"), false);
+			check("F5: the card says 'sealed: floor' with no kind (still marked warn); the console's word is 'sealed: floor'",
+				card.text === "sealed: floor · 1 case (1 sealed) · 2027.10.07" && card.warn && card.sealed_only === true && word?.verdict === "sealed: floor" && !/ungrounded/.test(J([card, word])), J([card, word]));
+			const r3 = await runTrialsTick(fDeps());
+			const susLine = fstore.allEntries().filter((e) => e.kind === "suspend" && e.target === "m3").pop();
+			check("F5: the suspension rule is unchanged (a sealed-only floor still suspends) and its reason names no floor kind",
+				r3.suspended.join() === "m3" && !!susLine && /on a sealed case broke a hard floor/.test(susLine.reason ?? "") && !/ungrounded/.test(susLine.reason ?? ""), J([r3, susLine?.reason]));
+			// An older night's sealed-only floor (from history) reads the same way on the card.
+			fclock = fat("2027-10-08");
+			fNight("2027-10-08", {}, [{ ...hline("2027-10-07", "m4", "floor"), floorSealedOnly: true, cases: 0, sealedCases: 1 }]);
+			const c4 = trialCard(readTrialsView(fEval, new Date(fclock), () => SCORER), { id: "m4", hash: fH("m4") });
+			check("F5: an earlier night's sealed-only floor from history.jsonl reads 'sealed: floor'", c4.text.startsWith("sealed: floor · 1 case (1 sealed)") && c4.sealed_only === true, c4.text);
+
+			// F8 (lab path): with BROKER_DRAFTS_ROOM drafts open no lab winner is filed; it is held for a later night (lab_later), said once.
+			for (const x of fstore.openDrafts()) fstore.setDraft(x.id, "dismissed");
+			const fill: string[] = [];
+			for (let i = 0; i < BROKER_DRAFTS_ROOM; i++) fill.push(fstore.addDraft({ match: { duty: "logs", pattern: `room filler ${i}` }, title: `R${i}`, cause: "c", fix: "", plans: [], refs: [] }, { conversation: "triage", by: "triage" }).id);
+			const NL = "2027-10-11";
+			const c9 = content(299, { match: { duty: "patch", pattern: "room lab lesson rebooted" } });
+			const h9 = lessonHashOf("entry", undefined, c9);
+			mkdirSync(join(fEval, "lab", NL), { recursive: true });
+			writeFileSync(join(fEval, "lab", NL, "c9.json"), J({ version: 1, id: "c9", night: NL, status: "valid", content: c9, hash: h9, evidence: { alerts: [], plans: [] } }));
+			fclock = fat(NL);
+			fNight(NL, {}, [], { lab: [{ file: `${NL}/c9.json`, hash: h9, outcome: "file" }] });
+			const r4 = await runTrialsTick(fDeps());
+			const st4 = JSON.parse(readFileSync(join(fdir, "memory", "trial-state.json"), "utf8"));
+			check("F8: with 15 drafts open a lab winner is not filed but held for a later night (said in LOG.md)",
+				r4.acted && labFiled === 0 && st4.lab_later.map((x: any) => x.file).join() === `${NL}/c9.json` && fLogs.some((l) => l.startsWith("Lesson trials drafts held** (broker): 15 drafts are open")), J([r4, st4.lab_later, fLogs.slice(-2)]));
+			fstore.setDraft(fill[0], "dismissed");
+			fclock = fat("2027-10-12");
+			fNight("2027-10-12", {});
+			const r5 = await runTrialsTick(fDeps());
+			check("F8: once room is back (14 open) the held lab winner is filed", r5.acted && labFiled === 1, J(r5));
 		}
 
 		// ---- the scorer version: the same files run.ts hashes ---------------------------------------------------------------------

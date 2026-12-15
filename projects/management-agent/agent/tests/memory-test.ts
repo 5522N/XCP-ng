@@ -347,6 +347,9 @@ try {
 	check("memoryFacts R1 T5: the suspended list is read like current entries (an id also current, or a suspend line, is dropped) and never mixed into entries",
 		J((f.suspended ?? []).map((e) => e.id)) === J(["m4"]) && J(f.entries.map((e) => e.id)) === J(["m1", "m2", "m3"]), J(f.suspended));
 	const g = MV.memoryFacts({ current: [entry({ id: "m1" })], drafts_open: 0 });
+	// RSI R1 final review (ruling F5): "sealed: floor" is a known word (a floor seen only on too few sealed cases).
+	check("F5: trialOf accepts the word 'sealed: floor' and nothing near it", J(MV.trialOf({ verdict: "sealed: floor", night: "2026-12-16" })) === J({ verdict: "sealed: floor", night: "2026-12-16", origin_unknown: false })
+		&& MV.trialOf({ verdict: "sealed: floor (ungrounded)", night: "2026-12-16" }) === null && MV.TRIAL_WORDS.includes("sealed: floor"));
 	check("memoryFacts R1 T5: an answer without a suspended list (?match, ?search) gives no `suspended` field and no trial", !("suspended" in g) && !("trial" in g.entries[0]));
 	check("memoryFacts R1 T5: the triage context lines never carry the trial word", !MV.memorySectionLines(f.entries, 5).join("\n").includes("hurts"), MV.memorySectionLines(f.entries, 5).join(" | "));
 }

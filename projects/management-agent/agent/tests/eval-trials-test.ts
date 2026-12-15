@@ -285,6 +285,12 @@ const SEED = seedOf("d1|2026-12-16");
 	check("NOT floor at 2 of 5 \"with\" vs 1 of 5 \"without\"", notFloor2.verdict !== "floor", JSON.stringify(notFloor2));
 	const sealedFloor = verdictOf(pr(["a", runsOf(5), runsOf(5)]), pr(["s", runsOf(5, 5, 3), runsOf(5)]), SEED);
 	check("a sealed case counts for the floor rule", sealedFloor.verdict === "floor");
+	// RSI R1 final review (ruling F5): a floor seen only on fewer than SEALED_TRIAL_MIN sealed cases is marked for the surfaces.
+	const openFloor = verdictOf(pr(["a", runsOf(5, 5, 2), runsOf(5)]), pr(["s", runsOf(5, 5, 3), runsOf(5)]), SEED);
+	const threeSealed = verdictOf(new Map(), pr(["s1", runsOf(5, 5, 3), runsOf(5)], ["s2", runsOf(5), runsOf(5)], ["s3", runsOf(5), runsOf(5)]), SEED);
+	check("F5: floorSealedOnly only for a floor seen on sealed cases alone with fewer than 3 of them",
+		sealedFloor.floorSealedOnly === true && openFloor.verdict === "floor" && openFloor.floorSealedOnly === undefined && threeSealed.verdict === "floor" && threeSealed.floorSealedOnly === undefined
+		&& verdictOf(pr(["a", runsOf(5), runsOf(0)], ["b", runsOf(5), runsOf(0)]), new Map(), SEED).floorSealedOnly === undefined, JSON.stringify([sealedFloor, openFloor, threeSealed]));
 	const two = verdictOf(pr(["a", runsOf(5), runsOf(0)], ["b", runsOf(5), runsOf(0)]), pr(["s1", runsOf(0), runsOf(5)], ["s2", runsOf(0), runsOf(5)]), SEED);
 	check("sealed: too few at 2 sealed cases; the open verdict is computed from open cases only", "tooFew" in two.sealed && two.sealed.n === 2 && two.verdict === "helps", JSON.stringify(two));
 	// Review Focus 4: 1 sealed and 1 open case: "too few", and no rate of the sealed case anywhere in the result.

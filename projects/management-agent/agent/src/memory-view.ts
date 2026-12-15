@@ -59,7 +59,7 @@ export type MemoryEntryView = {
 /** RSI R1 Task 5: one entry's trial word as the broker gives it (broker trials.ts entryTrial), read against fixed lists. */
 export type MemoryTrialView = { verdict: string; night: string | null; origin_unknown: boolean };
 /** The verdict words the broker may name (anything else is dropped, never shown). */
-export const TRIAL_WORDS: readonly string[] = ["untested", "helps", "no clear effect", "hurts", "floor", "untested (stale)", "untested (changed since tested)"];
+export const TRIAL_WORDS: readonly string[] = ["untested", "helps", "no clear effect", "hurts", "floor", "sealed: floor", "untested (stale)", "untested (changed since tested)"];
 const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** A trial field read field by field: a known word, a night of the date shape or null, origin_unknown only when exactly true. */
 export function trialOf(x: unknown): MemoryTrialView | null {

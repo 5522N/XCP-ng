@@ -110,14 +110,14 @@ function historyDisclosure(id) {
 }
 
 /** RSI R1 Task 5: the trial words the broker may give (memory-view.ts TRIAL_WORDS); anything else is not shown. */
-const TRIAL_WORDS = ["untested", "helps", "no clear effect", "hurts", "floor", "untested (stale)", "untested (changed since tested)"];
+const TRIAL_WORDS = ["untested", "helps", "no clear effect", "hurts", "floor", "sealed: floor", "untested (stale)", "untested (changed since tested)"];
 const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** The entry's trial tag: "trial: hurts · 2026.12.16 · origin unknown", marked for hurts and floor; null when none. */
 function trialTag(e) {
 	const t = e && typeof e.trial === "object" && e.trial ? e.trial : null;
 	if (!t || !TRIAL_WORDS.includes(t.verdict)) return null;
 	const night = typeof t.night === "string" && NIGHT_RE.test(t.night) ? ` · ${t.night.replace(/-/g, ".")}` : "";
-	const bad = t.verdict === "hurts" || t.verdict === "floor";
+	const bad = t.verdict === "hurts" || t.verdict === "floor" || t.verdict === "sealed: floor";
 	return h("span", { class: `tag ${bad ? "warn" : "muted"} mem-trial${bad ? " mem-trial-bad" : ""}`, text: `trial: ${t.verdict}${night}${t.origin_unknown === true ? " · origin unknown" : ""}` });
 }
 
