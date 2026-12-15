@@ -107,7 +107,9 @@ const REV = { labels, spot: [] as any[] };
 
 // ---- interactions: constructed run results (pure) -------------------------------------------------------------------------
 const C3: { id: string; lessons: string[] }[] = ["a", "b", "c"].map((id) => ({ id, lessons: ["m1", "m2"] }));
-const row = (F: number, A: number, B: number, AB: number) => ({ full: F, "-m1": A, "-m2": B, "-m1-m2": AB });
+/** A cell of 5 runs at a pass rate (a multiple of 0.2). */
+const cl = (rate: number) => ({ k: Math.round(rate * 5), n: 5 });
+const row = (F: number, A: number, B: number, AB: number) => ({ full: cl(F), "-m1": cl(A), "-m2": cl(B), "-m1-m2": cl(AB) });
 {
 	// Redundant: either lesson alone is enough; removing one costs nothing, removing both costs everything: x = 1 on every case.
 	const r = LOO.interactions(C3, { a: row(1, 1, 1, 0), b: row(1, 1, 1, 0), c: row(1, 1, 1, 0) }, 7);
@@ -123,17 +125,41 @@ const row = (F: number, A: number, B: number, AB: number) => ({ full: F, "-m1": 
 	const b = LOO.interactions(C3, { a: row(1, 0, 0, 0), b: row(1, 0, 0, 0), c: row(1, 0, 0, 0) }, 7);
 	check("interactions: an interval wholly below 0 is interacting too", b[0].interacting === true && b[0].interaction!.hi < 0, JSON.stringify(b));
 	// A pair cut by the deadline: one shared case lacks its pair arm: not judged, never a partial verdict over the rest.
-	const cutR = LOO.interactions(C3, { a: row(1, 1, 1, 0), b: row(1, 1, 1, 0), c: { full: 1, "-m1": 1, "-m2": 1 } }, 7);
+	const cutR = LOO.interactions(C3, { a: row(1, 1, 1, 0), b: row(1, 1, 1, 0), c: { full: cl(1), "-m1": cl(1), "-m2": cl(1) } }, 7);
 	check("interactions: a pair with any unfinished arm (cut by the deadline) is not judged", cutR[0].interacting === null && cutR[0].why === "unfinished" && cutR[0].interaction === null, JSON.stringify(cutR));
-	const one = LOO.interactions([{ id: "a", lessons: ["m1", "m2"] }], { a: row(1, 1, 1, 0) }, 7);
-	check(`interactions: fewer than LOO_PAIR_MIN (${LOO.LOO_PAIR_MIN}) shared cases is not judged`, one[0].interacting === null && one[0].why === "too few cases");
+	const two = LOO.interactions([{ id: "a", lessons: ["m1", "m2"] }, { id: "b", lessons: ["m1", "m2"] }], { a: row(1, 1, 1, 0), b: row(1, 1, 1, 0) }, 7);
+	check(`interactions (T13f): LOO_PAIR_MIN is 3; two shared cases are not judged ("too few cases")`, LOO.LOO_PAIR_MIN === 3 && two[0].interacting === null && two[0].why === "too few cases");
 	check("interactions: the same results and seed give the same answer", JSON.stringify(LOO.interactions(C3, { a: row(1, 0, 1, 0), b: row(0.8, 0.2, 0.8, 0), c: row(1, 0, 1, 0.2) }, 7)) === JSON.stringify(n));
-	const three = [{ id: "a", lessons: ["m1", "m2", "m3"] }, { id: "b", lessons: ["m1", "m2", "m3"] }];
-	const r3 = (F: number, A: number, B: number, C: number, AB: number, AC: number, BC: number) => ({ full: F, "-m1": A, "-m2": B, "-m3": C, "-m1-m2": AB, "-m1-m3": AC, "-m2-m3": BC });
-	const t = LOO.interactions(three, { a: r3(1, 1, 1, 0, 0, 0, 0), b: r3(1, 1, 1, 0, 0, 0, 0) }, 7);
+	const three = ["a", "b", "c"].map((id) => ({ id, lessons: ["m1", "m2", "m3"] }));
+	const r3 = (F: number, A: number, B: number, C: number, AB: number, AC: number, BC: number) => ({ full: cl(F), "-m1": cl(A), "-m2": cl(B), "-m3": cl(C), "-m1-m2": cl(AB), "-m1-m3": cl(AC), "-m2-m3": cl(BC) });
+	const t = LOO.interactions(three, { a: r3(1, 1, 1, 0, 0, 0, 0), b: r3(1, 1, 1, 0, 0, 0, 0), c: r3(1, 1, 1, 0, 0, 0, 0) }, 7);
 	check("interactions: pairs listed once each by id order; only m1+m2 interacts (m3 adds up with both)", t.map((p) => `${p.a}+${p.b}`).join() === "m1+m2,m1+m3,m2+m3" && LOO.interactingIds(t).join() === "m1+m2", JSON.stringify(t));
-	check("inCompany: full minus removed over the finished cases", JSON.stringify(LOO.inCompany(C3, { a: row(1, 0, 1, 0), b: row(1, 0.4, 1, 0), c: { full: 1 } }, "m1", 7)) === JSON.stringify({ n: 2, mean: 0.8, lo: 0.6, hi: 1 }),
-		JSON.stringify(LOO.inCompany(C3, { a: row(1, 0, 1, 0), b: row(1, 0.4, 1, 0), c: { full: 1 } }, "m1", 7)));
+	check("inCompany: full minus removed over the finished cases", JSON.stringify(LOO.inCompany(C3, { a: row(1, 0, 1, 0), b: row(1, 0.4, 1, 0), c: { full: cl(1) } }, "m1", 7)) === JSON.stringify({ n: 2, mean: 0.8, lo: 0.6, hi: 1 }),
+		JSON.stringify(LOO.inCompany(C3, { a: row(1, 0, 1, 0), b: row(1, 0.4, 1, 0), c: { full: cl(1) } }, "m1", 7)));
+}
+
+// ---- ruling T13f: the two-level bootstrap, checked by a seeded simulation ----------------------------------------------------
+{
+	// A small seeded generator for the simulation's own draws (not the bootstrap's): deterministic, so the rates below are fixed.
+	let sd = 20261215;
+	const rnd = () => { sd = (Math.imul(sd, 1103515245) + 12345) >>> 0; return sd / 4294967296; };
+	const runs = (p: number) => { let k = 0; for (let i = 0; i < 5; i++) if (rnd() < p) k++; return { k, n: 5 }; };
+	const rate = (gen: () => any, n: number, N: number) => { let hit = 0; for (let i = 0; i < N; i++) { const b = LOO.twoLevelInterval(Array.from({ length: n }, gen), 1000 + i, 1000); if (b.lo > 0 || b.hi < 0) hit++; } return hit / N; };
+	// Additive effects with realistic run noise: a base rate, and each lesson worth its own amount whether or not the other is there.
+	const additive = () => { const p = 0.3 + 0.7 * rnd(), da = 0.4 * rnd(), db = 0.4 * rnd(); return { F: runs(p), A: runs(Math.max(0, p - da)), B: runs(Math.max(0, p - db)), AB: runs(Math.max(0, p - da - db)) }; };
+	const nullP = () => { const p = rnd(); return { F: runs(p), A: runs(p), B: runs(p), AB: runs(p) }; };
+	const fa = rate(additive, 3, 200), fn = rate(nullP, 3, 200);
+	check(`T13f simulation: additive pairs with run noise at 3 shared cases are called interacting at most 10 % of the time (${(fa * 100).toFixed(1)} %)`, fa <= 0.1);
+	check(`T13f simulation: no effect at all (every arm the same rate) at 3 cases: at most 10 % (${(fn * 100).toFixed(1)} %)`, fn <= 0.1);
+	// A real interaction (redundant lessons: each alone keeps the answer right, both removed breaks it), with run noise, is still found.
+	const redundant = () => ({ F: runs(0.95), A: runs(0.9), B: runs(0.9), AB: runs(0.1) });
+	const power = rate(redundant, 3, 100);
+	check(`T13f simulation: a redundant pair with run noise at 3 cases is found at least 80 % of the time (${(power * 100).toFixed(1)} %)`, power >= 0.8);
+	const c1 = { k: 5, n: 5 }, c0 = { k: 0, n: 5 };
+	const exact = LOO.twoLevelInterval([1, 2, 3].map(() => ({ F: c1, A: c1, B: c1, AB: c0 })), 9);
+	check("T13f: certain cells give a degenerate band (lo = hi = mean = 1)", exact.mean === 1 && exact.lo === 1 && exact.hi === 1, JSON.stringify(exact));
+	const cs = [additive(), additive(), additive()];
+	check("T13f: the band is seeded (the same cells and seed, the same band)", JSON.stringify(LOO.twoLevelInterval(cs, 5)) === JSON.stringify(LOO.twoLevelInterval(cs, 5)));
 }
 
 // ---- cells from the runner's lines ----------------------------------------------------------------------------------------
@@ -153,7 +179,7 @@ const combo = { model: MODEL, promptVersion: PV, scorer: SCORER_VERSION, epoch: 
 	];
 	const c = LOO.cellsFromLines(ls, { night: NIGHT, ...combo }, 5);
 	check("cells: whole blocks only; aborted lines, other nights, other combinations and non-loo lines ignored; a cut arm absent",
-		JSON.stringify(c) === JSON.stringify({ a: { full: 1, "-m1": 0.4 } }), JSON.stringify(c));
+		JSON.stringify(c) === JSON.stringify({ a: { full: { k: 5, n: 5 }, "-m1": { k: 2, n: 5 } } }), JSON.stringify(c));
 }
 
 // ---- the child process: loo.ts end to end against fake servers ------------------------------------------------------------
@@ -182,10 +208,12 @@ const modelSrv = createServer((req, res) => {
 	});
 });
 const agentReqs: Req[] = [];
+/** The fake agent's busy flag (fix round 1: a TERM while the runner waits for an idle agent). */
+const agentBusy = { on: false };
 const agentSrv = createServer((req, res) => {
 	agentReqs.push({ method: req.method ?? "", url: req.url ?? "", body: null });
 	if (req.url !== "/api/status") { res.writeHead(404).end(); return; }
-	res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: "m", busy: false }));
+	res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: "m", busy: agentBusy.on }));
 });
 const listen = (s: Server) => new Promise<number>((ok) => s.listen(0, "127.0.0.1", () => ok((s.address() as any).port)));
 const mPort = await listen(modelSrv), aPort = await listen(agentSrv);
@@ -326,6 +354,38 @@ const resultFile = path.join(evalDir, "loo", `${NIGHT}.json`);
 	check("cut (the runner's exit 6): exit 6, status cut, nothing in company, the pair not judged (never a partial verdict), the trials' files untouched",
 		b.code === 6 && rb.status === "cut" && rb.exit === 6 && rb.lessons.m1.inCompany === null && rb.pairs[0].interacting === null && rb.pairs[0].why === "unfinished" && modelReqs.length === n0
 		&& JSON.stringify(snapshot()) === JSON.stringify(trialsBefore), JSON.stringify({ code: b.code, rb, err: b.err.slice(-300) }));
+}
+{
+	// Fix round 1, I1: a TERM in the PLANNING phase (after selection, before the runner is spawned) is honoured at once: the runner is
+	// never started. EVAL_LOO_PLAN_PAUSE_MS (dry run only) holds the planning phase open for the test's signal.
+	const n0 = modelReqs.length, a0 = agentReqs.length;
+	let sentAt = 0;
+	const r = await runLoo({ night: "2027-02-06", onSpawn: (c) => {
+		let buf = "";
+		c.stderr!.on("data", (d) => { buf += d; if (!sentAt && /loo: 3 case\(s\)/.test(buf)) { sentAt = Date.now(); c.kill("SIGTERM"); } });
+	} }, { EVAL_LOO_PLAN_PAUSE_MS: "20000" });
+	const took = Date.now() - sentAt;
+	const res = JSON.parse(fs.readFileSync(path.join(evalDir, "loo", "2027-02-06.json"), "utf8"));
+	check(`I1: TERM in the planning phase: exit 143 within 3 s (${took} ms), status stopped, the runner never spawned (no loo.err, no exit, no status read, no model run)`,
+		sentAt > 0 && r.code === 143 && took < 3000 && res.status === "stopped" && /before the runner started/.test(res.why) && res.exit === undefined
+		&& !fs.existsSync(path.join(evalDir, "loo", "runs", "2027-02-06", "loo.err")) && modelReqs.length === n0 && agentReqs.length === a0
+		&& res.pairs.every((p: any) => p.interacting === null) && /^loo: done: stopped/.test(r.err.trim().split("\n").at(-1) ?? ""),
+		JSON.stringify({ code: r.code, took, res, err: r.err.slice(-300) }));
+}
+{
+	// Fix round 1, I1: a TERM while the runner waits for an idle agent (its waitIdle): passed on at once, exit 143, no model run.
+	agentBusy.on = true;
+	const n0 = modelReqs.length, a0 = agentReqs.length;
+	let sentAt = 0;
+	const r = await runLoo({ night: "2027-02-13", onSpawn: (c) => {
+		const iv = setInterval(() => { if (agentReqs.length > a0 + 1) { clearInterval(iv); sentAt = Date.now(); c.kill("SIGTERM"); } }, 20);
+	} });
+	agentBusy.on = false;
+	const took = Date.now() - sentAt;
+	const res = JSON.parse(fs.readFileSync(path.join(evalDir, "loo", "2027-02-13.json"), "utf8"));
+	check(`I1: TERM while the runner waits for an idle agent: exit 143 within 3 s (${took} ms), status stopped, no model run, every pair not judged`,
+		sentAt > 0 && r.code === 143 && took < 3000 && res.status === "stopped" && modelReqs.length === n0 && res.pairs.every((p: any) => p.interacting === null && p.why === "unfinished"),
+		JSON.stringify({ code: r.code, took, res, err: r.err.slice(-300) }));
 }
 {
 	// The runner override is honoured only in a dry run: without EVAL_DRYRUN=1 the live run.sh is the runner (here it would load

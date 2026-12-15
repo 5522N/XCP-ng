@@ -25,10 +25,14 @@
 //      its removal effect in company: full minus removed, paired per case, seeded interval (stats.ts pairedDiff,
 //      seedOf("<id>|loo|<night>")). Per pair (a, b) that takes part together on at least one case, over its shared cases:
 //         x = [full - (full-a-b)] - ([full - (full-a)] + [full - (full-b)])      (= (full-a) + (full-b) - full - (full-a-b))
-//      the joint effect of removing both minus the sum of the single effects, with the seeded paired bootstrap interval of stats.ts
-//      as the trials use it (pairedDiff of x against 0, seedOf("loo|<night>") mixed with the pair's ids). INTERACTING when the
-//      interval lies wholly above or wholly below 0. NOT JUDGED (interacting null, `why`) when any arm of any shared case is
-//      unfinished (the 07:20 deadline, a failed run: never a partial verdict), or when fewer than LOO_PAIR_MIN cases are shared.
+//      the joint effect of removing both minus the sum of the single effects. Its interval is a TWO-LEVEL seeded bootstrap (ruling
+//      T13f, twoLevelInterval): resample the shared cases, then, within each resampled case, resample each of its four arms' runs
+//      (full, -a, -b, -a-b) independently, LOO_RESAMPLES times, 95 % percentile band; seedOf("loo|<night>") mixed with the pair's
+//      ids. A case-only bootstrap ignores run-to-run noise, and each x adds four 5-run rates (the review measured 18-40 % false
+//      "interacting" at 2-3 cases under the null). INTERACTING when the band lies wholly above or wholly below 0. NOT JUDGED
+//      (interacting null, `why`) when any arm of any shared case is unfinished (the 07:20 deadline, a failed run: never a partial
+//      verdict), or when fewer than LOO_PAIR_MIN (3, ruling T13f) cases are shared. eval-loo-test.ts pins the false-interacting rate
+//      of additive pairs with run noise at 3 cases at no more than 10 % in a seeded simulation.
 //   5. The result <eval>/loo/<night>.json (folder 700, file 600, atomic, written LAST, after the runner: the done file, as
 //      eval/lab/'s done.json): status (ok | partial | none | off | cut | stopped | failed), the night's combination, the count of
 //      cases, per lesson its case count and in-company figures, the pairs and the interacting ids ("m3+m7"). It names no case and
@@ -71,8 +75,10 @@ import type { WorldSnapshot } from "../src/world.ts";
 
 /** At most this many cases a night (the newest); the same number as loo-arms.ts LOO_CASE_MAX, which the runner enforces. */
 export const LOO_CASE_MAX = 8;
-/** A pair is judged only over at least this many shared cases (a verdict needs at least 2 cases, as the trials). */
-export const LOO_PAIR_MIN = 2;
+/** A pair is judged only over at least this many shared cases (ruling T13f: at 2 the interval can only say "same sign twice"). */
+export const LOO_PAIR_MIN = 3;
+/** Resamples of the two-level bootstrap (as stats.ts DEFAULT_RESAMPLES). */
+export const LOO_RESAMPLES = 2000;
 /** Runs per arm per case (one R0 block, as the trials). */
 export const LOO_RUNS = 5;
 /** The runner is not STARTED within this long of the deadline: run.ts turns --until into a deadline when it starts, and one
@@ -148,8 +154,11 @@ export function looCases(lessons: readonly Lesson[], cases: readonly Case[], ent
 
 // ---- results (pure) ------------------------------------------------------------------------------------------------------------
 
-/** Per case, per arm key: the pass rate over the arm's whole block (an arm with fewer scored runs is absent: unfinished). */
-export type LooCells = Record<string, Record<string, number>>;
+/** Per case, per arm key: the arm's whole block as passes `k` of `n` runs (an arm with fewer scored runs is absent: unfinished).
+ *  The counts, not only the rate, so the bootstrap can resample the runs (ruling T13f). */
+export type Cell = { k: number; n: number };
+export type LooCells = Record<string, Record<string, Cell>>;
+const rateOf = (c: Cell) => c.k / c.n;
 export type Band = { mean: number; lo: number; hi: number };
 export type Pair = { a: string; b: string; n: number; interaction: Band | null; interacting: boolean | null; why?: "unfinished" | "too few cases" };
 
@@ -168,8 +177,8 @@ export function cellsFromLines(lines: readonly any[], want: { night: string } & 
 	}
 	const out: LooCells = {};
 	for (const [id, arms] of [...by].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-		const row: Record<string, number> = {};
-		for (const [k, xs] of arms) if (xs.length === runs) row[k] = xs.filter(Boolean).length / xs.length;
+		const row: Record<string, Cell> = {};
+		for (const [k, xs] of arms) if (xs.length === runs) row[k] = { k: xs.filter(Boolean).length, n: xs.length };
 		if (Object.keys(row).length) out[id] = row;
 	}
 	return out;
@@ -179,15 +188,54 @@ export function cellsFromLines(lines: readonly any[], want: { night: string } & 
 export function inCompany(cases: readonly LooCase[], cells: LooCells, id: string, seed: number): (Band & { n: number }) | null {
 	const done = cases.filter((c) => c.lessons.includes(id) && cells[c.id]?.full !== undefined && cells[c.id]?.[armKey([id])] !== undefined).map((c) => c.id);
 	if (!done.length) return null;
-	const d = pairedDiff(new Map(done.map((c) => [c, cells[c].full])), new Map(done.map((c) => [c, cells[c][armKey([id])]])), seed);
+	const d = pairedDiff(new Map(done.map((c) => [c, rateOf(cells[c].full)])), new Map(done.map((c) => [c, rateOf(cells[c][armKey([id])])])), seed);
 	return { n: done.length, mean: r3(d.mean), lo: r3(d.lo), hi: r3(d.hi) };
+}
+
+/** mulberry32, as stats.ts uses it (stats.ts is part of SCORER_VERSION and is not edited): uniform in [0, 1), seeded. */
+function rng(seed: number): () => number {
+	let s = seed >>> 0;
+	return () => {
+		s = (s + 0x6d2b79f5) >>> 0;
+		let t = s;
+		t = Math.imul(t ^ (t >>> 15), t | 1);
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+/** One case's four arms of a pair: full, -a, -b, -a-b. */
+export type PairCase = { F: Cell; A: Cell; B: Cell; AB: Cell };
+const xOf = (F: number, A: number, B: number, AB: number) => (F - AB) - ((F - A) + (F - B));
+
+/**
+ * Ruling T13f: the two-level seeded bootstrap of mean x over `cases`. Each resample draws the cases with replacement; for each drawn
+ * case each arm's n runs are drawn with replacement from its own runs (k passes of n: each draw passes with probability k/n), the
+ * four arms independently, and the full arm's resampled rate is used for all three of its places in x. `mean` is the observed mean
+ * x; lo and hi the 2.5 % and 97.5 % points. Equal, certain cells (every rate 0 or 1, every case alike) give lo = hi = mean. PURE.
+ */
+export function twoLevelInterval(cases: readonly PairCase[], seed: number, resamples = LOO_RESAMPLES): Band {
+	const m = cases.length;
+	if (!m) return { mean: 0, lo: 0, hi: 0 };
+	const mean = cases.reduce((s, c) => s + xOf(rateOf(c.F), rateOf(c.A), rateOf(c.B), rateOf(c.AB)), 0) / m;
+	const rand = rng(seed);
+	const draw = (c: Cell) => { const p = c.k / c.n; let s = 0; for (let i = 0; i < c.n; i++) if (rand() < p) s++; return s / c.n; };
+	const means: number[] = [];
+	for (let r = 0; r < Math.max(1, resamples); r++) {
+		let sum = 0;
+		for (let j = 0; j < m; j++) { const c = cases[Math.floor(rand() * m)]; sum += xOf(draw(c.F), draw(c.A), draw(c.B), draw(c.AB)); }
+		means.push(sum / m);
+	}
+	means.sort((a, b) => a - b);
+	const at = (q: number) => means[Math.min(means.length - 1, Math.max(0, Math.floor(q * means.length)))];
+	return { mean, lo: at(0.025), hi: at(0.975) };
 }
 
 /**
  * The pairs (see the header, step 4): every pair of participants that takes part together on at least one case, by id number.
  * `n` counts the shared cases. Not judged ("unfinished") when any of the four arms of any shared case is missing from `cells`, or
- * ("too few cases") with fewer than LOO_PAIR_MIN shared cases; else `interaction` is the seeded interval of x and `interacting`
- * says whether it lies wholly above or below 0. PURE. `seed` is mixed with the pair's ids, so each pair has its own resampling.
+ * ("too few cases") with fewer than LOO_PAIR_MIN shared cases; else `interaction` is the two-level seeded interval of x
+ * (twoLevelInterval) and `interacting` says whether it lies wholly above or below 0. PURE. `seed` is mixed with the pair's ids, so each pair has its own resampling.
  */
 export function interactions(cases: readonly LooCase[], cells: LooCells, seed: number): Pair[] {
 	const ids = [...new Set(cases.flatMap((c) => c.lessons))].filter((id) => ENTRY_RE.test(id)).sort(byNum);
@@ -200,8 +248,7 @@ export function interactions(cases: readonly LooCase[], cells: LooCells, seed: n
 		if (!shared.every((c) => keys.every((k) => cells[c]?.[k] !== undefined))) { out.push({ a, b, n: shared.length, interaction: null, interacting: null, why: "unfinished" }); continue; }
 		if (shared.length < LOO_PAIR_MIN) { out.push({ a, b, n: shared.length, interaction: null, interacting: null, why: "too few cases" }); continue; }
 		const [F, A, B, AB] = keys;
-		const x = new Map(shared.map((c) => { const r = cells[c]; return [c, (r[F] - r[AB]) - ((r[F] - r[A]) + (r[F] - r[B]))]; }));
-		const d = pairedDiff(x, new Map(shared.map((c) => [c, 0])), (seed ^ seedOf(`${a}+${b}`)) >>> 0);
+		const d = twoLevelInterval(shared.map((c) => ({ F: cells[c][F], A: cells[c][A], B: cells[c][B], AB: cells[c][AB] })), (seed ^ seedOf(`${a}+${b}`)) >>> 0);
 		out.push({ a, b, n: shared.length, interaction: { mean: r3(d.mean), lo: r3(d.lo), hi: r3(d.hi) }, interacting: d.lo > 0 || d.hi < 0 });
 	}
 	return out;
@@ -239,6 +286,8 @@ function runnerCmd(): string[] {
 // command line below): an importer (a test) keeps the default behaviour of TERM, HUP and INT.
 let child: ChildProcess | null = null;
 let stopping: string | null = null;
+/** Ends a stop-aware wait at once when a signal arrives (the planning pause below). */
+let wake: (() => void) | null = null;
 
 /** Run the runner to its end; its stderr goes to `errFile` (mode 600), never to ours (it names cases). Resolves to the exit code. */
 function runOne(cmd: string[], args: string[], errFile: string): Promise<number> {
@@ -279,6 +328,8 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 	fs.rmSync(looResultFile(o.evalDir, o.night), { force: true });
 	if (!readExperiments(o.evalDir, say).e5) return { code: 0, result: { ...base, at: at(), status: "off", why: "e5 off" } };
 	const E = await loadEngine();
+	// I1 (fix round 1): a stop signal is honoured at every await before the runner starts, never only after it returns.
+	if (stopping) return { code: 143, result: { ...base, at: at(), status: "stopped", why: `stopped by ${stopping} before the runner started` } };
 	const now = new Date();
 	// EVAL_UNTIL_NOW (tests only, honoured only with EVAL_DRYRUN=1, as run.ts takes it): the instant --until counts from, so a test
 	// can place the deadline in the past (a cut) or far ahead (no flake when the suite runs at 07:15-07:20).
@@ -312,7 +363,16 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 	const runs = looRunsDir(o.evalDir, o.night), specs = path.join(runs, "specs");
 	dir700(runs); dir700(specs);
 	let status: LooStatus = "ok", why: string | undefined, exit: number | undefined;
-	if (clock() >= deadline.getTime() - LOO_START_MARGIN_MS) { status = "cut"; why = `cut at ${o.until} before the runner started`; }
+	// The planning above is synchronous, so a signal that came during it is delivered only now: yield to the event loop once (and,
+	// in a dry run, wait EVAL_LOO_PLAN_PAUSE_MS: the tests' window to send a signal in the planning phase), then look.
+	await new Promise((r) => setImmediate(r));
+	const pause = process.env.EVAL_DRYRUN === "1" ? Number(process.env.EVAL_LOO_PLAN_PAUSE_MS) : 0;
+	if (pause > 0 && !stopping) {
+		await new Promise<void>((r) => { const t = setTimeout(r, Math.min(pause, 60_000)); wake = () => { clearTimeout(t); r(); }; });
+		wake = null;
+	}
+	if (stopping) { status = "stopped"; why = `stopped by ${stopping} before the runner started`; }
+	else if (clock() >= deadline.getTime() - LOO_START_MARGIN_MS) { status = "cut"; why = `cut at ${o.until} before the runner started`; }
 	else {
 		const spec = path.join(specs, "loo.json");
 		writeAtomic600(spec, JSON.stringify({ version: 1, kind: "loo", night: o.night, entries: path.resolve(o.entries), lessons: sel.lessons, cases: sel.cases }) + "\n");
@@ -330,8 +390,8 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 	// Whatever finished counts, arm by arm; a pair with any unfinished arm is not judged (never a partial verdict).
 	let lines: any[] = [];
 	try { lines = fs.readFileSync(path.join(runs, "loo.jsonl"), "utf8").split("\n").filter(Boolean).map((x) => { try { return JSON.parse(x); } catch { return null; } }); } catch { lines = []; }
-	// The runner empties loo.jsonl when it starts; when it never started tonight (the margin) any file there is an earlier run's of
-	// the same night and is not read.
+	// The runner empties loo.jsonl when it starts; when it never started tonight (a stop or the margin) any file there is an
+	// earlier run's of the same night and is not read.
 	if (exit === undefined) lines = [];
 	const cells = cellsFromLines(lines, { night: o.night, ...combo });
 	const lessonOut: LooResult["lessons"] = {};
@@ -343,8 +403,8 @@ async function run(o: Opts): Promise<{ code: number; result: LooResult }> {
 
 if (import.meta.main) {
 	for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
-		// A signal is passed on to the runner in hand (it stops between runs), then the result says stopped.
-		process.on(sig, () => { stopping = sig; try { child?.kill("SIGTERM"); } catch { /* gone */ } });
+		// A signal is passed on to the runner in hand (it is killed), or ends a wait before the runner starts; the result says stopped.
+		process.on(sig, () => { stopping = sig; wake?.(); try { child?.kill("SIGTERM"); } catch { /* gone */ } });
 	}
 	const argv = process.argv.slice(2);
 	const get = (k: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
@@ -364,7 +424,7 @@ if (import.meta.main) {
 		console.log(JSON.stringify({ status: x.status, cases: x.cases, lessons: Object.keys(x.lessons).length, pairs: x.pairs.length, judged, interacting: x.interacting.length }));
 		say(x.status === "off" ? "loo: done: off (e5 off)"
 			: `loo: done: ${x.status === "ok" ? "" : `${x.status}${x.why ? ` (${x.why})` : ""}; `}${x.cases} case(s), ${Object.keys(x.lessons).length} lesson(s), ${judged} of ${x.pairs.length} pair(s) judged; interacting: ${x.interacting.length ? x.interacting.join(", ") : "none"}`);
-		code = r.code;
+		code = stopping ? 143 : r.code;
 	} catch (e: any) {
 		// stderr reaches the job log (outside the eval folder) and a module's message could quote a case or a lesson: a FIXED line,
 		// the detail in <eval>/loo/last-error.txt (mode 600, folder 700), and a result that says failed.
