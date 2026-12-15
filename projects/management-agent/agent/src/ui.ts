@@ -722,6 +722,28 @@ export function createUi(d: Deps) {
 			} catch (e: any) { json(res, [400, 404, 409, 429].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
+		// ---- older entries for the console (Atlas phase 2 Task 7): GET /api/conversations/<name>/entries?before=<id>&limit=<n>.
+		// main.ts's guard has already checked the bearer token or the session cookie before handleAuthed runs, and the route
+		// only reads. It answers ONLY when `before` is present: without it this returns false and main.ts's own
+		// `entries?after=` route (the CLI's, unchanged) answers. Same simplify as the stream; json() scrubs the reply.
+		// `before` is an entry id (no leading zero, at most 15 digits); `limit` is 1 to 3 digits, default 100, clamped to
+		// 1..200. One more than `limit` is read, to say whether still older entries exist (`more`). Entries come back ascending.
+		if (req.method === "GET" && (m = p.match(/^\/api\/conversations\/([a-z0-9][a-z0-9-]{0,40})\/entries$/)) && url.searchParams.has("before")) {
+			const beforeRaw = url.searchParams.get("before") ?? "", limitRaw = url.searchParams.get("limit") ?? "100";
+			if (!/^[1-9][0-9]{0,14}$/.test(beforeRaw)) { json(res, 400, { error: "bad before" }); return true; }
+			if (url.searchParams.has("after")) { json(res, 400, { error: "before and after cannot be combined" }); return true; }
+			if (!/^[0-9]{1,3}$/.test(limitRaw)) { json(res, 400, { error: "bad limit" }); return true; }
+			const limit = Math.min(Math.max(Number(limitRaw), 1), 200), before = Number(beforeRaw);
+			const conv = await d.conversationByName(m[1], false);
+			if (!conv) { json(res, 404, { error: `no conversation called ${m[1]}` }); return true; }
+			try {
+				const page: any = await conv.entries({ order: "descending", maxEntryId: before - 1 }, limit + 1, undefined, context);
+				const items = [...page.items].reverse();
+				const more = items.length > limit;
+				json(res, 200, { conversation: m[1], entries: (more ? items.slice(1) : items).map(d.simplify), more });
+			} catch (e: any) { d.log(`ui: older entries of ${m[1]} failed: ${String(e?.message ?? e).slice(0, 200)}`); json(res, 502, { error: "entries could not be read" }); }
+			return true;
+		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/conversations\/([a-z0-9][a-z0-9-]{0,40})\/stream$/))) {
 			const conv = await d.conversationByName(m[1], false);
 			if (!conv) { json(res, 404, { error: `no conversation called ${m[1]}` }); return true; }
