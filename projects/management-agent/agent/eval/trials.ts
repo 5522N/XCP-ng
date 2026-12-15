@@ -236,6 +236,18 @@ export function trialCases(l: Lesson, cases: readonly Case[], sealed: ReadonlySe
 }
 
 /**
+ * RSI R1 Task 12 (E1): does a match fit this case's alerts? The same alerts, scope function and matcher as trialCases (and so as
+ * the R0 memory replay), WITHOUT the review and origin rules: the lab's breadth rule counts every manifest case a candidate's
+ * pattern fits, and its own-case check asks whether it fits the case it was written from. A case that is not a triage prompt
+ * with alerts fits nothing.
+ */
+export function matchFits(content: MemoryContent, c: Case, world?: WorldSnapshot | null): boolean {
+	const a = alertsOf(c, world ?? null);
+	if (!a) return false;
+	return matchEntries([asEntry("m1", "entry", undefined, content, "owner", new Date(0).toISOString())], a.alerts, a.scope).length > 0;
+}
+
+/**
  * RSI R1 E2 (Task 9): the VARIANT cases a lesson is trialled on (eval/variants.ts), chosen like trialCases (they count as
  * reviewed under R0's rule, with the variant's own label, which keeps its source's review state; the lesson's match, or a
  * supersede's target match, fits their alerts) but WITHOUT the origin rule. The origin rule exists so a lesson is never measured
@@ -292,7 +304,8 @@ export function trialPrompts(l: Lesson, c: Case, entries: readonly MemoryEntry[]
 	const asOf = currentAsOf(rest, caseTime(a.alerts));
 	const headOf = (id: string | undefined): MemoryEntry | undefined => (id ? entries.find((e) => e.id === id && (e.kind === "entry" || e.kind === "supersede")) : undefined);
 	const nextId = `m${entries.reduce((n, e) => Math.max(n, idNum(e.id)), 0) + 1}`;
-	const draft = /^d/.test(l.id);
+	// RSI R1 Task 12 (E1): a lab candidate (c<n>) is shown like a draft (it has no line in the copy).
+	const draft = /^[dc]/.test(l.id);
 	let shownWith: MemoryEntry | undefined, shownWithout: MemoryEntry | undefined;
 	if (l.kind === "entry") shownWith = draft ? asEntry(nextId, "entry", undefined, l.content, "owner", l.at) : headOf(l.id);
 	else if (l.kind === "reinstate") shownWith = headOf(l.target ?? l.id);

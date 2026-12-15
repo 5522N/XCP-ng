@@ -66,6 +66,15 @@
 // may switch e2 off (counts `e2Off`, said once in the LOG line). The broker shows the variant verdict on its own card line and
 // never uses it in a rule.
 //
+// RSI R1 Task 12 (E1, lessons written from failures; eval/lab.ts): the lab child's VALID candidates (eval/lab/<night>/c<n>.json of a
+// night whose done.json exists, not gated yet, at most LAB_PENDING_NIGHTS old) are trialled FIRST, on the live model, as new-entry
+// lessons with ids c<n> (their origin case excluded like a draft's), and, with E2, on variants (they take part in the variant step
+// like any lesson with fewer than 2 open cases). Candidates are NEVER in latest.json `lessons`, `pending`, history.jsonl, the
+// queue-state leads or E4's predictions (the broker reads those by draft and entry id only): plan.json keeps them in `lab`, and
+// record gates each one whose measurements finished (eval/lab.ts gate), writes its c<n>.gate.json beside it and lists the outcome
+// in latest.json `lab` ({ file: "<night>/c<n>.json", hash, outcome }: no text). A candidate whose trial did not finish stays
+// ungated and is queued again the next night; one not measured within LAB_PENDING_NIGHTS nights is dropped.
+//
 // Safety: reads copies and the eval folder only; writes only under the eval folder and the driver's --specs folder (folders 700,
 // files 600); never prints a case id, a lesson's text or a marker's content; every printed message is one line.
 import fs from "node:fs";
@@ -83,6 +92,8 @@ import type { ClefClient } from "./clef-types.ts";
 import { validProbs, type ClefProbs } from "./clef-brier.ts";
 // RSI R1 Task 9 (E2): the agreement measure and its switch (light: node built-ins and experiments.ts).
 import { updateAgreement } from "./variant-agreement.ts";
+// RSI R1 Task 12 (E1): the lab candidates, their gate and the lab folder (light: no SITE_* values needed).
+import { candidateLesson, candidatesToTrial, expireCandidates, gate, writeGate, type GateReal, type GateVariants, type LabItem } from "./lab.ts";
 // trials.ts, run.ts and replay.ts load the agent's prompt stack, which needs the SITE_* environment: they are imported lazily,
 // inside queue only, so `mode` and `record` run without it.
 import type { Lesson, Verdict } from "./trials.ts";
@@ -96,6 +107,8 @@ export const SEED_DIR = path.join(import.meta.dirname, "seed");
 export const TRIAL_UNTIL = "07:20";
 const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ID_RE = /^[dm][1-9]\d{0,8}$/;
+/** RSI R1 Task 12: a lab candidate's trial id (eval/lab.ts), never a draft's or an entry's. */
+const isCand = (id: string) => /^c[1-9]\d{0,8}$/.test(id);
 /** RSI R1 Task 9: a variant measurement's driver id is the lesson id + "-v". */
 export const VARIANT_SUFFIX = "-v";
 /** The night's variants folder (cases/, world/, labels.json, runs/). */
@@ -208,7 +221,10 @@ export type Plan = {
 	/** entries suspended in the copy */ suspended: number;
 	/** RSI R1 E4 (shadow): clef's predicted probabilities per lesson id (every member of a measurement), when asked tonight */ clef?: Record<string, ClefProbs>;
 	/** RSI R1 Task 9 (E2): tonight's variant measurements (after every real one), when e2 is on */ variants?: VariantItem[];
+	/** RSI R1 Task 12 (E1): the lab candidates queued tonight (first): id, the file relative to eval/lab, the content hash, whether a
+	 *  real trial item was made (false: no real trial case) */ lab?: LabPlanItem[];
 };
+export type LabPlanItem = { id: string; file: string; candNight: string; hash: string; real: boolean };
 export type QueueOpts = { evalDir: string; draftsCopy: string; entriesCopy: string; night: string; model: string; pv?: string; now: Date; specsDir: string; worldDir?: string; seedDir?: string;
 	/** RSI R1 E4: the shadow clef client (nightly.ts lazyClef); absent = nothing is asked. Asked only while experiment e4 is on. */ clef?: ClefClient;
 	/** tests only (fix round 1, item 2): replaces variants.ts variantsOf, so a test can make it throw */ variantsOfFn?: (...a: any[]) => any[] };
@@ -228,6 +244,10 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	const pv = o.pv ?? (await import("./replay.ts")).promptVersion();
 	const combo: Combo = { model: o.model, promptVersion: pv, scorer: SCORER_VERSION, epoch: activeEpoch(o.evalDir, o.now) };
 	const lessons = lessonsFrom(drafts, entries);
+	// RSI R1 Task 12 (E1): the lab candidates to trial tonight, FIRST (see the header). E1 off: none are queued (they wait).
+	const labCands = readExperiments(o.evalDir).e1 ? candidatesToTrial(o.evalDir, o.night) : [];
+	const candLessons: Lesson[] = labCands.map((x) => candidateLesson(x.cand) as Lesson);
+	const labPlan: LabPlanItem[] = [];
 
 	// The case set as run.sh hands it to run.ts (seed + open + sealed), restricted to the epoch manifest (its sealed flags).
 	const seedDir = o.seedDir ?? SEED_DIR;
@@ -255,7 +275,7 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	const worldOf = (c: Case) => { if (!worlds.has(c.id)) worlds.set(c.id, caseWorldFor(c, worldDir, sealed.has(c.id)).world); return worlds.get(c.id)!; };
 	const caseById = new Map(caseSet.map((c) => [c.id, c]));
 
-	const ordered = orderLessons(lessons, readHistory(o.evalDir), combo, readQueueState(o.evalDir));
+	const ordered = [...candLessons, ...orderLessons(lessons, readHistory(o.evalDir), combo, readQueueState(o.evalDir))];
 	const items: PlanItem[] = [];
 	const lessonOf = new Map<string, Lesson>();
 	const untested: Plan["untested"] = [];
@@ -275,9 +295,16 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	for (const l of ordered) {
 		const tc = trialCases(l, caseSet, sealed, { labels, spot }, TRIAL_CASE_MAX, worldOf);
 		if (tc.filter((x) => !x.sealed).length < 2) fewOpen.push({ l, open: tc.filter((x) => !x.sealed).map((x) => x.id) });
+		// RSI R1 Task 12: a candidate never joins `untested` (it is no lesson of the broker's) and never shares a measurement.
+		if (isCand(l.id)) {
+			const x = labCands.find((y) => y.cand.id === l.id)!;
+			labPlan.push({ id: l.id, file: x.file, candNight: x.night, hash: l.hash, real: tc.length > 0 });
+			if (tc.length) { items.push({ id: l.id, members: [l.id], hash: l.hash, kind: l.kind, cases: tc.map((y) => y.id), sealedCases: tc.filter((y) => y.sealed).length }); lessonOf.set(l.id, l); }
+			continue;
+		}
 		if (!tc.length) { untested.push({ id: l.id, hash: l.hash, kind: l.kind }); continue; }
 		const ids = tc.map((x) => x.id);
-		const twin = items.find((it) => it.hash === l.hash && it.cases.join("\n") === ids.join("\n") && samePrompts(lessonOf.get(it.id)!, l, ids));
+		const twin = items.find((it) => !isCand(it.id) && it.hash === l.hash && it.cases.join("\n") === ids.join("\n") && samePrompts(lessonOf.get(it.id)!, l, ids));
 		if (twin) { twin.members.push(l.id); continue; }
 		items.push({ id: l.id, members: [l.id], hash: l.hash, kind: l.kind, cases: ids, sealedCases: tc.filter((x) => x.sealed).length });
 		lessonOf.set(l.id, l);
@@ -287,10 +314,12 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	// fix and the alert lines of its OPEN trial cases only: a sealed case's text never leaves the sealed handling (a lesson with only
 	// sealed cases is asked with its own text alone). A null answer is absent. Never gates, never throws, always unloads.
 	let clefPlan: Record<string, ClefProbs> | undefined;
-	if (o.clef && items.length && readExperiments(o.evalDir, (m) => notes.push(m)).e4) {
+	// RSI R1 Task 12: lab candidates are not predicted (no history line ever scores a prediction for them).
+	const predItems = items.filter((it) => !isCand(it.id));
+	if (o.clef && predItems.length && readExperiments(o.evalDir, (m) => notes.push(m)).e4) {
 		try {
 			const { parseTriagePrompt } = await import("./replay.ts");
-			const asked = items.map((it) => {
+			const asked = predItems.map((it) => {
 				const l = lessonOf.get(it.id)!;
 				const seen = new Set<string>(), alerts: string[] = [];
 				for (const t of trialCases(l, caseSet, sealed, { labels, spot }, TRIAL_CASE_MAX, worldOf)) {
@@ -302,11 +331,11 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 			});
 			const got = await o.clef.predict(asked);
 			clefPlan = {};
-			for (const it of items) {
+			for (const it of predItems) {
 				const p = got.get(it.id) ? validProbs(got.get(it.id)!.probs) : null;
 				if (p) for (const id of it.members) clefPlan[id] = p;
 			}
-			notes.push(`trials: clef predicted ${Object.keys(clefPlan).length} of ${toRunCount(items)} lessons`);
+			notes.push(`trials: clef predicted ${Object.keys(clefPlan).length} of ${toRunCount(predItems)} lessons`);
 		} catch { notes.push("trials: clef prediction failed; the trials go on without it"); }
 		finally { try { await o.clef.unload(); } catch { /* best effort */ } }
 	}
@@ -321,7 +350,7 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 		try {
 			const made = await buildVariants({ evalDir: o.evalDir, night: o.night, fewOpen, caseSet, sealed, labels, spot, worldOf, realIds: new Set(loaded.map((c) => c.id)), entries, variantsOfFn: o.variantsOfFn });
 			variantItems = made.items;
-			for (const it of made.items) variantSpecs.push({ item: it, lesson: lessons.find((x) => x.id === it.id)! });
+			for (const it of made.items) variantSpecs.push({ item: it, lesson: [...candLessons, ...lessons].find((x) => x.id === it.id)! });
 			notes.push(`trials variants: ${made.items.length} measurement(s) for ${made.items.reduce((n, it) => n + (it.members?.length ?? 1), 0)} lesson(s) (${made.written} variant case(s) from ${made.sources} open case(s))${made.items.length ? "" : "; none fit"}`);
 		} catch {
 			variantItems = undefined; variantSpecs.length = 0;
@@ -330,6 +359,7 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	}
 
 	const plan: Plan = { version: 1, night: o.night, at: o.now.toISOString(), combo, items, untested, ...(clefPlan ? { clef: clefPlan } : {}), ...(variantItems ? { variants: variantItems } : {}),
+		...(labPlan.length ? { lab: labPlan } : {}),
 		lessons: Object.fromEntries(lessons.map((l) => [l.id, { hash: l.hash, kind: l.kind, originKnown: l.originKnown }])), suspended: suspendedOf(entries).length };
 	dir700(trialsDir(o.evalDir));
 	dir700(path.dirname(planFile(o.evalDir, o.night)));
@@ -353,6 +383,7 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	}
 	const toRun = toRunCount(items);
 	notes.push(`trials queue: ${lessons.length} lessons, ${toRun} to run (${items.length} measurements), ${untested.length} untested (no trial case), ${plan.suspended} suspended`);
+	if (labPlan.length) notes.push(`trials lab: ${labPlan.length} lab candidate(s) queued first (${labPlan.filter((x) => !x.real).length} with no real trial case)`);
 	return { plan, lines, notes };
 }
 
@@ -410,7 +441,7 @@ async function buildVariants(o: { evalDir: string; night: string; fewOpen: { l: 
 		const of = new Set(ids.map((id) => (vCase.get(id)!.meta as any).variant.of as string));
 		// Fix round 1 (item 3), ruling T3c as for real trials: the same hash, the same variant cases and the same two prompts on
 		// every one of them (rendered as run.ts renders them, from entries shifted by each variant's shift) are ONE measurement.
-		const twin = items.find((it) => it.hash === l.hash && it.cases.join("\n") === ids.join("\n") && (() => {
+		const twin = isCand(l.id) ? undefined : items.find((it) => !isCand(it.id) && it.hash === l.hash && it.cases.join("\n") === ids.join("\n") && (() => {
 			try {
 				const first = lessonById.get(it.id)!;
 				return ids.every((id) => {
@@ -447,7 +478,8 @@ export function readRan(file: string): Map<string, number> {
 	try { text = fs.readFileSync(file, "utf8"); } catch { return out; }
 	for (const line of text.split("\n")) {
 		// RSI R1 Task 9: a variant measurement's line carries "<lesson id>-v".
-		const m = /^([dm][1-9]\d{0,8}(?:-v)?) (\d{1,3})$/.exec(line.trim());
+		// RSI R1 Task 12: a lab candidate's line carries "c<n>" (or "c<n>-v").
+		const m = /^([dmc][1-9]\d{0,8}(?:-v)?) (\d{1,3})$/.exec(line.trim());
 		if (m) out.set(m[1], Number(m[2]));
 	}
 	return out;
@@ -461,9 +493,12 @@ export type LatestLesson = {
 	/** RSI R1 E4 (shadow): clef's probabilities for this lesson's verdict, when it was asked and answered; never read by a rule */ clef?: ClefProbs;
 	/** RSI R1 Task 9 (E2): the verdict on VARIANTS (separate evidence: never read by a broker rule): word, variant cases, source cases */ variants?: { verdict: Verdict; n: number; of: number };
 };
-export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: HistorianItem[]; lab: { file: string }[] } & Combo;
+export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: HistorianItem[];
+	/** RSI R1 Task 12 (E1): the candidates gated tonight: the file (relative to eval/lab), the content hash, the outcome. No text. */ lab: LabItem[] } & Combo;
 export type Counts = { lessons: number; helps: number; hurts: number; untested: number; suspended: number; pending: number;
-	/** RSI R1 Task 9: lessons with a variant verdict tonight; the reason when tonight's agreement switched e2 off */ variants: number; e2Off?: string };
+	/** RSI R1 Task 9: lessons with a variant verdict tonight; the reason when tonight's agreement switched e2 off */ variants: number; e2Off?: string;
+	/** RSI R1 Task 12 (E1): tonight's lab gates (to file, to file as variant evidence only, dropped) and candidates still pending */
+	lab?: { file: number; variantOnly: number; drop: number; pending: number } };
 
 const nat = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const numOrNull = (x: unknown): x is number | null => x === null || (typeof x === "number" && Number.isFinite(x));
@@ -539,6 +574,7 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	const cut = new Set<string>();
 	const own = (id: string) => plan.lessons[id] ?? { hash: "", kind: "entry", originKnown: false };
 	for (const it of plan.items) {
+		if (isCand(it.id)) continue; // RSI R1 Task 12: gated below, never a lesson of latest.json
 		const rc = o.ran.get(it.id);
 		const got = rc === 0 ? markerVerdict(o.evalDir, o.night, it, combo) : null;
 		if (got && "v" in got) {
@@ -561,6 +597,7 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	// RSI R1 Task 9 (E2): variant verdicts, added beside a real verdict of the same lesson and hash made tonight (never in its place:
 	// a lesson with no real verdict tonight shows none). Only from a marker the runner wrote for a whole variants trial.
 	for (const it of Array.isArray(plan.variants) ? plan.variants : []) {
+		if (isCand(it.id)) continue; // RSI R1 Task 12: a candidate's variants are read by its gate below
 		if (o.ran.get(`${it.id}${VARIANT_SUFFIX}`) !== 0) continue;
 		const got = variantMarker(o.evalDir, o.night, it, combo);
 		if ("why" in got) { o.note?.(`trials: ${it.id}: no variant verdict tonight (${got.why})`); continue; }
@@ -570,8 +607,44 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 			if (l && l.hash === (plan.lessons[id]?.hash ?? it.hash)) l.variants = { ...got.v };
 		}
 	}
+	// RSI R1 Task 12 (E1): the gate of every lab candidate whose measurements finished tonight (see the header).
+	const labItems: LabItem[] = [];
+	const labCounts = { file: 0, variantOnly: 0, drop: 0, pending: 0 };
+	for (const pl of Array.isArray(plan.lab) ? plan.lab : []) {
+		if (!isCand(pl.id)) continue;
+		let real: GateReal = null, pending = false, refused = false;
+		if (pl.real) {
+			const it = plan.items.find((x) => x.id === pl.id);
+			const rc = o.ran.get(pl.id);
+			const got = it && rc === 0 ? markerVerdict(o.evalDir, o.night, it, combo) : null;
+			if (got && "v" in got) real = { verdict: got.v.verdict, open: { n: got.v.open.n }, sealed: got.v.sealed, floors: got.v.floors };
+			else if (rc === 65) refused = true;
+			else pending = true;
+		}
+		let variants: GateVariants = null;
+		if (!pending && !refused && (!real || real.open.n < 2)) {
+			const vi = (Array.isArray(plan.variants) ? plan.variants : []).find((x) => x.id === pl.id);
+			if (vi) {
+				const rcv = o.ran.get(`${pl.id}${VARIANT_SUFFIX}`);
+				const got = rcv === 0 ? variantMarker(o.evalDir, o.night, vi, combo) : null;
+				if (got && "v" in got) variants = { ...got.v };
+				else if (rcv !== 65) pending = true;
+			}
+		}
+		if (pending) { labCounts.pending++; continue; }
+		const g = refused ? { outcome: "drop" as const, why: "the trial runner refused the candidate" } : gate(real, variants);
+		try {
+			writeGate(o.evalDir, pl.candNight, { version: 1, id: pl.id, hash: pl.hash, night: o.night, at: o.now.toISOString(), outcome: g.outcome, why: g.why, real, variants });
+		} catch { o.note?.(`trials: lab ${pl.id}: its gate could not be written; it is tried again tomorrow`); labCounts.pending++; continue; }
+		labItems.push({ file: pl.file, hash: pl.hash, outcome: g.outcome });
+		if (g.outcome === "file") labCounts.file++; else if (g.outcome === "file-variant-only") labCounts.variantOnly++; else labCounts.drop++;
+		o.note?.(`trials: lab ${pl.id}: ${g.outcome}`);
+	}
+	try { for (const x of expireCandidates(o.evalDir, o.night, o.now)) { labItems.push(x); labCounts.drop++; } }
+	catch { o.note?.("trials: lab candidates could not be checked for expiry tonight"); }
+
 	const latest: Latest = { version: 1, night: o.night, at: o.now.toISOString(), model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch,
-		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note), lab: [] };
+		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note), lab: labItems };
 	dir700(trialsDir(o.evalDir));
 	writeAtomic600(path.join(trialsDir(o.evalDir), LATEST_FILE), JSON.stringify(latest, null, 2) + "\n");
 
@@ -587,13 +660,13 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	// lead that still has no verdict, unless its runner refused the lesson tonight (exit 65: it would be refused again, and would
 	// hold the head of the queue for ever). In queue order.
 	const prev = new Set(readQueueState(o.evalDir));
-	const lead = plan.items.flatMap((it) => it.members.filter((id) => !(id in lessons) && (cut.has(id) || (prev.has(id) && o.ran.get(it.id) !== 65))));
+	const lead = plan.items.flatMap((it) => it.members.filter((id) => !isCand(id) && !(id in lessons) && (cut.has(id) || (prev.has(id) && o.ran.get(it.id) !== 65))));
 	writeAtomic600(path.join(trialsDir(o.evalDir), QUEUE_STATE_FILE), JSON.stringify({ version: 1, night: o.night, lead }) + "\n");
 
 	const vs = Object.values(lessons);
 	const counts: Counts = { lessons: vs.length, helps: vs.filter((l) => l.verdict === "helps").length, hurts: vs.filter((l) => l.verdict === "hurts").length,
 		untested: vs.filter((l) => l.verdict === "untested").length, suspended: Number.isSafeInteger(plan.suspended) ? plan.suspended : 0, pending: pending.length,
-		variants: vs.filter((l) => l.variants).length };
+		variants: vs.filter((l) => l.variants).length, ...(plan.lab?.length || labItems.length ? { lab: labCounts } : {}) };
 	// RSI R1 Task 9 (E2): the agreement table and its switch, from the whole history (never fatal: the verdicts are recorded).
 	try {
 		const u = updateAgreement(o.evalDir, o.now, readExperiments(o.evalDir).e2);

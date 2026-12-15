@@ -758,7 +758,9 @@ export function readTrialSpec(file: string, all: readonly Case[]): { spec: Trial
 	const l = t.lesson;
 	if (!l || typeof l !== "object" || Array.isArray(l)) throw new Error("lesson is missing");
 	// The id becomes a file name: a strict shape only.
-	if (typeof l.id !== "string" || !/^[dm][1-9]\d{0,8}$/.test(l.id)) throw new Error("lesson id must be d<n> or m<n>");
+	// RSI R1 Task 12 (E1): or c<n>, a lab candidate (agent/eval/lab.ts), always a new entry.
+	if (typeof l.id !== "string" || !/^[dmc][1-9]\d{0,8}$/.test(l.id)) throw new Error("lesson id must be d<n>, m<n> or c<n>");
+	if (l.id.startsWith("c") && l.kind !== "entry") throw new Error("a lab candidate is always an entry lesson");
 	if (!TRIAL_KINDS.includes(l.kind)) throw new Error("lesson kind must be entry, supersede, retract or reinstate");
 	if (l.kind === "entry" ? l.target !== undefined : typeof l.target !== "string" || !/^m[1-9]\d{0,8}$/.test(l.target)) throw new Error(l.kind === "entry" ? "an entry lesson has no target" : "lesson target must be m<n>");
 	const c = l.content;

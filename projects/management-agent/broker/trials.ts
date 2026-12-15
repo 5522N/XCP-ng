@@ -17,7 +17,8 @@
 //     (Resolved item 9): it suspends a CURRENT confirmed entry on strong evidence (a floor verdict tonight, or hurts on the
 //     lesson's last two verdicts on different nights with at least 3 trial cases each, open + sealed: controller's ruling P1),
 //     files the retract and reinstate drafts every suspension is owed (ruling T2a), a retract draft on weaker evidence of harm,
-//     and the historian's retract drafts. Nothing else: memory still never acts on the host.
+//     and the historian's retract drafts, and (RSI R1 Task 12, E1) the lab's winning candidates as new-entry drafts by "lab". Nothing
+//     else: memory still never acts on the host.
 //
 // Limits and trust (spec section 4, accepted design limit): anyone who can write the eval folder can make a lesson look good or
 // bad on a card, make the broker file a retract draft, or suspend a lesson. A suspension only withholds advice from triage, is
@@ -27,9 +28,20 @@
 // admin's or none) can ask for it or write a suspension. The suspension itself goes through broker.ts memoryWrite (the ONE memory
 // write path: audit gate, one `memory` audit record approved { via: "broker-rule", rule }).
 //
+// RSI R1 Task 12 (E1, lessons written from failures; agent/eval/lab.ts): latest.json `lab` lists the candidates the nightly gated
+// ({ file: "<night>/c<n>.json", hash, outcome }). For "file" and "file-variant-only" the tick reads that ONE candidate file under
+// <eval>/lab (readLabCandidate: a strict name, a regular file and not a link, every folder on the way not a link, at most
+// LAB_FILE_MAX_BYTES, status valid, its content's lesson hash equal to the hash latest.json names) and files its content as a NEW
+// ENTRY draft by "lab", with the origin case's alert lines as the draft's evidence (so the draft's own trials leave that case
+// out). At most LAB_PER_WEEK lab drafts a week (local Monday 00:00 onwards, counted from memory/trial-state.json, so a retried or
+// restarted night never files twice); a draft filed on variant evidence alone names the conversation LAB_VARIANT_CONVERSATION
+// ("lab: variant evidence only"), which the owner's page shows on the card as text. A refusal for a later night (the 20-draft cap,
+// a clash) or the weekly cap keeps the candidate and tries it on later nights for WEAK_RETRY_MS; any other refusal is said once in
+// LOG.md and the candidate stays in eval/lab only. Losers ("drop") are never read.
+//
 // Imports: node built-ins and memory.ts only (pure helpers and types), so the self-test imports this module without the broker.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { batchHash, REASON_MAX, type MemoryContent, type MemoryDraft, type MemoryEntry } from "./memory.ts";
 
@@ -60,6 +72,18 @@ export const TRIAL_SUSPEND_TEXT = "Open the Memory tab in the console.";
 /** The conversations the broker's own drafts name (shown on the page as "conversation trials"). */
 export const TRIAL_CONVERSATION = "trials";
 export const HISTORIAN_CONVERSATION = "historian";
+/** RSI R1 Task 12 (E1): the conversations of the lab's drafts; the second marks a draft filed on variant evidence only (the page
+ *  shows the conversation on the card, as text). */
+export const LAB_CONVERSATION = "lab";
+export const LAB_VARIANT_CONVERSATION = "lab: variant evidence only";
+/** At most this many lab drafts are filed a week (plan Global Constraints, E1). */
+export const LAB_PER_WEEK = 3;
+/** The broker reads at most this much of a candidate file (agent/eval/lab.ts LAB_FILE_MAX_BYTES). */
+export const LAB_FILE_MAX_BYTES = 64 * 1024;
+export const LAB_OUTCOMES = ["file", "file-variant-only", "drop"] as const;
+export type LabOutcome = typeof LAB_OUTCOMES[number];
+/** A latest.json `lab` item's file: "<night>/c<n>.json", relative to <eval>/lab (checked before any path is built from it). */
+const LAB_FILE_RE = /^(\d{4}-\d{2}-\d{2})\/(c[1-9]\d{0,8})\.json$/;
 
 export const TRIAL_VERDICTS = ["untested", "helps", "no clear effect", "hurts", "floor"] as const;
 export type TrialVerdict = typeof TRIAL_VERDICTS[number];
@@ -83,6 +107,7 @@ export type TrialLesson = {
 export type TrialsLatest = {
 	version: 1; night: string; at: string; model: string; promptVersion: string; scorer: string; epoch: string;
 	lessons: Record<string, TrialLesson>; pending: string[]; historian: { id: string; rule: HistorianRule }[];
+	/** RSI R1 Task 12 (E1): the candidates gated that night (no text: a file name, a content hash, the outcome) */ lab: { file: string; hash: string; outcome: LabOutcome }[];
 };
 /** Controller's ruling T5a: `sealedVerdict` (the sealed aggregate's word or "too few") and `originKnown`; absent on lines written
  *  before the ruling ("not recorded": such a night counts by its open verdict only, and a card says "origin not recorded"). */
@@ -175,9 +200,16 @@ export function validateLatest(text: string): { latest: TrialsLatest } | { why: 
 		if (!isObj(h) || typeof h.id !== "string" || !ENTRY_ID_RE.test(h.id) || !(HISTORIAN_RULES as readonly unknown[]).includes(h.rule)) return no("has a bad historian item");
 		historian.push({ id: h.id, rule: h.rule });
 	}
-	// `lab` (E1, roadmap RSI R1 Task 12): its shape is checked there; here only that it is a list when present.
-	if (j.lab !== undefined && !Array.isArray(j.lab)) return no("has a bad lab list");
-	return { latest: { version: 1, night, at: j.at, model: j.model, promptVersion: j.promptVersion, scorer: j.scorer, epoch: j.epoch, lessons, pending: [...j.pending], historian } };
+	// `lab` (E1, RSI R1 Task 12): each item a candidate file name of the strict shape, a content hash and a known outcome. Absent
+	// (a file written before Task 12) reads as none.
+	if (j.lab !== undefined && (!Array.isArray(j.lab) || j.lab.length > LESSONS_MAX)) return no("has a bad lab list");
+	const lab: TrialsLatest["lab"] = [];
+	for (const x of j.lab ?? []) {
+		if (!isObj(x) || typeof x.file !== "string" || !LAB_FILE_RE.test(x.file) || !isNight(LAB_FILE_RE.exec(x.file)![1]) || typeof x.hash !== "string" || !HEX64_RE.test(x.hash)
+			|| !(LAB_OUTCOMES as readonly unknown[]).includes(x.outcome)) return no("has a bad lab item");
+		lab.push({ file: x.file, hash: x.hash, outcome: x.outcome });
+	}
+	return { latest: { version: 1, night, at: j.at, model: j.model, promptVersion: j.promptVersion, scorer: j.scorer, epoch: j.epoch, lessons, pending: [...j.pending], historian, lab } };
 }
 
 /** history.jsonl's lines (a line of another shape is skipped, never guessed). */
@@ -365,11 +397,14 @@ export type TrialState = {
 	/** per SUSPEND line id: the retract and reinstate drafts filed (or found open) for it (ruling T2a); filed once each */
 	pairs: Record<string, { retract?: string; reinstate?: string }>;
 	/** drafts the broker filed by its weak-harm or historian rules, and when the owner dismissed them (for the cooldowns) */
-	filed: { draft: string; entry: string; rule: "weak-harm" | "historian"; at: string; night?: string; closed?: "dismissed" | "confirmed" | "expired"; closed_at?: string }[];
+	filed: { draft: string; entry: string; rule: "weak-harm" | "historian" | "lab"; at: string; night?: string; closed?: "dismissed" | "confirmed" | "expired"; closed_at?: string;
+		/** RSI R1 Task 12: a lab draft's candidate file (relative to eval/lab) and whether it was filed on variant evidence only */ lab?: string; variantOnly?: boolean }[];
 	/** weak-harm drafts refused on their night (the cap, a clash), tried again on later nights while the entry stays as it was */
 	weak: { entry: string; hash: string; night: string }[];
 	/** after a suspension answered 500: no new try before this time (ISO) */ retry_after?: string;
 	/** ruling T5b: suspensions whose push waits for 09:00-21:30 (entry ids) */ held_pushes?: string[];
+	/** RSI R1 Task 12: winning lab candidates not filed on their night (the weekly cap, the 20-draft cap, a clash), tried on later
+	 *  nights for WEAK_RETRY_MS */ lab_later?: { file: string; hash: string; variantOnly: boolean; night: string }[];
 };
 const emptyState = (): TrialState => ({ version: 1, seen: null, acted: null, pairs: {}, filed: [], weak: [] });
 
@@ -380,7 +415,8 @@ function readState(file: string): TrialState | null {
 		if (!isObj(j) || j.version !== 1 || !isObj(j.pairs) || !Array.isArray(j.filed) || !Array.isArray(j.weak)) return null;
 		if (!(j.seen === null || isNight(j.seen)) || !(j.acted === null || isNight(j.acted))) return null;
 		return { version: 1, seen: j.seen, acted: j.acted, pairs: j.pairs, filed: j.filed.filter(isObj), weak: j.weak.filter(isObj), ...(typeof j.retry_after === "string" ? { retry_after: j.retry_after } : {}),
-			...(Array.isArray(j.held_pushes) ? { held_pushes: j.held_pushes.filter((x: unknown) => typeof x === "string") } : {}) } as TrialState;
+			...(Array.isArray(j.held_pushes) ? { held_pushes: j.held_pushes.filter((x: unknown) => typeof x === "string") } : {}),
+			...(Array.isArray(j.lab_later) ? { lab_later: j.lab_later.filter(isObj) } : {}) } as TrialState;
 	} catch { return null; }
 }
 /** Atomic write, mode 600 (folder 700): a temporary file in the same folder, then rename. */
@@ -413,6 +449,9 @@ export type TrialsDeps = {
 	suspend(target: string, rule: "trial-floor" | "trial-harm", reason: string): Promise<unknown>;
 	/** one retract or reinstate draft (broker.ts: the same gates memoryDraftWrite applies, then the store's addDraft) */
 	fileDraft(kind: "retract" | "reinstate", target: string, by: "trial" | "historian", conversation: string, reason: string): Promise<{ id: string }>;
+	/** RSI R1 Task 12 (E1): one NEW ENTRY draft by "lab" (broker.ts: the same gates, then the store's addDraft with the content and
+	 *  evidence). Optional: without it the lab list is not acted on. */
+	fileLabDraft?(content: MemoryContent, evidence: { alerts: string[]; plans: string[] }, conversation: string): Promise<{ id: string }>;
 	push(title: string, text: string): void;
 	log(text: string): Promise<unknown>;
 	scorer(): string | null;
@@ -698,5 +737,65 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 		if (r !== "later" && r !== "refused") { state.filed.push({ draft: r, entry: h.id, rule: "historian", at: d.now.toISOString(), night: L.night }); hist++; saveNow(); }
 	}
 
-	// 5. The lab list (E1, roadmap RSI R1 Task 12) is not acted on yet: Task 12 files its drafts (by "lab", at most 3 a week).
+	// 5. The lab's winners (E1, RSI R1 Task 12; see the header): new-entry drafts by "lab", at most LAB_PER_WEEK a week.
+	await fileLab(d, state, L, out, saveNow);
+}
+
+/** Local Monday 00:00 of the week `now` is in (the lab's weekly cap counts drafts filed from then on). */
+export const weekStart = (now: Date): number => { const d = new Date(now.getFullYear(), now.getMonth(), now.getDate()); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); };
+
+/** One candidate file read for filing (see the header), or why not (fixed words, never the file's content). */
+export function readLabCandidate(evalDir: string, file: string, hash: string): { content: MemoryContent; evidence: { alerts: string[]; plans: string[] } } | { why: string } {
+	const m = LAB_FILE_RE.exec(file);
+	if (!m || !isNight(m[1]) || !HEX64_RE.test(hash)) return { why: "a bad candidate name" };
+	const labRoot = join(evalDir, "lab"), nightDir = join(labRoot, m[1]), f = join(nightDir, `${m[2]}.json`);
+	try {
+		for (const dir of [labRoot, nightDir]) { const st = lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return { why: "the candidate's folder is not a plain folder" }; }
+		const st = lstatSync(f);
+		if (!st.isFile() || st.isSymbolicLink()) return { why: "the candidate is not a plain file" };
+		if (st.size > LAB_FILE_MAX_BYTES) return { why: "the candidate file is larger than the broker reads" };
+	} catch { return { why: "the candidate file is missing" }; }
+	let j: any;
+	try { j = JSON.parse(readFileSync(f, "utf8")); } catch { return { why: "the candidate file does not parse" }; }
+	if (!isObj(j) || j.version !== 1 || j.id !== m[2] || j.status !== "valid" || !isObj(j.content) || j.hash !== hash) return { why: "the candidate file is not the valid candidate the results name" };
+	const c = j.content;
+	if (!isObj(c.match) || typeof c.title !== "string" || typeof c.cause !== "string" || typeof c.fix !== "string" || !Array.isArray(c.plans) || !Array.isArray(c.refs)) return { why: "the candidate's content has the wrong shape" };
+	const content: MemoryContent = { match: c.match, title: c.title, cause: c.cause, fix: c.fix, plans: c.plans, refs: c.refs };
+	if (lessonHashOf("entry", undefined, content) !== hash) return { why: "the candidate's content does not match its hash (changed since it was gated)" };
+	const ev = isObj(j.evidence) ? j.evidence : {};
+	const alerts = Array.isArray(ev.alerts) ? ev.alerts.filter((x: unknown): x is string => typeof x === "string").slice(0, 5) : [];
+	return { content, evidence: { alerts, plans: [] } };
+}
+
+/** Step 5 of a night (see the header). Records each filed draft in the state at once (saveNow), so a retried night never files a
+ *  candidate twice and the weekly cap holds across restarts. */
+async function fileLab(d: TrialsDeps, state: TrialState, L: TrialsLatest, out: TrialsTickResult, saveNow: () => void): Promise<void> {
+	if (!d.fileLabDraft) return;
+	const now = d.now.getTime();
+	const done = new Set(state.filed.filter((f) => f.rule === "lab" && typeof f.lab === "string").map((f) => f.lab!));
+	const want = new Map<string, { file: string; hash: string; variantOnly: boolean; night: string }>();
+	for (const x of state.lab_later ?? []) if (isObj(x) && typeof x.file === "string" && typeof x.hash === "string" && isNight(x.night) && now - nightStart(x.night) <= WEAK_RETRY_MS) want.set(x.file, { file: x.file, hash: x.hash, variantOnly: x.variantOnly === true, night: x.night });
+	for (const x of L.lab) if (x.outcome !== "drop") want.set(x.file, { file: x.file, hash: x.hash, variantOnly: x.outcome === "file-variant-only", night: L.night });
+	const later: NonNullable<TrialState["lab_later"]> = [];
+	let week = state.filed.filter((f) => f.rule === "lab" && Date.parse(f.at) >= weekStart(d.now)).length;
+	for (const w of want.values()) {
+		if (done.has(w.file)) continue;
+		if (week >= LAB_PER_WEEK) { later.push(w); await noteOnce(d, `labcap|${w.file}`, `Lab lesson held** (broker): candidate ${w.file} won its trial, but ${LAB_PER_WEEK} lab drafts were already filed this week; it is tried again next week (for 8 days).`); continue; }
+		const c = readLabCandidate(d.evalDir, w.file, w.hash);
+		if ("why" in c) { await noteOnce(d, `labread|${w.file}`, `Lab lesson not filed** (broker): candidate ${w.file}: ${c.why}.`); continue; }
+		try {
+			const r = await d.fileLabDraft(c.content, c.evidence, w.variantOnly ? LAB_VARIANT_CONVERSATION : LAB_CONVERSATION);
+			state.filed.push({ draft: r.id, entry: w.file.split("/")[1].slice(0, -5), rule: "lab", lab: w.file, variantOnly: w.variantOnly, at: d.now.toISOString(), night: L.night });
+			out.filed.push(`${r.id} (new entry, lab${w.variantOnly ? ", variant evidence only" : ""})`);
+			week++;
+			saveNow();
+		} catch (err: any) {
+			if (laterNight(err)) { later.push(w); continue; }
+			// The memory cannot be written now: the night stays NOT acted and the whole step runs again next minute (the drafts filed
+			// so far are in the state, so none is filed twice; lab_later is left as it was).
+			if (retryable(err)) throw new RetryLater(`a lab draft could not be filed now (${err?.status ?? "fault"})`, err?.status);
+			await noteOnce(d, `labrefused|${w.file}`, `Lab lesson not filed** (broker): candidate ${w.file} was refused by the memory store (${one(String(err?.status ?? "refused"))}); it stays in eval/lab only.`);
+		}
+	}
+	state.lab_later = later;
 }

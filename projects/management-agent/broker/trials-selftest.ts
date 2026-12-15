@@ -1,12 +1,13 @@
 // trials-selftest.ts: checks for trials.ts (RSI R1 Task 5): the results file's validation, the cards' TRIAL lines, and the
 // minute tick's rules (once per night after the done marker, stale, floor and two-night harm suspension, the 14-day reinstate
-// exemption, weak-harm and historian drafts with their caps and cooldowns, the 20-draft cap retried next night).
+// exemption, weak-harm and historian drafts with their caps and cooldowns, the 20-draft cap retried next night), and (RSI R1
+// Task 12, E1) the lab's winners filed by "lab" at most 3 a week, "variant evidence only" marked, refused candidate files.
 //
 // Offline: a scratch folder under the OS temp folder (removed at the end), a fixed clock, a scratch memory store (memory.ts
 // createMemory) and a store-only suspend (the store's append of a broker-rule suspend line; the real memoryWrite with its audit
 // record is proven end to end by broker.ts's self-test). Nothing reads the live state or eval folder. Called from broker.ts
 // --selftest with its check(); also runnable alone: `node trials-selftest.ts` (exit 1 on any FAIL).
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +15,8 @@ import { createMemory, DRAFTS_OPEN_MAX, type MemoryContent, type MemoryEntry } f
 import {
 	draftLesson, entryLesson, entryTrial, HISTORIAN_PER_NIGHT, readTrialsView, runTrialsTick, scorerVersion, SCORER_FILES, TRIAL_SUSPEND_TEXT,
 	trialCard, trialSuspendTitle, validateLatest, type TrialsDeps,
+	// RSI R1 Task 12 (E1)
+	LAB_CONVERSATION, LAB_VARIANT_CONVERSATION, lessonHashOf, readLabCandidate,
 } from "./trials.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
@@ -537,6 +540,94 @@ export async function trialsSelftest(check: Check): Promise<void> {
 				.map((x) => validateLatest(J({ ...good, lessons: { m1: { ...good.lessons.m1, variants: x } } })));
 			check("trials (R1 T9): a variants aggregate is copied field by field when well formed; a bad one (unknown word, negative, missing or fractional count, not an object) refuses the file",
 				"latest" in vg && J(vg.latest.lessons.m1.variants) === J({ verdict: "helps", n: 2, of: 1 }) && badV.every((r) => "why" in r && /variants/.test(r.why)), J(badV.map((r) => ("why" in r ? r.why : "ACCEPTED"))));
+		}
+
+		// ---- RSI R1 Task 12 (E1): the lab's winners filed as drafts by "lab", at most 3 a week, "variant evidence only" marked ----
+		{
+			const ldir = join(dir, "lab-case");
+			const lstore = createMemory(join(ldir, "memory"), { now: () => new Date(clock), scrub: (t: string) => t, planExists: () => false });
+			const lEval = join(ldir, "eval");
+			mkdirSync(join(lEval, "trials"), { recursive: true }); mkdirSync(join(lEval, "nightly"), { recursive: true });
+			const lState = join(ldir, "memory", "trial-state.json");
+			const lLogs: string[] = [];
+			let labFault = 0;
+			const lDeps = (): TrialsDeps => ({
+				evalDir: lEval, stateFile: lState, now: new Date(clock),
+				store: { current: () => lstore.current(), suspended: () => lstore.suspended(), allEntries: () => lstore.allEntries(), drafts: () => lstore.drafts() },
+				blocked: () => null,
+				suspend: async (target, rule, reason) => lstore.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }),
+				fileDraft: async (kind, target, by, conversation, reason) => ({ id: lstore.addDraft(null, { conversation, by }, { kind, target, reason }).id }),
+				fileLabDraft: async (c, evidence, conversation) => {
+					if (labFault) { labFault--; const e: any = new Error("held"); e.status = 503; throw e; }
+					return { id: lstore.addDraft(c, { conversation, by: "lab" }, { kind: "entry", evidence }).id };
+				},
+				push: () => {}, log: async (t) => { lLogs.push(t); return true; }, scorer: () => SCORER,
+			});
+			/** A candidate file as agent/eval/lab.ts writes it; returns its latest.json item. */
+			const cand = (n: string, id: string, i: number, outcome: string, over: Record<string, unknown> = {}) => {
+				const c = content(80 + i, { match: { duty: "patch", pattern: `lab lesson ${i} rebooted` } });
+				const hash = lessonHashOf("entry", undefined, c);
+				mkdirSync(join(lEval, "lab", n), { recursive: true });
+				writeFileSync(join(lEval, "lab", n, `${id}.json`), J({ version: 1, id, night: n, status: "valid", content: c, hash, evidence: { alerts: [`guest-${i} rebooted after the update`], plans: [] }, ...over }));
+				return { file: `${n}/${id}.json`, hash, outcome };
+			};
+			const lNight = (n: string, lab: unknown[]) => {
+				writeFileSync(join(lEval, "trials", "latest.json"), J({ version: 1, night: n, at: `${n}T06:00:00.000Z`, ...COMBO, lessons: {}, pending: [], historian: [], lab }));
+				writeFileSync(join(lEval, "nightly", `${n}.done`), "");
+			};
+			const labDrafts = () => lstore.drafts().filter((x) => x.source?.by === "lab");
+			// Monday night: one variant-only winner, four ordinary winners, one loser (its file does not even exist: never read).
+			const N1 = "2027-09-06";
+			const items = [cand(N1, "c1", 1, "file-variant-only"), cand(N1, "c2", 2, "file"), cand(N1, "c3", 3, "file"), cand(N1, "c4", 4, "file"), cand(N1, "c5", 5, "file"),
+				{ file: `${N1}/c9.json`, hash: "a".repeat(64), outcome: "drop" }];
+			clock = at(N1); lNight(N1, items);
+			const r1 = await runTrialsTick(lDeps());
+			const ds = labDrafts();
+			check("trials (R1 T12): a night's winners are filed as NEW ENTRY drafts by 'lab', at most 3 a week (the rest held)",
+				r1.acted && ds.length === 3 && ds.every((x) => x.kind === "entry" && x.status === "open") && JSON.parse(readFileSync(lState, "utf8")).lab_later.map((x: any) => x.file).join(",") === `${N1}/c4.json,${N1}/c5.json`, J([r1, ds.map((x) => x.id)]));
+			check("trials (R1 T12): a draft filed on variant evidence only is marked so on its card (conversation 'lab: variant evidence only'); the others say 'lab'",
+				ds[0].source.conversation === LAB_VARIANT_CONVERSATION && LAB_VARIANT_CONVERSATION === "lab: variant evidence only" && ds.slice(1).every((x) => x.source.conversation === LAB_CONVERSATION)
+				&& r1.filed[0].includes("variant evidence only"), J(ds.map((x) => x.source)));
+			check("trials (R1 T12): the filed draft carries the candidate's content and the origin case's alert line as its evidence",
+				ds[1].title === "Lesson 82" && ds[1].match.pattern === "lab lesson 2 rebooted" && J(ds[1].evidence) === J({ alerts: ["guest-2 rebooted after the update"], plans: [] }));
+			check("trials (R1 T12): a loser is never read or filed, and the cap is said once in LOG.md", !lLogs.some((l) => l.includes("c9")) && lLogs.filter((l) => l.startsWith("Lab lesson held")).length === 2, J(lLogs));
+			// Wednesday, the same week: one more winner. Nothing is filed (3 this week already); the held ones wait too.
+			const N2 = "2027-09-08";
+			clock = at(N2); lNight(N2, [cand(N2, "c6", 6, "file")]);
+			const r2 = await runTrialsTick(lDeps());
+			check("trials (R1 T12): the weekly cap holds across nights of the same week", r2.acted && labDrafts().length === 3 && JSON.parse(readFileSync(lState, "utf8")).lab_later.length === 3, J(r2));
+			// The next Monday: the week starts again; the held winners are filed (oldest first), at most 3.
+			const N3 = "2027-09-13";
+			clock = at(N3); lNight(N3, []);
+			const r3 = await runTrialsTick(lDeps());
+			check("trials (R1 T12): a new week files the held winners, at most 3, each once", r3.acted && labDrafts().length === 6 && new Set(labDrafts().map((x) => x.title)).size === 6, J([r3, labDrafts().map((x) => x.title)]));
+			// Refused candidate files: a hash that does not match the content, a dropped status, a link instead of a file, a bad name.
+			const N4 = "2027-09-20";
+			const bad1 = cand(N4, "c7", 7, "file"); const bad1h = { ...bad1, hash: "b".repeat(64) };
+			const bad2 = cand(N4, "c8", 8, "file", { status: "dropped" });
+			const real = cand(N4, "c10", 10, "file");
+			symlinkSync(join(lEval, "lab", N4, "c10.json"), join(lEval, "lab", N4, "c11.json"));
+			const linked = { file: `${N4}/c11.json`, hash: real.hash, outcome: "file" };
+			clock = at(N4); lNight(N4, [bad1h, bad2, linked]);
+			const before = labDrafts().length;
+			const r4 = await runTrialsTick(lDeps());
+			check("trials (R1 T12): a candidate whose hash does not match, one not valid, and a link are never filed (said in LOG.md)",
+				r4.acted && labDrafts().length === before && lLogs.some((l) => l.includes(`${N4}/c7.json`) && l.includes("not the valid candidate")) && lLogs.some((l) => l.includes(`${N4}/c11.json`) && l.includes("not a plain file")), J(lLogs.slice(-4)));
+			check("trials (R1 T12): readLabCandidate refuses a path that tries to leave eval/lab", "why" in readLabCandidate(lEval, "../x/c1.json", real.hash) && "why" in readLabCandidate(lEval, `${N4}/../c1.json`, real.hash));
+			const v0 = { version: 1, night: N4, at: `${N4}T06:00:00Z`, ...COMBO, lessons: {}, pending: [], historian: [] };
+			const vOk = validateLatest(J({ ...v0, lab: [real] }));
+			check("trials (R1 T12): validateLatest carries a well-formed lab list and refuses a bad item (name, hash or outcome)",
+				"latest" in vOk && J(vOk.latest.lab) === J([real]) && "latest" in validateLatest(J(v0)) && (validateLatest(J(v0)) as any).latest.lab.length === 0
+				&& [{ ...real, file: "../c1.json" }, { ...real, hash: "x" }, { ...real, outcome: "maybe" }, { ...real, file: "2027-13-40/c1.json" }].every((x) => "why" in validateLatest(J({ ...v0, lab: [x] }))));
+			// A fault writing the memory (503) leaves the night not acted; the retry files each winner once.
+			const N5 = "2027-09-27";
+			clock = at(N5); lNight(N5, [cand(N5, "c12", 12, "file"), cand(N5, "c13", 13, "file")]);
+			const n5 = labDrafts().length;
+			labFault = 1;
+			const r5a = await runTrialsTick(lDeps());
+			const r5b = await runTrialsTick(lDeps());
+			check("trials (R1 T12): a 503 while filing leaves the night not acted; the retry next minute files each winner once",
+				!r5a.acted && r5b.acted && labDrafts().length === n5 + 2 && labDrafts().filter((x) => x.title === "Lesson 92").length === 1, J([r5a, r5b]));
 		}
 
 		// ---- the scorer version: the same files run.ts hashes ---------------------------------------------------------------------

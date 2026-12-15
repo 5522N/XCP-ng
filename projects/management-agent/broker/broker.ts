@@ -2710,6 +2710,16 @@ export async function trialsTick(stateDir: string = STATE_DIR, now: Date = new D
 					return { id: m.addDraft(null, { conversation, by }, { kind, target, reason }).id };
 				});
 			},
+			// RSI R1 Task 12 (E1): a lab candidate that won its trial, as a NEW ENTRY draft by "lab" through the same gates. The store's
+			// addDraft validates the content as for any draft (and scrubs it); the evidence is the origin case's alert lines.
+			fileLabDraft: async (content, evidence, conversation) => {
+				await memoryWritable();
+				return memoryCall(() => {
+					const v = m.verifyFile();
+					if (!v.ok) throw new MemoryError(500, `memory file is broken: ${v.why}`);
+					return { id: m.addDraft(content, { conversation, by: "lab" }, { kind: "entry", evidence }).id };
+				});
+			},
 			push: (title, text) => { void Promise.resolve(pushSender().send(0, title, text)).catch(() => {}); },
 			log: (t) => Promise.resolve(log(t)).catch(() => false),
 			scorer: scorerVersion,

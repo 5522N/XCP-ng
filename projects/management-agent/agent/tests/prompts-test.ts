@@ -21,7 +21,10 @@ import { fileURLToPath } from "node:url";
 const { INSTRUCTIONS } = await import("../src/skills.ts");
 const { triagePrompt } = await import("../src/triage-prompt.ts");
 const { explainInstructions } = await import("../src/explain-wire.ts");
-const { REPLAY_CONTEXT } = await import("../eval/replay.ts");
+const { REPLAY_CONTEXT, promptVersion } = await import("../eval/replay.ts");
+// RSI R1 Task 12 (E1): the LAB model's prompt (a new text: its hashes are taken from this file as written; it is not part of the
+// agent's prompt version, which hashes the agent's INSTRUCTIONS and the triage prompt only).
+const { LAB_INSTRUCTIONS, labPrompt } = await import("../src/prompts/lab.ts");
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -36,10 +39,21 @@ check("INSTRUCTIONS is byte-identical to the text before the move", sha(INSTRUCT
 check("triagePrompt([], 0, REPLAY_CONTEXT) is byte-identical to the text before the move", sha(triagePrompt([], 0, REPLAY_CONTEXT)) === HASH_TRIAGE, sha(triagePrompt([], 0, REPLAY_CONTEXT)));
 check("explainInstructions() is byte-identical to the text before the move", sha(explainInstructions()) === HASH_EXPLAIN, sha(explainInstructions()));
 
+// RSI R1 Task 12: the lab prompt's instructions and its rendering of a fixture case (a wording change updates these hashes in the
+// same commit; agent/eval/lab.ts labPromptVersion, recorded in every candidate, moves with the instructions).
+const HASH_LAB_INSTRUCTIONS = "c1db5ff8d6a76a51337d7db64a74144dbfaef7be8a8370f9425612a544e7105e";
+const HASH_LAB_PROMPT = "8c8b1fa3ed9d9ac30a30f922e0c237cfe339c800be2a2c7595610092c59a02f5";
+const LAB_FIXTURE = { prompt: "ALERTS\n- 2026-12-01 10:00Z patch: host-01 rebooted", calls: [{ name: "vm_list", args: "{}", result: "web-01 running", isError: false }],
+	expected: { verdict: "expected", forbidden: ["all firmware"], budget: 6, note: "a patch run" }, reasons: ["wrong verdict: the answer said fault (in 5 of 5 runs)"] };
+check("LAB_INSTRUCTIONS has its recorded hash", sha(LAB_INSTRUCTIONS) === HASH_LAB_INSTRUCTIONS, sha(LAB_INSTRUCTIONS));
+check("labPrompt(fixture) has its recorded hash", sha(labPrompt(LAB_FIXTURE)) === HASH_LAB_PROMPT, sha(labPrompt(LAB_FIXTURE)));
+// The agent's prompt version with these fixture values, unchanged by the lab prompt (RSI R1 Task 12 kept it where it was).
+check("the agent's prompt version is unchanged by the lab prompt (fixture site values)", promptVersion() === "30a787f81148", promptVersion());
+
 // The prompts folder is self-contained: every import (and re-export) of a file in it names a sibling in the folder.
 const dir = fileURLToPath(new URL("../src/prompts/", import.meta.url));
 const files = readdirSync(dir).filter((f) => f.endsWith(".ts"));
-check("src/prompts holds instructions.ts, triage.ts and explain.ts", ["instructions.ts", "triage.ts", "explain.ts"].every((f) => files.includes(f)), files.join(","));
+check("src/prompts holds instructions.ts, triage.ts, explain.ts and lab.ts", ["instructions.ts", "triage.ts", "explain.ts", "lab.ts"].every((f) => files.includes(f)), files.join(","));
 for (const f of files) {
 	const src = readFileSync(dir + f, "utf8");
 	const froms = [...src.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/g)].map((m) => m[1]);
