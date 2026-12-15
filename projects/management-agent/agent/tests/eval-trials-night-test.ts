@@ -246,6 +246,35 @@ check("record: recording the same night again adds no history line twice", fs.re
 	const l2 = JSON.parse(fs.readFileSync(latestFile, "utf8"));
 	check("record: a night with nothing finished still writes latest.json for that night (untested 0-case lessons, the rest pending)",
 		l2.night === NIGHT2 && l2.lessons.m2?.verdict === "untested" && l2.pending.includes("m1") && l2.pending.includes(d1.id));
+	// Night 3: the lead m1 starts but a run fails (exit 2), and d1 stops on a busy agent (exit 5): both unfinished, both lead.
+	const NIGHT3 = "2026-12-18", NOW3 = new Date(2026, 11, 18, 3, 0, 0);
+	await TN.buildQueue(qopts({ night: NIGHT3, now: NOW3, specsDir: path.join(copies, "trials3") }));
+	TN.recordNight({ evalDir, night: NIGHT3, ran: new Map([["m1", 2], [d1.id, 5]]), now: NOW3 });
+	check("record: a lead whose trial started and did not finish (exit 2) keeps its place; an unfinished one (exit 5) joins it, in queue order",
+		JSON.stringify(TN.readQueueState(evalDir)) === JSON.stringify(["m1", d1.id]), JSON.stringify(TN.readQueueState(evalDir)));
+	// Night 4: the runner refuses m1's trial file (exit 65): it would be refused again, so it stops leading; d1 not reached keeps its place.
+	const NIGHT4 = "2026-12-19", NOW4 = new Date(2026, 11, 19, 3, 0, 0);
+	const q4 = await TN.buildQueue(qopts({ night: NIGHT4, now: NOW4, specsDir: path.join(copies, "trials4") }));
+	check("queue: both leads first, in their order", q4.plan.items.slice(0, 2).map((i: any) => i.id).join(",") === `m1,${d1.id}`, q4.plan.items.map((i: any) => i.id).join(","));
+	TN.recordNight({ evalDir, night: NIGHT4, ran: new Map([["m1", 65]]), now: NOW4 });
+	check("record: a lesson the runner refused (exit 65) stops leading; a lead not reached stays", JSON.stringify(TN.readQueueState(evalDir)) === JSON.stringify([d1.id]), JSON.stringify(TN.readQueueState(evalDir)));
+	// A verdict ends the lead.
+	const NIGHT5 = "2026-12-20", NOW5 = new Date(2026, 11, 20, 3, 0, 0);
+	await TN.buildQueue(qopts({ night: NIGHT5, now: NOW5, specsDir: path.join(copies, "trials5") }));
+	const it5 = JSON.parse(fs.readFileSync(TN.planFile(evalDir, NIGHT5), "utf8")).items.find((i: any) => i.id === d1.id);
+	fs.writeFileSync(path.join(evalDir, "trials", "runs", NIGHT5, `${d1.id}.complete.json`), JSON.stringify({ version: 1, trial: d1.id, kind: "entry", lessonHash: it5.hash, night: NIGHT5, model: "mod-a", promptVersion: "pv0000000001",
+		epoch: EPOCH, scorer: SCORER_VERSION, runs: 5, cases: 1, sealedCases: 1, verdict: V("no clear effect", { n: 1, mean: 0, lo: -0.2, hi: 0.2 }, { tooFew: true, n: 1 }) }));
+	TN.recordNight({ evalDir, night: NIGHT5, ran: new Map([[d1.id, 0]]), now: NOW5 });
+	check("record: a verdict ends the lead", JSON.stringify(TN.readQueueState(evalDir)) === "[]");
+}
+
+// ---- a case file that cannot be read: the step fails in fixed words (a case file's name is its case id) ----------------------
+{
+	const odd = path.join(tmp, "eval-odd"); fs.mkdirSync(path.join(odd, "cases", "sealed"), { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path.join(odd, "cases", "sealed", "secret-sealed-id.json"), "{ broken");
+	let threw = "";
+	try { await TN.buildQueue(qopts({ evalDir: odd, specsDir: path.join(copies, "trials-odd") })); } catch (e: any) { threw = e.message; }
+	check("queue: a broken case file fails the step without naming it", /a case file in the cases folders cannot be read/.test(threw) && !threw.includes("secret-sealed-id"), threw);
 }
 
 // ---- no epoch manifest: no trial cases (said once) ------------------------------------------------------------------------
@@ -293,6 +322,55 @@ check("record: recording the same night again adds no history line twice", fs.re
 	check("cli mode: needs no site environment and prints one word", mr.status === 0 && mr.stdout === "loo\n", `${mr.status} ${mr.stdout} ${mr.stderr}`);
 	const br = spawnSync(process.execPath, [prog, "queue", "--eval-dir", evalDir, "--night", "2026-12-16/../x"], { env, encoding: "utf8" });
 	check("cli: a malformed night is refused (exit 64)", br.status === 64);
+}
+
+// ---- end to end through nightly.zsh (a dry run): the REAL queue and record, only the runner faked -------------------------
+// EVAL_TRIALS_CMD is a wrapper that hands `queue` and `record` to the real trials-night.ts and answers `--trial <spec>` by writing
+// the completion marker run.ts would write (from the spec and the night's plan). Proves the zsh-to-node hand-off: the run lines,
+// the spec path the driver builds, the exits it records, latest.json before the done marker, and the LOG clause.
+{
+	const e2e = path.join(tmp, "e2e"), home = path.join(e2e, "home"), ev = path.join(e2e, "eval"), log = path.join(e2e, "LOG.md"), flog = path.join(e2e, "fake.log");
+	const mem = path.join(home, ".local", "share", "vmh000-xcpng", "memory");
+	fs.mkdirSync(mem, { recursive: true });
+	fs.copyFileSync(st.entriesFile, path.join(mem, "entries.jsonl"));
+	fs.copyFileSync(st.draftsFile, path.join(mem, "drafts.jsonl"));
+	fs.mkdirSync(ev, { mode: 0o700 });
+	fs.cpSync(path.join(evalDir, "cases"), path.join(ev, "cases"), { recursive: true });
+	fs.cpSync(path.join(evalDir, "epochs"), path.join(ev, "epochs"), { recursive: true });
+	fs.copyFileSync(path.join(evalDir, "labels.json"), path.join(ev, "labels.json"));
+	fs.writeFileSync(log, "# LOG\n## 2026-12-16\n\n**00:10 Earlier** (someone): an earlier entry.\n");
+	const fake = path.join(e2e, "fake-trials.ts");
+	fs.writeFileSync(fake, `import fs from "node:fs"; import path from "node:path"; import { spawnSync } from "node:child_process";
+const a = process.argv.slice(2);
+if (a[0] === "queue" || a[0] === "record") { const r = spawnSync(process.execPath, [process.env.FAKE_TN, ...a], { stdio: "inherit" }); process.exit(r.status ?? 1); }
+if (a[0] !== "--trial") process.exit(9);
+const spec = JSON.parse(fs.readFileSync(a[1], "utf8"));
+const out = a[a.indexOf("--out") + 1], model = a[a.indexOf("--model") + 1];
+fs.appendFileSync(process.env.FAKE_LOG, "trial " + spec.lesson.id + " " + a.slice(2).join(" ") + "\\n");
+const plan = JSON.parse(fs.readFileSync(path.join(out, "runs", spec.night, "plan.json"), "utf8"));
+const verdict = { verdict: "helps", open: { n: 2, mean: 0.5, lo: 0.2, hi: 0.8 }, sealed: { tooFew: true, n: 1 }, floors: [], originKnown: spec.lesson.originKnown };
+fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.json"), JSON.stringify({ version: 1, trial: spec.lesson.id, kind: spec.lesson.kind, lessonHash: spec.lesson.hash, night: spec.night, model,
+  promptVersion: plan.combo.promptVersion, epoch: plan.combo.epoch, scorer: plan.combo.scorer, runs: 5, cases: spec.cases.length, sealedCases: 0, verdict }));
+`);
+	const job = path.join(import.meta.dirname, "..", "eval", "nightly.zsh");
+	const nowS = Math.floor(new Date(2026, 11, 16, 2, 0, 0).getTime() / 1000);
+	const r = spawnSync("zsh", [job], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: e2e, ...SITE_ENV, EVAL_DRYRUN: "1", EVAL_DIR: ev, EVAL_LOG_FILE: log,
+		EVAL_MODEL: "mod-a", EVAL_PV: "pv0000000001", EVAL_RUN_CMD: "/usr/bin/true", EVAL_TRIALS_CMD: `${process.execPath} ${fake}`, EVAL_NOW_S: String(nowS),
+		FAKE_TN: path.join(import.meta.dirname, "..", "eval", "trials-night.ts"), FAKE_LOG: flog } });
+	const out = r.stdout + r.stderr;
+	const trials = fs.existsSync(flog) ? fs.readFileSync(flog, "utf8").trim().split("\n") : [];
+	check("e2e: the dry-run job ends 0", r.status === 0, out.slice(-600));
+	check("e2e: the runner got each measurement's spec (built by the driver), --until 07:20, sealed cases and the trials folder",
+		trials.length === 3 && trials.map((l) => l.split(" ")[1]).join(",") === `${d1.id},${dR.id},m1` && trials.every((l) => l.includes(` --sealed --until 07:20 --out ${ev}/trials`) && l.includes(` --cases ${ev}/cases/open --labels ${ev}/labels.json --model mod-a`)), trials.join(" | "));
+	const lat = fs.existsSync(path.join(ev, "trials", "latest.json")) ? JSON.parse(fs.readFileSync(path.join(ev, "trials", "latest.json"), "utf8")) : null;
+	check("e2e: latest.json holds the real record's verdicts (the pair under both ids, the 0-case lesson untested)",
+		lat?.night === "2026-12-16" && lat.lessons[d1.id]?.verdict === "helps" && lat.lessons[dR.id]?.verdict === "helps" && lat.lessons.m3?.verdict === "helps" && lat.lessons.m1?.verdict === "helps" && lat.lessons.m2?.verdict === "untested", JSON.stringify(lat?.lessons ?? null).slice(0, 300));
+	const logText = fs.readFileSync(log, "utf8");
+	check("e2e: the LOG line carries the clause from the real counts", /; trials: 5 lessons \(4 helps, 0 hurts, 1 untested\), 1 suspended; live p90 unavailable\.$/m.test(logText), logText.split("\n").pop() ?? "");
+	const markerFile = path.join(ev, "nightly", "2026-12-16.done");
+	check("e2e: latest.json was written before the done marker", fs.existsSync(markerFile) && fs.statSync(path.join(ev, "trials", "latest.json")).mtimeMs <= fs.statSync(markerFile).mtimeMs);
+	check("e2e: the job's output names no case", !/\bc-[0-9a-z]\b|\bp-1\b/.test(out), out.split("\n").filter((l) => /\bc-[0-9a-z]\b|\bp-1\b/.test(l)).join(" | "));
+	check("e2e: the scratch copies are gone", fs.readdirSync(ev).every((f) => !f.startsWith(".nightly-")));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

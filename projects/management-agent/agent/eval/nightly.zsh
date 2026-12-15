@@ -93,6 +93,17 @@ window() {
 # FOREGROUND child is still going: an exit there would abandon the child and free the lock under it). Sets child_rc.
 child=""
 child_rc=0
+# Relay a step's stderr file to the job log, but only its own lines (they start with "trials"): a message from a module it
+# loads (world-replay.ts names a case when a snapshot does not fit it) could name a sealed case, and the job log lives outside
+# the eval folder. Other lines are counted, never shown.
+relay_trials() {
+  local m held=0
+  for m in ${(f)"$(<$1)"}; do
+    if [[ $m == trials* ]]; then say "$m"; else held=$((held+1)); fi
+  done
+  (( held == 0 )) || say "trials: $held other message line(s) withheld (they may name cases)"
+  return 0
+}
 run_child() {
   "$@" &
   child=$!
@@ -344,7 +355,7 @@ else
     [[ -n $pv ]] && queue_args+=(--pv $pv)
     run_child $tn_prog $queue_args > $copies/trial-queue.txt 2> $copies/trial-queue.err
     queue_rc=$child_rc
-    for m in ${(f)"$(<$copies/trial-queue.err)"}; do say "$m"; done
+    relay_trials $copies/trial-queue.err
     if (( queue_rc != 0 )); then
       trials_state=failed; trials_why="queue exit $queue_rc"
     else
@@ -354,10 +365,12 @@ else
       [[ -f $eval_dir/labels.json ]] && trial_args+=(--labels $eval_dir/labels.json)
       trial_args+=(--model $model --sealed --until 07:20 --out $eval_dir/trials)
       for qline in ${(f)"$(<$copies/trial-queue.txt)"}; do
+        # Only the lesson id is taken from the line; the spec path is built HERE (the scratch folder queue was given), so no path
+        # from the line is ever used (and none is compared: node normalises paths, the shell does not). A bad id, or no spec file
+        # for it, is refused.
         tid=${qline%% *}
-        tspec=${qline#* }
-        # Only a lesson id and the spec file queue wrote for it in the scratch folder: anything else is refused.
-        if [[ ! $tid =~ '^[dm][1-9][0-9]{0,8}$' || $tspec != $copies/trials/$tid.json ]]; then say "trials: a queue line was refused"; continue; fi
+        tspec=$copies/trials/$tid.json
+        if [[ ! $tid =~ '^[dm][1-9][0-9]{0,8}$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
         if ! trial_window $(clock_s); then say "trials: no more trials tonight (under 15 minutes before 07:30); the rest wait"; break; fi
         run_child $trial_prog --trial $tspec $trial_args
         print -r -- "$tid $child_rc" >> $ran
@@ -369,7 +382,7 @@ else
       [[ -f $copies/reports.json ]] && record_args+=(--reports $copies/reports.json)
       run_child $tn_prog $record_args > $copies/trials.json 2> $copies/trials.err
       record_rc=$child_rc
-      for m in ${(f)"$(<$copies/trials.err)"}; do say "$m"; done
+      relay_trials $copies/trials.err
       if (( record_rc != 0 )); then trials_state=failed; trials_why="record exit $record_rc"
       else trials_state=ok; say "trials: $(head -c 300 $copies/trials.json | tr -d '\n')"; fi
     fi

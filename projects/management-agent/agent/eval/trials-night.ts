@@ -32,8 +32,9 @@
 //
 // The verdict (section 3, item 3; controller's ruling): ONLY from <eval>/trials/runs/<night>/<id>.complete.json, the marker the
 // runner writes last and only for a whole trial, and only when the driver recorded exit 0 for that id tonight; the marker must
-// name tonight's night, the lesson's hash and tonight's combination. Partial lines without a marker are never read. A lesson cut
-// by --until (exit 6) gets no verdict and leads the next night's queue; a lead not reached at all stays a lead.
+// name tonight's night, the lesson's hash and tonight's combination. Partial lines without a marker are never read. A lesson whose
+// trial started but did not finish (cut by --until: exit 6; a failed run: 2; the agent busy or unreadable: 3, 5) gets no verdict
+// and leads the next night's queue; a lead keeps its place until it gets a verdict (a lesson the runner refused, exit 65, does not).
 //
 // latest.json (section 4; the only file of the eval folder the broker reads, after that night's done marker):
 //   { version: 1, night, at, model, promptVersion, scorer, epoch,
@@ -71,6 +72,9 @@ export const TRIAL_UNTIL = "07:20";
 const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ID_RE = /^[dm][1-9]\d{0,8}$/;
 const VERDICTS: readonly Verdict[] = ["untested", "helps", "no clear effect", "hurts", "floor"];
+/** Runner exits that mean "started but did not finish": 6 cut by --until, 2 a run failed or was aborted, 3 or 5 the agent's
+ *  status unreadable or busy too long. Such a lesson leads the next night's queue. (65, a refused trial file, does not.) */
+const UNFINISHED: ReadonlySet<number> = new Set([2, 3, 5, 6]);
 
 export const trialsDir = (evalDir: string) => path.join(evalDir, "trials");
 export const planFile = (evalDir: string, night: string) => path.join(trialsDir(evalDir), "runs", night, "plan.json");
@@ -186,9 +190,14 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 
 	// The case set as run.sh hands it to run.ts (seed + open + sealed), restricted to the epoch manifest (its sealed flags).
 	const seedDir = o.seedDir ?? SEED_DIR;
-	const loaded: Case[] = [...loadCases(seedDir), ...loadCases(path.join(o.evalDir, "cases", "open")), ...loadCases(path.join(o.evalDir, "cases", "sealed"))];
+	// The loaders' own messages name the file, and a case file's name is its case id (a sealed one's too): they reach the job's
+	// log outside the eval folder, so a fault is reported in fixed words only.
+	let loaded: Case[], labels: Map<string, Label>;
+	try { loaded = [...loadCases(seedDir), ...loadCases(path.join(o.evalDir, "cases", "open")), ...loadCases(path.join(o.evalDir, "cases", "sealed"))]; }
+	catch { throw new Error("a case file in the cases folders cannot be read (the runner would refuse the same set)"); }
 	if (new Set(loaded.map((c) => c.id)).size !== loaded.length) throw new Error("a case id is found twice in the cases folders (the runner would refuse every trial)");
-	const labels = new Map<string, Label>([...loadLabels(path.join(seedDir, "labels", "labels.json")), ...loadLabels(path.join(o.evalDir, LABELS_FILE))]);
+	try { labels = new Map<string, Label>([...loadLabels(path.join(seedDir, "labels", "labels.json")), ...loadLabels(path.join(o.evalDir, LABELS_FILE))]); }
+	catch { throw new Error("a labels file cannot be read (the runner would refuse the same set)"); }
 	const spot = readSpotChecks(path.join(o.evalDir, SPOT_FILE));
 	const manifest = readEpoch(o.evalDir, combo.epoch);
 	let caseSet: Case[] = [];
@@ -312,7 +321,7 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 		}
 		if (got && "why" in got) o.note?.(`trials: ${it.id}: no verdict tonight (${got.why})`);
 		pending.push(...it.members);
-		if (rc === 6) for (const id of it.members) cut.add(id);
+		if (rc !== undefined && UNFINISHED.has(rc)) for (const id of it.members) cut.add(id);
 	}
 	for (const u of plan.untested) lessons[u.id] = { verdict: "untested", hash: u.hash, kind: u.kind, night: o.night, originKnown: own(u.id).originKnown,
 		open: { n: 0, mean: null, lo: null, hi: null }, sealed: { tooFew: true, n: 0 }, floors: [], cases: 0, sealedCases: 0 };
@@ -329,9 +338,11 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	const hf = path.join(trialsDir(o.evalDir), HISTORY_FILE);
 	if (add.length) { fs.appendFileSync(hf, add.join(""), { mode: 0o600 }); fs.chmodSync(hf, 0o600); }
 
-	// The next night's leads: tonight's cut lessons, and last night's leads that did not run at all tonight, in queue order.
+	// The next night's leads (section 3: a trial that did not finish stays first): tonight's unfinished trials, and every earlier
+	// lead that still has no verdict, unless its runner refused the lesson tonight (exit 65: it would be refused again, and would
+	// hold the head of the queue for ever). In queue order.
 	const prev = new Set(readQueueState(o.evalDir));
-	const lead = plan.items.flatMap((it) => it.members.filter((id) => cut.has(id) || (prev.has(id) && !o.ran.has(it.id))));
+	const lead = plan.items.flatMap((it) => it.members.filter((id) => !(id in lessons) && (cut.has(id) || (prev.has(id) && o.ran.get(it.id) !== 65))));
 	writeAtomic600(path.join(trialsDir(o.evalDir), QUEUE_STATE_FILE), JSON.stringify({ version: 1, night: o.night, lead }) + "\n");
 
 	const vs = Object.values(lessons);

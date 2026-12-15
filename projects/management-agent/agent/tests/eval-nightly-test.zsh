@@ -56,6 +56,7 @@ case $1 in
     i=${@[(i)--drafts]}; [[ -s ${@[i+1]} ]] && print -r -- "drafts-copy:present" >> $STUB_ORDER.queue-args
     i=${@[(i)--specs]}; sp=${@[i+1]}
     [[ -n ${STUB_QUEUE_FAIL:-} ]] && exit 4
+    : > $sp/d1.json; : > $sp/m3.json
     print -r -- "d1 $sp/d1.json"
     print -r -- "../evil $sp/../evil.json"
     print -r -- "m2 /etc/passwd"
