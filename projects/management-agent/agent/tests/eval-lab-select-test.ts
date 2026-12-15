@@ -77,7 +77,7 @@ for (const [what, o] of [["prompt version", { promptVersion: "ffffffffffff" }], 
 {
 	const ev = path.join(tmp, "args-eval"); fs.mkdirSync(path.join(ev, "cases", "open"), { recursive: true, mode: 0o700 });
 	const a1 = runArgs(ev, A, path.join(ev, "lab-select"));
-	check("run.sh arguments: open cases, the candidate, 5 runs, its own --out", JSON.stringify(a1) === JSON.stringify(["--cases", path.join(ev, "cases", "open"), "--model", A, "--runs", "5", "--out", path.join(ev, "lab-select")]), JSON.stringify(a1));
+	check("run.sh arguments: open cases, the candidate, 5 runs, its own --out, cut at 00:30, the eval folder", JSON.stringify(a1) === JSON.stringify(["--cases", path.join(ev, "cases", "open"), "--model", A, "--runs", "5", "--out", path.join(ev, "lab-select"), "--until", "00:30", "--eval-dir", ev]), JSON.stringify(a1));
 	fs.writeFileSync(path.join(ev, "labels.json"), "[]");
 	const a2 = runArgs(ev, A, path.join(ev, "lab-select"));
 	check("run.sh arguments: the eval folder's labels.json when present (the same reviewed cases as the baseline)", a2.join(" ").includes(`--labels ${path.join(ev, "labels.json")}`), JSON.stringify(a2));
@@ -110,14 +110,16 @@ function evalDir(name: string, liveMean = 0.6): string {
 	return ev;
 }
 const NOW = new Date(2026, 11, 15, 14, 0, 0).getTime(); // 14:00 local: daytime
-function run(argv: string[], means: Record<string, number>, o: { now?: number } = {}) {
+function run(argv: string[], means: Record<string, number>, o: { now?: number; afterRun?: number; exits?: Record<string, number> } = {}) {
 	const calls: string[][] = [], out: string[] = [];
 	const deps: LabDeps = {
-		now: () => o.now ?? NOW,
+		// `afterRun`: the clock once a block has run (a block takes hours: it can end in the night).
+		now: () => (o.afterRun !== undefined && calls.length > 0 ? o.afterRun : o.now ?? NOW),
 		say: (m) => out.push(m),
 		runner: (args) => {
 			calls.push(args);
 			const model = args[args.indexOf("--model") + 1], dir = args[args.indexOf("--out") + 1];
+			if (o.exits && model in o.exits) return o.exits[model]; // e.g. 6: cut by --until, no summary written
 			if (!(model in means)) return 2; // the stub "fails" a model it has no figure for: no summary written
 			fs.mkdirSync(dir, { recursive: true });
 			fs.writeFileSync(path.join(dir, `${modelFileKey(model)}__${PV}__e${EPOCH}.summary.json`), JSON.stringify(sum(model, means[model])));
@@ -183,6 +185,37 @@ const liveFile = (ev: string) => path.join(ev, "results", `${modelFileKey(LIVE)}
 	const night = new Date(2026, 11, 15, 3, 0, 0).getTime();
 	const r2 = run(["--eval-dir", ev, "--live", LIVE, "--candidate", A], { [A]: 0.8 }, { now: night });
 	check("CLI: inside the nightly's window (03:00): refused, run.sh never called", r2.rc === 75 && r2.calls.length === 0, r2.text);
+}
+{
+	// The clock moves into the night while candidate A's block runs: B is not started, nothing chosen.
+	const ev = evalDir("cli-into-night");
+	const night = new Date(2026, 11, 16, 0, 40, 0).getTime();
+	const r = run(["--eval-dir", ev, "--live", LIVE, "--candidate", A, "--candidate", B], { [A]: 0.8, [B]: 0.7 }, { afterRun: night });
+	check("CLI: the night reached between candidates: the second block not started, exit 75, nothing chosen", r.rc === 75 && r.calls.length === 1 && /stopped before/.test(r.text) && !r.text.includes("chosen:"), `rc ${r.rc} calls ${r.calls.length}: ${r.text}`);
+}
+{
+	const ev = evalDir("cli-cut");
+	const r = run(["--eval-dir", ev, "--live", LIVE, "--candidate", A, "--candidate", B], { [B]: 0.7 }, { exits: { [A]: 6 } });
+	check("CLI: a block cut by --until (exit 6) is said as cut before the nightly, to be finished by a daytime rerun", /cand-a:70b: block cut before the nightly \(00:30\): run again in the daytime/.test(r.text) && r.text.includes(`chosen: ${B}`), r.text);
+}
+{
+	const ev = evalDir("cli-nolive");
+	fs.rmSync(liveFile(ev));
+	const r = run(["--eval-dir", ev, "--live", LIVE, "--candidate", A], { [A]: 0.8 });
+	check("CLI: no complete live block: nothing run (a block costs hours), exit 1", r.rc === 1 && r.calls.length === 0 && /no complete block of the live model/.test(r.text), r.text);
+}
+{
+	// A complete candidate block of the same prompt version but another open case set: not rerun, excluded and named.
+	const ev = evalDir("cli-otherset");
+	fs.mkdirSync(path.join(ev, "lab-select"), { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path.join(ev, "lab-select", `${modelFileKey(A)}__${PV}__e${EPOCH}.summary.json`), JSON.stringify(sum(A, 0.9, { cases: { c1: 1, c9: 1 } })));
+	const r = run(["--eval-dir", ev, "--live", LIVE, "--candidate", A], { [A]: 0.8 });
+	check("CLI: a complete block with another open case set is not rerun; excluded, nothing chosen", r.rc === 1 && r.calls.length === 0 && /another set of open reviewed cases/.test(r.text), r.text);
+	// A complete block of an OLDER prompt version is run again (a new block under the current one).
+	fs.rmSync(path.join(ev, "lab-select", `${modelFileKey(A)}__${PV}__e${EPOCH}.summary.json`));
+	fs.writeFileSync(path.join(ev, "lab-select", `${modelFileKey(A)}__ffffffffffff__e${EPOCH}.summary.json`), JSON.stringify(sum(A, 0.9, { promptVersion: "ffffffffffff" })));
+	const r2 = run(["--eval-dir", ev, "--live", LIVE, "--candidate", A], { [A]: 0.8 });
+	check("CLI: a complete block of another prompt version is run again", r2.rc === 0 && r2.calls.length === 1 && r2.text.includes(`chosen: ${A}`), r2.text);
 }
 {
 	const ev = evalDir("cli-mode");

@@ -8,10 +8,20 @@
 // What it does:
 //   1. Runs ONE R0 block (5 runs per case) of the OPEN cases for each candidate through run.sh:
 //        run.sh --cases <eval>/cases/open [--labels <eval>/labels.json] --model <candidate> --runs 5 --out <eval>/lab-select
+//               --until 00:30 --eval-dir <eval>
 //      (run.sh adds the seed cases and labels as it does for the baseline). Never --sealed: the lab model is an improver, and
 //      the improver never sees sealed cases or their results. Its own --out, so no baseline file in <eval>/results is touched.
 //      A candidate whose complete block, comparable with the live one, is already in <eval>/lab-select is not run again (a
-//      second run would start a second block); --select-only runs nothing and selects from what is there.
+//      second run would start a second block); --select-only runs nothing and selects from what is there. A block never runs
+//      into the night: --until 00:30 cuts it before the nightly (run.ts exit 6, no summary; a run the next day finishes the
+//      same block), and the lock and the night are checked again before EACH candidate. No complete live block = nothing runs.
+//      A complete candidate block whose open case set differs from the live block's is not rerun (that would only add a block
+//      of the same cases): the live block is probably older; run again after the next nightly block.
+//      Before the run: the candidates must already be in the agent's model store (the owner names them; nothing fetches one),
+//      and the agent LLM proxy passes chat calls for any model name with the agent token, so no pin is needed to run them.
+//      A candidate is a third model: loading it evicts the live model or the judge (eval/README), so the owner runs this
+//      when that eviction is acceptable. --eval-dir is passed on to run.ts (epoch, spot-checks); run.sh itself always checks
+//      the home eval folder's mode, so a non-default --eval-dir is for tests.
 //   2. Compares each candidate's open pass mean with the live model's newest complete block of the same epoch (the nightly
 //      baseline in <eval>/results) and picks per d4: the candidate with the higher open mean (a tie: the first listed), unless
 //      every usable candidate scored BELOW the live model, in which case the live model itself is the lab model, and it says so.
@@ -42,6 +52,8 @@ import { ensureDir700, write600, type Summary } from "./results.ts";
 export const LAB_RUNS = 5;
 /** Where the owner pins the chosen model (read by ollama-guarded.sh and nightly.zsh). */
 export const LAB_PIN_HINT = "~/.local/share/vmh000-xcpng/agent-llm-lab.json";
+/** A block is cut here (run.ts --until: the next 00:30 after its start), before the nightly's window opens. */
+export const LAB_UNTIL = "00:30";
 /** At most this many candidates (the spec names two; each costs one block). */
 export const MAX_CANDIDATES = 2;
 /** A model name as Ollama's store and llm/model-digest.py accept it (no "..", no spaces or shell characters). */
@@ -76,6 +88,18 @@ export function unusableWhy(s: Summary | null, model: string, live: Summary): st
 	if (settingsKey(s.settings) === "" || settingsKey(s.settings) !== settingsKey(live.settings)) return "other model settings than the live block";
 	if (s.runs !== live.runs) return `blocks of ${s.runs} runs, live ${live.runs}`;
 	if (!sameKeys(s.cases, live.cases)) return "another set of open reviewed cases than the live block";
+	return null;
+}
+
+/** Why a candidate's block must (still) be run, or null when the one there will do. A complete block of the live block's epoch,
+ *  prompt version, scorer, settings and block size is not rerun even when its open case set differs (a rerun would only add a
+ *  second block of the same cases; the comparison then names the difference). Anything else is run (block 1 of a new prompt
+ *  version, or the rest of a cut block). */
+export function needsRun(s: Summary | null, live: Summary): string | null {
+	if (!s || s.version !== 2) return "no block yet";
+	if (s.complete !== true) return "block not complete";
+	if (s.epoch !== live.epoch || s.promptVersion !== live.promptVersion || s.scorer !== live.scorer || s.runs !== live.runs
+		|| settingsKey(s.settings) === "" || settingsKey(s.settings) !== settingsKey(live.settings)) return "the block there is of another prompt version, scorer or settings";
 	return null;
 }
 
@@ -114,7 +138,7 @@ export function runArgs(evalDir: string, model: string, out: string): string[] {
 	const a = ["--cases", path.join(evalDir, "cases", "open")];
 	const labels = path.join(evalDir, "labels.json");
 	if (fs.existsSync(labels)) a.push("--labels", labels);
-	a.push("--model", model, "--runs", String(LAB_RUNS), "--out", out);
+	a.push("--model", model, "--runs", String(LAB_RUNS), "--out", out, "--until", LAB_UNTIL, "--eval-dir", evalDir);
 	return a;
 }
 
@@ -172,21 +196,29 @@ export function main(argv: string[], deps: LabDeps = defaultDeps): number {
 	let mode = -1;
 	try { mode = fs.statSync(evalDir).mode & 0o777; } catch { /* missing */ }
 	if (mode !== 0o700) { say(`lab-select: the eval folder is ${mode < 0 ? "missing" : `mode ${mode.toString(8)}, not 700`}: refusing`); return 1; }
-	if (fs.existsSync(path.join(evalDir, ".nightly.lock"))) { say("lab-select: the nightly eval job holds its lock: try again in the daytime"); return 75; }
-	if (inNight(deps.now())) { say("lab-select: 00:30-07:45 belongs to the nightly eval job: run it in the daytime"); return 75; }
+	// The night belongs to the nightly: checked now and again before each candidate's block (a block can take hours).
+	const nightRefusal = (): string | null => fs.existsSync(path.join(evalDir, ".nightly.lock")) ? "the nightly eval job holds its lock: try again in the daytime"
+		: inNight(deps.now()) ? "00:30-07:45 belongs to the nightly eval job: run it in the daytime" : null;
+	const r0 = nightRefusal();
+	if (r0) { say(`lab-select: ${r0}`); return 75; }
 
 	const epoch = activeEpoch(evalDir, new Date(deps.now()));
 	const out = path.join(evalDir, "lab-select");
 	ensureDir700(out);
 	const liveSum = newestSummaryFor(path.join(evalDir, "results"), live, epoch);
 	say(`lab-select: epoch ${epoch}; live ${live}: ${liveSum?.complete === true ? `open mean ${liveSum.open.mean.toFixed(3)} (n=${liveSum.open.n})` : "no complete block"}`);
+	// Without a complete live block nothing can be compared: run nothing (a block costs hours).
+	if (!selectOnly && liveSum?.complete !== true) { say("lab-select: no complete block of the live model in this epoch: run after a complete nightly block (nothing run)"); return 1; }
 	for (const c of cands) {
 		const have = newestSummaryFor(out, c, epoch);
-		if (liveSum && unusableWhy(have, c, liveSum) === null) { say(`lab-select: ${c}: a complete comparable block is already there; not run again`); continue; }
-		if (selectOnly) { say(`lab-select: ${c}: no usable block (--select-only: not run)`); continue; }
-		say(`lab-select: ${c}: running one block of ${LAB_RUNS} runs over the open cases (run.sh; it waits while the agent is busy)`);
+		const why = liveSum ? needsRun(have, liveSum) : "no live block";
+		if (why === null) { say(`lab-select: ${c}: a complete block of this epoch, prompt version and scorer is already there; not run again`); continue; }
+		if (selectOnly) { say(`lab-select: ${c}: ${why} (--select-only: not run)`); continue; }
+		const r = nightRefusal();
+		if (r) { say(`lab-select: stopped before ${c}: ${r}; nothing chosen`); return 75; }
+		say(`lab-select: ${c}: running one block of ${LAB_RUNS} runs over the open cases (run.sh; it waits while the agent is busy; cut at ${LAB_UNTIL})`);
 		const rc = deps.runner(runArgs(evalDir, c, out));
-		say(`lab-select: ${c}: run.sh exit ${rc}`);
+		say(rc === 6 ? `lab-select: ${c}: block cut before the nightly (${LAB_UNTIL}): run again in the daytime to finish it` : `lab-select: ${c}: run.sh exit ${rc}`);
 	}
 	const sel = selectLab(liveSum, cands.map((c) => ({ model: c, summary: newestSummaryFor(out, c, epoch) })));
 	for (const r of sel.rows) say(`lab-select: ${r.role} ${r.model}: ${r.mean === null ? "no mean" : `open mean ${r.mean.toFixed(3)} (n=${r.n})`}${r.usable ? "" : ` (not used: ${r.why})`}`);
