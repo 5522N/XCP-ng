@@ -22,9 +22,11 @@
 //     from duty and text: with scope "host" when the scope is host or only inferred, and, for a VM scope (recorded or
 //     inferred), also with scope = the VM name, subject absent and subject = that name (duties.ts diff(..., "vm")).
 //     KNOWN LIMIT: an event whose subject is something else (the guard's rule, the inventory's problem key, the autopilot's
-//     runbook) cannot be rebuilt from its text, so an old case (no recorded fp) misses such an entry, never the reverse;
+//     runbook) cannot be rebuilt from its text, so an old case (no recorded fp) misses such an entry;
 //   - the subject for pattern matches: the recorded scope (the live triage context sends `subject: scope`, else "host"), or,
 //     for an inferred VM scope, BOTH "host" and the VM's name.
+// The reverse can happen too: an inferred VM scope may also match VM-subject or VM-fingerprint entries the live context
+// (which sent only "host") did not, so an old case can be served an extra candidate.
 // Without a scope function (callers that have no world) every alert is "host", as before R1. Owner cases and triage prompts
 // that do not parse carry no time and are replayed without memory (both variants read "none matching").
 import fs from "node:fs";
