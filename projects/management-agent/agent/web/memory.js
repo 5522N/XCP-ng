@@ -33,7 +33,8 @@ export function openMemory(id) {
 }
 hooks.openMemory = openMemory;
 
-const authorWords = (a) => (a === "owner" ? "owner · Touch ID" : a === "claude-code" ? "Claude Code" : "unknown");
+// RSI R1 Task 2: "broker-rule" writes only suspend lines (history rows; never a current entry).
+const authorWords = (a) => (a === "owner" ? "owner · Touch ID" : a === "claude-code" ? "Claude Code" : a === "broker-rule" ? "broker's trial rule" : "unknown");
 /** One label/value row of an entry (the value as text). */
 const row = (k, v) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v }));
 function matchWords(m) {
@@ -76,13 +77,17 @@ function insightRows(e) {
 function historyList(x) {
 	if (!x || typeof x !== "object" || x.error === true || !Array.isArray(x.history)) return h("div", { class: "hint err mem-hist-err", text: "The history could not be read now." });
 	if (!x.history.length) return h("div", { class: "hint", text: "No history for this id." });
-	const kindWords = (r) => (r.kind === "supersede" ? `supersedes ${r.target ?? "?"}` : r.kind === "retract" ? `retracts ${r.target ?? "?"}` : "entry");
-	return h("ol", { class: "mem-hist-list" }, x.history.map((r) => h("li", { class: `mem-hist-row mem-hist-${r.kind === "retract" ? "retract" : r.kind === "supersede" ? "supersede" : "entry"}`, "data-id": String(r.id ?? "") },
+	const kindWords = (r) => (r.kind === "supersede" ? `supersedes ${r.target ?? "?"}` : r.kind === "retract" ? `retracts ${r.target ?? "?"}`
+		: r.kind === "suspend" ? `suspends ${r.target ?? "?"}` : r.kind === "reinstate" ? `reinstates ${r.target ?? "?"}` : "entry");
+	// Retract, suspend and reinstate lines repeat the content of the head they name: their cause and fix are not shown again.
+	const repeats = (r) => r.kind === "retract" || r.kind === "suspend" || r.kind === "reinstate";
+	const rowKind = (r) => (["retract", "supersede", "suspend", "reinstate"].includes(r.kind) ? r.kind : "entry");
+	return h("ol", { class: "mem-hist-list" }, x.history.map((r) => h("li", { class: `mem-hist-row mem-hist-${rowKind(r)}`, "data-id": String(r.id ?? "") },
 		h("div", { class: "mono mem-hist-head", text: `${r.id} · ${kindWords(r)} · ${authorWords(r.author)} · ${r.date ? fmtDate(`${r.date}T00:00`).slice(0, 10) : "date unknown"}` }),
 		h("div", { class: "mem-hist-title", text: r.title || "untitled" }),
 		r.reason ? h("div", { class: "hint mem-hist-reason", text: `reason: ${r.reason}` }) : null,
-		r.kind !== "retract" && r.cause ? h("div", { class: "hint mem-hist-cause", text: `cause: ${r.cause}` }) : null,
-		r.kind !== "retract" && r.fix ? h("div", { class: "hint mem-hist-fix", text: `fix: ${r.fix}` }) : null)));
+		!repeats(r) && r.cause ? h("div", { class: "hint mem-hist-cause", text: `cause: ${r.cause}` }) : null,
+		!repeats(r) && r.fix ? h("div", { class: "hint mem-hist-fix", text: `fix: ${r.fix}` }) : null)));
 }
 /** Read one entry's chain from the agent (an id of the m<n> shape only); null when it could not be read. */
 async function loadHistory(id) {

@@ -98,6 +98,8 @@ export const dismissPushText = (n: number) => `${n} memory draft${n === 1 ? "" :
 export const MEMORY_BATCH_MAX = DRAFTS_OPEN_MAX;
 /** Fix round 1 (review I1): the refusal when the entry a supersede or retract draft replaces is no longer current. */
 export const targetGone = (draft: string, target: unknown) => `the entry draft ${draft} replaces (${String(target)}) is no longer current: nothing was confirmed; dismiss the draft`;
+/** RSI R1 Task 2: the refusal when the entry a reinstate draft names is no longer suspended (reinstated, superseded or retracted). */
+export const targetNotSuspended = (draft: string, target: unknown) => `the entry draft ${draft} reinstates (${String(target)}) is no longer suspended: nothing was confirmed; dismiss the draft`;
 /** A draft id in a route or a request (memory.ts writes d1, d2, …). */
 const DRAFT_ID_RE = /^d[1-9]\d{0,8}$/;
 
@@ -400,7 +402,7 @@ export function createCeremony(d: CeremonyDeps) {
 			// Fix round 1 (review I1): what a supersede or retract replaces must still be current (the page showed it). RSI R1 Task 2:
 			// or suspended (a reinstate: suspended only). Each draft is judged against the memory as it stands before the batch; the
 			// write prepares the batch in order, so drafts that name the same head may still be refused there (nothing written).
-			if (x.kind !== "entry" && !headFor(x, current, suspended)) throw new CeremonyError(409, targetGone(id, x.target));
+			if (x.kind !== "entry" && !headFor(x, current, suspended)) throw new CeremonyError(409, x.kind === "reinstate" ? targetNotSuspended(id, x.target) : targetGone(id, x.target));
 			return x;
 		});
 		const contents: MemoryContent[] = drafts.map((x) => {

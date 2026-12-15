@@ -646,7 +646,7 @@ export async function ceremonySelftest(check: Check) {
 				const dRei2 = ss.addDraft(null, src, { kind: "reinstate" as any, target: "m4" });
 				ss.append("reinstate" as any, null, { author: "owner", draft: "d99", target: "m4", assertion: { credential: "x", purpose: "x", nonce: "x", authenticatorData: "x", clientDataJSON: "x", signature: "x" } }); // m6
 				const stale = await SP("/ceremony/memory/options", { drafts: [{ id: dRei2.id }] });
-				check("memory R1: a reinstate draft whose head is no longer suspended is refused at options (409), nothing written", stale.status === 409 && ss.verifyFile().count === 6, `${stale.status} ${stale.text.slice(0, 120)}`);
+				check("memory R1: a reinstate draft whose head is no longer suspended is refused at options (409, 'no longer suspended'), nothing written", stale.status === 409 && /no longer suspended/.test(stale.text) && ss.verifyFile().count === 6, `${stale.status} ${stale.text.slice(0, 120)}`);
 			} finally { await new Promise<void>((r) => srv.close(() => r())); }
 		}
 

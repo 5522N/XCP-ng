@@ -314,11 +314,22 @@ Curated knowledge triage may cite (design `docs/superpowers/specs/2026-12-13-inc
 memory code quiets a push, closes or acknowledges an alert, changes the ledger, proposes or approves a plan, or changes a threshold.
 
 - The broker keeps it in `STATE_DIR/memory/` (`broker/memory.ts`): `entries.jsonl` (append-only, hash-chained; kinds `entry`,
-  `supersede`, `retract`; ids `m<n>`) and `drafts.jsonl` (`d<n>`, at most 20 open, one per fingerprint, 14 days). A broken or
+  `supersede`, `retract`, and since RSI R1 `suspend` and `reinstate`; ids `m<n>`) and `drafts.jsonl` (`d<n>`, at most 20 open, one per fingerprint, 14 days). A broken or
   hand-edited entries file fails closed: reads answer 500 with the reason, writes are refused; a broken or torn file is never cut
   automatically (only a tail of entries no audit record covers is, under the rules below). A broken `drafts.jsonl` does not hide
   the confirmed entries: they are served with `drafts_open: null`, and one LOG.md line and one push ("Memory drafts unreadable")
   report it once per state.
+- **Suspend and reinstate (RSI R1 Task 2, design `docs/superpowers/specs/2026-12-15-rsi-r1-lesson-trials-design.md` section 6):**
+  two more line kinds. `suspend` is written ONLY by the broker's own trial rule (author `broker-rule`, no draft, no assertion,
+  a fixed reason; `memoryWrite(items, { author: "broker-rule", rule: "trial-floor" | "trial-harm" })`, one item, called by the
+  broker alone: no route, token or agent can write one). It names a CURRENT head, repeats its content and makes it not current
+  (never in triage context, `?match`, search or the eval's as-of view; still in `?history`). `reinstate` is the owner's only
+  (a draft of kind `reinstate`, confirmed with Touch ID on `/approve/memory`) and makes a suspended head current again under its
+  own id. The head of a chain stays its last content line; supersede and retract may name a current OR suspended head.
+  Each suspension is one audit `memory` record with approval `{ via: "broker-rule", rule }` (proof: the broker's signature; the
+  verifier accepts it only over one `suspend` line by broker-rule, counted as `memory_broker`). Drafts may also come from
+  `source.by` `trial`, `historian` or `lab` (the broker's own filers); a reinstate draft and another draft of the SAME target
+  do not clash on the fingerprint; one open reinstate draft per target.
 - Routes, three trust classes:
   - `GET /v1/memory` (the agent's token): `{ current, drafts_open }`, each entry in MemoryEntry's field names without
     `assertion`, `prev` and `hash`; `?search=&duty=&fingerprint=`, `?match=<JSON alerts>` (the triage context) and
