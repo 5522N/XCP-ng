@@ -106,9 +106,24 @@ check("lessonsFrom: every hash is lessonHash over kind, target and content (64 h
 }
 
 // ---- ruling T3a: origin known or not ------------------------------------------------------------------------------------
+// Updated for the controller's ruling T4a: the retract draft d4 targets the draftless m1, so it inherits m1's unknown origin
+// (it was true under Task 3, when a draft's origin was its own only); likewise the supersede d3 of the draftless m2.
 check("T3a: a draftless entry with no plans has originKnown false; drafts and entries confirmed from a draft have it true",
-	L("m1").originKnown === false && L("m2").originKnown === false && L(d2.id).originKnown === true && L("m3").originKnown === true && L(d4.id).originKnown === true,
+	L("m1").originKnown === false && L("m2").originKnown === false && L(d2.id).originKnown === true && L("m3").originKnown === true && L(d4.id).originKnown === false && L(d3.id).originKnown === false,
 	JSON.stringify(lessons.map((x) => [x.id, x.originKnown])));
+{
+	// Ruling T4a: a draft with a target inherits its target's origin (merged with its own) and its unknown-ness.
+	const dRet = st.addDraft(null, { conversation: "incident-patch-11", submission: 1100, by: "triage" }, { kind: "retract", target: "m3", reason: "obsolete", evidence: { alerts: ["guest-r rebooted twice"], plans: [] } });
+	const r = lessonsFrom(st.drafts(), entries).find((x) => x.id === dRet.id)!;
+	check("T4a: a retract draft of m3 (confirmed from d1) carries its own origin AND m3's (conversations, submissions, alert lines), origin known",
+		JSON.stringify(r.origin) === JSON.stringify({ conversations: ["incident-patch-11", "incident-patch-7"], submissions: ["1100", "7007"], alerts: ["guest-r rebooted twice", "guest-q rebooted after the kernel update"], plans: [] }) && r.originKnown === true,
+		JSON.stringify([r.origin, r.originKnown]));
+	check("T4a: so the incident m3 came from is excluded from the retract draft's trial (it was not before)",
+		isOriginCase(r, tcase("o-m3", "2026-12-05T10:00:00Z", "guest-q rebooted after the kernel update", { source: "x", meta: { conversation: "other" } } as any)));
+	check("T4a: the supersede draft d3 of the draftless m2 keeps its own origin but has originKnown false (its target's is unknown)",
+		L(d3.id).origin.conversations.join() === "incident-health-1" && L(d3.id).originKnown === false, JSON.stringify([L(d3.id).origin, L(d3.id).originKnown]));
+	st.setDraft(dRet.id, "dismissed");
+}
 check("T3a: verdictOf passes originKnown through (default true)",
 	verdictOf(new Map(), new Map(), 1).originKnown === true && verdictOf(new Map(), new Map(), 1, 5, false).originKnown === false);
 
@@ -402,6 +417,22 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	const cut = await runArgs([...base, "--until", "07:20", "--trial", spec(L(d2.id), ["o-1", "o-2"])], { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
 	check("--until cut: exit 6, no model run, no marker for the lesson (the earlier one removed), its night file emptied",
 		cut.code === 6 && model.reqs.length === n0 && !fs.existsSync(marker) && readLines(path.join(dir, `${d2.id}.jsonl`)).length === 0 && fs.existsSync(path.join(dir, `${d4.id}.complete.json`)), JSON.stringify({ code: cut.code, err: cut.err.slice(-300) }));
+	// Controller's ruling T4b: in --trial mode a world warning names a sealed case only as "a sealed case" (neither its case id
+	// nor its snapshot's name); an open case's warning is world-replay.ts's own line, unchanged. Both snapshots are corrupt.
+	{
+		const wdir = path.join(tmp, "world-t4b"); fs.mkdirSync(wdir, { recursive: true });
+		fs.writeFileSync(path.join(wdir, "w-sealed-77.json.gz"), "not gzip");
+		fs.writeFileSync(path.join(wdir, "w-open-55.json.gz"), "not gzip");
+		saveCase(path.join(edir, "cases", "sealed"), tcase("s-zz2", "2026-12-12T13:00:00Z", "guest-d rebooted", { world: "w-sealed-77" }));
+		saveCase(casesDir, tcase("o-zz4", "2026-12-12T14:00:00Z", "guest-e rebooted", { world: "w-open-55" }));
+		const lab = JSON.parse(fs.readFileSync(labels, "utf8"));
+		fs.writeFileSync(labels, JSON.stringify([...lab, ...["s-zz2", "o-zz4"].map((id) => ({ id, verdict: "expected", forbidden: [], budget: 6, reviewed: true }))]));
+		const w = await runArgs([...base, "--world", wdir, "--until", "07:20", "--trial", spec(L(d2.id), ["s-zz2", "o-zz4"])], { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
+		check("T4b: a sealed case's broken world snapshot is named only as 'a sealed case' in --trial mode",
+			w.code === 6 && /world snapshot of a sealed case does not load/.test(w.err) && !w.err.includes("s-zz2") && !w.err.includes("w-sealed-77"), w.err.slice(-600));
+		check("T4b: an open case's warning is world-replay.ts's own line", /world snapshot w-open-55\.json\.gz is unreadable/.test(w.err), w.err.slice(-600));
+		fs.rmSync(path.join(edir, "cases", "sealed", "s-zz2.json")); fs.rmSync(path.join(casesDir, "o-zz4.json"));
+	}
 	// A model run that fails (the proxy refuses the token): exit 2, the trial stops at once, no marker, no scored line.
 	mode.refuse = true;
 	const failed = await runArgs([...base, "--trial", spec(L(d2.id), ["o-1", "o-2"])]);

@@ -169,8 +169,8 @@ check("queue: spec files and the plan are mode 600, their folders 700",
 check("queue: the broker's drafts copy is read through the broker's own store, and the copy given is never changed",
 	fs.readFileSync(path.join(copies, "drafts.jsonl"), "utf8") === draftsBefore && fs.readdirSync(copies).every((f) => !f.startsWith(".trials-mem")));
 check("queue: the suspended count comes from the entries copy", plan.suspended === 1);
-check("queue: each lesson's own originKnown is in the plan (the draftless m1 and m3 false; the drafts, m3's reinstate draft included, true)",
-	plan.lessons.m1.originKnown === false && plan.lessons[d1.id].originKnown === true && plan.lessons.m3.originKnown === false && plan.lessons[dR.id].originKnown === true);
+check("queue: each lesson's own originKnown is in the plan (the draftless m1 and m3 false; the draft d1 true; m3's reinstate draft false: ruling T4a, it inherits m3's unknown origin)",
+	plan.lessons.m1.originKnown === false && plan.lessons[d1.id].originKnown === true && plan.lessons.m3.originKnown === false && plan.lessons[dR.id].originKnown === false);
 
 // ---- recordNight -----------------------------------------------------------------------------------------------------------
 const runsDir = path.join(evalDir, "trials", "runs", NIGHT);
@@ -210,6 +210,20 @@ check("record: history.jsonl gains one line per verdict (the cut lesson none), i
 	&& hist.every((x) => x.night === NIGHT && x.model === "mod-a" && x.promptVersion === "pv0000000001" && x.scorer === SCORER_VERSION && x.epoch === EPOCH && typeof x.hash === "string" && typeof x.cases === "number" && typeof x.verdict === "string"), JSON.stringify(hist));
 check("record: the queue state puts the cut lesson first for the next night", JSON.stringify(TN.readQueueState(evalDir)) === JSON.stringify(["m1"]));
 TN.recordNight({ evalDir, night: NIGHT, ran: new Map([[d1.id, 0], [dR.id, 0], ["m1", 6]]), now: NOW });
+{
+	// Ruling T4a: a merged pair reports originKnown false for every member when any member's is false (hand-edited plan: one
+	// member known, the other not).
+	const pf = TN.planFile(evalDir, NIGHT), keep = fs.readFileSync(pf, "utf8");
+	const pl = JSON.parse(keep); pl.lessons[dR.id].originKnown = true; pl.lessons.m3.originKnown = false;
+	fs.writeFileSync(pf, JSON.stringify(pl));
+	const rp = TN.recordNight({ evalDir, night: NIGHT, ran: new Map([[d1.id, 0], [dR.id, 0], ["m1", 6]]), now: NOW });
+	check("T4a: a merged pair with one member's origin unknown reports originKnown false under both ids",
+		rp.latest.lessons[dR.id]?.originKnown === false && rp.latest.lessons.m3?.originKnown === false && rp.latest.lessons[d1.id]?.originKnown === true);
+	pl.lessons.m3.originKnown = true; fs.writeFileSync(pf, JSON.stringify(pl));
+	const rk = TN.recordNight({ evalDir, night: NIGHT, ran: new Map([[d1.id, 0], [dR.id, 0], ["m1", 6]]), now: NOW });
+	check("T4a: a merged pair whose members are all known reports originKnown true", rk.latest.lessons[dR.id]?.originKnown === true && rk.latest.lessons.m3?.originKnown === true);
+	fs.writeFileSync(pf, keep);
+}
 check("record: recording the same night again adds no history line twice", fs.readFileSync(path.join(evalDir, "trials", "history.jsonl"), "utf8").trim().split("\n").length === 4);
 
 // Marker checks: a marker that does not fit tonight's plan is never read as a verdict.

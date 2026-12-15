@@ -134,7 +134,7 @@ import { EXPLAIN_MAX_TURNS } from "../src/explain-wire.ts";
 import type { WorldSnapshot } from "../src/world.ts";
 import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 // RSI R1 Task 3: the lesson-trial engine and its seed.
-import { isOriginCase, lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
+import { caseWorldFor, isOriginCase, lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
 import { seedOf } from "./seed.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
@@ -458,7 +458,7 @@ async function main(): Promise<number> {
 		// Fix round 1: the origin rule is checked again too, so a hand-written file or a queue bug can never trial a lesson on the
 		// incident it came from (trials.ts isOriginCase with the case's world record).
 		const byIdT = new Map(all.map((c) => [c.id, c]));
-		const orig = trial.spec.cases.find((id) => isOriginCase(trial!.spec.lesson, byIdT.get(id)!, loadCaseWorld(byIdT.get(id)!, a.world).world));
+		const orig = trial.spec.cases.find((id) => isOriginCase(trial!.spec.lesson, byIdT.get(id)!, caseWorldFor(byIdT.get(id)!, a.world, sealedIds.has(id)).world));
 		if (orig !== undefined) { say(`eval: trial: ${nameOf(orig)} is one the lesson came from (origin); it can never be a trial case`); return 65; }
 	}
 	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
@@ -467,7 +467,9 @@ async function main(): Promise<number> {
 	const pv = promptVersion();
 	const labelOf = (c: Case): Label => labels.get(c.id) ?? defaultLabel(c);
 	// A case's class is part of what a line was scored under (Ruling 5): one that gained a snapshot is run again.
-	const classes = new Map(all.map((c) => [c.id, loadCaseWorld(c, a.world).cls as string]));
+	// Controller's ruling T4b: in a trial, a world warning names a sealed case only as "a sealed case" (trials.ts caseWorldFor);
+	// the baseline and memory runs keep loadCaseWorld's own lines.
+	const classes = new Map(all.map((c) => [c.id, (trial ? caseWorldFor(c, a.world, sealedIds.has(c.id)) : loadCaseWorld(c, a.world)).cls as string]));
 	const today: Today = {
 		model: a.model, pv, epoch, settings: settingsKey(settings), scorer: SCORER_VERSION, memoryHash, classes,
 		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
@@ -724,7 +726,7 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	const cases = spec.cases.map((id) => byId.get(id)!);
 	// The prompts first (a lesson that does not render is refused before any file is touched).
 	const variants = new Map<string, ReturnType<typeof trialPrompts>>();
-	try { for (const c of cases) variants.set(c.id, trialPrompts(l, c, entries, loadCaseWorld(c, a.world).world)); }
+	try { for (const c of cases) variants.set(c.id, trialPrompts(l, c, entries, caseWorldFor(c, a.world, x.sealedIds.has(c.id)).world)); }
 	catch (e: any) { say(`eval: trial: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
 	const run = cases.filter((c) => variants.get(c.id)!.changed);
 	const unchanged = cases.length - run.length;
@@ -756,7 +758,7 @@ async function runTrial(x: TrialCtx): Promise<number> {
 				try { await waitIdle(x.agentUrl, x.apiToken, x.stepMs, x.busyMaxMs); }
 				catch (e: any) { say(`eval: ${e.message}; trial not complete`); return e instanceof BusyTooLong ? 5 : 3; }
 				const t0 = Date.now();
-				const { world, cls } = loadCaseWorld(c, a.world);
+				const { world, cls } = caseWorldFor(c, a.world, isSealed);
 				const at = caseAt(c, world);
 				// memory_search reads the copy without the lesson's chain in BOTH variants (trials.ts TrialPrompts.search).
 				const asof = at ? asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: v.search, at, vmNames: worldVmNames(world) }) : null;

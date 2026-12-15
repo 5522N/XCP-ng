@@ -181,9 +181,8 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 	const notes: string[] = [];
 	const entries = loadMemoryCopy(o.entriesCopy);
 	const drafts = readDraftsCopy(o.draftsCopy, o.entriesCopy, o.now);
-	const { lessonsFrom, trialCases, trialPrompts, TRIAL_CASE_MAX } = await import("./trials.ts");
+	const { lessonsFrom, trialCases, trialPrompts, caseWorldFor, TRIAL_CASE_MAX } = await import("./trials.ts");
 	const { SCORER_VERSION } = await import("./run.ts");
-	const { loadCaseWorld } = await import("./world-replay.ts");
 	const pv = o.pv ?? (await import("./replay.ts")).promptVersion();
 	const combo: Combo = { model: o.model, promptVersion: pv, scorer: SCORER_VERSION, epoch: activeEpoch(o.evalDir, o.now) };
 	const lessons = lessonsFrom(drafts, entries);
@@ -209,8 +208,9 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 		for (const [id, s] of listed) if (s) sealed.add(id);
 	}
 	const worldDir = o.worldDir ?? path.join(o.evalDir, "world");
-	const worlds = new Map<string, ReturnType<typeof loadCaseWorld>["world"]>();
-	const worldOf = (c: Case) => { if (!worlds.has(c.id)) worlds.set(c.id, loadCaseWorld(c, worldDir).world); return worlds.get(c.id)!; };
+	// Ruling T4b: a sealed case's world warning names it only as "a sealed case".
+	const worlds = new Map<string, ReturnType<typeof caseWorldFor>["world"]>();
+	const worldOf = (c: Case) => { if (!worlds.has(c.id)) worlds.set(c.id, caseWorldFor(c, worldDir, sealed.has(c.id)).world); return worlds.get(c.id)!; };
 	const caseById = new Map(caseSet.map((c) => [c.id, c]));
 
 	const ordered = orderLessons(lessons, readHistory(o.evalDir), combo, readQueueState(o.evalDir));
@@ -315,8 +315,10 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 		const rc = o.ran.get(it.id);
 		const got = rc === 0 ? markerVerdict(o.evalDir, o.night, it, combo) : null;
 		if (got && "v" in got) {
-			// Ruling T3c: one measurement, recorded under each id with that id's own hash, kind and originKnown.
-			for (const id of it.members) lessons[id] = { ...got.v, hash: own(id).hash, kind: own(id).kind, night: o.night, originKnown: own(id).originKnown };
+			// Ruling T3c: one measurement, recorded under each id with that id's own hash and kind. Ruling T4a: its originKnown is
+			// false for every member when any member's is (they share the cases, so an unexcluded origin affects them all).
+			const pairKnown = it.members.every((id) => own(id).originKnown);
+			for (const id of it.members) lessons[id] = { ...got.v, hash: own(id).hash, kind: own(id).kind, night: o.night, originKnown: pairKnown };
 			continue;
 		}
 		if (got && "why" in got) o.note?.(`trials: ${it.id}: no verdict tonight (${got.why})`);

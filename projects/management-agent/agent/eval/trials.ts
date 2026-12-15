@@ -23,7 +23,7 @@
 import { batchHash, currentOf, foldHeads, suspendedOf, ZERO_HASH, type MemoryContent, type MemoryDraft, type MemoryEntry, type MemoryKind, type MemoryMatch } from "../../broker/memory.ts";
 import { caseTime, currentAsOf, matchEntries, scopeByName, withWorldAlerts, type AsOfAlert } from "./memory-asof.ts";
 import { caseAt, parseTriagePrompt, promptFor } from "./replay.ts";
-import { worldAlertsOf, worldVmNames } from "./world-replay.ts";
+import { loadCaseWorld, worldAlertsOf, worldVmNames } from "./world-replay.ts";
 import { pairedDiff } from "./stats.ts";
 import { flat, EVIDENCE_LINE_MAX, MEMORY_CONTEXT_MAX, MEMORY_NONE, memoryFacts, memorySectionLines } from "../src/memory-view.ts";
 import type { Case, Label } from "./cases.ts";
@@ -90,6 +90,11 @@ function originOf(drafts: readonly MemoryDraft[], plans: readonly string[]): Les
 	};
 }
 
+/** Two origins as one (each list deduplicated, the first's items first). */
+function mergeOrigin(a: Lesson["origin"], b: Lesson["origin"]): Lesson["origin"] {
+	return { conversations: uniq([...a.conversations, ...b.conversations]), submissions: uniq([...a.submissions, ...b.submissions]), alerts: uniq([...a.alerts, ...b.alerts]), plans: uniq([...a.plans, ...b.plans]) };
+}
+
 /**
  * The lessons to trial: every OPEN draft (oldest first, by draft number), then every current confirmed entry and every
  * suspended one (by id; a suspended entry is trialled as kind "reinstate", section 6 / Resolved item 8). `drafts` should be
@@ -103,6 +108,15 @@ export function lessonsFrom(drafts: readonly MemoryDraft[], entries: readonly Me
 	const heads = new Map([...current, ...suspended].map((e) => [e.id, e]));
 	const isSuspended = new Set(suspended.map((e) => e.id));
 	const out: Lesson[] = [];
+	const byDraft = new Map(drafts.map((d) => [d.id, d]));
+	// Every head's origin (through the drafts its chain's lines name, plus its own plans), worked out first: a draft with a target
+	// inherits its target's (controller's ruling T4a, below).
+	const headOrigin = new Map<string, Lesson["origin"]>();
+	for (const h of [...current, ...suspended]) {
+		const chain = chainOf(entries, h.id);
+		const from = entries.filter((e) => chain.has(e.id) && typeof e.draft === "string").map((e) => byDraft.get(e.draft!)).filter((d): d is MemoryDraft => !!d);
+		headOrigin.set(h.id, originOf(from, contentOf(h).plans));
+	}
 	const open = drafts.filter((d) => d.status === "open" && /^d[1-9]\d*$/.test(d.id) && LESSON_KINDS.includes(d.kind as LessonKind)).sort((a, b) => idNum(a.id) - idNum(b.id));
 	for (const d of open) {
 		const kind = d.kind as LessonKind;
@@ -111,21 +125,42 @@ export function lessonsFrom(drafts: readonly MemoryDraft[], entries: readonly Me
 			if (kind === "reinstate" && !isSuspended.has(d.target)) continue;
 		}
 		const content = contentOf(d);
-		const origin = originOf([d], content.plans);
+		const own = originOf([d], content.plans);
+		// Controller's ruling T4a: a supersede, retract or reinstate draft is measured on cases its TARGET fits too (the "without"
+		// variant shows the target), so the incident the target came from must be excluded as well: the draft's origin is its own
+		// merged with its target's, and its origin counts as known only when the target's is known.
+		const tOrigin = kind !== "entry" ? headOrigin.get(d.target!) : undefined;
+		const origin = tOrigin ? mergeOrigin(own, tOrigin) : own;
+		const originKnown = originKnownOf(origin) && (tOrigin ? originKnownOf(tOrigin) : true);
 		const targetMatch = kind === "supersede" ? heads.get(d.target!)!.match : undefined;
-		out.push({ id: d.id, kind, ...(kind !== "entry" ? { target: d.target } : {}), match: content.match, content, origin, originKnown: originKnownOf(origin), hash: lessonHash(kind, kind !== "entry" ? d.target : undefined, content), at: d.at, ...(targetMatch ? { targetMatch } : {}) });
+		out.push({ id: d.id, kind, ...(kind !== "entry" ? { target: d.target } : {}), match: content.match, content, origin, originKnown, hash: lessonHash(kind, kind !== "entry" ? d.target : undefined, content), at: d.at, ...(targetMatch ? { targetMatch } : {}) });
 	}
-	const byDraft = new Map(drafts.map((d) => [d.id, d]));
 	for (const h of [...current, ...suspended].sort((a, b) => idNum(a.id) - idNum(b.id))) {
-		const chain = chainOf(entries, h.id);
-		const from = entries.filter((e) => chain.has(e.id) && typeof e.draft === "string").map((e) => byDraft.get(e.draft!)).filter((d): d is MemoryDraft => !!d);
 		const content = contentOf(h);
 		const kind: LessonKind = isSuspended.has(h.id) ? "reinstate" : "entry";
 		const target = kind === "reinstate" ? h.id : undefined;
-		const origin = originOf(from, content.plans);
+		const origin = headOrigin.get(h.id)!;
 		out.push({ id: h.id, kind, ...(target ? { target } : {}), match: content.match, content, origin, originKnown: originKnownOf(origin), hash: lessonHash(kind, target, content), at: h.at });
 	}
 	return out;
+}
+
+/**
+ * loadCaseWorld for the TRIAL path (controller's ruling T4b): for a sealed case, world-replay.ts's warning lines (they name the
+ * snapshot file and the case id) are held back and replaced by ONE line that says only "a sealed case", since the nightly's log
+ * is read outside the eval folder. The loading rules are world-replay.ts's own, unchanged (that file is part of SCORER_VERSION
+ * and is not edited): its stderr writes are captured for the duration of this synchronous call. An open case's warnings pass
+ * through as they are. The baseline path keeps calling loadCaseWorld directly.
+ */
+export function caseWorldFor(c: Case, dir: string, sealed: boolean): ReturnType<typeof loadCaseWorld> {
+	if (!sealed) return loadCaseWorld(c, dir);
+	const held: string[] = [];
+	const write = process.stderr.write;
+	(process.stderr as any).write = (chunk: unknown) => { held.push(String(chunk)); return true; };
+	let r: ReturnType<typeof loadCaseWorld>;
+	try { r = loadCaseWorld(c, dir); } finally { (process.stderr as any).write = write; }
+	if (held.length) process.stderr.write("eval: the world snapshot of a sealed case does not load or does not belong to it; that case replays as tape only\n");
+	return r;
 }
 
 /** A case's alerts as the R0 memory replay reads them (with the world record's fingerprints and scopes), or null when the case
