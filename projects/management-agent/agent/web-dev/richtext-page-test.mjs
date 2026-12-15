@@ -168,6 +168,16 @@ try {
 	check("chart: a chart hook gets the parsed spec and the raw text and its element is used", chart.drawn && JSON.stringify(chart.seen) === JSON.stringify([{ series: ["hw.inlet"] }, `{"series": ["hw.inlet"]}`]), JSON.stringify(chart.seen));
 	check("chart: a hook that throws, or text that is not JSON, falls back to code", chart.thrown === `{"series": ["hw.inlet"]}` && chart.bad === "not json", JSON.stringify(chart));
 
+	// Ruling IA-1: the hook runs only for a CLOSED fence whose info string is exactly `chart`; anything else is plain code.
+	const ia1 = await ev(`(() => { const body = "{\\"series\\": [\\"hw.inlet\\"]}"; let calls = 0;
+		const ctx = { chart() { calls++; const d = document.createElement("div"); d.className = "chart-test"; return d; } };
+		const run = (src) => { calls = 0; const f = __rt.show(src, ctx); return { calls, drawn: f.querySelector(".chart-test") !== null, code: f.querySelector(".rt-code pre code")?.textContent }; };
+		return { open: run("\`\`\`chart\\n" + body), upper: run("\`\`\`Chart\\n" + body + "\\n\`\`\`"), caps: run("\`\`\`CHART\\n" + body + "\\n\`\`\`"), extra: run("\`\`\`chart foo\\n" + body + "\\n\`\`\`"), exact: run("\`\`\`chart \\n" + body + "\\n\`\`\`") }; })()`);
+	const asCode = (r) => r.calls === 0 && !r.drawn && r.code === `{"series": ["hw.inlet"]}`;
+	check("chart (IA-1): an unclosed chart fence is a code block and the hook is not called", asCode(ia1.open), JSON.stringify(ia1.open));
+	check("chart (IA-1): Chart, CHART and `chart foo` are code blocks and the hook is not called", asCode(ia1.upper) && asCode(ia1.caps) && asCode(ia1.extra), JSON.stringify([ia1.upper, ia1.caps, ia1.extra]));
+	check("chart (IA-1): a closed fence with exactly `chart` (trailing space allowed) calls the hook once", ia1.exact.calls === 1 && ia1.exact.drawn, JSON.stringify(ia1.exact));
+
 	// ---- linkTarget under Chrome's URL parser ------------------------------------------------------------------------------
 	const lt = await ev(`({ acc: __rt.LINK_ACCEPT.filter(([u, w]) => __rt.linkTarget(u) !== w).map(([u]) => u), ref: __rt.LINK_REFUSE.filter((u) => __rt.linkTarget(u) !== null).map(String) })`);
 	check("linkTarget in Chrome: every accept case gives its href, every refuse case null", lt.acc.length === 0 && lt.ref.length === 0, JSON.stringify(lt));

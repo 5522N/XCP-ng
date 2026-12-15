@@ -622,7 +622,10 @@ function renderBlock(b, ctx, st) {
 			return wrap;
 		}
 		case "code": {
-			if (b.info.split(/\s/)[0].toLowerCase() === "chart" && typeof ctx.chart === "function") {
+			// Ruling IA-1: the chart hook runs only for a CLOSED fence whose info string is exactly "chart" (case-sensitive; trailing
+			// whitespace allowed, nothing else). An unclosed fence (still streaming, or never closed), "Chart", "CHART" or "chart foo"
+			// are ordinary code blocks, so a half-written or oddly labelled entry can never draw a chart.
+			if (b.closed && b.info.trim() === "chart" && typeof ctx.chart === "function") {
 				try {
 					const drawn = ctx.chart(JSON.parse(b.text), b.text);
 					if (drawn && drawn.nodeType === 1) return drawn;
