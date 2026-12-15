@@ -25,8 +25,8 @@
 #   6b. the lesson trials (RSI R1 Task 4, design 2026-12-15-rsi-r1-lesson-trials section 3): ONLY after the baseline ended (exit 0)
 #      or was cut by its own deadline (exit 6), and only while a trial can still start before 07:15 (TRIAL_LAST_START: run.ts
 #      computes --until 07:20 when it starts, and a deadline computed after 07:20 would roll over to TOMORROW's 07:20). On a
-#      Saturday night with experiment e5 on, E5's leave-one-out replaces it (trials-night.ts mode; E5 is built in Task 13: until
-#      then the hook only says "leave-one-out not built"). Otherwise trials-night.ts queue (from the copies of the broker's
+#      Saturday night with experiment e5 on, E5's leave-one-out replaces it (trials-night.ts mode; eval/loo.ts, RSI R1 Task 13:
+#      report only, its result in <eval>/loo/<night>.json and the LOG line's "Interacting lessons" clause). Otherwise trials-night.ts queue (from the copies of the broker's
 #      drafts.jsonl and entries.jsonl), then run.sh --trial <spec> ... --until 07:20 --out <eval>/trials once per queue line in
 #      order (the clock checked before each; exit 6 = cut: the rest waits for tomorrow, the cut lesson first), then
 #      trials-night.ts record (latest.json, history.jsonl, queue-state.json, BEFORE the done marker). A failed queue or record is
@@ -548,15 +548,27 @@ trials_state=""   # "" = the step did not run (no clause), "ok" = counts in $cop
 trials_why=""
 tn_prog=(node $here/trials-night.ts)
 trial_prog=(zsh $here/run.sh)
-loo_prog=()       # E5's leave-one-out: built in Task 13 (until then the hook says so and does nothing)
+# RSI R1 Task 13 (E5): the weekly leave-one-out, eval/loo.ts (Saturday nights with e5 on, instead of the trials). A dry run runs
+# only its stub (EVAL_LOO_CMD), never the real program.
+loo_prog=(node $here/loo.ts)
+loo_state=""      # "" = not a leave-one-out night (no clause), "ran" = the result file is read, "off" = $loo_why says why not
+loo_why=""
 if (( dry )); then
   if [[ -n ${EVAL_TRIALS_CMD:-} ]]; then tn_prog=(${=EVAL_TRIALS_CMD}); trial_prog=(${=EVAL_TRIALS_CMD}); else tn_prog=(); fi
+  loo_prog=()
   [[ -n ${EVAL_LOO_CMD:-} ]] && loo_prog=(${=EVAL_LOO_CMD})
 fi
+# On a leave-one-out night whose step is skipped, the LOG line still says why (mode needs no SITE_* values; one word on stdout).
+loo_skip() {
+  if [[ $(node $here/trials-night.ts mode --eval-dir $eval_dir --night $night 2>/dev/null) == loo ]]; then loo_state=off; loo_why=$1; fi
+  return 0
+}
 if [[ $run_rc != 0 && $run_rc != 6 ]]; then
   say "trials skipped: the baseline did not end ($run_rc)"
+  loo_skip "the baseline did not end"
 elif ! trial_window $(clock_s); then
   say "trials skipped: under 15 minutes before 07:30"
+  loo_skip "under 15 minutes before 07:30"
 elif (( ${#tn_prog} == 0 )); then
   say "trials skipped: dry run without EVAL_TRIALS_CMD"
 else
@@ -567,10 +579,22 @@ else
     trials_state=failed; trials_why="mode exit $mode_rc"
   elif [[ $tmode == loo ]]; then
     if (( ${#loo_prog} )); then
-      run_child $loo_prog --eval-dir $eval_dir --night $night --model $model --until 07:20
+      # The copies of the broker's entries and drafts (the drafts give confirmed entries their origin cases), the night, the model
+      # and the prompt version, as the trial step gets them; --until 07:20 as every trial. Its stdout (counts) and stderr go to the
+      # scratch folder; only its own "loo:" lines reach the job log (the runner's lines, which name cases, stay in the eval folder).
+      loo_args=(--eval-dir $eval_dir --night $night --model $model --until 07:20 --entries $copies/entries.jsonl --drafts $copies/drafts.jsonl)
+      [[ -n $pv ]] && loo_args+=(--pv $pv)
+      run_child $loo_prog $loo_args > $copies/loo.out 2> $copies/loo.err
+      loo_held=0
+      for m in ${(f)"$(<$copies/loo.err)"}; do
+        if [[ $m =~ '^loo[ :]' ]]; then say "$m"; else loo_held=$((loo_held+1)); fi
+      done
+      (( loo_held == 0 )) || say "loo: $loo_held other message line(s) withheld (they may name cases)"
       say "leave-one-out: exit $child_rc"
+      loo_state=ran
     else
-      say "leave-one-out not built: no trials and no leave-one-out tonight (Saturday)"
+      say "leave-one-out skipped: dry run without EVAL_LOO_CMD"
+      loo_state=off; loo_why="dry run"
     fi
   else
     mkdir -p -m 700 $eval_dir/trials $copies/trials
@@ -645,6 +669,9 @@ elif [[ $lab_started == yes ]]; then
   [[ -n $lab_rc && $lab_rc != 0 ]] && line_args+=(--lab-rc $lab_rc)
 fi
 line_args+=(--drafts $copies/drafts.jsonl --entries $copies/entries.jsonl)
+# RSI R1 Task 13 (E5): the leave-one-out clause, from loo.ts's result file (written last) or the reason it did not run.
+if [[ $loo_state == ran ]]; then line_args+=(--loo $eval_dir/loo/$night.json --night $night)
+elif [[ $loo_state == off ]]; then line_args+=(--loo-off $loo_why); fi
 if (( dry )); then
   line_args+=(--now ${now_s}000)
   [[ -n ${EVAL_STATUS_FILE:-} ]] && line_args+=(--status-file $EVAL_STATUS_FILE)

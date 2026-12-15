@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, newestSummary, runNote, speedOf, trialsFromFile, unansweredByClass, type LineInput,
+import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, looClause, newestSummary, runNote, speedOf, trialsFromFile, unansweredByClass, type LineInput,
 	labLaneCheck, labStart, labEnd, p90Baseline, memPctFromPressure, memArg, LAB_P90_RISE, LAB_MEM_LIMIT,
 	labNightClause, labWeekClause, labCountsFromFile, baselineRunsBetween } from "../eval/nightly.ts";
 import { createMemory } from "../../broker/memory.ts";
@@ -403,6 +403,31 @@ check("speed from the status body", JSON.stringify(speedOf({ speed: { owner: { p
 	fs.writeFileSync(path.join(rd, "sealed", "mod-a__pv0000000001__e2026-12-21.jsonl"), ln("2026-12-21T02:00:00Z") + "\n");
 	fs.writeFileSync(path.join(rd, "mod-b__pv0000000001__e2026-12-21.jsonl"), ln("2026-12-21T02:00:00Z") + "\n");
 	check("baselineRunsBetween: scored lines of this model and epoch in the window, open and sealed", baselineRunsBetween(rd, "mod-a", "2026-12-21", Date.parse("2026-12-21T01:00:00Z"), Date.parse("2026-12-21T03:00:00Z")) === 2);
+}
+
+// ---- RSI R1 Task 13 (E5): the leave-one-out clause (looClause) -------------------------------------------------------------
+{
+	const ld = path.join(scratch, "loo-clause"); fs.mkdirSync(ld, { recursive: true });
+	const put = (name: string, j: object) => { const f = path.join(ld, name); fs.writeFileSync(f, JSON.stringify(j)); return f; };
+	const ok = (x: object = {}) => ({ version: 1, night: "2026-12-19", status: "ok", why: "case web-01 said so", cases: 3, pairs: [{ interacting: true }, { interacting: false }, { interacting: null }], interacting: ["m3+m7"], ...x });
+	check("looClause: ok names the interacting pairs by entry id, the cases and the pairs judged", looClause({ night: "2026-12-19", file: put("a.json", ok()) }) === "Interacting lessons: m3+m7 (leave-one-out over 3 cases, 2 pairs judged); ");
+	check("looClause: ok with none", looClause({ night: "2026-12-19", file: put("b.json", ok({ interacting: [], cases: 1, pairs: [{ interacting: false }] })) }) === "Interacting lessons: none (leave-one-out over 1 case, 1 pair judged); ");
+	check("looClause: the file's free-text why is never copied", !looClause({ night: "2026-12-19", file: put("c.json", ok()) }).includes("web-01"));
+	check("looClause: none, off, failed, cut and partial have fixed words",
+		looClause({ night: "2026-12-19", file: put("d.json", ok({ status: "none", interacting: [], cases: 0, pairs: [] })) }) === "Interacting lessons: none (no case matched by two lessons); "
+		&& looClause({ night: "2026-12-19", file: put("e.json", ok({ status: "off" })) }) === "Interacting lessons: not run (e5 off); "
+		&& looClause({ night: "2026-12-19", file: put("f.json", ok({ status: "failed" })) }) === "Interacting lessons: not run (leave-one-out failed); "
+		&& looClause({ night: "2026-12-19", file: put("g.json", ok({ status: "cut" })) }) === "Interacting lessons: m3+m7 so far (leave-one-out cut at 07:20, 3 cases, 2 pairs judged); "
+		&& looClause({ night: "2026-12-19", file: put("h.json", ok({ status: "partial" })) }) === "Interacting lessons: m3+m7 (leave-one-out over 3 cases, 2 pairs judged; some removals did not finish); ");
+	check("looClause: a pair that is not two entry ids, another night, a bad status or no file is no result (never its text)",
+		looClause({ night: "2026-12-19", file: put("i.json", ok({ interacting: ["web-01 rebooted"] })) }) === "Interacting lessons: no result (unreadable leave-one-out result); "
+		&& looClause({ night: "2026-12-26", file: put("j.json", ok()) }) === "Interacting lessons: no result (unreadable leave-one-out result); "
+		&& looClause({ night: "2026-12-19", file: put("k.json", ok({ status: "great" })) }) === "Interacting lessons: no result (unreadable leave-one-out result); "
+		&& looClause({ night: "2026-12-19", file: path.join(ld, "none.json") }) === "Interacting lessons: no result (leave-one-out wrote none); ");
+	check("looClause: at most 10 pairs named, the rest counted", looClause({ night: "2026-12-19", file: put("l.json", ok({ interacting: Array.from({ length: 12 }, (_, i) => `m${i + 1}+m${i + 20}`) })) }).includes("m10+m29 and 2 more ("));
+	check("looClause: the driver's reason wins and is one line; no input gives no clause", looClause({ night: "2026-12-19", off: "the baseline did not end\nx" }) === "Interacting lessons: not run (the baseline did not end x); " && looClause({ night: "2026-12-19" }) === "");
+	const lc = "Interacting lessons: m3+m7 (leave-one-out over 3 cases, 2 pairs judged); ";
+	check("formatLine: the leave-one-out clause sits after the trials clause, before the lab's", formatLine({ ...base, looClause: lc }) === l1.replace("; live p90", `; ${lc}live p90`) && formatLine({ ...base, looClause: "" }) === l1);
 }
 
 fs.rmSync(scratch, { recursive: true, force: true });

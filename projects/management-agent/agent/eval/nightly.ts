@@ -12,7 +12,10 @@
 //        --started <ms> [--pv <version>] [--intake <file with intake's JSON line> | --intake-failed <why>]
 //        [--trials <file with trials-night.ts record's JSON line> | --trials-failed <why>] [--status-file <json>] [--now <ms>]
 //        [--lab-clause-file <file with lab-end's clause>] [--lab-off <why> | --lab-out <lab child's stdout> [--lab-rc <exit|cut>]]
-//        [--drafts <drafts copy> --entries <entries copy>]
+//        [--drafts <drafts copy> --entries <entries copy>] [--loo <eval>/loo/<night>.json --night <YYYY-MM-DD> | --loo-off <why>]
+//        RSI R1 Task 13 (E5): on a leave-one-out night the line says "Interacting lessons: m3+m7 (...)", "none (...)" or why it did not
+//        run, from loo.ts's result file (validated here: entry ids and fixed words only; looClause). Controller's ruling T13a: the LOG
+//        line, not the digest (the container cannot read the Mac's eval folder).
 //        RSI R1 Task 12 (E1): every night the line says what the lab did ("lab: off (<why>)", or the lab child's counts), the trials
 //        clause adds the night's lab gates, and on Mondays "Lab lessons: W written, F filed, C confirmed" (from the eval folder and the
 //        nightly's COPIES of the broker's drafts and entries: the success measure is computed on the Mac, never in the container).
@@ -136,6 +139,8 @@ export type LineInput = {
 	labNight?: string;
 	/** RSI R1 Task 12 (E1): Mondays only, "Lab lessons: W written, F filed, C confirmed...; " (labWeekClause), or "" / absent. */
 	labWeek?: string;
+	/** RSI R1 Task 13 (E5): on a leave-one-out night, "Interacting lessons: ...; " (looClause), or "" / absent. */
+	looClause?: string;
 };
 
 const f2 = (x: number) => x.toFixed(2);
@@ -199,7 +204,7 @@ export function formatLine(i: LineInput): string {
 			+ (t.lab && t.lab.file + t.lab.variantOnly + t.lab.drop + t.lab.pending > 0
 				? `lab candidates: ${t.lab.file} to file, ${t.lab.variantOnly} to file on variant evidence only, ${t.lab.drop} dropped, ${t.lab.pending} not finished; ` : "");
 	return oneLineText(`${head}${notes.length ? ` (${notes.join("; ")})` : ""}; ${figures}; unanswered world ${pct(i.unanswered.world)}, tape ${pct(i.unanswered.tape)}; `
-		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.labNight ?? ""}${i.clefClause ?? ""}${i.variantClause ?? ""}${i.labWeek ?? ""}${i.labClause ?? ""}${speed}.`);
+		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.looClause ?? ""}${i.labNight ?? ""}${i.clefClause ?? ""}${i.variantClause ?? ""}${i.labWeek ?? ""}${i.labClause ?? ""}${speed}.`);
 }
 
 /** RSI R1 Task 4: the trial step's counts from the record step's output file (its LAST line, one JSON object), or
@@ -216,6 +221,42 @@ export function trialsFromFile(file: string): NonNullable<LineInput["trials"]> {
 			...(j.lab && ["file", "variantOnly", "drop", "pending"].every((k) => Number.isSafeInteger(j.lab[k]) && j.lab[k] >= 0) ? { lab: { file: j.lab.file, variantOnly: j.lab.variantOnly, drop: j.lab.drop, pending: j.lab.pending } } : {}) };
 	} catch { /* below */ }
 	return { failed: "unreadable result" };
+}
+
+/** RSI R1 Task 13 (E5): at most this many interacting pairs are named in the LOG line; the rest are counted. */
+export const LOO_PAIRS_SHOWN = 10;
+const LOO_PAIR_RE = /^m[1-9]\d{0,8}\+m[1-9]\d{0,8}$/;
+const LOO_STATUSES = ["ok", "partial", "none", "off", "cut", "stopped", "failed"] as const;
+
+/**
+ * RSI R1 Task 13 (E5): the LOG line's leave-one-out clause, "Interacting lessons: ...; ". `off` (the driver's reason the step did not
+ * run: fixed words of nightly.zsh) wins; else the result file eval/loo/<night>.json that loo.ts wrote LAST. The file is read as data:
+ * its night must be `night`, its status one of loo.ts's, its counts whole numbers and every pair two entry ids joined by "+"
+ * (anything else: "no result"); its free-text `why` is never copied (each status has fixed words here). No case is ever named.
+ */
+export function looClause(o: { night: string; file?: string; off?: string }): string {
+	if (o.off) return `Interacting lessons: not run (${oneLineText(o.off).slice(0, 120)}); `;
+	if (!o.file) return "";
+	let j: any;
+	try { j = JSON.parse(fs.readFileSync(o.file, "utf8")); } catch { return "Interacting lessons: no result (leave-one-out wrote none); "; }
+	const nat = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0;
+	if (!j || j.version !== 1 || j.night !== o.night || !(LOO_STATUSES as readonly unknown[]).includes(j.status) || !nat(j.cases) || !Array.isArray(j.interacting) || !j.interacting.every((x: unknown) => typeof x === "string" && LOO_PAIR_RE.test(x))
+		|| !Array.isArray(j.pairs)) return "Interacting lessons: no result (unreadable leave-one-out result); ";
+	const ids: string[] = j.interacting;
+	const named = ids.length ? ids.slice(0, LOO_PAIRS_SHOWN).join(", ") + (ids.length > LOO_PAIRS_SHOWN ? ` and ${ids.length - LOO_PAIRS_SHOWN} more` : "") : "none";
+	const cs = `${j.cases} case${j.cases === 1 ? "" : "s"}`;
+	const judged = j.pairs.filter((p: any) => p && (p.interacting === true || p.interacting === false)).length;
+	const pj = `${judged} pair${judged === 1 ? "" : "s"} judged`;
+	switch (j.status as (typeof LOO_STATUSES)[number]) {
+		case "ok": return `Interacting lessons: ${named} (leave-one-out over ${cs}, ${pj}); `;
+		case "partial": return `Interacting lessons: ${named} (leave-one-out over ${cs}, ${pj}; some removals did not finish); `;
+		case "cut": return `Interacting lessons: ${named} so far (leave-one-out cut at 07:20, ${cs}, ${pj}); `;
+		case "stopped": return `Interacting lessons: ${named} so far (leave-one-out stopped, ${cs}, ${pj}); `;
+		case "none": return "Interacting lessons: none (no case matched by two lessons); ";
+		case "off": return "Interacting lessons: not run (e5 off); ";
+		case "failed": return "Interacting lessons: not run (leave-one-out failed); ";
+	}
+	return "";
 }
 
 /** The speed figures from a GET /api/status body (`speed.owner.p90_s`, `speed.triage.p90_s`), or null when absent. */
@@ -641,7 +682,9 @@ if (import.meta.main) {
 			// RSI R1 Task 12 (E1): what the lab did tonight, and the Monday success measure.
 			const labNight = labNightClause({ off: get("--lab-off") ? oneLineText(get("--lab-off")!).slice(0, 120) : undefined, counts: labCountsFromFile(get("--lab-out")), rc: get("--lab-rc") });
 			const labWeek = labWeekClause(evalDir, now, get("--drafts"), get("--entries"));
-			console.log(formatLine({ ...inp, labClause, labNight, labWeek }));
+			// RSI R1 Task 13 (E5): the leave-one-out clause (only on a night the driver passed --loo with --night, or --loo-off).
+			const looC = looClause({ night: get("--night") ?? "", file: get("--loo"), off: get("--loo-off") });
+			console.log(formatLine({ ...inp, labClause, labNight, labWeek, looClause: looC }));
 		} else if (cmd === "bootstrap") {
 			const cases = all("--cases");
 			if (!cases.length) { say("nightly.ts bootstrap: give at least one --cases <dir>"); process.exit(64); }

@@ -80,8 +80,19 @@ case $1 in
     print -r -- "{\"lessons\":2,\"helps\":1,\"hurts\":0,\"untested\":1,\"suspended\":0,\"pending\":1}" ;;
   *) exit 9 ;;
 esac' > $S/bin/stub-trials
+# RSI R1 Task 13 (E5): the leave-one-out stub writes a result file as loo.ts does (unless STUB_LOO_NOFILE), one own stderr line and
+# one foreign line (only the own one may reach the job log).
 print -r -- '#!/bin/zsh
-print -r -- "loo $*" >> $STUB_ORDER' > $S/bin/stub-loo
+print -r -- "loo $*" >> $STUB_ORDER
+i=${@[(i)--night]}; nt=${@[i+1]}
+i=${@[(i)--eval-dir]}; ed=${@[i+1]}
+if [[ -z ${STUB_LOO_NOFILE:-} ]]; then
+  mkdir -p -m 700 $ed/loo
+  print -r -- "{\"version\":1,\"night\":\"$nt\",\"status\":\"ok\",\"why\":\"case web-01 text\",\"cases\":3,\"pairs\":[{\"interacting\":true}],\"interacting\":[\"m1+m2\"]}" > $ed/loo/$nt.json
+fi
+print -u2 -r -- "loo: done: stub"
+print -u2 -r -- "eval: case web-01 said something"
+exit 0' > $S/bin/stub-loo
 # RSI R1 Task 10 (E3): the lab-lane stub (EVAL_LAB_CMD). It records its pid and arguments; with STUB_LAB_WAIT_RUN it waits for the
 # run stub's pid file and records whether that run is STILL RUNNING when the lab child runs (overlap, not only order); with
 # STUB_LAB_MEM it raises the memory stub's reading (a lab model loading); it prints one own line and one foreign line on stderr
@@ -338,9 +349,11 @@ order_is() { [[ "$(cut -d' ' -f1 $O | tr '\n' ' ')" == "$1" ]] }
 # Checks of two conditions are functions, so BOTH count for the PASS (a `t ... && cond` would ignore the second).
 no_trials_seen() { [[ -z "$(grep trials $O)" ]] && ! grep -q 'trials' $L }
 queue_failed() { order_is "intake run trials-queue " && grep -q '; trials failed (queue exit 4); lab: off (no LLM or agent token); live p90' $L }
-loo_instead() { order_is "intake run loo " && grep -q "^loo --eval-dir $E --night 2026-12-19 --model test-model --until 07:20\$" $O }
+loo_instead() { order_is "intake run loo " && grep -qE "^loo --eval-dir $E --night 2026-12-19 --model test-model --until 07:20 --entries $E/\.nightly-[A-Za-z0-9]+/entries\.jsonl --drafts $E/\.nightly-[A-Za-z0-9]+/drafts\.jsonl --pv abcdefabcdef\$" $O }
+loo_clause() { grep -q '; delegated labels counted; Interacting lessons: m1+m2 (leave-one-out over 3 cases, 1 pair judged); lab: ' $L && ! grep -q 'web-01' $L }
+loo_relay() { grep -q 'loo: done: stub' $S/out-$n && grep -q 'loo: 1 other message line(s) withheld' $S/out-$n && ! grep -q 'web-01' $S/out-$n }
 one_line_no_clause() { [[ "$(lines_of)" == 1 ]] && ! grep -q 'trials' $L }
-loo_placeholder() { order_is "intake run " && grep -q 'leave-one-out not built' $S/out-$n }
+loo_placeholder() { order_is "intake run " && grep -q 'leave-one-out skipped: dry run without EVAL_LOO_CMD' $S/out-$n && grep -q '; Interacting lessons: not run (dry run); ' $L }
 trials_not_loo() { grep -q '^trials-queue$' $O && ! grep -q '^loo' $O }
 bad_exp_once() { [[ "$(grep -c 'every experiment is off' $S/out-$n)" == 1 ]] && grep -q '^trials-queue$' $O }
 no_reports() { grep -q 'no reports copy' $S/out-$n && ! grep -q -- '--reports' $O.record-args }
@@ -412,11 +425,20 @@ t "a failed queue: the marker is still written" [ -f $E/nightly/2026-12-21.done 
 
 fresh
 job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_LOO_CMD=$S/bin/stub-loo
-t "Saturday: the leave-one-out hook runs instead of the trials" loo_instead
+t "Saturday: the leave-one-out hook runs instead of the trials, with the copies and the prompt version" loo_instead
 t "Saturday: no trials clause in the LOG line" one_line_no_clause
+t "Saturday (E5): the LOG line names the interacting lessons from the result file, by id only (its free text never copied)" loo_clause
+t "Saturday (E5): only the program's own lines reach the job log; a foreign line is withheld and counted" loo_relay
+fresh
+job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_LOO_CMD=$S/bin/stub-loo STUB_LOO_NOFILE=1
+t "Saturday (E5): no result file: the LOG line says so" grep -q '; Interacting lessons: no result (leave-one-out wrote none); ' $L
+fresh
+job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_LOO_CMD=$S/bin/stub-loo STUB_RUN_EXIT=2
+loo_not_run() { [[ -z "$(grep '^loo' $O)" ]] && grep -q '; Interacting lessons: not run (the baseline did not end); ' $L }
+t "Saturday (E5): a baseline that did not end: no leave-one-out, and the LOG line says why" loo_not_run
 fresh
 job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials
-t "Saturday without E5 built: the placeholder says so and nothing runs" loo_placeholder
+t "Saturday in a dry run without EVAL_LOO_CMD: the real program never runs, and the line says so" loo_placeholder
 fresh
 print -r -- '{"e5": false}' > $E/experiments.json
 job_run EVAL_NOW_S=$SAT_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_LOO_CMD=$S/bin/stub-loo
