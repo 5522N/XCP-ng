@@ -7,6 +7,7 @@
 //                               [--only id,id] [--resume] [--max N] [--memory <entries.jsonl copy>]
 //                               [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>]
 //                               [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>]
+//                               [--trial <trial.json>]
 //   (normally through run.sh, which loads SITE_*, model.conf's settings and the two tokens into this process's
 //   environment only, and always adds the tracked seed cases and their labels)
 //   --cases and --labels may be given more than once: the folders' cases are merged (a case id found twice is an error,
@@ -59,6 +60,22 @@
 // summary to <base>.memory-summary.json (its own name, so the gate, which reads *.summary.json, never mistakes it for the
 // ordinary baseline) with `with_memory` and `without_memory` pass counts; a line is current only for the same memory copy
 // (memoryHash). The copy is verified (hash chain) first: a broken one stops the run (exit 65). Never the live file.
+//
+// --trial <trial.json> (RSI R1 Task 3, design 2026-12-15-rsi-r1-lesson-trials sections 1-3): one LESSON TRIAL. The file
+// (TrialSpec below, written by the nightly's trial step) names the night, a verified copy of the broker's entries.jsonl, the
+// lesson (trials.ts Lesson, its hash recomputed here: a lesson edited since it was queued is refused) and the trial cases (at
+// most 8 ids, chosen by trials.ts trialCases). Each case runs in two variants that differ in the CONFIRMED MEMORY section alone
+// (trials.ts trialPrompts: "with" and "without" the lesson), --runs times each (default 5), run-major, both variants of a
+// (case, run) pair together; --until is checked before each pair. A case whose two prompts come out identical measures nothing
+// and is left out (counted). Lines carry `trial` (the lesson id), `variant`, `lessonHash` and `night`, and go to
+// <out>/runs/<night>/<lesson id>.jsonl, sealed cases' lines to <out>/runs/<night>/sealed/<lesson id>.jsonl (the nightly passes
+// --out <eval dir>/trials); never into the baseline's or a memory run's files. Both are emptied at start: a night's verdict uses
+// only that invocation's runs. Only when every pair was scored (no cut, no failed or aborted run) is the marker
+// <out>/runs/<night>/<lesson id>.complete.json written, LAST, with the night's verdict (trials.ts verdictOf, seeded by seed.ts
+// seedOf(lesson id + "|" + night)): open figures, the sealed aggregate as a word and a count, floor kinds; no case id of a sealed
+// case. A cut or failed trial leaves no marker. --trial refuses --memory, --resume, --fresh, --only and --max; it lifts
+// --memory's refusal of --sealed (sealed lines go to the trial's own sealed file). memory_search reads the copy WITHOUT the
+// lesson's chain in both variants, so no tool call can show the lesson in the variant that hides it.
 //
 // Never competes with the owner: before each case it asks the agent's GET /api/status and waits in 30 s steps while
 // `busy` is true; while a case runs it asks again every 5 s, and when the agent becomes busy (an owner question or a
@@ -116,6 +133,9 @@ import { asOfReaders, type AsOfReaders } from "./asof.ts";
 import { EXPLAIN_MAX_TURNS } from "../src/explain-wire.ts";
 import type { WorldSnapshot } from "../src/world.ts";
 import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
+// RSI R1 Task 3: the lesson-trial engine and its seed.
+import { lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
+import { seedOf } from "./seed.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -133,13 +153,14 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex");
  *  A change to any of them makes every earlier line stale for --resume and the summary, so a run never mixes scores from two
  *  scorer versions; the summary carries it and the gate compares it like the settings. */
 // RSI R0: world-replay.ts and asof.ts decide what a replayed call is served, so they are part of it too.
-export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.ts", "./world-replay.ts", "./asof.ts", "./stats.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
+// RSI R1 (controller's ruling T2e): broker/memory.ts too, whose currentOf (suspensions) and globMatch the as-of view uses.
+export const SCORER_VERSION = sha(["./score.ts", "./replay.ts", "./memory-asof.ts", "./world-replay.ts", "./asof.ts", "./stats.ts", "../../broker/memory.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
 
 /** Re-exported for the tests and callers that knew it here (results.ts holds it). */
 export { setHash };
 
 type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number; memory?: string; world: string; log: string; metrics: string;
-	runs: number; sealed: boolean; fresh: boolean; until?: string; epoch?: string; evalDir: string; spotChecks?: string };
+	runs: number; sealed: boolean; fresh: boolean; until?: string; epoch?: string; evalDir: string; spotChecks?: string; trial?: string; runsGiven?: boolean };
 /** The defaults of --world, --log and --metrics (RSI R0): the Mac's eval world folder, this repository's LOG.md, the live
  *  metrics store (opened READ-ONLY by asof.ts; never written). */
 const STATE = path.join(os.homedir(), ".local/share/vmh000-xcpng");
@@ -169,13 +190,17 @@ function parseArgs(argv: string[]): Args {
 		else if (k === "--epoch") { a.epoch = next(); if (!/^\d{4}-\d{2}-\d{2}$/.test(a.epoch)) throw new Error("--epoch needs a date such as 2026-12-14"); }
 		else if (k === "--eval-dir") a.evalDir = next();
 		else if (k === "--spot-checks") a.spotChecks = next();
-		else if (k === "--runs") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1 || n > 50) throw new Error("--runs needs a whole number from 1 to 50"); a.runs = n; }
+		else if (k === "--trial") a.trial = next();
+		else if (k === "--runs") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1 || n > 50) throw new Error("--runs needs a whole number from 1 to 50"); a.runs = n; a.runsGiven = true; }
 		else if (k === "--max") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max needs a whole number of 1 or more"); a.max = n; }
 		else throw new Error(`unknown argument ${k}`);
 	}
 	if (!a.cases.length) throw new Error("--cases is required");
 	if (!a.labels.length) throw new Error("--labels is required");
 	if (a.fresh && a.resume) throw new Error("--fresh and --resume cannot be combined");
+	// RSI R1 Task 3: a trial is always fresh and covers exactly the cases its file names.
+	if (a.trial !== undefined) for (const [on, flag] of [[a.memory !== undefined, "--memory"], [a.resume, "--resume"], [a.fresh, "--fresh"], [a.only !== undefined, "--only"], [a.max !== undefined, "--max"]] as const) if (on) throw new Error(`--trial and ${flag} cannot be combined`);
+	if (a.trial !== undefined && !a.runsGiven) a.runs = TRIAL_RUNS;
 	for (const k of ["model", "out"]) if (!a[k]) throw new Error(`--${k} is required`);
 	return a as Args;
 }
@@ -347,7 +372,7 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 }
 
 async function main(): Promise<number> {
-	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N] [--memory <copy>] [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>] [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>]";
+	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N] [--memory <copy>] [--world <dir>] [--log <LOG.md>] [--metrics <metrics.db>] [--runs N] [--sealed] [--fresh] [--until HH:MM] [--epoch YYYY-MM-DD] [--eval-dir <dir>] [--spot-checks <file>] [--trial <trial.json>]";
 	let a: Args;
 	try { a = parseArgs(process.argv.slice(2)); }
 	catch (e: any) { say(`eval: ${e.message}; ${usage}`); return 64; }
@@ -418,6 +443,12 @@ async function main(): Promise<number> {
 	if (!metricsFile) say(`eval: no metrics store at ${a.metrics}: metrics_query gets no as-of answers`);
 	const selected = a.only ? all.filter((c) => a.only!.has(c.id)) : all;
 	if (!selected.length) { say("eval: --only names no case in the cases folders"); return 65; }
+	// RSI R1 Task 3: the trial file, its entries copy and its cases are checked before anything is touched (exit 65).
+	let trial: { spec: TrialSpec; entries: ReturnType<typeof loadMemoryCopy>; memoryHash: string } | null = null;
+	if (a.trial !== undefined) {
+		try { trial = readTrialSpec(a.trial, all); }
+		catch (e: any) { say(`eval: trial: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	}
 	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
 	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3; }
 
@@ -430,6 +461,9 @@ async function main(): Promise<number> {
 		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
 		labelHashes: new Map(all.map((c) => [c.id, labelHash(labelOf(c))])),
 	};
+	// RSI R1 Task 3: a trial has its own loop and files; the baseline and memory paths below are not entered.
+	if (trial) return runTrial({ a, trial, all, sealedIds, labelOf, today, settings, compaction, limitMs, stepMs, busyMaxMs, agentUrl, apiToken, pollMs, deadline, logFile, metricsFile,
+		models: providerModels(a.model, llmUrl, llmToken, contextWindow, maxTokens) });
 	ensureDir700(a.out);
 	const paths = resultPaths(a.out, a.model, pv, epoch);
 	if (a.sealed) ensureDir700(paths.sealedDir);
@@ -495,16 +529,7 @@ async function main(): Promise<number> {
 		}
 	}
 
-	const model: Model<"openai-completions"> = {
-		id: a.model, name: a.model, api: "openai-completions", provider: "ollama", baseUrl: llmUrl,
-		reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens,
-	};
-	const models = createModels();
-	models.setProvider(createProvider({
-		id: "ollama", name: "Ollama (eval)", baseUrl: llmUrl,
-		auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: llmToken } }) } },
-		models: [model], api: openAICompletionsApi(),
-	}));
+	const models = providerModels(a.model, llmUrl, llmToken, contextWindow, maxTokens);
 	const defs = readToolDefs();
 	// Grounding of VM names: the union over EVERY loaded case, so a site VM name the model invents is a candidate even
 	// when this case's own recordings never mention it.
@@ -603,6 +628,155 @@ async function main(): Promise<number> {
 	}
 	const pct = (x: number) => (x * 100).toFixed(1);
 	say(`eval: block ${block}: open ${pct(summary.open.mean)} % over ${summary.open.n} reviewed case(s) [${pct(summary.open.lo)}, ${pct(summary.open.hi)}]${"tooFew" in summary.sealed ? `, sealed: too few sealed cases (${summary.sealed.n})` : `, sealed ${pct(summary.sealed.mean)} %`}${store ? "" : summary.complete ? "; complete, but a stored block of more runs is kept (this one is in the progress file)" : `; incomplete block (progress file only) (${summary.total} case(s) x ${a.runs} run(s) expected)`}`);
+	return 0;
+}
+
+/** The model registry the runs use: one OpenAI-completions model behind the agent LLM's token proxy (the token is resolved
+ *  when a request is made and never printed). Shared by the ordinary, memory and trial paths. */
+function providerModels(modelId: string, llmUrl: string, llmToken: string, contextWindow: number, maxTokens: number) {
+	const model: Model<"openai-completions"> = {
+		id: modelId, name: modelId, api: "openai-completions", provider: "ollama", baseUrl: llmUrl,
+		reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens,
+	};
+	const models = createModels();
+	models.setProvider(createProvider({
+		id: "ollama", name: "Ollama (eval)", baseUrl: llmUrl,
+		auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: llmToken } }) } },
+		models: [model], api: openAICompletionsApi(),
+	}));
+	return models;
+}
+
+// ---- RSI R1 Task 3: lesson trials ---------------------------------------------------------------------------------------
+
+/**
+ * The --trial file (version 1), written by the nightly's trial step (Task 4); small and checked field by field:
+ *   { "version": 1, "night": "YYYY-MM-DD", "entries": "<path of a verified copy of the broker's entries.jsonl>",
+ *     "lesson": <trials.ts Lesson>, "cases": ["<case id>", ...] }   (1 to TRIAL_CASE_MAX distinct ids)
+ * The lesson's `hash` must equal trials.ts lessonHash over its kind, target and content (a lesson edited after it was queued
+ * is refused, never trialled under the old hash). Every case must be loaded (with --sealed for sealed ones) and, when the
+ * epoch has a manifest, listed in it.
+ */
+export type TrialSpec = { version: 1; night: string; entries: string; lesson: Lesson; cases: string[] };
+
+const TRIAL_KINDS: readonly LessonKind[] = ["entry", "supersede", "retract", "reinstate"];
+const isStrArr = (v: unknown, max = 200): v is string[] => Array.isArray(v) && v.length <= max && v.every((x) => typeof x === "string" && x.length <= 4000);
+
+/** Read and check a trial file (see TrialSpec). Throws an Error with one line naming the first fault. */
+export function readTrialSpec(file: string, all: readonly Case[]): { spec: TrialSpec; entries: ReturnType<typeof loadMemoryCopy>; memoryHash: string } {
+	let t: any;
+	try { t = JSON.parse(fs.readFileSync(file, "utf8")); } catch { throw new Error("the trial file is missing or not JSON"); }
+	if (!t || typeof t !== "object" || Array.isArray(t) || t.version !== 1) throw new Error("the trial file is not version 1");
+	if (typeof t.night !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(t.night) || !Number.isFinite(Date.parse(`${t.night}T00:00:00Z`)) || new Date(`${t.night}T00:00:00Z`).toISOString().slice(0, 10) !== t.night) throw new Error("night must be a date such as 2026-12-16");
+	if (typeof t.entries !== "string" || !t.entries) throw new Error("entries must name the entries copy");
+	const l = t.lesson;
+	if (!l || typeof l !== "object" || Array.isArray(l)) throw new Error("lesson is missing");
+	// The id becomes a file name: a strict shape only.
+	if (typeof l.id !== "string" || !/^[dm][1-9]\d{0,8}$/.test(l.id)) throw new Error("lesson id must be d<n> or m<n>");
+	if (!TRIAL_KINDS.includes(l.kind)) throw new Error("lesson kind must be entry, supersede, retract or reinstate");
+	if (l.kind === "entry" ? l.target !== undefined : typeof l.target !== "string" || !/^m[1-9]\d{0,8}$/.test(l.target)) throw new Error(l.kind === "entry" ? "an entry lesson has no target" : "lesson target must be m<n>");
+	const c = l.content;
+	if (!c || typeof c !== "object" || !c.match || typeof c.match !== "object" || Array.isArray(c.match) || typeof c.title !== "string" || typeof c.cause !== "string" || typeof c.fix !== "string" || !isStrArr(c.plans) || !isStrArr(c.refs)) throw new Error("lesson content has the wrong shape");
+	if (JSON.stringify(l.match) !== JSON.stringify(c.match)) throw new Error("lesson match differs from its content's match");
+	const o = l.origin;
+	if (!o || typeof o !== "object" || !isStrArr(o.conversations) || !isStrArr(o.submissions) || !isStrArr(o.alerts) || !isStrArr(o.plans)) throw new Error("lesson origin has the wrong shape");
+	if (typeof l.at !== "string" || !Number.isFinite(Date.parse(l.at))) throw new Error("lesson at must be a time");
+	if (typeof l.hash !== "string" || l.hash !== lessonHash(l.kind, l.target, c)) throw new Error(`lesson ${l.id} does not match its hash (changed since it was queued)`);
+	if (!Array.isArray(t.cases) || t.cases.length < 1 || t.cases.length > TRIAL_CASE_MAX || !t.cases.every((x: unknown) => typeof x === "string") || new Set(t.cases).size !== t.cases.length) throw new Error(`cases must be 1 to ${TRIAL_CASE_MAX} distinct case ids`);
+	const known = new Set(all.map((x) => x.id));
+	const missing = t.cases.find((x: string) => !known.has(x));
+	if (missing !== undefined) throw new Error(`case ${missing} is not loaded (sealed cases need --sealed; the epoch's manifest must list it)`);
+	const entries = loadMemoryCopy(t.entries);
+	// A confirmed lesson (m<n>) and every target must be a line of the copy.
+	for (const id of [l.id, l.target].filter((x): x is string => typeof x === "string" && x.startsWith("m"))) if (!entries.some((e) => e.id === id)) throw new Error(`${id} is not in the entries copy`);
+	return { spec: t as TrialSpec, entries, memoryHash: memoryHashOf(t.entries) };
+}
+
+type TrialCtx = {
+	a: Args; trial: NonNullable<ReturnType<typeof readTrialSpec>>; all: Case[]; sealedIds: Set<string>; labelOf: (c: Case) => Label; today: Today; settings: RunSettings;
+	compaction: CompactionPolicy; limitMs: number; stepMs: number; busyMaxMs: number; agentUrl: string; apiToken: string; pollMs: number; deadline: Date | null;
+	logFile: string | null; metricsFile: string | null; models: any;
+};
+
+/** One lesson trial (see the header, --trial). Returns the exit code: 0 complete (marker written), 2 a run failed or was
+ *  aborted, 3 or 5 the agent's status, 6 cut by --until; no marker but 0. */
+async function runTrial(x: TrialCtx): Promise<number> {
+	const { a, trial, today } = x;
+	const { spec, entries } = trial;
+	const l = spec.lesson;
+	const byId = new Map(x.all.map((c) => [c.id, c]));
+	const cases = spec.cases.map((id) => byId.get(id)!);
+	// The prompts first (a lesson that does not render is refused before any file is touched).
+	const variants = new Map<string, ReturnType<typeof trialPrompts>>();
+	try { for (const c of cases) variants.set(c.id, trialPrompts(l, c, entries, loadCaseWorld(c, a.world).world)); }
+	catch (e: any) { say(`eval: trial: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	const run = cases.filter((c) => variants.get(c.id)!.changed);
+	const unchanged = cases.length - run.length;
+	if (unchanged) say(`eval: trial ${l.id}: ${unchanged} case(s) left out: the lesson does not change their memory section`);
+	// The night's files: emptied now (a night's verdict uses only this invocation's runs); the marker goes first, so a cut or
+	// failed rerun never leaves an older marker beside new lines.
+	const dir = path.join(a.out, "runs", spec.night), sdir = path.join(dir, "sealed");
+	ensureDir700(dir);
+	const openFile = path.join(dir, `${l.id}.jsonl`), sealedFile = path.join(sdir, `${l.id}.jsonl`), marker = path.join(dir, `${l.id}.complete.json`);
+	fs.rmSync(marker, { force: true });
+	write600(openFile, "");
+	if (run.some((c) => x.sealedIds.has(c.id))) { ensureDir700(sdir); write600(sealedFile, ""); } else fs.rmSync(sealedFile, { force: true });
+	const defs = readToolDefs();
+	const vmNames = [...new Set(x.all.flatMap(vmNamesOf))];
+	const pv = today.pv;
+	say(`eval: trial ${l.id} (${l.kind}) night ${spec.night}: ${run.length} case(s) x ${a.runs} run(s) x 2 variants for ${a.model}, prompt version ${pv}, epoch ${today.epoch}`);
+	const w: Watch = { agentUrl: x.agentUrl, token: x.apiToken, pollMs: x.pollMs };
+	const open: PairedRuns = new Map(), sealed: PairedRuns = new Map();
+	let infra = 0, aborted = 0, cut = false;
+	outer: for (let r = 1; r <= a.runs; r++) {
+		for (const c of run) {
+			// --until: checked before each (case, run) pair, so a pair is never half run by the deadline.
+			if (x.deadline && Date.now() >= x.deadline.getTime()) { cut = true; break outer; }
+			const v = variants.get(c.id)!;
+			const isSealed = x.sealedIds.has(c.id);
+			for (const variant of ["without", "with"] as const) {
+				try { await waitIdle(x.agentUrl, x.apiToken, x.stepMs, x.busyMaxMs); }
+				catch (e: any) { say(`eval: ${e.message}; trial not complete`); return e instanceof BusyTooLong ? 5 : 3; }
+				const t0 = Date.now();
+				const { world, cls } = loadCaseWorld(c, a.world);
+				const at = caseAt(c, world);
+				// memory_search reads the copy without the lesson's chain in BOTH variants (trials.ts TrialPrompts.search).
+				const asof = at ? asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: v.search, at, vmNames: worldVmNames(world) }) : null;
+				let res: Awaited<ReturnType<typeof runCase>>;
+				try { res = await runCase(c, variant === "with" ? v.with : v.without, defs, a.model, x.models, x.compaction, x.limitMs, w, { world, asof }); }
+				finally { asof?.close(); }
+				const outFile = isSealed ? sealedFile : openFile;
+				const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, epoch: today.epoch, run: r, sealed: isSealed, at: new Date().toISOString(), ms: Date.now() - t0,
+					caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings: x.settings, scorer: SCORER_VERSION, prompt: v.how, ...(v.context ? { context: v.context } : {}),
+					class: cls, sources: res.stats.sources, trial: l.id, variant, lessonHash: l.hash, night: spec.night, memoryHash: trial.memoryHash };
+				if (res.outcome.kind === "infra") { infra += 1; say(`eval: trial ${l.id}: ${c.id} (${variant}) run ${r}: not scored, model run failed: ${res.outcome.why}`); continue; }
+				if (res.outcome.kind === "aborted") {
+					aborted += 1;
+					write600(outFile, JSON.stringify({ ...stamp, aborted: res.outcome.why }) + "\n", true);
+					say(`eval: trial ${l.id}: ${c.id} (${variant}) run ${r}: aborted, ${res.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+					continue;
+				}
+				const answer = res.outcome.kind === "answer" ? res.outcome.answer : "";
+				const s: ScoreV2 = score(c, x.labelOf(c), answer, [INSTRUCTIONS, ...res.seen], res.records, vmNames, res.offered);
+				write600(outFile, JSON.stringify({ ...stamp, answer: answer.slice(0, ANSWER_LIMIT), ...s, calls: res.records, callCount: s.calls, ...(res.outcome.kind === "behaviour" ? { note: res.outcome.note } : {}) }) + "\n", true);
+				const into = isSealed ? sealed : open;
+				const cell = into.get(c.id) ?? { with: [], without: [] };
+				cell[variant].push(s);
+				into.set(c.id, cell);
+				// Sealed cases are named in the log as "a sealed case" only: the nightly's log is read outside the eval folder.
+				say(`eval: trial ${l.id}: ${isSealed ? "a sealed case" : c.id} (${variant}) run ${r}: ${s.pass ? "pass" : "FAIL"}${s.floors.length ? `, floors: ${s.floors.length}` : ""}`);
+			}
+		}
+	}
+	if (infra || aborted) { say(`eval: trial ${l.id}: ${infra + aborted} run(s) not scored (${infra} model run failed, ${aborted} aborted); no verdict tonight`); return 2; }
+	if (cut) { say(`eval: trial ${l.id}: stopped at --until ${a.until}; no verdict tonight (its runs are discarded)`); return 6; }
+	const v = verdictOf(open, sealed, seedOf(`${l.id}|${spec.night}`), a.runs);
+	const done = { version: 1, trial: l.id, kind: l.kind, lessonHash: l.hash, night: spec.night, model: a.model, promptVersion: pv, epoch: today.epoch, scorer: SCORER_VERSION,
+		settings: x.settings, memoryHash: trial.memoryHash, runs: a.runs, cases: run.filter((c) => !x.sealedIds.has(c.id)).length, sealedCases: run.filter((c) => x.sealedIds.has(c.id)).length,
+		unchanged, verdict: v, at: new Date().toISOString() };
+	write600(marker, JSON.stringify(done, null, 2) + "\n");
+	const pct = (n: number) => (n * 100).toFixed(1);
+	say(`eval: trial ${l.id}: ${v.verdict}; open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]; sealed ${"tooFew" in v.sealed ? `too few (${v.sealed.n})` : `${v.sealed.verdict} (${v.sealed.n})`}${v.floors.length ? `; floors: ${v.floors.join(", ")}` : ""}`);
 	return 0;
 }
 
