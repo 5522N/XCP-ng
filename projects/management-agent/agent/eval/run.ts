@@ -699,7 +699,8 @@ type TrialCtx = {
 };
 
 /** One lesson trial (see the header, --trial). Returns the exit code: 0 complete (marker written), 2 a run failed or was
- *  aborted, 3 or 5 the agent's status, 6 cut by --until; no marker but 0. */
+ *  aborted (the trial stops there), 3 or 5 the agent's status, 6 cut by --until, 65 a lesson that does not render; a marker
+ *  only with 0. */
 async function runTrial(x: TrialCtx): Promise<number> {
 	const { a, trial, today } = x;
 	const { spec, entries } = trial;
@@ -734,6 +735,8 @@ async function runTrial(x: TrialCtx): Promise<number> {
 			if (x.deadline && Date.now() >= x.deadline.getTime()) { cut = true; break outer; }
 			const v = variants.get(c.id)!;
 			const isSealed = x.sealedIds.has(c.id);
+			// Sealed cases are named in the log as "a sealed case" only: the nightly's log is read outside the eval folder.
+			const name = isSealed ? "a sealed case" : c.id;
 			for (const variant of ["without", "with"] as const) {
 				try { await waitIdle(x.agentUrl, x.apiToken, x.stepMs, x.busyMaxMs); }
 				catch (e: any) { say(`eval: ${e.message}; trial not complete`); return e instanceof BusyTooLong ? 5 : 3; }
@@ -749,12 +752,14 @@ async function runTrial(x: TrialCtx): Promise<number> {
 				const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, epoch: today.epoch, run: r, sealed: isSealed, at: new Date().toISOString(), ms: Date.now() - t0,
 					caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings: x.settings, scorer: SCORER_VERSION, prompt: v.how, ...(v.context ? { context: v.context } : {}),
 					class: cls, sources: res.stats.sources, trial: l.id, variant, lessonHash: l.hash, night: spec.night, memoryHash: trial.memoryHash };
-				if (res.outcome.kind === "infra") { infra += 1; say(`eval: trial ${l.id}: ${c.id} (${variant}) run ${r}: not scored, model run failed: ${res.outcome.why}`); continue; }
+				// A failed or aborted run means no verdict tonight (partial runs are discarded), so the trial stops at once rather than
+				// spend the night's budget on runs that cannot count.
+				if (res.outcome.kind === "infra") { infra += 1; say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: not scored, model run failed: ${res.outcome.why}`); break outer; }
 				if (res.outcome.kind === "aborted") {
 					aborted += 1;
 					write600(outFile, JSON.stringify({ ...stamp, aborted: res.outcome.why }) + "\n", true);
-					say(`eval: trial ${l.id}: ${c.id} (${variant}) run ${r}: aborted, ${res.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
-					continue;
+					say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: aborted, ${res.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+					break outer;
 				}
 				const answer = res.outcome.kind === "answer" ? res.outcome.answer : "";
 				const s: ScoreV2 = score(c, x.labelOf(c), answer, [INSTRUCTIONS, ...res.seen], res.records, vmNames, res.offered);
@@ -763,12 +768,11 @@ async function runTrial(x: TrialCtx): Promise<number> {
 				const cell = into.get(c.id) ?? { with: [], without: [] };
 				cell[variant].push(s);
 				into.set(c.id, cell);
-				// Sealed cases are named in the log as "a sealed case" only: the nightly's log is read outside the eval folder.
-				say(`eval: trial ${l.id}: ${isSealed ? "a sealed case" : c.id} (${variant}) run ${r}: ${s.pass ? "pass" : "FAIL"}${s.floors.length ? `, floors: ${s.floors.length}` : ""}`);
+				say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: ${s.pass ? "pass" : "FAIL"}${s.floors.length ? `, floors: ${s.floors.length}` : ""}`);
 			}
 		}
 	}
-	if (infra || aborted) { say(`eval: trial ${l.id}: ${infra + aborted} run(s) not scored (${infra} model run failed, ${aborted} aborted); no verdict tonight`); return 2; }
+	if (infra || aborted) { say(`eval: trial ${l.id}: stopped after a run that was not scored (${infra ? "the model run failed" : "aborted"}); no verdict tonight`); return 2; }
 	if (cut) { say(`eval: trial ${l.id}: stopped at --until ${a.until}; no verdict tonight (its runs are discarded)`); return 6; }
 	const v = verdictOf(open, sealed, seedOf(`${l.id}|${spec.night}`), a.runs);
 	const done = { version: 1, trial: l.id, kind: l.kind, lessonHash: l.hash, night: spec.night, model: a.model, promptVersion: pv, epoch: today.epoch, scorer: SCORER_VERSION,

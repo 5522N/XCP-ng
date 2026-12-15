@@ -89,6 +89,18 @@ check("lessonsFrom: every hash is lessonHash over kind, target and content (64 h
 	check("lessonsFrom: a draft whose target is not a head, or a reinstate of an entry that is not suspended, is left out", !gone.some((x) => x.id === d3.id || x.id === "d9"), ids(gone));
 }
 
+{
+	// A reinstate draft (T2a: filed beside the suspension) measures the same pair as the suspended entry's own lesson.
+	const d5 = st.addDraft(null, { conversation: "trial-m4", by: "trial" }, { kind: "reinstate", target: "m4" });
+	const withD5 = lessonsFrom(st.drafts(), entries);
+	const r5 = withD5.find((x) => x.id === d5.id)!;
+	check("lessonsFrom: a reinstate draft of the suspended m4 is a reinstate lesson with m4's content, and its hash equals m4's own lesson hash",
+		!!r5 && r5.kind === "reinstate" && r5.target === "m4" && r5.content.title === "Probe lesson" && r5.hash === L("m4").hash, JSON.stringify(r5 && [r5.kind, r5.target, r5.hash === L("m4").hash]));
+	const gc = tcase("p-r", "2026-12-11T10:00:00Z", "probe from guest-x seen", {}, "guard");
+	const a = trialPrompts(r5, gc, entries), b = trialPrompts(L("m4"), gc, entries);
+	check("a reinstate draft's prompts equal the suspended entry's (with = shown, without = not)", a.changed && a.with === b.with && a.without === b.without && /m4 \(claude-code[^\n]*Probe lesson/.test(a.with));
+}
+
 // ---- trialCases: matching, origin exclusion, cap ---------------------------------------------------------------------------
 {
 	const a1 = tcase("a-1", "2026-12-01T10:00:00Z", "guest-a rebooted");
@@ -118,6 +130,19 @@ check("lessonsFrom: every hash is lessonHash over kind, target and content (64 h
 	// A fingerprint-only lesson matches the case with that ledger fingerprint (no pattern needed).
 	const fpLesson = { ...L(d2.id), match: { fingerprints: [fingerprint("hardware", "fan 3 at 92 %")] }, content: { ...L(d2.id).content, match: { fingerprints: [fingerprint("hardware", "fan 3 at 92 %")] } } };
 	check("trialCases: a fingerprint lesson matches by the host fingerprint", ids(trialCases(fpLesson, [a1, other], new Set())) === "a-2");
+	// The world path (RSI R1 E6): a recorded ledger fingerprint the text cannot rebuild matches only through the case's world.
+	const FP = "0123456789abcdef";
+	const wcase = tcase("w-1", "2026-12-08T10:00:00Z", "guest-w rebooted");
+	const snap: any = { version: 1, at: "2026-12-08T10:00:30.000Z", conversation: "incident-patch-w", submission: "77", verbs: {}, dropped: [], ms: 1, alerts: [{ duty: "patch", text: "guest-w rebooted after the update", fp: FP }] };
+	const worldOf = (c: Case) => (c.id === "w-1" ? snap : null);
+	const recLesson = { ...L(d2.id), match: { fingerprints: [FP] }, content: { ...L(d2.id).content, match: { fingerprints: [FP] } } };
+	check("trialCases (world): a lesson on a recorded fingerprint matches the case only through its world record",
+		ids(trialCases(recLesson, [wcase, a1], new Set())) === "" && ids(trialCases(recLesson, [wcase, a1], new Set(), 8, worldOf)) === "w-1");
+	const wOrigin = { ...recLesson, origin: { ...recLesson.origin, conversations: [], submissions: [], plans: [], alerts: ["guest-w rebooted after the update"] } };
+	check("origin exclusion (world): an evidence line equal to the WORLD record's alert text excludes the case (the prompt's text differs)",
+		!isOriginCase(wOrigin, wcase) && isOriginCase(wOrigin, wcase, snap) && ids(trialCases(wOrigin, [wcase], new Set(), 8, worldOf)) === "");
+	const wp = trialPrompts(recLesson, wcase, entries, snap);
+	check("trialPrompts (world): the recorded fingerprint puts the lesson into \"with\"", wp.changed && wp.with.includes("Planned reboot lesson") && !wp.without.includes("Planned reboot lesson"));
 }
 
 // ---- trialPrompts -------------------------------------------------------------------------------------------------------
@@ -213,7 +238,7 @@ type Req = { body: any };
 /** A fake OpenAI-compatible chat server (stream:true SSE, as pi-ai's client asks for): it answers at once with a report that
  *  PASSES (verdict expected) when the user message contains `mode.good`, else one that FAILS (verdict fault). So a "with"
  *  variant that shows the lesson's title and a "without" that does not score differently, and swapped labels would show. */
-function fakeModel(mode: { good: string }) {
+function fakeModel(mode: { good: string; refuse?: boolean }) {
 	const reqs: Req[] = [];
 	const srv = createServer((req, res) => {
 		let data = "";
@@ -222,6 +247,7 @@ function fakeModel(mode: { good: string }) {
 			const body = (() => { try { return JSON.parse(data); } catch { return {}; } })();
 			reqs.push({ body });
 			if (!req.url?.endsWith("/chat/completions")) { res.writeHead(404).end(); return; }
+			if (mode.refuse) { res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "bad token" } })); return; }
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			const user = (body.messages ?? []).filter((m: any) => m.role === "user").map((m: any) => typeof m.content === "string" ? m.content : (m.content ?? []).map((p: any) => p.text).join("")).join("\n");
 			const text = user.includes(mode.good)
@@ -240,7 +266,7 @@ const agentSrv = createServer((req, res) => {
 	res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: "m", busy: false }));
 });
 const listen = (s: Server) => new Promise<number>((ok) => s.listen(0, "127.0.0.1", () => ok((s.address() as any).port)));
-const mode = { good: "Planned reboot lesson" };
+const mode: { good: string; refuse?: boolean } = { good: "Planned reboot lesson" };
 const model = fakeModel(mode);
 const mPort = await listen(model.srv), aPort = await listen(agentSrv);
 const MODEL = "fake/model:1b";
@@ -311,6 +337,12 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 	const cut = await runArgs([...base, "--until", "07:20", "--trial", spec(L(d2.id), ["o-1", "o-2"])], { EVAL_UNTIL_NOW: String(Date.now() - 48 * 3600_000) });
 	check("--until cut: exit 6, no model run, no marker for the lesson (the earlier one removed), its night file emptied",
 		cut.code === 6 && model.reqs.length === n0 && !fs.existsSync(marker) && readLines(path.join(dir, `${d2.id}.jsonl`)).length === 0 && fs.existsSync(path.join(dir, `${d4.id}.complete.json`)), JSON.stringify({ code: cut.code, err: cut.err.slice(-300) }));
+	// A model run that fails (the proxy refuses the token): exit 2, the trial stops at once, no marker, no scored line.
+	mode.refuse = true;
+	const failed = await runArgs([...base, "--trial", spec(L(d2.id), ["o-1", "o-2"])]);
+	mode.refuse = false;
+	check("a failed model run: exit 2, no marker, no scored line, and the trial stops after it (no second case tried)",
+		failed.code === 2 && !fs.existsSync(marker) && readLines(path.join(dir, `${d2.id}.jsonl`)).length === 0 && (failed.err.match(/: not scored, model run failed/g) ?? []).length === 1 && /no verdict tonight/.test(failed.err), JSON.stringify({ code: failed.code, err: failed.err.slice(-400) }));
 	// Refusals: nothing runs and nothing is written.
 	const refuse = async (name: string, args: string[], code: number, want: RegExp) => {
 		const n1 = model.reqs.length;
