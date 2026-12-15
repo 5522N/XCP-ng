@@ -33,7 +33,9 @@
 // count. eval-lab-test.ts checks the rendered prompt text.
 //
 // Imports at load: node built-ins and light eval modules only (no SITE_* values needed), so trials-night.ts `record` can import
-// the gate and file helpers. The case matcher (trials.ts) and the busy and clef clients (nightly.ts) are imported lazily.
+// the gate and file helpers. The case matcher (trials.ts) is imported lazily. The busy and clef clients come from
+// nightly-clients.ts, statically: nightly.ts imports THIS file, so a top-level `await import("./nightly.ts")` here was an import
+// cycle whose await never settled (Node exit 13 before any lab work; RSI R1 Task 12 fix round 1).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,7 +46,8 @@ import { caseHash, labelHash } from "./case-facts.ts";
 import { countsAsReviewed, LABELS_FILE, oneLineText, readSpotChecks, SPOT_FILE, writeAtomic600 } from "./review.ts";
 import { activeEpoch, readEpoch, untilDeadline } from "./epoch.ts";
 import { blockRuns, readResults } from "./results.ts";
-import { modelFileKey } from "./gate.ts";
+import { modelFileKey, settingsKey } from "./gate.ts";
+import { agentBusy, clefFromEnv } from "./nightly-clients.ts";
 import { readExperiments } from "./experiments.ts";
 import { cutMiddle } from "./clef.ts";
 import type { ClefClient } from "./clef-types.ts";
@@ -138,12 +141,21 @@ export function reasonsOf(lines: readonly any[]): string[] {
  * an ungrounded claim): a run that failed only on its budget, a forbidden phrase or another floor makes the case ineligible. In
  * case id order (deterministic), at most `max`.
  */
+/** The combination a failure must have been scored under to count (fix round 1, I1): the live model, the CURRENT prompt version
+ *  (eval/replay.ts promptVersion), the scorer (run.ts SCORER_VERSION), the active epoch and the block's settings (gate.ts
+ *  settingsKey of the summary's settings; "" when it has none). A line of any other combination is not read at all, so a block
+ *  with one such run is "a run missing" and is not picked. */
+export type Combo = { model: string; pv: string; epoch: string; scorer: string; settings?: string };
+const ofCombo = (l: any, k: Combo) => l.model === k.model && l.promptVersion === k.pv && l.epoch === k.epoch && l.scorer === k.scorer
+	&& (k.settings === undefined || settingsKey(l.settings) === k.settings);
+
 export function pickFailures(lines: readonly any[], cases: readonly Case[], sealed: ReadonlySet<string>, labels: ReadonlyMap<string, Label>, max = LAB_MAX,
-	opts: { runs?: readonly number[]; exclude?: ReadonlySet<string> } = {}): Failure[] {
+	opts: { runs?: readonly number[]; exclude?: ReadonlySet<string>; combo?: Combo } = {}): Failure[] {
 	const byCase = new Map<string, Map<number, any>>();
 	for (const l of lines) {
 		if (!l || typeof l.id !== "string" || !Number.isInteger(l.run) || l.aborted !== undefined || typeof l.pass !== "boolean") continue;
 		if (opts.runs && !opts.runs.includes(l.run)) continue;
+		if (opts.combo && !ofCombo(l, opts.combo)) continue; // scored under another model, prompt version, epoch, scorer or settings
 		const m = byCase.get(l.id) ?? new Map<number, any>();
 		m.set(l.run, l); // the last line per run wins (as the summaries count)
 		byCase.set(l.id, m);
@@ -304,6 +316,8 @@ export const LAB_DONE_FILE = "done.json";
  *  candidate whose answer could be read; `status` valid means it passed every check and may be trialled. */
 export type LabCandidate = {
 	version: 1; id: string; night: string; at: string; liveModel: string; labModel: string; labPrompt: string;
+	/** the combination of the failing block it was written from (fix round 1): the live prompt version, scorer and epoch. A
+	 *  candidate without them (written before) locks no case (recentOrigins). */ promptVersion?: string; scorer?: string; epoch?: string;
 	/** the OPEN case it was written from (only for the recent-case rule; the broker never reads it) */ originCase: string;
 	status: "valid" | "dropped"; why?: string;
 	content?: MemoryContent; hash?: string;
@@ -350,12 +364,14 @@ export const INFRA_DROPS = ["the lab model gave no answer", "not screened"];
 const infraDrop = (c: LabCandidate) => c.status === "dropped" && typeof c.why === "string" && INFRA_DROPS.some((w) => c.why!.startsWith(w));
 
 /** Open cases a candidate was written from in the last LAB_RECENT_DAYS nights (before `night`, or that night itself), leaving out
- *  candidates dropped for an infrastructure reason (INFRA_DROPS). */
-export function recentOrigins(evalDir: string, night: string): Set<string> {
+ *  candidates dropped for an infrastructure reason (INFRA_DROPS) and candidates written from another combination (fix round 1:
+ *  a failure under an older prompt version, scorer, epoch or live model says nothing about the current one, so it locks nothing). */
+export function recentOrigins(evalDir: string, night: string, combo: Omit<Combo, "settings">): Set<string> {
 	const out = new Set<string>();
 	for (const x of listCandidates(evalDir)) {
 		const n = nightsFrom(x.night, night);
-		if (n !== null && n >= 0 && n < LAB_RECENT_DAYS && typeof x.cand.originCase === "string" && !infraDrop(x.cand)) out.add(x.cand.originCase);
+		const same = x.cand.liveModel === combo.model && x.cand.promptVersion === combo.pv && x.cand.scorer === combo.scorer && x.cand.epoch === combo.epoch;
+		if (n !== null && n >= 0 && n < LAB_RECENT_DAYS && same && typeof x.cand.originCase === "string" && !infraDrop(x.cand)) out.add(x.cand.originCase);
 	}
 	return out;
 }
@@ -440,17 +456,18 @@ export function labLlm(o: { url: string; token: string; fetchFn?: typeof fetch; 
 
 export type LabCounts = { night: string; picked: number; written: number; valid: number; dropped: number; reasons: Record<string, number>; stopped?: string; off?: string };
 
-/** The newest COMPLETE baseline summary (`.summary.json`, version 2, complete) of a model in an epoch, by its `at`, with the base
- *  name of its results file. */
-export function newestCompleteSummary(resultsDir: string, model: string, epoch: string): { s: any; base: string } | null {
+/** The newest COMPLETE baseline summary (`.summary.json`, version 2, complete) of a model in an epoch AT the current prompt
+ *  version and scorer (fix round 1), by its `at`, with the base name of its results file. */
+export function newestCompleteSummary(resultsDir: string, model: string, epoch: string, pv: string, scorer: string): { s: any; base: string } | null {
 	let names: string[] = [];
 	try { names = fs.readdirSync(resultsDir); } catch { return null; }
 	const key = modelFileKey(model);
 	let best: { s: any; base: string } | null = null;
 	for (const n of names) {
 		const m = /^(.+)__([^_]+)__e(\d{4}-\d{2}-\d{2})\.summary\.json$/.exec(n);
-		if (!m || m[1] !== key || m[3] !== epoch) continue;
+		if (!m || m[1] !== key || m[2] !== pv || m[3] !== epoch) continue;
 		const s = readJson(path.join(resultsDir, n));
+		if (s?.model !== model || s.promptVersion !== pv || s.epoch !== epoch || s.scorer !== scorer) continue;
 		if (s?.version !== 2 || s.complete !== true || !Number.isSafeInteger(s.block) || !Number.isSafeInteger(s.runs) || s.runs < 1 || typeof s.at !== "string") continue;
 		if (!best || Date.parse(s.at) > Date.parse(best.s.at)) best = { s, base: `${m[1]}__${m[2]}__e${m[3]}` };
 	}
@@ -459,6 +476,8 @@ export function newestCompleteSummary(resultsDir: string, model: string, epoch: 
 
 export type LabRunOpts = {
 	evalDir: string; night: string; model: string; labModel: string; now: () => Date; deadline: Date | null;
+	/** the CURRENT prompt version (eval/replay.ts promptVersion) and scorer (run.ts SCORER_VERSION): only failures scored under
+	 *  them (and this model and epoch) are read (fix round 1) */ pv: string; scorer: string;
 	llm: LabLlm; clef?: ClefClient; isBusy: () => Promise<boolean>;
 	/** the case matcher with the world record (trials.ts matchFits + caseWorldFor); tests pass their own */ fits: (content: MemoryContent, c: Case) => boolean;
 	/** alert lines of a case (replay.ts parseTriagePrompt), for the candidate's origin and evidence */ alertsOf: (c: Case) => string[];
@@ -482,7 +501,7 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 	const epoch = activeEpoch(o.evalDir, now);
 	const manifest = readEpoch(o.evalDir, epoch);
 	if (!manifest) { counts.stopped = "no epoch manifest"; log(`lab: no epoch manifest for ${epoch}; nothing written`); return counts; }
-	const found = newestCompleteSummary(path.join(o.evalDir, "results"), o.model, epoch);
+	const found = newestCompleteSummary(path.join(o.evalDir, "results"), o.model, epoch, o.pv, o.scorer);
 	if (!found) { counts.stopped = "no complete baseline block"; log("lab: no complete baseline block of the live model in this epoch yet; nothing written"); return counts; }
 
 	// The cases. OPEN only for the lab model's input (the seed cases and cases/open, restricted to the manifest's open entries); the
@@ -500,7 +519,9 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 	const spot = readSpotChecks(path.join(o.evalDir, SPOT_FILE));
 	const reviewed = new Map([...labels].filter(([, l]) => countsAsReviewed(l, spot)));
 	const lines = readResults(path.join(o.evalDir, "results", `${found.base}.jsonl`)); // the OPEN results file only
-	const failures = pickFailures(lines, openCases, sealed, reviewed, LAB_MAX, { runs: blockRuns(found.s.block, found.s.runs), exclude: recentOrigins(o.evalDir, o.night) });
+	const failures = pickFailures(lines, openCases, sealed, reviewed, LAB_MAX, { runs: blockRuns(found.s.block, found.s.runs),
+		exclude: recentOrigins(o.evalDir, o.night, { model: o.model, pv: o.pv, scorer: o.scorer, epoch }),
+		combo: { model: o.model, pv: o.pv, epoch, scorer: o.scorer, settings: settingsKey(found.s.settings) } });
 	counts.picked = failures.length;
 	if (!failures.length) { log(`lab: no new failure to write from (block ${found.s.block}); nothing written`); return counts; }
 	const breadth = [...openCases, ...sealedCases].filter((c) => c.kind === "triage");
@@ -541,7 +562,8 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 			let raw: string | null;
 			try { raw = await o.llm.write(o.labModel, LAB_INSTRUCTIONS, labPrompt(labInputOf(f)), ac.signal); } finally { clearInterval(poll); }
 			if (ac.signal.aborted) { counts.stopped = "the agent became busy"; log("lab: the agent became busy during a lab model call; it was ended and the rest wait"); break; }
-			const base = { version: 1 as const, night: o.night, at: o.now().toISOString(), liveModel: o.model, labModel: o.labModel, labPrompt: pv, originCase: f.case.id };
+			const base = { version: 1 as const, night: o.night, at: o.now().toISOString(), liveModel: o.model, labModel: o.labModel, labPrompt: pv, originCase: f.case.id,
+				promptVersion: o.pv, scorer: o.scorer, epoch };
 			const w = parseWritten(raw);
 			if (!w) { made.push({ f, cand: { ...base, status: "dropped", why: raw === null ? "the lab model gave no answer" : "the answer is not one JSON object with the five fields", ...(raw ? { raw: raw.slice(0, RAW_KEEP) } : {}) } }); continue; }
 			const alerts = o.alertsOf(f.case);
@@ -611,7 +633,6 @@ if (import.meta.main) {
 	if (!llmToken || !apiToken) { say("lab: no LLM or agent token in the environment; nothing written"); console.log(JSON.stringify({ night, picked: 0, written: 0, valid: 0, dropped: 0, reasons: {}, off: "no LLM or agent token" })); process.exit(0); }
 	let stopping = false;
 	const llm = labLlm({ url: process.env.EVAL_LLM_URL ?? "http://127.0.0.1:11435/v1", token: llmToken });
-	const { agentBusy, clefFromEnv } = await import("./nightly.ts");
 	const clef = clefFromEnv();
 	// TERM (the nightly's cut at 07:20, or its own TERM): stop before the next call, unload both models, exit 143. The nightly
 	// sends KILL 30 s later if this has not ended.
@@ -627,7 +648,8 @@ if (import.meta.main) {
 	process.on("SIGINT", () => { void onTerm(); });
 	try {
 		const { matchFits, caseWorldFor } = await import("./trials.ts");
-		const { parseTriagePrompt } = await import("./replay.ts");
+		const { parseTriagePrompt, promptVersion } = await import("./replay.ts");
+		const { SCORER_VERSION } = await import("./run.ts");
 		const worldDir = path.join(evalDir, "world");
 		// Each world is loaded once. `sealed: true` for every case: the breadth rule loads sealed cases' worlds too, and a world that
 		// does not fit its case is then said in ONE generic line that names no case (the nightly withholds non-"lab" lines anyway).
@@ -635,7 +657,7 @@ if (import.meta.main) {
 		const worldOf = (c: Case) => { if (!worlds.has(c.id)) worlds.set(c.id, caseWorldFor(c, worldDir, true).world); return worlds.get(c.id); };
 		const fits = (content: MemoryContent, c: Case) => matchFits(content, c, worldOf(c));
 		const alertsOf = (c: Case) => (c.kind === "triage" ? (parseTriagePrompt(c.prompt)?.alerts ?? []).map((x) => x.text) : []);
-		const r = await runLab({ evalDir, night, model, labModel, now: () => new Date(), deadline, llm, clef, isBusy: () => agentBusy(process.env.AGENT_URL ?? "http://localhost:8470", apiToken),
+		const r = await runLab({ evalDir, night, model, pv: promptVersion(), scorer: SCORER_VERSION, labModel, now: () => new Date(), deadline, llm, clef, isBusy: () => agentBusy(process.env.AGENT_URL ?? "http://localhost:8470", apiToken),
 			fits, alertsOf, seedDir: path.join(import.meta.dirname, "seed"), stop: () => stopping });
 		console.log(JSON.stringify(r));
 		process.exit(0);

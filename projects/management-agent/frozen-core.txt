@@ -17,6 +17,7 @@ projects/management-agent/agent/eval/asof.ts  # the as-of readers decide what th
 projects/management-agent/agent/eval/memory-asof.ts  # decides which memory entries a replayed case is served, like world-replay.ts
 projects/management-agent/agent/eval/run.sh  # the harness entry point
 projects/management-agent/agent/eval/nightly.{zsh,ts}  # the nightly job: it picks the baseline's model, cases folder, --sealed and repeats, and writes the morning line
+projects/management-agent/agent/eval/nightly-clients.ts  # the nightly's busy and clef clients, moved out of nightly.ts (R1 Task 12 fix round 1): frozen as nightly.ts is
 projects/management-agent/launchd/local.vmh000.eval-nightly.plist  # when and how the nightly job runs
 projects/management-agent/agent/eval/seed/labels/**  # the owner's reviewed labels are the ground truth
 projects/management-agent/agent/src/writes.ts  # the change tools: what the agent may ask the host to do

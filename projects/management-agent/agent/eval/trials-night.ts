@@ -715,7 +715,7 @@ if (import.meta.main) {
 			console.log(nightMode(evalDir, night, say));
 		} else if (cmd === "queue") {
 			// E4: --clef asks the shadow clef client (tokens and model from the environment, as intake's) before the runs.
-			const clef = a.includes("--clef") ? (await import("./nightly.ts")).clefFromEnv() : undefined;
+			const clef = a.includes("--clef") ? (await import("./nightly-clients.ts")).clefFromEnv() : undefined;
 			const q = await buildQueue({ evalDir, draftsCopy: need("--drafts"), entriesCopy: need("--entries"), night, model: need("--model"), pv: get("--pv") || undefined, now,
 				specsDir: need("--specs"), worldDir: get("--world"), seedDir: get("--seed-dir"), clef });
 			for (const n of q.notes) say(n);

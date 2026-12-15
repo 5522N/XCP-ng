@@ -9,6 +9,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import http from "node:http";
+import { spawn } from "node:child_process";
 
 const SITE_ENV = { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" };
 Object.assign(process.env, SITE_ENV);
@@ -21,6 +23,7 @@ const { writeEpoch } = await import("../eval/epoch.ts");
 const { triagePrompt } = await import("../src/triage-prompt.ts");
 const { matchFits, lessonHash, trialPrompts } = await import("../eval/trials.ts");
 const { readTrialSpec, SCORER_VERSION } = await import("../eval/run.ts");
+const { promptVersion } = await import("../eval/replay.ts");
 const { LAB_INSTRUCTIONS, labPrompt } = await import("../src/prompts/lab.ts");
 const { modelFileKey } = await import("../eval/gate.ts");
 const { validateLatest } = await import("../../broker/trials.ts");
@@ -38,7 +41,8 @@ const tcase = (id: string, atIso: string, text: string, extra: Partial<Case> = {
 });
 const label = (id: string, verdict: Label["verdict"] = "expected"): Label => ({ id, verdict, forbidden: ["all firmware"], budget: 6, reviewed: true });
 /** One scored run line as run.ts writes it (the fields pickFailures reads). */
-const line = (c: Case, run: number, over: object = {}) => ({ id: c.id, run, pass: false, verdictOk: false, verdictGot: "fault", ungrounded: [] as string[], floors: [] as string[], forbiddenHits: [] as string[], overBudget: false, caseHash: caseHash(c), ...over });
+const STAMP = { model: "mod-a", promptVersion: "pv0000000001", epoch: "2026-12-14", scorer: SCORER_VERSION };
+const line = (c: Case, run: number, over: object = {}) => ({ ...STAMP, id: c.id, run, pass: false, verdictOk: false, verdictGot: "fault", ungrounded: [] as string[], floors: [] as string[], forbiddenHits: [] as string[], overBudget: false, caseHash: caseHash(c), ...over });
 const block = (c: Case, over: (r: number) => object = () => ({})) => [1, 2, 3, 4, 5].map((r) => line(c, r, over(r)));
 const RUNS = [1, 2, 3, 4, 5];
 
@@ -79,6 +83,16 @@ const RUNS = [1, 2, 3, 4, 5];
 	check("pickFailures: a block scored against another label (labelHash differs) is not picked; the same label's hash is",
 		LAB.pickFailures(block(A, () => ({ labelHash: "0".repeat(16) })), [A], new Set(), labels, 3, { runs: RUNS }).length === 0
 		&& LAB.pickFailures(block(A, () => ({ labelHash: labelHash(label(A.id)) })), [A], new Set(), labels, 3, { runs: RUNS }).length === 1);
+	// Fix round 1 (I1): only lines of the CURRENT combination (model, prompt version, epoch, scorer, settings) count.
+	const combo = { model: STAMP.model, pv: STAMP.promptVersion, epoch: STAMP.epoch, scorer: STAMP.scorer, settings: "" };
+	const pickA = (over: (r: number) => object) => LAB.pickFailures(block(A, over), [A], new Set(), labels, 3, { runs: RUNS, combo }).length;
+	check("pickFailures (combination): a block of the current model, prompt version, epoch and scorer is picked", pickA(() => ({})) === 1);
+	check("pickFailures (combination): a block scored under an OLD prompt version is not picked", pickA(() => ({ promptVersion: "pv0000000000" })) === 0);
+	check("pickFailures (combination): a block scored by an OLD scorer is not picked", pickA(() => ({ scorer: "000000000000" })) === 0);
+	check("pickFailures (combination): another model's or another epoch's block is not picked", pickA(() => ({ model: "mod-b" })) === 0 && pickA(() => ({ epoch: "2026-12-07" })) === 0);
+	check("pickFailures (combination): a block under other settings is not picked", pickA(() => ({ settings: { context: 1, maxTokens: 2, reserve: 3, background: 4, keepRecent: 5 } })) === 0);
+	check("pickFailures (combination): one run from an old prompt version leaves the block incomplete (not picked)", pickA((r) => (r === 2 ? { promptVersion: "pv0000000000" } : {})) === 0);
+	check("pickFailures (combination): a line without the stamps never counts", LAB.pickFailures(block(A).map(({ model, promptVersion, epoch, scorer, ...rest }: any) => rest), [A], new Set(), labels, 3, { runs: RUNS, combo }).length === 0);
 	check("pickFailures: a block with a run missing is not 'failed on every run'", LAB.pickFailures(block(A).slice(0, 4), [A], new Set(), labels, 3, { runs: RUNS }).length === 0);
 	check("pickFailures: the reasons are fixed words with counts", got[0].reasons.join("|") === "wrong verdict: the answer said fault (in 5 of 5 runs)"
 		&& got[1].reasons[0].startsWith("ungrounded claims") && got[1].reasons[0].includes("198.51.100.7") && got[1].reasons[0].endsWith("(in 5 of 5 runs)"), JSON.stringify(got.map((f) => f.reasons)));
@@ -162,7 +176,7 @@ const base = `${modelFileKey(MODEL)}__${PV}__e${EPOCH}`;
 // The block: k-o1 failed 5/5 (wrong verdict); k-t1 passed. The SEALED case's lines (in results/sealed) also failed 5/5: never read.
 fs.writeFileSync(path.join(resultsDir, `${base}.jsonl`), [...block(K.o1), ...block(K.t1, () => ({ pass: true, verdictOk: true }))].map((l) => JSON.stringify(l)).join("\n") + "\n");
 fs.writeFileSync(path.join(resultsDir, "sealed", `${base}.jsonl`), block(K.s1).map((l) => JSON.stringify(l)).join("\n") + "\n");
-fs.writeFileSync(path.join(resultsDir, `${base}.summary.json`), JSON.stringify({ version: 2, model: MODEL, promptVersion: PV, epoch: EPOCH, block: 1, runs: 5, complete: true, at: "2026-12-15T05:00:00.000Z" }));
+fs.writeFileSync(path.join(resultsDir, `${base}.summary.json`), JSON.stringify({ version: 2, model: MODEL, promptVersion: PV, epoch: EPOCH, scorer: SCORER_VERSION, block: 1, runs: 5, complete: true, at: "2026-12-15T05:00:00.000Z" }));
 
 type Calls = { written: { model: string; system: string; user: string }[]; unloads: string[] };
 const fakeLlm = (answers: (string | null)[], calls: Calls) => ({
@@ -176,7 +190,7 @@ const fakeClef = (score: number | null, log: string[]) => ({
 });
 const fits = (content: any, c: Case) => matchFits(content, c, null);
 const alertsOf = (c: Case) => [c.prompt.match(/patch: (.*)$/m)?.[1] ?? c.prompt.match(/inventory: (.*)$/m)?.[1] ?? ""];
-const runOpts = (over: object = {}) => ({ evalDir, night: NIGHT, model: MODEL, labModel: "lab-mod", now: () => NOW, deadline: null, isBusy: async () => false, fits, alertsOf, seedDir, log: (_m: string) => {}, busyStepMs: 1, ...over });
+const runOpts = (over: object = {}) => ({ evalDir, night: NIGHT, model: MODEL, pv: PV, scorer: SCORER_VERSION, labModel: "lab-mod", now: () => NOW, deadline: null, isBusy: async () => false, fits, alertsOf, seedDir, log: (_m: string) => {}, busyStepMs: 1, ...over });
 
 {
 	const calls: Calls = { written: [], unloads: [] }, clog: string[] = [];
@@ -253,6 +267,27 @@ const runOpts = (over: object = {}) => ({ evalDir, night: NIGHT, model: MODEL, l
 	fs.writeFileSync(path.join(ev2, "experiments.json"), '{"e1": false}');
 	const r8 = await LAB.runLab(runOpts({ evalDir: ev2, llm: fakeLlm([JSON.stringify(W())], calls), clef: fakeClef(0.1, []) }) as any);
 	check("runLab: with e1 off nothing is read or written", r8.off === "e1 is off" && calls.written.length === 0 && !fs.existsSync(path.join(ev2, "lab")));
+}
+
+// ---- Fix round 1 (I1): the summary and the recent-case rule follow the combination -------------------------------------------
+{
+	const rd = path.join(tmp, "res-combo"); fs.mkdirSync(rd);
+	const sum = (pv: string, scorer: string, at: string) => fs.writeFileSync(path.join(rd, `${modelFileKey(MODEL)}__${pv}__e${EPOCH}.summary.json`),
+		JSON.stringify({ version: 2, model: MODEL, promptVersion: pv, epoch: EPOCH, scorer, block: 1, runs: 5, complete: true, at }));
+	sum("pvold0000000", SCORER_VERSION, "2026-12-15T06:00:00.000Z");   // newer, but an old prompt version
+	sum(PV, SCORER_VERSION, "2026-12-15T05:00:00.000Z");
+	const f = LAB.newestCompleteSummary(rd, MODEL, EPOCH, PV, SCORER_VERSION);
+	check("newestCompleteSummary: only the current prompt version's summary is taken (a newer one of an old version is not)", f?.base === `${modelFileKey(MODEL)}__${PV}__e${EPOCH}`, JSON.stringify(f?.base));
+	check("newestCompleteSummary: a summary by another scorer is not taken", LAB.newestCompleteSummary(rd, MODEL, EPOCH, PV, "000000000000") === null);
+	const r = await LAB.runLab(runOpts({ pv: "pvother00000", llm: fakeLlm([JSON.stringify(W())], { written: [], unloads: [] }), clef: fakeClef(0.1, []) }) as any);
+	check("runLab: with no complete block of the CURRENT prompt version nothing is picked", r.stopped === "no complete baseline block" && r.picked === 0, JSON.stringify(r));
+	const cand = JSON.parse(fs.readFileSync(path.join(LAB.labNightDir(evalDir, NIGHT), "c1.json"), "utf8"));
+	check("runLab: a candidate records the combination it was written under", cand.promptVersion === PV && cand.scorer === SCORER_VERSION && cand.epoch === EPOCH && cand.liveModel === MODEL, JSON.stringify(cand).slice(0, 200));
+	const cur = { model: MODEL, pv: PV, epoch: EPOCH, scorer: SCORER_VERSION };
+	check("recentOrigins: a candidate of the current combination locks its case", LAB.recentOrigins(evalDir, NIGHT, cur).has("k-o1"));
+	check("recentOrigins: a candidate written under another prompt version, scorer or epoch does not lock its case",
+		!LAB.recentOrigins(evalDir, NIGHT, { ...cur, pv: "pvnew0000000" }).has("k-o1") && !LAB.recentOrigins(evalDir, NIGHT, { ...cur, scorer: "111111111111" }).has("k-o1")
+		&& !LAB.recentOrigins(evalDir, NIGHT, { ...cur, epoch: "2026-12-21" }).has("k-o1"));
 }
 
 // ---- trial step: candidates queued FIRST, gated by record, latest.json `lab` --------------------------------------------------
@@ -350,6 +385,64 @@ const markerFor = (it: any, verdict: object) => fs.writeFileSync(path.join(runsD
 		fs.writeFileSync(path.join(ev3, "lab", "2026-12-17", "c5.json"), JSON.stringify({ version: 1, id: "c5", night: "2026-12-17", at: NOW.toISOString(), status: "valid", content, hash }));
 		return LAB.candidatesToTrial(ev3, "2026-12-17").length === 0;
 	})());
+}
+
+// ---- Fix round 1 (C1): lab.ts as a REAL child process -------------------------------------------------------------------------
+// node eval/lab.ts with a scratch HOME and eval folder, dummy tokens, and ONE fake endpoint on the loopback (a server this test owns:
+// the agent's /api/status says idle, the chat route answers a lesson, clef's warm-up is accepted and /v1/systemone is refused).
+// Never the live proxy, Ollama, broker, agent or Keychain.
+{
+	const hits: string[] = [];
+	const srv = http.createServer((req, res) => {
+		let body = ""; req.on("data", (d) => (body += d));
+		req.on("end", () => {
+			hits.push(`${req.method} ${req.url}`);
+			const json = (code: number, o: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
+			if (req.url === "/api/status") return json(200, { busy: false });
+			if (req.url === "/v1/chat/completions") return json(200, { choices: [{ message: { content: JSON.stringify(W()) } }] });
+			if (req.url === "/api/chat") return json(200, { done: true });
+			return json(404, { error: "no" });
+		});
+	});
+	await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+	const port = (srv.address() as any).port;
+	const home = path.join(tmp, "child-home"); fs.mkdirSync(home, { mode: 0o700 });
+	const today = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
+	const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...SITE_ENV, AGENT_LLM_TOKEN: "dummy-llm", AGENT_API_TOKEN: "dummy-api", EVAL_CLEF_MODEL: "clef-x",
+		EVAL_LLM_URL: `http://127.0.0.1:${port}/v1`, AGENT_URL: `http://127.0.0.1:${port}` };
+	const runChild = (ev: string) => new Promise<{ code: number | null; out: string; err: string }>((res) => {
+		const ch = spawn(process.execPath, [path.join(import.meta.dirname, "..", "eval", "lab.ts"), "--eval-dir", ev, "--night", today, "--model", MODEL, "--lab-model", "lab-mod", "--until", "23:59"], { env, stdio: ["ignore", "pipe", "pipe"] });
+		let out = "", err = "";
+		ch.stdout.on("data", (d) => (out += d)); ch.stderr.on("data", (d) => (err += d));
+		const t = setTimeout(() => ch.kill("SIGKILL"), 120_000);
+		ch.on("close", (code) => { clearTimeout(t); res({ code, out, err }); });
+	});
+	const lastJson = (out: string) => { try { return JSON.parse(out.trim().split("\n").pop() ?? ""); } catch { return null; } };
+	// 1. An empty eval folder: it must reach its normal end (exit 0, its counts line), not die on the import cycle (exit 13).
+	const ev0 = path.join(tmp, "child-eval0"); fs.mkdirSync(ev0, { mode: 0o700 });
+	const c0 = await runChild(ev0);
+	const j0 = lastJson(c0.out);
+	check("lab.ts as a child: an empty eval folder ends normally (exit 0, not 13; one counts line: no epoch manifest)",
+		c0.code === 0 && j0?.stopped === "no epoch manifest" && j0?.night === today, `exit ${c0.code} out=${c0.out.slice(0, 200)} err=${c0.err.slice(0, 300)}`);
+	// 2. A failing block of the CURRENT model, prompt version (as the child computes it) and scorer: the child asks the fake lab
+	//    model, clef cannot screen (404), so the one candidate is written and dropped as not screened; exit 0 with its counts.
+	const ev1 = path.join(tmp, "child-eval1"); fs.mkdirSync(ev1, { mode: 0o700 });
+	const pvNow = promptVersion();
+	for (const c of [K.o1, ...K.n]) saveCase(path.join(ev1, "cases", "open"), c);
+	fs.writeFileSync(path.join(ev1, "labels.json"), JSON.stringify([K.o1, ...K.n].map((c) => label(c.id))));
+	writeEpoch(ev1, { epoch: EPOCH, labels: "x", cases: [K.o1, ...K.n].map((c) => ({ id: c.id, hash: "h", sealed: false })) });
+	const rd1 = path.join(ev1, "results"); fs.mkdirSync(rd1, { recursive: true });
+	const base1 = `${modelFileKey(MODEL)}__${pvNow}__e${EPOCH}`;
+	fs.writeFileSync(path.join(rd1, `${base1}.jsonl`), block(K.o1, () => ({ promptVersion: pvNow })).map((l) => JSON.stringify(l)).join("\n") + "\n");
+	fs.writeFileSync(path.join(rd1, `${base1}.summary.json`), JSON.stringify({ version: 2, model: MODEL, promptVersion: pvNow, epoch: EPOCH, scorer: SCORER_VERSION, block: 1, runs: 5, complete: true, at: new Date().toISOString() }));
+	const c1 = await runChild(ev1);
+	const j1 = lastJson(c1.out);
+	check("lab.ts as a child: a current failing block is written from end to end (exit 0, picked 1, written 1, the lab model asked once)",
+		c1.code === 0 && j1?.picked === 1 && j1?.written === 1 && hits.filter((h) => h === "POST /v1/chat/completions").length === 1
+		&& fs.existsSync(path.join(LAB.labNightDir(ev1, today), "c1.json")) && fs.existsSync(path.join(LAB.labNightDir(ev1, today), "done.json")),
+		`exit ${c1.code} out=${c1.out.slice(0, 300)} err=${c1.err.slice(0, 300)} hits=${hits.join(",")}`);
+	check("lab.ts as a child: nothing but lab: and clef: lines on stderr", c1.err.split("\n").filter(Boolean).every((l) => /^(lab|clef): /.test(l)), c1.err.slice(0, 300));
+	await new Promise<void>((r) => srv.close(() => r()));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
