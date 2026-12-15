@@ -20,7 +20,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { WORLD_VERSION, type WorldSnapshot } from "../src/world.ts";
+import { WORLD_ALERTS_MAX, WORLD_VERSION, type WorldAlert, type WorldSnapshot } from "../src/world.ts";
 import type { BrokerConfig, BrokerGetter } from "../src/skills.ts";
 // The restore-copy test is the broker's own (vmtags.ts imports nothing), so the not-found list leaves out what the broker does.
 import { isRestoreCopy } from "../../broker/vmtags.ts";
@@ -48,6 +48,9 @@ export function loadWorld(file: string): WorldSnapshot | null {
 			&& v.verbs && typeof v.verbs === "object" && !Array.isArray(v.verbs) && Array.isArray(v.dropped)
 			&& Object.values(v.verbs).every((r: any) => r && typeof r === "object" && (r.ok === true || (r.ok === false && typeof r.error === "string")));
 		if (!ok) throw new Error("not a version-1 world snapshot");
+		// RSI R1 E6: `alerts` is optional (snapshots written before R1 have none). A malformed list is dropped, never a reason to
+		// treat the whole snapshot as unreadable (the case would silently fall back to tape).
+		if (v.alerts !== undefined && worldAlertsOf(v) === undefined) delete v.alerts;
 		return v as WorldSnapshot;
 	} catch (e: any) {
 		say(`eval: world snapshot ${path.basename(file)} is unreadable (${String(e?.message ?? e).slice(0, 120)}); the case replays as tape only`);
@@ -67,6 +70,16 @@ export function loadCaseWorld(c: Case, dir: string): { world: WorldSnapshot | nu
 		return { world: null, cls: "tape" };
 	}
 	return { world, cls: world ? "world" : "tape" };
+}
+
+/** The snapshot's recorded alerts (RSI R1 E6, world.ts WorldAlert), or undefined when it has none or the list is malformed
+ *  (not an array, more than WORLD_ALERTS_MAX items, an item without string duty and text, a `vm` or `fp` that is not a string). */
+export function worldAlertsOf(snap: { alerts?: unknown } | null): WorldAlert[] | undefined {
+	const a = snap?.alerts;
+	if (!Array.isArray(a) || a.length > WORLD_ALERTS_MAX) return undefined;
+	const ok = a.every((x: any) => x && typeof x === "object" && typeof x.duty === "string" && typeof x.text === "string"
+		&& (x.vm === undefined || typeof x.vm === "string") && (x.fp === undefined || typeof x.fp === "string"));
+	return ok ? (a as WorldAlert[]) : undefined;
 }
 
 /** The VM records of the snapshot's `vms` body, or null when it has none (failed, dropped or odd). */

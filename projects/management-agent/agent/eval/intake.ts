@@ -30,8 +30,8 @@ import { loadCase, loadCases, defaultLabel, saveCase, type Case, type Label } fr
 import { extract } from "./extract.ts";
 import { caseHash, labelHash } from "./case-facts.ts";
 import { activeEpoch, isSealedHash, latestMonday, readEpoch, writeEpoch, type EpochCase } from "./epoch.ts";
-import { loadMemoryCopy, currentAsOf, matchEntries, caseTime } from "./memory-asof.ts";
-import { loadCaseWorld } from "./world-replay.ts";
+import { loadMemoryCopy, currentAsOf, matchEntries, caseTime, scopeByName, withWorldAlerts } from "./memory-asof.ts";
+import { loadCaseWorld, worldAlertsOf, worldVmNames } from "./world-replay.ts";
 import { appendSpotCheck, countsAsReviewed, ownerCheckDue, queueOrder, readLabels, readQueue, readSpotChecks, SPOT_FILE, upsertLabel, writeQueue, type QueueEntry } from "./review.ts";
 import { setHash } from "./results.ts";
 import { loadStore, toEvalLabel, type Explanation } from "../src/explain.ts";
@@ -153,7 +153,13 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 			const meta: NonNullable<Case["meta"]> = { ...(c0.meta ?? {}) };
 			if (memory && parse && c0.kind === "triage") {
 				const p = parse(c0.prompt);
-				if (p) meta.lessons = matchEntries(currentAsOf(memory, caseTime(p.alerts)), p.alerts).map((e) => e.id);
+				// RSI R1 E6: the case's world snapshot gives each alert its recorded fingerprint and VM scope (none: "host", as before).
+				// Only newly placed cases get lessons here; a placed case is never rewritten.
+				if (p) {
+					const w = loadCaseWorld(c0, o.worldDir).world;
+					const alerts = w ? withWorldAlerts(p.alerts, worldAlertsOf(w)) : p.alerts;
+					meta.lessons = matchEntries(currentAsOf(memory, caseTime(alerts)), alerts, w ? scopeByName(worldVmNames(w)) : undefined).map((e) => e.id);
+				}
 			}
 			// Sealing (spec section 5 step 6) happens BEFORE the clef screen (step 7) and from the case without clef's output: clef only
 			// orders the queue (Ruling K), and guest text that raises the injection score must not be able to choose sealed or open.

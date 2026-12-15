@@ -40,12 +40,12 @@ import { createMemoryTools, createSkills, INSTRUCTIONS, type BrokerConfig, type 
 import { createSandboxTools } from "../src/sandbox.ts";
 import { EXPLAIN_OWNER } from "../src/explain-wire.ts";
 import type { WorldSnapshot } from "../src/world.ts";
-import { NotInWorld, worldGetter } from "./world-replay.ts";
+import { NotInWorld, worldAlertsOf, worldGetter, worldVmNames } from "./world-replay.ts";
 import type { AsOfReaders } from "./asof.ts";
 import { triagePrompt, type TriageAlert } from "../src/triage-prompt.ts";
 import { unavailableContext } from "../src/triage-context.ts";
 import type { MemoryEntry } from "../../broker/memory.ts";
-import { caseTime, memoryLinesFor, withMemorySection } from "./memory-asof.ts";
+import { caseTime, memoryLinesFor, scopeByName, withMemorySection, withWorldAlerts } from "./memory-asof.ts";
 import { MEMORY_NONE } from "../src/memory-view.ts";
 
 /** The context block a triage case is replayed with when its recording has none (recorded before Wave 1.3 task 3b, or
@@ -162,10 +162,15 @@ export function promptFor(c: Case, memoryLines?: readonly string[]): { text: str
  * The CONFIRMED MEMORY lines a case is replayed with in its "with memory" variant: the entries current at the case's recorded
  * time (its newest alert) that match its alerts (memory-asof.ts). A case that is not a parsed triage prompt (an owner case, an
  * odd prompt) has no recorded time and gets the fixed "none matching" line, so both variants are then the same prompt.
+ * `world` (RSI R1 E6): the case's world snapshot (world-replay.ts loadCaseWorld), or null/absent. With it, each alert gets the
+ * recorded ledger fingerprint and VM, and its scope from the snapshot's VM list (memory-asof.ts scopeOfAlert); without it every
+ * alert is "host", as before.
  */
-export function memoryLinesOfCase(c: Case, all: readonly MemoryEntry[]): string[] {
+export function memoryLinesOfCase(c: Case, all: readonly MemoryEntry[], world?: WorldSnapshot | null): string[] {
 	const p = c.kind === "triage" ? parseTriagePrompt(c.prompt) : null;
-	return p ? memoryLinesFor(all, p.alerts) : [MEMORY_NONE];
+	if (!p) return [MEMORY_NONE];
+	if (!world) return memoryLinesFor(all, p.alerts);
+	return memoryLinesFor(all, withWorldAlerts(p.alerts, worldAlertsOf(world)), scopeByName(worldVmNames(world)));
 }
 
 /** Drop undefined values (in objects; in arrays they become null, as JSON would send them), recursively. */

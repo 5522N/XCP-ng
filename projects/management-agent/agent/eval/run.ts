@@ -448,7 +448,8 @@ async function main(): Promise<number> {
 	type Unit = { c: Case; p: ReturnType<typeof promptFor>; variants: (Variant | undefined)[]; entries: number };
 	const unitsOf = (c: Case): Unit[] => {
 		if (a.memory === undefined) return [{ c, p: promptFor(c), variants: [undefined], entries: 0 }];
-		const lines = memoryLinesOfCase(c, memEntries);
+		// RSI R1 E6: with the case's world snapshot the alerts carry their recorded fingerprints and VM scopes.
+		const lines = memoryLinesOfCase(c, memEntries, loadCaseWorld(c, a.world).world);
 		const withP = promptFor(c, lines), withoutP = promptFor(c, [MEMORY_NONE]);
 		const entries = lines.filter((l) => l !== MEMORY_NONE && /^m\d+ /.test(l)).length;
 		return withP.text === withoutP.text

@@ -52,12 +52,19 @@ const UUID_A = "11111111-1111-4111-8111-111111111111", UUID_B = "22222222-2222-4
 const worldDir = path.join(tmp, "world");
 await saveWorld(worldDir, "501", { version: 1, at: "2026-12-05T10:00:00.000Z", conversation: "incident-inventory-1",
 	verbs: { vms: { ok: true, body: [{ name: "web-01", uuid: UUID_A, tags: [] }, { name: "web-010", uuid: UUID_B, tags: [] }] } }, dropped: [], ms: 1 });
+// A world record written since R1 (alerts with the exact ledger fingerprint and VM), for the guard case.
+await saveWorld(worldDir, "502", { version: 1, at: "2026-12-05T10:00:00.000Z", conversation: "incident-guard-1",
+	verbs: { vms: { ok: true, body: [{ name: "web-01", uuid: UUID_A, tags: [] }] } }, dropped: [], ms: 1,
+	alerts: [{ duty: "guard", text: T_GUARD, vm: UUID_A, fp: FP_GUARD }] });
+// An old record (no alerts) for a guard case: its subject (the rule) cannot be rebuilt.
+await saveWorld(worldDir, "506", { version: 1, at: "2026-12-05T10:00:00.000Z", conversation: "incident-guard-2",
+	verbs: { vms: { ok: true, body: [{ name: "web-01", uuid: UUID_A, tags: [] }] } }, dropped: [], ms: 1 });
 const prompt = (alerts: { duty: string; text: string }[]) => triagePrompt(alerts.map((a) => ({ at: "2026-12-05T10:00:00.000Z", ...a })), 0, "CONTEXT (read by code)\n== LOCKS ==\nnone");
 const tc = (id: string, alerts: { duty: string; text: string }[], extra: Partial<Case> = {}): Case => ({ id, kind: "triage", source: id.slice(2), prompt: prompt(alerts), calls: [], reference: "SUMMARY: expected", ...extra });
 const cases: Case[] = [
 	tc("t-500", [{ duty: "health", text: T_DISK }]),                                                              // m1 pattern, m4 host fp
 	tc("t-501", [{ duty: "inventory", text: T_UNIT }], { world: "501", meta: { conversation: "incident-inventory-1" } }), // m2 per VM (world names)
-	tc("t-502", [{ duty: "guard", text: T_GUARD }]),                                                               // m3: subject G2, not rebuilt
+	tc("t-502", [{ duty: "guard", text: T_GUARD }], { world: "502", meta: { conversation: "incident-guard-1" } }),   // m3: recorded fp
 	{ id: "o-1", kind: "owner", source: "seed", prompt: "disk nearly full on web-01?", calls: [], reference: "" },     // owner: no alerts
 ];
 check("fixture prompts parse (three triage cases with alerts)", cases.filter((c) => c.kind === "triage" && parseTriagePrompt(c.prompt)?.alerts.length).length === 3);
@@ -66,17 +73,22 @@ check("fixture prompts parse (three triage cases with alerts)", cases.filter((c)
 const rows = census(cases, entries, worldDir, parseTriagePrompt as any);
 const row = (id: string) => rows.find((r) => r.id === id);
 check("current entries only: m1-m4 (m5 retracted)", rows.map((r) => r.id).join() === "m1,m2,m3,m4", J(rows));
-check("m1 matches one case by pattern, none by fingerprint", J(row("m1")) === J({ id: "m1", pattern: 1, fingerprint: 0, perVm: 0, perVmOnly: false }), J(row("m1")));
-check("m2 (per-VM fingerprint, diff shape) matches no case today, one with a VM scope: perVmOnly", J(row("m2")) === J({ id: "m2", pattern: 0, fingerprint: 0, perVm: 1, perVmOnly: true }), J(row("m2")));
-check("m3 (guard: subject is the rule) is not rebuilt from the text: matches nothing, not perVmOnly (the documented limit)", J(row("m3")) === J({ id: "m3", pattern: 0, fingerprint: 0, perVm: 0, perVmOnly: false }), J(row("m3")));
-check("m4 (host fingerprint) matches its case by fingerprint", row("m4")?.fingerprint === 1 && row("m4")?.perVmOnly === false, J(row("m4")));
-check("totals: 4 cases, 3 triage parsed, 4 current, 2 match some case, 2 none, 1 only per VM",
-	J(censusTotals(rows, 4, 3)) === J({ cases: 4, triage_parsed: 3, entries_current: 4, matching_some_case: 2, matching_none: 2, per_vm_only: 1 }), J(censusTotals(rows, 4, 3)));
+const R = (id: string, patternHost: number, host: number, pattern: number, fingerprint: number, perVm: number, perVmOnly: boolean) => J({ id, patternHost, host, pattern, fingerprint, perVm, perVmOnly });
+check("m1 matches one case by pattern, before and now", J(row("m1")) === R("m1", 1, 0, 1, 0, 0, false), J(row("m1")));
+check("m2 (per-VM fingerprint, diff shape, old world record): no case before E6, one now through the text's single VM name: perVmOnly", J(row("m2")) === R("m2", 0, 0, 0, 1, 1, true), J(row("m2")));
+check("m3 (guard, subject = rule): no case before, one now through the world record's recorded fp; not in the text estimate", J(row("m3")) === R("m3", 0, 0, 0, 1, 0, true), J(row("m3")));
+check("m4 (host fingerprint) matches its case by fingerprint, before and now", J(row("m4")) === R("m4", 0, 1, 0, 1, 0, false), J(row("m4")));
+check("totals: 3 triage parsed (1 fp recorded, 2 rebuilt), 2 entries matched before E6, 4 now, 2 only per VM",
+	J(censusTotals(rows, 4, 3, 1)) === J({ cases: 4, triage_parsed: 3, fp_recorded: 1, rebuilt: 2, entries_current: 4, matching_before: 2, matching_now: 4, matching_none_now: 0, per_vm_only: 2 }), J(censusTotals(rows, 4, 3, 1)));
+{
+	const old = census([tc("t-506", [{ duty: "guard", text: T_GUARD }], { world: "506", meta: { conversation: "incident-guard-2" } })], entries, worldDir, parseTriagePrompt as any).find((x) => x.id === "m3");
+	check("the known limit: a guard case with an OLD world record (no fp) still misses its per-VM entry", J(old) === R("m3", 0, 0, 0, 0, 0, false), J(old));
+}
 // The tape's VM records give names too (no world): the same case without its snapshot, its name from a vm_list result.
 {
 	const tape = tc("t-503", [{ duty: "inventory", text: T_UNIT }], { calls: [{ name: "vm_list", args: {}, result: J([{ name: "web-01", uuid: UUID_A }]), isError: false }] });
 	const r = census([tape], entries, worldDir, parseTriagePrompt as any).find((x) => x.id === "m2");
-	check("a case with no world uses its recorded VM records' names", r?.perVm === 1 && r.perVmOnly, J(r));
+	check("a case with no world: the estimate uses its recorded VM records' names; the replay (no world) stays host", r?.perVm === 1 && r.fingerprint === 0 && r.perVmOnly, J(r));
 	const none = census([tc("t-504", [{ duty: "inventory", text: T_UNIT }])], entries, worldDir, parseTriagePrompt as any).find((x) => x.id === "m2");
 	check("a case with neither world nor VM records cannot be scoped (perVm 0)", none?.perVm === 0, J(none));
 }
@@ -94,11 +106,11 @@ check("nameInText: a name with regex characters is taken literally; an empty nam
 	const out: string[] = [], err: string[] = [];
 	const rc = await main(["--cases", casesDir, "--memory", copy, "--world", worldDir], (s) => out.push(s), (s) => err.push(s));
 	const all = out.join("\n");
-	check("CLI: exit 0, a totals line and one line per current entry", rc === 0 && out.length === 5 && /^census: 4 cases \(3 triage with alerts\), 4 current entries: 2 match some case, 2 match none, 1 of those only by a per-VM fingerprint$/.test(out[0]) && out[2] === "m2 pattern=0 fingerprint=0 per_vm=1 per_vm_only", J(out));
+	check("CLI: exit 0, a totals line and one line per current entry", rc === 0 && out.length === 5 && out[0] === "census: 4 cases (3 triage with alerts: 1 fp recorded, 2 rebuilt), 4 current entries: 2 matched some case before E6, 4 now, 0 none now, 2 only by a per-VM fingerprint" && out[2] === "m2 before: pattern=0 fingerprint=0 now: pattern=0 fingerprint=1 per_vm_estimate=1 per_vm_only", J(out));
 	check("CLI: no case id, alert text or VM name in the output", !/t-50|o-1|web-01|disk|nginx|guard G2/.test(all) && err.length === 0, all);
 	const outJ: string[] = [];
 	const rcJ = await main(["--cases", casesDir, "--memory", copy, "--world", worldDir, "--json"], (s) => outJ.push(s), () => {});
-	check("CLI --json: one JSON line with totals and rows", rcJ === 0 && outJ.length === 1 && JSON.parse(outJ[0]).totals.per_vm_only === 1 && JSON.parse(outJ[0]).rows.length === 4);
+	check("CLI --json: one JSON line with totals and rows", rcJ === 0 && outJ.length === 1 && JSON.parse(outJ[0]).totals.per_vm_only === 2 && JSON.parse(outJ[0]).rows.length === 4);
 	const e1: string[] = [];
 	check("CLI: missing --world is 64", (await main(["--cases", casesDir, "--memory", copy], () => {}, (s) => e1.push(s))) === 64 && /required/.test(e1[0] ?? ""));
 	check("CLI: an unknown argument is 64", (await main(["--cases", casesDir, "--memory", copy, "--world", worldDir, "--bogus"], () => {}, () => {})) === 64);
@@ -107,6 +119,15 @@ check("nameInText: a name with regex characters is taken literally; an empty nam
 	fs.writeFileSync(path.join(badDir, "x.json"), J({ id: "x", secret: "guest text web-01" }));
 	const e2: string[] = [];
 	check("CLI: a case file that does not load is 65 and its content is not echoed", (await main(["--cases", badDir, "--memory", copy, "--world", worldDir], () => {}, (s) => e2.push(s))) === 65 && !/guest text|web-01/.test(e2.join()), J(e2));
+	const strayDir = path.join(tmp, "stray");
+	saveCase(strayDir, tc("t-777", [{ duty: "guard", text: T_GUARD }], { world: "502", meta: { conversation: "incident-other-9" } }));
+	const e3: string[] = [];
+	const leaked: string[] = [];
+	const w0 = process.stderr.write.bind(process.stderr);
+	(process.stderr as any).write = (x: string) => { leaked.push(String(x)); return true; };
+	const rc3 = await main(["--cases", strayDir, "--memory", copy, "--world", worldDir], () => {}, (x) => e3.push(x));
+	(process.stderr as any).write = w0;
+	check("CLI: a world snapshot of another run is held back (counted, the case id never written)", rc3 === 0 && e3.length === 1 && /1 world snapshot warning/.test(e3[0]) && !/t-777/.test(e3.join() + leaked.join()) && leaked.length === 0, J([e3, leaked]));
 	const torn = path.join(tmp, "torn.jsonl");
 	fs.writeFileSync(torn, fs.readFileSync(copy, "utf8") + "{\"id\":");
 	check("CLI: a broken memory copy is 65", (await main(["--cases", casesDir, "--memory", torn, "--world", worldDir], () => {}, () => {})) === 65);

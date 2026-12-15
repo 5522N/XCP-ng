@@ -46,7 +46,42 @@ export type WorldSnapshot = {
 	dropped: string[];
 	/** How long the capture took. */
 	ms: number;
+	/** RSI R1 E6 (optional; snapshots before R1 have none, and WORLD_VERSION stays 1): the alerts the run was started for, in
+	 *  the caller's order (main.ts: the triage batch; explain-wire.ts: the explained feed item). */
+	alerts?: WorldAlert[];
 };
+
+/** One alert a run was started for (RSI R1 E6). `vm`: the uuid of the VM the alert was scoped to, when its scope names
+ *  exactly ONE VM of this snapshot's `vms` list (an exact name match; "host", a name no VM has or two VMs share: left out).
+ *  `fp`: the alert's ledger fingerprint as the agent held it (the feed item's `fp`, 16 hex), when it had one. The eval joins
+ *  these onto the replayed prompt's alerts by index (eval/memory-asof.ts withWorldAlerts). */
+export type WorldAlert = { duty: string; text: string; vm?: string; fp?: string };
+/** What a caller hands over per alert: the feed item's fields as it holds them (scope = the VM NAME or "host"). */
+export type WorldAlertInput = { duty: unknown; text: unknown; scope?: unknown; fp?: unknown };
+/** At most this many alerts are kept (a triage batch holds at most 8), each text cut to WORLD_ALERT_TEXT_MAX. */
+export const WORLD_ALERTS_MAX = 20;
+export const WORLD_ALERT_TEXT_MAX = 2000;
+const FP_RE = /^[0-9a-f]{16}$/;
+
+/**
+ * The alerts as the snapshot keeps them. The scope (a VM name) is resolved to a uuid through the `vms` body captured in the
+ * same snapshot, by exact name and only when exactly one VM has it; anything else gets no `vm`. Pure; never throws on odd
+ * input (fields that are not strings are skipped or made strings).
+ */
+export function worldAlerts(input: readonly WorldAlertInput[], vmsBody: unknown): WorldAlert[] {
+	const vms = Array.isArray(vmsBody) ? vmsBody : [];
+	const uuidOf = (name: string): string | undefined => {
+		const hits = vms.filter((v: any) => v && typeof v.name === "string" && v.name === name && typeof v.uuid === "string");
+		const uuids = new Set(hits.map((v: any) => String(v.uuid).toLowerCase()));
+		return uuids.size === 1 ? [...uuids][0] : undefined;
+	};
+	return input.slice(0, WORLD_ALERTS_MAX).map((a) => {
+		const scope = typeof a?.scope === "string" ? a.scope : "";
+		const vm = scope && scope !== "host" ? uuidOf(scope) : undefined;
+		return { duty: String(a?.duty ?? "").slice(0, 80), text: String(a?.text ?? "").slice(0, WORLD_ALERT_TEXT_MAX),
+			...(vm ? { vm } : {}), ...(typeof a?.fp === "string" && FP_RE.test(a.fp) ? { fp: a.fp } : {}) };
+	});
+}
 
 // ---- the verb list ---------------------------------------------------------------------------------------------------
 
@@ -224,9 +259,9 @@ export type WorldRecord = { attach(submission: string): void };
  * the submission have finished, whichever comes last. Nothing here is awaited by the investigation and nothing throws:
  * a capture that never ends saves nothing and costs nothing (its timer ends it at the budget anyway); a failure of any kind
  * is logged once per investigation and counted (noteWorldFailure). A run that is never submitted (attach not called)
- * saves nothing.
+ * saves nothing. `alerts` (RSI R1 E6): the alerts the run was started for, kept in the snapshot (worldAlerts).
  */
-export function startWorldRecord(conversation: string, deps: WorldDeps): WorldRecord {
+export function startWorldRecord(conversation: string, deps: WorldDeps, alerts?: readonly WorldAlertInput[]): WorldRecord {
 	let failed = false;
 	const fail = (what: string, e?: unknown) => {
 		if (failed) return; // once per investigation
@@ -242,6 +277,11 @@ export function startWorldRecord(conversation: string, deps: WorldDeps): WorldRe
 			.then((s) => {
 				// A snapshot in which not even `vms` was answered is a failed capture (the broker was unreachable): count it, still save.
 				if (!Object.values(s.verbs).some((r) => r.ok)) fail("no verb answered");
+				// RSI R1 E6: the alerts, their scopes resolved through this snapshot's own VM list. A failure here only loses them.
+				if (alerts?.length) {
+					try { const v = s.verbs["vms"]; return { ...s, alerts: worldAlerts(alerts, v && v.ok ? v.body : undefined) }; }
+					catch { return s; }
+				}
 				return s;
 			}, (e) => { fail("capture", e); return undefined; });
 	} catch (e) { fail("capture", e); snapP = Promise.resolve(undefined); }

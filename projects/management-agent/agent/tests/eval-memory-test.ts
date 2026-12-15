@@ -10,7 +10,8 @@ import path from "node:path";
 // skills.ts loads site.ts, which refuses to load without these: documentation values only, set BEFORE the dynamic imports.
 Object.assign(process.env, { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" });
 const { createMemory } = await import("../../broker/memory.ts");
-const { loadMemoryCopy, memoryHashOf, currentAsOf, matchEntries, caseTime, memoryLinesFor, withMemorySection } = await import("../eval/memory-asof.ts");
+const { loadMemoryCopy, memoryHashOf, currentAsOf, matchEntries, caseTime, memoryLinesFor, withMemorySection, scopeOfAlert, scopeByName, withWorldAlerts } = await import("../eval/memory-asof.ts");
+const { recordAlert } = await import("../src/ledger.ts");
 const { promptFor, memoryLinesOfCase, REPLAY_CONTEXT, parseTriagePrompt } = await import("../eval/replay.ts");
 const { triagePrompt } = await import("../src/triage-prompt.ts");
 const { fingerprint, normaliseAlert } = await import("../src/ledger.ts");
@@ -99,6 +100,56 @@ check("before the first entry, and with an unreadable or missing time: nothing (
 	check("an owner case has no recorded time: memory lines are none matching and both variants are the recorded question", memoryLinesOfCase(owner, all).join() === MEMORY_NONE && promptFor(owner, memoryLinesOfCase(owner, all)).text === promptFor(owner, [MEMORY_NONE]).text);
 	const unparsed: Case = { ...c, prompt: "HEADER\n\ntail" };
 	check("a prompt that does not parse gets none matching", memoryLinesOfCase(unparsed, all).join() === MEMORY_NONE);
+}
+
+// ---- RSI R1 E6: the alert's scope (world record, else the one VM named in the text), fingerprints and subject ----------
+{
+	const UUID_A = "11111111-1111-4111-8111-111111111111", UUID_B = "22222222-2222-4222-8222-222222222222", UUID_C = "33333333-3333-4333-8333-333333333333";
+	const names = new Map([[UUID_A, "web-01"], [UUID_B, "web-010"], [UUID_C, "db-01"]]);
+	const A = (text: string, extra: object = {}) => ({ at: "2026-12-12T09:00:00.000Z", duty: "inventory", text, ...extra });
+	check("scopeOfAlert: the world record's vm wins (even when the text names another VM)", scopeOfAlert(A("db-01 down", { vm: UUID_A.toUpperCase() }), names) === UUID_A);
+	check("scopeOfAlert: an old record (no vm) with ONE VM name in the text gives that VM's uuid (web-01 is not web-010)", scopeOfAlert(A("unit failed on web-01."), names) === UUID_A && scopeOfAlert(A("unit failed on web-010"), names) === UUID_B);
+	check("scopeOfAlert: two VM names in the text give host; the same name twice is one VM", scopeOfAlert(A("web-01 cannot reach db-01"), names) === "host" && scopeOfAlert(A("web-01: web-01 restarted"), names) === UUID_A);
+	check("scopeOfAlert: no VM named, or a name two VMs share, gives host", scopeOfAlert(A("fan 3 at 92 %"), names) === "host"
+		&& scopeOfAlert(A("web-01 down"), new Map([[UUID_A, "web-01"], [UUID_B, "web-01"]])) === "host");
+	check("scopeByName: the scope as the ledger knows it (the VM name), host otherwise; an unknown recorded uuid is host", scopeByName(names)(A("x on db-01")) === "db-01" && scopeByName(names)(A("fan")) === "host" && scopeByName(names)(A("x", { vm: "44444444-4444-4444-8444-444444444444" })) === "host");
+
+	// Entries keyed on the ledger ids the live agent gives (ledger.ts recordAlert), not on a hash this module builds.
+	const T_UNIT = "inventory: unit nginx.service failed on web-01", T_GUARD = "guard G2 web-01: pause (probe seen)";
+	const lid = (duty: string, ev: object) => recordAlert({ byId: {} } as any, duty, { level: "alert", ...ev } as any, Date.parse("2026-12-12T09:00:00Z")).id;
+	const FP_VM = lid("inventory", { text: T_UNIT, scope: "web-01", subject: "web-01" });
+	const FP_GUARD = lid("guard", { text: T_GUARD, scope: "web-01", subject: "G2" });
+	let t = new Date("2026-12-11T00:00:00.000Z");
+	const st = createMemory(path.join(tmp, "store-e6"), { now: () => t, scrub: (x) => x, planExists: () => true });
+	const body = (match: object, title: string) => ({ match, title, cause: `${title} cause.`, fix: `${title} fix.`, plans: [], refs: [] });
+	st.append("entry", body({ fingerprints: [FP_VM] }, "Unit lesson"), { author: "claude-code" });                            // m1
+	st.append("entry", body({ fingerprints: [FP_GUARD] }, "Guard lesson"), { author: "claude-code" });                        // m2
+	st.append("entry", body({ duty: "inventory", pattern: "*nginx*", subject: "web-01" }, "Web-01 pattern"), { author: "claude-code" }); // m3
+	const e6copy = path.join(tmp, "e6-copy.jsonl"); fs.copyFileSync(st.entriesFile, e6copy);
+	const e6 = loadMemoryCopy(e6copy);
+	const unit = [{ at: "2026-12-12T09:00:00.000Z", duty: "inventory", text: T_UNIT }];
+	check("before E6 (no scope): the per-VM fingerprint entry and the web-01 pattern entry match nothing (the RED case)", ids(matchEntries(e6, unit)) === "");
+	check("a per-VM fingerprint entry now matches its case (scope from the one VM in the text; subject = scope for the pattern entry)", ids(matchEntries(e6, unit, scopeByName(names))) === "m1,m3", ids(matchEntries(e6, unit, scopeByName(names))));
+	const guard = [{ at: "2026-12-12T09:00:00.000Z", duty: "guard", text: T_GUARD }];
+	check("the known limit: a guard alert (subject = rule) cannot be rebuilt from its text", ids(matchEntries(e6, guard, scopeByName(names))) === "");
+	const joined = withWorldAlerts(guard, [{ duty: "guard", text: "cut or scrubbed text", vm: UUID_A, fp: FP_GUARD }]);
+	check("withWorldAlerts joins the recorded vm and fp by index; the recorded fp then matches exactly", joined[0].vm === UUID_A && joined[0].fp === FP_GUARD && joined[0].text === T_GUARD && ids(matchEntries(e6, joined, scopeByName(names))) === "m2");
+	check("withWorldAlerts: a count or duty mismatch, or malformed fields, join nothing", withWorldAlerts(guard, [{ duty: "health", text: "x", fp: FP_GUARD }])[0].fp === undefined
+		&& withWorldAlerts(guard, [])[0].fp === undefined && withWorldAlerts(guard, [{ duty: "guard", text: "x", fp: "nothex", vm: "web-01" }]).every((a) => a.fp === undefined && a.vm === undefined));
+	// Parity with the broker's own matching when both get what the live context would send (fingerprint + subject = scope).
+	const dir3 = path.join(tmp, "store3"); fs.mkdirSync(dir3, { recursive: true, mode: 0o700 });
+	fs.copyFileSync(e6copy, path.join(dir3, "entries.jsonl")); fs.chmodSync(path.join(dir3, "entries.jsonl"), 0o600);
+	const live3 = createMemory(dir3, { now: () => new Date(), scrub: (x) => x, planExists: () => true });
+	const liveIds = ids(live3.matching([{ duty: "inventory", text: normaliseAlert(T_UNIT), fingerprint: FP_VM, subject: "web-01" }, { duty: "guard", text: normaliseAlert(T_GUARD), fingerprint: FP_GUARD, subject: "web-01" }]));
+	const ours = ids(matchEntries(e6, [...withWorldAlerts(unit, [{ duty: "inventory", text: T_UNIT, vm: UUID_A, fp: FP_VM }]), ...joined], scopeByName(names)));
+	check("with recorded fps and VM scopes, matchEntries agrees with the broker's matching", ours === liveIds && ours !== "", `${ours} vs ${liveIds}`);
+	// memoryLinesOfCase with the case's world: the snapshot's VM list and recorded alerts are used.
+	const world: any = { version: 1, at: "2026-12-12T09:00:00.000Z", conversation: "incident-guard-1", submission: "900", dropped: [], ms: 1,
+		verbs: { vms: { ok: true, body: [{ name: "web-01", uuid: UUID_A }] } }, alerts: [{ duty: "guard", text: T_GUARD, vm: UUID_A, fp: FP_GUARD }] };
+	const gc: Case = { id: "t-900", kind: "triage", source: "900", world: "900", reference: "", calls: [], prompt: triagePrompt(guard, 0, REPLAY_CONTEXT) };
+	check("memoryLinesOfCase: without the world none matching; with it the recorded fp serves m2", memoryLinesOfCase(gc, e6).join() === MEMORY_NONE && memoryLinesOfCase(gc, e6, world)[0]?.startsWith("m2 "), memoryLinesOfCase(gc, e6, world).join("|"));
+	const { SCORER_VERSION } = await import("../eval/run.ts");
+	check("SCORER_VERSION moved with memory-asof.ts (pre-E6 value 686bf419d8fc)", /^[0-9a-f]{12}$/.test(SCORER_VERSION) && SCORER_VERSION !== "686bf419d8fc", SCORER_VERSION);
 }
 
 // ---- a broken copy fails closed ----------------------------------------------------------------------------------------

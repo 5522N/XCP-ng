@@ -200,6 +200,26 @@ const snapA = { version: 1 as const, at: "2026-12-14T10:00:00.000Z", conversatio
 	let threw = false; try { r7.attach("5"); await sleep(30); } catch { threw = true; }
 	check("record: even a throwing counter, logger and speed reader never throw out", !threw);
 
+	// RSI R1 E6: the alerts the run was started for, kept with the snapshot; the scope (a VM name) resolved to a uuid through the
+	// snapshot's own VM list, by exact unique name only; the ledger fingerprint kept when it is 16 hex.
+	const UA = "11111111-1111-4111-8111-111111111111", UB = "22222222-2222-4222-8222-222222222222", UC = "33333333-3333-4333-8333-333333333333";
+	const VMU = [{ name: "web-01", uuid: UA.toUpperCase() }, { name: "web-010", uuid: UB }, { name: "dup", uuid: UB }, { name: "dup", uuid: UC }];
+	const alertSaves: any[] = [];
+	const ra = W.startWorldRecord("incident-inventory-3", { ...base({ get: async (v: string) => (v === "vms" ? VMU : { v }) }), save: async (_d: string, _id: string, sn: any) => { alertSaves.push(sn); } },
+		[{ duty: "inventory", text: "unit failed on web-01", scope: "web-01", fp: "0123456789abcdef" }, { duty: "health", text: "fan 3", scope: "host", fp: "NOT-HEX" },
+			{ duty: "guard", text: "x", scope: "dup" }, { duty: "guard", text: "y", scope: "web-0" }, { duty: "autopilot", text: "z" }]);
+	ra.attach("4242"); await sleep(60);
+	const al = alertSaves[0]?.alerts;
+	check("record: alerts kept in order; the scope web-01 becomes its uuid (lower-case), exact name only (not web-010)", al?.length === 5 && al[0].vm === UA && al[0].fp === "0123456789abcdef" && al[0].duty === "inventory" && al[0].text === "unit failed on web-01", J(al));
+	check("record: host, a name two VMs share, a name no VM has, and no scope get no vm; a malformed fp is left out", [1, 2, 3, 4].every((i) => al?.[i] && al[i].vm === undefined) && al?.[1].fp === undefined && al?.[2].fp === undefined, J(al));
+	const noAlerts: any[] = [];
+	const rn = W.startWorldRecord("incident-x-9", { ...base(), save: async (_d: string, _id: string, sn: any) => { noAlerts.push(sn); } });
+	rn.attach("4243"); await sleep(60);
+	check("record: no alerts given, no alerts field (an explanation of a rise or a stretch)", noAlerts.length === 1 && !("alerts" in noAlerts[0]));
+	check("worldAlerts: no VM list (the vms read failed) gives no vm; at most WORLD_ALERTS_MAX alerts, texts cut", W.worldAlerts([{ duty: "d", text: "t", scope: "web-01" }], undefined)[0].vm === undefined
+		&& W.worldAlerts(Array.from({ length: 30 }, () => ({ duty: "d", text: "x".repeat(5000) })), VMU).length === W.WORLD_ALERTS_MAX
+		&& W.worldAlerts([{ duty: "d", text: "x".repeat(5000) }], VMU)[0].text.length === W.WORLD_ALERT_TEXT_MAX);
+
 	// the failure count the self duty shows
 	W.resetWorldFailures();
 	const T = 1_000_000_000;

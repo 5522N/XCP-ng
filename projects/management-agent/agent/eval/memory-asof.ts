@@ -11,18 +11,73 @@
 // broker/memory.ts (a pure module: importing it starts nothing). This file lives under agent/eval, which runs on the Mac and
 // is not part of the container image, so the "src/ never imports broker/" rule is not touched.
 //
-// Limits: the recorded prompt carries the alerts' duty, text and time only. The ledger fingerprint is rebuilt from duty and
-// text with scope "host" (a case about one VM may therefore miss an entry that matches by fingerprint alone, never the
-// reverse), and the alert subject is "host" as the live context uses when an alert has no scope. Owner cases and triage
-// prompts that do not parse carry no time and are replayed without memory (both variants read "none matching").
+// The alert's scope (RSI R1 experiment E6). The recorded prompt carries the alerts' duty, text and time only. Since R1 the
+// world record (world.ts) also keeps, per alert, the EXACT ledger fingerprint the agent held (`fp`) and the uuid of the VM the
+// alert was scoped to (`vm`); withWorldAlerts joins them onto the prompt's alerts. The matcher then uses, per alert:
+//   - the recorded `fp` when there is one (exactly what the live context sent the broker);
+//   - else a fingerprint REBUILT from duty and text with the alert's scope: the recorded VM, or the single as-of VM whose name
+//     appears in the text as a whole token (scopeOfAlert), else "host". A VM-scoped rebuild adds both shapes the ledger can
+//     have hashed without a separate subject (subject absent, and subject = the VM name as duties.ts diff(..., "vm") sets it).
+//     KNOWN LIMIT: an event whose subject is something else (the guard's rule, the inventory's problem key, the autopilot's
+//     runbook) cannot be rebuilt from its text, so an old case (no recorded fp) misses such an entry, never the reverse;
+//   - the subject for pattern matches is the scope's VM NAME (as the live triage context sends `subject: scope`), or "host".
+// Without a scope function (callers that have no world) every alert is "host", as before R1. Owner cases and triage prompts
+// that do not parse carry no time and are replayed without memory (both variants read "none matching").
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { cleanText, entryHash, globMatch, MATCH_MAX, ZERO_HASH, type MemoryEntry } from "../../broker/memory.ts";
 import { fingerprint, normaliseAlert } from "../src/ledger.ts";
 import { flat, MATCH_TEXT_MAX, MEMORY_CONTEXT_MAX, MEMORY_NONE, MEMORY_SECTION, memoryFacts, memorySectionLines } from "../src/memory-view.ts";
 
-/** One alert as the matcher takes it (the broker's MemoryAlert, without a subject check beyond "host"). */
-export type AsOfAlert = { at: string; duty: string; text: string };
+/** One alert as the matcher takes it. `vm` (a VM uuid) and `fp` (the ledger fingerprint, 16 hex) come from the case's world
+ *  record when it has them (withWorldAlerts); recorded prompts alone carry neither. */
+export type AsOfAlert = { at: string; duty: string; text: string; vm?: string; fp?: string };
+/** One alert of a world record (world.ts WorldAlert), as far as the matcher reads it. */
+export type RecordedAlert = { duty: string; text: string; vm?: string; fp?: string };
+
+const FP_RE = /^[0-9a-f]{16}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** True when `name` appears in `text` as a whole token: not preceded by a letter, digit, "_", "." or "-", and not followed by
+ *  one of those either (a "." counts as the end of a sentence unless a name character follows it), so web-01 is not found in
+ *  web-010, my-web-01 or web-01.lab but is in "failed on web-01.". Case-insensitive; an empty name is never found. */
+export function nameInText(name: string, text: string): boolean {
+	if (!name) return false;
+	return new RegExp(`(?<![A-Za-z0-9_.-])${escapeRe(name)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`, "i").test(text);
+}
+
+/**
+ * The scope of an alert as a VM uuid, or "host". `vmNames` is the as-of VM list (uuid -> name: world-replay.ts worldVmNames).
+ * The world record's `vm` wins when present; else the uuid of the ONE VM whose name appears in the text as a whole token
+ * (two different VMs named, or a name two VMs share: "host", never a guess); else "host".
+ */
+export function scopeOfAlert(a: AsOfAlert, vmNames: ReadonlyMap<string, string>): string {
+	if (typeof a.vm === "string" && UUID_RE.test(a.vm.toLowerCase())) return a.vm.toLowerCase();
+	const hits = new Set<string>();
+	for (const [uuid, name] of vmNames) if (nameInText(name, String(a.text ?? ""))) hits.add(uuid);
+	return hits.size === 1 ? [...hits][0] : "host";
+}
+
+/** The scope function matchEntries takes, for one case: its alert's scope as the ledger knows it, i.e. the VM's NAME (or
+ *  "host"). A recorded uuid that is not in the as-of list has no name to hash: "host" (its recorded fp still matches). */
+export function scopeByName(vmNames: ReadonlyMap<string, string>): (a: AsOfAlert) => string {
+	return (a) => { const u = scopeOfAlert(a, vmNames); return u === "host" ? "host" : (vmNames.get(u) ?? "host"); };
+}
+
+/**
+ * The prompt's alerts with the world record's `vm` and `fp` joined on. main.ts builds both lists from the same batch in the
+ * same order, so they are joined BY INDEX, and only when the counts are equal and every duty agrees (the texts may differ:
+ * the prompt's are scrubbed and cut). Otherwise, or with no recorded alerts, the prompt's alerts are returned unchanged.
+ * A recorded `fp` or `vm` of the wrong shape is left out.
+ */
+export function withWorldAlerts(alerts: readonly AsOfAlert[], recorded: readonly RecordedAlert[] | undefined): AsOfAlert[] {
+	if (!recorded || recorded.length !== alerts.length || alerts.some((a, i) => String(recorded[i]?.duty) !== String(a.duty))) return alerts.map((a) => ({ ...a }));
+	return alerts.map((a, i) => {
+		const r = recorded[i];
+		return { ...a, ...(typeof r.vm === "string" && UUID_RE.test(r.vm.toLowerCase()) ? { vm: r.vm.toLowerCase() } : {}), ...(typeof r.fp === "string" && FP_RE.test(r.fp) ? { fp: r.fp } : {}) };
+	});
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const idNum = (id: string): number => Number(id.slice(1));
@@ -80,16 +135,25 @@ export function currentAsOf(all: readonly MemoryEntry[], atIso: string | null): 
  * Of `current`, the entries that fit the alerts, as the broker's `matching` ranks them (fingerprint-exact first, then duty +
  * pattern with a subject-specific entry before a general one, newest first inside a rank), at most MATCH_MAX. The same rules
  * as broker/memory.ts `matching` (tests/eval-memory-test.ts runs both over one copy and compares them).
+ * `scopeOf` (RSI R1 E6) gives each alert's scope as the ledger knows it (a VM NAME, or "host": scopeByName); absent, every
+ * alert is "host". See the header for how the fingerprints and the subject follow from it.
  */
-export function matchEntries(current: readonly MemoryEntry[], alerts: readonly AsOfAlert[]): MemoryEntry[] {
-	const as = alerts.map((a) => ({
-		duty: String(a.duty ?? "").toLowerCase(),
-		// As the live context sends it (memory-view.ts memoryMatchVerb: flattened, cut to MATCH_TEXT_MAX) and as the broker reads it.
-		text: cleanText(flat(normaliseAlert(String(a.text ?? "")), MATCH_TEXT_MAX), false).replace(/ {2,}/g, " "),
-		fingerprint: fingerprint(String(a.duty ?? ""), String(a.text ?? "")),
-		subject: "host",
-	}));
-	const fps = new Set(as.map((a) => a.fingerprint));
+export function matchEntries(current: readonly MemoryEntry[], alerts: readonly AsOfAlert[], scopeOf?: (a: AsOfAlert) => string): MemoryEntry[] {
+	const fps = new Set<string>();
+	const as = alerts.map((a) => {
+		const duty = String(a.duty ?? ""), raw = String(a.text ?? "");
+		const scope = (scopeOf ? scopeOf(a) : "host") || "host";
+		if (typeof a.fp === "string" && FP_RE.test(a.fp)) fps.add(a.fp); // the exact ledger id the agent held
+		else if (scope === "host") fps.add(fingerprint(duty, raw));
+		else { fps.add(fingerprint(duty, raw, scope)); fps.add(fingerprint(duty, raw, scope, scope)); }
+		return {
+			duty: duty.toLowerCase(),
+			// As the live context sends it (memory-view.ts memoryMatchVerb: flattened, cut to MATCH_TEXT_MAX) and as the broker reads it.
+			text: cleanText(flat(normaliseAlert(raw), MATCH_TEXT_MAX), false).replace(/ {2,}/g, " "),
+			// The live context sends the scope as the subject (triage-context.ts); the broker compares it lower-case.
+			subject: scope.toLowerCase(),
+		};
+	});
 	const ranked: { e: MemoryEntry; rank: number }[] = [];
 	for (const e of current) {
 		const m = e.match;
@@ -112,8 +176,8 @@ export function caseTime(alerts: readonly AsOfAlert[]): string | null {
 
 /** The CONFIRMED MEMORY section's value lines for a case: the entries current at its time that match its alerts, rendered by
  *  the live code (memory-view.ts), or the fixed "none matching" line. */
-export function memoryLinesFor(all: readonly MemoryEntry[], alerts: readonly AsOfAlert[]): string[] {
-	const hits = matchEntries(currentAsOf(all, caseTime(alerts)), alerts);
+export function memoryLinesFor(all: readonly MemoryEntry[], alerts: readonly AsOfAlert[], scopeOf?: (a: AsOfAlert) => string): string[] {
+	const hits = matchEntries(currentAsOf(all, caseTime(alerts)), alerts, scopeOf);
 	if (!hits.length) return [MEMORY_NONE];
 	const facts = memoryFacts({ current: hits });
 	return facts.entries.length ? memorySectionLines(facts.entries, MEMORY_CONTEXT_MAX) : [MEMORY_NONE];

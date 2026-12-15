@@ -1,19 +1,22 @@
-// match-census.ts: which current memory entries the eval's matcher can ever serve to a case (RSI R1 Task 1, experiment E6).
+// match-census.ts: which current memory entries the eval's matcher can serve to a case (RSI R1 Task 1, experiment E6).
 //
-// The trial of a lesson (R1) replays the past cases its match selects. Last night 0 of 27 cases matched any of the current
-// entries; one suspected reason is that memory-asof.ts rebuilds each alert's ledger fingerprint with scope "host", while
-// the live ledger hashes a VM-scoped alert with its VM name (and the event's subject). This census counts, per CURRENT
-// entry (the head of each chain in the copy, retractions applied), how many cases it matches:
-//   - pattern:      by duty + pattern (+ subject), the way memory-asof.ts matchEntries checks rank 1/2;
-//   - fingerprint:  by an exact fingerprint, as matchEntries rebuilds it today;
-//   - perVm:        by a fingerprint rebuilt with a VM scope instead: for each alert, each VM name of the case (the world
-//                   snapshot's VM list, else the VM records of its recorded calls) that appears in the alert text as a
-//                   whole token, hashed as scope = that name with subject absent and with subject = that name (the shape of
-//                   duties.ts diff(..., "vm") events). An ESTIMATE: events whose subject is something else (the guard's
-//                   rule, the inventory's problem key, the autopilot's runbook) cannot be rebuilt from the text, so a
-//                   per-VM entry of those duties still counts as matching nothing here.
-// `perVmOnly` = the entry has fingerprints, matches no case by pattern or by today's fingerprint, and matches at least one
-// case by a VM-scoped fingerprint: the entries E6's fix can bring into trials.
+// The trial of a lesson (R1) replays the past cases its match selects. Before E6, memory-asof.ts rebuilt every alert's ledger
+// fingerprint with scope "host", while the live ledger hashes a VM-scoped alert with its VM name and the event's subject.
+// Since E6 the replay uses the fingerprint the world record kept (`fp`), else a rebuild with the alert's VM scope
+// (memory-asof.ts header). This census counts, per CURRENT entry (the head of each chain in the copy, retractions applied),
+// how many cases it matches, before and after that change, in one run:
+//   - patternHost / host:    by pattern (subject "host") / by fingerprint, as before E6: the prompt's alerts, scope "host";
+//   - pattern / fingerprint: the same as the replay serves them now: recorded fp and VM joined from the case's world
+//                            snapshot (withWorldAlerts), scope from its VM list (scopeByName); a case with no snapshot
+//                            stays "host";
+//   - perVm:                 an ESTIMATE of what a VM scope could reach even without a recorded fp or a world: for each alert,
+//                            each VM name of the case (the snapshot's VM list, else the VM records of its recorded calls)
+//                            that appears in the text as a whole token, hashed as scope = that name with subject absent and
+//                            with subject = that name (duties.ts diff(..., "vm")). Events whose subject is something else
+//                            (guard rule, inventory problem key, autopilot runbook) cannot be rebuilt from the text.
+// `perVmOnly` = the entry has fingerprints, matched no case before E6 (patternHost 0, host 0), and matches at least one case
+// now (fingerprint) or by the estimate (perVm): the entries a per-VM scope brings (or could bring) into trials.
+// Totals also say how many cases carried a recorded fp ("fp recorded") and how many were matched by rebuild only ("rebuilt").
 //
 // Matching ignores time on purpose: a trial tests a lesson on past cases whatever the lesson's date (memory-asof.ts
 // currentAsOf decides what a REPLAY is served; that is not the question here).
@@ -29,25 +32,17 @@ import path from "node:path";
 import type { MemoryEntry } from "../../broker/memory.ts";
 import { loadCases, type Case } from "./cases.ts";
 import { vmNamesOf } from "./case-facts.ts";
-import { currentAsOf, loadMemoryCopy, matchEntries, type AsOfAlert } from "./memory-asof.ts";
-import { loadCaseWorld, worldVmNames } from "./world-replay.ts";
+import { currentAsOf, loadMemoryCopy, matchEntries, nameInText, scopeByName, withWorldAlerts, type AsOfAlert } from "./memory-asof.ts";
+import { loadCaseWorld, worldAlertsOf, worldVmNames } from "./world-replay.ts";
 import { fingerprint } from "../src/ledger.ts";
 
+export { nameInText };
+
 /** One current entry's counts (cases, not alerts: a case with three matching alerts counts once). */
-export type CensusRow = { id: string; pattern: number; fingerprint: number; perVm: number; perVmOnly: boolean };
+export type CensusRow = { id: string; patternHost: number; host: number; pattern: number; fingerprint: number; perVm: number; perVmOnly: boolean };
 
 /** A parser for a triage prompt's alerts (replay.ts parseTriagePrompt, injected: replay.ts needs the SITE_* environment). */
 export type AlertParser = (prompt: string) => { alerts: AsOfAlert[] } | null;
-
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** True when `name` appears in `text` as a whole token: not preceded by a letter, digit, "_", "." or "-", and not
- *  followed by one of those either (a "." counts as the end of a sentence unless a name character follows it), so web-01 is
- *  not found in web-010, my-web-01 or web-01.lab but is in "failed on web-01.". Case-insensitive (alert texts and VM names are compared as typed elsewhere,
- *  but a census must not miss a name for its case). */
-export function nameInText(name: string, text: string): boolean {
-	if (!name) return false;
-	return new RegExp(`(?<![A-Za-z0-9_.-])${escapeRe(name)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`, "i").test(text);
-}
 
 /** The entry with only its fingerprints, or only its pattern part (so each can be matched alone by matchEntries). */
 const fpOnly = (e: MemoryEntry): MemoryEntry | null => (e.match.fingerprints?.length ? { ...e, match: { fingerprints: e.match.fingerprints } } : null);
@@ -67,42 +62,55 @@ function perVmFingerprints(a: AsOfAlert, names: readonly string[]): Set<string> 
 	return out;
 }
 
+type Prepared = { plain: AsOfAlert[]; joined: AsOfAlert[]; scopeOf?: (a: AsOfAlert) => string; vmFps: Set<string>; fpRecorded: boolean };
+
 /**
  * The census. `entries` is the verified copy (loadMemoryCopy); the current entries are its chain heads after every line.
  * Cases that are not triage cases, or whose prompt does not parse, have no alerts and match nothing. `worldDir` is where the
- * case's world snapshots are (a case without one uses the VM names of its recorded calls).
+ * cases' world snapshots are. `parse` is replay.ts parseTriagePrompt (injected so this module loads without SITE_* values).
  */
 export function census(cases: readonly Case[], entries: readonly MemoryEntry[], worldDir: string, parse: AlertParser): CensusRow[] {
-	const last = entries.reduce((t, e) => Math.max(t, Date.parse(e.at) || 0), 0);
-	const current = currentAsOf(entries, new Date(last).toISOString());
-	// Per case once: its alerts and its VM names (the world's list first, the tape's records added).
-	const prepared = cases.map((c) => {
+	return censusWith(prepare(cases, worldDir, parse), entries);
+}
+
+function prepare(cases: readonly Case[], worldDir: string, parse: AlertParser): Prepared[] {
+	return cases.map((c): Prepared | null => {
 		const p = c.kind === "triage" ? parse(c.prompt) : null;
 		if (!p || !p.alerts.length) return null;
 		const { world } = loadCaseWorld(c, worldDir);
-		const names = [...new Set([...worldVmNames(world).values(), ...vmNamesOf(c)])];
+		const vmNames = worldVmNames(world);
+		const joined = world ? withWorldAlerts(p.alerts, worldAlertsOf(world)) : p.alerts;
+		const names = [...new Set([...vmNames.values(), ...vmNamesOf(c)])];
 		const vmFps = new Set<string>();
 		for (const a of p.alerts) for (const f of perVmFingerprints(a, names)) vmFps.add(f);
-		return { alerts: p.alerts, vmFps };
-	}).filter((x): x is { alerts: AsOfAlert[]; vmFps: Set<string> } => x !== null);
+		return { plain: p.alerts, joined, ...(world ? { scopeOf: scopeByName(vmNames) } : {}), vmFps, fpRecorded: joined.some((a) => typeof a.fp === "string") };
+	}).filter((x): x is Prepared => x !== null);
+}
+
+function censusWith(prepared: readonly Prepared[], entries: readonly MemoryEntry[]): CensusRow[] {
+	const last = entries.reduce((t, e) => Math.max(t, Date.parse(e.at) || 0), 0);
+	const current = currentAsOf(entries, new Date(last).toISOString());
 	return current.map((e) => {
 		const fe = fpOnly(e), pe = patternOnly(e);
-		let pattern = 0, fp = 0, perVm = 0;
+		let patternHost = 0, host = 0, pattern = 0, fp = 0, perVm = 0;
 		for (const c of prepared) {
-			if (pe && matchEntries([pe], c.alerts).length) pattern++;
-			if (fe && matchEntries([fe], c.alerts).length) fp++;
+			if (pe && matchEntries([pe], c.plain).length) patternHost++;
+			if (fe && matchEntries([fe], c.plain).length) host++;
+			if (pe && matchEntries([pe], c.joined, c.scopeOf).length) pattern++;
+			if (fe && matchEntries([fe], c.joined, c.scopeOf).length) fp++;
 			if (fe && fe.match.fingerprints!.some((f) => c.vmFps.has(f))) perVm++;
 		}
-		return { id: e.id, pattern, fingerprint: fp, perVm, perVmOnly: !!fe && pattern === 0 && fp === 0 && perVm > 0 };
+		return { id: e.id, patternHost, host, pattern, fingerprint: fp, perVm, perVmOnly: !!fe && patternHost === 0 && host === 0 && (fp > 0 || perVm > 0) };
 	});
 }
 
-/** The totals the task report records. */
-export function censusTotals(rows: readonly CensusRow[], cases: number, triageParsed: number) {
+/** The totals the task report records. `fpRecorded`: parsed triage cases whose world record carried at least one fp. */
+export function censusTotals(rows: readonly CensusRow[], cases: number, triageParsed: number, fpRecorded = 0) {
 	return {
-		cases, triage_parsed: triageParsed, entries_current: rows.length,
-		matching_some_case: rows.filter((r) => r.pattern + r.fingerprint > 0).length,
-		matching_none: rows.filter((r) => r.pattern + r.fingerprint === 0).length,
+		cases, triage_parsed: triageParsed, fp_recorded: fpRecorded, rebuilt: triageParsed - fpRecorded, entries_current: rows.length,
+		matching_before: rows.filter((r) => r.patternHost + r.host > 0).length,
+		matching_now: rows.filter((r) => r.pattern + r.fingerprint > 0).length,
+		matching_none_now: rows.filter((r) => r.pattern + r.fingerprint === 0).length,
 		per_vm_only: rows.filter((r) => r.perVmOnly).length,
 	};
 }
@@ -139,12 +147,18 @@ export async function main(argv: readonly string[], out: (s: string) => void = (
 	let parse: AlertParser;
 	try { parse = (await import("./replay.ts")).parseTriagePrompt as AlertParser; }
 	catch { err("census: replay.ts does not load (export the SITE_* values as run.sh does)"); return 65; }
-	const rows = census(cases, entries, world, parse);
-	const parsed = cases.filter((c) => c.kind === "triage" && !!parse(c.prompt)?.alerts.length).length;
-	const totals = censusTotals(rows, cases.length, parsed);
+	// loadCaseWorld warns on stderr naming the CASE; those lines are held back here and only counted.
+	let held = 0;
+	const write = process.stderr.write.bind(process.stderr);
+	(process.stderr as any).write = () => { held++; return true; };
+	let prepared: Prepared[];
+	try { prepared = prepare(cases, world, parse); } finally { (process.stderr as any).write = write; }
+	if (held) err(`census: ${held} world snapshot warning(s) held back (they name cases); those cases count without a snapshot`);
+	const rows = censusWith(prepared, entries);
+	const totals = censusTotals(rows, cases.length, prepared.length, prepared.filter((p) => p.fpRecorded).length);
 	if (json) { out(JSON.stringify({ totals, rows })); return 0; }
-	out(`census: ${totals.cases} cases (${totals.triage_parsed} triage with alerts), ${totals.entries_current} current entries: ${totals.matching_some_case} match some case, ${totals.matching_none} match none, ${totals.per_vm_only} of those only by a per-VM fingerprint`);
-	for (const r of rows) out(`${r.id} pattern=${r.pattern} fingerprint=${r.fingerprint} per_vm=${r.perVm}${r.perVmOnly ? " per_vm_only" : ""}`);
+	out(`census: ${totals.cases} cases (${totals.triage_parsed} triage with alerts: ${totals.fp_recorded} fp recorded, ${totals.rebuilt} rebuilt), ${totals.entries_current} current entries: ${totals.matching_before} matched some case before E6, ${totals.matching_now} now, ${totals.matching_none_now} none now, ${totals.per_vm_only} only by a per-VM fingerprint`);
+	for (const r of rows) out(`${r.id} before: pattern=${r.patternHost} fingerprint=${r.host} now: pattern=${r.pattern} fingerprint=${r.fingerprint} per_vm_estimate=${r.perVm}${r.perVmOnly ? " per_vm_only" : ""}`);
 	return 0;
 }
 

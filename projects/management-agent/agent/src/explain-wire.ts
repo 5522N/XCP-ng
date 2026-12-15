@@ -99,7 +99,7 @@ export type ExplainDeps = {
 	/** RSI R0 (spec section 1): start recording the world (the raw broker bodies the read tools would answer) for this run's
 	 *  conversation, concurrently with the context read; `attach(id)` is called once the run is submitted. It must never throw
 	 *  and the run never waits for it (world.ts startWorldRecord). Absent: nothing is recorded. */
-	world?(conversation: string): { attach(submission: string): void };
+	world?(conversation: string, alerts?: readonly { duty: string; text: string; scope?: string; fp?: string }[]): { attach(submission: string): void };
 	/** The store file (/data/explanations.json in the agent's volume). */ store: string;
 	now(): number;
 	/** The model id recorded with each answer. */ model?: string;
@@ -493,7 +493,11 @@ export function createExplainEngine(deps: ExplainDeps) {
 		// RSI R0: the world record starts now, beside the context read in buildPrompt, and is never awaited (a capture that never
 		// ends costs the run nothing). A throw from the hook is swallowed: recording must not fail an explanation.
 		let worldRec: { attach(submission: string): void } | undefined;
-		try { worldRec = deps.world?.(job.conv); } catch { worldRec = undefined; }
+		// RSI R1 E6: a feed item's alert (its duty, text, scope and ledger fingerprint) is kept with the snapshot; a rise or an
+		// unusual stretch has no alert and passes none.
+		const sn: any = job.resolved.kind === "feed" ? job.resolved.snapshot : undefined;
+		const alerts = sn ? [{ duty: String(sn.duty), text: String(sn.text), ...(typeof sn.scope === "string" ? { scope: sn.scope } : {}), ...(typeof sn.fp === "string" ? { fp: sn.fp } : {}) }] : undefined;
+		try { worldRec = deps.world?.(job.conv, alerts); } catch { worldRec = undefined; }
 		try {
 			const built = await buildPrompt(job.resolved);
 			given = built.given;

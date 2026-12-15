@@ -58,7 +58,7 @@ import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson, scrubShapes } from "./scrub.ts";
 import { createUi, runsAfterApproval, startApprovedHarnessPlans, startHarnessPlan } from "./ui.ts";
 import { speedView } from "./speed.ts";
-import { pruneWorld, startWorldRecord, WORLD_DIR, worldFailureCount } from "./world.ts";
+import { pruneWorld, startWorldRecord, WORLD_DIR, worldFailureCount, type WorldAlertInput } from "./world.ts";
 import { createConversationClassifier, createScheduler, runBackground, setSharedScheduler } from "./scheduler.ts";
 import { createDigests, digestLine, digestMode, ollamaDigestModel } from "./digest-wire.ts";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
@@ -655,10 +655,12 @@ const mcp = createMcp({
 /** RSI R0 (world.ts): start recording the world for a conversation (an incident-* investigation or an explain-* run) beside its
  *  context read; the caller calls `.attach(submission id)` after the submit. Reads go through the agent's own broker token with
  *  a short limit; the speed figures are the scheduler's own (no broker call). Never throws, never awaited by a run. */
-const worldFor = (conversation: string) => startWorldRecord(conversation, {
+// RSI R1 E6: `alerts` are the alerts the run was started for, with the scope (VM name) and ledger fingerprint the caller holds;
+// the snapshot keeps them, the scope resolved to the VM's uuid (world.ts worldAlerts), for the eval's memory match.
+const worldFor = (conversation: string, alerts?: readonly WorldAlertInput[]) => startWorldRecord(conversation, {
 	get: (verb) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, verb),
 	speed: () => speedView(scheduler, Date.now()), dir: WORLD_DIR, log,
-});
+}, alerts);
 explainEngine = createExplainEngine({
 	world: worldFor,
 	feed: async () => ((((await harness.snapshot(Feed as any, context)) as any)?.items ?? []) as any[]),
@@ -923,10 +925,11 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	// section reads "unavailable" (R7) rather than triage being skipped. scrubShapes as every read tool's output is.
 	// timeoutMs (M7): a hung broker read becomes "unavailable" after 15 s instead of holding the tick for 4 minutes.
 	let ctx: string;
-	// RSI R0: the world record starts beside the context read and is never awaited; attached to the submission below.
-	const world = worldFor(name);
 	// Roadmap 3.3: the context also gets each item's ledger fingerprint and scope (the CONFIRMED MEMORY section's match).
 	const ctxAlerts = batch.map((i) => ({ at: String(i.at), duty: String(i.duty), text: String(i.text), ...(typeof i.fp === "string" ? { fp: i.fp } : {}), ...(typeof i.scope === "string" ? { scope: i.scope } : {}) }));
+	// RSI R0: the world record starts beside the context read and is never awaited; attached to the submission below.
+	// RSI R1 E6: it keeps the batch's alerts (same order as the prompt's) with their scopes and fingerprints.
+	const world = worldFor(name, ctxAlerts);
 	// Task 5: the alerts of this investigation, for memory_draft's grounding (bounded: the oldest names go first).
 	investigationAlerts.set(name, ctxAlerts.map(alertOf));
 	while (investigationAlerts.size > INVESTIGATIONS_KEPT) investigationAlerts.delete(investigationAlerts.keys().next().value!);

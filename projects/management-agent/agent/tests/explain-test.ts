@@ -864,6 +864,17 @@ const settleAll = async (w: ReturnType<typeof world>, text = ANSWER) => { for (l
 		check("R0 world: the kept answer carries `submission`", kept.status === "kept" && kept.explanation?.submission === "4242", J(kept).slice(0, 300));
 	}
 	{
+		// RSI R1 E6: a feed item's alert (duty, text, scope, fp) goes to the world hook with the conversation.
+		const got: any[] = [];
+		const r = mk({ world: (c: string, alerts?: any[]) => { got.push({ c, alerts }); return { attach: () => {} }; } });
+		await r.eng.request(key, "owner"); await flush();
+		const a = got[0]?.alerts;
+		check("R1 E6 world: a feed item's alert is handed to the world hook (its duty and text, with its scope and fp when it has them)",
+			got.length === 1 && Array.isArray(a) && a.length === 1 && a[0].duty === alertItem.duty && typeof a[0].text === "string" && a[0].text.length > 0
+				&& (alertItem.scope === undefined ? !("scope" in a[0]) : a[0].scope === alertItem.scope) && (alertItem.fp === undefined ? !("fp" in a[0]) : a[0].fp === alertItem.fp), J(got));
+		r.calls[0]?.resolve({ ok: true, text: ANSWER }); await flush();
+	}
+	{
 		const r = mk({ id: null });
 		await r.eng.request(key, "owner"); await flush();
 		r.calls[0].resolve({ ok: true, text: ANSWER }); await flush();
