@@ -20,11 +20,17 @@
 //
 // Name clash test: #extra=host,broker adds VMs named like the scene's components; #dup=web-01 a second VM of that name.
 // Test hooks: window.__mock.failView(verb, on), .flicker(name), .remove(name) (scene3d-test.mjs).
+// Conversation simulations (Atlas phase 2 Task 8), also on window.__mock, acting through mock-api.js's seams (the stream
+// look-alike, the send route): sendMode(mode) ("ok" | "network" | "lost-reply" | "slow"), sendLog (every send's
+// { conv, request_id, text, mode, at }), streamRun(conv, script) (live events and durable entries over time),
+// dropStream(conv, "transient" | "closed", ms?) (a transient drop reconnects with the ORIGINAL ?after= and replays),
+// appendEntries(conv, n), storageFail(on) (localStorage.setItem throws while on) and post(conv, text, requestId). They never start the activity cycle.
+// The long conversation is the fixture "long-run" (450 entries; mock-api.js).
 // Scale test: a hash such as #vms=60 adds placeholder VMs (app-01 …) until the fleet has that many, before the console
 // loads, to check the 3D layout and frame time with a large fleet.
 
 import { MOCK_VMS, MOCK_INVENTORY, MOCK_MISC, MOCK_NETWORKS } from "./fixtures.js";
-import { simCollect, simFailing, removeVm } from "./mock-api.js";
+import { mockApi, simCollect, simFailing, removeVm, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const byName = (n) => MOCK_VMS.find((v) => v.name === n);
@@ -75,7 +81,18 @@ const hooks3d = {
 	/** Remove a VM for good (its open card must say "no longer present"). */
 	remove(name) { removeVm(name); refreshNow(); return true; },
 };
-setTimeout(() => { window.__mock = { ...(window.__mock ?? {}), ...hooks3d }; }, 0);
+// The conversation drivers: thin wrappers, so each returns something small that the DevTools protocol can pass back.
+const hooksChat = {
+	sendMode, sendLog,
+	streamRun: (conv, script) => streamRun(conv, script),
+	dropStream: (conv, mode = "transient", ms = 3000) => dropStream(conv, mode, ms),
+	appendEntries: (conv, n) => appendEntries(conv, n),
+	storageFail: (on) => storageFail(!!on),
+	/** POST a message straight to the mock route with a chosen request id (the composer makes a new id per send), so a
+	 *  test can repeat an id. → the route's status, or "rejected" when the send mode fails the request. */
+	post: (conv, text, requestId) => mockApi(`/api/conversations/${encodeURIComponent(conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: requestId }) }).then((r) => r.status, () => "rejected"),
+};
+setTimeout(() => { window.__mock = { ...(window.__mock ?? {}), ...hooks3d, ...hooksChat }; }, 0);
 
 // ---- the activity cycle -----------------------------------------------------------------------------------------------
 const STEPS = [
