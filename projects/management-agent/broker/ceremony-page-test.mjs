@@ -73,7 +73,10 @@ const memWrites = [];
 const TRIALS = {
 	d1: { state: "tested", verdict: "helps", night: "2026-12-16", text: `helps · 3 cases · ${PLANT} · 2026.12.16`, warn: false, origin_unknown: false, earlier: [] },
 	d2: { state: "tested", verdict: "hurts", night: "2026-12-16", text: "hurts · 3 cases · \u22120.40 [\u22120.70, \u22120.10] · 2026.12.16", warn: true, origin_unknown: false, earlier: [{ verdict: "hurts", night: "2026-12-15" }] },
-	d3: { state: "tested", verdict: "helps", night: "2026-12-16", text: "helps · 4 cases (1 sealed) · +0.35 [+0.10, +0.60] · sealed: too few · 2026.12.16", warn: false, origin_unknown: false, earlier: [] },
+	// RSI R1 Task 9: d3 also carries a variants line (separate evidence; "hurts" there must never mark the card or the batch sentence),
+	// with planted markup that must stay text.
+	d3: { state: "tested", verdict: "helps", night: "2026-12-16", text: "helps · 4 cases (1 sealed) · +0.35 [+0.10, +0.60] · sealed: too few · 2026.12.16", warn: false, origin_unknown: false, earlier: [],
+		variants: `variants: hurts · 6 variants of 2 cases ${PLANT}` },
 };
 const memory = { openDrafts: () => mem.openDrafts(), getDraft: (id) => mem.getDraft(id), validate: (c) => mem.validate(c), setDraft: (id, st) => mem.setDraft(id, st), ownedDrafts: () => mem.ownedDraftIds(), current: () => mem.current(),
 	prepare: (items) => mem.prepare(items), trialOf: (d) => TRIALS[d.id] ?? null,
@@ -262,6 +265,11 @@ try {
 		&& /earlier nights: hurts 2026\.12\.15/.test(await ev(`document.querySelectorAll("section.draft")[1].querySelector(".trial-earlier")?.textContent ?? ""`)), await trialText(1));
 	check("memory page (R1 T5): a TRIAL line's text is inert (planted markup in it is shown as text; nothing ran, no element made)",
 		(await trialText(0)).includes("<script>window.__pwned=1</script>") && (await ev(`window.__pwned === undefined`)) && (await ev(`document.querySelectorAll("img").length`)) === 0, await trialText(0));
+	// RSI R1 Task 9: the variants line is its own line, as inert text, never marked; cards without one show none.
+	const varText = (i) => ev(`document.querySelectorAll("section.draft")[${i}].querySelector(".trial-variants")?.textContent ?? ""`);
+	check("memory page (R1 T9): d3 shows a separate 'variants:' line as text (planted markup inert), unmarked; d1 and d2 show none",
+		/^variants: hurts · 6 variants of 2 cases /.test(await varText(2)) && (await varText(2)).includes("<script>window.__pwned=1</script>") && (await ev(`window.__pwned === undefined`))
+		&& (await varText(0)) === "" && (await varText(1)) === "" && !(await ev(`document.querySelectorAll("section.draft")[2].querySelector(".trial-line").classList.contains("trial-warn")`)), await varText(2));
 	const batchNote = () => ev(`(() => { const x = document.querySelector(".trial-batch"); return x && !x.hidden ? x.textContent : ""; })()`);
 	const before = await batchNote();
 	await ev(`(document.querySelectorAll("section.draft .pick")[1].click(), true)`); await wait(100);
@@ -272,6 +280,10 @@ try {
 	check("memory page (R1 T5): ticking the hurts draft shows ONE sentence above the Touch ID button saying how many; unticking hides it",
 		before === "" && /^1 of the ticked drafts has a trial verdict of hurts or floor/.test(ticked) && after === ""
 		&& (await ev(`document.querySelector(".trial-batch").nextElementSibling === document.querySelector(".confirm-row")`)), `${before}|${ticked}|${after}`);
+	await ev(`(document.querySelectorAll("section.draft .pick")[2].click(), true)`); await wait(100);
+	const ticked3 = await batchNote();
+	await ev(`(document.querySelectorAll("section.draft .pick")[2].click(), true)`); await wait(100);
+	check("memory page (R1 T9): ticking a draft whose only 'hurts' is on variants shows no batch sentence (variants never count)", ticked3 === "", ticked3);
 	check("memory page: before a review the Touch ID button is disabled and the hash beside it is blank", (await ev(`document.querySelector(".confirm-row .btn.accent").disabled`)) && (await text(".purpose-hex")) === "--------");
 	// d1 is over the limits: the review is refused by the broker and the page says why; nothing is written.
 	await ev(`(document.querySelectorAll("section.draft .pick")[0].click(), true)`);

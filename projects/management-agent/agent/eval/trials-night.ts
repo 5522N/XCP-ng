@@ -52,6 +52,20 @@
 //   aggregate only, never a sealed case id) and `originKnown` the lesson's T3a flag, so the broker's two-night harm rule can count
 //   a sealed "hurts" and its cards can say "origin unknown" for an older night. Lines written before the ruling lack both.
 //
+// RSI R1 Task 9 (E2, case variants; eval/variants.ts): while experiment e2 is on, every lesson with FEWER THAN 2 OPEN real trial
+// cases tonight (an untested one included) is also measured on VARIANTS of its origin cases and of its open trial cases (open,
+// never sealed, counting as reviewed), at most 3 per case, at most TRIAL_CASE_MAX per lesson, interleaved by source. Variants
+// are written to <eval>/variants/<night>/ (cases/, world/, labels.json; folders 700, files 600), NEVER to <eval>/cases/, a
+// manifest or the baseline; queue keeps only tonight's folder (every earlier night's is removed when it writes tonight's), so the
+// last night's variants and runs stay on disk for a look. Their measurements follow every real one on stdout, as
+// "<lesson id>-v <spec file>" (spec `<id>-v.json`, with `variants: { dir }`), so they run only after the real trials, inside the
+// same deadline. plan.json `variants` lists them. record reads each variant marker (<eval>/variants/<night>/runs/<id>.complete.json,
+// `variants: true`, the driver's exit 0 for "<id>-v") and adds `variants: { verdict, n, of }` (n variant cases, of real source
+// cases) to that lesson's latest.json entry and history line, beside the real verdict and never in its place; a variant run
+// that did not finish changes no lead and no pending list. Then variant-agreement.ts updates <eval>/variants/agreement.json and
+// may switch e2 off (counts `e2Off`, said once in the LOG line). The broker shows the variant verdict on its own card line and
+// never uses it in a rule.
+//
 // Safety: reads copies and the eval folder only; writes only under the eval folder and the driver's --specs folder (folders 700,
 // files 600); never prints a case id, a lesson's text or a marker's content; every printed message is one line.
 import fs from "node:fs";
@@ -67,6 +81,8 @@ import { loadMemoryCopy } from "./memory-asof.ts";
 import { readExperiments } from "./experiments.ts";
 import type { ClefClient } from "./clef-types.ts";
 import { validProbs, type ClefProbs } from "./clef-brier.ts";
+// RSI R1 Task 9 (E2): the agreement measure and its switch (light: node built-ins and experiments.ts).
+import { updateAgreement } from "./variant-agreement.ts";
 // trials.ts, run.ts and replay.ts load the agent's prompt stack, which needs the SITE_* environment: they are imported lazily,
 // inside queue only, so `mode` and `record` run without it.
 import type { Lesson, Verdict } from "./trials.ts";
@@ -80,6 +96,10 @@ export const SEED_DIR = path.join(import.meta.dirname, "seed");
 export const TRIAL_UNTIL = "07:20";
 const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ID_RE = /^[dm][1-9]\d{0,8}$/;
+/** RSI R1 Task 9: a variant measurement's driver id is the lesson id + "-v". */
+export const VARIANT_SUFFIX = "-v";
+/** The night's variants folder (cases/, world/, labels.json, runs/). */
+export const variantsNightDir = (evalDir: string, night: string) => path.join(evalDir, "variants", night);
 const VERDICTS: readonly Verdict[] = ["untested", "helps", "no clear effect", "hurts", "floor"];
 /** Runner exits that mean "started but did not finish": 6 cut by --until, 2 a run failed or was aborted, 3 or 5 the agent's
  *  status unreadable or busy too long. Such a lesson leads the next night's queue. (65, a refused trial file, does not.) */
@@ -177,6 +197,8 @@ export function readDraftsCopy(draftsCopy: string, entriesCopy: string, now: Dat
 }
 
 export type PlanItem = { id: string; members: string[]; hash: string; kind: string; cases: string[]; sealedCases: number };
+/** RSI R1 Task 9: one variant measurement: the lesson, its variant case ids and how many real source cases they came from. */
+export type VariantItem = { id: string; hash: string; kind: string; cases: string[]; sources: number };
 export type Plan = {
 	version: 1; night: string; at: string; combo: Combo;
 	/** one per measurement, in queue order; `cases` holds case ids (sealed ones too): the plan stays in the eval folder */ items: PlanItem[];
@@ -184,6 +206,7 @@ export type Plan = {
 	/** every lesson's own hash, kind and originKnown */ lessons: Record<string, { hash: string; kind: string; originKnown: boolean }>;
 	/** entries suspended in the copy */ suspended: number;
 	/** RSI R1 E4 (shadow): clef's predicted probabilities per lesson id (every member of a measurement), when asked tonight */ clef?: Record<string, ClefProbs>;
+	/** RSI R1 Task 9 (E2): tonight's variant measurements (after every real one), when e2 is on */ variants?: VariantItem[];
 };
 export type QueueOpts = { evalDir: string; draftsCopy: string; entriesCopy: string; night: string; model: string; pv?: string; now: Date; specsDir: string; worldDir?: string; seedDir?: string;
 	/** RSI R1 E4: the shadow clef client (nightly.ts lazyClef); absent = nothing is asked. Asked only while experiment e4 is on. */ clef?: ClefClient };
@@ -245,8 +268,11 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 			});
 		} catch { return false; }
 	};
+	// RSI R1 Task 9 (E2): the lessons with fewer than 2 open real trial cases tonight, with those cases' ids, in queue order.
+	const fewOpen: { l: Lesson; open: string[] }[] = [];
 	for (const l of ordered) {
 		const tc = trialCases(l, caseSet, sealed, { labels, spot }, TRIAL_CASE_MAX, worldOf);
+		if (tc.filter((x) => !x.sealed).length < 2) fewOpen.push({ l, open: tc.filter((x) => !x.sealed).map((x) => x.id) });
 		if (!tc.length) { untested.push({ id: l.id, hash: l.hash, kind: l.kind }); continue; }
 		const ids = tc.map((x) => x.id);
 		const twin = items.find((it) => it.hash === l.hash && it.cases.join("\n") === ids.join("\n") && samePrompts(lessonOf.get(it.id)!, l, ids));
@@ -283,7 +309,17 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 		finally { try { await o.clef.unload(); } catch { /* best effort */ } }
 	}
 
-	const plan: Plan = { version: 1, night: o.night, at: o.now.toISOString(), combo, items, untested, ...(clefPlan ? { clef: clefPlan } : {}),
+	// RSI R1 Task 9 (E2): variant measurements, after every real one (see the header).
+	let variantItems: VariantItem[] | undefined;
+	const variantSpecs: { item: VariantItem; lesson: Lesson }[] = [];
+	if (manifest && fewOpen.length && readExperiments(o.evalDir).e2) {
+		const made = await buildVariants({ evalDir: o.evalDir, night: o.night, fewOpen, caseSet, sealed, labels, spot, worldOf, realIds: new Set(loaded.map((c) => c.id)) });
+		variantItems = made.items;
+		for (const it of made.items) variantSpecs.push({ item: it, lesson: lessonOf.get(it.id) ?? lessons.find((x) => x.id === it.id)! });
+		notes.push(`trials variants: ${made.items.length} lesson(s) with variants (${made.written} variant case(s) from ${made.sources} open case(s))${made.items.length ? "" : "; none fit"}`);
+	}
+
+	const plan: Plan = { version: 1, night: o.night, at: o.now.toISOString(), combo, items, untested, ...(clefPlan ? { clef: clefPlan } : {}), ...(variantItems ? { variants: variantItems } : {}),
 		lessons: Object.fromEntries(lessons.map((l) => [l.id, { hash: l.hash, kind: l.kind, originKnown: l.originKnown }])), suspended: suspendedOf(entries).length };
 	dir700(trialsDir(o.evalDir));
 	dir700(path.dirname(planFile(o.evalDir, o.night)));
@@ -297,9 +333,84 @@ export async function buildQueue(o: QueueOpts): Promise<{ plan: Plan; lines: str
 		writeAtomic600(file, JSON.stringify({ version: 1, night: o.night, entries: entriesAbs, lesson: lessonOf.get(it.id), cases: it.cases }) + "\n");
 		lines.push(`${it.id} ${file}`);
 	}
+	// RSI R1 Task 9: the variant measurements come last (they run only after every real trial, inside the same deadline).
+	const vdirAbs = path.resolve(variantsNightDir(o.evalDir, o.night));
+	for (const { item, lesson } of variantSpecs) {
+		const vid = `${item.id}${VARIANT_SUFFIX}`;
+		const file = path.join(o.specsDir, `${vid}.json`);
+		writeAtomic600(file, JSON.stringify({ version: 1, night: o.night, entries: entriesAbs, lesson, cases: item.cases, variants: { dir: vdirAbs } }) + "\n");
+		lines.push(`${vid} ${file}`);
+	}
 	const toRun = toRunCount(items);
 	notes.push(`trials queue: ${lessons.length} lessons, ${toRun} to run (${items.length} measurements), ${untested.length} untested (no trial case), ${plan.suspended} suspended`);
 	return { plan, lines, notes };
+}
+
+/**
+ * RSI R1 Task 9 (E2): tonight's variants (see the header). Removes every earlier night's variants folder, writes tonight's fresh,
+ * and returns one measurement per lesson that has at least one fitting variant. Sources: the lesson's open trial cases first,
+ * then its origin cases (open, triage, counting as reviewed; trials.ts isOriginCase), each at most once. Variants are made once
+ * per source case (seeded by its id, so the same every night) and written only when some lesson uses them.
+ */
+async function buildVariants(o: { evalDir: string; night: string; fewOpen: { l: Lesson; open: string[] }[]; caseSet: Case[]; sealed: ReadonlySet<string>; labels: Map<string, Label>;
+	spot: ReturnType<typeof readSpotChecks>; worldOf: (c: Case) => any; realIds: ReadonlySet<string> }): Promise<{ items: VariantItem[]; written: number; sources: number }> {
+	const { variantsOf, vmPoolOf, VARIANTS_PER_CASE } = await import("./variants.ts");
+	const { isOriginCase, variantTrialCases, TRIAL_CASE_MAX } = await import("./trials.ts");
+	const { INSTRUCTIONS } = await import("../src/skills.ts");
+	const { countsAsReviewed } = await import("./review.ts");
+	const { seedOf } = await import("./seed.ts");
+	const { gzipSync } = await import("node:zlib");
+	const root = path.join(o.evalDir, "variants");
+	dir700(root);
+	// Only tonight's folder is kept: every other night's (a dated folder) is removed. agreement.json and anything else stay.
+	for (const n of fs.readdirSync(root)) if (isNight(n) && n !== o.night) fs.rmSync(path.join(root, n), { recursive: true, force: true });
+	const vdir = variantsNightDir(o.evalDir, o.night);
+	fs.rmSync(vdir, { recursive: true, force: true });
+	const byId = new Map(o.caseSet.map((c) => [c.id, c]));
+	const usable = (c: Case | undefined): c is Case => !!c && c.kind === "triage" && !o.sealed.has(c.id) && countsAsReviewed(o.labels.get(c.id), o.spot);
+	const cache = new Map<string, { case: Case; world: any; label: Label }[]>();
+	const variantsOfCase = (c: Case) => {
+		if (!cache.has(c.id)) {
+			const w = o.worldOf(c);
+			const vs = variantsOf(c, w, o.labels.get(c.id)!, vmPoolOf(w, { reservedText: INSTRUCTIONS }), seedOf(`variant|${c.id}`), VARIANTS_PER_CASE)
+				.filter((v) => !o.realIds.has(v.case.id));
+			cache.set(c.id, vs);
+		}
+		return cache.get(c.id)!;
+	};
+	const vLabels = new Map<string, Label>(), vWorld = new Map<string, any>(), vCase = new Map<string, Case>();
+	const used = new Set<string>();
+	const items: VariantItem[] = [];
+	const allSources = new Set<string>();
+	for (const { l, open } of o.fewOpen) {
+		const sources: Case[] = [];
+		const add = (c: Case | undefined) => { if (usable(c) && !sources.some((s) => s.id === c.id)) sources.push(c); };
+		for (const id of open) add(byId.get(id));
+		for (const c of o.caseSet) if (usable(c) && isOriginCase(l, c, o.worldOf(c))) add(c);
+		const lists = sources.map((c) => variantsOfCase(c));
+		for (const vs of lists) for (const v of vs) { vLabels.set(v.case.id, v.label); vWorld.set(v.case.id, v.world); vCase.set(v.case.id, v.case); }
+		// Interleaved by source (the first variant of each source, then the second ...), so one case cannot fill the lesson's 8.
+		const inter: Case[] = [];
+		for (let i = 0; i < VARIANTS_PER_CASE; i++) for (const vs of lists) if (vs[i]) inter.push(vs[i].case);
+		const ids = variantTrialCases(l, inter, { labels: vLabels, spot: o.spot }, TRIAL_CASE_MAX, (c) => vWorld.get(c.id) ?? null);
+		if (!ids.length) continue;
+		const of = new Set(ids.map((id) => (vCase.get(id)!.meta as any).variant.of as string));
+		for (const s of of) allSources.add(s);
+		for (const id of ids) used.add(id);
+		items.push({ id: l.id, hash: l.hash, kind: l.kind, cases: ids, sources: of.size });
+	}
+	if (used.size) {
+		const { saveCase } = await import("./cases.ts");
+		dir700(vdir); dir700(path.join(vdir, "cases")); dir700(path.join(vdir, "world"));
+		for (const id of used) {
+			saveCase(path.join(vdir, "cases"), vCase.get(id)!);
+			const wf = path.join(vdir, "world", `${id}.json.gz`);
+			fs.writeFileSync(wf, gzipSync(Buffer.from(JSON.stringify(vWorld.get(id)), "utf8")), { mode: 0o600 });
+			fs.chmodSync(wf, 0o600);
+		}
+		writeAtomic600(path.join(vdir, "labels.json"), JSON.stringify([...used].map((id) => vLabels.get(id)), null, 1) + "\n");
+	}
+	return { items, written: used.size, sources: allSources.size };
 }
 
 /** The driver's record of the runner's exits: lines "<lesson id> <exit code>" (a later line wins; any other line is ignored). */
@@ -308,7 +419,8 @@ export function readRan(file: string): Map<string, number> {
 	let text = "";
 	try { text = fs.readFileSync(file, "utf8"); } catch { return out; }
 	for (const line of text.split("\n")) {
-		const m = /^([dm][1-9]\d{0,8}) (\d{1,3})$/.exec(line.trim());
+		// RSI R1 Task 9: a variant measurement's line carries "<lesson id>-v".
+		const m = /^([dm][1-9]\d{0,8}(?:-v)?) (\d{1,3})$/.exec(line.trim());
 		if (m) out.set(m[1], Number(m[2]));
 	}
 	return out;
@@ -320,9 +432,11 @@ export type LatestLesson = {
 	sealed: { verdict: Verdict; n: number } | { tooFew: true; n: number };
 	floors: string[]; cases: number; sealedCases: number;
 	/** RSI R1 E4 (shadow): clef's probabilities for this lesson's verdict, when it was asked and answered; never read by a rule */ clef?: ClefProbs;
+	/** RSI R1 Task 9 (E2): the verdict on VARIANTS (separate evidence: never read by a broker rule): word, variant cases, source cases */ variants?: { verdict: Verdict; n: number; of: number };
 };
 export type Latest = { version: 1; night: string; at: string; lessons: Record<string, LatestLesson>; pending: string[]; historian: HistorianItem[]; lab: { file: string }[] } & Combo;
-export type Counts = { lessons: number; helps: number; hurts: number; untested: number; suspended: number; pending: number };
+export type Counts = { lessons: number; helps: number; hurts: number; untested: number; suspended: number; pending: number;
+	/** RSI R1 Task 9: lessons with a variant verdict tonight; the reason when tonight's agreement switched e2 off */ variants: number; e2Off?: string };
 
 const nat = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const numOrNull = (x: unknown): x is number | null => x === null || (typeof x === "number" && Number.isFinite(x));
@@ -375,6 +489,17 @@ export function historianList(reportsCopy: string | undefined, entriesCopy: stri
 	} catch { note?.("trials: the historian read no reports or memory tonight"); return []; }
 }
 
+/** RSI R1 Task 9: a variants trial's marker, checked like markerVerdict (its night, hash, combination, `variants: true`), or why
+ *  not. Only the verdict word and the two counts travel on. */
+function variantMarker(evalDir: string, night: string, it: VariantItem, combo: Combo): { v: { verdict: Verdict; n: number; of: number } } | { why: string } {
+	let m: any;
+	try { m = JSON.parse(fs.readFileSync(path.join(variantsNightDir(evalDir, night), "runs", `${it.id}.complete.json`), "utf8")); } catch { return { why: "no variant completion marker" }; }
+	if (!m || m.version !== 1 || m.variants !== true || m.trial !== it.id || m.night !== night || m.lessonHash !== it.hash) return { why: "the variant marker is not this lesson's for tonight" };
+	if (m.model !== combo.model || m.promptVersion !== combo.promptVersion || m.scorer !== combo.scorer || m.epoch !== combo.epoch) return { why: "the variant marker was made under another model, prompt, scorer or epoch" };
+	if (!VERDICTS.includes(m.verdict?.verdict) || !nat(m.cases) || !nat(m.sources) || m.cases > 1000 || m.sources > 1000) return { why: "the variant marker has the wrong shape" };
+	return { v: { verdict: m.verdict.verdict, n: m.cases, of: m.sources } };
+}
+
 /** Record the night (see the header): latest.json, history.jsonl, queue-state.json. Throws when the night has no plan. */
 export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMap<string, number>; now: Date; note?: (m: string) => void; reportsCopy?: string; entriesCopy?: string }): { latest: Latest; counts: Counts } {
 	if (!isNight(o.night)) throw new Error("night must be a date such as 2026-12-16");
@@ -406,6 +531,15 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	for (const u of plan.untested) lessons[u.id] = { verdict: "untested", hash: u.hash, kind: u.kind, night: o.night, originKnown: own(u.id).originKnown,
 		open: { n: 0, mean: null, lo: null, hi: null }, sealed: { tooFew: true, n: 0 }, floors: [], cases: 0, sealedCases: 0 };
 
+	// RSI R1 Task 9 (E2): variant verdicts, added beside a real verdict of the same lesson and hash made tonight (never in its place:
+	// a lesson with no real verdict tonight shows none). Only from a marker the runner wrote for a whole variants trial.
+	for (const it of Array.isArray(plan.variants) ? plan.variants : []) {
+		if (o.ran.get(`${it.id}${VARIANT_SUFFIX}`) !== 0) continue;
+		const got = variantMarker(o.evalDir, o.night, it, combo);
+		if ("why" in got) { o.note?.(`trials: ${it.id}: no variant verdict tonight (${got.why})`); continue; }
+		const l = lessons[it.id];
+		if (l && l.hash === it.hash) l.variants = got.v;
+	}
 	const latest: Latest = { version: 1, night: o.night, at: o.now.toISOString(), model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch,
 		lessons, pending, historian: historianList(o.reportsCopy, o.entriesCopy, o.now, o.note), lab: [] };
 	dir700(trialsDir(o.evalDir));
@@ -415,7 +549,7 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 	const seen = new Set(readHistory(o.evalDir).map((h) => `${h.night}\t${h.id}`));
 	const add = Object.entries(lessons).filter(([id]) => !seen.has(`${o.night}\t${id}`))
 		.map(([id, l]) => JSON.stringify({ night: o.night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases,
-			sealedVerdict: "tooFew" in l.sealed ? "too few" : l.sealed.verdict, originKnown: l.originKnown, ...(l.clef ? { clef: l.clef } : {}), hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
+			sealedVerdict: "tooFew" in l.sealed ? "too few" : l.sealed.verdict, originKnown: l.originKnown, ...(l.clef ? { clef: l.clef } : {}), ...(l.variants ? { variants: l.variants } : {}), hash: l.hash, model: combo.model, promptVersion: combo.promptVersion, scorer: combo.scorer, epoch: combo.epoch }) + "\n");
 	const hf = path.join(trialsDir(o.evalDir), HISTORY_FILE);
 	if (add.length) { fs.appendFileSync(hf, add.join(""), { mode: 0o600 }); fs.chmodSync(hf, 0o600); }
 
@@ -428,7 +562,13 @@ export function recordNight(o: { evalDir: string; night: string; ran: ReadonlyMa
 
 	const vs = Object.values(lessons);
 	const counts: Counts = { lessons: vs.length, helps: vs.filter((l) => l.verdict === "helps").length, hurts: vs.filter((l) => l.verdict === "hurts").length,
-		untested: vs.filter((l) => l.verdict === "untested").length, suspended: Number.isSafeInteger(plan.suspended) ? plan.suspended : 0, pending: pending.length };
+		untested: vs.filter((l) => l.verdict === "untested").length, suspended: Number.isSafeInteger(plan.suspended) ? plan.suspended : 0, pending: pending.length,
+		variants: vs.filter((l) => l.variants).length };
+	// RSI R1 Task 9 (E2): the agreement table and its switch, from the whole history (never fatal: the verdicts are recorded).
+	try {
+		const u = updateAgreement(o.evalDir, o.now, readExperiments(o.evalDir).e2);
+		if (u.offReason) { counts.e2Off = u.offReason; o.note?.(`trials: variants switched off: ${u.offReason}`); }
+	} catch { o.note?.("trials: the variant agreement table could not be updated tonight"); }
 	return { latest, counts };
 }
 

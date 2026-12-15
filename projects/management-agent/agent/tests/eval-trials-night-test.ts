@@ -169,6 +169,9 @@ check("queue: spec files and the plan are mode 600, their folders 700",
 check("queue: the broker's drafts copy is read through the broker's own store, and the copy given is never changed",
 	fs.readFileSync(path.join(copies, "drafts.jsonl"), "utf8") === draftsBefore && fs.readdirSync(copies).every((f) => !f.startsWith(".trials-mem")));
 check("queue: the suspended count comes from the entries copy", plan.suspended === 1);
+// RSI R1 Task 9 (E2): these cases have no world snapshot, so no case has a variant: no variant measurement and no "-v" line.
+check("queue (E2): with e2 on but no world snapshots, no variant measurement is queued and no '-v' line printed",
+	Array.isArray(plan.variants) && plan.variants.length === 0 && !q.lines.some((l: string) => l.split(" ")[0].endsWith("-v")), JSON.stringify(plan.variants));
 check("queue: each lesson's own originKnown is in the plan (the draftless m1 and m3 false; the draft d1 true; m3's reinstate draft false: ruling T4a, it inherits m3's unknown origin)",
 	plan.lessons.m1.originKnown === false && plan.lessons[d1.id].originKnown === true && plan.lessons.m3.originKnown === false && plan.lessons[dR.id].originKnown === false);
 
@@ -203,7 +206,8 @@ check("record: the 0-case lesson is untested with zero counts", latest.lessons.m
 check("record: latest.json names no case (sealed c-2 or open c-1) and holds no lesson text",
 	!/c-[0-9a-z]\b|"c-|p-1/.test(latestText) && !latestText.includes("Draft reboot lesson") && !latestText.includes("cause text") && !latestText.includes("guest-"), latestText.slice(0, 400));
 check("record: latest.json is mode 600 in a 700 folder", mode(latestFile) === "600" && mode(path.dirname(latestFile)) === "700");
-check("record: the counts for the LOG line", JSON.stringify(rec.counts) === JSON.stringify({ lessons: 4, helps: 1, hurts: 2, untested: 1, suspended: 1, pending: 1 }), JSON.stringify(rec.counts));
+// RSI R1 Task 9: `variants` (lessons with a variant verdict tonight) joined the counts.
+check("record: the counts for the LOG line", JSON.stringify(rec.counts) === JSON.stringify({ lessons: 4, helps: 1, hurts: 2, untested: 1, suspended: 1, pending: 1, variants: 0 }), JSON.stringify(rec.counts));
 const hist = fs.readFileSync(path.join(evalDir, "trials", "history.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 check("record: history.jsonl gains one line per verdict (the cut lesson none), in the brief's fields",
 	hist.map((x) => x.id).sort().join(",") === [d1.id, dR.id, "m2", "m3"].sort().join(",")

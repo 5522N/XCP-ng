@@ -79,6 +79,18 @@
 // --memory's refusal of --sealed (sealed lines go to the trial's own sealed file). memory_search reads the copy WITHOUT the
 // lesson's chain in both variants, so no tool call can show the lesson in the variant that hides it.
 //
+// --trial with a VARIANTS spec (RSI R1 Task 9, experiment E2; the spec's `variants: { dir }`, written by trials-night.ts queue):
+// the trial's cases are CASE VARIANTS (eval/variants.ts), loaded ONLY in this mode and ONLY from <dir>/cases, <dir>/labels.json and
+// <dir>/world (the nightly's <eval>/variants/<night>), after the epoch filter (they are never in a manifest). Every listed id must
+// be a variant id (v-<12 hex>-<n>) and no variant id may collide with a loaded real case; a variants spec never lists a real
+// case and an ordinary spec never lists a variant. Each variant's source (meta.variant.of) must be a loaded, OPEN (never sealed)
+// case that counts as reviewed, checked here again. The origin rule is NOT applied to variant cases (trials.ts
+// variantTrialCases: a variant of the lesson's origin is a different story and is wanted); it still applies to every real case.
+// A shifted variant's as-of answers are read at the ORIGINAL time and shifted forward, and its memory section is rendered from
+// entries shifted by the same amount (variants.ts shiftAsOf, shiftEntries). Lines and the marker go to <dir>/runs/<lesson
+// id>.jsonl and <dir>/runs/<lesson id>.complete.json (never the real trial's files of the same night); the marker carries
+// `variants: true` and `sources` (how many real cases the variants came from).
+//
 // Never competes with the owner: before each case it asks the agent's GET /api/status and waits in 30 s steps while
 // `busy` is true; while a case runs it asks again every 5 s, and when the agent becomes busy (an owner question or a
 // triage arrived) the case is aborted at once (a line with `aborted: "busy"`, never scored or counted; the run ends
@@ -138,6 +150,8 @@ import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 // RSI R1 Task 3: the lesson-trial engine and its seed.
 import { caseWorldFor, isOriginCase, lessonHash, trialPrompts, verdictOf, TRIAL_CASE_MAX, TRIAL_RUNS, type Lesson, type LessonKind, type PairedRuns } from "./trials.ts";
 import { seedOf } from "./seed.ts";
+// RSI R1 Task 9 (E2): case variants (pure helpers; no file is read at import).
+import { isVariantId, shiftAsOf, shiftEntries, variantMetaOf } from "./variants.ts";
 import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -434,6 +448,26 @@ async function main(): Promise<number> {
 		if (all.length < before) say(`eval: epoch ${epoch}: ${before - all.length} case(s) outside its manifest are left out`);
 	}
 	const spot = readSpotChecks(a.spotChecks ?? path.join(a.evalDir, "spot-checks.jsonl"));
+	// RSI R1 Task 9 (E2): a variants trial loads its variant cases and labels from the spec's folder only, AFTER the epoch filter
+	// (variants are never in a manifest). Ids must be variant ids and may not collide with a real case.
+	const variantIds = new Set<string>();
+	let variantDir: string | null = null;
+	if (a.trial !== undefined) {
+		try {
+			variantDir = trialVariantsDir(a.trial);
+			if (variantDir !== null) {
+				const vcases = loadCaseSet([path.join(variantDir, "cases")]);
+				const known = new Set(all.map((c) => c.id));
+				for (const c of vcases) {
+					if (!isVariantId(c.id)) throw new Error("the variants folder holds a case whose id is not a variant id");
+					if (known.has(c.id) || sealedIds.has(c.id)) throw new Error(`variant ${c.id} has the id of a real case`);
+					variantIds.add(c.id); all.push(c);
+				}
+				const vf = path.join(variantDir, "labels.json");
+				for (const [id, l] of loadLabels(vf)) if (variantIds.has(id)) labels.set(id, l);
+			}
+		} catch (e: any) { say(`eval: trial: variants: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	}
 	// EVAL_UNTIL_NOW (epoch ms) moves the instant --until counts from: for the tests only (a deadline already in the past).
 	const deadline = a.until ? (a.trial !== undefined && Number(process.env.EVAL_UNTIL_AT) > 0 ? new Date(Number(process.env.EVAL_UNTIL_AT)) : untilDeadline(new Date(Number(process.env.EVAL_UNTIL_NOW) || Date.now()), a.until)) : null;
 	// --memory: the entries copy, verified (a torn, edited or missing file stops the run before anything is touched).
@@ -462,10 +496,23 @@ async function main(): Promise<number> {
 		const nameOf = (id: string) => (sealedIds.has(id) ? "a sealed case" : `case ${id}`);
 		const unrev = trial.spec.cases.find((id) => !countsAsReviewed(labels.get(id), spot));
 		if (unrev !== undefined) { say(`eval: trial: ${nameOf(unrev)} does not count as reviewed; a trial takes reviewed cases only`); return 65; }
-		// Fix round 1: the origin rule is checked again too, so a hand-written file or a queue bug can never trial a lesson on the
-		// incident it came from (trials.ts isOriginCase with the case's world record).
 		const byIdT = new Map(all.map((c) => [c.id, c]));
-		const orig = trial.spec.cases.find((id) => isOriginCase(trial!.spec.lesson, byIdT.get(id)!, caseWorldFor(byIdT.get(id)!, a.world, sealedIds.has(id)).world));
+		// RSI R1 Task 9 (E2): a variants spec lists variants only, an ordinary spec real cases only; each variant's source must be a
+		// loaded OPEN case (never sealed) that counts as reviewed. A sealed source is named as "a sealed case" only.
+		const isVar = trial.spec.variants !== undefined;
+		if (trial.spec.cases.some((id) => variantIds.has(id) !== isVar)) { say(`eval: trial: ${isVar ? "a variants trial lists a real case" : "a trial lists a variant without a variants folder"}`); return 65; }
+		if (isVar) for (const id of trial.spec.cases) {
+			const m = variantMetaOf(byIdT.get(id)!);
+			const of = m?.of;
+			if (!m || typeof of !== "string") { say(`eval: trial: variant ${id} does not name its source case`); return 65; }
+			if (sealedIds.has(of)) { say(`eval: trial: variant ${id} comes from a sealed case; variants are made from open cases only`); return 65; }
+			if (!byIdT.has(of) || variantIds.has(of)) { say(`eval: trial: variant ${id}: its source is not a loaded case`); return 65; }
+			if (!countsAsReviewed(labels.get(of), spot)) { say(`eval: trial: variant ${id}: its source case ${of} does not count as reviewed`); return 65; }
+		}
+		// Fix round 1: the origin rule is checked again too, so a hand-written file or a queue bug can never trial a lesson on the
+		// incident it came from (trials.ts isOriginCase with the case's world record). RSI R1 Task 9: REAL cases only; a variant of
+		// the origin is a different story and is allowed (trials.ts variantTrialCases).
+		const orig = trial.spec.cases.find((id) => !variantIds.has(id) && isOriginCase(trial!.spec.lesson, byIdT.get(id)!, caseWorldFor(byIdT.get(id)!, a.world, sealedIds.has(id)).world));
 		if (orig !== undefined) { say(`eval: trial: ${nameOf(orig)} is one the lesson came from (origin); it can never be a trial case`); return 65; }
 	}
 	// RSI R1 ruling T4d: a trial never waits for the agent past its deadline (cut: exit 6); the baseline's wait is unchanged.
@@ -480,7 +527,8 @@ async function main(): Promise<number> {
 	// A case's class is part of what a line was scored under (Ruling 5): one that gained a snapshot is run again.
 	// Controller's ruling T4b: in a trial, a world warning names a sealed case only as "a sealed case" (trials.ts caseWorldFor);
 	// the baseline and memory runs keep loadCaseWorld's own lines.
-	const classes = new Map(all.map((c) => [c.id, (trial ? caseWorldFor(c, a.world, sealedIds.has(c.id)) : loadCaseWorld(c, a.world)).cls as string]));
+	const worldDirOf = (c: Case) => (variantIds.has(c.id) && variantDir !== null ? path.join(variantDir, "world") : a.world);
+	const classes = new Map(all.map((c) => [c.id, (trial ? caseWorldFor(c, worldDirOf(c), sealedIds.has(c.id)) : loadCaseWorld(c, a.world)).cls as string]));
 	const today: Today = {
 		model: a.model, pv, epoch, settings: settingsKey(settings), scorer: SCORER_VERSION, memoryHash, classes,
 		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
@@ -488,6 +536,7 @@ async function main(): Promise<number> {
 	};
 	// RSI R1 Task 3: a trial has its own loop and files; the baseline and memory paths below are not entered.
 	if (trial) return runTrial({ a, trial, all, sealedIds, labelOf, today, settings, compaction, limitMs, stepMs, busyMaxMs, agentUrl, apiToken, pollMs, deadline, logFile, metricsFile,
+		variantDir: trial.spec.variants !== undefined ? variantDir : null, worldDirOf,
 		models: providerModels(a.model, llmUrl, llmToken, contextWindow, maxTokens) });
 	ensureDir700(a.out);
 	const paths = resultPaths(a.out, a.model, pv, epoch);
@@ -682,7 +731,19 @@ function providerModels(modelId: string, llmUrl: string, llmToken: string, conte
  * is refused, never trialled under the old hash). Every case must be loaded (with --sealed for sealed ones) and, when the
  * epoch has a manifest, listed in it.
  */
-export type TrialSpec = { version: 1; night: string; entries: string; lesson: Lesson; cases: string[] };
+export type TrialSpec = { version: 1; night: string; entries: string; lesson: Lesson; cases: string[];
+	/** RSI R1 Task 9 (E2): present = the cases are variants, loaded from this folder only (see the header) */ variants?: { dir: string } };
+
+/** The variants folder a trial file names (an absolute path to an existing folder), null for an ordinary trial; throws for a
+ *  `variants` field of the wrong shape. Read before the case set is complete (readTrialSpec checks the whole file after). */
+export function trialVariantsDir(file: string): string | null {
+	let t: any;
+	try { t = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } // readTrialSpec reports the file itself
+	if (!t || typeof t !== "object" || t.variants === undefined) return null;
+	const d = t.variants?.dir;
+	if (!t.variants || typeof t.variants !== "object" || Array.isArray(t.variants) || typeof d !== "string" || !path.isAbsolute(d) || !fs.existsSync(d) || !fs.statSync(d).isDirectory()) throw new Error("the trial file's variants folder is not an existing absolute folder");
+	return d;
+}
 
 const TRIAL_KINDS: readonly LessonKind[] = ["entry", "supersede", "retract", "reinstate"];
 const isStrArr = (v: unknown, max = 200): v is string[] => Array.isArray(v) && v.length <= max && v.every((x) => typeof x === "string" && x.length <= 4000);
@@ -710,6 +771,8 @@ export function readTrialSpec(file: string, all: readonly Case[]): { spec: Trial
 	if (l.targetMatch !== undefined && (!l.targetMatch || typeof l.targetMatch !== "object" || Array.isArray(l.targetMatch))) throw new Error("lesson targetMatch must be a match object");
 	if (typeof l.hash !== "string" || l.hash !== lessonHash(l.kind, l.target, c)) throw new Error(`lesson ${l.id} does not match its hash (changed since it was queued)`);
 	if (!Array.isArray(t.cases) || t.cases.length < 1 || t.cases.length > TRIAL_CASE_MAX || !t.cases.every((x: unknown) => typeof x === "string") || new Set(t.cases).size !== t.cases.length) throw new Error(`cases must be 1 to ${TRIAL_CASE_MAX} distinct case ids`);
+	if (t.variants !== undefined && (!t.variants || typeof t.variants !== "object" || typeof t.variants.dir !== "string")) throw new Error("variants must name a folder");
+	if (t.variants !== undefined ? !t.cases.every((x: string) => isVariantId(x)) : t.cases.some((x: string) => isVariantId(x))) throw new Error(t.variants !== undefined ? "a variants trial lists only variant ids" : "an ordinary trial lists no variant id");
 	const known = new Set(all.map((x) => x.id));
 	// Counted, never named: an id that is not loaded may be a sealed case's.
 	const missing = t.cases.filter((x: string) => !known.has(x)).length;
@@ -724,6 +787,7 @@ type TrialCtx = {
 	a: Args; trial: NonNullable<ReturnType<typeof readTrialSpec>>; all: Case[]; sealedIds: Set<string>; labelOf: (c: Case) => Label; today: Today; settings: RunSettings;
 	compaction: CompactionPolicy; limitMs: number; stepMs: number; busyMaxMs: number; agentUrl: string; apiToken: string; pollMs: number; deadline: Date | null;
 	logFile: string | null; metricsFile: string | null; models: any;
+	/** RSI R1 Task 9: the variants folder of a variants trial (null otherwise) and each case's world folder */ variantDir: string | null; worldDirOf: (c: Case) => string;
 };
 
 /** One lesson trial (see the header, --trial). Returns the exit code: 0 complete (marker written), 2 a run failed or was
@@ -737,14 +801,18 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	const cases = spec.cases.map((id) => byId.get(id)!);
 	// The prompts first (a lesson that does not render is refused before any file is touched).
 	const variants = new Map<string, ReturnType<typeof trialPrompts>>();
-	try { for (const c of cases) variants.set(c.id, trialPrompts(l, c, entries, caseWorldFor(c, a.world, x.sealedIds.has(c.id)).world)); }
+	// RSI R1 Task 9: a shifted variant's memory section is rendered from the entries shifted by the same amount (variants.ts).
+	const shiftOf = (c: Case): number => (x.variantDir !== null ? (variantMetaOf(c)?.shiftMs ?? 0) : 0);
+	const entriesFor = (c: Case) => (shiftOf(c) ? shiftEntries(entries, shiftOf(c)) : entries);
+	try { for (const c of cases) variants.set(c.id, trialPrompts(l, c, entriesFor(c), caseWorldFor(c, x.worldDirOf(c), x.sealedIds.has(c.id)).world)); }
 	catch (e: any) { say(`eval: trial: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
 	const run = cases.filter((c) => variants.get(c.id)!.changed);
 	const unchanged = cases.length - run.length;
 	if (unchanged) say(`eval: trial ${l.id}: ${unchanged} case(s) left out: the lesson does not change their memory section`);
 	// The night's files: emptied now (a night's verdict uses only this invocation's runs); the marker goes first, so a cut or
 	// failed rerun never leaves an older marker beside new lines.
-	const dir = path.join(a.out, "runs", spec.night), sdir = path.join(dir, "sealed");
+	// RSI R1 Task 9: a variants trial writes into its own folder's runs/ (never the real trial's files of the night).
+	const dir = x.variantDir !== null ? path.join(x.variantDir, "runs") : path.join(a.out, "runs", spec.night), sdir = path.join(dir, "sealed");
 	ensureDir700(dir);
 	const openFile = path.join(dir, `${l.id}.jsonl`), sealedFile = path.join(sdir, `${l.id}.jsonl`), marker = path.join(dir, `${l.id}.complete.json`);
 	fs.rmSync(marker, { force: true });
@@ -753,7 +821,7 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	const defs = readToolDefs();
 	const vmNames = [...new Set(x.all.flatMap(vmNamesOf))];
 	const pv = today.pv;
-	say(`eval: trial ${l.id} (${l.kind}) night ${spec.night}: ${run.length} case(s) x ${a.runs} run(s) x 2 variants for ${a.model}, prompt version ${pv}, epoch ${today.epoch}`);
+	say(`eval: trial ${l.id} (${l.kind})${x.variantDir !== null ? " on variants" : ""} night ${spec.night}: ${run.length} case(s) x ${a.runs} run(s) x 2 variants for ${a.model}, prompt version ${pv}, epoch ${today.epoch}`);
 	const w: Watch = { agentUrl: x.agentUrl, token: x.apiToken, pollMs: x.pollMs };
 	const open: PairedRuns = new Map(), sealed: PairedRuns = new Map();
 	let infra = 0, aborted = 0, cut = false;
@@ -775,10 +843,14 @@ async function runTrial(x: TrialCtx): Promise<number> {
 					say(`eval: ${e.message}; trial not complete`); return e instanceof BusyTooLong ? 5 : 3;
 				}
 				const t0 = Date.now();
-				const { world, cls } = caseWorldFor(c, a.world, isSealed);
+				const { world, cls } = caseWorldFor(c, x.worldDirOf(c), isSealed);
 				const at = caseAt(c, world);
 				// memory_search reads the copy without the lesson's chain in BOTH variants (trials.ts TrialPrompts.search).
-				const asof = at ? asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: v.search, at, vmNames: worldVmNames(world) }) : null;
+				// RSI R1 Task 9: a shifted variant reads at its source's time, with the unshifted entries, and every answer moves forward.
+				const sh = shiftOf(c);
+				const searchIds = new Set(v.search.map((e) => e.id));
+				const asof = !at ? null : !sh ? asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: v.search, at, vmNames: worldVmNames(world) })
+					: shiftAsOf(asOfReaders({ logFile: x.logFile, metricsFile: x.metricsFile, memory: entries.filter((e) => searchIds.has(e.id)), at: new Date(Date.parse(at) - sh).toISOString(), vmNames: worldVmNames(world) }), sh);
 				let res: Awaited<ReturnType<typeof runCase>>;
 				try { res = await runCase(c, variant === "with" ? v.with : v.without, defs, a.model, x.models, x.compaction, x.limitMs, w, { world, asof }); }
 				finally { asof?.close(); }
@@ -811,7 +883,9 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	const v = verdictOf(open, sealed, seedOf(`${l.id}|${spec.night}`), a.runs, l.originKnown);
 	const done = { version: 1, trial: l.id, kind: l.kind, lessonHash: l.hash, night: spec.night, model: a.model, promptVersion: pv, epoch: today.epoch, scorer: SCORER_VERSION,
 		settings: x.settings, memoryHash: trial.memoryHash, runs: a.runs, cases: run.filter((c) => !x.sealedIds.has(c.id)).length, sealedCases: run.filter((c) => x.sealedIds.has(c.id)).length,
-		unchanged, verdict: v, at: new Date().toISOString() };
+		unchanged, verdict: v, at: new Date().toISOString(),
+		// RSI R1 Task 9: a variants trial's marker says so, and how many real (open) cases its variants came from.
+		...(x.variantDir !== null ? { variants: true, sources: new Set(run.map((c) => variantMetaOf(c)?.of)).size } : {}) };
 	write600(marker, JSON.stringify(done, null, 2) + "\n");
 	const pct = (n: number | null) => ((n ?? 0) * 100).toFixed(1);
 	const openWords = v.open.n ? `open ${v.open.n} case(s), effect ${pct(v.open.mean)} points [${pct(v.open.lo)}, ${pct(v.open.hi)}]` : "no open case";

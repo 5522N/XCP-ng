@@ -486,6 +486,59 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			check("trials: a refused file shows no verdict on any card", trialCard({ state: "refused", why: "x", night: null }, { id: dEntry.id, hash: hE }).state === "none");
 		}
 
+		// ---- RSI R1 Task 9 (E2): case variants are separate evidence: shown on their own card line, never counted by a rule ------
+		{
+			const vdir = join(dir, "variants-case");
+			const vstore = createMemory(join(vdir, "memory"), { now: () => new Date(clock), scrub: (t: string) => t, planExists: () => false });
+			const vEval = join(vdir, "eval");
+			mkdirSync(join(vEval, "trials"), { recursive: true }); mkdirSync(join(vEval, "nightly"), { recursive: true });
+			const vState = join(vdir, "memory", "trial-state.json");
+			for (let i = 1; i <= 3; i++) vstore.append("entry", content(60 + i), { author: "claude-code" }); // m1..m3, all current
+			const vH = (id: string) => entryLesson(vstore.allEntries().find((e) => e.id === id) as MemoryEntry, false).hash;
+			const vLogs: string[] = [], vPushes: string[] = [];
+			const vDeps = (): TrialsDeps => ({
+				evalDir: vEval, stateFile: vState, now: new Date(clock),
+				store: { current: () => vstore.current(), suspended: () => vstore.suspended(), allEntries: () => vstore.allEntries(), drafts: () => vstore.drafts() },
+				blocked: () => null,
+				suspend: async (target, rule, reason) => vstore.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }),
+				fileDraft: async (kind, target, by, conversation, reason) => ({ id: vstore.addDraft(null, { conversation, by }, { kind, target, reason }).id }),
+				push: (title) => { vPushes.push(title); }, log: async (t) => { vLogs.push(t); return true; }, scorer: () => SCORER,
+			});
+			const vHist: string[] = [];
+			// The nightly's lines: the real verdict (no harm) with a variants "hurts" or "floor" beside it, on two nights in a row.
+			const vNight = (n: string) => {
+				const ls: Record<string, any> = {
+					m1: { ...lesson(vH("m1"), n, { verdict: "no clear effect", cases: 1, open: { n: 1, mean: -0.6, lo: -0.6, hi: -0.6 } }), variants: { verdict: "hurts", n: 6, of: 2 } },
+					m2: { ...lesson(vH("m2"), n, { verdict: "untested", cases: 0, open: { n: 0, mean: null, lo: null, hi: null } }), variants: { verdict: "floor", n: 3, of: 1 } },
+					m3: { ...lesson(vH("m3"), n, { verdict: "untested", cases: 0, open: { n: 0, mean: null, lo: null, hi: null } }), variants: { verdict: "hurts", n: 8, of: 3 } },
+				};
+				writeFileSync(join(vEval, "trials", "latest.json"), J({ version: 1, night: n, at: `${n}T06:00:00.000Z`, ...COMBO, lessons: ls, pending: [], historian: [], lab: [] }));
+				for (const [id, l] of Object.entries(ls)) vHist.push(J({ night: n, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases, sealedVerdict: "too few", originKnown: true, variants: l.variants, hash: l.hash, ...COMBO }));
+				writeFileSync(join(vEval, "trials", "history.jsonl"), vHist.join("\n") + "\n");
+				writeFileSync(join(vEval, "nightly", `${n}.done`), "");
+			};
+			clock = at("2027-08-02"); vNight("2027-08-02");
+			const r1 = await runTrialsTick(vDeps());
+			clock = at("2027-08-03"); vNight("2027-08-03");
+			const r2 = await runTrialsTick(vDeps());
+			const st = existsSync(vState) ? JSON.parse(readFileSync(vState, "utf8")) : null;
+			check("trials (R1 T9): variants-only 'hurts' and 'floor' on two nights in a row suspend nothing, file no draft, push nothing, and leave no weak-harm or filed state",
+				r1.acted && r2.acted && r1.suspended.length + r2.suspended.length === 0 && r1.filed.length + r2.filed.length === 0 && vstore.current().length === 3 && vstore.drafts().length === 0
+				&& vPushes.length === 0 && !vLogs.some((l) => /^Lesson (suspended|trials acted)/.test(l)) && (st?.weak ?? []).length === 0 && (st?.filed ?? []).length === 0, J([r1, r2, st, vLogs]));
+			const vv = readTrialsView(vEval, new Date(clock), () => SCORER);
+			const c1 = trialCard(vv, { id: "m1", hash: vH("m1") }), c3 = trialCard(vv, { id: "m3", hash: vH("m3") });
+			check("trials card (R1 T9): the variants verdict is its own line ('variants: hurts · 6 variants of 2 cases'); the TRIAL line keeps the real verdict and is NOT marked",
+				c1.variants === "variants: hurts · 6 variants of 2 cases" && c1.text.startsWith("no clear effect · 1 case") && !c1.warn && c3.variants === "variants: hurts · 8 variants of 3 cases" && !c3.warn && c3.text.startsWith("untested"), J([c1, c3]));
+			check("trials card (R1 T9): a lesson whose hash changed shows no variants line", trialCard(vv, { id: "m1", hash: "9".repeat(64) }).variants === undefined);
+			check("trials (R1 T9): the console's entry view never carries variants", Object.keys(entryTrial(vv, vstore.allEntries().find((e) => e.id === "m1") as MemoryEntry, false) ?? {}).every((k) => ["verdict", "night", "origin_unknown"].includes(k)));
+			const good = { version: 1, night: "2027-08-03", at: "2027-08-03T06:00:00Z", ...COMBO, lessons: { m1: { ...lesson(vH("m1"), "2027-08-03"), variants: { verdict: "helps", n: 2, of: 1 } } }, pending: [], historian: [], lab: [] };
+			const vg = validateLatest(J(good));
+			const badV = [{ verdict: "great", n: 1, of: 1 }, { verdict: "helps", n: -1, of: 1 }, { verdict: "helps", n: 1 }, "hurts", { verdict: "helps", n: 1, of: 1.5 }]
+				.map((x) => validateLatest(J({ ...good, lessons: { m1: { ...good.lessons.m1, variants: x } } })));
+			check("trials (R1 T9): a variants aggregate is copied field by field when well formed; a bad one (unknown word, negative, missing or fractional count, not an object) refuses the file",
+				"latest" in vg && J(vg.latest.lessons.m1.variants) === J({ verdict: "helps", n: 2, of: 1 }) && badV.every((r) => "why" in r && /variants/.test(r.why)), J(badV.map((r) => ("why" in r ? r.why : "ACCEPTED"))));
+		}
+
 		// ---- the scorer version: the same files run.ts hashes ---------------------------------------------------------------------
 		check("trials: scorerVersion() reads the eval sources run.ts hashes (12 hex)", /^[0-9a-f]{12}$/.test(scorerVersion() ?? "") && SCORER_FILES.length === 7, String(scorerVersion()));
 	} finally {

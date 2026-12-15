@@ -33,6 +33,8 @@
 #      named in the LOG line; latest.json is left as it was whenever the step did not run. A TERM during the trial step ends
 #      the night as in R0 (passed on to the child in hand, then exit 143): no LOG line, no done marker, no record step, so the
 #      interrupted lesson gets no verdict and no lead (it keeps its ordinary place in the next night's queue).
+#      RSI R1 Task 9 (E2): queue lists variant measurements ("<lesson id>-v", experiment e2) after every real one; they run in the
+#      same loop and deadline, and record adds their verdict beside the real one (latest.json `variants`, never used by a rule).
 #   7. ONE LOG.md line through log-append.py (nightly.ts line; a fixed fallback line if that step fails).
 #   8. the done marker <eval dir>/nightly/<date>.done, LAST (it holds run.sh's exit or the reason the run did not run).
 # It holds no ops lock: it changes nothing on the host. It never loads anything while the agent is busy (run.sh's and clef's
@@ -375,12 +377,17 @@ else
         # for it, is refused.
         tid=${qline%% *}
         tspec=$copies/trials/$tid.json
-        if [[ ! $tid =~ '^[dm][1-9][0-9]{0,8}$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
+        # RSI R1 Task 9 (E2): a variant measurement's id is the lesson id + "-v" (its spec names the night's variants folder);
+        # queue prints them after every real one, so they run only once the real trials are done, inside the same deadline.
+        if [[ ! $tid =~ '^[dm][1-9][0-9]{0,8}(-v)?$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
         if ! trial_window $(clock_s); then say "trials: no more trials tonight (under 15 minutes before 07:30); the rest wait"; break; fi
         run_child $trial_prog --trial $tspec $trial_args
         print -r -- "$tid $child_rc" >> $ran
         say "trial $tid: exit $child_rc"
-        if (( child_rc == 6 )); then say "trials: cut at 07:20; $tid leads tomorrow"; break; fi
+        if (( child_rc == 6 )); then
+          if [[ $tid == *-v ]]; then say "trials: cut at 07:20 in the variant trials"; else say "trials: cut at 07:20; $tid leads tomorrow"; fi
+          break
+        fi
         if (( child_rc == 3 || child_rc == 5 )); then say "trials: stopped, the agent is busy or unreadable"; break; fi
       done
       record_args=(record --eval-dir $eval_dir --night $night --ran $ran --entries $copies/entries.jsonl --now $(clock_s)000)

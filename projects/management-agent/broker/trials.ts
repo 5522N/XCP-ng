@@ -76,6 +76,9 @@ export type TrialLesson = {
 	open: { n: number; mean: number | null; lo: number | null; hi: number | null };
 	sealed: { verdict: TrialVerdict; n: number } | { tooFew: true; n: number };
 	floors: string[]; cases: number; sealedCases: number;
+	/** RSI R1 Task 9 (E2): the lesson's verdict on CASE VARIANTS (rewritten copies of open cases): SEPARATE evidence. Shown on its
+	 *  own card line only; no rule of this module (suspension, the harm night, weak harm, the historian) ever reads it. */
+	variants?: { verdict: TrialVerdict; n: number; of: number };
 };
 export type TrialsLatest = {
 	version: 1; night: string; at: string; model: string; promptVersion: string; scorer: string; epoch: string;
@@ -136,8 +139,11 @@ function lessonOf(id: string, v: unknown): TrialLesson | string {
 	else return `lesson ${id} has a bad sealed aggregate`;
 	if (!Array.isArray(v.floors) || v.floors.length > FLOOR_KINDS.length || !v.floors.every((f: unknown) => (FLOOR_KINDS as readonly unknown[]).includes(f))) return `lesson ${id} names an unknown floor`;
 	if (!nat(v.cases) || !nat(v.sealedCases) || v.cases > 1000 || v.sealedCases > 1000) return `lesson ${id} has bad counts`;
+	// RSI R1 Task 9: optional; when present it must have the shape (a word and two counts), or the file is refused like any bad field.
+	const va = v.variants;
+	if (va !== undefined && (!isObj(va) || !isVerdict(va.verdict) || !nat(va.n) || !nat(va.of) || va.n > 1000 || va.of > 1000)) return `lesson ${id} has a bad variants aggregate`;
 	return { verdict: v.verdict, hash: v.hash, kind: v.kind, night: v.night, originKnown: v.originKnown, open: { n: o.n, mean: o.mean, lo: o.lo, hi: o.hi }, sealed,
-		floors: [...v.floors], cases: v.cases, sealedCases: v.sealedCases };
+		floors: [...v.floors], cases: v.cases, sealedCases: v.sealedCases, ...(va !== undefined ? { variants: { verdict: va.verdict, n: va.n, of: va.of } } : {}) };
 }
 
 /** latest.json's text validated, or the reason it is refused (fixed words and ids only: never the file's content). */
@@ -283,7 +289,17 @@ const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 /** The card's trial block: `state` tested | untested | changed | stale | none (no results to show), the verdict word (null when
  *  none is shown), its night, the ONE line of text (spec section 5's shape), `warn` for hurts and floor, `origin_unknown` (ruling
  *  T3a), and up to 2 earlier nights' verdicts (the card shows the newest and the last 3 nights). */
-export type TrialCard = { state: "tested" | "untested" | "changed" | "stale" | "none"; verdict: TrialVerdict | null; night: string | null; text: string; warn: boolean; origin_unknown: boolean; earlier: { verdict: TrialVerdict; night: string }[] };
+export type TrialCard = { state: "tested" | "untested" | "changed" | "stale" | "none"; verdict: TrialVerdict | null; night: string | null; text: string; warn: boolean; origin_unknown: boolean; earlier: { verdict: TrialVerdict; night: string }[];
+	/** RSI R1 Task 9 (E2): the separate "variants:" line, e.g. "variants: helps · 6 variants of 2 cases", from TONIGHT's results only
+	 *  and only while the lesson's hash is the one trialled; absent otherwise. Evidence for the owner's eyes; no rule reads it. */
+	variants?: string };
+
+/** RSI R1 Task 9: the card's variants line for tonight's lesson entry (spec E2: "variants: helps · 6 variants of 2 cases"). */
+export function variantsLine(t: TrialLesson | undefined, hash: string, retract = false): string | undefined {
+	if (!t || t.hash !== hash || !t.variants) return undefined;
+	const v = t.variants;
+	return `variants: ${retract ? "removing it: " : ""}${v.verdict} · ${plural(v.n, "variant")} of ${plural(v.of, "case")}`;
+}
 
 /**
  * The TRIAL line of one lesson (a draft on the approval page, or a confirmed entry). `retract` words the effect as "removing it"
@@ -298,6 +314,7 @@ export function trialCard(view: TrialsView, lesson: { id: string; hash: string }
 	const nights = nightsOf(view, lesson.id, lesson.hash);
 	const anyOther = view.history.some((h) => h.id === lesson.id && h.hash !== lesson.hash) || (t !== undefined && t.hash !== lesson.hash);
 	const newest = nights[nights.length - 1];
+	const vline = variantsLine(t, lesson.hash, opts.retract);
 	if (!newest) {
 		if (anyOther) return none("changed", "untested (changed since tested)");
 		if (view.latest.pending.includes(lesson.id)) return none("untested", "untested · its trial did not finish tonight");
@@ -322,8 +339,9 @@ export function trialCard(view: TrialsView, lesson: { id: string; hash: string }
 			text = `${pre}${t.verdict} · ${casesWords}${eff}${sealed}`;
 		}
 	} else text = `${pre}${newest.verdict} · ${casesWords}`; // an older night's verdict: history carries no figures
+	// The warn mark (and so the batch sentence on the page) comes from the REAL verdict only: a variants "hurts" never sets it.
 	return { state: newest.verdict === "untested" ? "untested" : "tested", verdict: newest.verdict, night: newest.night, text: `${text} · ${dotted(newest.night)}${origin}`,
-		warn: newest.verdict === "hurts" || newest.verdict === "floor", origin_unknown: known === false, earlier };
+		warn: newest.verdict === "hurts" || newest.verdict === "floor", origin_unknown: known === false, earlier, ...(vline ? { variants: vline } : {}) };
 }
 /** The console's word per confirmed entry (GET /v1/memory): the verdict and night only, plus the origin-unknown flag (ruling
  *  T3a). No counts, effect, sealed aggregate or floors: those stay on the owner's approval page. Null: nothing to show. */

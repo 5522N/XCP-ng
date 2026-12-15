@@ -61,6 +61,8 @@ case $1 in
     print -r -- "../evil $sp/../evil.json"
     print -r -- "m2 /etc/passwd"
     print -r -- "m3 $sp/m3.json"
+    # RSI R1 Task 9 (E2): with STUB_VARIANTS set, a variant measurement line ("<id>-v") comes last, as trials-night.ts prints it.
+    if [[ -n ${STUB_VARIANTS:-} ]]; then : > $sp/d1-v.json; print -r -- "d1-v $sp/d1-v.json"; fi
     print -u2 -r -- "trials queue: 3 lessons, 2 to run (2 measurements), 1 untested (no trial case), 0 suspended" ;;
   --trial)
     id=${2:t:r}
@@ -328,6 +330,17 @@ job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_TRIAL_CUT=d
 t "trials cut at 07:20 (exit 6): the next lesson is not started, record still runs" order_is "intake run trials-queue trial trials-record "
 t "trials cut: record told the cut lesson's exit 6" [ "$(cat $O.ran)" = "d1 6" ]
 t "trials cut: the job log says it leads tomorrow" grep -q 'trials: cut at 07:20; d1 leads tomorrow' $S/out-$n
+
+# RSI R1 Task 9 (E2): a variant measurement line runs after every real one, in the same loop, and record hears its exit apart.
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_VARIANTS=1
+t "variants (E2): the '-v' line runs last, after every real trial, with its own spec" order_is "intake run trials-queue trial trial trial trials-record "
+t "variants (E2): the runner gets the variant spec (built from the id, never the line's path)" grep -qE -- "^--trial $E/\.nightly-[A-Za-z0-9]+/trials/d1-v\.json --cases " $O.trial-args
+t "variants (E2): record told each exit, the variant's under its own id" [ "$(cat $O.ran)" = $'d1 0\nm3 0\nd1-v 0' ]
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_VARIANTS=1 STUB_TRIAL_CUT=d1-v
+t "variants (E2): a variant trial cut at 07:20 says so without a lead, and record still runs" grep -q 'trials: cut at 07:20 in the variant trials' $S/out-$n
+t "variants (E2): the cut variant's exit reaches record" [ "$(tail -1 $O.ran)" = "d1-v 6" ]
 
 fresh
 mkdir -p -m 700 $E/trials && print -r -- sentinel > $E/trials/latest.json

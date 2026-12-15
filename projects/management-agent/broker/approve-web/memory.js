@@ -48,7 +48,9 @@ function rows(pairs) {
  *  suspended entry. */
 const repeatsHead = (kind) => kind === "retract" || kind === "reinstate";
 /** RSI R1 Task 5: a card's trial block when it has the expected shape (text, warn), else null. */
-const trialOf = (x) => (x && typeof x.trial === "object" && x.trial && typeof x.trial.text === "string" ? { text: x.trial.text, warn: x.trial.warn === true, earlier: x.trial.earlier } : null);
+// RSI R1 Task 9 (E2): `variants` is the separate "variants: ..." line (case variants: separate evidence, never marked as a warning).
+const trialOf = (x) => (x && typeof x.trial === "object" && x.trial && typeof x.trial.text === "string" ? { text: x.trial.text, warn: x.trial.warn === true, earlier: x.trial.earlier,
+	variants: typeof x.trial.variants === "string" ? x.trial.variants : null } : null);
 /** The tag's colour per kind: a retract removes (bad), a supersede changes (warn), a reinstate gives a suspended entry back (ok). */
 const kindTag = (kind) => (kind === "retract" ? "bad" : kind === "supersede" ? "warn" : kind === "reinstate" ? "ok" : "");
 
@@ -101,6 +103,8 @@ function draftBlock(x) {
 		parts.push(line);
 		const earlier = (Array.isArray(tr.earlier) ? tr.earlier : []).filter((h) => typeof h?.verdict === "string" && typeof h?.night === "string").slice(0, 2);
 		if (earlier.length) parts.push(el("p", "label nocase muted trial-earlier", visible(`earlier nights: ${earlier.map((h) => `${h.verdict} ${h.night.replace(/-/g, ".")}`).join(" · ")}`)));
+		// RSI R1 Task 9: case variants on their own line, text only, never marked (they never count for a rule or the batch sentence).
+		if (tr.variants) parts.push(el("p", "label nocase muted trial-variants", visible(tr.variants)));
 	}
 	// Controller's ruling (Task 5 review): what backs the draft, as text only, under "Backed by". Never part of the entry.
 	const ev = x.evidence;

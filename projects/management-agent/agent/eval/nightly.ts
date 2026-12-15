@@ -36,6 +36,8 @@ import { intake, promoteEpoch, SEED_DIR, isSealed, type IntakeResult } from "./i
 import { clefClient } from "./clef.ts";
 import type { ClefClient } from "./clef-types.ts";
 import { clefClause } from "./clef-brier.ts";
+// RSI R1 Task 9 (E2): the Monday variant-agreement clause, computed on the Mac (the container cannot read the eval folder).
+import { variantClause } from "./variant-agreement.ts";
 import { activeEpoch, latestMonday, EPOCH_START_HOUR, readEpoch } from "./epoch.ts";
 import { blockRuns, readResults, type Summary } from "./results.ts";
 import { modelFileKey } from "./gate.ts";
@@ -170,10 +172,13 @@ export type LineInput = {
 	speed: { owner: number | null; triage: number | null } | null;
 	/** RSI R1 Task 4 (spec section 9): the trial step's counts (trials-night.ts record), or why it failed; null or absent when the
 	 *  step did not run tonight (the baseline did not end, too late, a leave-one-out night, a dry run without a stub): no clause. */
-	trials?: { lessons: number; helps: number; hurts: number; untested: number; suspended: number } | { failed: string } | null;
+	trials?: { lessons: number; helps: number; hurts: number; untested: number; suspended: number;
+		/** RSI R1 Task 9 (E2): lessons that got a variant verdict tonight, and the reason when tonight switched variants off */ variants?: number; e2Off?: string } | { failed: string } | null;
 	/** RSI R1 Task 8 (E4): Mondays only, the weekly clause "Clef verdict prediction: Brier B over N trials; " (clef-brier.ts), or
 	 *  "" / absent when it is not Monday or no trial has both a prediction and a verdict. */
 	clefClause?: string;
+	/** RSI R1 Task 9 (E2): Mondays only, "Variant agreement: ...; " (variant-agreement.ts variantClause), or "" / absent. */
+	variantClause?: string;
 };
 
 const f2 = (x: number) => x.toFixed(2);
@@ -230,9 +235,11 @@ export function formatLine(i: LineInput): string {
 	// RSI R1 Task 4: one clause for the lesson trials, only when the step ran (or failed) tonight.
 	const t = i.trials;
 	const trials = !t ? "" : "failed" in t ? `trials failed (${t.failed}); `
-		: `trials: ${t.lessons} lessons (${t.helps} helps, ${t.hurts} hurts, ${t.untested} untested), ${t.suspended} suspended; `;
+		: `trials: ${t.lessons} lessons (${t.helps} helps, ${t.hurts} hurts, ${t.untested} untested), ${t.suspended} suspended; `
+			// RSI R1 Task 9: said once, on the night E2's own rule switched variants off.
+			+ (t.e2Off ? `variants switched off (${t.e2Off}); ` : "");
 	return oneLineText(`${head}${notes.length ? ` (${notes.join("; ")})` : ""}; ${figures}; unanswered world ${pct(i.unanswered.world)}, tape ${pct(i.unanswered.tape)}; `
-		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.clefClause ?? ""}${speed}.`);
+		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.clefClause ?? ""}${i.variantClause ?? ""}${speed}.`);
 }
 
 /** RSI R1 Task 4: the trial step's counts from the record step's output file (its LAST line, one JSON object), or
@@ -241,7 +248,10 @@ export function trialsFromFile(file: string): NonNullable<LineInput["trials"]> {
 	try {
 		const j = JSON.parse(fs.readFileSync(file, "utf8").trim().split("\n").pop() ?? "");
 		const keys = ["lessons", "helps", "hurts", "untested", "suspended"] as const;
-		if (j && keys.every((k) => Number.isSafeInteger(j[k]) && j[k] >= 0)) return { lessons: j.lessons, helps: j.helps, hurts: j.hurts, untested: j.untested, suspended: j.suspended };
+		if (j && keys.every((k) => Number.isSafeInteger(j[k]) && j[k] >= 0)) return { lessons: j.lessons, helps: j.helps, hurts: j.hurts, untested: j.untested, suspended: j.suspended,
+			// RSI R1 Task 9: optional; a reason is one line of fixed words from variant-agreement.ts, cut and cleaned again here.
+			...(Number.isSafeInteger(j.variants) && j.variants >= 0 ? { variants: j.variants } : {}),
+			...(typeof j.e2Off === "string" && j.e2Off ? { e2Off: oneLineText(j.e2Off).slice(0, 200) } : {}) };
 	} catch { /* below */ }
 	return { failed: "unreadable result" };
 }
@@ -292,7 +302,8 @@ export function gatherLine(o: { evalDir: string; resultsDir: string; model: stri
 	const spotDue = queue.filter((e) => e.owner_check === "pending" && labels.get(e.id)?.reviewed === true && (labels.get(e.id) as any)?.reviewed_by === "claude-code").length;
 	const d = delegatedStatus(readSpotChecks(path.join(o.evalDir, SPOT_FILE)));
 	return { epoch, summary: s, fresh: !!s && Date.parse(s.at) >= o.startedMs, maxRun, run: o.run, unanswered, intake: o.intake, queue: queue.length, spotDue,
-		delegated: { agreement: d.agreement, counted: d.counted }, speed: speedOf(o.status), trials: o.trials ?? null, clefClause: clefClause(o.evalDir, o.now) };
+		delegated: { agreement: d.agreement, counted: d.counted }, speed: speedOf(o.status), trials: o.trials ?? null, clefClause: clefClause(o.evalDir, o.now),
+		variantClause: variantClause(o.evalDir, o.now) };
 }
 
 // ---- bootstrap (Ruling 9: by hand, once) ---------------------------------------------------------------------------------

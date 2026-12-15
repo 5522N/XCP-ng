@@ -235,6 +235,28 @@ export function trialCases(l: Lesson, cases: readonly Case[], sealed: ReadonlySe
 	return hits.slice(0, Math.max(0, max)).map(({ id, sealed: s }) => ({ id, sealed: s }));
 }
 
+/**
+ * RSI R1 E2 (Task 9): the VARIANT cases a lesson is trialled on (eval/variants.ts), chosen like trialCases (they count as
+ * reviewed under R0's rule, with the variant's own label, which keeps its source's review state; the lesson's match, or a
+ * supersede's target match, fits their alerts) but WITHOUT the origin rule. The origin rule exists so a lesson is never measured
+ * on the incident it was written from; a variant is a different story (another VM, other dates, other figures), so variants of
+ * the origin case are exactly what the spec asks for ("variants of its origin and of matching cases"). The origin exclusion
+ * therefore applies to REAL cases only (trialCases above, and run.ts's recheck of real cases). A variant whose rename moved the
+ * alert off a per-VM pattern no longer fits and is left out here. Order: as given (the caller interleaves sources); at most `max`.
+ */
+export function variantTrialCases(l: Lesson, variants: readonly Case[], review: TrialReview, max = TRIAL_CASE_MAX, worldOf?: (c: Case) => WorldSnapshot | null): string[] {
+	const probes = [l.match, ...(l.kind === "supersede" && l.targetMatch ? [l.targetMatch] : [])].map((m, i) => asEntry(`m${i + 1}`, "entry", undefined, { ...l.content, match: m }, "owner", l.at));
+	const out: string[] = [];
+	for (const c of variants) {
+		if (out.length >= Math.max(0, max)) break;
+		if (!countsAsReviewed(review.labels.get(c.id), review.spot)) continue;
+		const a = alertsOf(c, worldOf ? worldOf(c) : null);
+		if (!a || !matchEntries(probes, a.alerts, a.scope).length) continue;
+		out.push(c.id);
+	}
+	return out;
+}
+
 /** The section's lines for a list of current entries (memory-asof.ts memoryLinesFor's rendering, without its as-of step). */
 function sectionLines(list: readonly MemoryEntry[], alerts: readonly AsOfAlert[], scope?: (a: AsOfAlert) => string): { lines: string[]; ids: string[] } {
 	const hits = matchEntries(list, alerts, scope);
