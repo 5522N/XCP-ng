@@ -133,6 +133,36 @@ relay_trials() {
   (( held == 0 )) || say "trials: $held other message line(s) withheld (they may name cases)"
   return 0
 }
+# RSI R1 final review (ruling F2): the RUNNER's output (run.sh, run.ts: the baseline and each trial) goes into the night's scratch
+# folder ($copies, mode 700; files 600 by the umask), never straight to the job log: run.ts names cases and world-replay.ts warnings
+# can name a sealed one. Only the one-line summaries below reach the job log (an allow-list, never a filter of bad lines); every
+# other line is counted as withheld. $1 = the word the withheld count is said under, $2 = the allow-list regex, $3 = the file.
+# The scratch folder is removed at the job's end, so the detail lives only as long as the night's run.
+relay_runner() {
+  local m held=0
+  [[ -r $3 ]] || return 0
+  for m in ${(f)"$(<$3)"}; do
+    if [[ $m =~ $2 ]]; then say "$m"; else held=$((held+1)); fi
+  done
+  (( held == 0 )) || say "$1: $held other runner line(s) withheld (they may name cases)"
+  return 0
+}
+# The baseline's summaries: the plan of runs, the busy wait, the sealed run count, why no summary was written, the block's open
+# figures (aggregates over reviewed cases), run.sh's own refusals. A per-case or per-run line never matches.
+RUN_SUMMARY='^(eval: ([0-9]+ run\(s\) to do for |the agent is busy; waiting |[0-9]+ run\(s\) of sealed cases ended|[0-9]+ case\(s\) not scored |stopped at --until |block [0-9]+: open |memory run: )|run\.sh: )'
+# A trial's summaries: lines that name the lesson id (d<n>, m<n>, c<n>, optionally -v) and are not a per-run line ("<case>
+# (with) run 3: ..."); its plan, the cases left out (a count), why it stopped, and the night's verdict (aggregates; sealed as a count).
+TRIAL_SUMMARY='^eval: trial [dmc][1-9][0-9]{0,8}(-v)?[: ]'
+TRIAL_PER_RUN='\((with|without)\) run [0-9]+: '
+relay_trial_runner() {
+  local m held=0
+  [[ -r $1 ]] || return 0
+  for m in ${(f)"$(<$1)"}; do
+    if [[ $m =~ $TRIAL_SUMMARY && ! $m =~ $TRIAL_PER_RUN ]]; then say "$m"; else held=$((held+1)); fi
+  done
+  (( held == 0 )) || say "trials: $held other runner line(s) withheld (they may name cases)"
+  return 0
+}
 run_child() {
   "$@" &
   child=$!
@@ -519,7 +549,7 @@ else
     # pid in $child, so a TERM reaches it). The wait polls: memory is read while BOTH run (the lab model's load is the peak that
     # matters), and the lab child is cut at 07:20 even while the baseline still runs. `wait` after the poll still returns the
     # baseline's own exit (zsh keeps the status of a background job that has ended).
-    $run_prog $run_args &
+    $run_prog $run_args > $copies/run.out 2> $copies/run.err &
     child=$!
     lab_start_child
     while kill -0 $child 2>/dev/null; do
@@ -531,10 +561,12 @@ else
     child=""
     mem_sample
   else
-    run_child $run_prog $run_args
+    run_child $run_prog $run_args > $copies/run.out 2> $copies/run.err
   fi
   base_s=$(( SECONDS - base_t0 ))
   run_rc=$child_rc
+  # Ruling F2: only the baseline's summary lines reach the job log (its stdout carries nothing the job needs).
+  relay_runner run "$RUN_SUMMARY" $copies/run.err
 fi
 say "run: $run_rc"
 
@@ -625,7 +657,9 @@ else
         if [[ ! $tid =~ '^[dmc][1-9][0-9]{0,8}(-v)?$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
         if ! trial_window $(clock_s); then say "trials: no more trials tonight (under 15 minutes before 07:30); the rest wait"; break; fi
         mem_sample
-        run_child $trial_prog --trial $tspec $trial_args
+        # Ruling F2: the runner's output into the scratch folder; its summary lines only reach the job log.
+        run_child $trial_prog --trial $tspec $trial_args > $copies/trial-$tid.out 2> $copies/trial-$tid.err
+        relay_trial_runner $copies/trial-$tid.err
         print -r -- "$tid $child_rc" >> $ran
         say "trial $tid: exit $child_rc"
         if (( child_rc == 6 )); then

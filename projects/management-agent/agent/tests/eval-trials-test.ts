@@ -387,6 +387,9 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 		JSON.stringify({ code: r.code, n: model.reqs.length - before, err: r.err.slice(-400) }));
 	check("--trial: the sealed case's 10 lines are in the sealed folder only, flagged sealed; the open file names no sealed case",
 		sealedLines.length === 10 && sealedLines.every((l) => l.id === "s-1" && l.sealed === true) && openLines.length === 20 && !openLines.some((l) => l.id === "s-1"), JSON.stringify({ s: sealedLines.length, o: openLines.length }));
+	// RSI R1 final review (ruling F2): no per-run line describes a sealed case on stderr, not even unnamed; open cases keep theirs.
+	check("F2: --trial prints no per-run line for the sealed case (no 'a sealed case (with|without) run'), open runs still have theirs",
+		!/a sealed case \((with|without)\) run/.test(r.err) && !r.err.includes("s-1") && /o-1 \(with\) run 1: pass/.test(r.err), r.err.slice(-600));
 	check("--trial: each line carries trial, variant, lessonHash, night, run 1-5 and a score; \"with\" passed and \"without\" failed (labels not swapped)",
 		[...openLines, ...sealedLines].every((l) => l.trial === d2.id && l.lessonHash === L(d2.id).hash && l.night === NIGHT && l.run >= 1 && l.run <= 5 && typeof l.pass === "boolean" && (l.variant === "with" ? l.pass === true : l.pass === false)),
 		JSON.stringify(openLines.slice(0, 2).map((l) => [l.variant, l.pass])));

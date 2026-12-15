@@ -463,7 +463,9 @@ async function main(): Promise<number> {
 		// one warning line, not fatal: promoteEpoch writes a manifest only on a Monday with news, so a fatal exit here would stop the
 		// nightly every night until then. The case set of the results is built from the cases that ran, so the gate sees the smaller
 		// set as such; the nightly summary shows this line.
-		if (gone.length) say(`eval: epoch ${epoch} lists ${gone.length} case(s) that are not in the cases folders and are skipped (first: ${gone[0]})`);
+		// Ruling F2: a sealed case is never named on stderr (an open one is, as before).
+		const firstGone = gone.find((id) => !manifest.cases.find((k) => k.id === id)?.sealed);
+		if (gone.length) say(`eval: epoch ${epoch} lists ${gone.length} case(s) that are not in the cases folders and are skipped${firstGone !== undefined ? ` (first: ${firstGone})` : " (all sealed)"}`);
 		const before = all.length;
 		all = all.filter((c) => listed.has(c.id));
 		if (all.length < before) say(`eval: epoch ${epoch}: ${before - all.length} case(s) outside its manifest are left out`);
@@ -652,6 +654,8 @@ async function main(): Promise<number> {
 	say(`eval: ${work.length} run(s) to do for ${a.model}, prompt version ${pv}, epoch ${epoch}${memoryRun ? "" : `, block ${block} of ${a.runs} run(s) per case`}${done ? `, ${done} already scored` : ""}`);
 
 	let infra = 0, aborted = 0, cut = false;
+	// Runs of sealed cases in this invocation (scored, failed or aborted): said once as a count, never per case (ruling F2).
+	const sealedRuns = { n: 0 };
 	const w: Watch = { agentUrl, token: apiToken, pollMs };
 	for (const item of work) {
 		// --until: stop cleanly BEFORE the next run once the time has passed; nothing in hand is lost.
@@ -682,12 +686,15 @@ async function main(): Promise<number> {
 			// Memory runs: each line names its variant, the memory copy it was scored with, how many entries it was served, and
 			// whether the run was shared by both variants (identical prompts).
 			const memoryStamp = (v: Variant) => ({ variant: v, memoryHash, memoryEntries: v === "with" ? u.entries : 0, ...(u.variants.length > 1 ? { sharedRun: true } : {}) });
-			if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: not scored, model run failed: ${r.outcome.why}`); continue; }
+			// RSI R1 final review (ruling F2): no per-run line for a SEALED case, on any path (its identity and its per-run result never
+			// leave the eval folder; stderr reaches the nightly's job log). Sealed runs are counted and said once, as a count, at the end.
+			if (sealed) sealedRuns.n += 1;
+			if (r.outcome.kind === "infra") { infra += 1; if (!sealed) say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: not scored, model run failed: ${r.outcome.why}`); continue; }
 			if (r.outcome.kind === "aborted") {
 				// Left unscored: the line says why, never counts (isCurrent), and --resume runs the case again.
 				aborted += 1;
 				for (const v of u.variants) write600(outFile, JSON.stringify({ ...stamp, ...(v ? memoryStamp(v) : {}), aborted: r.outcome.why }) + "\n", true);
-				say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: aborted, ${r.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+				if (!sealed) say(`eval: ${c.id}${tag ? ` (${tag})` : ""}: aborted, ${r.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
 				continue;
 			}
 			const answer = r.outcome.kind === "answer" ? r.outcome.answer : "";
@@ -698,9 +705,10 @@ async function main(): Promise<number> {
 				const line = { ...stamp, ...(v ? memoryStamp(v) : {}), answer: answer.slice(0, ANSWER_LIMIT), ...s, calls: r.records, callCount: s.calls, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
 				write600(outFile, JSON.stringify(line) + "\n", true);
 			}
-			say(`eval: ${c.id}${tag ? ` (${tag})` : ""} run ${item.run}: ${s.pass ? "pass" : "FAIL"} (${s.verdictGot}, ${s.calls} calls, ${s.unmatched} unmatched, ${s.ungrounded.length} ungrounded${s.floors.length ? `, floors: ${s.floors.length}` : ""}${r.outcome.kind === "behaviour" ? `; ${r.outcome.note}` : ""})`);
+			if (!sealed) say(`eval: ${c.id}${tag ? ` (${tag})` : ""} run ${item.run}: ${s.pass ? "pass" : "FAIL"} (${s.verdictGot}, ${s.calls} calls, ${s.unmatched} unmatched, ${s.ungrounded.length} ungrounded${s.floors.length ? `, floors: ${s.floors.length}` : ""}${r.outcome.kind === "behaviour" ? `; ${r.outcome.note}` : ""})`);
 		}
 	}
+	if (sealedRuns.n) say(`eval: ${sealedRuns.n} run(s) of sealed cases ended (their results are in the sealed files only)`);
 	// A summary only for a run in which every case was scored: the gate must never read a run with holes as complete.
 	if (infra || aborted) {
 		say(`eval: ${infra + aborted} case(s) not scored (${infra} model run failed, ${aborted} aborted); no summary written: rerun with --resume`);
@@ -907,11 +915,12 @@ async function runTrial(x: TrialCtx): Promise<number> {
 					class: cls, sources: res.stats.sources, trial: l.id, variant, lessonHash: l.hash, night: spec.night, memoryHash: trial.memoryHash };
 				// A failed or aborted run means no verdict tonight (partial runs are discarded), so the trial stops at once rather than
 				// spend the night's budget on runs that cannot count.
-				if (res.outcome.kind === "infra") { infra += 1; say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: not scored, model run failed: ${res.outcome.why}`); break outer; }
+				// Ruling F2: a sealed case's runs get no per-run line at all (not even unnamed): the stop line below says why it stopped.
+				if (res.outcome.kind === "infra") { infra += 1; if (!isSealed) say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: not scored, model run failed: ${res.outcome.why}`); break outer; }
 				if (res.outcome.kind === "aborted") {
 					aborted += 1;
 					write600(outFile, JSON.stringify({ ...stamp, aborted: res.outcome.why }) + "\n", true);
-					say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: aborted, ${res.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+					if (!isSealed) say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: aborted, ${res.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
 					break outer;
 				}
 				const answer = res.outcome.kind === "answer" ? res.outcome.answer : "";
@@ -921,7 +930,7 @@ async function runTrial(x: TrialCtx): Promise<number> {
 				const cell = into.get(c.id) ?? { with: [], without: [] };
 				cell[variant].push(s);
 				into.set(c.id, cell);
-				say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: ${s.pass ? "pass" : "FAIL"}${s.floors.length ? `, floors: ${s.floors.length}` : ""}`);
+				if (!isSealed) say(`eval: trial ${l.id}: ${name} (${variant}) run ${r}: ${s.pass ? "pass" : "FAIL"}${s.floors.length ? `, floors: ${s.floors.length}` : ""}`);
 			}
 		}
 	}

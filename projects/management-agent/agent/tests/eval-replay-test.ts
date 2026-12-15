@@ -787,6 +787,9 @@ const sumFile = path.join(outDir, `${KEY}__${pv}__e${EPOCH}.summary.json`);
 	const sSumSealed = JSON.parse(fs.readFileSync(path.join(sout, "sealed", `${KEY}__${pv}__e${EPOCH}.summary.json`), "utf8"));
 	check("--sealed: the sealed case's line is in results/sealed only, flagged sealed",
 		sr.code === 0 && sOpen.length === 1 && sOpen[0].id === "b-1" && sSealed.length === 1 && sSealed[0].id === "s-1" && sSealed[0].sealed === true, JSON.stringify({ code: sr.code, err: sr.err.slice(0, 300) }));
+	// RSI R1 final review (ruling F2): the baseline prints no per-run line for a sealed case (neither its id nor its result), only a count.
+	check("F2: --sealed baseline: no stderr line names the sealed case or gives its per-run result; one count line instead",
+		!sr.err.includes("s-1") && /eval: b-1 run 1: /.test(sr.err) && /eval: 1 run\(s\) of sealed cases ended/.test(sr.err), sr.err.slice(-600));
 	check("--sealed: the open summary names no sealed case, says too few sealed cases, and the sealed rates sit in the sealed summary",
 		!("s-1" in sSum.cases) && !JSON.stringify(sSum).includes("s-1") && sSum.sealed?.tooFew === true && sSum.sealed.n === 1 && sSum.total === 2 && typeof sSumSealed.cases?.["s-1"] === "number" && (fs.statSync(path.join(sout, "sealed")).mode & 0o777) === 0o700, JSON.stringify(sSum));
 	// Ruling 5: a case that gains a world snapshot is run again by --resume (its tape-class line is not current).

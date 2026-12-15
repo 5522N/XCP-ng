@@ -37,6 +37,17 @@ print -r -- "{\"added\":3,\"sealed\":1,\"corrections\":0,\"skipped\":{},\"classe
 # The run stub: records its arguments and writes a Summary v2 and two result lines for model test-model, prompt abcdefabcdef.
 print -r -- '#!/bin/zsh
 print -r -- "run $*" >> $STUB_ORDER
+# RSI R1 final review (ruling F2): the umask the runner inherits (077: its output files in the scratch folder are mode 600) and,
+# with STUB_NOISY, what run.ts prints: a per-run line naming a case (sealed in name), a world warning naming a sealed case, the
+# plan line and the block summary, plus a line on stdout. Only the summaries may reach the job log.
+print -r -- "$(umask)" > $STUB_ORDER.run-umask
+if [[ -n ${STUB_NOISY:-} ]]; then
+  print -u2 -r -- "eval: 4 run(s) to do for test-model, prompt version abcdefabcdef, epoch 2026-12-21, block 1 of 5 run(s) per case"
+  print -u2 -r -- "eval: s-sealed-9 run 1: FAIL (expected, 3 calls, 0 unmatched, 0 ungrounded)"
+  print -u2 -r -- "eval: world snapshot of case s-sealed-9 does not load"
+  print -u2 -r -- "eval: block 1: open 75.0 % over 20 reviewed case(s) [60.0, 90.0], sealed: too few sealed cases (3)"
+  print -r -- "stdout s-sealed-9"
+fi
 if [[ -n ${STUB_RUN_SLEEP:-} ]]; then print -r -- $$ > $STUB_ORDER.pid; sleep $STUB_RUN_SLEEP; fi
 [[ -n ${STUB_RUN_MARK_END:-} ]] && print -r -- "run-end" >> $STUB_ORDER
 mkdir -p $EVAL_DIR/results
@@ -71,6 +82,16 @@ case $1 in
     id=${2:t:r}
     print -r -- "trial $id" >> $STUB_ORDER
     print -r -- "$*" >> $STUB_ORDER.trial-args
+    # Ruling F2: with STUB_NOISY, the per-run lines of the runner (a sealed one, unnamed, and an open one), a world warning naming a
+    # sealed case, and the plan and verdict lines of the trial (summaries: the only ones the job log may carry).
+    if [[ -n ${STUB_NOISY:-} ]]; then
+      print -u2 -r -- "eval: trial $id (draft) night 2026-12-21: 2 case(s) x 5 run(s) x 2 variants for test-model, prompt version abcdefabcdef, epoch 2026-12-21"
+      print -u2 -r -- "eval: trial $id: a sealed case (with) run 2: FAIL, floors: 1"
+      print -u2 -r -- "eval: trial $id: o-77 (without) run 1: pass"
+      print -u2 -r -- "eval: world snapshot of case s-sealed-9 does not load"
+      print -u2 -r -- "eval: trial $id: helps; open +0.40 over 1 case(s); sealed too few (1)"
+      print -r -- "stdout s-sealed-9"
+    fi
     [[ $id == ${STUB_TRIAL_CUT:-none} ]] && exit 6
     exit 0 ;;
   record)
@@ -376,6 +397,20 @@ t "trials: record told each lesson's exit" [ "$(cat $O.ran)" = $'d1 0\nm3 0' ]
 t "trials: the LOG line carries the clause before the speed figures" grep -q '; delegated labels counted; trials: 2 lessons (1 helps, 0 hurts, 1 untested), 0 suspended; lab: off (no LLM or agent token); live p90 owner 12.5 s, triage 40 s\.$' $L
 t "trials: one LOG line, the marker after it" [ "$(lines_of)" = 1 -a -f $E/nightly/2026-12-21.done ]
 t "trials: no forbidden call" no_forbidden
+
+# RSI R1 final review (ruling F2): the runner's output (baseline and trials) goes to the scratch folder; the job log carries only
+# the one-line summaries, never a sealed case id, a per-run line or a world warning; the runner runs under umask 077.
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_NOISY=1
+f2_no_sealed() { ! grep -q 's-sealed-9' $S/out-$n && ! grep -q 's-sealed-9' $L && ! grep -q 'a sealed case' $S/out-$n && ! grep -q 'o-77' $S/out-$n }
+f2_summaries() { grep -q 'nightly: eval: 4 run(s) to do for test-model' $S/out-$n && grep -q 'nightly: eval: block 1: open 75.0 %' $S/out-$n \
+  && [ "$(grep -c 'nightly: eval: trial d1: helps; open' $S/out-$n)" = 1 ] && [ "$(grep -c 'nightly: eval: trial m3 (draft) night' $S/out-$n)" = 1 ] }
+f2_withheld() { grep -q 'run: 2 other runner line(s) withheld (they may name cases)' $S/out-$n && [ "$(grep -c 'trials: 3 other runner line(s) withheld' $S/out-$n)" = 2 ] }
+t "F2: no sealed case id, sealed per-run line, open per-run line or world warning reaches the job log or LOG.md" f2_no_sealed
+t "F2: the baseline's and each trial's summary lines are relayed" f2_summaries
+t "F2: the other runner lines are counted as withheld" f2_withheld
+t "F2: the runner runs under umask 077 (its output files are mode 600)" [ "$(cat $O.run-umask)" = 077 ]
+t "F2: the scratch folder with the runner's output is removed at the end" [ -z "$(print -r -- $E/.nightly-*(N))" ]
 
 fresh
 job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_TRIAL_CUT=d1
