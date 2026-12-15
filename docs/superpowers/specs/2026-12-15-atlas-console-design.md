@@ -1,4 +1,4 @@
-# Atlas console: design (draft 1, for Codex critique)
+# Atlas console: design (draft 2, after Codex review 001)
 
 **Lead and maintainer:** Claude Code (Opus). **Independent design critic:** Codex (GPT-6.3-Astra), through the handoff's review
 folder (`~/Documents/AI/Atlas-Design-Handoff/review/`). **Owner's brief (2026-12-15):** lead the redesign autonomously, be ambitious
@@ -288,3 +288,31 @@ Q4 Chart blocks in chat: is the "model chooses the series, console draws broker 
 the chart look so it cannot be mistaken for model-made content?
 Q5 Signals default window: 1 h of 1-minute buckets vs 6 h of 5-minute buckets as the opening view.
 Q6 What would you cut first if this ran long?
+
+## 12. Revisions after review 001 (binding; they override earlier sections where they differ)
+
+Codex review 001 ("revise before proceeding", 7 major findings, all accepted) is in the handoff folder (`review/001-plan/review.md`,
+`disposition.md`). The decisions:
+
+
+| ID | Disposition | What changes in draft 2 |
+|---|---|---|
+| 001-01 | Accepted | VM names in prose are never identity chips. They become an explicitly labelled **"find <name>"** search affordance (current-name search, visibly a search). Only immutable ids (plan `p-…`, memory `m…`) become selecting chips, and a plan chip opens the CURRENT broker record or "no longer pending". |
+| 001-02 | Accepted | No provisional entry in the transcript. Progress lives in a separate **activity strip** above the composer (reviewer's Q9 agent idea 1): transient, labelled, markdown-rendered partial, tool lifecycle, last confirmed entry. Durable entries only in the transcript, one per id. Sends have three states: sending, accepted (2xx), unknown (network failure). The draft is kept with its `request_id` until accepted; "unknown" offers **Check** (re-reads the stream for the user entry) before **Retry with the same request id** (the agent treats a repeated request id as the same send). Edits during an outstanding send are kept as the next draft. |
+| 001-03 | Accepted | Four independent identities: workspace selection, conversation (and draft target chips), batch selection, open review. Selecting a guest while Agent is open updates the Inspector in the background (its toggle shows "Inspector · db-01") and never switches the dock. Draft context chips change only by an explicit action. |
+| 001-04 | Accepted | Encodings split: block fill = measured value at the shown instant (hatched = no sample, with "no sample" in words); outline style = CURRENT power (ghost = halted now); a pinned instant inside a recorded outage shows "down (recorded)" from the availability store; a gap without an outage record stays "no sample", never "down". Bucket bounds and date on the replay banner and every pinned label. |
+| 001-05 | Accepted | Review count and critical status stay in the header through replay. The tray always says "current broker record, read HH:MM:SS"; cards keyed by plan id + digest: a digest change replaces the card with a visible "changed since you opened it" note. Decision, execution and verification are separate lines ("executed · verification pending" until fresh inventory is newer than the execution). |
+| 001-06 | Accepted | Parity map completed: Passkeys and Sign out (header account menu), delegated-window cue (header chip, visible with the dock closed), model indicator (in the runtime evidence panel and its compact chip), Watch count (header), slash search, bulk actions, lock vs delegated authority as two chips. |
+| 001-07 | Accepted | Budget re-set and measured, not assumed: target at most 30 requests a minute visible and idle on Environment with 29 guests, 0 while hidden; vm-stats sampling covers only on-screen running guests; every block's label carries its sample age when older than 3 minutes ("4 min old"), and flows stop with "flow data stale". Hidden: polling stops, the stream stays open (SSE), resume re-reads everything once. A ui-test counts requests over a fixed simulated window. |
+
+
+**Also decided:** Agent dock 480-560 px and Inspector 400-450 px remembered separately; split opt-in at 1800 px; Environment default only for a
+fresh preference; at least eight readable guest rows at 1440 x 920 and a scene collapse key; 3D effort order: glass blocks and typography,
+Layers into a paired comparison, lighting/shadows/camera presets, then bloom (first to cut); no emissive lanes, hover = outline not lift,
+bloom never on faults; temperature tint only on inlet, CPU 1 and CPU 2; fixed metric domains; chart blocks need an absolute interval (else
+"live window, drawn now"), at most 6 fetched per view, lazily; Signals opens at 1 h of one-minute buckets with a per-bucket reporting count;
+runtime evidence = two header chips plus one expandable evidence panel with "verification pending"; drafts in localStorage per conversation
+(30 days, at most 50, cleared at sign-out, a failed write says "draft not saved").
+
+**Reviewer ideas adopted:** activity strip and return point (phase 2); compare two guests in place with Layers, pull a lane forward
+(phase 3, the latter a stretch); delta since a pinned sample and evidence snapshots in drafts (phase 4).
