@@ -1,0 +1,179 @@
+// richtext-page-test.mjs: DEV ONLY. The console's rich text (web/richtext.js, Atlas phase 2, Task 12) in a real headless
+// Chrome over the DevTools protocol, under the console's Content-Security-Policy. It checks what only a browser can show:
+// which elements and attributes renderRich() really makes, that no script runs and no image loads from the hostile
+// entry, the code block's controls, linkTarget() under Chrome's own URL parser, and the render time of a 200 KB message.
+//
+//   node projects/management-agent/agent/web-dev/richtext-page-test.mjs [shots-dir]     (exit 0 = all passed)
+//
+// It serves web/ and four web-dev/ files itself on 127.0.0.1:8491 (Task 12's port in the Atlas build; never the
+// agent's 8470) and runs Chrome with a throw-away profile. With a shots-dir it also saves a screenshot of each fixture.
+// The lead folds the console-level checks into ui-test.mjs once chat.js renders through richtext.js (Tasks 9 and 13).
+
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEV = dirname(fileURLToPath(import.meta.url));
+const WEB = join(DEV, "../web");
+const PORT = Number(process.env.RICHTEXT_PORT ?? 8491);
+const SHOTS = process.argv[2] ?? null;
+const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'";
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let failures = 0;
+const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${String(detail).replace(/[\u0000-\u001f]/g, " ").slice(0, 400)}` : ""}`); };
+
+// ---- the static checks on the source (no browser needed) ---------------------------------------------------------------
+for (const f of ["richtext.js", "highlight.js"]) {
+	const src = readFileSync(join(WEB, f), "utf8");
+	check(`source: ${f} never uses innerHTML, outerHTML, insertAdjacentHTML, html: or document.write`, !/innerHTML|outerHTML|insertAdjacentHTML|\bhtml:|document\.write/.test(src));
+	check(`source: ${f} sets no inline style and calls no navigator.credentials`, !/\.style\b|setAttribute\(\s*["']style|navigator\.credentials/.test(src));
+}
+
+// ---- a tiny server: the test page, web/ and the four dev files, with the console's CSP ----------------------------------
+const PAGE = `<!doctype html><html lang="en-GB" data-theme="dark"><head><meta charset="utf-8"><title>richtext test</title>
+<link rel="stylesheet" href="/web/intersect/tokens.css"><link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web-dev/richtext.css">
+</head><body><main id="out" class="msg"></main><script type="module" src="/web-dev/richtext-page.js"></script></body></html>`;
+const DEV_FILES = new Set(["richtext-page.js", "richtext-fixtures.js", "richtext.css"]);
+const TYPES = { ".js": "text/javascript", ".css": "text/css", ".ttf": "font/ttf", ".svg": "image/svg+xml" };
+const requests = [];
+const server = createServer((req, res) => {
+	const p = decodeURIComponent(new URL(req.url, "http://x").pathname);
+	requests.push(p);
+	const head = (type) => ({ "content-type": type, "content-security-policy": CSP, "cache-control": "no-store" });
+	if (p === "/") { res.writeHead(200, head("text/html; charset=utf-8")); res.end(PAGE); return; }
+	let file = null;
+	if (p.startsWith("/web/")) file = normalize(join(WEB, p.slice(5)));
+	if (p.startsWith("/web-dev/") && DEV_FILES.has(p.slice(9))) file = join(DEV, p.slice(9));
+	if (!file || !(file.startsWith(WEB + "/") || file.startsWith(DEV + "/")) || !existsSync(file)) { res.writeHead(404, head("text/plain")); res.end("no"); return; }
+	res.writeHead(200, head(TYPES[file.slice(file.lastIndexOf("."))] ?? "application/octet-stream"));
+	res.end(readFileSync(file));
+});
+await new Promise((r, j) => { server.once("error", j); server.listen(PORT, "127.0.0.1", r); });
+
+// ---- a minimal CDP client (as ui-test.mjs) ----------------------------------------------------------------------------------
+const udd = mkdtempSync(join(tmpdir(), "t12-richtext-chrome-"));
+const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1100,900", "about:blank"], { stdio: "ignore" });
+let port = null;
+for (let i = 0; i < 100 && !port; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) port = Number(readFileSync(f, "utf8").split("\n")[0]); }
+if (!port) throw new Error("Chrome did not start");
+const target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page");
+const ws = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener("open", r));
+let seq = 0; const pending = new Map(); const problems = []; const dialogs = [];
+ws.addEventListener("message", (m) => {
+	const msg = JSON.parse(m.data);
+	if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); return; }
+	if (msg.method === "Runtime.exceptionThrown") problems.push(`exception: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`.slice(0, 300));
+	if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error" && !/favicon/.test(msg.params.entry.url ?? "")) problems.push(`log: ${msg.params.entry.text}`.slice(0, 300));
+	if (msg.method === "Page.javascriptDialogOpening") { dialogs.push(msg.params.message); ws.send(JSON.stringify({ id: ++seq, method: "Page.handleJavaScriptDialog", params: { accept: true } })); }
+});
+const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
+const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
+const shot = async (name) => { if (!SHOTS) return; mkdirSync(SHOTS, { recursive: true }); const r = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }); writeFileSync(join(SHOTS, `t12-${name}.png`), Buffer.from(r.result.data, "base64")); };
+await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
+// Headless pages are not focused, and the Clipboard API refuses an unfocused document: emulate focus.
+await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+await send("Browser.grantPermissions", { origin: `http://127.0.0.1:${PORT}`, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/` });
+for (let i = 0; i < 50 && (await ev(`document.documentElement.dataset.ready ?? ""`)) !== "1"; i++) await wait(100);
+check("page: the modules load under the console's CSP", (await ev(`document.documentElement.dataset.ready`)) === "1", problems.join(" | "));
+
+try {
+	// ---- every construct -----------------------------------------------------------------------------------------------
+	await ev(`__rt.show(__rt.RICH_EVERY), true`);
+	await shot("every");
+	const every = await ev(`(() => { const r = document.querySelector("#out .rich"); const q = (s) => r.querySelectorAll(s).length;
+		return { stray: __rt.stray(r), h3: q("h3"), h4: q("h4"), nestedUl: q("ol li ul li ul"), ol: q("ol"), done: q("li > input.task.done[type=checkbox][disabled]:checked"),
+			open: q("li > input.task.open[type=checkbox][disabled]:not(:checked)"), th: [...r.querySelectorAll("thead th")].map((t) => t.className),
+			td: [...r.querySelectorAll("tbody tr:first-child td")].map((t) => t.className), quote: q("blockquote p"), del: q("p del"), strong: q("p strong"), em: q("p em"),
+			icode: q("p code"), pre: q("pre code"), hr: q("hr"), soft: r.querySelector("p").textContent.includes("pending.\\nSecond line") }; })()`);
+	check("richtext: only the fixed elements and attributes are made (every-construct entry)", every.stray.length === 0, every.stray.join(" "));
+	check("richtext: headings, nested lists, table alignment, task boxes (.task.done/.task.open kept), quote, strikethrough and code render; no innerHTML used",
+		every.h3 === 2 && every.h4 === 1 && every.nestedUl === 1 && every.ol === 1 && every.done === 1 && every.open === 1 && every.th.join() === "al-left,al-center,al-right"
+		&& every.td.join() === "al-left,al-center,al-right" && every.quote === 1 && every.del === 1 && every.strong === 1 && every.em === 1 && every.icode === 1 && every.pre === 8 && every.hr === 1 && every.soft, JSON.stringify(every));
+
+	const link = await ev(`(() => { const p = [...document.querySelectorAll("#out .rich p")].find((x) => x.textContent.startsWith("See ")); const as = [...p.querySelectorAll("a")];
+		return { text: p.textContent, links: as.map((a) => ({ text: a.textContent, href: a.getAttribute("href"), target: a.target, rel: a.rel })) }; })()`);
+	check("richtext: a [label](url) shows the label as text and the full URL as the link, new tab, noopener noreferrer",
+		link.text.startsWith("See the release notes https://example.org/notes_(v2) or https://example.org/a_(b).") && link.links.length === 2
+		&& link.links.every((a) => a.text === a.href && a.target === "_blank" && a.rel === "noopener noreferrer") && link.links[0].href === "https://example.org/notes_(v2)", JSON.stringify(link));
+
+	// ---- the hostile entry ----------------------------------------------------------------------------------------------
+	const before = requests.length;
+	await ev(`__rt.show(__rt.RICH_HOSTILE), true`);
+	await wait(400);
+	await shot("hostile");
+	const hostile = await ev(`(() => { const r = document.querySelector("#out .rich"); const text = r.textContent;
+		return { stray: __rt.stray(r), xss: window.__xss, imgs: document.querySelectorAll("img, script:not([src]), iframe, object, embed, style, link:not([rel=stylesheet])").length,
+			links: [...r.querySelectorAll("a")].map((a) => a.getAttribute("href")), missing: __rt.RICH_HOSTILE_KEEP.filter((k) => !text.includes(k)) }; })()`);
+	const privateHost = /^https?:\/\/(?:[^/]*@|localhost|[^/]*\.localhost|127\.|\[|0\.|10\.|169\.254\.|172\.16\.|192\.168\.|[^/.]+\/|[^/]*\.(?:local|lan|internal|home\.arpa)\/)/i;
+	check("richtext: the hostile entry makes no link to a private, loopback or broker host, no img, no script ran (window.__xss unset), and its text is all still there",
+		hostile.stray.length === 0 && hostile.xss === undefined && hostile.imgs === 0 && hostile.links.every((h) => !privateHost.test(h) && !h.includes(":8471")) && hostile.missing.length === 0 && dialogs.length === 0,
+		JSON.stringify({ ...hostile, dialogs }));
+	check("richtext: the hostile entry made the page fetch nothing", requests.length === before, requests.slice(before).join(" "));
+	check("richtext: the hostile entry's look-alike host is shown as punycode", hostile.links.includes("https://xn--exmple-4nf.org/") && hostile.links.every((h) => /^[\x21-\x7e]+$/.test(h)), hostile.links.join(" "));
+
+	// ---- code blocks ---------------------------------------------------------------------------------------------------
+	const long = Array.from({ length: 20 }, (_, i) => `if true; then echo "line ${i + 1}"; fi # c`).join("\n");
+	await ev(`__rt.show("\`\`\`bash\\n" + ${JSON.stringify(long)} + "\\n\`\`\`\\n\\n\`\`\`json\\n{\\"a\\": 1}\\n\`\`\`\\n\\n\`\`\`\\nplain\\n\`\`\`"), true`);
+	const code = await ev(`(async () => { const r = document.querySelector("#out .rich"); const blocks = [...r.querySelectorAll(".rt-code")]; const b = blocks[0];
+		const label = b.querySelector(".rt-code-lang")?.textContent; const copy = b.querySelector("button.rt-copy"); const wrap = b.querySelector("button.rt-wrap"); const pre = b.querySelector("pre");
+		const gutter = b.querySelector(".rt-lines"); const nums = gutter?.textContent;
+		const spansOk = [...r.querySelectorAll("span[class^=hl-]")].every((s) => s.childNodes.length === 1 && s.firstChild.nodeType === 3);
+		const hlClasses = [...new Set([...b.querySelectorAll("span[class^=hl-]")].map((s) => s.className))].sort();
+		const wrap0 = pre.classList.contains("wrap") + ":" + wrap.getAttribute("aria-pressed"); wrap.click(); const wrap1 = pre.classList.contains("wrap") + ":" + wrap.getAttribute("aria-pressed");
+		copy.click(); await new Promise((x) => setTimeout(x, 200)); const copied = copy.textContent; let clip = null; try { clip = await navigator.clipboard.readText(); } catch (e) { clip = "read failed: " + e.message; }
+		return { n: blocks.length, label, labels: blocks.map((x) => x.querySelector(".rt-code-lang")?.textContent), nums: nums?.split("\\n").length, last: nums?.split("\\n").at(-1),
+			shortGutters: blocks.slice(1).map((x) => !!x.querySelector(".rt-lines")), spansOk, hlClasses, wrap0, wrap1, copied, clipOk: clip === ${JSON.stringify(long)}, stray: __rt.stray(r) }; })()`);
+	await wait(2200);
+	const after = await ev(`document.querySelector("#out .rt-copy").textContent`);
+	check("code: label, copy, wrap toggle and line numbers on a long block; highlighted spans are text nodes only",
+		code.n === 3 && code.label === "bash" && code.labels.join() === "bash,json,text" && code.nums === 20 && code.last === "20" && code.shortGutters.join() === "false,false"
+		&& code.spansOk && ["hl-com", "hl-kw", "hl-str"].every((c) => code.hlClasses.includes(c)) && code.wrap0 === "false:false" && code.wrap1 === "true:true"
+		&& code.copied === "copied" && code.clipOk && after === "copy" && code.stray.length === 0, JSON.stringify({ ...code, after }));
+	const failed = await ev(`(async () => { const r = __rt.show("\`\`\`\\nx\\n\`\`\`"); const real = navigator.clipboard.writeText; navigator.clipboard.writeText = () => Promise.reject(new Error("denied"));
+		const b = r.querySelector(".rt-copy"); b.click(); await new Promise((x) => setTimeout(x, 100)); navigator.clipboard.writeText = real; return b.textContent; })()`);
+	check("code: a failed copy says so", failed === "copy failed", failed);
+
+	// ---- chart fences and the inert context ----------------------------------------------------------------------------------
+	const chart = await ev(`(() => { const src = "\`\`\`chart\\n{\\"series\\": [\\"hw.inlet\\"]}\\n\`\`\`";
+		const inert = __rt.show(src).querySelector(".rt-code pre code")?.textContent;
+		let seen = null; const drawn = __rt.show(src, { chart(spec, raw) { seen = [spec, raw]; const d = document.createElement("div"); d.className = "chart-test"; return d; } }).querySelector(".chart-test") !== null;
+		const thrown = __rt.show(src, { chart() { throw new Error("x"); } }).querySelector(".rt-code pre code")?.textContent;
+		const bad = __rt.show("\`\`\`chart\\nnot json\\n\`\`\`", { chart() { const d = document.createElement("div"); d.className = "chart-test"; return d; } }).querySelector(".rt-code pre code")?.textContent;
+		return { inert, drawn, seen, thrown, bad }; })()`);
+	check("chart: with no chart hook (inert context) a chart fence renders as code", chart.inert === `{"series": ["hw.inlet"]}`, JSON.stringify(chart));
+	check("chart: a chart hook gets the parsed spec and the raw text and its element is used", chart.drawn && JSON.stringify(chart.seen) === JSON.stringify([{ series: ["hw.inlet"] }, `{"series": ["hw.inlet"]}`]), JSON.stringify(chart.seen));
+	check("chart: a hook that throws, or text that is not JSON, falls back to code", chart.thrown === `{"series": ["hw.inlet"]}` && chart.bad === "not json", JSON.stringify(chart));
+
+	// ---- linkTarget under Chrome's URL parser ------------------------------------------------------------------------------
+	const lt = await ev(`({ acc: __rt.LINK_ACCEPT.filter(([u, w]) => __rt.linkTarget(u) !== w).map(([u]) => u), ref: __rt.LINK_REFUSE.filter((u) => __rt.linkTarget(u) !== null).map(String) })`);
+	check("linkTarget in Chrome: every accept case gives its href, every refuse case null", lt.acc.length === 0 && lt.ref.length === 0, JSON.stringify(lt));
+
+	// ---- size and time -----------------------------------------------------------------------------------------------------
+	const timing = await ev(`(() => { const para = "The **guard** saw \`nothing\` on db-01, see https://example.org/x_(y) and [notes](https://example.org/n).\\n";
+		const prose = ("## Section\\n\\n" + para.repeat(6) + "\\n- item one\\n  - nested *two*\\n- [x] three\\n\\n| a | b |\\n|:-|-:|\\n| 1 | 2 |\\n\\n\`\`\`sh\\n" + "echo \\"x $HOME\\" # c\\n".repeat(30) + "\`\`\`\\n\\n").repeat(200).slice(0, 200 * 1024);
+		const fence = "\`\`\`ts\\n" + "const a = \\"b\\"; // c\\n".repeat(9000) + "\`\`\`";
+		const one = "word ".repeat(40 * 1024);
+		// The worst case for the highlighter: three fences just under HL_LIMIT, dense with tokens (about 200 KB in all).
+		const dense = ("\`\`\`ts\\n" + "let a = 1; // c\\n".repeat(4000) + "\`\`\`\\n\\n").repeat(3);
+		const r = { proseKB: prose.length >> 10, prose: __rt.timeRender(prose), fenceKB: fence.length >> 10, fence: __rt.timeRender(fence), oneKB: one.length >> 10, one: __rt.timeRender(one), denseKB: dense.length >> 10, dense: __rt.timeRender(dense), denseSpans: document.querySelectorAll("#out span[class^=hl-]").length, notes: [...document.querySelectorAll("#out .rt-note")].filter((x) => x.textContent === "not highlighted: this answer holds too much code").length };
+		return r; })()`);
+	check("time: a 200 KB message renders in under 50 ms (median of 5)", timing.prose < 50 && timing.fence < 50 && timing.one < 50 && timing.dense < 50 && timing.denseSpans <= 24000 && timing.notes === 2, JSON.stringify(timing));
+	const MB = 1 << 20;
+	const big = await ev(`(() => { const out = {}; const cases = { brackets: "[".repeat(${MB}), stars: "*a ".repeat(${MB / 3}), quotes: Array.from({ length: 3000 }, (_, i) => ">".repeat(i + 1) + " q").join("\\n"),
+		lists: Array.from({ length: 2000 }, (_, i) => " ".repeat(i * 2) + "- x").join("\\n"), hostile: __rt.RICH_HOSTILE.repeat(Math.ceil(${MB} / __rt.RICH_HOSTILE.length)), fence: "\`\`\`sh\\n" + "\\"".repeat(${MB}),
+		hostileProse: __rt.RICH_HOSTILE.split("\`\`\`")[0].repeat(Math.ceil(${MB} / __rt.RICH_HOSTILE.split("\`\`\`")[0].length)), fenceHl: "\`\`\`sh\\n" + "\\\\\\"'".repeat(20000) };
+		for (const [k, v] of Object.entries(cases)) { const t = performance.now(); let err = null; let r = null; try { r = __rt.show(v); } catch (e) { err = e.message; } out[k] = { ms: Math.round(performance.now() - t), err, stray: r ? __rt.stray(r).length : -1, keep: !r ? false : k === "lists" ? (r.textContent.match(/x/g) ?? []).length === 2000 : r.textContent.length >= v.replace(/^\`\`\`sh\\n/, "").length * 0.5 }; }
+		return out; })()`);
+	check("time: 1 MB pathological inputs render in under 1000 ms each, no throw, only fixed elements, text kept", Object.values(big).every((x) => x.ms < 1000 && !x.err && x.stray === 0 && x.keep), JSON.stringify(big));
+	check("page: no exception, error log or dialog", problems.length === 0 && dialogs.length === 0, [...problems, ...dialogs].join(" | "));
+} finally {
+	ws.close(); chrome.kill(); server.close(); await wait(300); rmSync(udd, { recursive: true, force: true });
+}
+console.log(`richtext page test: ${failures} failed`);
+process.exit(failures ? 1 : 0);
