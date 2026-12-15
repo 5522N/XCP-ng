@@ -36,8 +36,7 @@
 #      RSI R1 Task 9 (E2): queue lists variant measurements ("<lesson id>-v", experiment e2) after every real one; they run in the
 #      same loop and deadline, and record adds their verdict beside the real one (latest.json `variants`, never used by a rule).
 #   6c. the lab lane (RSI R1 Task 10, E3; spec "E3. The lab lane, measured" and its 2026-12-15 correction): the LAB model's own
-#      work (E1's candidate writing and model selection; built in Tasks 11-12: until then the program only says "lab work not
-#      built"). Before the baseline, nightly.ts lab-start decides tonight's mode from experiments.json (e3, the owner's e3_start
+#      work (E1's candidate writing, eval/lab.ts; the model selection, eval/lab-select.ts, is the owner's by hand). Before the baseline, nightly.ts lab-start decides tonight's mode from experiments.json (e3, the owner's e3_start
 #      night, e1), the live p90 against its pre-deploy median from LOG.md, and the Mac's memory: "concurrent" only inside the
 #      owner's 7-night E3 week with everything readable (anything unknown = serial tonight only). Concurrent: the lab child starts
 #      right after the baseline child, in the background, while the baseline runs. Serial (every other night): it starts after
@@ -50,6 +49,14 @@
 #      RSI R1 Task 11 (E1): the lab child is given the live model (--model) and the LAB model (--lab-model), the "model" named
 #      by the pin ~/.local/share/vmh000-xcpng/agent-llm-lab.json (chosen by eval/lab-select.ts, recorded by the owner with
 #      llm/model-digest.py, verified by ollama-guarded.sh). No usable pin: lab work off tonight, one fixed line. Never downloads.
+#      The pin is read only when it is a regular file and not a link, at most 64 KiB, and its name must pass model-digest.py's
+#      own rule (no "..").
+#      RSI R1 Task 12 (E1): the lab child is eval/lab.ts (lessons written from failures: candidates into <eval>/lab/<night>/, which
+#      the NEXT trial step trials on the live model). It is reaped as soon as `kill -0` fails (a stale pid is never signalled); at
+#      the 07:20 cut and on a TERM to the job it gets 30 s after its TERM, then KILL. The peak memory lab-end judges counts only
+#      readings taken after the lab child started ("unknown" without one), and lab-end's clause carries each lane's throughput
+#      (baseline case runs per hour, lab cases per hour). The LOG line always says what the lab did ("lab: off (<why>)" or its
+#      counts), and on Mondays "Lab lessons: W written, F filed, C confirmed" (from the eval folder and the copies above).
 #   7. ONE LOG.md line through log-append.py (nightly.ts line; a fixed fallback line if that step fails).
 #   8. the done marker <eval dir>/nightly/<date>.done, LAST (it holds run.sh's exit or the reason the run did not run).
 # It holds no ops lock: it changes nothing on the host. It never loads anything while the agent is busy (run.sh's and clef's
@@ -142,12 +149,24 @@ lab_rc=""
 lab_mode=serial
 lab_started=no
 lab_cut_sent=0
+# RSI R1 Task 12: when the lab child started and how long it ran (throughput), when its cut TERM went out, whether KILL followed,
+# why lab work did not run tonight (for the LOG line), and the grace after a TERM before KILL (30 s; a dry run may give its own).
+lab_t0=0
+lab_s=0
+lab_cut_at=0
+lab_killed=0
+lab_off_why=""
+lab_grace_s=30
+(( dry )) && [[ ${EVAL_LAB_GRACE_S:-} == <-> ]] && lab_grace_s=$EVAL_LAB_GRACE_S
 # Polling while a child runs: every 5 s (1 s in a dry run) for the cut; a memory reading at most once a minute (each reading starts
 # node, so a reading per poll over a six-hour baseline would be thousands of launches; every poll in a dry run).
 poll_s=5; mem_every_s=60
 (( dry )) && { poll_s=1; mem_every_s=0 }
 mem_last=-1000000
 mem_peak=""
+# RSI R1 Task 12 (carried from the Task 10 review): the peak of the readings taken AFTER the lab child started, the one lab-end
+# judges (empty = unknown: a reading before the lab work began says nothing about its load).
+mem_peak_lab=""
 # The Mac's memory use in percent, or "unknown" (nightly.ts mem reads memory_pressure -Q; no sudo). A dry run reads only its stub.
 mem_pct() {
   local v
@@ -161,10 +180,26 @@ mem_pct() {
 # One reading, kept when it is the night's highest so far (the peak lab-end judges). Taken where the job already wakes: a separate
 # sampler would be one more process to end on a TERM.
 mem_sample() {
+  lab_reap
   mem_last=$SECONDS
   local v=$(mem_pct)
   [[ $v == unknown ]] && return 0
   if [[ -z $mem_peak ]] || (( v > mem_peak )); then mem_peak=$v; fi
+  if [[ $lab_started == yes ]] && { [[ -z $mem_peak_lab ]] || (( v > mem_peak_lab )); }; then mem_peak_lab=$v; fi
+  return 0
+}
+# RSI R1 Task 12 (carried from the Task 10 review): reap the lab child as soon as `kill -0` fails, so its pid is never signalled once
+# it may belong to another process. Sets lab_rc ("cut" when the job ended it) and lab_s (seconds it ran), relays its own lines.
+lab_reap() {
+  [[ -n $lab ]] || return 0
+  kill -0 $lab 2>/dev/null && return 0
+  wait $lab 2>/dev/null
+  lab_rc=$?
+  (( lab_cut_sent )) && lab_rc=cut
+  lab=""
+  lab_s=$(( SECONDS - lab_t0 ))
+  relay_lab $copies/lab.err
+  say "lab lane: exit $lab_rc"
   return 0
 }
 # Relay the lab child's stderr file to the job log, only its own lines ("lab:" or "lab <word>"): the lab model reads cases, and the
@@ -210,10 +245,15 @@ trap cleanup EXIT
 on_signal() {
   if [[ -n $child ]]; then kill -TERM $child 2>/dev/null; fi
   # RSI R1 Task 10: the lab child too (concurrent with the baseline, or alone after the trials); both are waited for before the
-  # EXIT trap frees the lock.
-  if [[ -n $lab ]]; then kill -TERM $lab 2>/dev/null; fi
+  # EXIT trap frees the lock. RSI R1 Task 12: only while `kill -0` still answers (never a stale pid), and KILL after the grace.
+  if [[ -n $lab ]] && kill -0 $lab 2>/dev/null; then kill -TERM $lab 2>/dev/null; fi
   [[ -n $child ]] && wait $child 2>/dev/null
-  [[ -n $lab ]] && wait $lab 2>/dev/null
+  if [[ -n $lab ]]; then
+    local g=0
+    while kill -0 $lab 2>/dev/null && (( g < lab_grace_s )); do sleep 1; g=$((g+1)); done
+    kill -0 $lab 2>/dev/null && kill -KILL $lab 2>/dev/null
+    wait $lab 2>/dev/null
+  fi
   exit 143
 }
 trap on_signal TERM HUP INT
@@ -361,8 +401,8 @@ trial_window() {
 }
 
 # ---- 5a. the lab lane's mode for tonight (RSI R1 Task 10, E3) ----
-# The lab program: E1's lab work (Tasks 11-12 fill it in); until then the placeholder says "lab work not built" and exits 0.
-lab_prog=(node $here/nightly.ts lab-placeholder)
+# The lab program: E1's lab work, eval/lab.ts (RSI R1 Task 12).
+lab_prog=(node $here/lab.ts)
 (( dry )) && [[ -n ${EVAL_LAB_CMD:-} ]] && lab_prog=(${=EVAL_LAB_CMD})
 # The cut: 07:20 of the night (a dry run may give its own).
 if (( dry )) && [[ ${EVAL_LAB_CUT_S:-} == <-> ]]; then lab_cut_s=$EVAL_LAB_CUT_S
@@ -384,11 +424,23 @@ fi
 # a model or with a name that is not a model name: lab work is off tonight, said in ONE fixed line, and the lab child never
 # starts. Nothing here (or anywhere in the job) downloads a model. Not read at all when lab-start says off (E1 off).
 lab_model=""
-if [[ $lab_mode != off ]]; then
+if [[ $lab_mode == off ]]; then
+  # RSI R1 Task 12: the LOG line says why (lab-start's own words: e1 off, or a bad experiments.json).
+  lab_off_why="e1 is off"
+  for m in ${(f)"$(<$copies/lab-start.err)"}; do [[ $m =~ '^lab lane: off \((.*)\)$' ]] && lab_off_why=$match[1]; done
+else
   labpin=$HOME/.local/share/vmh000-xcpng/agent-llm-lab.json
-  [[ -r $labpin ]] && lab_model=$(/usr/bin/python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); m=v.get("model","") if isinstance(v,dict) else ""; print(m if isinstance(m,str) else "")' $labpin 2>/dev/null)
-  if [[ ! $lab_model =~ '^[A-Za-z0-9][A-Za-z0-9._:/-]*$' ]]; then
+  # RSI R1 Task 12 (carried from the Task 11 review): only a regular file that is not a link, read capped at 64 KiB.
+  if [[ -f $labpin && ! -L $labpin && -r $labpin ]]; then
+    lab_model=$(/usr/bin/python3 -I -c 'import json,sys
+d=open(sys.argv[1],"rb").read(65537)
+if len(d)>65536: raise SystemExit(1)
+v=json.loads(d); m=v.get("model","") if isinstance(v,dict) else ""; print(m if isinstance(m,str) else "")' $labpin 2>/dev/null)
+  fi
+  # model-digest.py's own name rule (NAME_RE), and never "..".
+  if [[ ! $lab_model =~ '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*){0,2}(:[A-Za-z0-9][A-Za-z0-9._-]*)?$' || $lab_model == *..* ]]; then
     lab_model=""
+    lab_off_why="no usable lab model pin"
     say "lab work off tonight: no usable lab model pin (agent-llm-lab.json)"
   fi
 fi
@@ -396,9 +448,10 @@ fi
 lab_start_child() {
   # No usable lab pin: already said once above; the lab lane simply does not start (lab-end then says "not started").
   [[ -z $lab_model ]] && return 0
-  if ! trial_window $(clock_s); then say "lab lane: not started (outside 01:00-07:15)"; return 0; fi
+  if ! trial_window $(clock_s); then say "lab lane: not started (outside 01:00-07:15)"; lab_off_why="not started: outside 01:00-07:15"; return 0; fi
   $lab_prog --eval-dir $eval_dir --night $night --model $model --lab-model $lab_model --lane $lab_mode --until 07:20 > $copies/lab.out 2> $copies/lab.err &
   lab=$!
+  lab_t0=$SECONDS
   lab_started=yes
   say "lab lane: started ($lab_mode)"
   mem_sample
@@ -406,29 +459,32 @@ lab_start_child() {
 # One poll step while a child runs: a memory reading when one is due, and the lab child's cut (TERM once the clock passes 07:20,
 # sent once). Used while waiting for the baseline beside the lab child (concurrent) and while joining the lab child.
 poll_step() {
+  lab_reap
   (( SECONDS - mem_last >= mem_every_s )) && mem_sample
   if [[ -n $lab ]] && (( ! lab_cut_sent )) && (( $(clock_s) >= lab_cut_s )) && kill -0 $lab 2>/dev/null; then
     lab_cut_sent=1
+    lab_cut_at=$SECONDS
     say "lab lane: still running at the cut (07:20): ended"
     kill -TERM $lab 2>/dev/null
+  fi
+  # RSI R1 Task 12 (carried from the Task 10 review): a lab child that outlives its cut TERM by the grace gets KILL (once).
+  if [[ -n $lab ]] && (( lab_cut_sent && ! lab_killed && SECONDS - lab_cut_at >= lab_grace_s )) && kill -0 $lab 2>/dev/null; then
+    lab_killed=1
+    say "lab lane: still running ${lab_grace_s} s after the cut: killed"
+    kill -KILL $lab 2>/dev/null
   fi
   return 0
 }
 # Join the lab child: wait for it, polling (poll_step) so the cut is kept and the job's own TERM trap runs between polls. Sets
 # lab_rc ("cut" when the job ended it).
 lab_join() {
-  [[ -z $lab ]] && return 0
-  while kill -0 $lab 2>/dev/null; do
+  # RSI R1 Task 12: polled until the child is reaped (lab_reap clears $lab); after the cut it is given the grace, then KILL
+  # (poll_step), so a child that ignores TERM never holds the night's line.
+  while [[ -n $lab ]]; do
     poll_step
-    (( lab_cut_sent )) && break
+    [[ -z $lab ]] && break
     sleep $poll_s
   done
-  wait $lab 2>/dev/null
-  lab_rc=$?
-  (( lab_cut_sent )) && lab_rc=cut
-  lab=""
-  relay_lab $copies/lab.err
-  say "lab lane: exit $lab_rc"
   return 0
 }
 
@@ -456,6 +512,8 @@ else
   run_args=(--cases $eval_dir/cases/open)
   [[ -f $eval_dir/labels.json ]] && run_args+=(--labels $eval_dir/labels.json)
   run_args+=(--model $model --runs 5 --sealed --until 07:30 --resume)
+  # RSI R1 Task 12: the baseline lane's span, for its throughput (case runs per hour) in lab-end's clause.
+  base_from_s=$(clock_s); base_t0=$SECONDS
   if [[ $lab_mode == concurrent ]]; then
     # E3: the baseline in the background, then the lab child beside it, then wait for the baseline (run_child's discipline: the
     # pid in $child, so a TERM reaches it). The wait polls: memory is read while BOTH run (the lab model's load is the peak that
@@ -475,6 +533,7 @@ else
   else
     run_child $run_prog $run_args
   fi
+  base_s=$(( SECONDS - base_t0 ))
   run_rc=$child_rc
 fi
 say "run: $run_rc"
@@ -565,7 +624,10 @@ fi
 if [[ $lab_mode == serial ]]; then lab_start_child; fi
 lab_join
 mem_sample
-lab_end_args=(lab-end --eval-dir $eval_dir --state $copies/lab-lane.json --mem ${mem_peak:-unknown} --started $lab_started --now $(clock_s)000 $status_args)
+# RSI R1 Task 12: the peak of the readings after the lab child started only, and each lane's throughput figures.
+lab_end_args=(lab-end --eval-dir $eval_dir --state $copies/lab-lane.json --mem ${mem_peak_lab:-unknown} --started $lab_started --now $(clock_s)000 $status_args
+  --results $eval_dir/results --model $model --lab-s $lab_s --lab-out $copies/lab.out)
+[[ -n ${base_from_s:-} ]] && lab_end_args+=(--base-from ${base_from_s}000 --base-s ${base_s:-0})
 node $here/nightly.ts $lab_end_args > $copies/lab-clause.txt 2> $copies/lab-end.err || { say "lab lane: lab-end failed; no lab-lane clause"; : > $copies/lab-clause.txt; }
 for m in ${(f)"$(<$copies/lab-end.err)"}; do say "$m"; done
 
@@ -575,6 +637,13 @@ line_args=(--eval-dir $eval_dir --results $eval_dir/results --model $model --run
 if (( intake_rc == 0 )); then line_args+=(--intake $copies/intake.json); else line_args+=(--intake-failed $intake_why); fi
 if [[ $trials_state == ok ]]; then line_args+=(--trials $copies/trials.json); elif [[ $trials_state == failed ]]; then line_args+=(--trials-failed $trials_why); fi
 [[ -s $copies/lab-clause.txt ]] && line_args+=(--lab-clause-file $copies/lab-clause.txt)
+# RSI R1 Task 12 (E1): what the lab did tonight (or why it did not), and the copies the Monday success measure reads.
+if [[ -n $lab_off_why ]]; then line_args+=(--lab-off $lab_off_why)
+elif [[ $lab_started == yes ]]; then
+  line_args+=(--lab-out $copies/lab.out)
+  [[ -n $lab_rc && $lab_rc != 0 ]] && line_args+=(--lab-rc $lab_rc)
+fi
+line_args+=(--drafts $copies/drafts.jsonl --entries $copies/entries.jsonl)
 if (( dry )); then
   line_args+=(--now ${now_s}000)
   [[ -n ${EVAL_STATUS_FILE:-} ]] && line_args+=(--status-file $EVAL_STATUS_FILE)

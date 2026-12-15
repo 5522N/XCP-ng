@@ -11,7 +11,11 @@
 //   node agent/eval/nightly.ts line      --eval-dir <dir> --model <id> --results <dir> --run-exit <n|skipped-late|skipped-short|skipped-off-window|dryrun>
 //        --started <ms> [--pv <version>] [--intake <file with intake's JSON line> | --intake-failed <why>]
 //        [--trials <file with trials-night.ts record's JSON line> | --trials-failed <why>] [--status-file <json>] [--now <ms>]
-//        [--lab-clause-file <file with lab-end's clause>]
+//        [--lab-clause-file <file with lab-end's clause>] [--lab-off <why> | --lab-out <lab child's stdout> [--lab-rc <exit|cut>]]
+//        [--drafts <drafts copy> --entries <entries copy>]
+//        RSI R1 Task 12 (E1): every night the line says what the lab did ("lab: off (<why>)", or the lab child's counts), the trials
+//        clause adds the night's lab gates, and on Mondays "Lab lessons: W written, F filed, C confirmed" (from the eval folder and the
+//        nightly's COPIES of the broker's drafts and entries: the success measure is computed on the Mac, never in the container).
 //        Prints the text of the morning LOG.md line (without its "**HH:MM Eval nightly** (eval job): " head, which the
 //        driver adds with log-append.py). Reads the newest Summary v2 file of this model and epoch, the result lines of its
 //        block (unanswered share per class), the review queue, the spot-checks and the agent's speed figures.
@@ -20,11 +24,13 @@
 //        RSI R1 Task 10 (E3): tonight's lab lane before the baseline starts. Prints ONE word on stdout: concurrent, serial or off
 //        (E1 off: no lab work); writes the night's state (phase, mode, why, the pre-deploy p90 baseline) to --state for lab-end.
 //   node agent/eval/nightly.ts lab-end   --eval-dir <dir> --state <file> --mem <peak percent|unknown> [--started yes|no] [--status-file <json>] [--now <ms>]
+//        [--results <dir> --model <id> --base-from <ms> --base-s <seconds>] [--lab-s <seconds> --lab-out <lab child's stdout>]
+//        (RSI R1 Task 12: the throughput figures of the two lanes, cases per hour; --mem is the peak of the readings taken after the
+//        lab child started only)
 //        After the lab child was joined: judges a concurrent night (labLaneCheck), writes the automatic step back into
 //        experiments.json when it trips, and prints the LOG line's lab-lane clause (empty outside the E3 week, apart from the
 //        "decision due" night). The memory reading for --mem comes from `nightly.ts mem` (or the dry run's stub).
 //   node agent/eval/nightly.ts mem       prints the Mac's memory use in percent (100 - memory_pressure's free percentage), or "unknown".
-//   node agent/eval/nightly.ts lab-placeholder ...   the lab lane's program until E1's lab work is built (RSI R1 Task 12): says so, exit 0.
 //   node agent/eval/nightly.ts bootstrap --eval-dir <dir> --cases <dir>... [--labels <file>]... [--now <ms>]
 //        ONE-OFF, BY HAND, at deploy (Ruling 9; never run by the nightly itself): places the existing hand-extracted cases
 //        under cases/open or cases/sealed by the sealing rule (seed cases are skipped: they stay open, in the repository),
@@ -58,6 +64,10 @@ import { caseHash } from "./case-facts.ts";
 // RSI R1 Task 10 (E3): the lab lane's week, its automatic step back and the "decision due" said once.
 import { readE3, stepBackE3, markE3DecisionDue, E3_WEEK_NIGHTS } from "./experiments.ts";
 import { execFileSync } from "node:child_process";
+// RSI R1 Task 12 (E1): the lab folder (candidates written) and the broker's drafts parser for the Monday success measure.
+import { listCandidates } from "./lab.ts";
+import { createMemory, currentOf } from "../../broker/memory.ts";
+import { loadMemoryCopy } from "./memory-asof.ts";
 
 /** One stderr line, control characters replaced (every printed message is one line). */
 const say = (m: string) => process.stderr.write(oneLineText(m) + "\n");
@@ -187,7 +197,8 @@ export type LineInput = {
 	/** RSI R1 Task 4 (spec section 9): the trial step's counts (trials-night.ts record), or why it failed; null or absent when the
 	 *  step did not run tonight (the baseline did not end, too late, a leave-one-out night, a dry run without a stub): no clause. */
 	trials?: { lessons: number; helps: number; hurts: number; untested: number; suspended: number;
-		/** RSI R1 Task 9 (E2): lessons that got a variant verdict tonight, and the reason when tonight switched variants off */ variants?: number; e2Off?: string } | { failed: string } | null;
+		/** RSI R1 Task 9 (E2): lessons that got a variant verdict tonight, and the reason when tonight switched variants off */ variants?: number; e2Off?: string;
+		/** RSI R1 Task 12 (E1): tonight's lab gates */ lab?: { file: number; variantOnly: number; drop: number; pending: number } } | { failed: string } | null;
 	/** RSI R1 Task 8 (E4): Mondays only, the weekly clause "Clef verdict prediction: Brier B over N trials; " (clef-brier.ts), or
 	 *  "" / absent when it is not Monday or no trial has both a prediction and a verdict. */
 	clefClause?: string;
@@ -195,6 +206,10 @@ export type LineInput = {
 	variantClause?: string;
 	/** RSI R1 Task 10 (E3): "lab lane: ...; " (labEnd), or "" / absent outside the E3 week. */
 	labClause?: string;
+	/** RSI R1 Task 12 (E1): what the lab did tonight ("lab: off (...)" or its counts; labNightClause), or "" / absent. */
+	labNight?: string;
+	/** RSI R1 Task 12 (E1): Mondays only, "Lab lessons: W written, F filed, C confirmed...; " (labWeekClause), or "" / absent. */
+	labWeek?: string;
 };
 
 const f2 = (x: number) => x.toFixed(2);
@@ -253,9 +268,12 @@ export function formatLine(i: LineInput): string {
 	const trials = !t ? "" : "failed" in t ? `trials failed (${t.failed}); `
 		: `trials: ${t.lessons} lessons (${t.helps} helps, ${t.hurts} hurts, ${t.untested} untested), ${t.suspended} suspended; `
 			// RSI R1 Task 9: said once, on the night E2's own rule switched variants off.
-			+ (t.e2Off ? `variants switched off (${t.e2Off}); ` : "");
+			+ (t.e2Off ? `variants switched off (${t.e2Off}); ` : "")
+			// RSI R1 Task 12 (E1): the lab candidates gated tonight (said only when there were some).
+			+ (t.lab && t.lab.file + t.lab.variantOnly + t.lab.drop + t.lab.pending > 0
+				? `lab candidates: ${t.lab.file} to file, ${t.lab.variantOnly} to file on variant evidence only, ${t.lab.drop} dropped, ${t.lab.pending} not finished; ` : "");
 	return oneLineText(`${head}${notes.length ? ` (${notes.join("; ")})` : ""}; ${figures}; unanswered world ${pct(i.unanswered.world)}, tape ${pct(i.unanswered.tape)}; `
-		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.clefClause ?? ""}${i.variantClause ?? ""}${i.labClause ?? ""}${speed}.`);
+		+ `${newCases}, queue ${i.queue}, spot-checks due ${i.spotDue}; delegated labels ${deleg}; ${trials}${i.labNight ?? ""}${i.clefClause ?? ""}${i.variantClause ?? ""}${i.labWeek ?? ""}${i.labClause ?? ""}${speed}.`);
 }
 
 /** RSI R1 Task 4: the trial step's counts from the record step's output file (its LAST line, one JSON object), or
@@ -267,7 +285,9 @@ export function trialsFromFile(file: string): NonNullable<LineInput["trials"]> {
 		if (j && keys.every((k) => Number.isSafeInteger(j[k]) && j[k] >= 0)) return { lessons: j.lessons, helps: j.helps, hurts: j.hurts, untested: j.untested, suspended: j.suspended,
 			// RSI R1 Task 9: optional; a reason is one line of fixed words from variant-agreement.ts, cut and cleaned again here.
 			...(Number.isSafeInteger(j.variants) && j.variants >= 0 ? { variants: j.variants } : {}),
-			...(typeof j.e2Off === "string" && j.e2Off ? { e2Off: oneLineText(j.e2Off).slice(0, 200) } : {}) };
+			...(typeof j.e2Off === "string" && j.e2Off ? { e2Off: oneLineText(j.e2Off).slice(0, 200) } : {}),
+			// RSI R1 Task 12: optional whole counts.
+			...(j.lab && ["file", "variantOnly", "drop", "pending"].every((k) => Number.isSafeInteger(j.lab[k]) && j.lab[k] >= 0) ? { lab: { file: j.lab.file, variantOnly: j.lab.variantOnly, drop: j.lab.drop, pending: j.lab.pending } } : {}) };
 	} catch { /* below */ }
 	return { failed: "unreadable result" };
 }
@@ -464,19 +484,24 @@ export function labStart(o: { evalDir: string; night: string; logText: string; s
  */
 export function labEnd(o: { evalDir: string; state: LabStartState; status: any; mem: number | null; now: Date;
 	/** whether the lab child was started tonight (false: a start after 07:15, or a baseline that never started); only a night whose
-	 *  lab child RAN concurrently is judged. Default true. */ started?: boolean }): string {
+	 *  lab child RAN concurrently is judged. Default true. */ started?: boolean;
+	/** RSI R1 Task 12 (carried from the Task 10 review): the lanes' throughput, cases per hour (null: unknown) */ throughput?: { base: number | null; lab: number | null } }): string {
 	const st = o.state;
-	if (st.phase === "after" && !st.dueSaid && st.mode !== "off") {
+	// Carried from the Task 10 review: "decision due" is said once after the week whatever E1 is (the owner's E3 decision stands on
+	// its own; with E1 off the lab lane only did not run).
+	if (st.phase === "after" && !st.dueSaid) {
 		markE3DecisionDue(o.evalDir, st.night);
 		return oneLineText(`lab lane: decision due (the E3 week from ${st.start} has ended: keep concurrent or serial? Suggested: cli.ts decision add ${st.night} "E3 lab lane: keep concurrent or serial"); `);
 	}
 	if (st.phase !== "week") return "";
 	const c = labLaneCheck(speedOf(o.status), st.baseline, o.mem);
-	const figures = labFigures(c);
+	const tp = o.throughput ? `, throughput baseline ${o.throughput.base === null ? "unknown" : `${o.throughput.base.toFixed(1)} case runs/h`}, lab ${o.throughput.lab === null ? "unknown" : `${o.throughput.lab.toFixed(1)} cases/h`}` : "";
+	const figures = labFigures(c) + tp;
 	const started = o.started !== false;
 	if (st.mode === "concurrent" && started && c.trip) {
-		stepBackE3(o.evalDir, c.reason, st.night, o.now);
-		return oneLineText(`lab lane: concurrent, stepped back to serial for the rest of the week (${c.reason}), ${figures}; `);
+		// Carried from the Task 10 review: the clause says what was WRITTEN (stepBackE3's own answer), never what was meant.
+		if (stepBackE3(o.evalDir, c.reason, st.night, o.now)) return oneLineText(`lab lane: concurrent, stepped back to serial for the rest of the week (${c.reason}), ${figures}; `);
+		return oneLineText(`lab lane: concurrent, a step back was due (${c.reason}) but experiments.json was not changed (already serial or unreadable), ${figures}; `);
 	}
 	const why = !started ? `${st.why}; not started tonight, not judged`
 		: st.mode === "concurrent" && c.trip === null && c.mode === "serial" ? `${st.why}; ${c.reason} at the end, not judged` : st.why;
@@ -486,6 +511,92 @@ export function labEnd(o: { evalDir: string; state: LabStartState; status: any; 
 /** The Mac's memory use (memPctFromPressure over /usr/bin/memory_pressure -Q; no sudo), or null when it cannot be read. */
 export function readMemPct(): number | null {
 	try { return memPctFromPressure(execFileSync("/usr/bin/memory_pressure", ["-Q"], { encoding: "utf8", timeout: 20_000 })); } catch { return null; }
+}
+
+// ---- E1: what the lab did tonight, and the weekly success measure (RSI R1 Task 12) ----------------------------------------
+
+/** The lab child's counts from its stdout file (its LAST line, one JSON object from eval/lab.ts), or null. */
+export function labCountsFromFile(file: string | undefined): { picked: number; written: number; valid: number; stopped?: string; off?: string } | null {
+	if (!file) return null;
+	try {
+		const j = JSON.parse(fs.readFileSync(file, "utf8").trim().split("\n").pop() ?? "");
+		if (!j || !["picked", "written", "valid"].every((k) => Number.isSafeInteger(j[k]) && j[k] >= 0)) return null;
+		return { picked: j.picked, written: j.written, valid: j.valid, ...(typeof j.stopped === "string" ? { stopped: oneLineText(j.stopped).slice(0, 80) } : {}), ...(typeof j.off === "string" ? { off: oneLineText(j.off).slice(0, 80) } : {}) };
+	} catch { return null; }
+}
+
+/** The night's E1 clause (carried from the Task 11 review: when lab work is off, the LOG line says so). `off` = why lab work did
+ *  not run tonight (E1 switched off included: "lab: off (e1 is off)"); else the lab child's counts, or how it ended without them
+ *  (cut, failed). "" only when the lab child was never started and no reason was given (the driver always gives one). */
+export function labNightClause(o: { off?: string; counts?: ReturnType<typeof labCountsFromFile>; rc?: string }): string {
+	if (o.off) return oneLineText(`lab: off (${o.off}); `);
+	const c = o.counts;
+	if (c?.off) return oneLineText(`lab: off (${c.off}); `);
+	if (c) return oneLineText(`lab: ${c.picked} failure${c.picked === 1 ? "" : "s"} read, ${c.written} candidate${c.written === 1 ? "" : "s"} written (${c.valid} valid)${c.stopped ? `, stopped (${c.stopped})` : ""}; `);
+	if (o.rc) return oneLineText(`lab: ended without its counts (${o.rc === "cut" ? "cut at 07:20" : `exit ${o.rc}`}); `);
+	return "";
+}
+
+/**
+ * Mondays only (spec E1 "Measure"; Ruling T8a: computed on the Mac, never in the container): "Lab lessons: W written, F filed,
+ * C confirmed; confirmed lab lessons now: <verdict counts>; ". W = candidates written in the 7 nights before `now` (eval/lab); F =
+ * drafts by "lab" filed in those 7 days, C = how many of those F the owner confirmed (the nightly's drafts COPY, read by the
+ * broker's own store); the second part counts every CURRENT confirmed entry that came from a lab draft by its newest trial verdict
+ * (history.jsonl; "untested" when it has none). "" on other days, or when nothing was ever written or filed.
+ */
+export function labWeekClause(evalDir: string, now: Date, draftsCopy?: string, entriesCopy?: string): string {
+	if (now.getDay() !== 1) return "";
+	const from = now.getTime() - 7 * 24 * 3600_000;
+	let written = 0;
+	try { written = listCandidates(evalDir).filter((x) => { const [y, m, d] = x.night.split("-").map(Number); return new Date(y, m - 1, d).getTime() >= from - 24 * 3600_000; }).length; } catch { written = 0; }
+	let drafts: any[] = [];
+	if (draftsCopy && entriesCopy && fs.existsSync(draftsCopy) && fs.existsSync(entriesCopy)) {
+		const scratch = fs.mkdtempSync(path.join(path.dirname(draftsCopy), ".labweek-mem-"));
+		try {
+			fs.chmodSync(scratch, 0o700);
+			fs.copyFileSync(entriesCopy, path.join(scratch, "entries.jsonl"));
+			fs.copyFileSync(draftsCopy, path.join(scratch, "drafts.jsonl"));
+			drafts = createMemory(scratch, { now: () => now, scrub: (t) => t, planExists: () => true }).drafts();
+		} catch { drafts = []; } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+	}
+	const lab = drafts.filter((d) => d?.source?.by === "lab");
+	const week = lab.filter((d) => Date.parse(d.at) >= from);
+	const filed = week.length, confirmed = week.filter((d) => d.status === "confirmed").length;
+	let tail = "";
+	try {
+		const labIds = new Set(lab.map((d) => d.id));
+		const current = entriesCopy ? currentOf(loadMemoryCopy(entriesCopy)).filter((e) => typeof e.draft === "string" && labIds.has(e.draft)) : [];
+		if (current.length) {
+			const newest = new Map<string, { night: string; verdict: string }>();
+			let hist = "";
+			try { hist = fs.readFileSync(path.join(evalDir, "trials", "history.jsonl"), "utf8"); } catch { hist = ""; }
+			for (const ln of hist.split("\n")) {
+				try { const h = JSON.parse(ln); if (h && typeof h.id === "string" && typeof h.night === "string" && typeof h.verdict === "string" && (!newest.has(h.id) || h.night >= newest.get(h.id)!.night)) newest.set(h.id, { night: h.night, verdict: h.verdict }); } catch { /* a torn line */ }
+			}
+			const byWord = new Map<string, number>();
+			for (const e of current) { const w = newest.get(e.id)?.verdict ?? "untested"; byWord.set(w, (byWord.get(w) ?? 0) + 1); }
+			tail = `; confirmed lab lessons now: ${[...byWord].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([w, n]) => `${n} ${w}`).join(", ")}`;
+		}
+	} catch { tail = ""; }
+	if (!written && !lab.length) return "";
+	return oneLineText(`Lab lessons: ${written} written, ${filed} filed, ${confirmed} confirmed${tail}; `);
+}
+
+/** Baseline case runs scored between two times (the result lines' `at`, open and sealed files of this model and epoch): the baseline
+ *  lane's throughput numerator. Counts only. */
+export function baselineRunsBetween(resultsDir: string, model: string, epoch: string, fromMs: number, toMs: number): number {
+	let n = 0;
+	const key = modelFileKey(model);
+	for (const d of [resultsDir, path.join(resultsDir, "sealed")]) {
+		let names: string[] = [];
+		try { names = fs.readdirSync(d); } catch { continue; }
+		for (const f of names) {
+			const m = /^(.+)__([^_]+)__e(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(f);
+			if (!m || m[1] !== key || m[3] !== epoch) continue;
+			for (const l of readResults(path.join(d, f))) { const t = Date.parse(l?.at); if (l?.aborted === undefined && typeof l?.pass === "boolean" && t >= fromMs && t <= toMs) n++; }
+		}
+	}
+	return n;
 }
 
 // ---- bootstrap (Ruling 9: by hand, once) ---------------------------------------------------------------------------------
@@ -561,9 +672,6 @@ if (import.meta.main) {
 		} else if (cmd === "mem") {
 			const m = readMemPct();
 			console.log(m === null ? "unknown" : String(m));
-		} else if (cmd === "lab-placeholder") {
-			// Until E1's lab work exists (RSI R1 Task 12 fills the lab lane in): a fixed line, nothing loaded, exit 0.
-			say("lab: work not built (RSI R1 Task 12); nothing ran");
 		} else if (cmd === "lab-start") {
 			let logText = "";
 			try { logText = fs.readFileSync(need("--log-file"), "utf8"); } catch { logText = ""; }
@@ -575,7 +683,14 @@ if (import.meta.main) {
 		} else if (cmd === "lab-end") {
 			let st: LabStartState;
 			try { st = JSON.parse(fs.readFileSync(need("--state"), "utf8")); } catch { say("lab-end: no lab-start state; no lab-lane clause"); process.exit(0); }
-			console.log(labEnd({ evalDir, state: st!, status: await readStatus(get("--status-file")), mem: memArg(get("--mem")), now, started: get("--started") !== "no" }));
+			// RSI R1 Task 12 (carried from the Task 10 review): the throughput of both lanes, cases per hour.
+			const perHour = (n: number | null, s: number) => (n === null || !(s > 0) ? null : n / (s / 3600));
+			const baseS = Number(get("--base-s")), baseFrom = Number(get("--base-from")), labS = Number(get("--lab-s"));
+			const base = get("--results") && get("--model") && baseS > 0 && baseFrom > 0
+				? perHour(baselineRunsBetween(get("--results")!, get("--model")!, activeEpoch(evalDir, now), baseFrom, baseFrom + baseS * 1000), baseS) : null;
+			const lc = labCountsFromFile(get("--lab-out"));
+			const labTp = lc && labS > 0 ? perHour(lc.picked, labS) : null;
+			console.log(labEnd({ evalDir, state: st!, status: await readStatus(get("--status-file")), mem: memArg(get("--mem")), now, started: get("--started") !== "no", throughput: { base, lab: labTp } }));
 		} else if (cmd === "line") {
 			const runArg = need("--run-exit");
 			const run: LineInput["run"] = runArg === "skipped-late" || runArg === "skipped-short" || runArg === "skipped-off-window" || runArg === "dryrun" ? runArg : Number.isInteger(Number(runArg)) ? Number(runArg) : 1;
@@ -597,14 +712,17 @@ if (import.meta.main) {
 				try { labClause = oneLineText(fs.readFileSync(lf, "utf8").trim()).slice(0, 400).replace(/;\s*$/, ""); if (labClause) labClause += "; "; } catch { labClause = ""; }
 			}
 			const inp = gatherLine({ evalDir, resultsDir: need("--results"), model: need("--model"), pv: get("--pv") || undefined, startedMs: Number(need("--started")), now, run, intake: intakeIn, status, trials });
-			console.log(formatLine({ ...inp, labClause }));
+			// RSI R1 Task 12 (E1): what the lab did tonight, and the Monday success measure.
+			const labNight = labNightClause({ off: get("--lab-off") ? oneLineText(get("--lab-off")!).slice(0, 120) : undefined, counts: labCountsFromFile(get("--lab-out")), rc: get("--lab-rc") });
+			const labWeek = labWeekClause(evalDir, now, get("--drafts"), get("--entries"));
+			console.log(formatLine({ ...inp, labClause, labNight, labWeek }));
 		} else if (cmd === "bootstrap") {
 			const cases = all("--cases");
 			if (!cases.length) { say("nightly.ts bootstrap: give at least one --cases <dir>"); process.exit(64); }
 			const r = bootstrap({ evalDir, cases, labels: all("--labels"), now });
 			console.log(`bootstrap: placed ${r.placed} (sealed ${r.sealed}), skipped ${r.skipped}, labels merged ${r.labels}, ${r.epoch ? `first epoch ${r.epoch} written` : "epoch manifest already in force (none written)"}`);
 		} else {
-			say("usage: node agent/eval/nightly.ts promote|intake|line|lab-start|lab-end|mem|lab-placeholder|bootstrap ... (see the header)");
+			say("usage: node agent/eval/nightly.ts promote|intake|line|lab-start|lab-end|mem|bootstrap ... (see the header)");
 			process.exit(64);
 		}
 	} catch (e: any) { say(`nightly.ts ${cmd}: failed: ${String(e?.message ?? e).slice(0, 200)}`); process.exit(1); }

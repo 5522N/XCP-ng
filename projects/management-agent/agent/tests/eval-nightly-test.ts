@@ -6,7 +6,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { agentBusy, bootstrap, formatLine, gatherLine, lazyClef, newestSummary, runNote, speedOf, trialsFromFile, unansweredByClass, type LineInput,
-	labLaneCheck, labStart, labEnd, p90Baseline, memPctFromPressure, memArg, LAB_P90_RISE, LAB_MEM_LIMIT } from "../eval/nightly.ts";
+	labLaneCheck, labStart, labEnd, p90Baseline, memPctFromPressure, memArg, LAB_P90_RISE, LAB_MEM_LIMIT,
+	labNightClause, labWeekClause, labCountsFromFile, baselineRunsBetween } from "../eval/nightly.ts";
+import { createMemory } from "../../broker/memory.ts";
 import { readE3, nightsBetween, stepBackE3, markE3DecisionDue, readExperiments, switchOffE2, E3_WEEK_NIGHTS } from "../eval/experiments.ts";
 import type { ClefClient } from "../eval/clef-types.ts";
 
@@ -293,6 +295,26 @@ check("speed from the status body", JSON.stringify(speedOf({ speed: { owner: { p
 	check("after 7 nights: the next night says nothing", labEnd({ evalDir: ed, state: s9, status: status(10, 40), mem: 50, now: new Date() }) === "");
 	check("no E3 week: no clause", labEnd({ evalDir: ed, state: { ...s9, phase: "none" }, status: null, mem: null, now: new Date() }) === "");
 
+	// RSI R1 Task 12 (carried from the Task 10 review): the clause says what stepBackE3 WROTE. A concurrent night that trips while
+	// experiments.json can no longer be written (here: turned into a bad file during the night) says the step back was not written.
+	write({ e3_start: "2026-12-21" });
+	const st10 = labStart({ evalDir: ed, night: "2026-12-22", logText: logBase, status: status(10, 40), mem: 50 });
+	fs.writeFileSync(exf, "not json any more");
+	const c10 = labEnd({ evalDir: ed, state: st10, status: status(10, 40), mem: 80, now: new Date() });
+	check("labEnd (T12): a trip whose step back was NOT written says so (stepBackE3's own answer), never 'stepped back'",
+		/^lab lane: concurrent, a step back was due \(memory 80 % of RAM, over 75 %\) but experiments\.json was not changed/.test(c10) && !/stepped back to serial/.test(c10) && fs.readFileSync(exf, "utf8") === "not json any more", c10);
+	// The throughput clause (cases per hour per lane).
+	write({ e3_start: "2026-12-21" });
+	const c11 = labEnd({ evalDir: ed, state: { ...st10, mode: "concurrent" }, status: status(10, 40), mem: 50, now: new Date(), throughput: { base: 12, lab: 1.5 } });
+	check("labEnd (T12): the throughput of both lanes, cases per hour", c11 === "lab lane: concurrent (E3 night 2 of 7), p90 owner 10 s vs 10 s, memory 50 %, throughput baseline 12.0 case runs/h, lab 1.5 cases/h; ", c11);
+	const c12 = labEnd({ evalDir: ed, state: { ...st10, mode: "concurrent" }, status: status(10, 40), mem: null, now: new Date(), throughput: { base: null, lab: null } });
+	check("labEnd (T12): unknown figures say unknown (memory with no reading after the lab child started included)", /memory unknown, throughput baseline unknown, lab unknown; $/.test(c12), c12);
+	// "decision due" regardless of E1 (carried from the Task 10 review).
+	write({ e3_start: "2026-12-21", e1: false });
+	const s13 = labStart({ evalDir: ed, night: "2026-12-28", logText: logBase, status: status(10, 40), mem: 50 });
+	const c13 = labEnd({ evalDir: ed, state: s13, status: status(10, 40), mem: 50, now: new Date() });
+	check("labEnd (T12): with E1 off the 'decision due' clause is still said once after the week", s13.mode === "off" && /^lab lane: decision due \(the E3 week from 2026-12-21 has ended/.test(c13), c13);
+
 	// The writers never touch a bad file; E2's writer still keeps E3's keys.
 	fs.writeFileSync(exf, "not json");
 	check("stepBackE3 and markE3DecisionDue refuse a bad file", !stepBackE3(ed, "x", "2026-12-22", new Date()) && !markE3DecisionDue(ed, "2026-12-28") && fs.readFileSync(exf, "utf8") === "not json");
@@ -327,6 +349,60 @@ check("speed from the status body", JSON.stringify(speedOf({ speed: { owner: { p
 		r.epoch === "2026-12-21" && man.cases.some((c: any) => c.id === "t-boot-1") && man.cases.some((c: any) => c.id === seed.id && c.sealed === false), JSON.stringify(r));
 	const again = bootstrap({ evalDir, cases: [casesDir], labels: [labels], now: tue });
 	check("a second bootstrap moves nothing and writes no manifest", again.placed === 0 && again.skipped === 5 && again.epoch === null, JSON.stringify(again));
+}
+
+// ---- RSI R1 Task 12 (E1): the night's lab clause, the Monday success measure, the baseline's throughput ------------------------
+{
+	const ed = path.join(scratch, "e1"); fs.mkdirSync(ed, { recursive: true, mode: 0o700 });
+	check("labNightClause: lab work off says so and why", labNightClause({ off: "no usable lab model pin" }) === "lab: off (no usable lab model pin); ");
+	const out = path.join(ed, "lab.out");
+	fs.writeFileSync(out, "noise\n" + JSON.stringify({ night: "2026-12-21", picked: 2, written: 2, valid: 1, dropped: 1, reasons: {} }) + "\n");
+	check("labNightClause: the lab child's counts (its last stdout line)", labNightClause({ counts: labCountsFromFile(out) }) === "lab: 2 failures read, 2 candidates written (1 valid); ");
+	fs.writeFileSync(out, JSON.stringify({ picked: 0, written: 0, valid: 0, off: "no LLM or agent token" }));
+	check("labNightClause: the lab child's own 'off' reason", labNightClause({ counts: labCountsFromFile(out) }) === "lab: off (no LLM or agent token); ");
+	check("labNightClause: cut without counts", labNightClause({ counts: labCountsFromFile(path.join(ed, "none")), rc: "cut" }) === "lab: ended without its counts (cut at 07:20); ");
+	const lt = formatLine({ ...base, trials: { lessons: 1, helps: 1, hurts: 0, untested: 0, suspended: 0, lab: { file: 1, variantOnly: 0, drop: 2, pending: 1 } }, labNight: "lab: 1 failure read, 1 candidate written (1 valid); ", labWeek: "Lab lessons: 3 written, 1 filed, 0 confirmed; " });
+	check("formatLine: the trials clause names the night's lab gates; the lab clause follows it; the Monday measure before the speed figures",
+		lt.includes("0 suspended; lab candidates: 1 to file, 0 to file on variant evidence only, 2 dropped, 1 not finished; lab: 1 failure read, 1 candidate written (1 valid); Lab lessons: 3 written, 1 filed, 0 confirmed; live p90"), lt);
+	const tf = path.join(ed, "trials.json");
+	fs.writeFileSync(tf, JSON.stringify({ lessons: 1, helps: 0, hurts: 0, untested: 1, suspended: 0, lab: { file: 1, variantOnly: 1, drop: 0, pending: 0 } }));
+	check("trialsFromFile: carries the lab gate counts", JSON.stringify((trialsFromFile(tf) as any).lab) === JSON.stringify({ file: 1, variantOnly: 1, drop: 0, pending: 0 }));
+
+	// The Monday measure: W written (eval/lab, last 7 nights), F filed and C confirmed (lab drafts in the copy, last 7 days),
+	// and the confirmed lab lessons' newest verdicts.
+	const MON = new Date(2026, 11, 21, 7, 0, 0), TUE = new Date(2026, 11, 22, 7, 0, 0);
+	for (const [n, ids] of [["2026-12-15", ["c1", "c2"]], ["2026-12-18", ["c3"]], ["2026-11-30", ["c0"]]] as const) {
+		fs.mkdirSync(path.join(ed, "lab", n), { recursive: true });
+		for (const id of ids) fs.writeFileSync(path.join(ed, "lab", n, `${id}.json`), JSON.stringify({ version: 1, id, night: n, status: "valid" }));
+	}
+	let clock = new Date("2026-11-01T09:00:00Z");
+	const mem = createMemory(path.join(ed, "mem"), { now: () => clock, scrub: (t) => t, planExists: () => true });
+	const C = (i: number) => ({ match: { duty: "patch", pattern: `lab ${i} rebooted` }, title: `Lab ${i}`, cause: "c.", fix: "f.", plans: [], refs: [] });
+	const old = mem.addDraft(C(1), { conversation: "lab", by: "lab" });                  // filed long ago, confirmed below
+	clock = new Date(2026, 11, 16, 9);
+	const d2 = mem.addDraft(C(2), { conversation: "lab", by: "lab" });                   // this week, confirmed below
+	const d3 = mem.addDraft(C(3), { conversation: "lab: variant evidence only", by: "lab" }); // this week, open
+	mem.addDraft(C(4), { conversation: "incident-1", by: "triage" });                    // not a lab draft
+	// A placeholder with the shape of a kept passkey assertion (the store checks an owner line's assertion by shape only).
+	const A = { via: "passkey", credential: "x", purpose: "x", nonce: "x", authenticatorData: "x", clientDataJSON: "x", signature: "x" };
+	mem.append("entry", C(1), { author: "owner", draft: old.id, assertion: A } as any); mem.setDraft(old.id, "confirmed"); // m1 from a lab draft
+	mem.append("entry", C(2), { author: "owner", draft: d2.id, assertion: A } as any); mem.setDraft(d2.id, "confirmed");   // m2 from a lab draft
+	fs.mkdirSync(path.join(ed, "trials"), { recursive: true });
+	fs.writeFileSync(path.join(ed, "trials", "history.jsonl"), [{ night: "2026-12-10", id: "m1", verdict: "no clear effect" }, { night: "2026-12-19", id: "m1", verdict: "helps" }].map((x) => JSON.stringify(x)).join("\n") + "\n");
+	const wk = labWeekClause(ed, MON, mem.draftsFile, mem.entriesFile);
+	check("labWeekClause (Monday): W written in the last 7 nights, F lab drafts filed this week, C of them confirmed, and the confirmed lab lessons' newest verdicts",
+		wk === "Lab lessons: 3 written, 2 filed, 1 confirmed; confirmed lab lessons now: 1 helps, 1 untested; ", wk);
+	check("labWeekClause: nothing on other days", labWeekClause(ed, TUE, mem.draftsFile, mem.entriesFile) === "");
+	check("labWeekClause: never reads a draft's text (the clause holds counts and verdict words only)", !/Lab [0-9]|rebooted|variant evidence/.test(wk));
+	check("labWeekClause: no lab work at all says nothing", labWeekClause(path.join(scratch, "nolab"), MON) === "");
+	void d3;
+	// baselineRunsBetween: scored lines in the window only (aborted lines and other models not counted), open and sealed files.
+	const rd = path.join(ed, "results"); fs.mkdirSync(path.join(rd, "sealed"), { recursive: true });
+	const ln = (at: string, extra: object = {}) => JSON.stringify({ id: "x", run: 1, pass: false, at, ...extra });
+	fs.writeFileSync(path.join(rd, "mod-a__pv0000000001__e2026-12-21.jsonl"), [ln("2026-12-21T01:10:00Z"), ln("2026-12-21T01:20:00Z", { aborted: "busy" }), ln("2026-12-21T09:00:00Z")].join("\n") + "\n");
+	fs.writeFileSync(path.join(rd, "sealed", "mod-a__pv0000000001__e2026-12-21.jsonl"), ln("2026-12-21T02:00:00Z") + "\n");
+	fs.writeFileSync(path.join(rd, "mod-b__pv0000000001__e2026-12-21.jsonl"), ln("2026-12-21T02:00:00Z") + "\n");
+	check("baselineRunsBetween: scored lines of this model and epoch in the window, open and sealed", baselineRunsBetween(rd, "mod-a", "2026-12-21", Date.parse("2026-12-21T01:00:00Z"), Date.parse("2026-12-21T03:00:00Z")) === 2);
 }
 
 fs.rmSync(scratch, { recursive: true, force: true });

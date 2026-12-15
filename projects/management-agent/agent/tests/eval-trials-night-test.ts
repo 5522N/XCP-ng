@@ -401,7 +401,8 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 	check("e2e: latest.json holds the real record's verdicts (the pair under both ids, the 0-case lesson untested)",
 		lat?.night === "2026-12-16" && lat.lessons[d1.id]?.verdict === "helps" && lat.lessons[dR.id]?.verdict === "helps" && lat.lessons.m3?.verdict === "helps" && lat.lessons.m1?.verdict === "helps" && lat.lessons.m2?.verdict === "untested", JSON.stringify(lat?.lessons ?? null).slice(0, 300));
 	const logText = fs.readFileSync(log, "utf8");
-	check("e2e: the LOG line carries the clause from the real counts", /; trials: 5 lessons \(4 helps, 0 hurts, 1 untested\), 1 suspended; live p90 unavailable\.$/m.test(logText), logText.split("\n").pop() ?? "");
+	// RSI R1 Task 12: the line also says lab work was off (no lab model pin in this scratch HOME).
+	check("e2e: the LOG line carries the clause from the real counts", /; trials: 5 lessons \(4 helps, 0 hurts, 1 untested\), 1 suspended; lab: off \(no usable lab model pin\); live p90 unavailable\.$/m.test(logText), logText.split("\n").pop() ?? "");
 	const markerFile = path.join(ev, "nightly", "2026-12-16.done");
 	check("e2e: latest.json was written before the done marker", fs.existsSync(markerFile) && fs.statSync(path.join(ev, "trials", "latest.json")).mtimeMs <= fs.statSync(markerFile).mtimeMs);
 	check("e2e: the job's output names no case", !/\bc-[0-9a-z]\b|\bp-1\b/.test(out), out.split("\n").filter((l) => /\bc-[0-9a-z]\b|\bp-1\b/.test(l)).join(" | "));

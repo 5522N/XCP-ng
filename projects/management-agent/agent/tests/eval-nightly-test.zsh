@@ -100,7 +100,10 @@ print -r -- "lab run-alive:$alive" >> $STUB_ORDER
 if [[ -n ${STUB_LAB_MEM_AFTER:-} ]]; then sleep ${STUB_LAB_MEM_HOLD:-1}; print -r -- $STUB_LAB_MEM_AFTER > $STUB_MEM_FILE; fi
 print -u2 -r -- "lab: stub ran"
 print -u2 -r -- "case web-01 said something"
-[[ -n ${STUB_LAB_SLEEP:-} ]] && sleep $STUB_LAB_SLEEP
+# RSI R1 Task 12: STUB_LAB_IGNORE_TERM makes the stub ignore TERM (a hung model call), so only KILL ends it.
+[[ -n ${STUB_LAB_IGNORE_TERM:-} ]] && trap "" TERM
+if [[ -n ${STUB_LAB_SLEEP:-} ]]; then for i in {1..$STUB_LAB_SLEEP}; do sleep 1; done; fi
+print -r -- done > $STUB_ORDER.lab-exit
 exit 0' > $S/bin/stub-lab
 # The memory stub (EVAL_MEM_CMD): the reading in STUB_MEM_FILE, else STUB_MEM, else nothing (= unknown).
 print -r -- '#!/bin/zsh
@@ -150,7 +153,7 @@ t "Monday: promote wrote the epoch manifest before intake ran" grep -q '^intake 
 t "Monday: run.sh given the live arguments (cases/open, no labels file yet, the nightly's flags)" grep -qx "run --cases $E/cases/open --model test-model --runs 5 --sealed --until 07:30 --resume" $O
 t "Monday: intake before run" [ "$(cut -d' ' -f1 $O | tr '\n' ' ')" = "intake run " ]
 t "Monday: exactly one LOG line" [ "$(lines_of)" = 1 ]
-expect='**02:00 Eval nightly** (eval job): epoch 2026-12-21, block 1 complete; open 0.75 [0.60–0.90] n=20; sealed too few (n=3); unanswered world 10.0 %, tape 25.0 %; new cases 3, queue 0, spot-checks due 0; delegated labels counted; live p90 owner 12.5 s, triage 40 s.'
+expect='**02:00 Eval nightly** (eval job): epoch 2026-12-21, block 1 complete; open 0.75 [0.60–0.90] n=20; sealed too few (n=3); unanswered world 10.0 %, tape 25.0 %; new cases 3, queue 0, spot-checks due 0; delegated labels counted; lab: off (no usable lab model pin); live p90 owner 12.5 s, triage 40 s.'
 if [[ "$(the_line)" == "$expect" ]]; then ok "Monday: the line in the brief's format"; else bad "Monday: the line in the brief's format" "$(the_line)"; fi
 t "Monday: the line sits under its day, after the earlier entry" [ "$(grep -n 'Eval nightly' $L | cut -d: -f1)" -gt "$(grep -n 'Earlier' $L | cut -d: -f1)" ]
 t "Monday: the done marker exists, last" [ -f $E/nightly/2026-12-21.done ]
@@ -332,7 +335,7 @@ print -r -- '{"id":"d1"}' > $S/home/.local/share/vmh000-xcpng/memory/drafts.json
 order_is() { [[ "$(cut -d' ' -f1 $O | tr '\n' ' ')" == "$1" ]] }
 # Checks of two conditions are functions, so BOTH count for the PASS (a `t ... && cond` would ignore the second).
 no_trials_seen() { [[ -z "$(grep trials $O)" ]] && ! grep -q 'trials' $L }
-queue_failed() { order_is "intake run trials-queue " && grep -q '; trials failed (queue exit 4); live p90' $L }
+queue_failed() { order_is "intake run trials-queue " && grep -q '; trials failed (queue exit 4); lab: off (no LLM or agent token); live p90' $L }
 loo_instead() { order_is "intake run loo " && grep -q "^loo --eval-dir $E --night 2026-12-19 --model test-model --until 07:20\$" $O }
 one_line_no_clause() { [[ "$(lines_of)" == 1 ]] && ! grep -q 'trials' $L }
 loo_placeholder() { order_is "intake run " && grep -q 'leave-one-out not built' $S/out-$n }
@@ -354,7 +357,8 @@ t "trials: each lesson runs with --until 07:20 (the 10-minute margin), its own s
 t "trials: hostile queue lines never reach the runner" [ "$(grep -c '^trial ' $O)" = 2 -a -z "$(grep -E 'evil|passwd' $O.trial-args)" ]
 t "trials: the refusals are said in the job log" [ "$(grep -c 'a queue line was refused' $S/out-$n)" = 2 ]
 t "trials: record told each lesson's exit" [ "$(cat $O.ran)" = $'d1 0\nm3 0' ]
-t "trials: the LOG line carries the clause before the speed figures" grep -q '; delegated labels counted; trials: 2 lessons (1 helps, 0 hurts, 1 untested), 0 suspended; live p90 owner 12.5 s, triage 40 s\.$' $L
+# RSI R1 Task 12: the real lab program ran after the trials (a dry run has no tokens: it says so, and the line says lab work was off).
+t "trials: the LOG line carries the clause before the speed figures" grep -q '; delegated labels counted; trials: 2 lessons (1 helps, 0 hurts, 1 untested), 0 suspended; lab: off (no LLM or agent token); live p90 owner 12.5 s, triage 40 s\.$' $L
 t "trials: one LOG line, the marker after it" [ "$(lines_of)" = 1 -a -f $E/nightly/2026-12-21.done ]
 t "trials: no forbidden call" no_forbidden
 
@@ -464,7 +468,8 @@ labjob EVAL_NOW_S=$MON_0200 STUB_RUN_SLEEP=3 STUB_RUN_MARK_END=1 STUB_LAB_WAIT_R
 t "E3 concurrent: the lab child started while the run stub was still running" lab_overlap
 t "E3 concurrent: the lab child is given the night, the live model, the pinned lab model, its lane and --until 07:20" grep -qx -- "--eval-dir $E --night 2026-12-21 --model test-model --lab-model lab-test:32b --lane concurrent --until 07:20" $O.lab-args
 t "E3 concurrent: the trial step still follows the baseline" grep -q '^trials-queue$' $O
-t "E3 concurrent: the LOG line's lab-lane clause before the speed figures" grep -q '; trials: 2 lessons (1 helps, 0 hurts, 1 untested), 0 suspended; lab lane: concurrent (E3 night 1 of 7), p90 owner 12.5 s vs 12.5 s, memory 50 %; live p90 owner 12.5 s, triage 40 s\.$' $L
+t "E3 concurrent: the LOG line's lab-lane clause before the speed figures (with each lane's throughput)" grep -qE '; trials: 2 lessons \(1 helps, 0 hurts, 1 untested\), 0 suspended; lab lane: concurrent \(E3 night 1 of 7\), p90 owner 12\.5 s vs 12\.5 s, memory 50 %, throughput baseline [^,;]*, lab [^,;]*; live p90 owner 12\.5 s, triage 40 s\.$' $L
+t "E3 concurrent (T12): the throughput figures name both lanes in cases per hour (or unknown)" grep -qE 'throughput baseline ([0-9]+\.[0-9] case runs/h|unknown), lab ([0-9]+\.[0-9] cases/h|unknown);' $L
 t "E3 concurrent: the lab child's own line reaches the job log, a foreign line does not" grep -q 'lab: stub ran' $S/out-$n
 t "E3 concurrent: the foreign line is withheld and counted" [ -z "$(grep 'web-01' $S/out-$n)" -a -n "$(grep 'lab: 1 other message line(s) withheld' $S/out-$n)" ]
 t "E3 concurrent: one LOG line for tonight, the marker" [ "$(tonight_lines)" = 1 -a -f $E/nightly/2026-12-21.done ]
@@ -475,7 +480,7 @@ t "E3 concurrent: no forbidden call" no_forbidden
 fresh_e3
 labjob EVAL_NOW_S=$MON_0200 STUB_LAB_MEM=76
 t "E3 step back: the peak memory (76 %) wrote e3 serial with the reason and the night, other keys kept" stepped_back
-t "E3 step back: said in the LOG line" grep -q 'lab lane: concurrent, stepped back to serial for the rest of the week (memory 76 % of RAM, over 75 %), p90 owner 12.5 s vs 12.5 s, memory 76 %; live p90' $L
+t "E3 step back: said in the LOG line" grep -qE 'lab lane: concurrent, stepped back to serial for the rest of the week \(memory 76 % of RAM, over 75 %\), p90 owner 12\.5 s vs 12\.5 s, memory 76 %, throughput baseline [^,;]*, lab [^,;]*; live p90' $L
 # The next night of the week (Tuesday) is serial: the lab child runs after the trial step.
 print -r -- 50 > $S/mem-$n
 O2=$O; mkdir -p $S/next; : > $S/next/order
@@ -485,7 +490,7 @@ env -i PATH=$S/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbi
   EVAL_MEM_CMD=$S/bin/stub-mem STUB_MEM_FILE=$S/mem-$n EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_NOW_S=$TUE_0200 zsh $job > $S/out-next 2>&1
 t "E3 after the step back: the next night is serial, the lab child after the trial step" [ "$(cut -d' ' -f1 $S/next/order | tr '\n' ' ')" = "intake run trials-queue trial trial trials-record lab " ]
 t "E3 after the step back: the lane is serial in the lab child's arguments" grep -q -- '--lane serial --until 07:20$' $S/next/order.lab-args
-t "E3 after the step back: the line names it without stepping back again" grep -q 'lab lane: serial (stepped back on 2026-12-21: memory 76 % of RAM, over 75 %), p90 owner 12.5 s vs 12.5 s, memory 50 %; live p90' $L
+t "E3 after the step back: the line names it without stepping back again" grep -qE 'lab lane: serial \(stepped back on 2026-12-21: memory 76 % of RAM, over 75 %\), p90 owner 12\.5 s vs 12\.5 s, memory 50 %, throughput baseline [^,;]*, lab [^,;]*; live p90' $L
 
 # A transient peak while both run: 76 % from 1 s to 3 s, back to 50 % before the baseline ends (6 s); the polled readings catch it.
 fresh_e3
@@ -505,10 +510,13 @@ labjob EVAL_NOW_S=$MON_0200 STUB_RUN_SLEEP=4 STUB_RUN_MARK_END=1 STUB_LAB_SLEEP=
 cut_during_run() { [[ -s $O.labpid ]] && ! kill -0 $(cat $O.labpid) 2>/dev/null && [[ $(grep -n 'still running at the cut' $S/out-$n | cut -d: -f1) -lt $(grep -n 'nightly: run: ' $S/out-$n | cut -d: -f1) ]] }
 t "E3 cut during the baseline: the lab child was ended before the baseline finished" cut_during_run
 
-# The real placeholder (no EVAL_LAB_CMD): its fixed line reaches the job log, the night goes on.
+# RSI R1 Task 12: the real lab program (no EVAL_LAB_CMD): a dry run has no tokens, so it writes nothing and says so in its own
+# line (relayed), the LOG line says lab work was off, and the night goes on.
 fresh
 job_run EVAL_NOW_S=$MON_0200
-t "placeholder: 'lab: work not built' said, serial after the run" grep -q 'lab: work not built (RSI R1 Task 12); nothing ran' $S/out-$n
+t "real lab program: 'lab: no LLM or agent token' said, serial after the run" grep -q 'lab: no LLM or agent token in the environment; nothing written' $S/out-$n
+t "real lab program: the LOG line says lab work was off and why" grep -q 'lab: off (no LLM or agent token); ' $L
+t "real lab program: nothing written under eval/lab" [ ! -e $E/lab ]
 
 # Serial outside the week (no E3 start night): the lab child after the trial step, and no lab-lane clause.
 fresh
@@ -521,13 +529,13 @@ t "no E3 week: experiments.json not created" [ ! -e $E/experiments.json ]
 fresh_e3
 labjob EVAL_NOW_S=$MON_0200 EVAL_STATUS_FILE=$S/no-such-status.json
 t "p90 unavailable: serial tonight, the lab child after the trials" order_is "intake run trials-queue trial trial trials-record lab "
-t "p90 unavailable: the line says unknown and why" grep -q 'lab lane: serial (p90 unknown (agent status unreadable); serial tonight only), p90 unknown, memory 50 %; live p90 unavailable\.$' $L
+t "p90 unavailable: the line says unknown and why" grep -qE 'lab lane: serial \(p90 unknown \(agent status unreadable\); serial tonight only\), p90 unknown, memory 50 %, throughput baseline [^,;]*, lab [^,;]*; live p90 unavailable\.$' $L
 t "p90 unavailable: experiments.json untouched (no step back)" exp_untouched
 
 # Memory unreadable (no memory command) inside the week: serial tonight.
 fresh_e3
 job_run EVAL_LAB_CMD=$S/bin/stub-lab EVAL_TRIALS_CMD=$S/bin/stub-trials EVAL_NOW_S=$MON_0200
-t "memory unknown: serial tonight, said" grep -q 'lab lane: serial (memory unknown; serial tonight only), p90 owner 12.5 s vs 12.5 s, memory unknown; ' $L
+t "memory unknown: serial tonight, said" grep -q 'lab lane: serial (memory unknown; serial tonight only), p90 owner 12.5 s vs 12.5 s, memory unknown, throughput ' $L
 t "memory unknown: nothing written" exp_untouched
 
 # A 07:16 start: the baseline runs, but no lab child (it may start only before 07:15).
@@ -535,7 +543,9 @@ fresh_e3
 labjob EVAL_NOW_S=$MON_0716
 t "07:16: the baseline starts, no lab child" [ -n "$(grep '^run ' $O)" -a -z "$(grep '^lab' $O)" ]
 t "07:16: the job log says the lab lane did not start" grep -q 'lab lane: not started (outside 01:00-07:15)' $S/out-$n
-t "07:16: the line says the night was not judged" grep -q 'lab lane: concurrent (E3 night 1 of 7; not started tonight, not judged), p90 owner 12.5 s vs 12.5 s, memory 50 %; live p90' $L
+# RSI R1 Task 12: no reading was taken after a lab child started, so its memory is unknown; the E1 clause says why it did not run.
+t "07:16: the line says the night was not judged" grep -q 'lab lane: concurrent (E3 night 1 of 7; not started tonight, not judged), p90 owner 12.5 s vs 12.5 s, memory unknown, throughput ' $L
+t "07:16 (T12): the line says lab work did not start and why" grep -q 'lab: off (not started: outside 01:00-07:15); ' $L
 
 # The cut: a lab child still running at 07:20 is ended at the join; the night still ends with its line and marker.
 fresh_e3
@@ -544,6 +554,22 @@ labpid_gone() { [[ -s $O.labpid ]] && ! kill -0 $(cat $O.labpid) 2>/dev/null }
 t "cut: the lab child was ended at the cut" labpid_gone
 t "cut: said in the job log" grep -q 'lab lane: still running at the cut (07:20): ended' $S/out-$n
 t "cut: the night ends with its line and marker" [ "$(tonight_lines)" = 1 -a -f $E/nightly/2026-12-21.done ]
+
+# RSI R1 Task 12 (carried from the Task 10 review): a lab child that ignores the cut's TERM gets KILL after the grace (2 s in this
+# dry run, 30 s live); the night still ends with its line and marker.
+fresh_e3
+labjob EVAL_NOW_S=$MON_0200 STUB_LAB_SLEEP=30 STUB_LAB_IGNORE_TERM=1 EVAL_LAB_CUT_S=$MON_0200 EVAL_LAB_GRACE_S=2
+t "cut + grace: a lab child ignoring TERM was killed after the grace" [ -n "$(grep 'still running 2 s after the cut: killed' $S/out-$n)" ] && labpid_gone
+t "cut + grace: the night ends with its line and marker" [ "$(tonight_lines)" = 1 -a -f $E/nightly/2026-12-21.done ]
+t "cut + grace: the stub never reached its own end (it was killed, not finished)" [ ! -e $O.lab-exit ]
+
+# RSI R1 Task 12 (carried from the Task 10 review): a lab child that ends while the baseline still runs is reaped at once (the
+# job log says its exit before the run's end), and nothing signals its pid afterwards.
+fresh_e3
+labjob EVAL_NOW_S=$MON_0200 STUB_RUN_SLEEP=4 STUB_RUN_MARK_END=1
+reaped_early() { [[ $(grep -n 'lab lane: exit 0' $S/out-$n | head -1 | cut -d: -f1) -lt $(grep -n 'nightly: run: ' $S/out-$n | cut -d: -f1) ]] }
+t "reap: a lab child that ended during the baseline is reaped before the baseline ends" reaped_early
+t "reap: its exit is said once (never joined or signalled again)" [ "$(grep -c 'lab lane: exit' $S/out-$n)" = 1 -a -z "$(grep 'still running at the cut' $S/out-$n)" ]
 
 # TERM during the concurrent phase: both children ended, exit 143, no line, no marker, the lock freed.
 fresh_e3
@@ -561,6 +587,22 @@ sleep 0.3
 t "TERM (concurrent): the run child and the lab child were both ended" lab_children_gone
 t "TERM (concurrent): no LOG line, no marker, the lock freed" [ "$(tonight_lines)" = 0 -a ! -e $E/nightly -a ! -e $E/.nightly.lock ]
 
+# RSI R1 Task 12: TERM to the job while the lab child ignores TERM: KILL after the grace, then exit 143.
+fresh_e3
+env -i PATH=$S/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=$S/home TMPDIR=$S \
+  EVAL_DRYRUN=1 EVAL_DIR=$E EVAL_LOG_FILE=$L EVAL_MODEL=test-model EVAL_PV=abcdefabcdef EVAL_STATUS_FILE=$S/status.json \
+  EVAL_INTAKE_CMD=$S/bin/stub-intake EVAL_RUN_CMD=$S/bin/stub-run STUB_ORDER=$O EVAL_LAB_CMD=$S/bin/stub-lab EVAL_MEM_CMD=$S/bin/stub-mem \
+  STUB_MEM_FILE=$S/mem-$n STUB_RUN_SLEEP=30 STUB_LAB_SLEEP=30 STUB_LAB_IGNORE_TERM=1 EVAL_LAB_GRACE_S=2 EVAL_NOW_S=$MON_0200 zsh $job > $S/out-term-lab2 2>&1 &
+jp=$!
+for i in {1..100}; do [[ -s $O.pid && -s $O.labpid ]] && break; sleep 0.1; done
+t0=$SECONDS
+kill -TERM $jp
+wait $jp
+rc=$?
+t "TERM + grace: the job exits 143 once the lab child ignoring TERM was killed (within the grace and a margin)" [ $rc = 143 -a $(( SECONDS - t0 )) -le 8 ]
+sleep 0.3
+t "TERM + grace: both children are gone, no line, the lock freed" lab_children_gone && [ "$(tonight_lines)" = 0 -a ! -e $E/.nightly.lock ]
+
 # After the 7 nights: "decision due" once, with the suggestion; no decision is made.
 fresh_e3 2026-12-14
 labjob EVAL_NOW_S=$MON_0200
@@ -573,12 +615,16 @@ t "after 7 nights: recorded as said, e3 itself unchanged" due_once
 # is off tonight with ONE fixed line in the job log, the lab child never starts (nothing is downloaded or loaded), and the night
 # goes on to its LOG line and marker. Inside the E3 week the clause says the lab lane did not start.
 labpin_good=$(<$labpin)
-for kind in missing notjson nomodel badname; do
+for kind in missing notjson nomodel badname dotdot symlink oversize; do
   case $kind in
     missing) \rm -f -- $labpin ;;
     notjson) print -r -- 'not json' > $labpin ;;
     nomodel) print -r -- '{"manifest_sha256": "00"}' > $labpin ;;
     badname) print -r -- '{"model": "lab test;rm -rf x"}' > $labpin ;;
+    # RSI R1 Task 12 (carried from the Task 11 review): model-digest.py's rule refuses "..", a link is never read, nor a file over 64 KiB.
+    dotdot) print -r -- '{"model": "lab/../x:1"}' > $labpin ;;
+    symlink) print -r -- $labpin_good > $S/pin-target.json; \rm -f -- $labpin; ln -s $S/pin-target.json $labpin ;;
+    oversize) /usr/bin/python3 -I -c 'import json,sys; open(sys.argv[1],"w").write(json.dumps({"model": "lab-test:32b", "pad": "x" * 70000}))' $labpin ;;
   esac
   fresh_e3
   labjob EVAL_NOW_S=$MON_0200

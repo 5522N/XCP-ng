@@ -575,7 +575,8 @@ if (import.meta.main) {
 	const get = (k: string) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
 	const evalDir = get("--eval-dir") ?? path.join(os.homedir(), ".local", "share", "vmh000-xcpng", "eval");
 	const night = get("--night") ?? "", model = get("--model") ?? "", labModel = get("--lab-model") ?? "";
-	const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+	// llm/model-digest.py's own name rule (NAME_RE), and never "..".
+	const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*){0,2}(:[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 	if (!isNight(night) || !NAME.test(model) || !NAME.test(labModel) || model.includes("..") || labModel.includes("..")) {
 		say("lab: bad arguments (--night, --model and --lab-model are required); nothing written");
 		process.exit(64);
@@ -583,7 +584,7 @@ if (import.meta.main) {
 	let deadline: Date | null = null;
 	try { deadline = untilDeadline(new Date(), get("--until") ?? "07:20"); } catch { say("lab: --until needs a time such as 07:20"); process.exit(64); }
 	const llmToken = process.env.AGENT_LLM_TOKEN ?? "", apiToken = process.env.AGENT_API_TOKEN ?? "";
-	if (!llmToken || !apiToken) { say("lab: no LLM or agent token in the environment; nothing written"); console.log(JSON.stringify({ night, picked: 0, written: 0, valid: 0, dropped: 0, reasons: {}, stopped: "no tokens" })); process.exit(0); }
+	if (!llmToken || !apiToken) { say("lab: no LLM or agent token in the environment; nothing written"); console.log(JSON.stringify({ night, picked: 0, written: 0, valid: 0, dropped: 0, reasons: {}, off: "no LLM or agent token" })); process.exit(0); }
 	let stopping = false;
 	const llm = labLlm({ url: process.env.EVAL_LLM_URL ?? "http://127.0.0.1:11435/v1", token: llmToken });
 	const { agentBusy, clefFromEnv } = await import("./nightly.ts");
