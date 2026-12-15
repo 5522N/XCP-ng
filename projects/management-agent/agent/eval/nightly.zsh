@@ -597,7 +597,8 @@ else
         tspec=$copies/trials/$tid.json
         # RSI R1 Task 9 (E2): a variant measurement's id is the lesson id + "-v" (its spec names the night's variants folder);
         # queue prints them after every real one, so they run only once the real trials are done, inside the same deadline.
-        if [[ ! $tid =~ '^[dm][1-9][0-9]{0,8}(-v)?$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
+        # RSI R1 Task 12 (E1): or a lab candidate's id, c<n> (queue prints them first; their specs are built the same way).
+        if [[ ! $tid =~ '^[dmc][1-9][0-9]{0,8}(-v)?$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
         if ! trial_window $(clock_s); then say "trials: no more trials tonight (under 15 minutes before 07:30); the rest wait"; break; fi
         mem_sample
         run_child $trial_prog --trial $tspec $trial_args

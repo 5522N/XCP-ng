@@ -58,6 +58,8 @@ case $1 in
     i=${@[(i)--specs]}; sp=${@[i+1]}
     [[ -n ${STUB_QUEUE_FAIL:-} ]] && exit 4
     : > $sp/d1.json; : > $sp/m3.json
+    # RSI R1 Task 12 (E1): with STUB_LAB_CAND set, a lab candidate ("c<n>") leads the queue, as trials-night.ts prints it.
+    if [[ -n ${STUB_LAB_CAND:-} ]]; then : > $sp/c7.json; print -r -- "c7 $sp/c7.json"; fi
     print -r -- "d1 $sp/d1.json"
     print -r -- "../evil $sp/../evil.json"
     print -r -- "m2 /etc/passwd"
@@ -374,6 +376,11 @@ job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_VARIANTS=1
 t "variants (E2): the '-v' line runs last, after every real trial, with its own spec" order_is "intake run trials-queue trial trial trial trials-record "
 t "variants (E2): the runner gets the variant spec (built from the id, never the line's path)" grep -qE -- "^--trial $E/\.nightly-[A-Za-z0-9]+/trials/d1-v\.json --cases " $O.trial-args
 t "variants (E2): record told each exit, the variant's under its own id" [ "$(cat $O.ran)" = $'d1 0\nm3 0\nd1-v 0' ]
+# RSI R1 Task 12 (E1): a lab candidate's queue line (c<n>) is run first, with its spec built from the id, and record hears its exit.
+fresh
+job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_LAB_CAND=1
+t "lab candidate (E1): the c<n> line is run, first, never refused" [ "$(cat $O.ran)" = $'c7 0\nd1 0\nm3 0' ] && [ "$(grep -c 'a queue line was refused' $S/out-$n)" = 2 ]
+t "lab candidate (E1): the runner gets the candidate's spec built from its id" grep -qE -- "^--trial $E/\.nightly-[A-Za-z0-9]+/trials/c7\.json --cases " $O.trial-args
 fresh
 job_run EVAL_NOW_S=$MON_0200 EVAL_TRIALS_CMD=$S/bin/stub-trials STUB_VARIANTS=1 STUB_TRIAL_CUT=d1-v
 t "variants (E2): a variant trial cut at 07:20 says so without a lead, and record still runs" grep -q 'trials: cut at 07:20 in the variant trials' $S/out-$n
