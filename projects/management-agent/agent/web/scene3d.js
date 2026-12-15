@@ -161,7 +161,7 @@ function mount() {
 		h("div", { class: "s3-leg-grid" }, MARKS.map(([k, g, w, why]) => h("div", { class: `s3-leg ${k === "stale" ? "muted" : k === "reboot" || k === "failed" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
-		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · lime = selected · ring across the floor = a guard check (every 30 s)" }));
+		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · accent = selected · ring across the floor = a guard check (every 30 s)" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	body.replaceChildren(stage, bar, legend, changes,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));

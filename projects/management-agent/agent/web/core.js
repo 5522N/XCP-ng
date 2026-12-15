@@ -138,11 +138,14 @@ export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table,
 // Import-clean: nothing here runs at import (web-dev/units-test.mjs imports core.js in Node); the DOM and storage are
 // touched only when a function is called.
 const MOTION_KEY = "vmh-motion";
+let motionMq = null; // the system's prefers-reduced-motion query, made on first use (never at import) and then reused
 /** True when the page should not animate: the console's switch is off OR the system asks for reduced motion. Read
- *  fresh on every call (scene3d-gfx asks once per frame decision), so either change applies at once. */
+ *  fresh on every call (scene3d-gfx asks several times a frame; the media query list is cached, its .matches is live),
+ *  so either change applies at once. */
 export function reducedMotion() {
 	if (typeof document === "undefined") return false;
-	return document.documentElement.dataset.motion === "off" || Boolean(globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+	motionMq ??= globalThis.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+	return document.documentElement.dataset.motion === "off" || Boolean(motionMq?.matches);
 }
 /** The switch's own state (the system preference aside): true when motion is on. */
 export const motionOn = () => typeof document === "undefined" || document.documentElement.dataset.motion !== "off";

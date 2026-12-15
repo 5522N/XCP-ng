@@ -4,7 +4,7 @@
 // (http://localhost:8471/approve/passkeys, linked from passkeys.html): this file runs no WebAuthn ceremony at all.
 // Dates go through core.js's fmtDate (the one Intersect date rule; core.js has no top-level side effects, so importing it
 // here only brings the helpers).
-import { fmtDate } from "./core.js";
+import { fmtDate, initMotion } from "./core.js";
 
 const $ = (s) => document.querySelector(s);
 
@@ -12,6 +12,7 @@ const $ = (s) => document.querySelector(s);
 // string) is applied when it is one of the three themes, so the page matches the console. Storage can throw (blocked site
 // data): then the shipped atlas stays.
 { let t = null; try { t = localStorage.getItem("vmh-theme"); } catch {} if (["atlas", "light", "dark"].includes(t)) document.documentElement.dataset.theme = t; }
+initMotion(); // the console's motion switch (vmh-motion) holds here too
 
 /** GET one agent route; a signed-out session goes back to the sign-in page. */
 async function api(path) {
