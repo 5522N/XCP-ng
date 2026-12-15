@@ -9,7 +9,7 @@
 // the same page, with no loader, so scene3d.js does its plain relative import("./vendor/r185/three.module.min.js") and the two
 // vendor files are copied next to it.
 //
-// What it does: reads web/index.html, inlines the Intersect CSS (fonts, tokens, bundle), atlas.css, app.css and scene3d.css (fonts embedded as data: URLs, so the file
+// What it does: reads web/index.html, inlines the Intersect CSS (fonts, tokens, bundle), atlas.css, app.css, shell.css and scene3d.css (fonts embedded as data: URLs, so the file
 // needs no network), and replaces the module <script> with ONE inline module that holds every console module plus
 // web-dev/fixtures.js and web-dev/mock-shim.js. Each module is wrapped in its own function scope; `import { a, b as c }
 // from "./x.js"` becomes `const { a, b: c } = __m["x"]`, and `export` declarations are collected into the module's
@@ -33,7 +33,9 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // Atlas wave A integration: highlight (Task 12, imports nothing), richtext (Task 12, imports core and highlight) and
 // chartblock (Task 14, imports core and metrics) are bundled in the plan's order. Nothing imports them yet: Tasks 9/13
 // wire them into chat.js and app.js; until then they are in the bundle so the transform checks their imports.
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["highlight", WEB], ["approvals", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
+// Atlas Task 2: dock (imports core only) replaces layout, at the plan's final position right after model, so inspector.js
+// (setDockLabel) and app.js can import it.
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["dock", WEB], ["highlight", WEB], ["approvals", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops
@@ -55,9 +57,9 @@ function transform(name, src) {
 
 const font = (f) => `url("data:font/ttf;base64,${readFileSync(join(WEB, "fonts", f)).toString("base64")}")`;
 // The order of the served pages (index.html's <link> order): fonts and the vendored tokens (Intersect), the Atlas theme's
-// tokens (atlas.css, Atlas phase 1 Task 1), the vendored bundle, then the console's own CSS (app, shell once Task 3 adds
-// it, scene3d). A listed file that is missing is refused, never skipped: a mock-up without a stylesheet would pass for one.
-const CSS_ORDER = [["intersect", "fonts"], ["intersect", "tokens"], [".", "atlas"], ["intersect", "bundle"], [".", "app"], [".", "scene3d"]];
+// tokens (atlas.css, Atlas phase 1 Task 1), the vendored bundle, then the console's own CSS (app, shell (the grid and the
+// dock, Atlas Task 2), scene3d). A listed file that is missing is refused, never skipped: a mock-up without a stylesheet would pass for one.
+const CSS_ORDER = [["intersect", "fonts"], ["intersect", "tokens"], [".", "atlas"], ["intersect", "bundle"], [".", "app"], [".", "shell"], [".", "scene3d"]];
 for (const [dir, n] of CSS_ORDER) if (!existsSync(join(WEB, dir, `${n}.css`))) throw new Error(`${dir}/${n}.css is listed in CSS_ORDER but missing`);
 const css = CSS_ORDER.map(([dir, n]) => readFileSync(join(WEB, dir, `${n}.css`), "utf8")).join("\n")
 	.replace(/url\("\.\.\/fonts\/([A-Za-z0-9-]+\.ttf)"\)/g, (_m, f) => font(f));

@@ -1,0 +1,81 @@
+/* shell.css: the Atlas console shell (Atlas phase 1 Task 2). Loaded after app.css (index.html and build-mockup.mjs's
+   CSS_ORDER: tokens, atlas, bundle, app, shell, scene3d). Tokens only, no colour literals: every theme (atlas, light, dark)
+   colours it through the same role names.
+
+   The page is three areas: the header (.top, app.css), the WORKSPACE (the current view) and the right-hand DOCK (dock.js).
+   The dock's column is the width of what it shows: --dock-w-agent or --dock-w-insp (set on <body> by dock.js, always the
+   effective width), or both side by side in split. The fallbacks below are dock.js's defaults, used only before it runs.
+   Task 3 adds the header, views and menus here; the "Atlas chat" section still in app.css moves here then too. */
+
+/* ---- the grid ---------------------------------------------------------------------------------------------------- */
+body.console { height: 100vh; display: grid; overflow: hidden;
+  --dock-col: var(--dock-w-agent, clamp(480px, 30vw, 560px));
+  grid-template-columns: minmax(0, 1fr) var(--dock-col);
+  grid-template-rows: var(--nav-h) minmax(0, 1fr); }
+body.console[data-dock="inspector"] { --dock-col: var(--dock-w-insp, clamp(400px, 28vw, 450px)); }
+body.console[data-dock="split"] { --dock-col: calc(var(--dock-w-insp, 450px) + var(--dock-w-agent, 560px)); }
+/* Focus mode (Z): the dock steps aside and the view takes the whole width. */
+body.console.focus-workspace { grid-template-columns: minmax(0, 1fr); }
+body.console.focus-workspace .dock { display: none; }
+
+/* ---- the workspace ---------------------------------------------------------------------------------------------- */
+/* The container keeps the name "panel": the view rules in app.css and scene3d.css (@container panel …) were written for
+   the old right-hand panel and now size against the workspace. */
+.workspace { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; container: panel / inline-size; }
+.workspace > .tab-body { grid-row: 2; grid-column: 1; }
+
+/* ---- the dock ---------------------------------------------------------------------------------------------------- */
+.dock { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; border-left: var(--rule); }
+.dock-bar { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border-bottom: var(--rule); min-width: 0; }
+.dock-seg { flex: 0 1 auto; min-width: 0; }
+.dock-seg .seg-opt { text-transform: none; max-width: 28ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dock-seg .seg-opt.active { background: var(--ink); color: var(--on-ink); }
+.dock-split { flex: none; border: 0; background: transparent; cursor: pointer; }
+.dock-split[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
+.dock-split[disabled] { opacity: .45; cursor: default; }
+.dock-panes { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; min-width: 0; }
+.dock-panes > section { grid-row: 1; min-height: 0; min-width: 0; }
+/* Split: Inspector on the left at its own width, the Agent beside it. */
+body[data-dock="split"] .dock-panes { grid-template-columns: var(--dock-w-insp, 450px) minmax(0, 1fr); }
+body[data-dock="split"] .insp-dock { border-right: var(--rule); }
+.insp-dock { display: flex; flex-direction: column; }
+
+/* The handle on the dock's left edge (a focusable separator; dock.js). */
+.dock-handle { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 5; touch-action: none; }
+.dock-handle::after { content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 2px; background: transparent; transition: background var(--dur-1) var(--ease); }
+.dock-handle:hover::after, .dock-handle:focus-visible::after, body.resizing .dock-handle::after { background: var(--ink-2); }
+.dock-handle:focus-visible { outline: none; }
+body.resizing { cursor: col-resize; user-select: none; }
+@media (prefers-reduced-motion: reduce) { .dock-handle::after { transition: none; } }
+html[data-motion="off"] .dock-handle::after { transition: none; }
+
+/* ---- the Inspector pane ------------------------------------------------------------------------------------------ */
+/* No longer a drawer over the view: it fills its pane. */
+.inspector { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); container: insp / inline-size; }
+.insp-empty { display: grid; gap: var(--sp-2); align-content: start; padding: var(--sp-6) var(--sp-4); }
+.insp-empty p { margin: 0; }
+
+/* ---- the Agent pane: the conversation switcher ------------------------------------------------------------------- */
+/* .agent-dock is also .chat (app.css: explicit grid rows for head, approvals, transcript, live and composer), so the
+   switcher's popover hangs from the head (absolute), never as a grid child of its own. */
+.agent-dock .chat-head { position: relative; }
+.conv-switch { display: inline-flex; align-items: center; gap: var(--sp-2); min-width: 0; max-width: 100%; padding: 2px var(--sp-2); margin-left: calc(-1 * var(--sp-2));
+  border: var(--rule); border-color: transparent; border-radius: var(--r-sm); background: transparent; color: var(--ink); font: inherit; font-family: var(--font-mono); cursor: pointer; }
+.conv-switch:hover, .conv-switch[aria-expanded="true"] { border-color: var(--hairline); background: var(--chip); }
+.conv-switch #conv-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-switch-mark { color: var(--muted); font-size: 11px; }
+.conv-pop { position: absolute; top: calc(100% + 1px); left: var(--sp-3); z-index: 20; width: min(340px, calc(100% - 2 * var(--sp-3))); max-height: min(70vh, 640px); overflow: auto;
+  display: grid; gap: var(--sp-2); align-content: start; padding: var(--sp-3); background: var(--surface); border: var(--rule); border-radius: var(--r-md); }
+.conv-pop .section-label { font-size: 10px; }
+.conv-pop .section-label + * { margin-top: calc(-1 * var(--sp-1)); }
+.conv-pop #host-mini { padding-top: var(--sp-1); }
+
+/* ---- narrow windows ---------------------------------------------------------------------------------------------- */
+/* One column: header, the view (at least 60 % of the height), then the dock at a fixed, scrollable height; the handle,
+   focus mode and the split step aside. */
+@media (max-width: 900px) {
+  body.console, body.console.focus-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--nav-h) minmax(60vh, 1fr) auto; overflow: auto; height: auto; }
+  .dock { border-left: 0; border-top: var(--rule); height: 85vh; }
+  body.console.focus-workspace .dock { display: grid; }
+  .dock-handle, .focus-btn, .dock-split { display: none; }
+}

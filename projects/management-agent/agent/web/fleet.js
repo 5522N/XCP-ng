@@ -18,7 +18,7 @@
 // - Keys (when no text field has focus and the tab is on show): j/k or ↓/↑ move the cursor, Enter opens the
 //   inspector, x or Space ticks the row, / focuses the search, Esc in the search clears it.
 
-import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks } from "./core.js";
+import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks, selection } from "./core.js";
 import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE } from "./model.js";
 
 // ---- availability (7 days) ---------------------------------------------------------------------------------------------
@@ -217,7 +217,10 @@ function buildRow({ r, sig, others }) {
 		td("patch", ...patchCell(r)),
 		td("units", ...unitsCell(r)),
 		td("flags", ...flagsCell(r)));
-	tr.addEventListener("click", (ev) => { if (ev.target.closest("input")) return; setCursor(r.name, true); hooks.openInspector(r.name); });
+	// Atlas Task 2: a click SELECTS (the Inspector follows in the dock's background; the dock never switches); a double-click
+	// is an explicit open (as Enter): it also brings the Inspector forward.
+	tr.addEventListener("click", (ev) => { if (ev.target.closest("input")) return; setCursor(r.name, true); selection.set({ uuid: r.uuid, name: r.name }, "fleet"); });
+	tr.addEventListener("dblclick", (ev) => { if (ev.target.closest("input")) return; hooks.openInspector(r.name); });
 	return tr;
 }
 

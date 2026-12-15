@@ -1,9 +1,10 @@
 <!doctype html>
 <!-- index.html: the vmh000 management agent console (PLAN.md phases 4-5; changes need the owner's approval).
-     Intersect app layout (ui_kits/app): top bar, conversation rail, chat, and a resizable right-hand panel
-     with the fleet (default), network, 3d, host, backups, log, watch, digest, audit and memory tabs, plus the VM inspector drawer
-     (phase 9). Behaviour is in app.js and the ES modules it imports (core, model, fleet, inspector, netmap,
-     panels, approvals, layout, digest, audit, memory); styling in app.css, the Atlas theme (atlas.css, the default) and the Intersect tokens (no inline styles or scripts:
+     Atlas shell (phase 1 Task 2): top bar, the workspace (fleet (default), network, 3d, host, backups, log, watch, digest,
+     audit and memory views) and the resizable right-hand dock holding the VM inspector or the agent (conversation switcher,
+     approvals, transcript, composer). Behaviour is in app.js and the ES modules it imports (core, model, dock, fleet,
+     inspector, netmap, panels, approvals, digest, audit, memory); styling in app.css, shell.css (the grid and the dock), the
+     Atlas theme (atlas.css, the default) and the Intersect tokens (no inline styles or scripts:
      the Content-Security-Policy forbids them). -->
 <html lang="en-GB" data-theme="atlas" data-density="compact">
 <head>
@@ -12,7 +13,7 @@
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/tokens.css"><link rel="stylesheet" href="/atlas.css">
 <link rel="stylesheet" href="/intersect/bundle.css">
-<link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/scene3d.css">
+<link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/shell.css"><link rel="stylesheet" href="/scene3d.css">
 <script type="module" src="/app.js"></script>
 </head>
 <body class="console">
@@ -29,44 +30,11 @@
   <button class="btn ghost" id="logout">sign out</button>
 </header>
 
-<aside class="side">
-  <section>
-    <div class="section-label">conversations</div>
-    <nav class="conv-list" id="conv-list" aria-label="Conversations"></nav>
-    <div class="conv-tools" id="conv-tools"></div>
-    <details class="conv-archived" id="conv-archived" hidden>
-      <summary class="hint">archived · 0</summary>
-      <nav class="conv-list" id="conv-archived-list" aria-label="Archived conversations"></nav>
-    </details>
-    <form class="new-conv" id="new-conv">
-      <label class="hint" for="new-conv-name">new conversation</label>
-      <div class="row tight"><input class="input" id="new-conv-name" placeholder="lab-03-setup" pattern="[a-z0-9][a-z0-9\-]{0,40}" autocomplete="off"><button class="btn icon" aria-label="Create conversation">+</button></div>
-    </form>
-  </section>
-  <section>
-    <div class="section-label">host</div>
-    <div class="stack mini" id="host-mini"><span class="hint">loading…</span></div>
-  </section>
-</aside>
-
-<main class="chat">
-  <div class="chat-head">
-    <span class="title-sm" id="conv-title">ops</span>
-    <span id="run-state" class="tag muted">idle</span>
-  </div>
-  <!-- phase 5: plans waiting for the owner (app.js renderApprovals); hidden when there are none -->
-  <section class="approvals" id="approvals" aria-live="polite" aria-label="Approvals" hidden></section>
-  <div class="transcript" id="transcript" aria-live="polite"></div>
-  <div class="live" id="live" hidden></div>
-  <form class="composer" id="composer">
-    <label class="sr-only" for="prompt">Message to the agent</label>
-    <textarea class="input" id="prompt" rows="3" placeholder="Ask about vmh000: VMs, health, storage, backups, patching…"></textarea>
-    <div class="row composer-bar"><span class="hint">enter sends · shift+enter new line · changes wait for your touch id approval</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
-  </form>
-</main>
-
-<aside class="panel">
-  <nav class="tabs" aria-label="Panels">
+<!-- Atlas phase 1 Task 2: the workspace (the current view; its tab bar stays at the top until Task 3 moves the views into the
+     header) and the right-hand dock (dock.js): the Inspector (#insp-dock) or the Agent (#agent-dock), or both side by side
+     (split, from 1800 px). The conversation rail lives in the Agent's switcher popover (#conv-pop). -->
+<section class="workspace" id="workspace" aria-label="Workspace">
+  <nav class="tabs" aria-label="Views">
     <button class="nav-item active" data-tab="fleet" title="fleet (F)"><span class="kbd">[F]</span> fleet</button>
     <button class="nav-item" data-tab="network" title="network (N)"><span class="kbd">[N]</span> network</button>
     <button class="nav-item" data-tab="3d" title="3d (E)"><span class="kbd">[E]</span> 3d</button>
@@ -92,8 +60,56 @@
   <section class="tab-body" id="tab-audit" hidden></section>
   <!-- roadmap 3.3: the confirmed incident memory, read only (memory.js) -->
   <section class="tab-body" id="tab-memory" hidden></section>
-  <!-- phase 9: the VM inspector (inspector.js), a drawer over the tab body; replaces the old VM dialog -->
-  <section class="inspector" id="inspector" role="region" aria-labelledby="insp-title" hidden></section>
+</section>
+
+<aside class="dock" id="dock" aria-label="Dock">
+  <div class="dock-bar">
+    <div class="seg dock-seg" role="group" aria-label="Dock shows">
+      <button type="button" class="seg-opt" id="dock-insp-btn" aria-pressed="false">Inspector</button><button type="button" class="seg-opt active" id="dock-agent-btn" aria-pressed="true">Agent</button>
+    </div>
+    <div class="grow"></div>
+    <button type="button" class="nav-item dock-split" id="dock-split" aria-pressed="false">split</button>
+  </div>
+  <div class="dock-panes">
+    <!-- the VM inspector (inspector.js): follows the workspace selection; "Select a guest" when there is none -->
+    <section class="insp-dock" id="insp-dock" aria-label="Inspector" hidden>
+      <section class="inspector" id="inspector" role="region" aria-label="VM inspector"></section>
+    </section>
+    <section class="agent-dock chat" id="agent-dock" aria-label="Agent">
+      <div class="chat-head">
+        <button type="button" class="conv-switch" id="conv-switch" aria-expanded="false" aria-controls="conv-pop" title="Switch conversation">
+          <span class="title-sm" id="conv-title">ops</span><span class="conv-switch-mark" aria-hidden="true">▾</span>
+        </button>
+        <span id="run-state" class="tag muted">idle</span>
+        <!-- the conversation switcher (was the left rail): the list, select/archive/restore, the archived list, a new
+             conversation, and the host summary at its foot until Task 4 replaces it with header chips -->
+        <div class="conv-pop" id="conv-pop" role="dialog" aria-label="Conversations" hidden>
+          <div class="section-label">conversations</div>
+          <nav class="conv-list" id="conv-list" aria-label="Conversations"></nav>
+          <div class="conv-tools" id="conv-tools"></div>
+          <details class="conv-archived" id="conv-archived" hidden>
+            <summary class="hint">archived · 0</summary>
+            <nav class="conv-list" id="conv-archived-list" aria-label="Archived conversations"></nav>
+          </details>
+          <form class="new-conv" id="new-conv">
+            <label class="hint" for="new-conv-name">new conversation</label>
+            <div class="row tight"><input class="input" id="new-conv-name" placeholder="lab-03-setup" pattern="[a-z0-9][a-z0-9\-]{0,40}" autocomplete="off"><button class="btn icon" aria-label="Create conversation">+</button></div>
+          </form>
+          <div class="section-label">host</div>
+          <div class="stack mini" id="host-mini"><span class="hint">loading…</span></div>
+        </div>
+      </div>
+      <!-- phase 5: plans waiting for the owner (approvals.js renderApprovals); hidden when there are none -->
+      <section class="approvals" id="approvals" aria-live="polite" aria-label="Approvals" hidden></section>
+      <div class="transcript" id="transcript" aria-live="polite"></div>
+      <div class="live" id="live" hidden></div>
+      <form class="composer" id="composer">
+        <label class="sr-only" for="prompt">Message to the agent</label>
+        <textarea class="input" id="prompt" rows="3" placeholder="Ask about vmh000: VMs, health, storage, backups, patching…"></textarea>
+        <div class="row composer-bar"><span class="hint">enter sends · shift+enter new line · changes wait for your touch id approval</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
+      </form>
+    </section>
+  </div>
 </aside>
 
 </body>

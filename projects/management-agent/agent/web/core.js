@@ -163,15 +163,41 @@ export function initMotion() {
 	setMotion(old !== "false");
 }
 
+// ---- the workspace selection (Atlas phase 1 Task 2; spec §12, 001-03) ------------------------------------------------
+// One of the console's four independent identities (the others: the open conversation, the fleet's ticked rows, the open
+// review). It names the guest the workspace is about, keyed by VM uuid with its current name: a row click, a 3D pick or
+// [ / ] in the inspector SET it; the Inspector follows it (in the background while the dock shows the Agent) and the dock's
+// toggle reads "Inspector · <name>". Setting it never switches the dock: only an explicit open does (hooks.openInspector).
+// Import-clean: nothing runs at import; listeners are called synchronously, in the order they subscribed, and only when the
+// selection really changes (another uuid or name, or to or from none). Limits: kept in memory only (a reload starts empty).
+let selCur = null;
+const selFns = new Set();
+export const selection = {
+	/** The selected guest ({ uuid, name }) or null. */
+	get: () => selCur,
+	/** Select a guest ({ uuid, name }; uuid may be null for a VM the model has no uuid for) or clear it (null). `source` names
+	 *  the caller ("fleet", "scene", "step", "open", "esc", "gone"…) and is passed to the listeners. */
+	set(vm, source = "") {
+		const next = vm && typeof vm.name === "string" && vm.name ? { uuid: typeof vm.uuid === "string" ? vm.uuid : null, name: vm.name } : null;
+		if (next?.uuid === selCur?.uuid && next?.name === selCur?.name) return;
+		selCur = next;
+		for (const fn of [...selFns]) fn(selCur, source);
+	},
+	/** Subscribe to changes: fn(vm | null, source). Returns the unsubscribe function. */
+	on(fn) { selFns.add(fn); return () => selFns.delete(fn); },
+};
+
 // ---- hooks between modules --------------------------------------------------------------------------------------
 // app.js sets these at start; modules call them instead of importing app.js (no import cycles, and the mock-up bundle
 // can concatenate the modules in a fixed order).
-//   showTab(name)          switch the right panel's tab
-//   openInspector(name)    open the VM inspector drawer on a VM
+//   showTab(name)          switch the workspace's view
+//   openInspector(name)    an EXPLICIT open: select the VM and switch the dock to the Inspector (Atlas Task 2; Enter on a row,
+//                          the 3D card's "open in inspector", a network chip); a plain selection is selection.set()
+//   setDockMode(mode)      show the dock's "agent" or "inspector" (dock.js sets it; it also leaves focus mode)
 //   askAbout(names, text?) pre-fill the composer with a question about these VMs and focus it
 //   renderApprovals()      re-read the approvals list (after a stop/release request)
 //   currentTab()           the panel tab on show
-//   notify(text)           a short note in the panel's tab bar (e.g. "db-01 is no longer in Xen Orchestra")
+//   notify(text)           a short note in the workspace's tab bar (e.g. "db-01 is no longer in Xen Orchestra")
 //   openReport(id)         open an incident report's view in the Watch tab (panels.js sets it; the mock-up's &report=)
 //   openMemory(id)         open the Memory tab on one entry (memory.js sets it; an incident report's citation links)
 //   openConversation(name) show a conversation in the chat column (app.js sets it; an explanation's "explain-…" link)
@@ -185,4 +211,4 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
  *  the same pattern), safe to put in the broker page's URL path. Anything else gets no link. */
 export const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
-export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {}, openReport() {}, openMemory() {}, openConversation() {} };
+export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {}, openReport() {}, openMemory() {}, openConversation() {} };

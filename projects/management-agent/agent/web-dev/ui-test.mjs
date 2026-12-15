@@ -47,7 +47,7 @@ ws.addEventListener("message", (m) => {
 const dialogs = [];
 const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
 const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
-const KEYS = { ".": [190, "."], Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""] };
+const KEYS = { ".": [190, "."], Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""], Home: [36, ""], End: [35, ""] };
 async function key(k) {
 	const [code, text] = KEYS[k] ?? [k.toUpperCase().charCodeAt(0), k];
 	await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, windowsVirtualKeyCode: code, text: text || undefined });
@@ -60,7 +60,14 @@ await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable"
 let navN = 0;
 async function go(url, settle = 1800) { const u = new URL(url); u.searchParams.set("nav", String(++navN)); await send("Page.navigate", { url: u.href }); await wait(settle); }
 const rowNames = () => ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm)`);
-const inspTitle = () => ev(`document.querySelector("#inspector:not([hidden]) #insp-title")?.textContent ?? null`);
+// Atlas phase 1 Task 2: the inspector lives in the dock (#insp-dock) and follows the workspace selection even while the dock shows
+// the Agent, so its title is read inside the dock whether or not that pane is on show; no selection = "Select a guest", no title.
+const inspTitle = () => ev(`document.querySelector("#insp-dock #inspector #insp-title")?.textContent ?? null`);
+// The dock's state as dock.js reflects it on <body> (dockMode() is module-scoped in the bundle): data-dock-mode = the selected
+// mode (agent | inspector), data-dock = what is on show (agent | inspector | split), class focus-workspace = the dock hidden (Z).
+const dockMode = () => ev(`document.body.dataset.dockMode ?? null`);
+const dockShown = () => ev(`document.body.dataset.dock ?? null`);
+const paneShown = (id) => ev(`(() => { const e = document.querySelector("#${id}"); if (!e) return null; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`);
 
 // ==== part 1: the mock-up ===========================================================================================
 await go(`file://${MOCK}#theme=dark&tab=fleet`);
@@ -129,11 +136,11 @@ check("collect again within 2 minutes shows the 429 text", /under 2 minutes/.tes
 await ev(`document.querySelector('tr.vrow[data-vm="web-03"] input').click(), true`);
 await ev(`[...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent)).click(), true`);
 const prompt = await ev(`document.querySelector("#prompt").value`);
-check("ask the agent pre-fills the composer", /web-01, web-03/.test(prompt) && (await ev(`document.activeElement?.id`)) === "prompt", prompt);
+check("ask the agent pre-fills the composer", /web-01, web-03/.test(prompt) && (await ev(`document.activeElement?.id`)) === "prompt" && (await dockMode()) === "agent" && (await dockShown()) === "agent", `${prompt} · dock ${await dockMode()}`);
 await ev(`(document.querySelector("#prompt").value = "", document.activeElement.blur(), true)`);
 
-await key("z"); check("Z turns focus mode on", (await ev(`document.body.classList.contains("focus-panel")`)) === true);
-await key("z"); check("Z turns it off", (await ev(`document.body.classList.contains("focus-panel")`)) === false);
+await key("z"); check("Z turns focus mode on (the dock is hidden, body.focus-workspace)", (await ev(`document.body.classList.contains("focus-workspace")`)) === true && (await paneShown("dock")) === false);
+await key("z"); check("Z turns it off (the dock is shown again)", (await ev(`document.body.classList.contains("focus-workspace")`)) === false && (await paneShown("dock")) === true);
 
 // Inspector sections that fetch.
 await key("4"); await wait(700);
@@ -184,12 +191,13 @@ check("the windows chip leaves the two Windows VMs", (await rowNames()).join(","
 await ev(`[...document.querySelectorAll(".fleet-tools .seg-opt")].filter((b) => b.textContent === "all")[1].click(), true`);
 await ev(`document.querySelector('.th-btn[data-sort="name"]').click(), true`);
 
-// A tab change with the inspector open shows the new tab (not the drawer).
+// A view change keeps the selection: the inspector lives in the dock (Atlas Task 2), so the new view is shown in the workspace
+// and the inspector keeps its VM.
 await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="network"]').click(), true`); await wait(800);
-check("switching tab closes the inspector and shows the tab", (await inspTitle()) === null && (await ev(`(() => { const r = document.querySelector("#tab-network").getBoundingClientRect(); return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + 60)?.closest("#tab-network")); })()`)) === true);
+check("switching view keeps the inspector in the dock", (await inspTitle()) === "db-01" && (await ev(`(() => { const r = document.querySelector("#tab-network").getBoundingClientRect(); return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + 60)?.closest("#tab-network")); })()`)) === true);
 await ev(`[...document.querySelectorAll("#tab-network .vm-chip")].find((b) => b.textContent.startsWith("web-02")).click(), true`); await wait(500);
-check("a network chip opens the inspector", (await inspTitle()) === "web-02" && /\d+ \/ 29/.test(await ev(`document.querySelector(".insp-nav .label").textContent`)));
+check("a network chip opens the inspector (an explicit open: the dock switches to Inspector)", (await inspTitle()) === "web-02" && /\d+ \/ 29/.test(await ev(`document.querySelector(".insp-nav .label").textContent`)) && (await dockMode()) === "inspector" && (await paneShown("insp-dock")) === true);
 await key("Escape");
 
 // Cold start on the network tab, inspector opened before the fleet tab was ever shown: prev/next must work.
@@ -271,19 +279,85 @@ await ev(`document.querySelector('.top .seg-opt[data-density="default"]').click(
 check("density switches", (await ev(`document.documentElement.dataset.density`)) === "default");
 await ev(`document.querySelector('.top .seg-opt[data-density="compact"]').click(), true`);
 
-// Layout: drag the handle, keyboard on the handle, persistence across a reload.
-const w0 = await ev(`document.querySelector(".panel").getBoundingClientRect().width`);
-const hx = await ev(`(() => { const r = document.querySelector("#panel-handle").getBoundingClientRect(); return [r.left + r.width / 2, r.top + 200]; })()`);
+// Layout: drag the dock's handle, keyboard on the handle, persistence across a reload (Atlas Task 2: the dock replaces the
+// panel; its width is the shown mode's, here the Agent's).
+await ev(`document.querySelector("#dock-agent-btn")?.click(), true`); await wait(200);
+const dockW = () => ev(`document.querySelector("#dock")?.getBoundingClientRect().width ?? -1`);
+const w0 = await dockW();
+const hx = await ev(`(() => { const r = document.querySelector("#dock-handle")?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + 200] : [0, 0]; })()`);
 await send("Input.dispatchMouseEvent", { type: "mousePressed", x: hx[0], y: hx[1], button: "left", clickCount: 1 });
 for (let d = 20; d <= 200; d += 20) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hx[0] - d, y: hx[1], button: "left", buttons: 1 });
 await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: hx[0] - 200, y: hx[1], button: "left", clickCount: 1 }); await wait(200);
-const w1 = await ev(`document.querySelector(".panel").getBoundingClientRect().width`);
-check("dragging the handle widens the panel", Math.abs(w1 - w0 - 200) <= 4, `${Math.round(w0)} → ${Math.round(w1)}`);
-await ev(`document.querySelector("#panel-handle").focus(), true`); await key("ArrowRight");
-const w2 = await ev(`document.querySelector(".panel").getBoundingClientRect().width`);
+const w1 = await dockW();
+check("dragging the handle widens the dock", Math.abs(w1 - w0 - 200) <= 4, `${Math.round(w0)} → ${Math.round(w1)}`);
+await ev(`document.querySelector("#dock-handle")?.focus(), true`); await key("ArrowRight");
+const w2 = await dockW();
 check("→ on the handle narrows it by 40 px", Math.abs(w1 - w2 - 40) <= 2, `${Math.round(w1)} → ${Math.round(w2)}`);
 await go(`file://${MOCK}?reload=2`);
-check("the width survives a reload", Math.abs((await ev(`document.querySelector(".panel").getBoundingClientRect().width`)) - w2) <= 2);
+check("the width survives a reload", Math.abs((await dockW()) - w2) <= 2 && (await dockMode()) === "agent", `${Math.round(w2)} → ${Math.round(await dockW())}`);
+// ---- Atlas phase 1 Task 2: the workspace and the right dock (Inspector | Agent) --------------------------------------------
+// Every check starts from a scripted view (#dock=…&split=…&dw=… reset the four dock preferences) and the block ends with a reload
+// without a hash, as the check above left it, so the checks after it start from a fresh page.
+const prefs = () => ev(`JSON.stringify(["vmh-dock-mode", "vmh-dock-split", "vmh-dock-w-agent", "vmh-dock-w-insp"].map((k) => localStorage.getItem(k)))`);
+const paneW = (id) => ev(`document.querySelector("#${id}")?.getBoundingClientRect().width ?? -1`);
+await go(`file://${MOCK}#theme=dark&tab=fleet&dock=agent`);
+{
+	// Widths per mode: resize the Agent's by dragging, the Inspector's by the keyboard, switch back and forth, reload.
+	const hxy = await ev(`(() => { const r = document.querySelector("#dock-handle")?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + 200] : [0, 0]; })()`);
+	await send("Input.dispatchMouseEvent", { type: "mousePressed", x: hxy[0], y: hxy[1], button: "left", clickCount: 1 });
+	for (let d = 20; d <= 120; d += 20) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hxy[0] - d, y: hxy[1], button: "left", buttons: 1 });
+	await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: hxy[0] - 120, y: hxy[1], button: "left", clickCount: 1 }); await wait(200);
+	const wA = await dockW();
+	await ev(`document.querySelector("#dock-insp-btn")?.click(), true`); await wait(200);
+	await ev(`document.querySelector("#dock-handle")?.focus(), true`); await key("ArrowLeft"); await key("ArrowLeft");
+	const wI = await dockW();
+	await ev(`document.querySelector("#dock-agent-btn")?.click(), true`); await wait(200);
+	const wA2 = await dockW();
+	await go(`file://${MOCK}?reload=t2a`);
+	const wA3 = await dockW();
+	await ev(`document.querySelector("#dock-insp-btn")?.click(), true`); await wait(200);
+	const wI3 = await dockW();
+	check("dock: Agent and Inspector widths are remembered separately", wA > 0 && wI > 0 && Math.abs(wA - wI) > 20 && Math.abs(wA2 - wA) <= 2 && Math.abs(wA3 - wA) <= 2 && Math.abs(wI3 - wI) <= 2,
+		`agent ${Math.round(wA)} / ${Math.round(wA2)} / ${Math.round(wA3)} · inspector ${Math.round(wI)} / ${Math.round(wI3)}`);
+}
+await go(`file://${MOCK}#theme=dark&tab=fleet&dock=agent`);
+await ev(`document.querySelector('tr.vrow[data-vm="web-04"]')?.click(), true`); await wait(500);
+check("dock: a row click while Agent is shown selects, updates the Inspector in the background and the toggle reads 'Inspector · <name>'; the dock stays on Agent",
+	(await inspTitle()) === "web-04" && (await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`)) === "Inspector · web-04" && (await dockMode()) === "agent"
+	&& (await paneShown("agent-dock")) === true && (await paneShown("insp-dock")) === false && (await ev(`document.activeElement?.id`)) !== "insp-title",
+	`title ${await inspTitle()} · toggle ${await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`)} · mode ${await dockMode()}`);
+await ev(`document.querySelector('tr.vrow[data-vm="web-04"]')?.focus(), true`); await key("Enter"); await wait(400);
+check("dock: Enter on a row switches to Inspector", (await dockMode()) === "inspector" && (await paneShown("insp-dock")) === true && (await paneShown("agent-dock")) === false && (await inspTitle()) === "web-04",
+	`mode ${await dockMode()} · title ${await inspTitle()}`);
+await key("Escape"); await wait(200);
+check("dock: Esc clears the selection and returns focus to the table row",
+	(await inspTitle()) === null && /Select a guest/.test(await ev(`document.querySelector("#insp-dock #inspector")?.textContent ?? ""`)) && (await ev(`document.activeElement?.dataset?.vm ?? null`)) === "web-04"
+	&& (await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`)) === "Inspector",
+	`title ${await inspTitle()} · focus ${await ev(`document.activeElement?.dataset?.vm ?? document.activeElement?.id ?? null`)}`);
+{
+	// Split: offered at 1800 px and wider, Inspector and Agent side by side; Review Focus 2: across the threshold the dock falls
+	// back to the selected mode and returns to split, and neither remembered width (nor any stored preference) changes.
+	await send("Emulation.setDeviceMetricsOverride", { width: 1900, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(400);
+	const offered = await ev(`(() => { const b = document.querySelector("#dock-split"); return !!b && !b.disabled; })()`);
+	await ev(`document.querySelector("#dock-split")?.click(), true`); await wait(300);
+	const sideBySide = await ev(`(() => { const i = document.querySelector("#insp-dock")?.getBoundingClientRect(), a = document.querySelector("#agent-dock")?.getBoundingClientRect(); return !!i && !!a && i.width > 0 && a.width > 0 && i.right <= a.left + 1 && Math.abs(i.top - a.top) <= 1; })()`);
+	check("dock: split is offered at 1800 px and wider and shows both side by side", offered === true && (await dockShown()) === "split" && sideBySide === true && (await ev(`document.querySelector("#dock-split")?.getAttribute("aria-pressed")`)) === "true",
+		`offered ${offered} · shown ${await dockShown()} · side by side ${sideBySide}`);
+	const before = { p: await prefs(), i: await paneW("insp-dock"), a: await paneW("agent-dock") };
+	await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(400);
+	const narrow = { shown: await dockShown(), mode: await dockMode(), disabled: await ev(`document.querySelector("#dock-split")?.disabled ?? null`), why: await ev(`document.querySelector("#dock-split")?.title ?? ""`), p: await prefs() };
+	await send("Emulation.setDeviceMetricsOverride", { width: 1900, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(400);
+	const after = { shown: await dockShown(), p: await prefs(), i: await paneW("insp-dock"), a: await paneW("agent-dock") };
+	check("dock: split across the 1800 px threshold falls back to the selected mode, keeps both widths and every stored preference, and returns to split (Review Focus 2)",
+		narrow.shown === narrow.mode && narrow.mode === "inspector" && narrow.disabled === true && /1800/.test(narrow.why) && narrow.p === before.p
+		&& after.shown === "split" && after.p === before.p && Math.abs(after.i - before.i) <= 2 && Math.abs(after.a - before.a) <= 2,
+		JSON.stringify({ before, narrow, after }));
+	await ev(`document.querySelector("#dock-split")?.click(), true`); await wait(200);
+	await send("Emulation.clearDeviceMetricsOverride"); await wait(400);
+}
+await go(`file://${MOCK}?reload=t2b`);
+// (back in the old flow: the stop reason below is typed into the Inspector, so the dock shows it)
+await ev(`document.querySelector("#dock-insp-btn")?.click(), true`); await wait(200);
 
 // Review fixes (second round): Esc in the stop reason keeps the drawer and the text; a deleted VM closes the drawer with
 // a note; a decision lands in "recent decisions"; conversations have their own transcripts; a new one appears.

@@ -1,9 +1,11 @@
-// inspector.js: the VM INSPECTOR (phase 9), a drawer inside the right-hand panel that replaced the blocking VM dialog.
+// inspector.js: the VM INSPECTOR (phase 9), since Atlas phase 1 Task 2 the Inspector pane of the right-hand dock (#insp-dock).
 //
-// It opens from the fleet table (click or Enter), from the network tab's VM chips, or from hooks.openInspector(name).
-// The table stays usable beside it when the panel is wide enough (CSS: the drawer takes ~60 % of a wide panel and the
-// whole of a narrow one). Prev/next walk the fleet table's current order (filters and sort applied); Esc closes it and
-// gives focus back to the table row.
+// It shows the workspace SELECTION (core.js selection): a row click or a 3D pick selects and the Inspector follows, in the
+// background while the dock shows the Agent; an explicit open (Enter on a row, the 3D card's button, a network chip:
+// hooks.openInspector) also switches the dock to it. With no selection it says "Select a guest". The dock's toggle names the
+// guest ("Inspector · db-01", dock.js setDockLabel). Prev/next ([ ]) walk the fleet table's current order (filters and sort
+// applied) by changing the selection; Esc clears the selection and gives focus back to the table row. Keys 1-8, [ and ] act
+// on the selection whether or not the pane is on show (the selection is the one subject of the workspace).
 //
 // Tabs: overview · patch · processes · performance · snapshots · activity · safety · history.
 //   overview, patch, processes  from the fleet model (inventory entry; the last good collection when the latest failed)
@@ -16,8 +18,9 @@
 // The 60 s console refresh calls refreshInspector(): the model-based tabs repaint in place (scroll kept); the safety tab
 // is never repainted while its reason field holds text, so a refresh cannot wipe what the owner is typing.
 
-import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks } from "./core.js";
+import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks, selection } from "./core.js";
 import { fleet } from "./model.js";
+import { setDockLabel } from "./dock.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone } from "./fleet.js";
 
 const TABS = { overview: "overview", patch: "patch", processes: "processes", performance: "performance", snapshots: "snapshots", activity: "activity", safety: "safety", history: "history" };
@@ -290,7 +293,7 @@ async function tabHistory(r) {
 
 const RENDER_TAB = { overview: tabOverview, patch: tabPatch, processes: tabProcesses, performance: tabPerformance, snapshots: tabSnapshots, activity: tabActivity, safety: tabSafety, history: tabHistory };
 
-// ---- the drawer --------------------------------------------------------------------------------------------------
+// ---- the pane ----------------------------------------------------------------------------------------------------
 function header(r) {
 	const order = visibleOrder(), i = order.indexOf(r.name);
 	const out = h("span", { class: "hint", id: "insp-out", role: "status" });
@@ -301,7 +304,7 @@ function header(r) {
 			h("button", { type: "button", class: "btn ghost icon", "aria-label": "Next VM", title: "Next VM in the table (])", disabled: i < 0 || i >= order.length - 1 ? true : null, onclick: () => step(1) }, "›"),
 			h("span", { class: "label muted", text: i >= 0 ? `${i + 1} / ${order.length}` : "not in the current filter" }),
 			h("div", { class: "grow" }),
-			h("button", { type: "button", class: "btn ghost", onclick: () => closeInspector(), title: "Close the inspector (Esc)" }, "close ", h("span", { class: "kbd", text: "[esc]" }))),
+			h("button", { type: "button", class: "btn ghost", onclick: () => closeInspector(), title: "Clear the selection (Esc)" }, "clear ", h("span", { class: "kbd", text: "[esc]" }))),
 		h("div", { class: "insp-title" }, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, title: r.power }, h("span", { class: "sr-only", text: r.power })), h("h2", { class: "title-md", id: "insp-title", tabindex: "-1", text: r.name })),
 		h("div", { class: "insp-facts mono", text: facts.join(" · ") }),
 		h("div", { class: "row tight insp-actions" },
@@ -347,49 +350,65 @@ function showInspectorTab(k) {
 	paintTab(false);
 	armStats();
 }
-/** Poll vm-stats every 10 s, only while the inspector is open on the performance tab and the page is visible. */
+/** Is the Inspector pane on show (the dock shows it, alone or in split, and focus mode has not hidden the dock)? */
+const paneShown = () => Boolean($("#insp-dock")?.getClientRects().length);
+/** Poll vm-stats every 10 s, only while the inspector is on the performance tab, its pane is on show and the page is visible
+ *  (a guest selected while the dock shows the Agent costs no polling). */
 function armStats() {
 	clearInterval(insp.statsTimer); insp.statsTimer = 0;
-	if (insp.name && insp.tab === "performance") insp.statsTimer = setInterval(() => { if (!document.hidden) paintTab(true); }, 10_000);
+	if (insp.name && insp.tab === "performance") insp.statsTimer = setInterval(() => { if (!document.hidden && paneShown()) paintTab(true); }, 10_000);
 }
 
+/** Draw the inspector on a VM (the selection's listener calls this; it never moves the keyboard focus: an explicit open
+ *  focuses the title itself). Unknown names are ignored. */
 export function openInspector(name) {
 	const r = fleet.byName.get(name);
 	if (!r) return;
 	const box = $("#inspector");
-	const same = insp.name === name && !box.hidden;
 	insp.name = name;
 	box.replaceChildren(header(r), tabBar(), h("div", { class: "insp-body", id: "insp-body", role: "tabpanel", "aria-labelledby": `itab-${insp.tab}`, tabindex: "0" }));
-	box.hidden = false;
-	document.body.classList.add("inspecting");
-	setOpen(name);
+	box.setAttribute("aria-label", `VM inspector: ${name}`);
+	setOpen(name); setDockLabel(name);
 	paintTab(false); armStats();
-	if (!same) $("#insp-title").focus({ preventScroll: true });
 }
-/** The open VM no longer exists: close the drawer and say so in the panel's notice line (tab bar). */
+/** The empty state: no guest selected. */
+function paintEmpty() {
+	const box = $("#inspector");
+	box?.replaceChildren(h("div", { class: "insp-empty" }, h("span", { class: "label muted", text: "inspector" }), h("p", { class: "hint", text: "Select a guest" }),
+		h("p", { class: "hint", text: "Click a row in the fleet or a guest in the 3D view; Enter or \"open in inspector\" also brings this pane forward." })));
+	box?.setAttribute("aria-label", "VM inspector");
+}
+/** The selected VM no longer exists: clear the selection and say so in the workspace's notice line (tab bar). */
 function vmGone(name, why) {
 	closeInspector(false);
-	hooks.notify(`${name} is no longer in Xen Orchestra${why ? ` (${why})` : ""}; the inspector was closed.`);
+	hooks.notify(`${name} is no longer in Xen Orchestra${why ? ` (${why})` : ""}; the inspector was cleared.`);
 }
-/** Close the drawer. `refocus`: give the keyboard focus back to the fleet row (not when a tab change closes it). */
+/** Clear the selection (the inspector shows "Select a guest"). `refocus`: give the keyboard focus back to the fleet row. */
 export function closeInspector(refocus = true) {
-	if (!insp.name) return;
-	insp.name = null; clearInterval(insp.statsTimer); insp.seq++;
-	$("#inspector").hidden = true; $("#inspector").replaceChildren();
-	document.body.classList.remove("inspecting");
-	setOpen(null);
+	if (!insp.name && !selection.get()) return;
+	selection.set(null, refocus ? "esc" : "gone");
 	if (refocus && hooks.currentTab() === "fleet") focusCursorRow();
 }
+/** The selection's listener: follow it (draw the VM, or the empty state). */
+function follow(vm) {
+	if (vm) { if (vm.name !== insp.name || !$("#insp-title")) openInspector(vm.name); return; }
+	if (!insp.name) return;
+	insp.name = null; clearInterval(insp.statsTimer); insp.seq++;
+	paintEmpty(); setOpen(null); setDockLabel("");
+}
+/** Start following the workspace selection (app.js calls this once at start). */
+export function initInspector() { selection.on(follow); if (!insp.name) paintEmpty(); }
 function step(delta) {
 	const order = visibleOrder(), i = order.indexOf(insp.name);
-	const n = order[i + delta];
-	if (n) openInspector(n);
+	const r = fleet.byName.get(order[i + delta]);
+	if (r) selection.set({ uuid: r.uuid, name: r.name }, "step");
 }
-/** Keys while the inspector is open (app.js calls this first): Esc closes, [ and ] step, 1-8 pick a tab (history is the 8th). */
+/** Keys while a guest is selected (app.js calls this first): Esc clears the selection, [ and ] step, 1-8 pick a section (history
+ *  is the 8th). */
 export function inspectorKey(ev) {
 	if (!insp.name) return false;
-	// Typing in a field (the stop reason, the search): Esc leaves the field first and never closes the drawer, so typed
-	// text is not lost; a second Esc (focus no longer in the field) closes it.
+	// Typing in a field (the stop reason, the search): Esc leaves the field first and never clears the selection, so typed
+	// text is not lost; a second Esc (focus no longer in the field) clears it.
 	if (ev.target.closest?.("input, textarea, select")) { if (ev.key === "Escape" && ev.target.closest("#inspector")) { ev.target.blur(); return true; } return false; }
 	if (ev.key === "Escape") { closeInspector(); return true; }
 	if (ev.key === "[") { step(-1); return true; }

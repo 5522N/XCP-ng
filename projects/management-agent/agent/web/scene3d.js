@@ -31,7 +31,7 @@
 //
 // Safety: every string from the server is inserted as text (h()'s "text"), as everywhere in the console.
 
-import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion } from "./core.js";
+import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection } from "./core.js";
 import { fleet, loadFleet, ISSUES } from "./model.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId } from "./scene3d-layout.js";
@@ -497,6 +497,11 @@ const dl = (rows) => h("dl", { class: "s3-dl" }, rows.filter(Boolean).map(([k, v
 const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}`;
 function openCard(key) {
 	if (!key) { closeCard(); return; }
+	// Atlas Task 2: picking a VM (its label, a click on its block, a chip in a lane's card) SELECTS it: the Inspector follows in
+	// the dock's background and the dock never switches; the card's "open in inspector" is the explicit open. Components,
+	// lanes and flows leave the selection alone.
+	const picked = key.startsWith("vm:") ? S.rowBySid?.get(key.slice(3)) : null;
+	if (picked) selection.set({ uuid: picked.uuid, name: picked.name }, "scene");
 	S.card = { key, from: document.activeElement };
 	S.gfx?.setSelected(key);
 	fillCard(S.card);

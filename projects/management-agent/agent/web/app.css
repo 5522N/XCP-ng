@@ -60,24 +60,19 @@ strong, b, th { font-weight: 500; }
    vendored bundle's blinking cursor (a fixed 1 s animation, not a token). Two blocks: a media query and an attribute
    selector cannot share one rule. Polling is untouched. */
 @media (prefers-reduced-motion: reduce) {
-  .panel-handle::after, .btn, .switch, .switch::after, a { transition: none; }
+  .btn, .switch, .switch::after, a { transition: none; }
   .cursor { animation: none; }
 }
-html[data-motion="off"] :is(.panel-handle, .btn, .switch, a), html[data-motion="off"] :is(.panel-handle, .switch)::after { transition: none; }
+html[data-motion="off"] :is(.btn, .switch, a), html[data-motion="off"] .switch::after { transition: none; }
+/* (the dock's handle has its own motion rules in shell.css) */
 html[data-motion="off"] .cursor { animation: none; }
 
-/* ---- console grid ------------------------------------------------------------------------------- */
-/* The panel's width comes from --panel-w (set by layout.js when the owner drags the handle; kept in localStorage),
-   else a default that gives the fleet table room. */
-body.console { height: 100vh; display: grid; overflow: hidden;
-  grid-template-columns: 220px minmax(0, 1fr) var(--panel-w, clamp(440px, 46vw, 940px));
-  grid-template-rows: var(--nav-h) minmax(0, 1fr); }
+/* ---- console header ----------------------------------------------------------------------------- */
+/* (The page grid, the workspace and the dock are in shell.css since Atlas phase 1 Task 2.) */
 .top { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--sp-3); padding: 0 var(--sp-4); border-bottom: var(--rule); min-width: 0; }
 .top .label, .top .btn, .seg-opt { white-space: nowrap; }
 .seg-opt { background: transparent; border: 0; border-right: var(--rule); color: var(--muted); }
-.side { border-right: var(--rule); padding: var(--sp-4) var(--sp-3); display: grid; gap: var(--sp-6); align-content: start; overflow: auto; }
-.side .section-label { font-size: 10px; margin-bottom: var(--sp-2); }
-
+/* ---- conversations (the Agent dock's switcher, shell.css) ---- */
 .conv-list { display: grid; gap: 2px; }
 .conv-list button { display: flex; justify-content: space-between; align-items: center; width: 100%; height: var(--row-h); padding: 0 var(--sp-3);
   border: 0; border-radius: var(--r-sm); background: transparent; color: var(--ink-2); font-family: var(--font-mono); font-size: var(--mono-sm-size); cursor: pointer; text-align: left; }
@@ -154,8 +149,7 @@ details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px
 .composer-bar { flex-wrap: nowrap; }
 .btn.accent .kbd { color: inherit; opacity: .8; } /* .6 left the hint at 3.9:1 on lime */
 
-/* ---- right panel -------------------------------------------------------------------------------- */
-.panel { border-left: var(--rule); display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; }
+/* ---- the workspace's view tabs (the workspace itself: shell.css) ----------------------------------- */
 .tabs { display: flex; gap: var(--sp-1); padding: var(--sp-2) var(--sp-3); border-bottom: var(--rule); }
 .tabs .nav-item { border: 0; background: transparent; cursor: pointer; }
 .tabs .nav-item.active { background: var(--ink); color: var(--on-ink); }
@@ -224,13 +218,8 @@ body.login { min-height: 100vh; display: grid; align-content: center; padding: v
 .login-box { max-width: 62ch; gap: var(--sp-5); }
 
 /* ---- narrow windows ------------------------------------------------------------------------------ */
-@media (max-width: 1180px) { body.console { grid-template-columns: 200px minmax(0, 1fr) var(--panel-w, minmax(420px, 50vw)); } .hide-narrow { display: none; } }
-/* Narrow windows: one column (top bar, rail, chat, panel); the panel gets a fixed, scrollable height so the fleet
-   table and the inspector still work; the resize handle and focus mode step aside. */
-@media (max-width: 900px) { body.console { grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--nav-h) auto minmax(60vh, 1fr) auto; overflow: auto; height: auto; }
-  .side { border-right: 0; border-bottom: var(--rule); } .panel { border-left: 0; border-top: var(--rule); height: 85vh; }
-  .panel-handle, .focus-btn { display: none; }
-  body.console.focus-panel .chat { display: grid; } body.console.focus-panel .panel { grid-column: auto; } }
+/* (the stacked one-column layout below 900 px is in shell.css with the grid) */
+@media (max-width: 1180px) { .hide-narrow { display: none; } }
 
 /* Phase 8c: the emergency stop panel in the VM dialog. The STOP button uses the error colour as a hairline, not a
    fill (Intersect: one accent, hairlines not boxes); its outcome line reuses the plan card's error colour. */
@@ -244,23 +233,12 @@ body.login { min-height: 100vh; display: grid; align-content: center; padding: v
    action (the send button and Touch ID approval), the error colour for failures and the warning colour for
    "needs a look". Meaning never rests on colour alone: every marker also carries a word or a symbol and a tooltip. */
 
-/* ---- panel frame: resize handle, tab bar, focus mode ---- */
-.panel { position: relative; container: panel / inline-size; }
-.panel > .tab-body, .panel > .inspector { grid-row: 2; grid-column: 1; }
+/* ---- the workspace's tab bar (its frame, the dock, its handle and focus mode: shell.css) ---- */
 .tabs { align-items: center; overflow-x: auto; scrollbar-width: none; }
 .tabs .nav-item { white-space: nowrap; }
 .panel-notice { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--error-text); padding: 0 var(--sp-2); }
 .focus-btn[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
 .focus-btn[aria-pressed="true"] .kbd { color: inherit; opacity: .7; } /* as the bundle's active nav item; muted on ink was 2.6:1 */
-.panel-handle { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 5; touch-action: none; }
-.panel-handle::after { content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 2px; background: transparent; transition: background var(--dur-1) var(--ease); }
-.panel-handle:hover::after, .panel-handle:focus-visible::after, body.resizing .panel-handle::after { background: var(--ink-2); }
-.panel-handle:focus-visible { outline: none; }
-body.resizing { cursor: col-resize; user-select: none; }
-/* Focus mode: the panel takes the chat's column; the rail stays. */
-body.console.focus-panel .chat { display: none; }
-body.console.focus-panel .panel { grid-column: 2 / -1; }
-body.console.focus-panel .panel-handle { display: none; }
 
 /* ---- fleet tab ---- */
 .tab-body.fleet { display: flex; flex-direction: column; gap: var(--sp-3); overflow: hidden; padding: var(--sp-3) var(--sp-4) var(--sp-2); container: fleet / inline-size; }
@@ -370,15 +348,7 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .fleet-foot .btn { height: 26px; }
 .hint.err { color: var(--error-text); }
 
-/* ---- inspector drawer ---- */
-/* Over the tab body. On a wide panel it takes the right ~56 % and the tab body shrinks to the rest, so the table stays
-   usable beside it; on a narrow panel it covers the tab body (prev/next and Esc get back). */
-.inspector { justify-self: end; width: 100%; min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); border-left: var(--rule); z-index: 2; container: insp / inline-size; }
-.inspector[hidden] { display: none; }
-@container panel (min-width: 900px) {
-  .inspector { width: 56%; }
-  .inspecting .panel > .tab-body { width: 44%; }
-}
+/* ---- inspector (its frame in the dock: shell.css) ---- */
 .insp-head { display: grid; gap: var(--sp-2); padding: var(--sp-2) var(--sp-4) var(--sp-3); border-bottom: var(--rule); }
 .insp-nav { align-items: center; }
 .insp-nav .btn.icon { width: 28px; height: 28px; font-size: 16px; }

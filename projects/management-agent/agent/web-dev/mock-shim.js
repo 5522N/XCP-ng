@@ -8,8 +8,11 @@
 // 3.2 stage 2 the console approves nothing, so nothing in it calls WebAuthn.)
 //
 // Scripted views for screenshots: a URL hash such as #theme=light&motion=off&density=default&tab=network&vm=db-01&itab=patch&focus=1
-// &w=900&issue=security&group=network&sel=web-01,web-02&report=<id> sets the console's stored preferences BEFORE the modules read
-// them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens like the console.
+// &dock=inspector&split=1&dw=520&issue=security&group=network&sel=web-01,web-02&report=<id> sets the console's stored preferences
+// BEFORE the modules read them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens
+// like the console. The dock (Atlas Task 2; #dock, #split and #dw replace the old panel width #w): every hash resets all four
+// dock preferences, so one scripted view never inherits another's: dock=agent|inspector (default agent), split=1 (default
+// off), dw=<px> the width of the mode named by dock= (the other mode's width back to its default).
 
 import { setTransport, hooks, $, media, reducedMotion } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC } from "./fixtures.js";
@@ -24,7 +27,11 @@ if (hash.size) {
 	if (hash.get("tab")) put("vmh-tab", hash.get("tab"));
 	put("vmh-insp-tab", JSON.stringify(hash.get("itab") ?? "overview"));
 	put("vmh-focus", JSON.stringify(hash.get("focus") === "1"));
-	put("vmh-panel-w", hash.get("w") ? hash.get("w") : "null");
+	const dockMode = hash.get("dock") === "inspector" ? "inspector" : "agent";
+	put("vmh-dock-mode", JSON.stringify(dockMode));
+	put("vmh-dock-split", JSON.stringify(hash.get("split") === "1"));
+	put("vmh-dock-w-agent", "null"); put("vmh-dock-w-insp", "null");
+	if (/^[0-9]{3,4}$/.test(hash.get("dw") ?? "")) put(dockMode === "inspector" ? "vmh-dock-w-insp" : "vmh-dock-w-agent", hash.get("dw"));
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 

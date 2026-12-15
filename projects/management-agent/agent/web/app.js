@@ -4,16 +4,16 @@
 //   core.js        helpers, the api() layer, preferences, hooks between modules
 //   model.js       the joined VM model (XO + inventory) shared by the fleet, inspector and network tabs
 //   fleet.js       FLEET tab: compliance strip, search, filters, group-by, dense sortable table, multi-select
-//   inspector.js   VM inspector drawer (overview, patch, processes, performance, snapshots, activity, safety)
+//   dock.js        the right-hand dock (Inspector | Agent, separate widths, opt-in split at 1800 px), focus mode, notices
+//   inspector.js   VM inspector, the dock's Inspector pane (overview, patch, processes, performance, snapshots, activity, safety)
 //   netmap.js      NETWORK tab: one row per network with VM chips
 //   scene3d.js     3D tab: a live 3D view of the environment (scene3d-layout.js, scene3d-gfx.js; three.js loaded lazily)
 //   panels.js      status tags, rail host summary, host / backups / log / watch tabs
 //   approvals.js   plans waiting for the owner (approved with Touch ID in the broker window; deny here)
-//   layout.js      resizable panel and focus mode
 //   digest.js      DIGEST tab: the live view since the owner last looked, and the stored daily and weekly digests
 //   audit.js       AUDIT tab (roadmap 3.2): the broker's signed audit trail, its verification and the last records (read only)
 //   memory.js      MEMORY tab (roadmap 3.3): the confirmed incident memory triage reads and cites, open drafts' count (read only)
-//   app.js         (this file) conversations and their live stream, tabs, keyboard, refresh loop
+//   app.js         (this file) conversations and their live stream (the dock's Agent pane), tabs, keyboard, refresh loop
 //
 // Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
 //   /api/conversations                         names → ids (the rail)
@@ -28,17 +28,17 @@
 //
 // Keys (ignored while typing in a field, and with ⌘/Ctrl/Alt): F fleet · N network · E 3d · H host ·
 // B backups · L log · W watch · D digest · A audit · M memory (roadmap 3.3; M was the old map key's alias for network until
-// then) · Z focus mode · / search the fleet · j/k move · Enter inspect · x tick · [ ] previous /
-// next VM in the inspector · 1-8 inspector sections (8 = history) · Esc closes the inspector.
+// then) · Z focus mode (hides the dock) · / search the fleet · j/k move · Enter inspect (switches the dock to the Inspector) ·
+// x tick · [ ] previous / next VM in the inspector · 1-8 inspector sections (8 = history) · Esc clears the selection.
 
-import { $, $$, h, api, md, openStream, hooks, oneOf, ago, initMotion, setMotion, motionOn } from "./core.js";
+import { $, $$, h, api, md, openStream, hooks, oneOf, ago, initMotion, setMotion, motionOn, selection } from "./core.js";
+import { initDock, setDockMode, toggleFocusMode, notify } from "./dock.js";
 import { renderFleet, fleetKey, fleetReady } from "./fleet.js";
-import { openInspector, closeInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
+import { initInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
 import { renderScene3d } from "./scene3d.js";
 import { renderStatusTags, renderHostMini, renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { approvals, renderApprovals } from "./approvals.js";
-import { initLayout, toggleFocusMode, setFocusMode, notify } from "./layout.js";
 import { renderDigest, digestOpened } from "./digest.js";
 import { renderAudit } from "./audit.js";
 import { renderMemory } from "./memory.js";
@@ -172,6 +172,7 @@ function setComposerFor(name) {
 }
 function openConversation(name) {
 	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
+	showSwitcher(false);
 	state.conv = name; lsSet("vmh-conv", name); setComposerFor(name);
 	state.seen.clear(); state.lastId = 0; state.retryMs = 3000;
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
@@ -211,10 +212,11 @@ async function send(text) {
 }
 
 /** Pre-fill the composer with a question about these VMs (fleet selection bar, inspector) and put the caret at the
- *  end, so the owner only types the question. Leaves focus mode so the composer can be seen. Never sends by itself. */
+ *  end, so the owner only types the question. Shows the dock's Agent pane (leaving focus mode) so the composer can be
+ *  seen. Never sends by itself. */
 function askAbout(names, text) {
 	if (!names.length) return;
-	setFocusMode(false);
+	setDockMode("agent");
 	// I4: a read-only conversation (incident-*, explain-*) has a disabled composer: the question goes to ops instead. Judged by
 	// the composer itself (what the owner sees): loadConversations may already have moved state.conv while the view still shows
 	// the read-only one.
@@ -233,9 +235,7 @@ const RENDER = { fleet: renderFleet, network: renderNetwork, "3d": renderScene3d
 const storedTab = lsGet("vmh-tab") === "map" ? "network" : lsGet("vmh-tab");
 let tab = oneOf(RENDER, storedTab) ? storedTab : "fleet";
 function showTab(name) {
-	// A tab change closes the inspector: on a narrow panel it covers the tab body, so the new tab would stay hidden
-	// behind it. (The network tab's VM chips open it again on top of the network tab.)
-	if (name !== tab && inspectorOpen()) closeInspector(false);
+	// (Atlas Task 2: a view change keeps the selection; the inspector lives in the dock, never over the view.)
 	// Opening the Digest tab from another tab starts its live view from the owner's last look again; a repaint (the same
 	// tab shown again, or the 60 s refresh) keeps the start it opened with (digest.js).
 	if (name === "digest" && name !== tab) digestOpened();
@@ -267,14 +267,42 @@ hooks.showTab = showTab;
 hooks.currentTab = () => tab;
 hooks.renderApprovals = renderApprovals;
 hooks.askAbout = askAbout;
-hooks.openConversation = openConversation; // roadmap 3.6: an explanation panel's link to its explain-… conversation
+// roadmap 3.6: an explanation panel's link to its explain-… conversation. An explicit open of a conversation, so the dock shows
+// the Agent (Atlas Task 2), or the link would seem to do nothing while the dock shows the Inspector.
+hooks.openConversation = (name) => { setDockMode("agent"); openConversation(name); };
 hooks.notify = notify;
+/** An EXPLICIT open of a guest (Enter on a row, a double-click, the 3D card's button, a network chip, the mock-up's &vm=):
+ *  select it AND switch the dock to the Inspector (leaving focus mode), then put the keyboard focus on its title. A plain
+ *  selection (a row click, a 3D pick) is selection.set() and never switches the dock (spec §12, 001-03). */
 hooks.openInspector = async (name) => {
 	// The inspector reads the fleet model: load it first if this tab has not (the network tab loads it too).
 	// The fleet table must exist too (prev/next walk its order), even when the fleet tab has never been shown.
 	if (!fleetReady() || !fleet.byName.has(name)) await renderFleet().catch(() => {});
-	openInspector(name);
+	const r = fleet.byName.get(name);
+	if (!r) return;
+	selection.set({ uuid: r.uuid, name: r.name }, "open");
+	setDockMode("inspector");
+	$("#insp-title")?.focus({ preventScroll: true });
 };
+
+// ---- the conversation switcher (Atlas Task 2: the old left rail, now a popover in the Agent pane's head) ------------------
+// A disclosure button (#conv-switch, aria-expanded) over #conv-pop. It closes when a conversation is opened, on a click
+// outside it, and on Esc inside it (focus then returns to the button). Task 4 adds its 30 s refresh and the activity dots.
+function showSwitcher(on) {
+	const pop = $("#conv-pop"), btn = $("#conv-switch");
+	if (!pop || pop.hidden === !on) return;
+	pop.hidden = !on; btn?.setAttribute("aria-expanded", on ? "true" : "false");
+	if (on) $("#conv-list button.active, #conv-list button")?.focus({ preventScroll: true });
+}
+$("#conv-switch").addEventListener("click", () => showSwitcher($("#conv-pop").hidden));
+$("#conv-pop").addEventListener("keydown", (ev) => {
+	// Esc in the popover (the new-conversation field included: a typed name stays in it) closes it and never reaches the page's
+	// keys, where it would clear the workspace selection.
+	if (ev.key !== "Escape") return;
+	ev.stopPropagation(); ev.preventDefault();
+	showSwitcher(false); $("#conv-switch").focus();
+});
+document.addEventListener("pointerdown", (ev) => { if (!ev.target.closest?.("#conv-pop, #conv-switch")) showSwitcher(false); });
 
 // ---- wiring ------------------------------------------------------------------------------------------------------
 $("#composer").addEventListener("submit", (ev) => { ev.preventDefault(); const t = $("#prompt").value.trim(); if (t) { $("#prompt").value = ""; send(t); } });
@@ -284,7 +312,7 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	const name = $("#new-conv-name").value.trim().toLowerCase();
 	if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) { $("#new-conv-name").setCustomValidity("lower-case letters, digits and dashes"); $("#new-conv-name").reportValidity(); return; }
 	if (readOnlyLine(name)) { $("#new-conv-name").setCustomValidity(readOnlyLine(name)); $("#new-conv-name").reportValidity(); return; }
-	$("#new-conv-name").value = "";
+	$("#new-conv-name").value = ""; showSwitcher(false);
 	// A conversation is created by its first message; open it empty and let the first send create it.
 	state.conv = name; lsSet("vmh-conv", name); setComposerFor(name); state.seen.clear(); state.lastId = 0; state.stream?.close();
 	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks state.stream, and must
@@ -339,7 +367,7 @@ document.addEventListener("keydown", (ev) => {
 { const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = THEMES.includes(t) ? t : "atlas"; }
 initMotion();
 { const d = lsGet("vmh-density"); if (oneOf(DENSITY, d)) setDensity(d); }
-initLayout();
+initDock(); initInspector();
 await loadConversations().catch(() => {});
 openConversation(state.conv);
 showTab(tab);
