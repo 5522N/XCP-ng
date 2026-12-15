@@ -161,6 +161,45 @@ export async function loadChart(spec, scope, now) {
 	return { state: "drawn", from, to, missing, answer: { series, markers: Array.isArray(a.markers) ? a.markers : [], labels: a.labels && typeof a.labels === "object" ? a.labels : {} } };
 }
 
+/**
+ * How much of the WINDOW a series' answer covers (fix round 1, review I1). Pure. The broker sends ONE null per run of empty
+ * buckets and nothing before the first or after the last reading (metrics.ts withGaps, bucketPoints), so the answer's own point
+ * count says nothing about coverage. Instead the window [from, to] is cut into buckets as the broker cuts a capped answer:
+ * width = max(the series' step, ceil((to - from + 1) / points)), where the step is 300 s for "5m", 3600 s for "1h", and for "raw"
+ * the median spacing of consecutive readings (or the collector's cadence when there are fewer than two: 60 s for vm.*, 30 s for
+ * the hardware series). expected = the window's bucket count; present = buckets holding at least one non-null reading.
+ * A window reaching past now or before the store's retention counts those stretches as empty, which is what the plot shows.
+ * Returns { present, expected, width } (width in ms).
+ */
+export function coverage(sr, from, to, points = POINTS) {
+	const pts = (Array.isArray(sr?.points) ? sr.points : []).filter((p) => Array.isArray(p) && fin(p[0]) && fin(p[1]) && p[0] >= from && p[0] <= to);
+	let step = sr?.step === "5m" ? 300_000 : sr?.step === "1h" ? 3600_000 : 0;
+	if (!step) {
+		const gaps = [];
+		for (let i = 1; i < pts.length; i++) gaps.push(pts[i][0] - pts[i - 1][0]);
+		gaps.sort((a, b) => a - b);
+		step = gaps.length && gaps[Math.floor(gaps.length / 2)] > 0 ? gaps[Math.floor(gaps.length / 2)] : String(sr?.name).startsWith("vm.") ? 60_000 : 30_000;
+	}
+	const width = Math.max(step, Math.ceil((to - from + 1) / points));
+	const expected = Math.max(1, Math.ceil((to - from + 1) / width));
+	const present = new Set(pts.map((p) => Math.min(expected - 1, Math.floor((p[0] - from) / width)))).size;
+	return { present, expected, width };
+}
+/** A bucket width in words: "30-second", "5-minute", "2.4-hour". */
+function widthWords(ms) {
+	const s = ms / 1000;
+	return s < 120 ? `${Math.round(s)}-second` : s < 7200 ? `${+(s / 60).toFixed(1)}-minute` : `${+(s / 3600).toFixed(1)}-hour`;
+}
+/** The coverage words for the meta line. items: [{ c: coverage(), label }]. One phrase when every series has the same figure,
+ *  else each series named: "readings in 68 of 72 5-minute buckets" / "readings: CPU 2 of 4 30-second buckets · …". */
+export function coverageText(items) {
+	const one = (c) => `${c.present} of ${c.expected} ${widthWords(c.width)} buckets`;
+	if (!items.length) return "";
+	const first = one(items[0].c);
+	if (items.every((it) => one(it.c) === first)) return `readings in ${first}`;
+	return `readings: ${items.map((it) => `${it.label} ${one(it.c)}`).join(" · ")}`;
+}
+
 /** A legend line for a series: the VM's name from the broker's labels (text) and the metric in words; hardware names as they are. */
 function seriesText(name, labels) {
 	const m = /^vm\.([^.]+)\.(.+)$/.exec(name);
@@ -215,12 +254,12 @@ export function chartBlock(spec, raw, scope) {
 		const shown = series.filter((sr) => res.drawn.includes(sr.name));
 		set("drawn");
 		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: seriesClass(i, shown.length) }, h("span", { class: "sw" }), " ", seriesText(sr.name, labels))));
-		// The meta line: the step, the readings present (gaps are drawn as breaks, never joined), and what was not drawn.
+		// The meta line: the step, how much of the WINDOW holds readings (coverage: gaps are drawn as breaks, never joined, and
+		// counted here as empty buckets), and what was not drawn.
 		const steps = [...new Set(shown.map((sr) => STEP_WORDS[sr.step] ?? "readings"))].join(", ");
-		const pts = shown.flatMap((sr) => sr.points.filter((p) => Array.isArray(p) && fin(p[0])));
-		const present = pts.filter((p) => fin(p[1])).length;
+		const cov = coverageText(shown.map((sr) => ({ c: coverage(sr, r.from, r.to), label: seriesText(sr.name, labels) })));
 		const skipped = series.filter((sr) => !res.drawn.includes(sr.name) && !r.missing.includes(sr.name));
-		meta.textContent = [sp.range ? `last ${sp.range}` : "", steps, `${present} of ${pts.length} readings present`, `retrieved ${utcHm(new Date(now))} UTC`,
+		meta.textContent = [sp.range ? `last ${sp.range}` : "", steps, cov, `retrieved ${utcHm(new Date(now))} UTC`,
 			skipped.length ? `not drawn (at most two units per chart): ${skipped.map((sr) => `${seriesText(sr.name, labels)} (${unitOf(sr.name) || "value"})`).join(", ")}` : "",
 			r.missing.length ? `no readings: ${r.missing.map((n) => seriesText(n, labels)).join(", ")}` : ""].filter(Boolean).join(" · ");
 		foot.replaceChildren(h("figcaption", { class: "chartblock-caption", text: chartCaption(sp, now) }));

@@ -16,6 +16,15 @@ import { mkdtempSync, mkdirSync, readFileSync, existsSync, statSync, rmSync } fr
 import { join, dirname, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mockApi, metricsLog, metricsVariant } from "./mock-api.js";
+import { brokerSeries, samplesOf } from "./chart-broker-shape.mjs";
+
+// Fix round 1 (review I1): the data reads are answered SHAPED AS THE BROKER ANSWERS (one null per gap run, nothing before the
+// first or after the last reading; chart-broker-shape.mjs). mockApi still answers the route (it logs the query in metricsLog,
+// gives the labels and the error/empty variants); its evenly spaced series are replaced. The store holds 4 days of every series
+// (so the fixtures' absolute window of 2026-12-14 is inside it when the test runs within a few days of writing; the page check
+// below that needs exact coverage uses a window relative to now), except the series named in ON.
+const ON = new Map();
+const storeOf = (name, now) => ON.get(name) ?? [[now - 4 * 86400e3, now]];
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
@@ -37,6 +46,11 @@ const server = createServer(async (req, res) => {
 	const p = url.pathname;
 	if (p.startsWith("/api/")) {
 		const r = await mockApi(p + url.search, { method: req.method });
+		if (p === "/api/view/metrics" && url.searchParams.get("series") && r.status === 200 && Array.isArray(r.body?.series)) {
+			const now = Date.now(), from = Date.parse(url.searchParams.get("from")), to = Date.parse(url.searchParams.get("to")), pts = Number(url.searchParams.get("points"));
+			const names = [...new Set(r.body.series.map((sr) => sr.name))];
+			r.body.series = names.map((n) => brokerSeries(n, samplesOf(n, storeOf(n, now)), from, to, pts, now));
+		}
 		res.writeHead(r.status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS });
 		res.end(JSON.stringify(r.body));
 		return;
@@ -136,7 +150,18 @@ try {
 	await until(`document.querySelector("#top figure.chartblock")?.dataset.chart === "drawn"`);
 	const third = await ev(`document.querySelector("#top figure.chartblock .chartblock-meta")?.textContent ?? ""`);
 	check("chart: a third unit is named as not drawn", /not drawn \(at most two units per chart\)/.test(third) && /B\/s/.test(third), third);
-	check("chart: the meta line states the step and the readings present (gaps visible)", /readings present/.test(third), third);
+	check("chart: the meta line states the step and the window's coverage in buckets (gaps visible)", /readings(:| in) .*\d+ of \d+ [\d.]+-(second|minute|hour) buckets/.test(third), third);
+	// Coverage against the WINDOW (review I1): the store holds hw.psu.watts only for the last 3 hours; a 6-hour absolute window
+	// ending now has an answer with no null at all (nothing before the first reading), yet only half its buckets hold readings.
+	{
+		const now = Date.now(), iso = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
+		ON.set("hw.psu.watts", [[now - 3 * 3600e3, now]]);
+		const spec = JSON.stringify({ series: ["hw.psu.watts"], from: iso(now - 6 * 3600e3), to: iso(now) });
+		await ev(`window.__t14.add(${JSON.stringify("```chart\n" + spec + "\n```")})`);
+		await until(`document.querySelector("#top figure.chartblock")?.dataset.chart === "drawn"`);
+		const m = (await ev(`document.querySelector("#top figure.chartblock .chartblock-meta")?.textContent ?? ""`)).match(/readings in (\d+) of (\d+) ([\d.]+-second) buckets/);
+		check("chart: coverage counts the window's buckets, not the answer's points (half a window of data reads about half)", !!m && Number(m[2]) === 300 && Math.abs(Number(m[1]) / Number(m[2]) - 0.5) <= 0.02, m?.[0] ?? "no coverage words");
+	}
 	metricsVariant.v = "error";
 	await ev(`window.__t14.add("\`\`\`chart\\n{\\"series\\":[\\"hw.inlet\\"],\\"range\\":\\"1h\\"}\\n\`\`\`")`);
 	await until(`document.querySelector("#top figure.chartblock")?.dataset.chart === "unavailable"`);

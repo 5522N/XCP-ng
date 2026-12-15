@@ -6,6 +6,8 @@
 // chartblock.js is import-clean (no DOM, timer or observer at import), so it is imported directly. The lead may fold these
 // checks into web-dev/units-test.mjs at merge. Every check prints PASS/FAIL; the exit code is the number of failures.
 
+import { coverage, coverageText } from "../web/chartblock.js";
+import { brokerSeries, samplesOf } from "./chart-broker-shape.mjs";
 import { parseChartSpec, chartCaption, chartWindow, fmtTimeUtc, chartScope, takeSlot, resetScope, loadChart, CHART_LIMIT, CHART_RANGES } from "../web/chartblock.js";
 
 let failures = 0;
@@ -112,6 +114,53 @@ mode = "ok";
 globalThis.fetch = async () => { throw new Error("offline"); };
 const ne = await loadChart(rel, chartScope(), drawnAt);
 check("load: a failed request is 'unavailable' (never thrown)", ne.state === "unavailable", ne.state);
+
+// ---- coverage (fix round 1, review I1): buckets of the WINDOW that hold a reading, from answers shaped as the broker's ----------
+// The broker gives ONE null per gap and nothing before the first or after the last reading, so counting the answer's own points
+// (the old "N of M readings present") read "N of N" over a mostly empty window. Each case builds the answer with
+// chart-broker-shape.mjs (metrics.ts's tier rule, withGaps and bucketPoints) and checks the figure against the window.
+const NOW = Date.UTC(2026, 11, 15, 18, 0, 0), H = 3600e3, D = 86400e3, VM = `vm.${U}.cpu`;
+const near = (a, b, tol) => Math.abs(a - b) <= tol;
+{
+	// 30 d live window, the store only holds the last 5 days (it started then): leading emptiness; and nothing in the last 6 h
+	// (the VM is down now): trailing emptiness. Hourly tier, capped at 300 buckets of 2.4 h.
+	const from = NOW - 30 * D, sr = brokerSeries(VM, samplesOf(VM, [[NOW - 5 * D, NOW - 6 * H]]), from, NOW, 300, NOW);
+	const c = coverage(sr, from, NOW);
+	const naive = sr.points.filter((p) => p[1] !== null).length + " of " + sr.points.length;
+	check("coverage: leading and trailing emptiness count as empty buckets (30 d, data on 4.75 days)", sr.step === "1h" && c.expected === 300 && near(c.present, 300 * 4.75 / 30, 2), `${c.present} of ${c.expected} (the old figure: ${naive})`);
+}
+{
+	// 7 d window over a VM that was down for three days in the middle: ONE null in the answer, three sevenths of the buckets empty.
+	const from = NOW - 7 * D, sr = brokerSeries(VM, samplesOf(VM, [[from, from + 2 * D], [from + 5 * D, NOW]]), from, NOW, 300, NOW);
+	const c = coverage(sr, from, NOW);
+	check("coverage: a long internal gap (3 of 7 days) is that share of empty buckets, though the answer holds one null", sr.points.filter((p) => p[1] === null).length === 1 && near(c.present / c.expected, 4 / 7, 0.01), `${c.present} of ${c.expected}`);
+}
+{
+	// A raw window: 6 h of hardware readings every 30 s, a 1 h hole: uncapped raw rows (720 > 300: capped to 72 s buckets).
+	const from = NOW - 6 * H, sr = brokerSeries("hw.inlet", samplesOf("hw.inlet", [[from, from + 2 * H], [from + 3 * H, NOW]]), from, NOW, 300, NOW);
+	const c = coverage(sr, from, NOW);
+	check("coverage: a raw window (6 h, a 1 h hole) is 5/6 of its buckets", sr.step === "raw" && c.expected === 300 && near(c.present, 250, 2), `${c.present} of ${c.expected}, ${c.width / 1000} s buckets`);
+	// The same, 1 h only and whole: uncapped raw rows every 30 s (120 points), 30 s buckets: all present.
+	const f1 = NOW - H, s1 = brokerSeries("hw.inlet", samplesOf("hw.inlet", [[f1, NOW]]), f1, NOW, 300, NOW), c1 = coverage(s1, f1, NOW);
+	check("coverage: a whole raw hour is every bucket", s1.step === "raw" && c1.width === 30e3 && c1.expected === 121 && c1.present === 121, `${c1.present} of ${c1.expected}`);
+	// A raw VM series with only ONE reading: no spacing to measure, so the vm.* cadence (60 s) is the bucket.
+	const s2 = brokerSeries(VM, samplesOf(VM, [[NOW - 30e3, NOW]]), f1, NOW, 300, NOW), c2 = coverage(s2, f1, NOW);
+	check("coverage: a lone raw reading uses the vm.* cadence (60 s)", c2.width === 60e3 && c2.present === 1 && c2.expected === 61, `${c2.present} of ${c2.expected}, ${c2.width} ms`);
+}
+{
+	// A 5-minute window: 12 h three days ago (older than the raw tier), 144 rollup rows uncapped, a 2 h hole.
+	const to = NOW - 3 * D, from = to - 12 * H, sr = brokerSeries("hw.ctrl", samplesOf("hw.ctrl", [[from, from + 5 * H], [from + 7 * H, to]]), from, to, 300, NOW);
+	const c = coverage(sr, from, to);
+	check("coverage: a 5-minute window (12 h, a 2 h hole) counts 5-minute buckets", sr.step === "5m" && c.width === 300e3 && c.expected === 145 && near(c.present, 121, 2), `${c.present} of ${c.expected}`);
+	check("coverage: the words say buckets, their width and the window's count", coverageText([{ c, label: "hw.ctrl" }]) === `readings in ${c.present} of 145 5-minute buckets`, coverageText([{ c, label: "hw.ctrl" }]));
+}
+{
+	// An absolute window reaching into the future: the future part is empty buckets, not left out.
+	const from = NOW - 3 * H, to = NOW + 3 * H, sr = brokerSeries("hw.inlet", samplesOf("hw.inlet", [[from, NOW]]), from, to, 300, NOW);
+	const c = coverage(sr, from, to);
+	check("coverage: a window reaching past now counts its future half as empty", near(c.present / c.expected, 0.5, 0.01), `${c.present} of ${c.expected}`);
+}
+check("coverage: series that differ are named each", /^readings: a 2 of 4 .* · b 4 of 4 /.test(coverageText([{ c: { present: 2, expected: 4, width: 30e3 }, label: "a" }, { c: { present: 4, expected: 4, width: 30e3 }, label: "b" }])), coverageText([{ c: { present: 2, expected: 4, width: 30e3 }, label: "a" }, { c: { present: 4, expected: 4, width: 30e3 }, label: "b" }]));
 
 console.log(`${failures ? "FAIL" : "PASS"} chartblock units: ${failures} failure(s)`);
 process.exit(failures);
