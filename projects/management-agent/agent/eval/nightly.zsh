@@ -47,6 +47,9 @@
 #      the lab child starts, the baseline's end, before each trial, the join); lab-end judges a concurrent night on the
 #      end-of-night p90 and that peak, writes the automatic step back into experiments.json when it trips, and gives the LOG
 #      line its "lab lane: ..." clause (none outside the week, except "decision due" once after it).
+#      RSI R1 Task 11 (E1): the lab child is given the live model (--model) and the LAB model (--lab-model), the "model" named
+#      by the pin ~/.local/share/vmh000-xcpng/agent-llm-lab.json (chosen by eval/lab-select.ts, recorded by the owner with
+#      llm/model-digest.py, verified by ollama-guarded.sh). No usable pin: lab work off tonight, one fixed line. Never downloads.
 #   7. ONE LOG.md line through log-append.py (nightly.ts line; a fixed fallback line if that step fails).
 #   8. the done marker <eval dir>/nightly/<date>.done, LAST (it holds run.sh's exit or the reason the run did not run).
 # It holds no ops lock: it changes nothing on the host. It never loads anything while the agent is busy (run.sh's and clef's
@@ -375,10 +378,26 @@ if (( lab_start_rc != 0 )) || [[ $lab_mode != (concurrent|serial|off) ]]; then
   say "lab lane: lab-start failed (exit $lab_start_rc); serial tonight"
   lab_mode=serial
 fi
+# The lab model (RSI R1 Task 11, E1): the "model" of the pin agent-llm-lab.json, which the owner records at deploy for the model
+# eval/lab-select.ts chose by score (owner decision d4) and which the agent's Ollama verifies like the judge pin. Read like the
+# clef pin above, the name only: the files themselves are the guard's to check (ollama-guarded.sh). Missing, unreadable, without
+# a model or with a name that is not a model name: lab work is off tonight, said in ONE fixed line, and the lab child never
+# starts. Nothing here (or anywhere in the job) downloads a model. Not read at all when lab-start says off (E1 off).
+lab_model=""
+if [[ $lab_mode != off ]]; then
+  labpin=$HOME/.local/share/vmh000-xcpng/agent-llm-lab.json
+  [[ -r $labpin ]] && lab_model=$(/usr/bin/python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); m=v.get("model","") if isinstance(v,dict) else ""; print(m if isinstance(m,str) else "")' $labpin 2>/dev/null)
+  if [[ ! $lab_model =~ '^[A-Za-z0-9][A-Za-z0-9._:/-]*$' ]]; then
+    lab_model=""
+    say "lab work off tonight: no usable lab model pin (agent-llm-lab.json)"
+  fi
+fi
 # Start the lab child in the background (stdout and stderr into the scratch folder). Only inside 01:00-07:15.
 lab_start_child() {
+  # No usable lab pin: already said once above; the lab lane simply does not start (lab-end then says "not started").
+  [[ -z $lab_model ]] && return 0
   if ! trial_window $(clock_s); then say "lab lane: not started (outside 01:00-07:15)"; return 0; fi
-  $lab_prog --eval-dir $eval_dir --night $night --model $model --lane $lab_mode --until 07:20 > $copies/lab.out 2> $copies/lab.err &
+  $lab_prog --eval-dir $eval_dir --night $night --model $model --lab-model $lab_model --lane $lab_mode --until 07:20 > $copies/lab.out 2> $copies/lab.err &
   lab=$!
   lab_started=yes
   say "lab lane: started ($lab_mode)"

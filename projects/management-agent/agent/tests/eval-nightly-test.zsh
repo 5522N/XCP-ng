@@ -280,6 +280,13 @@ rc=$?
 t "dry run without EVAL_DIR/EVAL_LOG_FILE: exit 64" [ $rc = 64 ]
 t "dry run without paths: no home eval folder made" [ ! -e $S/home/.local ]
 
+# RSI R1 Task 11 (E1): the lab model's pin in the scratch HOME (what lab-select.ts chose and model-digest.py recorded at deploy);
+# the nightly reads only its "model" for the lab child. Written only after section 9 (which checks that a dry run without paths makes nothing
+# under HOME/.local); sections 1-8 run without it (lab work off, one line). Section 12b removes and breaks it.
+labpin=$S/home/.local/share/vmh000-xcpng/agent-llm-lab.json
+mkdir -p ${labpin:h}
+print -r -- '{"model": "lab-test:32b", "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000", "recorded_at": "2026-12-15T12:00:00"}' > $labpin
+
 # 9b. The copy code against a stub docker (EVAL_DOCKER): the store with its -wal, explanations, and the world snapshots by NAME
 # (only safe, new names; mode 600); the memory copy and the pinned clef model from HOME; --clef handed to intake in the window.
 mkdir -p $S/ctr/world $S/home/.local/share/vmh000-xcpng/memory
@@ -455,7 +462,7 @@ stepped_back() { /usr/bin/python3 -I -c 'import json,sys; v=json.load(open(sys.a
 fresh_e3
 labjob EVAL_NOW_S=$MON_0200 STUB_RUN_SLEEP=3 STUB_RUN_MARK_END=1 STUB_LAB_WAIT_RUN=1
 t "E3 concurrent: the lab child started while the run stub was still running" lab_overlap
-t "E3 concurrent: the lab child is given the night, the model, its lane and --until 07:20" grep -qx -- "--eval-dir $E --night 2026-12-21 --model test-model --lane concurrent --until 07:20" $O.lab-args
+t "E3 concurrent: the lab child is given the night, the live model, the pinned lab model, its lane and --until 07:20" grep -qx -- "--eval-dir $E --night 2026-12-21 --model test-model --lab-model lab-test:32b --lane concurrent --until 07:20" $O.lab-args
 t "E3 concurrent: the trial step still follows the baseline" grep -q '^trials-queue$' $O
 t "E3 concurrent: the LOG line's lab-lane clause before the speed figures" grep -q '; trials: 2 lessons (1 helps, 0 hurts, 1 untested), 0 suspended; lab lane: concurrent (E3 night 1 of 7), p90 owner 12.5 s vs 12.5 s, memory 50 %; live p90 owner 12.5 s, triage 40 s\.$' $L
 t "E3 concurrent: the lab child's own line reaches the job log, a foreign line does not" grep -q 'lab: stub ran' $S/out-$n
@@ -561,6 +568,38 @@ t "after 7 nights: the line says decision due and suggests cli.ts decision add" 
 t "after 7 nights: the lab child ran serially" grep -q -- '--lane serial' $O.lab-args
 due_once() { /usr/bin/python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(0 if v.get("e3_due_said")=="2026-12-21" and "e3" not in v else 1)' $E/experiments.json }
 t "after 7 nights: recorded as said, e3 itself unchanged" due_once
+
+# 12b. RSI R1 Task 11 (E1): the lab pin. Missing, not JSON, without a model, or with a name that is not a model name: lab work
+# is off tonight with ONE fixed line in the job log, the lab child never starts (nothing is downloaded or loaded), and the night
+# goes on to its LOG line and marker. Inside the E3 week the clause says the lab lane did not start.
+labpin_good=$(<$labpin)
+for kind in missing notjson nomodel badname; do
+  case $kind in
+    missing) \rm -f -- $labpin ;;
+    notjson) print -r -- 'not json' > $labpin ;;
+    nomodel) print -r -- '{"manifest_sha256": "00"}' > $labpin ;;
+    badname) print -r -- '{"model": "lab test;rm -rf x"}' > $labpin ;;
+  esac
+  fresh_e3
+  labjob EVAL_NOW_S=$MON_0200
+  t "lab pin $kind: one fixed 'lab work off' line in the job log" [ "$(grep -c 'lab work off tonight: no usable lab model pin (agent-llm-lab.json)' $S/out-$n)" = 1 ]
+  t "lab pin $kind: the lab child never started" [ -z "$(grep '^lab' $O)" -a ! -e $O.lab-args ]
+  t "lab pin $kind: the night ends with its line (lab lane not started) and marker" [ "$(tonight_lines)" = 1 -a -f $E/nightly/2026-12-21.done -a -n "$(grep 'not started tonight, not judged' $L)" ]
+  t "lab pin $kind: no forbidden call" no_forbidden
+done
+# Outside the E3 week (serial) a missing pin is the same: one line, no lab child, the trials still run.
+\rm -f -- $labpin
+fresh
+labjob EVAL_NOW_S=$MON_0200 STUB_MEM=50
+t "lab pin missing, serial night: one line, no lab child, the trials ran" [ "$(grep -c 'lab work off tonight' $S/out-$n)" = 1 -a "$(cut -d' ' -f1 $O | tr '\n' ' ')" = "intake run trials-queue trial trial trials-record " ]
+# With e1 off (lab-start says off) no pin is read and nothing is said about it.
+fresh_e3 2026-12-21 '"e1": false'
+labjob EVAL_NOW_S=$MON_0200
+t "e1 off: no 'lab work off' line (the pin is not read)" [ -z "$(grep 'lab work off' $S/out-$n)" -a -z "$(grep '^lab' $O)" ]
+print -r -- $labpin_good > $labpin
+fresh_e3
+labjob EVAL_NOW_S=$MON_0200
+t "lab pin restored: the lab child runs with --lab-model and nothing says 'off'" [ -n "$(grep -- '--lab-model lab-test:32b' $O.lab-args)" -a -z "$(grep 'lab work off' $S/out-$n)" ]
 
 # 10. --bootstrap places cases and writes the first manifest (scratch only), then the nightly's epoch is that one.
 fresh
