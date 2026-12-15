@@ -30,7 +30,9 @@
 #      drafts.jsonl and entries.jsonl), then run.sh --trial <spec> ... --until 07:20 --out <eval>/trials once per queue line in
 #      order (the clock checked before each; exit 6 = cut: the rest waits for tomorrow, the cut lesson first), then
 #      trials-night.ts record (latest.json, history.jsonl, queue-state.json, BEFORE the done marker). A failed queue or record is
-#      named in the LOG line; latest.json is left as it was whenever the step did not run.
+#      named in the LOG line; latest.json is left as it was whenever the step did not run. A TERM during the trial step ends
+#      the night as in R0 (passed on to the child in hand, then exit 143): no LOG line, no done marker, no record step, so the
+#      interrupted lesson gets no verdict and no lead (it keeps its ordinary place in the next night's queue).
 #   7. ONE LOG.md line through log-append.py (nightly.ts line; a fixed fallback line if that step fails).
 #   8. the done marker <eval dir>/nightly/<date>.done, LAST (it holds run.sh's exit or the reason the run did not run).
 # It holds no ops lock: it changes nothing on the host. It never loads anything while the agent is busy (run.sh's and clef's
@@ -93,13 +95,14 @@ window() {
 # FOREGROUND child is still going: an exit there would abandon the child and free the lock under it). Sets child_rc.
 child=""
 child_rc=0
-# Relay a step's stderr file to the job log, but only its own lines (they start with "trials"): a message from a module it
-# loads (world-replay.ts names a case when a snapshot does not fit it) could name a sealed case, and the job log lives outside
-# the eval folder. Other lines are counted, never shown.
+# Relay a step's stderr file to the job log, but only its own lines ("trials:" or "trials <word>", fixed text and counts): a
+# message from a module it loads (world-replay.ts names a case when a snapshot does not fit it) could name a sealed case, and
+# the job log lives outside the eval folder. Other lines are counted, never shown (trials-night.ts's own failure line is fixed
+# text; its detail is in <eval>/trials/last-error.txt).
 relay_trials() {
   local m held=0
   for m in ${(f)"$(<$1)"}; do
-    if [[ $m == trials* ]]; then say "$m"; else held=$((held+1)); fi
+    if [[ $m =~ '^trials[ :]' ]]; then say "$m"; else held=$((held+1)); fi
   done
   (( held == 0 )) || say "trials: $held other message line(s) withheld (they may name cases)"
   return 0

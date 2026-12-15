@@ -336,6 +336,14 @@ check("record: recording the same night again adds no history line twice", fs.re
 	check("cli mode: needs no site environment and prints one word", mr.status === 0 && mr.stdout === "loo\n", `${mr.status} ${mr.stdout} ${mr.stderr}`);
 	const br = spawnSync(process.execPath, [prog, "queue", "--eval-dir", evalDir, "--night", "2026-12-16/../x"], { env, encoding: "utf8" });
 	check("cli: a malformed night is refused (exit 64)", br.status === 64);
+	// Fix round 1 (review item 2): a parser's message never reaches stderr (the job log); it goes to trials/last-error.txt.
+	const badDrafts = path.join(copies, "drafts-cli-bad.jsonl");
+	fs.writeFileSync(badDrafts, '{"id":"d1","kind":"entry","title":"guest-secret-77 text"}\n{torn');
+	const fr = spawnSync(process.execPath, [prog, "queue", "--eval-dir", evalDir, "--drafts", badDrafts, "--entries", path.join(copies, "entries.jsonl"),
+		"--night", NIGHT, "--model", "mod-a", "--pv", "pv0000000001", "--specs", path.join(copies, "trials-cli-bad"), "--now", String(NOW.getTime()), "--seed-dir", emptySeed], { env, encoding: "utf8" });
+	const errFile = path.join(evalDir, "trials", "last-error.txt");
+	check("cli: a failure prints only the fixed line 'trials-night.ts queue: failed' (exit 1)", fr.status === 1 && fr.stderr === "trials-night.ts queue: failed\n" && fr.stdout === "", JSON.stringify([fr.status, fr.stderr, fr.stdout]));
+	check("cli: the detail is in trials/last-error.txt, mode 600", fs.existsSync(errFile) && /queue: drafts copy unreadable/.test(fs.readFileSync(errFile, "utf8")) && mode(errFile) === "600", fs.existsSync(errFile) ? fs.readFileSync(errFile, "utf8") : "none");
 }
 
 // ---- end to end through nightly.zsh (a dry run): the REAL queue and record, only the runner faked -------------------------
@@ -366,9 +374,13 @@ const verdict = { verdict: "helps", open: { n: 2, mean: 0.5, lo: 0.2, hi: 0.8 },
 fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.json"), JSON.stringify({ version: 1, trial: spec.lesson.id, kind: spec.lesson.kind, lessonHash: spec.lesson.hash, night: spec.night, model,
   promptVersion: plan.combo.promptVersion, epoch: plan.combo.epoch, scorer: plan.combo.scorer, runs: 5, cases: spec.cases.length, sealedCases: 0, verdict }));
 `);
+	// Fail-if-called stubs first on PATH (as eval-nightly-test.zsh): a dry run never reaches the Keychain, docker, the network or launchd.
+	const bin = path.join(e2e, "bin"), forbidden = path.join(e2e, "forbidden-calls");
+	fs.mkdirSync(bin);
+	for (const name of ["security", "docker", "curl", "launchctl"]) { fs.writeFileSync(path.join(bin, name), `#!/bin/zsh\nprint -r -- ${name} >> ${forbidden}\nexit 1\n`); fs.chmodSync(path.join(bin, name), 0o755); }
 	const job = path.join(import.meta.dirname, "..", "eval", "nightly.zsh");
 	const nowS = Math.floor(new Date(2026, 11, 16, 2, 0, 0).getTime() / 1000);
-	const r = spawnSync("zsh", [job], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: e2e, ...SITE_ENV, EVAL_DRYRUN: "1", EVAL_DIR: ev, EVAL_LOG_FILE: log,
+	const r = spawnSync("zsh", [job], { encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`, HOME: home, TMPDIR: e2e, ...SITE_ENV, EVAL_DRYRUN: "1", EVAL_DIR: ev, EVAL_LOG_FILE: log,
 		EVAL_MODEL: "mod-a", EVAL_PV: "pv0000000001", EVAL_RUN_CMD: "/usr/bin/true", EVAL_TRIALS_CMD: `${process.execPath} ${fake}`, EVAL_NOW_S: String(nowS),
 		FAKE_TN: path.join(import.meta.dirname, "..", "eval", "trials-night.ts"), FAKE_LOG: flog } });
 	const out = r.stdout + r.stderr;
@@ -385,6 +397,7 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 	check("e2e: latest.json was written before the done marker", fs.existsSync(markerFile) && fs.statSync(path.join(ev, "trials", "latest.json")).mtimeMs <= fs.statSync(markerFile).mtimeMs);
 	check("e2e: the job's output names no case", !/\bc-[0-9a-z]\b|\bp-1\b/.test(out), out.split("\n").filter((l) => /\bc-[0-9a-z]\b|\bp-1\b/.test(l)).join(" | "));
 	check("e2e: the scratch copies are gone", fs.readdirSync(ev).every((f) => !f.startsWith(".nightly-")));
+	check("e2e: no Keychain, docker, curl or launchctl call", !fs.existsSync(forbidden), fs.existsSync(forbidden) ? fs.readFileSync(forbidden, "utf8") : "");
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

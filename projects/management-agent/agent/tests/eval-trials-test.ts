@@ -306,7 +306,7 @@ type Req = { body: any };
 /** A fake OpenAI-compatible chat server (stream:true SSE, as pi-ai's client asks for): it answers at once with a report that
  *  PASSES (verdict expected) when the user message contains `mode.good`, else one that FAILS (verdict fault). So a "with"
  *  variant that shows the lesson's title and a "without" that does not score differently, and swapped labels would show. */
-function fakeModel(mode: { good: string; refuse?: boolean }) {
+function fakeModel(mode: { good: string; refuse?: boolean; delayMs?: number }) {
 	const reqs: Req[] = [];
 	const srv = createServer((req, res) => {
 		let data = "";
@@ -316,6 +316,8 @@ function fakeModel(mode: { good: string; refuse?: boolean }) {
 			reqs.push({ body });
 			if (!req.url?.endsWith("/chat/completions")) { res.writeHead(404).end(); return; }
 			if (mode.refuse) { res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "bad token" } })); return; }
+			// Ruling T4d test: an answer held back delayMs, so a deadline can fall inside one variant's run.
+			setTimeout(() => {
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			const user = (body.messages ?? []).filter((m: any) => m.role === "user").map((m: any) => typeof m.content === "string" ? m.content : (m.content ?? []).map((p: any) => p.text).join("")).join("\n");
 			const text = user.includes(mode.good)
@@ -325,16 +327,20 @@ function fakeModel(mode: { good: string; refuse?: boolean }) {
 			res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
 			res.write("data: [DONE]\n\n");
 			res.end();
+			}, mode.delayMs ?? 0);
 		});
 	});
 	return { srv, reqs };
 }
+/** The fake agent's status: idle, unless `busyAfter` is set: then busy from that many status reads on (ruling T4d test). */
+const agentState = { reads: 0, busyAfter: Infinity };
 const agentSrv = createServer((req, res) => {
 	if (req.url !== "/api/status") { res.writeHead(404).end(); return; }
-	res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: "m", busy: false }));
+	agentState.reads++;
+	res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: "m", busy: agentState.reads > agentState.busyAfter }));
 });
 const listen = (s: Server) => new Promise<number>((ok) => s.listen(0, "127.0.0.1", () => ok((s.address() as any).port)));
-const mode: { good: string; refuse?: boolean } = { good: "Planned reboot lesson" };
+const mode: { good: string; refuse?: boolean; delayMs?: number } = { good: "Planned reboot lesson" };
 const model = fakeModel(mode);
 const mPort = await listen(model.srv), aPort = await listen(agentSrv);
 const MODEL = "fake/model:1b";
@@ -432,6 +438,31 @@ const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").s
 			w.code === 6 && /world snapshot of a sealed case does not load/.test(w.err) && !w.err.includes("s-zz2") && !w.err.includes("w-sealed-77"), w.err.slice(-600));
 		check("T4b: an open case's warning is world-replay.ts's own line", /world snapshot w-open-55\.json\.gz is unreadable/.test(w.err), w.err.slice(-600));
 		fs.rmSync(path.join(edir, "cases", "sealed", "s-zz2.json")); fs.rmSync(path.join(casesDir, "o-zz4.json"));
+	}
+	// Ruling T4d: the deadline is checked before EACH variant and bounds the wait for an idle agent.
+	{
+		mode.good = "Planned reboot lesson";
+		mode.delayMs = 6000;
+		const n1 = model.reqs.length;
+		// The deadline falls inside the "without" run of the first pair (its answer takes 6 s, the deadline is 4 s after the spawn): the "with" run never starts.
+		const mid = await runArgs([...base, "--until", "07:20", "--trial", spec(L(d2.id), ["o-1"])], { EVAL_UNTIL_AT: String(Date.now() + 4000), EVAL_CASE_LIMIT_MS: "20000" });
+		const ml = readLines(path.join(dir, `${d2.id}.jsonl`));
+		mode.delayMs = 0;
+		check("T4d: a deadline between the two variants of a pair cuts before the second (exit 6, one model run, no marker)",
+			mid.code === 6 && model.reqs.length - n1 === 1 && ml.length === 1 && ml[0].variant === "without" && !fs.existsSync(marker), JSON.stringify({ code: mid.code, runs: model.reqs.length - n1, lines: ml.length, err: mid.err.slice(-300) }));
+		// The agent turns busy after the runner's first status read; with a deadline 1.5 s away and the default 2 h busy limit, the
+		// trial must cut at the deadline instead of waiting.
+		agentState.reads = 0; agentState.busyAfter = 1;
+		const n2 = model.reqs.length, t0 = Date.now();
+		const busy = await runArgs([...base, "--until", "07:20", "--trial", spec(L(d2.id), ["o-1"])], { EVAL_UNTIL_AT: String(Date.now() + 1500), EVAL_BUSY_STEP_MS: "200", EVAL_BUSY_MAX_MS: "7200000" });
+		const took = Date.now() - t0;
+		agentState.busyAfter = Infinity;
+		check("T4d: a busy agent at the deadline cuts (exit 6) instead of waiting out the busy limit; no model run, no marker",
+			busy.code === 6 && model.reqs.length === n2 && took < 15_000 && !fs.existsSync(marker), JSON.stringify({ code: busy.code, took, err: busy.err.slice(-300) }));
+		agentState.reads = 0; agentState.busyAfter = 0;
+		const busy0 = await runArgs([...base, "--until", "07:20", "--trial", spec(L(d2.id), ["o-1"])], { EVAL_UNTIL_AT: String(Date.now() + 1000), EVAL_BUSY_STEP_MS: "200", EVAL_BUSY_MAX_MS: "7200000" });
+		agentState.busyAfter = Infinity;
+		check("T4d: busy from the first read: the runner's opening wait also ends at the deadline (exit 6)", busy0.code === 6, JSON.stringify({ code: busy0.code, err: busy0.err.slice(-300) }));
 	}
 	// A model run that fails (the proxy refuses the token): exit 2, the trial stops at once, no marker, no scored line.
 	mode.refuse = true;

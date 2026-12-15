@@ -21,6 +21,8 @@
 //                         gets them from model.conf through compose.yaml (run.sh maps them the same way); compaction is
 //                         resolved by src/compaction.ts exactly as main.ts does, and an invalid combination stops the run
 //        EVAL_UNTIL_NOW  tests only: the instant (epoch ms) --until HH:MM counts from, so a test can have a deadline already past
+//        EVAL_UNTIL_AT   tests only, --trial only (RSI R1 ruling T4d): the deadline itself (epoch ms), so a test can place it
+//                        between the two variants of a pair; ignored without --until or without --trial
 //        EVAL_BUSY_STEP_MS (default 30000), EVAL_BUSY_MAX_MS (default 2 h; then exit 5), EVAL_BUSY_POLL_MS (default
 //        5000: how often a running case asks whether the agent became busy) and EVAL_CASE_LIMIT_MS (default 480000):
 //        the defaults are the live values, the overrides are for the tests
@@ -237,6 +239,8 @@ const envInt = (name: string, dflt: number, min: number) => { const n = Number(p
 /** The busy wait gave up: the agent stayed busy longer than the limit (a submission stuck in `placed` would otherwise
  *  hold the runner for ever). */
 class BusyTooLong extends Error {}
+/** RSI R1 ruling T4d: the trial's --until deadline was reached while waiting for an idle agent (a cut, exit 6). */
+class DeadlineReached extends Error {}
 
 /** One status read: the boolean `busy`, or a plain Error when the answer is not HTTP 200 with a boolean `busy`. */
 async function readBusy(agentUrl: string, token: string): Promise<boolean> {
@@ -254,14 +258,17 @@ async function readBusy(agentUrl: string, token: string): Promise<boolean> {
 
 /** Ask the agent whether a submission is queued or placed anywhere; wait in steps while it is, at most `maxMs`.
  *  Throws BusyTooLong past the limit, and a plain Error when the status cannot be read (readBusy). */
-async function waitIdle(agentUrl: string, token: string, stepMs: number, maxMs: number): Promise<void> {
+async function waitIdle(agentUrl: string, token: string, stepMs: number, maxMs: number, deadlineMs?: number): Promise<void> {
 	let said = false;
 	const t0 = Date.now();
 	for (;;) {
 		if (!(await readBusy(agentUrl, token))) return;
+		// RSI R1 ruling T4d (only the trial path passes its --until deadline): never wait past it; reaching it while busy is a cut.
+		if (deadlineMs !== undefined && Date.now() >= deadlineMs) throw new DeadlineReached("the --until deadline came while the agent was busy");
 		if (Date.now() - t0 >= maxMs) throw new BusyTooLong(`the agent stayed busy for ${Math.round(maxMs / 60_000)} min; giving up`);
 		if (!said) { say(`eval: the agent is busy; waiting in ${Math.round(stepMs / 1000)} s steps`); said = true; }
-		await new Promise((r) => setTimeout(r, stepMs));
+		const step = deadlineMs === undefined ? stepMs : Math.max(1, Math.min(stepMs, deadlineMs - Date.now()));
+		await new Promise((r) => setTimeout(r, step));
 	}
 }
 
@@ -428,7 +435,7 @@ async function main(): Promise<number> {
 	}
 	const spot = readSpotChecks(a.spotChecks ?? path.join(a.evalDir, "spot-checks.jsonl"));
 	// EVAL_UNTIL_NOW (epoch ms) moves the instant --until counts from: for the tests only (a deadline already in the past).
-	const deadline = a.until ? untilDeadline(new Date(Number(process.env.EVAL_UNTIL_NOW) || Date.now()), a.until) : null;
+	const deadline = a.until ? (a.trial !== undefined && Number(process.env.EVAL_UNTIL_AT) > 0 ? new Date(Number(process.env.EVAL_UNTIL_AT)) : untilDeadline(new Date(Number(process.env.EVAL_UNTIL_NOW) || Date.now()), a.until)) : null;
 	// --memory: the entries copy, verified (a torn, edited or missing file stops the run before anything is touched).
 	let memEntries: ReturnType<typeof loadMemoryCopy> = [];
 	let memoryHash: string | undefined;
@@ -461,8 +468,12 @@ async function main(): Promise<number> {
 		const orig = trial.spec.cases.find((id) => isOriginCase(trial!.spec.lesson, byIdT.get(id)!, caseWorldFor(byIdT.get(id)!, a.world, sealedIds.has(id)).world));
 		if (orig !== undefined) { say(`eval: trial: ${nameOf(orig)} is one the lesson came from (origin); it can never be a trial case`); return 65; }
 	}
-	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
-	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3; }
+	// RSI R1 ruling T4d: a trial never waits for the agent past its deadline (cut: exit 6); the baseline's wait is unchanged.
+	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs, trial && deadline ? deadline.getTime() : undefined); }
+	catch (e: any) {
+		if (e instanceof DeadlineReached) { say(`eval: trial: ${e.message}; nothing run, no verdict tonight`); return 6; }
+		say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3;
+	}
 
 	const pv = promptVersion();
 	const labelOf = (c: Case): Label => labels.get(c.id) ?? defaultLabel(c);
@@ -748,15 +759,21 @@ async function runTrial(x: TrialCtx): Promise<number> {
 	let infra = 0, aborted = 0, cut = false;
 	outer: for (let r = 1; r <= a.runs; r++) {
 		for (const c of run) {
-			// --until: checked before each (case, run) pair, so a pair is never half run by the deadline.
+			// --until: checked before each (case, run) pair, and again before each variant below (ruling T4d: two runs of up to the
+			// case limit each could otherwise carry a pair past 07:30). A pair cut in its middle is simply a cut: no marker.
 			if (x.deadline && Date.now() >= x.deadline.getTime()) { cut = true; break outer; }
 			const v = variants.get(c.id)!;
 			const isSealed = x.sealedIds.has(c.id);
 			// Sealed cases are named in the log as "a sealed case" only: the nightly's log is read outside the eval folder.
 			const name = isSealed ? "a sealed case" : c.id;
 			for (const variant of ["without", "with"] as const) {
-				try { await waitIdle(x.agentUrl, x.apiToken, x.stepMs, x.busyMaxMs); }
-				catch (e: any) { say(`eval: ${e.message}; trial not complete`); return e instanceof BusyTooLong ? 5 : 3; }
+				if (x.deadline && Date.now() >= x.deadline.getTime()) { cut = true; break outer; }
+				// Ruling T4d: the wait for an idle agent ends at the deadline (a cut), never up to busyMaxMs past it.
+				try { await waitIdle(x.agentUrl, x.apiToken, x.stepMs, x.busyMaxMs, x.deadline ? x.deadline.getTime() : undefined); }
+				catch (e: any) {
+					if (e instanceof DeadlineReached) { cut = true; break outer; }
+					say(`eval: ${e.message}; trial not complete`); return e instanceof BusyTooLong ? 5 : 3;
+				}
 				const t0 = Date.now();
 				const { world, cls } = caseWorldFor(c, a.world, isSealed);
 				const at = caseAt(c, world);

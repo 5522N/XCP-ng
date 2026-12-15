@@ -81,6 +81,8 @@ export const planFile = (evalDir: string, night: string) => path.join(trialsDir(
 export const LATEST_FILE = "latest.json";
 export const HISTORY_FILE = "history.jsonl";
 export const QUEUE_STATE_FILE = "queue-state.json";
+/** The detail of the last failed command (the job log only says "<cmd>: failed"). */
+export const LAST_ERROR_FILE = "last-error.txt";
 
 /** A real calendar date in YYYY-MM-DD (it becomes a folder name). */
 export function isNight(s: unknown): s is string {
@@ -390,5 +392,14 @@ if (import.meta.main) {
 			say("usage: node agent/eval/trials-night.ts mode|queue|record ... (see the header)");
 			process.exit(64);
 		}
-	} catch (e: any) { say(`trials-night.ts ${cmd}: failed: ${String(e?.message ?? e).slice(0, 200)}`); process.exit(1); }
+	} catch (e: any) {
+		// Fix round 1 (review item 2): stderr reaches the job log (outside the eval folder) and a module's message could quote a
+		// case or a draft, so stderr gets a FIXED line; the detail goes to <eval>/trials/last-error.txt (mode 600, folder 700).
+		try {
+			dir700(trialsDir(evalDir));
+			writeAtomic600(path.join(trialsDir(evalDir), LAST_ERROR_FILE), `${new Date().toISOString()} ${cmd}: ${oneLineText(e?.message ?? e).slice(0, 2000)}\n`);
+		} catch { /* the fixed line still goes out */ }
+		say(`trials-night.ts ${cmd}: failed`);
+		process.exit(1);
+	}
 }
