@@ -160,6 +160,27 @@ const near = (a, b, tol) => Math.abs(a - b) <= tol;
 	const c = coverage(sr, from, to);
 	check("coverage: a window reaching past now counts its future half as empty", near(c.present / c.expected, 0.5, 0.01), `${c.present} of ${c.expected}`);
 }
+// Fix round 2 (re-review I1): a clock OFF the sample grid, with no sample at NOW. The window's last bucket is then only part of a
+// bucket (a few seconds) and no reading can be in it: it must not count as missing. A complete store reads N of N in every tier.
+{
+	const OFF = NOW + 17_431; // 18:00:17.431, the re-review's probe
+	const full = (name, from, to, now = OFF) => { const sr = brokerSeries(name, samplesOf(name, [[from - 3 * D, now]]), from, to, 300, now); return { sr, c: coverage(sr, from, to) }; };
+	const r30 = full("hw.inlet", OFF - H, OFF);
+	check("coverage (off grid): a complete raw hour at 30 s reads all of it", r30.sr.step === "raw" && r30.sr.points.at(-1)[0] < OFF && r30.c.present === r30.c.expected && r30.c.expected === 120, `${r30.c.present} of ${r30.c.expected}`);
+	const r60 = full(VM, OFF - H, OFF);
+	check("coverage (off grid): a complete raw hour at 60 s reads all of it", r60.sr.step === "raw" && r60.c.present === r60.c.expected && r60.c.expected === 60, `${r60.c.present} of ${r60.c.expected}`);
+	const r6 = full("hw.inlet", OFF - 6 * H, OFF);
+	check("coverage (off grid): a complete capped raw window (6 h) reads all of it", r6.c.present === r6.c.expected && r6.c.expected >= 299, `${r6.c.present} of ${r6.c.expected}`);
+	const to5 = OFF - 3 * D, r5 = full("hw.ctrl", to5 - 12 * H, to5);
+	check("coverage (off grid): a complete 5-minute window reads all of it", r5.sr.step === "5m" && r5.c.present === r5.c.expected && r5.c.expected === 144, `${r5.c.present} of ${r5.c.expected}`);
+	const toH = OFF - 120 * D, rH = full(VM, toH - 10 * D, toH);
+	check("coverage (off grid): a complete uncapped hourly window (an old VM series) reads all of it", rH.sr.step === "1h" && rH.sr.points.length <= 300 && rH.c.present === rH.c.expected && rH.c.expected === 240, `${rH.c.present} of ${rH.c.expected}`);
+	const rC = full(VM, OFF - 30 * D, OFF);
+	check("coverage (off grid): a complete capped hourly window (30 d) reads all of it", rC.sr.step === "1h" && rC.c.present === rC.c.expected && rC.c.expected >= 299, `${rC.c.present} of ${rC.c.expected}`);
+	// The rule does not hide real emptiness: the same raw hour with its last 10 minutes missing still says so.
+	const gap = brokerSeries("hw.inlet", samplesOf("hw.inlet", [[OFF - 2 * H, OFF - 10 * 60e3]]), OFF - H, OFF, 300, OFF), cg = coverage(gap, OFF - H, OFF);
+	check("coverage (off grid): a trailing 10-minute hole is still counted (100 of 120)", cg.expected === 120 && cg.present === 100, `${cg.present} of ${cg.expected}`);
+}
 check("coverage: series that differ are named each", /^readings: a 2 of 4 .* · b 4 of 4 /.test(coverageText([{ c: { present: 2, expected: 4, width: 30e3 }, label: "a" }, { c: { present: 4, expected: 4, width: 30e3 }, label: "b" }])), coverageText([{ c: { present: 2, expected: 4, width: 30e3 }, label: "a" }, { c: { present: 4, expected: 4, width: 30e3 }, label: "b" }]));
 
 console.log(`${failures ? "FAIL" : "PASS"} chartblock units: ${failures} failure(s)`);

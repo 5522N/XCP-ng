@@ -167,7 +167,8 @@ export async function loadChart(spec, scope, now) {
  * count says nothing about coverage. Instead the window [from, to] is cut into buckets as the broker cuts a capped answer:
  * width = max(the series' step, ceil((to - from + 1) / points)), where the step is 300 s for "5m", 3600 s for "1h", and for "raw"
  * the median spacing of consecutive readings (or the collector's cadence when there are fewer than two: 60 s for vm.*, 30 s for
- * the hardware series). expected = the window's bucket count; present = buckets holding at least one non-null reading.
+ * the hardware series). expected = the window's whole buckets (a partial last bucket shorter than one step only when it holds a
+ * reading: fix round 2); present = expected buckets holding at least one non-null reading.
  * A window reaching past now or before the store's retention counts those stretches as empty, which is what the plot shows.
  * Returns { present, expected, width } (width in ms).
  */
@@ -181,8 +182,13 @@ export function coverage(sr, from, to, points = POINTS) {
 		step = gaps.length && gaps[Math.floor(gaps.length / 2)] > 0 ? gaps[Math.floor(gaps.length / 2)] : String(sr?.name).startsWith("vm.") ? 60_000 : 30_000;
 	}
 	const width = Math.max(step, Math.ceil((to - from + 1) / points));
-	const expected = Math.max(1, Math.ceil((to - from + 1) / width));
-	const present = new Set(pts.map((p) => Math.min(expected - 1, Math.floor((p[0] - from) / width)))).size;
+	// Fix round 2 (re-review I1): only buckets whose whole span lies inside the window are expected. The window's last bucket is
+	// usually PARTIAL (a clock off the sample grid leaves a few seconds after the last full bucket, where no reading can be yet):
+	// it counts only when it is at least one step long (a reading was due in it) or actually holds a reading.
+	const span = to - from + 1, whole = Math.floor(span / width), partial = span - whole * width;
+	const filled = new Set(pts.map((p) => Math.floor((p[0] - from) / width)));
+	const expected = Math.max(1, whole + (partial > 0 && (partial >= step || filled.has(whole)) ? 1 : 0));
+	const present = [...filled].filter((b) => b < expected).length;
 	return { present, expected, width };
 }
 /** A bucket width in words: "30-second", "5-minute", "2.4-hour". */
