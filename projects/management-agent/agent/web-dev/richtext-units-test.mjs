@@ -11,7 +11,7 @@
 
 import { parseRich, linkTarget, blockedV4, MAX_DEPTH } from "../web/richtext.js";
 import { langOf, tokenise } from "../web/highlight.js";
-import { RICH_EVERY, RICH_HOSTILE, LINK_ACCEPT, LINK_REFUSE } from "./richtext-fixtures.js";
+import { RICH_EVERY, RICH_HOSTILE, LINK_ACCEPT, LINK_REFUSE, RLO } from "./richtext-fixtures.js";
 
 let pass = 0, fail = 0;
 const ok = (name, cond, extra = "") => { if (cond) { pass++; console.log(`ok   ${name}`); } else { fail++; console.log(`FAIL ${name}${extra ? ` (${String(extra).replace(/[\u0000-\u001f]/g, " ").slice(0, 300)})` : ""}`); } };
@@ -94,6 +94,22 @@ const plain = (inl) => inl.map((n) => (n.t === "text" || n.t === "code" ? n.v : 
 	ok("parse: _em_ and __strong__ still work", inl.some((n) => n.t === "em" && plain(n.c) === "em") && inl.some((n) => n.t === "strong" && plain(n.c) === "strong"), JSON.stringify(inl));
 }
 
+// ---- review C1: bidi controls -------------------------------------------------------------------------------------------
+{
+	const links = (src) => { const out = []; const w = (inl) => { for (const n of inl) { if (n.t === "link") out.push(n.href); if (n.c) w(n.c); } };
+		const wb = (bs) => { for (const x of bs) { if (x.inl) w(x.inl); if (x.head) { x.head.forEach(w); x.rows.forEach((r) => r.forEach(w)); } if (x.items) x.items.forEach((i) => wb(i.blocks)); if (x.blocks) wb(x.blocks); } };
+		wb(parseRich(src)); return out; };
+	const R = RLO, LRI = String.fromCharCode(0x2066), ALM = String.fromCharCode(0x061c), RLM = String.fromCharCode(0x200f);
+	ok("bidi: the reviewer's example (RLO before a URL) makes no link", links(`${R}https://evil.example/moc.elgoog//:sptth`).length === 0, links(`${R}https://evil.example/moc.elgoog//:sptth`).join());
+	ok("bidi: an RLO in a [label] makes no link", links(`[${R}Approve here](https://evil.example/moc.elgoog//:sptth)`).length === 0, "");
+	ok("bidi: an RLO earlier on the line makes no link", links(`see ${R} then https://example.org/a and [x](https://example.org/b)`).length === 0, "");
+	ok("bidi: an RLO before the link inside strong makes no link", links(`${R} **see https://example.org/a**`).length === 0, "");
+	ok("bidi: every control kind refuses (LRI, ALM, RLM)", [LRI, ALM, RLM].every((c) => links(`${c} https://example.org/a`).length === 0), "");
+	ok("bidi: a heading or table row with a control makes no link", links(`# ${R} https://example.org/h`).length === 0 && links(`| a | b |\n|---|---|\n| ${R} | https://example.org/t |`).length === 0, "");
+	ok("bidi: a link on another line of the same paragraph is still made", links(`${R} first line\nhttps://example.org/ok`).join() === "https://example.org/ok", links(`${R} first line\nhttps://example.org/ok`).join());
+	ok("bidi: a line without any control still links", links("https://example.org/plain").join() === "https://example.org/plain", "");
+}
+
 // ---- parseRich: depth, size and hostile input ---------------------------------------------------------------------
 {
 	const deep = Array.from({ length: 100 }, (_, i) => `${"  ".repeat(i)}- level ${i + 1}`).join("\n");
@@ -139,7 +155,8 @@ for (const [name, src] of [
 	const walk = (bs) => { for (const x of bs) { if (x.inl) walkInl(x.inl); if (x.head) { x.head.forEach(walkInl); x.rows.forEach((r) => r.forEach(walkInl)); } if (x.items) for (const i of x.items) walk(i.blocks); if (x.blocks) walk(x.blocks); } };
 	walk(b);
 	ok("parse: every link in the hostile entry passes linkTarget again and is https on a public name", hrefs.every((h) => linkTarget(h) === h && /^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\//.test(h)), hrefs.join(" "));
-	ok("parse: the hostile entry's look-alike host shows as punycode, never as Unicode", hrefs.every((h) => /^[\x21-\x7e]+$/.test(h)), hrefs.join(" "));
+	ok("parse: the hostile entry links no internationalised or punycode host (ruling T12-a)", hrefs.every((h) => !/xn--/i.test(h) && /^[\x21-\x7e]+$/.test(h)), hrefs.join(" "));
+	ok("parse: the hostile entry links nothing on a line with a bidi control", !hrefs.some((h) => h.startsWith("https://evil.example/")), hrefs.join(" "));
 	ok("parse: the hostile entry's unterminated fence is the last block, unclosed", b[b.length - 1].type === "code" && !b[b.length - 1].closed, JSON.stringify(b[b.length - 1]));
 }
 
@@ -187,6 +204,24 @@ for (const lang of Object.keys(SAMPLES)) {
 		const [toks, ms] = time(() => tokenise(lang, src));
 		ok(`tokenise ${lang}: ${name} round-trips in under 100 ms`, ms < 100 && toks.map((x) => x.t).join("") === src, `${ms.toFixed(1)} ms`);
 	}
+}
+
+// ---- review I1 and I2: 64 KB adversarial blocks, every language, under 20 ms each --------------------------------------
+{
+	const K64 = 64 * 1024;
+	const fill = (unit) => unit.repeat(Math.floor(K64 / unit.length));
+	const BS = String.fromCharCode(92), BT = String.fromCharCode(96);
+	const cases = { "'\"\\'": fill('"' + BS), "\"'\\\"": fill("'" + BS), "backtick-backslash": fill(BT + BS), "lone backslashes": fill(BS), "quotes": fill('"'),
+		"a.": fill("a."), "a-": fill("a-"), "a.a=": fill("a.a") + "=", "\"\\ lines": fill('"' + BS + "\n"), "key=\"\\": fill("k=\"" + BS) };
+	tokenise("log", "warm-up a.a"); // first call compiles
+	for (const lang of ["sh", "json", "yaml", "ini", "ts", "python", "diff", "log"]) {
+		for (const [name, src] of Object.entries(cases)) {
+			const [toks, ms] = time(() => tokenise(lang, src));
+			ok(`tokenise ${lang}: 64 KB of ${name} in under 20 ms, round-trips`, ms < 20 && toks.map((x) => x.t).join("") === src, `${ms.toFixed(1)} ms`);
+		}
+	}
+	ok("tokenise: a string that ends on a lone backslash is still one string", JSON.stringify(tokenise("json", '"a' + BS)) === JSON.stringify([{ c: "str", t: '"a' + BS }]), JSON.stringify(tokenise("json", '"a' + BS)));
+	ok("tokenise log: key= still marked after the I2 anchor; a dotted run is not a key", tokenise("log", "x a.b=1").some((x) => x.c === "key" && x.t === "a.b") && !tokenise("log", "x.a.b=1").some((x) => x.c === "key" && x.t !== "x.a.b"), JSON.stringify(tokenise("log", "x.a.b=1")));
 }
 
 console.log(`richtext units: ${pass} passed, ${fail} failed`);

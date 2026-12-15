@@ -2,8 +2,8 @@
 // web/richtext.js under the console's Content-Security-Policy and hands the test a few helpers on window.__rt; the test
 // drives them over the DevTools protocol. Nothing here is served by the agent.
 
-import { renderRich, linkTarget, parseRich } from "../web/richtext.js";
-import { RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE } from "./richtext-fixtures.js";
+import { renderRich, linkTarget, parseRich, INERT_CTX } from "../web/richtext.js";
+import { RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE, RLO } from "./richtext-fixtures.js";
 
 /** The fixed element set richtext.js may make, and the attributes each may carry (anything else fails the test). */
 const TAGS = new Set(["P", "H3", "H4", "UL", "OL", "LI", "INPUT", "TABLE", "THEAD", "TBODY", "TR", "TH", "TD", "BLOCKQUOTE", "PRE", "CODE", "SPAN", "DEL", "STRONG", "EM", "HR", "A", "BUTTON", "DIV"]);
@@ -40,5 +40,5 @@ function timeRender(src, n = 5) {
 	return ts.sort((a, b) => a - b)[Math.floor(n / 2)];
 }
 
-window.__rt = { renderRich, parseRich, linkTarget, show, stray, timeRender, RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE };
+window.__rt = { renderRich, parseRich, linkTarget, show, stray, timeRender, INERT_CTX, RLO, RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE };
 document.documentElement.dataset.ready = "1";

@@ -51,6 +51,12 @@ const BROKER_ORIGIN = new URL(BROKER_APPROVE).origin;
 // hyphen, the byte-order mark), every kind of space, and the backslash (which the URL parser reads as "/" for http, so the
 // host a reader sees could differ from the one opened).
 const BAD_URL_CHARS = /[\p{Cc}\p{Cf}\p{Z}\\]/u;
+// The bidirectional controls (embeddings, overrides, isolates, marks, the Arabic letter mark). Review C1: one placed BEFORE
+// a link (outside the URL) reversed how the link's text reads ("https://evil.example/moc.elgoog//:sptth" shown as a
+// google.com address). So (a) the renderer never puts one on screen raw: each is shown as a visible "<U+202E>"-style
+// escape in a span.rt-bidi; and (b) no URL is linked when its line, its [label] or the URL itself holds one.
+const BIDI = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
+const BIDI_ALL = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/g;
 // Host names that only ever mean something on a local network.
 const LOCAL_NAME = /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa)$/;
 
@@ -100,14 +106,16 @@ function blockedV6(s) {
  *  - it parses as a URL; then every decision uses the PARSED host, so the numeric, octal, hex, full-width and
  *    percent-encoded spellings of a refused address are refused too;
  *  - the host is not the broker's origin, not a single label, not localhost or *.localhost, *.local, *.internal, *.lan,
- *    *.home.arpa (one trailing dot ignored; any other empty label refused), not a refused IPv4 or IPv6 literal.
+ *    *.home.arpa (one trailing dot ignored; any other empty label refused), not a refused IPv4 or IPv6 literal;
+ *  - lead's ruling T12-a: no non-ASCII character in the raw host and no label of the parsed host starting "xn--" (an
+ *    internationalised or look-alike name stays text, never a link).
  * The result is the canonical href (look-alike Unicode hosts as xn--, scheme and host lower-case); the renderer shows
  * exactly that string as the link's text, so what a reader sees is what opens.
  */
 export function linkTarget(url) {
 	if (typeof url !== "string" || url.length > MAX_URL || BAD_URL_CHARS.test(url)) return null;
 	const m = /^https?:\/\/([^/?#]*)/i.exec(url);
-	if (!m || !m[1] || m[1].includes("@")) return null;
+	if (!m || !m[1] || m[1].includes("@") || /[^\x21-\x7e]/.test(m[1])) return null;
 	let u;
 	try { u = new URL(url); } catch { return null; }
 	if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || u.origin === BROKER_ORIGIN) return null;
@@ -118,7 +126,7 @@ export function linkTarget(url) {
 	const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
 	if (v4) return blockedV4(+v4[1], +v4[2], +v4[3], +v4[4]) ? null : u.href;
 	// An empty label ("intranet..", ".intranet", "a..b") would slip past the single-label and local-name tests: refuse it.
-	if (!host.includes(".") || host.split(".").some((x) => !x) || LOCAL_NAME.test(host)) return null;
+	if (!host.includes(".") || host.split(".").some((x) => !x || x.startsWith("xn--")) || LOCAL_NAME.test(host)) return null;
 	// The last label of a name is never all digits (the parser would have read the host as IPv4): refuse anything odd.
 	if (/^\d+$/.test(host.slice(host.lastIndexOf(".") + 1))) return null;
 	return u.href;
@@ -238,7 +246,7 @@ function parseBlocks(lines, depth) {
 		}
 		if (HR.test(l)) { out.push({ type: "hr" }); i++; continue; }
 		const hm = HEADING.exec(l);
-		if (hm) { out.push({ type: "h", level: hm[1].length <= 2 ? 3 : 4, inl: parseInline(headingText(l.slice(l.indexOf("#") + hm[1].length)), 0) }); i++; continue; }
+		if (hm) { out.push({ type: "h", level: hm[1].length <= 2 ? 3 : 4, inl: parseInline(headingText(l.slice(l.indexOf("#") + hm[1].length)), 0, BIDI.test(l) ? NO_LINKS : null) }); i++; continue; }
 		if (containers && QUOTE.test(l)) {
 			const inner = [];
 			while (i < n && QUOTE.test(lines[i])) { const q = lines[i]; const at = q.indexOf(">") + 1; inner.push(q[at] === " " ? q.slice(at + 1) : q.slice(at)); i++; }
@@ -251,18 +259,22 @@ function parseBlocks(lines, depth) {
 			i += 2;
 			const rows = [];
 			while (i < n && !isBlank(lines[i]) && lines[i].includes("|") && !startsBlock(lines, i, containers)) {
-				const cells = splitRow(lines[i++]).slice(0, t.head.length);
+				const row = lines[i++];
+				const cells = splitRow(row).slice(0, t.head.length);
 				while (cells.length < t.head.length) cells.push("");
-				rows.push(cells.map((c) => parseInline(c, 0)));
+				const gate = BIDI.test(row) ? NO_LINKS : null; // a bidi control anywhere in the row's line: no link in it
+				rows.push(cells.map((c) => parseInline(c, 0, gate)));
 			}
-			out.push({ type: "table", align: t.align, head: t.head.map((c) => parseInline(c, 0)), rows });
+			const headGate = BIDI.test(lines[i - rows.length - 2]) ? NO_LINKS : null;
+			out.push({ type: "table", align: t.align, head: t.head.map((c) => parseInline(c, 0, headGate)), rows });
 			continue;
 		}
 		// A paragraph: this line and every following non-blank line that does not start another block.
 		const para = [l.trim()];
 		i++;
 		while (i < n && !isBlank(lines[i]) && !startsBlock(lines, i, containers)) para.push(lines[i++].trim());
-		out.push({ type: "p", inl: parseInline(para.join("\n"), 0) });
+		const ptext = para.join("\n");
+		out.push({ type: "p", inl: parseInline(ptext, 0, lineGate(ptext)) });
 	}
 	return out;
 }
@@ -377,8 +389,23 @@ function firstFrom(arr, min) {
 	return lo < arr.length ? arr[lo] : -1;
 }
 
-/** Inline nodes of one text (a paragraph, a heading, a cell). `depth` counts emphasis nesting. */
-function parseInline(s, depth) {
+/** A link gate that refuses every position (a heading or table row whose line holds a bidi control). */
+const NO_LINKS = () => false;
+/**
+ * The link gate of a multi-line text: (position) → may a link start there? False on every line that holds a bidi
+ * control; null (no gate) when the text holds none. Line starts are found once; each look-up is a binary search.
+ */
+function lineGate(s) {
+	if (!BIDI.test(s)) return null;
+	const starts = [0], bad = [];
+	for (let k = s.indexOf("\n"); k !== -1; k = s.indexOf("\n", k + 1)) starts.push(k + 1);
+	for (let j = 0; j < starts.length; j++) bad.push(BIDI.test(s.slice(starts[j], j + 1 < starts.length ? starts[j + 1] : s.length)));
+	return (pos) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= pos) lo = mid; else hi = mid - 1; } return !bad[lo]; };
+}
+
+/** Inline nodes of one text (a paragraph, a heading, a cell). `depth` counts emphasis nesting. `gate` (or null = always)
+ *  says whether a link may start at a position of `s` (bidi rule, review C1). */
+function parseInline(s, depth, gate = null) {
 	const out = [];
 	let buf = "";
 	const text = (v) => { buf += v; };
@@ -425,8 +452,9 @@ function parseInline(s, depth) {
 			if (pc !== -1) {
 				const raw = s.slice(i, pc + 1);
 				const url = s.slice(b + 2, pc).trim();
-				const href = /\s/.test(url) ? null : linkTarget(url);
-				if (href) { flush(); out.push({ t: "link", href, label: s.slice(i + 1, b) }); } else text(raw);
+				const label = s.slice(i + 1, b);
+				const href = /\s/.test(url) || BIDI.test(label) || (gate && !gate(i)) ? null : linkTarget(url);
+				if (href) { flush(); out.push({ t: "link", href, label }); } else text(raw);
 				i = pc + 1; continue;
 			}
 			text(c); i++; continue;
@@ -444,7 +472,7 @@ function parseInline(s, depth) {
 				break;
 			}
 			const raw = s.slice(i, j);
-			const href = linkTarget(raw);
+			const href = gate && !gate(i) ? null : linkTarget(raw);
 			if (href) { flush(); out.push({ t: "link", href, label: null }); } else text(raw);
 			i = j; continue;
 		}
@@ -459,7 +487,8 @@ function parseInline(s, depth) {
 				const p = firstFrom(cl.get(d), i + d.length + 1);
 				if (p !== -1) {
 					flush();
-					out.push({ t: c === "~" ? "del" : two ? "strong" : "em", c: parseInline(s.slice(i + d.length, p), depth + 1) });
+					const off = i + d.length;
+					out.push({ t: c === "~" ? "del" : two ? "strong" : "em", c: parseInline(s.slice(off, p), depth + 1, gate && ((q) => gate(off + q))) });
 					i = p + d.length; continue;
 				}
 			}
@@ -480,8 +509,12 @@ function parseInline(s, depth) {
  *   { vmNames: Set<string>, onFind(name), onPlan(id), onMemory(id), chart(spec, raw): HTMLElement }
  * Only `chart` is used here: a ```chart fence whose text is JSON is handed to it (parsed spec and the raw text), and the
  * element it returns is shown; no hook, a throw, a non-element or text that is not JSON shows the fence as code.
- * Returns a DocumentFragment of the fixed element set (see the header).
+ * `streaming: true` marks a partial still being written (the activity strip, lead's ruling T12-b): an open fence is
+ * normal there, so the "not closed" note is left out. Returns a DocumentFragment of the fixed element set (see the header).
  */
+/** The context for streamed partials (activity.js): no hooks (charts stay code, no chips) and no "not closed" note. */
+export const INERT_CTX = Object.freeze({ streaming: true });
+
 export function renderRich(src, ctx = {}) {
 	const frag = document.createDocumentFragment();
 	const st = { spans: 0 }; // highlight spans made so far in this message (SPAN_BUDGET)
@@ -490,7 +523,22 @@ export function renderRich(src, ctx = {}) {
 }
 
 function el(tag, cls) { const e = document.createElement(tag); if (cls) e.className = cls; return e; }
-const txt = (v) => document.createTextNode(v);
+/** Text for the page: a plain text node, or (when it holds a bidi control) text nodes with every control replaced by a
+ *  visible escape in a span.rt-bidi ("\u27e8U+202E\u27e9"), so no raw control ever reaches the screen (review C1). */
+function txt(v) {
+	if (!BIDI.test(v)) return document.createTextNode(v);
+	const frag = document.createDocumentFragment();
+	let at = 0;
+	for (const m of v.matchAll(BIDI_ALL)) {
+		if (m.index > at) frag.append(document.createTextNode(v.slice(at, m.index)));
+		const esc = el("span", "rt-bidi");
+		esc.append(document.createTextNode(`\u27e8U+${m[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}\u27e9`));
+		frag.append(esc);
+		at = m.index + 1;
+	}
+	if (at < v.length) frag.append(document.createTextNode(v.slice(at)));
+	return frag;
+}
 
 function renderBlock(b, ctx, st) {
 	switch (b.type) {
@@ -538,7 +586,7 @@ function renderBlock(b, ctx, st) {
 					if (drawn && drawn.nodeType === 1) return drawn;
 				} catch { /* not JSON, or the hook failed: show the fence as code */ }
 			}
-			return renderCode(b, st);
+			return renderCode(b, st, ctx);
 		}
 		default: return txt("");
 	}
@@ -565,7 +613,7 @@ function inlineInto(parent, inl) {
 }
 
 /** A code block: head (language label, copy, wrap), a line-number gutter past GUTTER_LINES lines, highlighted text. */
-function renderCode(b, st) {
+function renderCode(b, st, ctx) {
 	const box = el("div", "rt-code");
 	const head = el("div", "rt-code-head");
 	const label = el("span", "rt-code-lang");
@@ -617,6 +665,6 @@ function renderCode(b, st) {
 	});
 	box.append(head, body);
 	if (plainWhy) { const note = el("div", "rt-note"); note.append(txt(plainWhy)); box.append(note); }
-	if (!b.closed) { const note = el("div", "rt-note"); note.append(txt("the code block was not closed")); box.append(note); }
+	if (!b.closed && !ctx.streaming) { const note = el("div", "rt-note"); note.append(txt("the code block was not closed")); box.append(note); }
 	return box;
 }

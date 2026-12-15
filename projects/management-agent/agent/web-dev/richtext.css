@@ -17,7 +17,10 @@
 .rich blockquote { margin: 8px 0; padding: 0 0 0 12px; border-left: 2px solid var(--hairline); color: var(--ink-2); }
 .rich del { color: var(--muted); }
 .rich hr { border: 0; border-top: 1px solid var(--hairline); margin: 12px 0; }
-.rich a { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; word-break: break-all; }
+.rich a { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; word-break: break-all; unicode-bidi: isolate; direction: ltr; }
+/* Review C1: a link is its own left-to-right island, so no bidi control in the text around it can reorder the URL a reader
+   sees. (richtext.js also shows every bidi control as a visible escape and links nothing on a line holding one.) */
+.rt-bidi { font-family: var(--font-mono); font-size: 0.85em; color: var(--warning, var(--muted)); unicode-bidi: isolate; }
 .rich :not(pre) > code { font-family: var(--font-mono); font-size: 0.9em; padding: 0 3px; border-radius: 2px; background: var(--chip, var(--inset)); }
 
 /* Tables: alignment by class (no align attribute, no inline style). */

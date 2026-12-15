@@ -40,8 +40,11 @@ const CLASS_OF = { kw: "kw", str: "str", num: "num", com: "com", key: "key", op:
 
 // Shared pieces. Strings: double or single quoted, backslash escapes, ending at the closing quote OR the end of the line
 // (an unterminated string is coloured to the line's end instead of being re-scanned from every later quote).
-const DQ = String.raw`"(?:\\.|[^"\\\n])*(?:"|$)`;
-const SQ = String.raw`'(?:\\.|[^'\\\n])*(?:'|$)`;
+// A backslash escapes the next character on the same line; a lone backslash at a line's end ends the string there too
+// ("\\?$"), so no string pattern can fail after a long scan (review I1: the old form failed on a trailing backslash and
+// was retried from every later quote, O(line^2)).
+const DQ = String.raw`"(?:\\[^\n]|[^"\\\n])*(?:"|\\?$)`;
+const SQ = String.raw`'(?:\\[^\n]|[^'\\\n])*(?:'|\\?$)`;
 const NUM = String.raw`\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b`;
 
 const PATTERNS = {
@@ -54,17 +57,21 @@ const PATTERNS = {
 	// INI and TOML: [section] headers as keywords, "name =" keys, ; and # comments.
 	ini: String.raw`(?<com>^[ \t]*[#;][^\n]*|(?<=[ \t])#[^\n]*)|(?<kw>^[ \t]*\[\[?[^\]\n]*\]?\]?)|(?<_i>^[ \t]*)(?<key>[A-Za-z0-9_.\/"'-]+)(?=[ \t]*=)|(?<str>"""[\s\S]*?(?:"""|$(?![\s\S]))|${DQ}|${SQ})|(?<num>-?${NUM})|(?<op>=)`,
 	// TypeScript / JavaScript: comments, three string kinds (template literals as plain strings), keywords.
-	ts: String.raw`(?<com>\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$(?![\s\S])))|(?<str>${DQ}|${SQ}|\x60(?:\\[\s\S]|[^\x60\\])*(?:\x60|$(?![\s\S])))|(?<kw>\b(?:const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|new|class|extends|import|export|from|default|async|await|try|catch|finally|throw|typeof|instanceof|in|of|type|interface|enum|true|false|null|undefined|this|void|yield|static|readonly|as)\b)|(?<num>${NUM})|(?<op>=>|===|!==|==|!=|<=|>=|&&|\|\||\?\?|[=+\-*\/%<>!?:&|^~])`,
+	ts: String.raw`(?<com>\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$(?![\s\S])))|(?<str>${DQ}|${SQ}|\x60(?:\\[\s\S]|[^\x60\\])*(?:\x60|\\?$(?![\s\S])))|(?<kw>\b(?:const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|new|class|extends|import|export|from|default|async|await|try|catch|finally|throw|typeof|instanceof|in|of|type|interface|enum|true|false|null|undefined|this|void|yield|static|readonly|as)\b)|(?<num>${NUM})|(?<op>=>|===|!==|==|!=|<=|>=|&&|\|\||\?\?|[=+\-*\/%<>!?:&|^~])`,
 	// Python: comments, triple-quoted strings first (they may span lines), then ordinary strings with prefixes.
 	python: String.raw`(?<com>#[^\n]*)|(?<str>(?:\b[rRbBuUfF]{1,2})?(?:"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\S]*?(?:'''|$(?![\s\S])))|\b[rRbBuUfF]{1,2}(?:${DQ}|${SQ})|${DQ}|${SQ})|(?<kw>\b(?:def|class|return|if|elif|else|for|while|in|not|and|or|is|import|from|as|with|try|except|finally|raise|pass|break|continue|lambda|yield|global|nonlocal|assert|del|async|await|True|False|None|self)\b)|(?<num>${NUM})|(?<op>==|!=|<=|>=|->|\*\*|\/\/|[=+\-*\/%<>@&|^~])`,
 	// Unified diff: file headers and "diff"/"index" lines as keywords, hunks, added and removed lines. Whole lines.
 	diff: String.raw`(?<kw>^(?:diff |index |\+\+\+ |--- )[^\n]*)|(?<hunk>^@@[^\n]*)|(?<add>^\+[^\n]*)|(?<del>^-[^\n]*)|(?<com>^\\[^\n]*)`,
-	// Log lines: ISO and clock time stamps, level words (any case), quoted strings, key= names.
-	log: String.raw`(?<ts>\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b|\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b)|(?<lerr>\b(?:error|err|fatal|crit|critical|panic|emerg|alert|fail|failed|failure|denied)\b)|(?<lwarn>\b(?:warn|warning)\b)|(?<linfo>\b(?:info|notice|debug|trace)\b)|(?<str>${DQ})|(?<key>\b[A-Za-z_][\w.-]*(?==))|(?<com>^#[^\n]*)`,
+	// Log lines: ISO and clock time stamps, level words (any case), quoted strings, key= names. A key starts only where no
+// word, "." or "-" precedes it (review I2: with a plain \b every dot of "a.a.a..." started a scan to the word's end).
+	log: String.raw`(?<ts>\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b|\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b)|(?<lerr>\b(?:error|err|fatal|crit|critical|panic|emerg|alert|fail|failed|failure|denied)\b)|(?<lwarn>\b(?:warn|warning)\b)|(?<linfo>\b(?:info|notice|debug|trace)\b)|(?<str>${DQ})|(?<key>(?<![\w.-])[A-Za-z_][\w.-]*(?==))|(?<com>^#[^\n]*)`,
 };
 // Log levels are matched in any case ("ERROR", "Error", "error"); every other language is case-sensitive.
 const FLAGS = { log: "gmi" };
 const RE = Object.fromEntries(Object.entries(PATTERNS).map(([k, p]) => [k, new RegExp(p, FLAGS[k] ?? "gm")]));
+// Per language, its named groups in pattern order as [name, class or null] (read once: walking m.groups with
+// Object.entries for every match was most of the cost on inputs with one match every character or two).
+const GROUPS = Object.fromEntries(Object.entries(PATTERNS).map(([k, p]) => [k, [...p.matchAll(/\(\?<([A-Za-z_]+)>/g)].map((x) => [x[1], x[1].startsWith("_") ? null : CLASS_OF[x[1]]])]));
 
 /**
  * Cut `text` into runs for the language `lang` (a langOf() result). Unknown languages give one unclassed run.
@@ -79,15 +86,17 @@ export function tokenise(lang, text) {
 		if (last && last.c === c) last.t += t; else out.push({ c, t });
 	};
 	const re = Object.hasOwn(RE, lang) ? RE[lang] : null;
+	const groups = re ? GROUPS[lang] : null;
 	if (!re) { push(null, s); return out; }
 	re.lastIndex = 0;
 	let at = 0;
 	for (let m; (m = re.exec(s)); ) {
 		if (m[0] === "") { re.lastIndex++; continue; } // an empty match (an anchor-only alternative) never stalls the scan
 		push(null, s.slice(at, m.index));
-		for (const [g, v] of Object.entries(m.groups)) {
-			if (v === undefined || v === "") continue;
-			push(g.startsWith("_") ? null : CLASS_OF[g], v);
+		const mg = m.groups;
+		for (let k = 0; k < groups.length; k++) {
+			const v = mg[groups[k][0]];
+			if (v !== undefined && v !== "") push(groups[k][1], v);
 		}
 		at = m.index + m[0].length;
 	}

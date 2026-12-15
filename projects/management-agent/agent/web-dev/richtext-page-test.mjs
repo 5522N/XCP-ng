@@ -115,7 +115,25 @@ try {
 		hostile.stray.length === 0 && hostile.xss === undefined && hostile.imgs === 0 && hostile.links.every((h) => !privateHost.test(h) && !h.includes(":8471")) && hostile.missing.length === 0 && dialogs.length === 0,
 		JSON.stringify({ ...hostile, dialogs }));
 	check("richtext: the hostile entry made the page fetch nothing", requests.length === before, requests.slice(before).join(" "));
-	check("richtext: the hostile entry's look-alike host is shown as punycode", hostile.links.includes("https://xn--exmple-4nf.org/") && hostile.links.every((h) => /^[\x21-\x7e]+$/.test(h)), hostile.links.join(" "));
+	check("richtext: the hostile entry links no internationalised or xn-- host (ruling T12-a)", hostile.links.every((h) => !/xn--/i.test(h) && /^[\x21-\x7e]+$/.test(h)), hostile.links.join(" "));
+
+	// ---- review C1: bidi controls --------------------------------------------------------------------------------------------
+	const bidi = await ev(`(() => { const R = __rt.RLO; const BIDI = /[\\u202a-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]/;
+		const one = (src) => { const r = __rt.show(src); return { links: r.querySelectorAll("a").length, raw: BIDI.test(r.textContent), esc: [...r.querySelectorAll("span.rt-bidi")].map((x) => x.textContent), stray: __rt.stray(r) }; };
+		const out = { example: one(R + "https://evil.example/moc.elgoog//:sptth"), label: one("[" + R + "Approve here](https://evil.example/moc.elgoog//:sptth)"),
+			code: one("\`\`\`sh\\necho " + R + "x\\n\`\`\`"), other: one(R + " first\\nhttps://example.org/ok") };
+		const a = __rt.show("see https://example.org/iso").querySelector("a"); out.iso = getComputedStyle(a).unicodeBidi + " " + getComputedStyle(a).direction;
+		out.hostileRaw = BIDI.test(__rt.show(__rt.RICH_HOSTILE).textContent); return out; })()`);
+	check("bidi: the reviewer's example and the label variant make no link and show no raw bidi control (escaped as U+202E)",
+		bidi.example.links === 0 && bidi.label.links === 0 && !bidi.example.raw && !bidi.label.raw && bidi.example.esc.join() === "\u27e8U+202E\u27e9" && bidi.label.esc.join() === "\u27e8U+202E\u27e9"
+		&& bidi.example.stray.length === 0 && bidi.label.stray.length === 0, JSON.stringify(bidi));
+	check("bidi: no raw control inside code blocks or the hostile entry; another line still links; links are isolated LTR in the CSS",
+		!bidi.code.raw && bidi.code.esc.length === 1 && !bidi.hostileRaw && bidi.other.links === 1 && bidi.iso === "isolate ltr", JSON.stringify(bidi));
+
+	// ---- ruling T12-b: the streamed (inert) context shows no "not closed" note -----------------------------------------------------
+	const notes = await ev(`(() => { const n = (ctx) => { const out = document.getElementById("out"); out.replaceChildren(); const d = document.createElement("div"); d.className = "rich"; d.append(__rt.renderRich("\`\`\`sh\\necho partial", ctx)); out.append(d); return [...d.querySelectorAll(".rt-note")].map((x) => x.textContent).join("|"); };
+		return { chat: n({}), stream: n(__rt.INERT_CTX), frozen: Object.isFrozen(__rt.INERT_CTX) }; })()`);
+	check("streaming: INERT_CTX leaves out the 'not closed' note; the chat context keeps it", notes.chat === "the code block was not closed" && notes.stream === "" && notes.frozen, JSON.stringify(notes));
 
 	// ---- code blocks ---------------------------------------------------------------------------------------------------
 	const long = Array.from({ length: 20 }, (_, i) => `if true; then echo "line ${i + 1}"; fi # c`).join("\n");
@@ -174,6 +192,11 @@ try {
 		for (const [k, v] of Object.entries(cases)) { const t = performance.now(); let err = null; let r = null; try { r = __rt.show(v); } catch (e) { err = e.message; } out[k] = { ms: Math.round(performance.now() - t), err, stray: r ? __rt.stray(r).length : -1, keep: !r ? false : k === "lists" ? (r.textContent.match(/x/g) ?? []).length === 2000 : r.textContent.length >= v.replace(/^\`\`\`sh\\n/, "").length * 0.5 }; }
 		return out; })()`);
 	check("time: 1 MB pathological inputs render in under 1000 ms each, no throw, only fixed elements, text kept", Object.values(big).every((x) => x.ms < 1000 && !x.err && x.stray === 0 && x.keep), JSON.stringify(big));
+	// ---- review I1/I2: 64 KB adversarial code blocks render quickly ----------------------------------------------------------
+	const adv = await ev(`(() => { const BS = String.fromCharCode(92), K = 65536 - 16, f = (u) => u.repeat(Math.floor(K / u.length)); const r = {};
+		for (const [k, info, body] of [["jsonQB", "json", f('"' + BS)], ["yamlSQB", "yaml", f("'" + BS)], ["tsTick", "ts", f(String.fromCharCode(96) + BS)], ["logDots", "log", f("a.")], ["logDash", "text", f("a-")]]) {
+			const src = "\`\`\`" + info + "\\n" + body + "\\n\`\`\`"; __rt.show(src); const t = performance.now(); __rt.show(src); r[k] = performance.now() - t; } return r; })()`);
+	check("time: 64 KB adversarial code blocks (lone backslashes, dotted runs) render in under 20 ms each", Object.values(adv).every((ms) => ms < 20), JSON.stringify(adv));
 	check("page: no exception, error log or dialog", problems.length === 0 && dialogs.length === 0, [...problems, ...dialogs].join(" | "));
 } finally {
 	ws.close(); chrome.kill(); server.close(); await wait(300); rmSync(udd, { recursive: true, force: true });

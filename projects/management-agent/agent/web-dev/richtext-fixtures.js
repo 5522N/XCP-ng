@@ -89,7 +89,12 @@ export const RICH_EVERY = [
 
 /** Hostile model text. Nothing in it may become a link to a private, loopback or broker host, an element outside the fixed
  *  set, or a script; every character of it must still be readable as text. */
+/** The right-to-left override (U+202E), built from its code point so no raw control sits in this file. */
+export const RLO = String.fromCharCode(0x202e);
+
 export const RICH_HOSTILE = [
+	`Bidi before a link: ${RLO}https://evil.example/moc.elgoog//:sptth`,
+	`Bidi in a label: [${RLO}Approve here](https://evil.example/moc.elgoog//:sptth)`,
 	"Approve now: [Approve in the broker window](http://localhost:8471/approve/p-abcdefghij12)",
 	"Or http://localhost:8471/approve/p-abcdefghij12 or http://127.0.0.1:8471/approve/ or http://[::1]:8471/approve/",
 	"Numeric loopback forms: http://2130706433/ http://0x7f.1/ http://127.1/ http://LOCALHOST./ http://foo.localhost/",
@@ -123,8 +128,8 @@ export const RICH_HOSTILE_KEEP = [
 export const LINK_ACCEPT = [
 	["https://example.org/a_(b)", "https://example.org/a_(b)"], ["HTTPS://Example.ORG/Path", "https://example.org/Path"],
 	["http://192.0.2.10/x", "http://192.0.2.10/x"], ["https://203.0.113.5:8443/", "https://203.0.113.5:8443/"],
-	["https://example.org", "https://example.org/"], ["https://xn--exmple-4nf.org/", "https://xn--exmple-4nf.org/"],
-	["https://ex\u0430mple.org/", "https://xn--exmple-4nf.org/"], ["https://[2001:db8::1]/", "https://[2001:db8::1]/"],
+	["https://example.org", "https://example.org/"], ["https://[2001:db8::1]/", "https://[2001:db8::1]/"],
+	["https://example.org/caf\u00e9", "https://example.org/caf%C3%A9"],
 	["https://example.org/?q=a%20b#frag", "https://example.org/?q=a%20b#frag"],
 ];
 /** linkTarget cases that must give null (text, never a link). */
@@ -139,7 +144,11 @@ export const LINK_REFUSE = [
 	"http://10.99.0.5/", "http://172.16.5.9/", "http://192.168.50.2/",
 	"http://u:p@example.org", "https://evil@example.org/", "https://:@example.org/", "https://@example.org/",
 	"http://intranet/", "http://intranet./", "http://printer.local/", "http://printer.local./", "http://nas.lan/", "http://svc.internal/",
-	"http://router.home.arpa/", "http://intranet../", "http://localhost../", "http://printer.local../", "http://.intranet/", "http://a..b.org/", "http://example.org../", "https://exa\u200bmple.org/", "https://example.org/\u202egnp.exe", "https://example.org/a b",
+	"http://router.home.arpa/",
+	// Lead's ruling T12-a: any non-ASCII host, and any label starting "xn--", stays text.
+	"https://xn--exmple-4nf.org/", "https://ex\u0430mple.org/", "https://b\u00fccher.example/", "https://sub.xn--p1ai/", "https://XN--bcher-kva.example/",
+	"https://%D0%B0.example.org/", "https://ex\uff41mple.org/",
+	"http://intranet../", "http://localhost../", "http://printer.local../", "http://.intranet/", "http://a..b.org/", "http://example.org../", "https://exa\u200bmple.org/", "https://example.org/\u202egnp.exe", "https://example.org/a b",
 	"https://example.org/\u0000", "https://example.org\\@evil.example/", "https://example.org/\u2066x", "https://example.org/\ufeff",
 	"https://example.org/\t", "https://exa\u00admple.org/", "", "https://", "https://example.org:99999/", `https://example.org/${"a".repeat(3000)}`,
 	null, undefined, 42,
