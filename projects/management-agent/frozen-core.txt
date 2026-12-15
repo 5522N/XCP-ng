@@ -19,6 +19,7 @@ projects/management-agent/agent/eval/run.sh  # the harness entry point
 projects/management-agent/agent/eval/nightly.{zsh,ts}  # the nightly job: it picks the baseline's model, cases folder, --sealed and repeats, and writes the morning line
 projects/management-agent/agent/eval/nightly-clients.ts  # the nightly's busy and clef clients, moved out of nightly.ts (R1 Task 12 fix round 1): frozen as nightly.ts is
 projects/management-agent/agent/eval/{trials,trials-night,seed,experiments,historian}.ts  # RSI R1 lesson trials: which cases a lesson is tried on (origin exclusion), the with/without prompts, the night's verdict and its seed, latest.json and history.jsonl that the broker suspends and files drafts from, the experiments' switches, the historian's retire rules
+projects/management-agent/agent/src/memory-insight.ts  # RSI R1 final review (ruling F4): obsolete() and OBSOLETE_MS are the historian's retire rule (eval/historian.ts applies them); the digest reads the same rule
 projects/management-agent/agent/eval/{variants,variant-agreement}.ts  # RSI R1 E2: the variant rewrites and which label fields each preserves, and the agreement figure that switches E2 off
 projects/management-agent/agent/eval/{lab,lab-select}.ts  # RSI R1 E1 and the lab model's choice: the failure pick, the candidate checks (validator, breadth, injection screen) and the gate that decides which lab lessons are filed
 projects/management-agent/agent/eval/{loo,loo-arms}.ts  # RSI R1 E5: the leave-one-out arms and the interacting-pair rule

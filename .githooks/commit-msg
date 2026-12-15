@@ -129,7 +129,7 @@ LIST
 		local q
 		for q in projects/management-agent/broker/broker.ts projects/management-agent/agent/eval/score.ts projects/management-agent/agent/eval/world-replay.ts projects/management-agent/agent/eval/run.sh projects/management-agent/agent/eval/seed/labels/a.json projects/management-agent/agent/src/writes.ts projects/management-agent/agent/src/skills.ts projects/management-agent/agent/src/sandbox.ts .githooks/commit-msg .claude/hooks/secret-guard.sh \
 			projects/management-agent/agent/eval/trials.ts projects/management-agent/agent/eval/trials-night.ts projects/management-agent/agent/eval/lab.ts projects/management-agent/agent/eval/loo.ts \
-			projects/management-agent/agent/eval/variants.ts projects/management-agent/agent/eval/clef-brier.ts projects/management-agent/agent/eval/historian.ts projects/management-agent/agent/eval/nightly-clients.ts; do
+			projects/management-agent/agent/eval/variants.ts projects/management-agent/agent/eval/clef-brier.ts projects/management-agent/agent/eval/historian.ts projects/management-agent/agent/eval/nightly-clients.ts projects/management-agent/agent/src/memory-insight.ts; do
 			frozen_match "$real" $q > /dev/null && print "PASS  the real list freezes $q" || { print "FAIL  the real list misses $q"; fails=$((fails+1)); }
 		done
 	else
