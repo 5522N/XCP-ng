@@ -196,7 +196,7 @@ check("before the first entry, and with an unreadable or missing time: nothing (
 	set("2026-12-09T10:00:00.000Z");
 	ss.append("suspend" as any, null, { author: "broker-rule", target: "m2", reason: "trial-harm" } as any);                     // m5 12-09
 	set("2026-12-10T10:00:00.000Z");
-	ss.append("supersede", content("health", "fan*", "Fan lesson v2"), { author: "claude-code", target: "m2" });                  // m6 12-10
+	ss.append("supersede", content("health", "fan*", "Fan lesson v2"), { author: "owner", draft: "d2", target: "m2", assertion: ASSERTION }); // m6 12-10 (owner only: T2b)
 	const scopy = path.join(tmp, "entries-suspend.jsonl");
 	fs.copyFileSync(ss.entriesFile, scopy);
 	let loaded: any[] = [], err = "";

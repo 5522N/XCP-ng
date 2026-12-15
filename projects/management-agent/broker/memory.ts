@@ -91,7 +91,7 @@ export class MemoryError extends Error {
 	constructor(status: number, message: string, reason?: MemoryRefusal) { super(message); this.status = status; this.name = "MemoryError"; if (reason) this.reason = reason; }
 }
 /** The machine reasons a MemoryError may carry (final fix wave M5; the agent's memory-insight.ts keys on the first three). */
-export type MemoryRefusal = "open_limit" | "target_open" | "fingerprint_open" | "owner_entry";
+export type MemoryRefusal = "open_limit" | "target_open" | "fingerprint_open" | "owner_entry" | "suspended";
 
 // ---- limits (Global Constraints) --------------------------------------------------------------------------------------
 
@@ -521,6 +521,12 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			// can get round it; nothing is written.
 			if (meta.author === "claude-code" && t.author === "owner") {
 				throw new MemoryError(409, `${t.id} was confirmed by the owner: file a draft for the owner instead`, "owner_entry");
+			}
+			// RSI R1 Task 2, controller's ruling T2b: a SUSPENDED head is superseded only by the owner (a draft confirmed with Touch
+			// ID): a Claude Code supersede would lift the suspension without the owner. Claude Code may still retract its own
+			// suspended entry (a step back). Refused 409 with the machine reason "suspended"; nothing is written.
+			if (kind === "supersede" && meta.author === "claude-code" && h!.suspended) {
+				throw new MemoryError(409, `${t.id} is suspended: file a draft for the owner instead`, "suspended");
 			}
 			target = t.id;
 			if (kind === "supersede") {

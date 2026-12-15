@@ -325,7 +325,9 @@ memory code quiets a push, closes or acknowledges an alert, changes the ledger, 
   broker alone: no route, token or agent can write one). It names a CURRENT head, repeats its content and makes it not current
   (never in triage context, `?match`, search or the eval's as-of view; still in `?history`). `reinstate` is the owner's only
   (a draft of kind `reinstate`, confirmed with Touch ID on `/approve/memory`) and makes a suspended head current again under its
-  own id. The head of a chain stays its last content line; supersede and retract may name a current OR suspended head.
+  own id. The head of a chain stays its last content line; supersede and retract may name a current OR suspended head, but a
+  suspended head is SUPERSEDED only by the owner (Touch ID draft): Claude Code's admin supersede of one is refused 409 with
+  reason `suspended` ("m<n> is suspended: file a draft for the owner instead"); Claude Code may still retract its own.
   Each suspension is one audit `memory` record with approval `{ via: "broker-rule", rule }` (proof: the broker's signature; the
   verifier accepts it only over one `suspend` line by broker-rule, counted as `memory_broker`). Drafts may also come from
   `source.by` `trial`, `historian` or `lab` (the broker's own filers); a reinstate draft and another draft of the SAME target

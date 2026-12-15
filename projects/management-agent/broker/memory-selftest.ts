@@ -353,12 +353,25 @@ export async function memorySelftest(check: Check): Promise<void> {
 				rei.id === "m4" && rei.kind === "reinstate" && rei.target === "m1" && rei.draft === "d2" && rei.title === s1.title && rei.reason === "the floor was the scorer's"
 				&& J(ss.current().map((e) => e.id)) === J(["m1", "m2"]) && (ss as any).suspended().length === 0 && ss.matching([alertOf(1)]).some((e) => e.id === "m1")
 				&& J(ss.history("m1").map((e) => e.id)) === J(["m1", "m3", "m4"]));
-			// Supersede of a suspended head (Resolved item 1): allowed, and the new head is current and not suspended. Claude Code may
-			// supersede its OWN suspended entry (pinned here; the report names it as a concern for the owner).
+			// Supersede of a suspended head (Resolved item 1): only the OWNER's (controller's ruling T2b); the new head is current and
+			// not suspended. Claude Code's supersede of a suspended head, even its own entry, is refused 409 reason "suspended".
 			ss.append("suspend" as any, null, { ...br, target: "m1", reason: "trial-harm" } as any); // m5
-			const sup = ss.append("supersede", fpContent(11, "1111111111111111"), { ...cc, target: "m1", reason: "rewritten" }); // m6
-			check("suspended head: Claude Code supersedes its own suspended entry; the new head m6 is current, nothing suspended",
+			let sr: unknown, sm = "";
+			const n5 = ss.verifyFile().count;
+			try { ss.append("supersede", fpContent(11, "1111111111111111"), { ...cc, target: "m1", reason: "rewritten" }); } catch (e) { sr = (e as MemoryError).reason; sm = (e as Error).message; }
+			check("suspended head (T2b): Claude Code's supersede of its own suspended entry is refused 409 reason suspended with the fixed text; nothing written",
+				sr === "suspended" && sm === "m1 is suspended: file a draft for the owner instead" && thrown(() => ss.append("supersede", content(13), { ...cc, target: "m1" })) === "409" && ss.verifyFile().count === n5, `${String(sr)} ${sm}`);
+			const sup = ss.append("supersede", fpContent(11, "1111111111111111"), { ...own("d5"), target: "m1", reason: "rewritten" }); // m6
+			check("suspended head: the owner supersedes it; the new head m6 is current, nothing suspended",
 				sup.id === "m6" && J(ss.current().map((e) => e.id)) === J(["m2", "m6"]) && (ss as any).suspended().length === 0);
+			// T2b: Claude Code may still RETRACT its own suspended entry (a step back), in a scratch store of its own.
+			{
+				const rs = createMemory(join(dir, "suspend-retract"), deps);
+				rs.append("entry", content(1), cc);
+				rs.append("suspend" as any, null, { ...br, target: "m1", reason: "trial-floor" } as any);
+				const rr = rs.append("retract", null, { ...cc, target: "m1", reason: "Claude Code steps back" });
+				check("suspended head (T2b): Claude Code retracts its own suspended entry (neither current nor suspended)", rr.kind === "retract" && rs.current().length === 0 && (rs as any).suspended().length === 0);
+			}
 			// An owner entry suspended: Claude Code can neither supersede nor retract it (owner_entry); the owner can retract it.
 			ss.append("suspend" as any, null, { ...br, target: "m2", reason: "trial-floor" } as any); // m7
 			let reason: unknown;

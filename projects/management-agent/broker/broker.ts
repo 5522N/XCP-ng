@@ -3692,6 +3692,11 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			];
 			check("memory R1: no route writes a suspend or a reinstate: the admin and agent draft routes answer 400 for both kinds, the admin routes have no suspend or reinstate verb (404); nothing written",
 				routes.map((r) => r.status).join() === "400,400,400,400,404,404" && statSync(mm.entriesFile).size === size1 && mm.drafts().length === 0, routes.map((r) => `${r.status} ${r.text.slice(0, 60)}`).join(" | "));
+			// Controller's ruling T2b: the admin token cannot supersede a suspended head (409 reason "suspended", nothing written).
+			const aSup = await postJ("/v1/admin/memory/supersede", AH, { ...cc(12), target: "m1", reason: "Claude Code's rewrite" });
+			check("memory R1 (T2b): an admin-token supersede of the suspended m1 (Claude Code's own entry) is refused 409 with reason suspended and the fixed text; nothing written",
+				aSup.status === 409 && J(aSup.text)?.reason === "suspended" && J(aSup.text)?.error === "m1 is suspended: file a draft for the owner instead" && statSync(mm.entriesFile).size === size1 && chainCount() === c1,
+				`${aSup.status} ${aSup.text.slice(0, 160)}`);
 			// Review Focus 3 through the real ceremony: a retract, a reinstate and a supersede draft of the suspended m1.
 			const src = { conversation: "trials", by: "trial" } as any;
 			const dRet = mm.addDraft(null, src, { kind: "retract", target: "m1", reason: "Suspended by the trial rule." });
