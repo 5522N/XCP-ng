@@ -78,6 +78,13 @@ const BUSY_STEP_MS = 30_000, LAB_BUSY_MAX_MS = 30 * 60_000;
 const RAW_KEEP = 4_000;
 /** A candidate file is never larger than this (the broker reads at most this much). */
 export const LAB_FILE_MAX_BYTES = 64 * 1024;
+/** RSI R1 final review (ruling F1): after a stop (the nightly's TERM at the 07:20 cut, or its own), clef's injection screen of the
+ *  candidates already written may take at most this long, so the files and done.json are written well inside the nightly's 30 s
+ *  grace before KILL. A candidate the screen did not reach is dropped "not screened" (an infrastructure drop: its failure is
+ *  given to the lab model again on a later night). */
+export const LAB_STOP_SCREEN_MS = 12_000;
+/** After a TERM the program gives runLab this long to write what it finished, then unloads both models and exits 143 anyway. */
+export const LAB_TERM_HARD_MS = 25_000;
 
 export const CANDIDATE_ID_RE = /^c[1-9]\d{0,8}$/;
 const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -454,6 +461,20 @@ export function labLlm(o: { url: string; token: string; fetchFn?: typeof fetch; 
 	};
 }
 
+/**
+ * RSI R1 final review (ruling F6): one best-effort unload of each named model (Ollama's keep_alive 0, through the agent LLM's token
+ * proxy, as labLlm.unload does), unconditionally: the nightly calls it after the lab child is joined (a KILLed child never
+ * unloaded its models; the plist keeps OLLAMA_KEEP_ALIVE -1). Never throws; returns how many requests were answered OK.
+ */
+export async function unloadModels(models: readonly string[], o: { url: string; token: string; fetchFn?: typeof fetch }): Promise<number> {
+	const f = o.fetchFn ?? fetch;
+	const root = o.url.replace(/\/+$/, "").replace(/\/v1$/, "");
+	const headers = { "content-type": "application/json", ...(o.token ? { authorization: `Bearer ${o.token}` } : {}) };
+	const done = await Promise.allSettled([...new Set(models)].filter(Boolean).map((model) =>
+		f(`${root}/api/chat`, { method: "POST", headers, signal: AbortSignal.timeout(15_000), body: JSON.stringify({ model, keep_alive: 0 }) })));
+	return done.filter((d) => d.status === "fulfilled" && (d.value as Response).ok).length;
+}
+
 export type LabCounts = { night: string; picked: number; written: number; valid: number; dropped: number; reasons: Record<string, number>; stopped?: string; off?: string };
 
 /** The newest COMPLETE baseline summary (`.summary.json`, version 2, complete) of a model in an epoch AT the current prompt
@@ -483,7 +504,8 @@ export type LabRunOpts = {
 	/** alert lines of a case (replay.ts parseTriagePrompt), for the candidate's origin and evidence */ alertsOf: (c: Case) => string[];
 	seedDir: string; log?: (m: string) => void; busyStepMs?: number; busyMaxMs?: number; sleep?: (ms: number) => Promise<void>;
 	/** while a lab model call runs, the agent's busy flag is read this often; busy aborts the call (default 5 s) */ busyPollMs?: number;
-	/** set by the TERM handler: stop before the next model call */ stop?: () => boolean;
+	/** set by the TERM handler: stop before the next model call, end the call in hand (ruling F1) */ stop?: () => boolean;
+	/** after a stop, clef's screen may take this long (default LAB_STOP_SCREEN_MS; tests pass a short one) */ stopScreenMs?: number;
 };
 
 /**
@@ -554,13 +576,17 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 			// comes first), and the night's lab work stops there without using up the failure.
 			const ac = new AbortController();
 			let polling = false;
+			// Ruling F1: a stop (TERM) also ends the call in hand, so the candidates already made are written inside the grace.
+			let stopHit = false;
 			const poll = setInterval(async () => {
 				if (polling || ac.signal.aborted) return;
+				if (o.stop?.()) { stopHit = true; ac.abort(); return; }
 				polling = true;
 				try { if (await o.isBusy()) ac.abort(); } catch { ac.abort(); } finally { polling = false; }
 			}, o.busyPollMs ?? 5_000);
 			let raw: string | null;
 			try { raw = await o.llm.write(o.labModel, LAB_INSTRUCTIONS, labPrompt(labInputOf(f)), ac.signal); } finally { clearInterval(poll); }
+			if (stopHit || (ac.signal.aborted && o.stop?.())) { counts.stopped = "stopped"; log("lab: stopped during a lab model call; it was ended and the rest wait"); break; }
 			if (ac.signal.aborted) { counts.stopped = "the agent became busy"; log("lab: the agent became busy during a lab model call; it was ended and the rest wait"); break; }
 			const base = { version: 1 as const, night: o.night, at: o.now().toISOString(), liveModel: o.model, labModel: o.labModel, labPrompt: pv, originCase: f.case.id,
 				promptVersion: o.pv, scorer: o.scorer, epoch };
@@ -578,7 +604,18 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 	// call), unloaded after. Not screened (null) is not passed.
 	const valid = made.filter((d) => d.cand.status === "valid");
 	if (valid.length) {
-		const scores = await screen(valid.map((d, i) => ({ id: `q${i}`, content: d.cand.content! })), o.clef);
+		// Ruling F1: once a stop is seen (before or during the screen) the screen gets LAB_STOP_SCREEN_MS more; what it did not
+		// reach by then stays unscreened (dropped "not screened", an infrastructure drop retried on a later night).
+		const asked = screen(valid.map((d, i) => ({ id: `q${i}`, content: d.cand.content! })), o.clef);
+		const stopMs = o.stopScreenMs ?? LAB_STOP_SCREEN_MS;
+		let watch: ReturnType<typeof setInterval> | undefined, bound: ReturnType<typeof setTimeout> | undefined;
+		const cut = new Promise<Map<string, number | null>>((r) => {
+			const arm = () => { if (watch) clearInterval(watch); bound = setTimeout(() => r(new Map()), stopMs); };
+			if (o.stop?.()) arm();
+			else watch = setInterval(() => { if (o.stop?.()) arm(); }, 250);
+		});
+		let scores: Map<string, number | null>;
+		try { scores = await Promise.race([asked, cut]); } finally { if (watch) clearInterval(watch); if (bound) clearTimeout(bound); }
 		valid.forEach((d, i) => {
 			const p = scores.get(`q${i}`) ?? null;
 			d.cand.injection = p;
@@ -610,7 +647,10 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 	dir700(labDir(o.evalDir));
 	const dir = labNightDir(o.evalDir, o.night);
 	dir700(dir);
-	writeAtomic600(path.join(dir, LAB_DONE_FILE), JSON.stringify({ version: 1, night: o.night, at: o.now().toISOString(), ...counts }) + "\n");
+	// Ruling F1: done.json says whether the night's lab work ran to its end ("complete") or was stopped or cut ("stopped": the
+	// TERM, the deadline, the agent busy); either way the candidates written above are the night's and the trial step reads them
+	// (its readers key on done.json being there, never on the status).
+	writeAtomic600(path.join(dir, LAB_DONE_FILE), JSON.stringify({ version: 1, night: o.night, at: o.now().toISOString(), status: counts.stopped ? "stopped" : "complete", ...counts }) + "\n");
 	return counts;
 }
 
@@ -619,6 +659,17 @@ export async function runLab(o: LabRunOpts): Promise<LabCounts> {
 if (import.meta.main) {
 	const a = process.argv.slice(2);
 	const get = (k: string) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined; };
+	// RSI R1 final review (ruling F6): `lab.ts --unload <model> [--unload <model>]`: the nightly's best-effort unload after the join
+	// (the lab model and clef). Names checked like --lab-model; the LLM token from the environment; one "lab:" line; always exit 0.
+	if (a[0] === "--unload") {
+		const UNAME = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*){0,2}(:[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
+		const models = a.flatMap((x, i) => (x === "--unload" && a[i + 1] !== undefined ? [a[i + 1]] : [])).filter((m) => UNAME.test(m) && !m.includes(".."));
+		const token = process.env.AGENT_LLM_TOKEN ?? "";
+		if (!token || !models.length) { say("lab: unload skipped (no LLM token or no model name)"); process.exit(0); }
+		const ok = await unloadModels(models, { url: process.env.EVAL_LLM_URL ?? "http://127.0.0.1:11435/v1", token });
+		say(`lab: unload asked for ${models.length} model(s), ${ok} answered`);
+		process.exit(0);
+	}
 	const evalDir = get("--eval-dir") ?? path.join(os.homedir(), ".local", "share", "vmh000-xcpng", "eval");
 	const night = get("--night") ?? "", model = get("--model") ?? "", labModel = get("--lab-model") ?? "";
 	// llm/model-digest.py's own name rule (NAME_RE), and never "..".
@@ -634,18 +685,20 @@ if (import.meta.main) {
 	let stopping = false;
 	const llm = labLlm({ url: process.env.EVAL_LLM_URL ?? "http://127.0.0.1:11435/v1", token: llmToken });
 	const clef = clefFromEnv();
-	// TERM (the nightly's cut at 07:20, or its own TERM): stop before the next call, unload both models, exit 143. The nightly
-	// sends KILL 30 s later if this has not ended.
-	const onTerm = async () => {
+	// TERM (the nightly's cut at 07:20, or its own TERM). Ruling F1: cooperative. The flag ends the lab model call in hand and
+	// stops before the next; runLab then screens what it finished (bounded), writes those candidates and done.json with status
+	// "stopped", unloads both models, and the main path below prints the counts and exits 143. If that has not happened within
+	// LAB_TERM_HARD_MS (inside the nightly's 30 s grace before KILL), both models are unloaded here and the program exits 143.
+	const unloadBoth = () => Promise.allSettled([llm.unload(labModel), clef?.unload() ?? Promise.resolve()]);
+	const onTerm = () => {
 		if (stopping) return;
 		stopping = true;
-		say("lab: TERM received; unloading and stopping");
-		// Both at once (each is bounded at 15 s), well inside the nightly's 30 s grace before KILL.
-		await Promise.allSettled([llm.unload(labModel), clef?.unload() ?? Promise.resolve()]);
-		process.exit(143);
+		say("lab: TERM received; writing what is finished, unloading and stopping");
+		const hard = setTimeout(async () => { say("lab: stop took too long; unloading and exiting"); await unloadBoth(); process.exit(143); }, LAB_TERM_HARD_MS);
+		hard.unref?.();
 	};
-	process.on("SIGTERM", () => { void onTerm(); });
-	process.on("SIGINT", () => { void onTerm(); });
+	process.on("SIGTERM", onTerm);
+	process.on("SIGINT", onTerm);
 	try {
 		const { matchFits, caseWorldFor } = await import("./trials.ts");
 		const { parseTriagePrompt, promptVersion } = await import("./replay.ts");
@@ -660,12 +713,15 @@ if (import.meta.main) {
 		const r = await runLab({ evalDir, night, model, pv: promptVersion(), scorer: SCORER_VERSION, labModel, now: () => new Date(), deadline, llm, clef, isBusy: () => agentBusy(process.env.AGENT_URL ?? "http://localhost:8470", apiToken),
 			fits, alertsOf, seedDir: path.join(import.meta.dirname, "seed"), stop: () => stopping });
 		console.log(JSON.stringify(r));
+		if (stopping) { await unloadBoth(); process.exit(143); }
 		process.exit(0);
 	} catch (e: any) {
 		// The detail goes to the eval folder (a module's message could quote a case); the job log gets fixed words.
 		try { dir700(labDir(evalDir)); writeAtomic600(path.join(labDir(evalDir), "last-error.txt"), `${new Date().toISOString()} ${oneLineText(e?.message ?? e).slice(0, 2000)}\n`); } catch { /* the fixed line still goes out */ }
-		try { await llm.unload(labModel); } catch { /* best effort */ }
+		// Ruling F6: both models (clef's unload is its own best effort; it sends nothing when clef was never asked).
+		try { await unloadBoth(); } catch { /* best effort */ }
 		say("lab: failed (the detail is in eval/lab/last-error.txt)");
+		if (stopping) process.exit(143);
 		process.exit(1);
 	}
 }

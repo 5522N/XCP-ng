@@ -142,6 +142,11 @@ exit 0' > $S/bin/stub-lab
 # The memory stub (EVAL_MEM_CMD): the reading in STUB_MEM_FILE, else STUB_MEM, else nothing (= unknown).
 print -r -- '#!/bin/zsh
 if [[ -n ${STUB_MEM_FILE:-} ]]; then cat $STUB_MEM_FILE; else print -r -- ${STUB_MEM:-}; fi' > $S/bin/stub-mem
+# RSI R1 final review (ruling F6): the unload stub (EVAL_UNLOAD_CMD) records its arguments in order and prints one own line.
+print -r -- '#!/bin/zsh
+print -r -- "unload $*" >> $STUB_ORDER
+print -u2 -r -- "lab: unload asked for 2 model(s), 2 answered"' > $S/bin/stub-unload
+chmod 755 $S/bin/stub-unload
 chmod 755 $S/bin/stub-intake $S/bin/stub-run $S/bin/stub-trials $S/bin/stub-loo $S/bin/stub-lab $S/bin/stub-mem
 print -r -- '{"busy":false,"speed":{"owner":{"n":9,"p50_s":4,"p90_s":12.5},"triage":{"n":3,"p50_s":20,"p90_s":40}}}' > $S/status.json
 
@@ -152,6 +157,7 @@ MON_0810=$(ts '2026-12-21 08:10')
 MON_0725=$(ts '2026-12-21 07:25')
 MON_0716=$(ts '2026-12-21 07:16')
 SAT_0200=$(ts '2026-12-19 02:00')
+MON_0635=$(ts '2026-12-21 06:35')
 
 # A fresh scenario: its own eval folder (mode 700), LOG.md with one earlier entry, order file.
 n=0
@@ -590,6 +596,28 @@ labjob EVAL_NOW_S=$MON_0200 STUB_MEM=50
 t "no E3 week: serial, the lab child after trials-record" order_is "intake run trials-queue trial trial trials-record lab "
 t "no E3 week: no lab-lane clause in the LOG line" [ -z "$(grep 'lab lane' $L)" ]
 t "no E3 week: experiments.json not created" [ ! -e $E/experiments.json ]
+
+# RSI R1 final review (ruling F1): a serial night with E1 on and a usable lab pin keeps the lab lane's slot: at 06:35 the trial step
+# still queues and records, but starts no new trial; the lab child then runs. A concurrent night (E3) keeps its trials.
+fresh
+labjob EVAL_NOW_S=$MON_0635 STUB_MEM=50
+t "F1: serial at 06:35: queue and record run, no trial starts, then the lab child" order_is "intake run trials-queue trials-record lab "
+t "F1: serial at 06:35: the job log says why" grep -q 'trials: no new trial after 06:30 (the lab lane.s slot tonight); the rest wait' $S/out-$n
+t "F1: serial at 06:35: record hears no exit (the lessons stay pending)" [ ! -s $O.ran ]
+fresh_e3
+labjob EVAL_NOW_S=$MON_0635 STUB_MEM=50
+t "F1: a concurrent night at 06:35 still runs its trials (the lab child already ran beside the baseline)" grep -q '^trial d1$' $O
+t "F1: no reserve line on a concurrent night" [ -z "$(grep 'no new trial after 06:30' $S/out-$n)" ]
+
+# RSI R1 final review (ruling F6): after the lab join, one unload of the lab model and the clef model (lab.ts --unload); its own line
+# is relayed. Not sent when no lab child started.
+fresh
+labjob EVAL_NOW_S=$MON_0200 STUB_MEM=50 EVAL_UNLOAD_CMD=$S/bin/stub-unload
+t "F6: the unload runs after the lab child, for the lab model and clef" [ "$(tail -1 $O)" = "unload --unload lab-test:32b --unload clef-test:9b" ] && order_is "intake run trials-queue trial trial trials-record lab unload "
+t "F6: the unload's own line reaches the job log" grep -q 'nightly: lab: unload asked for 2 model(s), 2 answered' $S/out-$n
+fresh
+labjob EVAL_NOW_S=$MON_0716 EVAL_UNLOAD_CMD=$S/bin/stub-unload
+t "F6: no unload when no lab child started (07:16)" [ -z "$(grep '^unload' $O)" ]
 
 # The live p90 unavailable (agent down) inside the week: serial for that night only, said, nothing written (Review Focus 5).
 fresh_e3

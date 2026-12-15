@@ -74,7 +74,8 @@
 # in a dry run, which has no SITE_* values) and EVAL_LOO_CMD (a stub for E5's leave-one-out on a Saturday), and (RSI R1 Task 10)
 # EVAL_LAB_CMD (a stub lab-lane program, given the real arguments; without it the placeholder runs), EVAL_MEM_CMD (a stub that
 # prints the memory percentage; without it memory is "unknown": a dry run never reads the real Mac's memory) and EVAL_LAB_CUT_S
-# (the lab child's cut time in epoch seconds, instead of 07:20 of the night). None of these is read outside a dry run.
+# (the lab child's cut time in epoch seconds, instead of 07:20 of the night), and (RSI R1 final review, ruling F6) EVAL_UNLOAD_CMD (a
+# stub given the unload's real arguments after the lab join; without it no unload is sent). None of these is read outside a dry run.
 emulate -L zsh
 # pipe_fail: a failing log-append.py is seen through the print pipe. NOT extended_glob: site.sh, model.sh and secrets.sh are
 # sourced here as run.sh sources them (without it); the name checks below use regular expressions (=~) instead.
@@ -429,6 +430,15 @@ trial_window() {
   local hm=$(date -r $1 +%H%M)
   (( 10#$hm >= 100 && 10#$hm < 715 ))
 }
+# RSI R1 final review (ruling F1): on a night when the lab lane runs SERIALLY after the trials (E1 on: lab-start did not say off,
+# and a usable lab pin), the trial step starts no NEW trial at or after 06:30, so the lab child gets a slot before the 07:15 last
+# start and the 07:20 cut (a trial in hand finishes or is cut at its own deadline). 0 = a trial may still start; the spec's order
+# (baseline, trials, lab) is kept. The owner can move LAB_RESERVE_HHMM.
+LAB_RESERVE_HHMM=630
+before_lab_reserve() {
+  local hm=$(date -r $1 +%H%M)
+  (( 10#$hm < LAB_RESERVE_HHMM ))
+}
 
 # ---- 5a. the lab lane's mode for tonight (RSI R1 Task 10, E3) ----
 # The lab program: E1's lab work, eval/lab.ts (RSI R1 Task 12).
@@ -656,6 +666,9 @@ else
         # RSI R1 Task 12 (E1): or a lab candidate's id, c<n> (queue prints them first; their specs are built the same way).
         if [[ ! $tid =~ '^[dmc][1-9][0-9]{0,8}(-v)?$' || ! -f $tspec ]]; then say "trials: a queue line was refused"; continue; fi
         if ! trial_window $(clock_s); then say "trials: no more trials tonight (under 15 minutes before 07:30); the rest wait"; break; fi
+        if [[ $lab_mode == serial && -n $lab_model ]] && ! before_lab_reserve $(clock_s); then
+          say "trials: no new trial after 06:30 (the lab lane's slot tonight); the rest wait"; break
+        fi
         mem_sample
         # Ruling F2: the runner's output into the scratch folder; its summary lines only reach the job log.
         run_child $trial_prog --trial $tspec $trial_args > $copies/trial-$tid.out 2> $copies/trial-$tid.err
@@ -685,6 +698,19 @@ fi
 # ---- 6c. the lab lane: serial nights start it now; every night joins it before the line (RSI R1 Task 10) ----
 if [[ $lab_mode == serial ]]; then lab_start_child; fi
 lab_join
+# RSI R1 final review (ruling F6): one best-effort unload of the lab model AND clef after the join (a child that was cut or KILLed
+# never unloaded them, and the agent's Ollama keeps models loaded: OLLAMA_KEEP_ALIVE -1). Through the proxy with the LLM token the
+# job already holds (lab.ts --unload, never curl); its one "lab:" line is relayed. A dry run runs only its stub (EVAL_UNLOAD_CMD).
+if [[ $lab_started == yes && -n $lab_model ]]; then
+  unload_prog=(node $here/lab.ts)
+  if (( dry )); then unload_prog=(); [[ -n ${EVAL_UNLOAD_CMD:-} ]] && unload_prog=(${=EVAL_UNLOAD_CMD}); fi
+  unload_args=(--unload $lab_model)
+  [[ -n ${EVAL_CLEF_MODEL:-} ]] && unload_args+=(--unload $EVAL_CLEF_MODEL)
+  if (( ${#unload_prog} )); then
+    run_child $unload_prog $unload_args > /dev/null 2> $copies/unload.err
+    relay_lab $copies/unload.err
+  fi
+fi
 mem_sample
 # RSI R1 Task 12: the peak of the readings after the lab child started only, and each lane's throughput figures.
 lab_end_args=(lab-end --eval-dir $eval_dir --state $copies/lab-lane.json --mem ${mem_peak_lab:-unknown} --started $lab_started --now $(clock_s)000 $status_args

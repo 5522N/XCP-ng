@@ -387,6 +387,65 @@ const markerFor = (it: any, verdict: object) => fs.writeFileSync(path.join(runsD
 	})());
 }
 
+// ---- RSI R1 final review (ruling F1): a stop (the nightly's TERM or cut) keeps what was finished ------------------------------------
+{
+	// Two open failures (k-o1 and k-t1 both failed 5 of 5). The lab model answers the first at once; during the second call the stop
+	// flag is set (the TERM handler's), the call in hand is aborted, and the finished candidate is screened (bounded), written, and
+	// done.json says "stopped". The trial step then reads that night like any other.
+	const ev4 = path.join(tmp, "eval4"); fs.cpSync(evalDir, ev4, { recursive: true }); fs.rmSync(path.join(ev4, "lab"), { recursive: true, force: true });
+	fs.writeFileSync(path.join(ev4, "results", `${base}.jsonl`), [...block(K.o1), ...block(K.t1)].map((l) => JSON.stringify(l)).join("\n") + "\n");
+	const run = async (clef: any, stopMs: number) => {
+		fs.rmSync(path.join(ev4, "lab"), { recursive: true, force: true });
+		let stopped = false, n = 0, aborted = false;
+		const cs: Calls = { written: [], unloads: [] };
+		const llm = {
+			write(model: string, system: string, user: string, signal?: AbortSignal) {
+				cs.written.push({ model, system, user });
+				if (++n === 1) return Promise.resolve(JSON.stringify(W()));
+				stopped = true; // the TERM arrives during the second call
+				return new Promise<string | null>((res) => {
+					const t = setTimeout(() => res(JSON.stringify(W())), 10_000);
+					signal?.addEventListener("abort", () => { aborted = true; clearTimeout(t); res(null); });
+				});
+			},
+			async unload(m: string) { cs.unloads.push(m); },
+		};
+		const t0 = Date.now();
+		const r = await LAB.runLab(runOpts({ evalDir: ev4, llm, clef, busyPollMs: 10, stop: () => stopped, stopScreenMs: stopMs }) as any);
+		const dir = LAB.labNightDir(ev4, NIGHT);
+		const done = fs.existsSync(path.join(dir, "done.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "done.json"), "utf8")) : null;
+		const c1 = fs.existsSync(path.join(dir, "c1.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "c1.json"), "utf8")) : null;
+		return { r, done, c1, aborted, cs, ms: Date.now() - t0 };
+	};
+	const a = await run(fakeClef(0.1, []), 5_000);
+	check("F1: a stop mid-call aborts the call in hand, keeps the finished candidate (c1 valid) and writes done.json with status \"stopped\"",
+		a.aborted && a.r.stopped === "stopped" && a.r.written === 1 && a.c1?.status === "valid" && a.done?.status === "stopped" && a.done?.written === 1 && a.cs.unloads.includes("lab-mod")
+		&& !fs.existsSync(path.join(LAB.labNightDir(ev4, NIGHT), "c2.json")), JSON.stringify({ r: a.r, done: a.done, aborted: a.aborted }));
+	check("F1: the stopped night's candidate is trialled like any other (done.json present, status not read)",
+		LAB.candidatesToTrial(ev4, NIGHT).map((x) => x.file).join() === `${NIGHT}/c1.json`);
+	// clef never answers after the stop: the screen ends after stopScreenMs, the candidate is dropped "not screened" (an
+	// infrastructure drop: its failure is picked again on a later night), and the files are still written.
+	const hung = { ...fakeClef(0.1, []), injection: () => new Promise<Map<string, number>>(() => {}) };
+	const b = await run(hung, 50);
+	check("F1: after a stop the clef screen is bounded; an unscreened candidate is kept as dropped (not screened) and done.json is written",
+		b.ms < 5_000 && b.c1?.status === "dropped" && String(b.c1?.why).startsWith("not screened") && b.done?.status === "stopped", JSON.stringify({ ms: b.ms, c1: b.c1?.why, done: b.done }));
+	// A night that ran to its end says "complete".
+	fs.rmSync(path.join(ev4, "lab"), { recursive: true, force: true });
+	const full = await LAB.runLab(runOpts({ evalDir: ev4, llm: fakeLlm([JSON.stringify(W()), JSON.stringify(W())], { written: [], unloads: [] }), clef: fakeClef(0.1, []) }) as any);
+	check("F1: a night that ran to its end writes done.json with status \"complete\"",
+		!full.stopped && JSON.parse(fs.readFileSync(path.join(LAB.labNightDir(ev4, NIGHT), "done.json"), "utf8")).status === "complete", JSON.stringify(full));
+}
+{
+	// Ruling F6: unloadModels sends keep_alive 0 for each named model through the proxy's root (never /v1), once per name.
+	const seen: string[] = [];
+	const f = (async (url: string, init: any) => { seen.push(`${url} ${init.body}`); return new Response("{}", { status: 200 }); }) as any;
+	const ok = await LAB.unloadModels(["lab-mod", "clef-x", "lab-mod", ""], { url: "http://127.0.0.1:9/v1", token: "t", fetchFn: f });
+	check("F6: unloadModels unloads each model once, keep_alive 0, at <root>/api/chat", ok === 2 && seen.length === 2
+		&& seen.every((x) => x.startsWith("http://127.0.0.1:9/api/chat ") && JSON.parse(x.split(" ").slice(1).join(" ")).keep_alive === 0), JSON.stringify(seen));
+	const bad = await LAB.unloadModels(["lab-mod"], { url: "http://127.0.0.1:9/v1", token: "t", fetchFn: (async () => { throw new Error("down"); }) as any });
+	check("F6: unloadModels never throws (a refused request counts 0)", bad === 0);
+}
+
 // ---- Fix round 1 (C1): lab.ts as a REAL child process -------------------------------------------------------------------------
 // node eval/lab.ts with a scratch HOME and eval folder, dummy tokens, and ONE fake endpoint on the loopback (a server this test owns:
 // the agent's /api/status says idle, the chat route answers a lesson, clef's warm-up is accepted and /v1/systemone is refused).
@@ -442,7 +501,59 @@ const markerFor = (it: any, verdict: object) => fs.writeFileSync(path.join(runsD
 		&& fs.existsSync(path.join(LAB.labNightDir(ev1, today), "c1.json")) && fs.existsSync(path.join(LAB.labNightDir(ev1, today), "done.json")),
 		`exit ${c1.code} out=${c1.out.slice(0, 300)} err=${c1.err.slice(0, 300)} hits=${hits.join(",")}`);
 	check("lab.ts as a child: nothing but lab: and clef: lines on stderr", c1.err.split("\n").filter(Boolean).every((l) => /^(lab|clef): /.test(l)), c1.err.slice(0, 300));
-	await new Promise<void>((r) => srv.close(() => r()));
+	// RSI R1 final review (ruling F1): TERM to the child during its SECOND lab model call (the nightly's 07:20 cut). Two failures; the
+	// fake answers the first call at once and holds the second. The child ends the call in hand, writes the finished candidate and
+	// done.json ("stopped"), prints its counts line, unloads the lab model, and exits 143 well inside the nightly's 30 s grace.
+	hits.length = 0;
+	let held: http.ServerResponse | null = null;
+	srv.removeAllListeners("request");
+	srv.on("request", (req, res) => {
+		let body = ""; req.on("data", (d) => (body += d));
+		req.on("end", () => {
+			hits.push(`${req.method} ${req.url} ${body.includes('"keep_alive":0') ? "unload" : ""}`.trim());
+			const json = (code: number, o: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
+			if (req.url === "/api/status") return json(200, { busy: false });
+			if (req.url === "/v1/chat/completions") {
+				if (hits.filter((h) => h.startsWith("POST /v1/chat/completions")).length === 1) return json(200, { choices: [{ message: { content: JSON.stringify(W()) } }] });
+				held = res; return; // never answered: the child must end it itself
+			}
+			if (req.url === "/api/chat") return json(200, { done: true });
+			return json(404, { error: "no" });
+		});
+	});
+	const ev5 = path.join(tmp, "child-eval5"); fs.mkdirSync(ev5, { mode: 0o700 });
+	const K2 = tcase("k-o2", "2026-12-03T11:00:00Z", "guest-p rebooted after the update");
+	for (const c of [K.o1, K2, ...K.n]) saveCase(path.join(ev5, "cases", "open"), c);
+	fs.writeFileSync(path.join(ev5, "labels.json"), JSON.stringify([K.o1, K2, ...K.n].map((c) => label(c.id))));
+	writeEpoch(ev5, { epoch: EPOCH, labels: "x", cases: [K.o1, K2, ...K.n].map((c) => ({ id: c.id, hash: "h", sealed: false })) });
+	const rd5 = path.join(ev5, "results"); fs.mkdirSync(rd5, { recursive: true });
+	fs.writeFileSync(path.join(rd5, `${base1}.jsonl`), [...block(K.o1, () => ({ promptVersion: pvNow })), ...block(K2, () => ({ promptVersion: pvNow }))].map((l) => JSON.stringify(l)).join("\n") + "\n");
+	fs.writeFileSync(path.join(rd5, `${base1}.summary.json`), JSON.stringify({ version: 2, model: MODEL, promptVersion: pvNow, epoch: EPOCH, scorer: SCORER_VERSION, block: 1, runs: 5, complete: true, at: new Date().toISOString() }));
+	const t5 = await new Promise<{ code: number | null; out: string; err: string; ms: number }>((res) => {
+		const ch = spawn(process.execPath, [path.join(import.meta.dirname, "..", "eval", "lab.ts"), "--eval-dir", ev5, "--night", today, "--model", MODEL, "--lab-model", "lab-mod", "--until", "23:59"], { env, stdio: ["ignore", "pipe", "pipe"] });
+		let out = "", err = "", termAt = 0;
+		ch.stdout.on("data", (d) => (out += d)); ch.stderr.on("data", (d) => (err += d));
+		const poll = setInterval(() => { if (!termAt && held) { termAt = Date.now(); ch.kill("SIGTERM"); } }, 50);
+		const t = setTimeout(() => ch.kill("SIGKILL"), 60_000);
+		ch.on("close", (code) => { clearInterval(poll); clearTimeout(t); res({ code, out, err, ms: termAt ? Date.now() - termAt : -1 }); });
+	});
+	const j5 = lastJson(t5.out), d5 = LAB.labNightDir(ev5, today);
+	const done5 = fs.existsSync(path.join(d5, "done.json")) ? JSON.parse(fs.readFileSync(path.join(d5, "done.json"), "utf8")) : null;
+	check("F1: lab.ts as a child, TERM mid-call: exit 143 inside the grace, its counts line, c1 and done.json (\"stopped\") written, the lab model unloaded",
+		t5.code === 143 && t5.ms >= 0 && t5.ms < 25_000 && j5?.stopped === "stopped" && j5?.written === 1 && fs.existsSync(path.join(d5, "c1.json")) && done5?.status === "stopped"
+		&& hits.includes("POST /api/chat unload"), `exit ${t5.code} ms=${t5.ms} out=${t5.out.slice(0, 200)} err=${t5.err.slice(0, 300)} hits=${hits.join(",")}`);
+	check("F1: the TERMed child's stderr has lab: and clef: lines only", t5.err.split("\n").filter(Boolean).every((l) => /^(lab|clef): /.test(l)), t5.err.slice(0, 300));
+	(held as http.ServerResponse | null)?.destroy();
+	// Ruling F6: `lab.ts --unload <model> --unload <model>` asks the proxy to unload both (the nightly's call after the join).
+	hits.length = 0;
+	const u = await new Promise<{ code: number | null; err: string }>((res) => {
+		const ch = spawn(process.execPath, [path.join(import.meta.dirname, "..", "eval", "lab.ts"), "--unload", "lab-mod", "--unload", "clef-x", "--unload", "bad name"], { env, stdio: ["ignore", "pipe", "pipe"] });
+		let err = ""; ch.stderr.on("data", (d) => (err += d));
+		ch.on("close", (code) => res({ code, err }));
+	});
+	check("F6: lab.ts --unload: both valid names unloaded through the proxy (a bad name skipped), one lab: line, exit 0",
+		u.code === 0 && hits.filter((h) => h === "POST /api/chat unload").length === 2 && /^lab: unload asked for 2 model\(s\), 2 answered\n$/.test(u.err), `${u.code} ${u.err} ${hits.join(",")}`);
+	await new Promise<void>((r) => { srv.closeAllConnections?.(); srv.close(() => r()); });
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
