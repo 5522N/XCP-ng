@@ -1,0 +1,4 @@
+/* chartblock-harness.css: DEV ONLY, the page test's layout (Task 14). Not part of the console. */
+.t14-col { max-width: 560px; margin: 0 auto; padding: 16px; }
+.t14-entries > * + * { margin-top: 16px; }
+.t14-spacer { height: 3000px; }

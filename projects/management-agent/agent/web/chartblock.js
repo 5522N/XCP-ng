@@ -1,0 +1,238 @@
+// chartblock.js: chart blocks in the agent chat (Atlas phase 2, Task 14; design §5.3 and §12 Q4).
+//
+// The model may write a fenced block
+//     ```chart
+//     {"series": ["vm.<uuid>.cpu", "hw.inlet"], "from": "2026-12-14T12:00:00Z", "to": "2026-12-14T18:00:00Z"}
+//     ```
+// or the same with "range": "1h"|"6h"|"24h"|"48h"|"7d"|"30d" instead of from/to. The model chooses WHAT to show; the data never
+// comes from its text: the console reads the series from the broker's metrics route ("metrics" view, the same route the host
+// tab's trends chart uses) and draws them with metrics.js's chart(), inside a frame only this module makes (class chartblock,
+// attribute data-console-chart), captioned with the provenance: "drawn by the console from broker data · <series> · <interval>".
+//
+// Rules this file keeps:
+//   * Strict spec (parseChartSpec): a JSON object with exactly the keys above; 1..6 distinct series, each ONE name of the
+//     metrics route's shape (ui.ts METRIC_SERIES without the wildcard, as digest-view.ts SERIES_RE); from/to in the route's own
+//     ISO form (ui.ts ISO_8601: the route silently DROPS a looser time and the broker then answers its default range, which would
+//     put the wrong hours under an absolute caption), from < to; or one range of the list. Anything else: null (shown as code).
+//   * Existence: every series must be in the broker's `?list=1` answer (read once per scope, lazily, on the first block that
+//     comes into view); otherwise the block falls back to the JSON as code with "not drawn: unknown series …".
+//   * Provenance (§12 Q4): an absolute block always draws its own interval, so reopening yesterday's conversation draws
+//     yesterday's hours; a relative one is labelled a live window drawn now (HH:MM UTC), so it never passes for the hours the
+//     message was written in. Times in the caption are UTC and say so.
+//   * Budget: at most CHART_LIMIT (6) blocks per scope ("view": chat.js makes one per opened conversation and resets it when a
+//     conversation opens) take a slot when they are BUILT; the 7th and later show "not drawn: 6 charts per view" and a "draw"
+//     button (the owner's explicit click goes past the limit). A block with a slot fetches only when it first comes into view
+//     (one IntersectionObserver per scope). The list read is one more request per scope, counted apart from the six.
+//   * Never a streamed block: the caller hands over only a CLOSED fence of a durable entry (richtext.js with chat.js's context;
+//     the activity strip's partial uses an inert context that keeps chart fences as code).
+//   * Everything from the model or the broker (series names, VM labels, the raw JSON) reaches the page as text (textContent,
+//     h()'s text), never parsed as markup; no style attribute (CSS classes only; the chart's own SVG uses attributes, as metrics.js does).
+//   * Import-clean: no DOM, observer or timer at import (web-dev/chartblock-units-test.mjs imports it in Node).
+
+import { h, view } from "./core.js";
+import { chart, unitOf, seriesClass } from "./metrics.js";
+
+/** Charts fetched per view (scope) without the owner's click. */
+export const CHART_LIMIT = 6;
+/** The relative windows a block may ask for, in ms. */
+export const CHART_RANGES = { "1h": 3600_000, "6h": 6 * 3600_000, "24h": 24 * 3600_000, "48h": 48 * 3600_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000 };
+/** Points asked for per series (as the trends chart); the route clamps to 10..1000. */
+const POINTS = 300;
+/** A block longer than this is not a chart spec (a spec of six 80-character names is well under it). */
+const MAX_RAW = 2000;
+/** One series name of the metrics route's shape (ui.ts METRIC_SERIES, one name, no wildcard; digest-view.ts SERIES_RE). */
+const SERIES_RE = /^[a-z0-9._-]{1,80}$/;
+/** The metrics route's time form (ui.ts ISO_8601): anything looser is dropped by the route, so it is refused here. */
+const ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+const STEP_WORDS = { raw: "30-second readings", "5m": "5-minute means", "1h": "hourly means" };
+const VM_METRICS = { cpu: "CPU, % of its own vCPUs", mem_used_mib: "memory used", disk_read_bps: "disk read", disk_write_bps: "disk write", net_rx_bps: "net in", net_tx_bps: "net out" };
+
+const fin = (x) => typeof x === "number" && Number.isFinite(x);
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+/** A valid ISO time of the route's form whose calendar fields are real (Date.parse rolls 2026-02-30 over; this refuses it). */
+function isoMs(v) {
+	if (typeof v !== "string" || !ISO_8601.test(v)) return null;
+	const ms = Date.parse(v);
+	if (!fin(ms)) return null;
+	const [y, mo, d] = v.slice(0, 10).split("-").map(Number), [hh, mi] = v.slice(11, 16).split(":").map(Number);
+	if (mo < 1 || mo > 12 || d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate() || hh > 23 || mi > 59) return null;
+	return ms;
+}
+
+/**
+ * The block's spec, or null. Pure. raw: the fence's text. Returns { series, from, to } or { series, range } with only those keys
+ * (the original strings kept), so the caller can never smuggle anything else through.
+ */
+export function parseChartSpec(raw) {
+	if (typeof raw !== "string" || raw.length > MAX_RAW) return null;
+	let o;
+	try { o = JSON.parse(raw); } catch { return null; }
+	if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+	const keys = Object.keys(o);
+	if (own(o, "__proto__") || !keys.includes("series")) return null;
+	const s = o.series;
+	if (!Array.isArray(s) || s.length < 1 || s.length > CHART_LIMIT || !s.every((n) => typeof n === "string" && SERIES_RE.test(n)) || new Set(s).size !== s.length) return null;
+	if (keys.length === 2 && keys.includes("range")) return typeof o.range === "string" && own(CHART_RANGES, o.range) ? { series: [...s], range: o.range } : null;
+	if (keys.length === 3 && keys.includes("from") && keys.includes("to")) {
+		const a = isoMs(o.from), b = isoMs(o.to);
+		return a !== null && b !== null && a < b ? { series: [...s], from: o.from, to: o.to } : null;
+	}
+	return null;
+}
+
+/** The window a spec draws, in ms: an absolute spec its own interval; a relative one the range ending at `now`. Pure. */
+export function chartWindow(spec, now) {
+	if (spec.range) return { from: now - CHART_RANGES[spec.range], to: now };
+	return { from: Date.parse(spec.from), to: Date.parse(spec.to) };
+}
+
+const pad2 = (n) => String(n).padStart(2, "0");
+const utcDay = (d) => `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+const utcHm = (d) => `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+
+/**
+ * The provenance caption. Pure; UTC, so it reads the same on every machine.
+ *   absolute: "drawn by the console from broker data · <series> · 2026-12-14 12:00–18:00 UTC" (both dates when they differ)
+ *   relative: "drawn by the console from broker data · <series> · last 6h · live window, drawn now 18:04 UTC"
+ */
+export function chartCaption(spec, drawnAt) {
+	const head = `drawn by the console from broker data · ${spec.series.join(", ")}`;
+	if (spec.range) return `${head} · last ${spec.range} · live window, drawn now ${utcHm(new Date(drawnAt))} UTC`;
+	const a = new Date(Date.parse(spec.from)), b = new Date(Date.parse(spec.to));
+	const end = utcDay(a) === utcDay(b) ? utcHm(b) : `${utcDay(b)} ${utcHm(b)}`;
+	return `${head} · ${utcDay(a)} ${utcHm(a)}–${end} UTC`;
+}
+
+/**
+ * A fresh scope (one per view: chat.js keeps one per opened conversation). used: slots taken; gen: bumped by resetScope, so an
+ * answer that lands after a reset draws nothing; list: the cached `?list=1` promise; io: the scope's observer (made lazily).
+ */
+export function chartScope() { return { used: 0, gen: 0, list: null, io: null }; }
+/** Take one of the scope's CHART_LIMIT slots (true) or none is left (false). */
+export function takeSlot(scope) { if (scope.used >= CHART_LIMIT) return false; scope.used++; return true; }
+/** A conversation opened: six slots again, the list read again, and blocks of the old generation never fetch or draw. */
+export function resetScope(scope) { scope.used = 0; scope.gen++; scope.list = null; scope.io?.disconnect(); scope.io = null; }
+
+/** The broker's series names as a Set, read once per scope; null when the read failed (the next block tries again). */
+async function seriesList(scope) {
+	if (!scope.list) {
+		const p = view("metrics", "?list=1").then((a) => (a && !a.error && !a.off && Array.isArray(a.names) ? new Set(a.names.filter((n) => typeof n === "string")) : null), () => null);
+		scope.list = p;
+		p.then((set) => { if (!set && scope.list === p) scope.list = null; });
+	}
+	return scope.list;
+}
+
+/**
+ * Read a spec's data. Never throws. Returns { state, from, to, answer?, unknown? }:
+ *   "unknown"      a series the broker's list does not have (nothing else fetched)
+ *   "unavailable"  the list or the data could not be read, or the store answered an error / off
+ *   "empty"        an answer with no reading in the window
+ *   "drawn"        an answer to draw (answer: the broker's { series, markers, labels })
+ */
+export async function loadChart(spec, scope, now) {
+	const { from, to } = chartWindow(spec, now);
+	const names = await seriesList(scope);
+	if (!names) return { state: "unavailable", from, to };
+	const unknown = spec.series.filter((n) => !names.has(n));
+	if (unknown.length) return { state: "unknown", from, to, unknown };
+	let a;
+	try {
+		a = await view("metrics", `?series=${encodeURIComponent(spec.series.join(","))}&from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(new Date(to).toISOString())}&points=${POINTS}`);
+	} catch { return { state: "unavailable", from, to }; }
+	if (!a || typeof a !== "object" || a.error || a.off || !Array.isArray(a.series)) return { state: "unavailable", from, to };
+	// Only the series the spec asked for are drawn, each once, whatever else the answer carries.
+	const seen = new Set();
+	const series = a.series.filter((sr) => sr && spec.series.includes(sr.name) && Array.isArray(sr.points) && !seen.has(sr.name) && seen.add(sr.name));
+	if (!series.some((sr) => sr.points.some((p) => Array.isArray(p) && fin(p[0]) && fin(p[1])))) return { state: "empty", from, to };
+	return { state: "drawn", from, to, answer: { series, markers: Array.isArray(a.markers) ? a.markers : [], labels: a.labels && typeof a.labels === "object" ? a.labels : {} } };
+}
+
+/** A legend line for a series: the VM's name from the broker's labels (text) and the metric in words; hardware names as they are. */
+function seriesText(name, labels) {
+	const m = /^vm\.([^.]+)\.(.+)$/.exec(name);
+	if (!m) return name;
+	const label = typeof labels[`vm.${m[1]}`] === "string" ? labels[`vm.${m[1]}`].slice(0, 40) : `${m[1].slice(0, 8)} (removed or renamed)`;
+	return `${label} · ${VM_METRICS[m[2]] ?? m[2]}`;
+}
+
+/** The JSON as code (an invalid spec, or an unknown series), with the reason when there is one. */
+function codeFallback(raw, why) {
+	return h("div", { class: "chartblock-fallback", "data-chart": "fallback" },
+		why ? h("div", { class: "hint chartblock-why", text: why }) : null,
+		h("pre", { class: "code" }, h("code", { class: "lang-json", text: raw })));
+}
+
+/**
+ * The block for a fence. spec: ignored beyond a hint (the block re-validates from `raw`, so a caller can never hand it an
+ * unchecked object); raw: the fence's text; scope: the view's chartScope(). Returns the console's frame, or the JSON as code
+ * when the spec is invalid. data-chart on the frame: waiting | loading | capped | drawn | empty | unavailable.
+ */
+export function chartBlock(spec, raw, scope) {
+	const sp = parseChartSpec(raw);
+	if (!sp) return codeFallback(String(raw ?? ""), null);
+	const gen = scope.gen;
+	const plot = h("div", { class: "chartblock-plot" });
+	const status = h("div", { class: "hint chartblock-status" });
+	const legend = h("ul", { class: "trend-legend chartblock-legend" });
+	const meta = h("div", { class: "hint chartblock-meta" });
+	const foot = h("div", { class: "chartblock-foot" });
+	const fig = h("figure", { class: "chartblock", "data-console-chart": "", "data-chart": "waiting" },
+		h("div", { class: "chartblock-head" }, h("span", { class: "chartblock-src", text: "BROKER METRICS" }), h("span", { class: "chartblock-by", text: "requested by the agent" })),
+		status, plot, legend, meta, foot);
+	const set = (state, words = "") => { fig.dataset.chart = state; status.textContent = words; };
+	const stale = () => scope.gen !== gen;
+
+	async function load() {
+		if (stale()) return;
+		set("loading", "reading broker data");
+		foot.replaceChildren();
+		const now = Date.now();
+		const r = await loadChart(sp, scope, now);
+		if (stale() || !fig.isConnected) return;
+		if (r.state === "unknown") { fig.replaceWith(codeFallback(raw, `not drawn: unknown series ${r.unknown.join(", ")}`)); return; }
+		if (r.state === "unavailable") {
+			set("unavailable", "not drawn: broker metrics unavailable");
+			foot.replaceChildren(h("button", { type: "button", class: "btn chartblock-retry", text: "try again", onclick: () => { load(); } }));
+			return;
+		}
+		if (r.state === "empty") { set("empty", "no readings in this window"); foot.replaceChildren(h("figcaption", { class: "chartblock-caption", text: chartCaption(sp, now) })); return; }
+		const { series, markers, labels } = r.answer;
+		const res = chart(plot, series, markers, { from: r.from, to: r.to });
+		const shown = series.filter((sr) => res.drawn.includes(sr.name));
+		set("drawn");
+		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: seriesClass(i, shown.length) }, h("span", { class: "sw" }), " ", seriesText(sr.name, labels))));
+		// The meta line: the step, the readings present (gaps are drawn as breaks, never joined), and what was not drawn.
+		const steps = [...new Set(shown.map((sr) => STEP_WORDS[sr.step] ?? "readings"))].join(", ");
+		const pts = shown.flatMap((sr) => sr.points.filter((p) => Array.isArray(p) && fin(p[0])));
+		const present = pts.filter((p) => fin(p[1])).length;
+		const skipped = series.filter((sr) => !res.drawn.includes(sr.name));
+		meta.textContent = [steps, `${present} of ${pts.length} readings present`, `retrieved ${utcHm(new Date(now))} UTC`,
+			skipped.length ? `not drawn (at most two units per chart): ${skipped.map((sr) => `${seriesText(sr.name, labels)} (${unitOf(sr.name) || "value"})`).join(", ")}` : ""].filter(Boolean).join(" · ");
+		foot.replaceChildren(h("figcaption", { class: "chartblock-caption", text: chartCaption(sp, now) }));
+	}
+
+	if (!takeSlot(scope)) {
+		set("capped", `not drawn: ${CHART_LIMIT} charts per view`);
+		foot.replaceChildren(h("button", { type: "button", class: "btn chartblock-draw", text: "draw", onclick: () => { scope.used++; load(); } }));
+		return fig;
+	}
+	set("waiting", "drawn when it comes into view");
+	if (typeof IntersectionObserver !== "function") { queueMicrotask(load); return fig; }
+	if (!scope.io) {
+		scope.io = new IntersectionObserver((items, io) => {
+			for (const it of items) if (it.isIntersecting) { io.unobserve(it.target); it.target.__chartLoad?.(); }
+		}, { rootMargin: "0px" });
+	}
+	fig.__chartLoad = () => { delete fig.__chartLoad; load(); };
+	scope.io.observe(fig);
+	return fig;
+}
+
+/**
+ * RichCtx.chart for richtext.js (which comes before this module in the bundle ORDER, so it cannot import the parser): returns the
+ * frame for a valid spec, or null when `raw` is not a valid spec (richtext then renders the fence as an ordinary code block).
+ * chat.js: `chart: richChart(scope)` with the open conversation's scope.
+ */
+export function richChart(scope) { return (_spec, raw) => (parseChartSpec(raw) ? chartBlock(null, raw, scope) : null); }

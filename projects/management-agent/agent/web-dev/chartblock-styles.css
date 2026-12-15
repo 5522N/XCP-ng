@@ -1,0 +1,21 @@
+/* chartblock-styles.css: the chart block's rules (Atlas phase 2, Task 14). They belong in web/shell.css, which Task 2 creates
+   on the integration branch: the lead moves this block there at merge (this file exists only so the Task 14 branch carries the
+   rules and its page test loads them). Colours are the console's variables only (no literal): the frame is a console-owned
+   surface, distinct from assistant prose (an inset panel with a hairline and a mono label row). The chart's own SVG classes
+   (trend-svg, ch-*) and the legend (trend-legend) come from app.css, as for the host tab's trends chart. */
+
+.chartblock { margin: 12px 0; padding: 0; border: 1px solid var(--hairline); border-radius: 4px; background: var(--inset); overflow: hidden; }
+.chartblock-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 8px 12px; border-bottom: 1px solid var(--hairline);
+	font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.chartblock-src { color: var(--ink); }
+.chartblock-status:empty, .chartblock-meta:empty, .chartblock-legend:empty, .chartblock-foot:empty { display: none; }
+.chartblock-status { padding: 12px; }
+.chartblock[data-chart="waiting"] .chartblock-plot, .chartblock[data-chart="loading"] .chartblock-plot { min-height: 120px; }
+.chartblock-plot { padding: 4px 8px 0; }
+.chartblock-plot svg { display: block; width: 100%; height: auto; }
+.chartblock-legend, .chartblock-meta { padding: 0 12px; }
+.chartblock-meta { padding-bottom: 8px; overflow-wrap: anywhere; }
+.chartblock-foot { padding: 8px 12px; border-top: 1px solid var(--hairline); display: flex; gap: 12px; align-items: center; }
+.chartblock-caption { font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.chartblock[data-chart="unavailable"] .chartblock-status { color: var(--warning); }
+.chartblock-fallback .chartblock-why { margin: 8px 0 4px; }
