@@ -326,3 +326,10 @@ tool, a verb, a route to the host or a credential. Order of build: E6, the core 
 - How many trial cases a typical draft has: last night 0 of 27 cases matched any of 21 confirmed lessons, so most verdicts will
   start as `untested`. The first nights will say how often.
 - Night budget: the baseline block takes about 3 h of the 6.5 h window; trials get the rest.
+
+## Correction (2026-12-15, while planning)
+
+E3 above says "the trials and E1 run CONCURRENTLY with the baseline on the lab model". That is wrong for the trials: a trial
+measures a lesson on the LIVE model, so trials run on the live model after the baseline, as section 3 says. The lab lane is
+the LAB model's own work (E1's model selection and candidate writing), and that is what runs concurrently with the baseline
+during the E3 week and is measured. Plan Ruling 1.
