@@ -30,7 +30,10 @@ const WEB = join(DEV, "../web");
 const FOLDER = process.argv[2] === "--folder" ? process.argv[3] : null;
 if (process.argv[2] === "--folder" && !FOLDER) throw new Error("--folder needs a directory");
 const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // pass a path to write elsewhere
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["metrics", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
+// Atlas wave A integration: highlight (Task 12, imports nothing), richtext (Task 12, imports core and highlight) and
+// chartblock (Task 14, imports core and metrics) are bundled in the plan's order. Nothing imports them yet: Tasks 9/13
+// wire them into chat.js and app.js; until then they are in the bundle so the transform checks their imports.
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["highlight", WEB], ["approvals", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops

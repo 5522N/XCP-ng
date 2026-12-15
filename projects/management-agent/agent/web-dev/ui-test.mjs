@@ -337,6 +337,21 @@ await ev(`(() => { const i = document.querySelector("#new-conv-name"); i.value =
 check("3b: a new conversation named incident-* is refused (the rail stays on ops)", /read-only/.test(await ev(`document.querySelector("#new-conv-name").validationMessage`)) && (await ev(`document.querySelector("#conv-title").textContent`)) === "ops");
 await ev(`(document.querySelector("#new-conv-name").value = "", document.querySelector("#new-conv-name").setCustomValidity(""), true)`);
 
+// Atlas phase 2 Task 8 (mock-api/mock-sim): the long-run fixture opens on its newest 200 entries behind a gap row, and a
+// request id posted twice (window.__mock.post repeats one; the composer makes a new id per send) records one exchange only.
+// Part 1 runs once over one page, so the fixed id is fresh here. Ops ends selected with two more messages: no later check
+// counts ops messages absolutely (the composer checks further down count relative to their own start).
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("long-run")).click(), true`); await wait(1200);
+check("mock: a long conversation opens on its newest 200 entries with a gap event",
+	/before #251/.test(await ev(`document.querySelector("#transcript .gap")?.textContent ?? ""`)), await ev(`document.querySelector("#transcript .gap")?.textContent ?? "no gap row"`));
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("ops")).click(), true`); await wait(800);
+const rid0 = await ev(`document.querySelectorAll("#transcript .msg").length`);
+const ridA = await ev(`window.__mock.post("ops", "Same id twice", "ui-rid-1")`); await wait(2500);
+const rid1 = await ev(`document.querySelectorAll("#transcript .msg").length`);
+const ridB = await ev(`window.__mock.post("ops", "Same id twice", "ui-rid-1")`); await wait(2500);
+const rid2 = await ev(`document.querySelectorAll("#transcript .msg").length`);
+check("mock: a repeated request id adds no entry", ridA === 200 && ridB === 200 && rid1 === rid0 + 2 && rid2 === rid1, `${ridA}/${ridB} ${rid0} → ${rid1} → ${rid2}`);
+
 // Phase 12: the hardware section of the host tab (GET /v1/hardware through the "hardware" view verb).
 await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);
 check("hardware: the section renders on the host tab", (await ev(`!!document.querySelector("#tab-host #hw")`)) === true && /hardware/.test(await ev(`document.querySelector("#tab-host").textContent`)));
