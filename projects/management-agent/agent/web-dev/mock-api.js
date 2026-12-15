@@ -5,19 +5,21 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, mockBios, mockAudit, mockMemory, mockMemoryHistory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST, MOCK_EXPLAIN } from "./fixtures.js";
+import { MOCK_VMS, mockBios, mockAudit, mockMemory, mockMemoryHistory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST, MOCK_EXPLAIN, MOCK_LONG_RUN } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
 const TRIAGE = [{ id: 1, role: "user", text: "Alert from guard: sbx-alpha-03 probed 14 ports on the backend network." }, { id: 2, role: "assistant", text: "**Lead:** the probes came from a port scanner started inside the sandbox at 18:51. It was contained (paused) at 18:52; nothing reached the backend VMs. Releasing it needs the owner's Touch ID." }];
 const transcripts = new Map([["ops", MOCK_TRANSCRIPT.slice()], ["triage", TRIAGE], ["lab-03-setup", []], ["old-drill", [{ id: 1, role: "user", text: "Run the restore drill on test-arch-01." }]],
 	// Task 3b: a per-incident triage conversation (read-only in the console; the agent refuses messages to it).
-	["incident-guard-web-01-1", [{ id: 1, role: "assistant", text: "SUMMARY: expected: a planned scan of web-01." }]]]);
+	["incident-guard-web-01-1", [{ id: 1, role: "assistant", text: "SUMMARY: expected: a planned scan of web-01." }]],
+	// Atlas phase 2 Task 8: a 450-entry conversation (the stream opens on its newest 200 with a gap; older pages by ?before=).
+	["long-run", MOCK_LONG_RUN.slice()]]);
 // Archiving (agent src/archive.ts): "old-drill" starts archived by the automatic sweep; the rules mirror the agent's
 // (ops refused, unknown names refused, a message restores). lastUsed: hours since each conversation was used.
 const PROTECTED = ["ops", "watch", "triage"];
 const archived = new Map([["old-drill", { at: new Date(Date.now() - 2 * 86400_000).toISOString(), by: "auto" }]]);
-const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130, "incident-guard-web-01-1": 2 };
+const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130, "incident-guard-web-01-1": 2, "long-run": 1 };
 const convRows = () => [...transcripts.keys()].sort((a, b) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map((k) => {
 	const a = archived.get(k);
 	return { name: k, id: MOCK_MISC.conversations[k] ?? transcripts.get(k).length, last_active: new Date(Date.now() - (lastUsedH[k] ?? 0) * 3600_000).toISOString(),
@@ -27,7 +29,10 @@ export const transcriptOf = (conv) => transcripts.get(conv) ?? [];
 const listeners = new Set();
 /** Subscribe to stream events: fn(type, data, conv). */
 export function onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); }
-let nextId = 100;
+// Entry ids rise across every conversation (as pi-durable's do), always above the highest fixture id: a new entry of
+// long-run (ids up to 450) must come after its last one, or a stream's "id > last" filter would drop it.
+let lastId = Math.max(999, ...[...transcripts.values()].flat().map((e) => e.id));
+const newId = () => ++lastId;
 
 const json = (body, status = 200) => Promise.resolve({ status, body: structuredClone(body) });
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
@@ -242,6 +247,9 @@ export async function mockApi(path, opts = {}) {
 	await delay(60 + Math.random() * 120);
 	if (p === "/api/explain" || p.startsWith("/api/explain/")) return mockExplain(p, method, body, url);
 	if (method === "GET") {
+		// Atlas phase 2 Task 8: a conversation's entries, ?before= as Task 7's ui.ts route and ?after= as main.ts's.
+		const ent = p.match(/^\/api\/conversations\/([^/]+)\/entries$/);
+		if (ent) return entriesRoute(decodeURIComponent(ent[1]), url.searchParams);
 		if (p === "/api/conversations") return json(Object.fromEntries([...transcripts.keys()].map((k) => [k, MOCK_MISC.conversations[k] ?? transcripts.get(k).length])));
 		if (p === "/api/conversations/list") return json({ auto_days: 3, protected: PROTECTED, conversations: convRows() });
 		if (p === "/api/status") return json(MOCK_MISC.status);
@@ -360,18 +368,186 @@ export async function mockApi(path, opts = {}) {
 		if (conv.startsWith("incident-")) return { status: 403, body: { error: "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)" } };
 		// I4 (final fix wave): explain-* too (archive.ts EXPLAIN_READ_ONLY).
 		if (conv.startsWith("explain-")) return { status: 403, body: { error: "explain-* conversations are read-only: they belong to Explain this; ask a follow-up in the explanation's panel, or ask in another conversation (for example ops)" } };
+		// Atlas phase 2 Task 8: every attempt is logged (what the console sent), then the send mode decides what happens.
+		const rid = typeof body.request_id === "string" ? body.request_id : null, mode = send.mode;
+		sendLog.push({ conv, request_id: rid, text: body.text, mode, at: Date.now() });
+		if (mode === "network") throw new TypeError("Failed to fetch"); // never reached the agent: nothing recorded
+		if (mode === "slow") await delay(3000); // the whole request takes 3 s; the entry is recorded when it lands
+		// A repeated request id is the same submission (pi-durable's requestId): accepted again, no second entry, no reply run.
+		const key = rid ? `${conv}\n${rid}` : null;
+		if (key && seenRequests.has(key)) return json({ accepted: true, duplicate: true });
+		if (key) seenRequests.add(key);
 		archived.delete(conv); // a message to an archived conversation restores it (as the agent does)
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
 		const t = transcripts.get(conv);
-		const user = { id: nextId++, role: "user", text: body.text };
+		const user = { id: newId(), role: "user", text: body.text };
 		t.push(user); emit("entries", [user], conv);
 		emit("live", { busy: true, partial: "Looking at the inventory", tools: [{ name: "vm_inventory", status: "running" }] }, conv);
-		setTimeout(() => { const a = { id: nextId++, role: "assistant", text: "This is the **mock-up**: no agent is behind it. In the console the agent would answer here, using `vm_inventory` for patch levels and watched units." }; t.push(a); emit("entries", [a], conv); emit("live", { busy: false }, conv); }, 1800);
+		setTimeout(() => { const a = { id: newId(), role: "assistant", text: "This is the **mock-up**: no agent is behind it. In the console the agent would answer here, using `vm_inventory` for patch levels and watched units." }; t.push(a); emit("entries", [a], conv); emit("live", { busy: false }, conv); }, 1800);
+		if (mode === "lost-reply") throw new TypeError("Failed to fetch"); // recorded, but the answer never came back
 		return json({ accepted: true });
 	}
 	return json({ error: `mock: no fixture for ${method} ${p}` }, 404);
 }
-function emit(type, data, conv) { for (const l of listeners) l(type, data, conv); }
+/** Send an event to every subscriber (the shim's streams, the dev server's SSE responses). A conversation's newest live
+ *  summary is kept, so a stream opened (or reopened) later starts from it, as ui.ts sends the watch's current value. */
+function emit(type, data, conv) { if (type === "live") liveNow.set(conv, data); for (const l of listeners) l(type, data, conv); }
+
+// ---- Atlas phase 2 Task 8: conversation simulations ----------------------------------------------------------------------
+// The seams the console's chat tests drive (window.__mock in the single-file mock-up, wired by mock-sim.js) and the parts
+// the dev server shares (S): the stream's backlog, the entries routes, the long-run fixture. Everything here is pure and
+// works under Node (web-dev/mock-sim-test.mjs drives it on a fake clock); nothing touches the DOM at import.
+
+const liveNow = new Map(); // conv -> the newest live summary emitted
+const seenRequests = new Set(); // `${conv}\n${request_id}` of every recorded send
+/** Every POST …/messages the console made, in order (also the failed ones): { conv, request_id, text, mode, at }. */
+export const sendLog = [];
+const send = { mode: "ok" };
+const SEND_MODES = ["ok", "network", "lost-reply", "slow"];
+/** How the next sends behave until changed: "ok"; "network" (rejects with a TypeError, nothing recorded); "lost-reply"
+ *  (records the user entry and runs the reply, then rejects with a TypeError); "slow" (the request takes 3 s). */
+export function sendMode(mode) { if (!SEND_MODES.includes(mode)) throw new Error(`sendMode: one of ${SEND_MODES.join(", ")}`); send.mode = mode; return true; }
+
+const BACKLOG = 200;
+/** The stream's opening backlog, exactly as ui.ts: `after` counts only when it is 1-15 digits (else 0); the NEWEST 200
+ *  entries after it, oldest first; and when exactly 200 came back a gap { before: first id } (ui.ts sends it then even if
+ *  nothing older exists: the same quirk here). → { gap: { before } | null, entries } */
+export function streamBacklog(conv, afterRaw) {
+	const after = /^[0-9]{1,15}$/.test(String(afterRaw ?? "0")) ? Number(afterRaw) : 0;
+	const entries = transcriptOf(conv).filter((e) => e.id > after).slice(-BACKLOG);
+	return { gap: entries.length === BACKLOG ? { before: entries[0].id } : null, entries };
+}
+/** The live summary a newly opened stream sends after its backlog (idle unless a run is under way). */
+export const liveOf = (conv) => liveNow.get(conv) ?? { busy: false };
+
+/** GET /api/conversations/<name>/entries. With ?before= as Task 7's ui.ts route: before 1-15 digits (not 0), limit 0-999
+ *  (default 100, clamped to 1..200), the entries just below `before` ascending, `more` when older ones remain; before with
+ *  after is 400. Without before as main.ts's route: after 0 or a positive integer, limit a positive integer (default 50,
+ *  at most 200), the entries after `after` ascending, no `more`. An unknown conversation is 404 either way. */
+function entriesRoute(name, q) {
+	const bad = (error) => json({ error }, 400);
+	const has = (k) => q.get(k) !== null;
+	if (has("before")) {
+		if (has("after")) return bad("before and after cannot be combined");
+		if (!/^[1-9][0-9]{0,14}$/.test(q.get("before"))) return bad("before must be a positive integer");
+		if (has("limit") && !/^[0-9]{1,3}$/.test(q.get("limit"))) return bad("limit must be 0-999");
+	}
+	if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name) || !transcripts.has(name)) return json({ error: `no conversation called ${name}` }, 404);
+	const all = transcriptOf(name);
+	if (has("before")) {
+		const before = Number(q.get("before")), limit = Math.min(Math.max(has("limit") ? Number(q.get("limit")) : 100, 1), 200);
+		const older = all.filter((e) => e.id < before);
+		return json({ conversation: name, entries: older.slice(-limit), more: older.length > limit });
+	}
+	const posInt = (v) => (/^[0-9]{1,15}$/.test(v) && Number(v) >= 1 ? Number(v) : NaN);
+	const afterRaw = q.get("after") ?? "0", after = afterRaw === "0" ? 0 : posInt(afterRaw);
+	if (Number.isNaN(after)) return bad("after must be a positive integer");
+	const limitN = posInt(q.get("limit") ?? "50");
+	if (Number.isNaN(limitN)) return bad("limit must be a positive integer");
+	return json({ conversation: name, entries: all.filter((e) => e.id > after).slice(0, Math.min(limitN, 200)) });
+}
+
+/** Record new durable entries in a conversation (ids assigned) and stream them in ONE entries event. */
+function addDurable(conv, parts) {
+	if (!transcripts.has(conv)) transcripts.set(conv, []);
+	const added = parts.map((x) => ({ ...x, id: newId() }));
+	transcripts.get(conv).push(...added);
+	if (added.length) emit("entries", added, conv);
+	return added;
+}
+/** n new durable entries at once (alternating owner and agent lines), as if another client or a run wrote them. → their ids */
+export function appendEntries(conv, n) {
+	const parts = Array.from({ length: Math.max(0, Math.min(Number(n) || 0, 1000)) }, (_, i) => (i % 2 ? { role: "assistant", text: `Appended answer ${i + 1}.` } : { role: "user", text: `Appended question ${i + 1}.` }));
+	return addDurable(conv, parts).map((e) => e.id);
+}
+
+/** A scripted agent run. Each step: { at: ms after the call, busy?, partial?, tools?, compacting?, retry?, failure?,
+ *  entries? }. A step with `entries` (entry shapes without ids, e.g. { role: "assistant", text, tool_calls? } or
+ *  { role: "toolResult", tool, text }) records them as durable entries at that time; a step with a boolean `busy` then
+ *  emits a live event in ui.ts's liveSummary shape ({ busy, partial, tools, retry?, compacting?, failure? }; partial
+ *  defaults to "", tools to []). Several assistant entries in one run are simply several steps with entries. */
+export function streamRun(conv, script) {
+	for (const step of Array.isArray(script) ? script : []) {
+		setTimeout(() => {
+			if (Array.isArray(step.entries) && step.entries.length) addDurable(conv, step.entries);
+			if (typeof step.busy === "boolean") {
+				const live = { busy: step.busy, partial: typeof step.partial === "string" ? step.partial : "", tools: Array.isArray(step.tools) ? step.tools : [] };
+				for (const k of ["retry", "compacting", "failure"]) if (typeof step[k] === "string") live[k] = step[k];
+				emit("live", live, conv);
+			}
+		}, Math.max(0, Number(step.at) || 0));
+	}
+	return true;
+}
+
+// ---- the EventSource look-alike (the shim installs it as the mock-up's stream transport) ---------------------------------
+const OPEN_MS = 50; // a new stream opens this long after it is made (as the old shim did)
+const streams = new Set(); // every stream not yet closed: dropStream's targets
+/** An EventSource look-alike for /api/conversations/<name>/stream?after=N: CONNECTING, then OPEN with onopen, the
+ *  backlog (gap, entries) for the ORIGINAL url's after, and the live summary; then relays emitted events, entries only
+ *  past the last id it sent (as ui.ts's watch). readyState 0/1/2 as EventSource (CONNECTING/OPEN/CLOSED). */
+export function mockStream(url) {
+	const u = new URL(url, "http://mock.invalid");
+	const conv = decodeURIComponent(u.pathname.match(/\/api\/conversations\/([^/]+)\/stream/)?.[1] ?? "ops");
+	const handlers = {};
+	let off = null, last = 0, gen = 0;
+	const fire = (t, d) => (handlers[t] ?? []).slice().forEach((f) => f({ type: t, data: JSON.stringify(d) }));
+	const es = {
+		url, conv, readyState: 0, onopen: null, onerror: null,
+		addEventListener: (t, f) => { (handlers[t] ??= []).push(f); },
+		removeEventListener: (t, f) => { handlers[t] = (handlers[t] ?? []).filter((x) => x !== f); },
+		close() { gen++; off?.(); off = null; es.readyState = 2; streams.delete(es); },
+	};
+	/** Open (or reopen after a transient drop): replay from the ORIGINAL after, as a real EventSource reconnects. */
+	const open = (g) => {
+		if (g !== gen || es.readyState === 2) return;
+		es.readyState = 1; es.onopen?.({ type: "open" });
+		if (g !== gen) return; // closed from inside onopen
+		const b = streamBacklog(conv, u.searchParams.get("after"));
+		if (b.gap) fire("gap", b.gap);
+		const afterRaw = u.searchParams.get("after") ?? "0";
+		last = b.entries.length ? b.entries.at(-1).id : /^[0-9]{1,15}$/.test(afterRaw) ? Number(afterRaw) : 0; // as ui.ts's `last`
+		if (b.entries.length) fire("entries", b.entries);
+		fire("live", liveOf(conv));
+		off = onEvent((t, d, c) => {
+			if (c !== conv || es.readyState !== 1) return;
+			if (t === "entries") { const fresh = d.filter((e) => e.id > last); if (fresh.length) { last = fresh.at(-1).id; fire("entries", fresh); } }
+			else fire(t, d);
+		});
+	};
+	/** Drop the connection: "closed" (CLOSED, onerror, the console must reopen) or "transient" (CONNECTING, onerror,
+	 *  reopened by itself after ms with the original url). */
+	es.drop = (mode, ms) => {
+		gen++; off?.(); off = null;
+		es.readyState = mode === "closed" ? 2 : 0;
+		if (mode === "closed") streams.delete(es);
+		else { const g = gen; setTimeout(() => open(g), ms); }
+		es.onerror?.({ type: "error" });
+	};
+	streams.add(es);
+	const g = gen; setTimeout(() => open(g), OPEN_MS);
+	return es;
+}
+/** Drop every open stream of a conversation: "transient" (default; reconnects after ms, default 3 s, with the ORIGINAL
+ *  after and replays, duplicates included) or "closed" (stays CLOSED). → how many streams were dropped */
+export function dropStream(conv, mode = "transient", ms = 3000) {
+	if (mode !== "transient" && mode !== "closed") throw new Error('dropStream: mode "transient" or "closed"');
+	const hit = [...streams].filter((es) => es.conv === conv);
+	for (const es of hit) es.drop(mode, ms);
+	return hit.length;
+}
+
+/** While on, Storage.prototype.setItem (or the given prototype's) throws a QuotaExceededError, as a full or blocked store
+ *  does; off puts the real one back. Turning it on twice keeps the real one. */
+const realSetItem = new WeakMap();
+export function storageFail(on, proto = globalThis.Storage?.prototype) {
+	if (!proto) return false;
+	if (on && !realSetItem.has(proto)) {
+		realSetItem.set(proto, proto.setItem);
+		proto.setItem = function () { const e = new Error("mock: storage is full or blocked"); e.name = "QuotaExceededError"; throw e; };
+	} else if (!on && realSetItem.has(proto)) { proto.setItem = realSetItem.get(proto); realSetItem.delete(proto); }
+	return true;
+}
 /** Test hook: delete a VM from the fixtures (as if destroyed while the console is open). */
 export function removeVm(vm) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const i = a.findIndex((x) => (x.name ?? x.vm) === vm); if (i >= 0) a.splice(i, 1); } return true; }
 /** Test hook (web-dev/scene3d-test.mjs via mock-sim.js): view verbs that answer 502, to test a failing source. */

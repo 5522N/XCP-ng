@@ -386,6 +386,33 @@ export const MOCK_TRANSCRIPT = [
 	{ id: 7, kind: "pi.compaction", role: "user", text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\n- Patch **db-01** and check `web-02`\n\n## Progress\n### Done\n- [x] Rebooted db-01 (approved with Touch ID)\n- [ ] Re-read the inventory\n\n> waiting for the 6-hourly collection\n\n<img src=x onerror=alert(1)>\n</summary>" },
 ];
 
+/** Atlas phase 2 Task 8: the "long-run" conversation, 450 entries (ids 1..450), so the console's long-conversation paths
+ *  can be exercised: the stream opens on the newest 200 with a "gap" event, and older pages come from
+ *  GET …/entries?before=. Built deterministically (no clock, no random), in rounds of four entries: the owner's question,
+ *  the agent's tool call, the tool's result and the agent's answer; the last round is cut short at 450. Invented guest
+ *  names from the fleet fixture only, and no addresses at all. */
+export const MOCK_LONG_RUN = (() => {
+	const vms = ["web-01", "db-01", "mail-01", "cache-01", "dns-01", "web-02", "db-02"];
+	const asks = [
+		["vm_inventory", (vm) => `Is ${vm} up to date with its security updates?`, (vm, n) => `${vm} has ${n % 4} security update${n % 4 === 1 ? "" : "s"} pending and does not need a reboot.`],
+		["vm_get", (vm) => `What state is ${vm} in right now?`, (vm) => `${vm} is running; its guest agent answered a minute ago.`],
+		["metrics_query", (vm) => `Has ${vm}'s CPU load changed over the last six hours?`, (vm, n) => `${vm} averaged ${10 + (n % 30)} % CPU over the last six hours, with no stretch out of the ordinary.`],
+		["vm_availability", (vm) => `How available has ${vm} been this week?`, (vm, n) => `${vm} was up ${(99 + (n % 10) / 10).toFixed(1)} % of the week; the only outage was planned (the monthly patch run).`],
+	];
+	const out = [];
+	for (let round = 0; out.length < 450; round++) {
+		const vm = vms[round % vms.length], [tool, q, a] = asks[round % asks.length];
+		const steps = [
+			{ role: "user", text: `${q(vm)} (question ${round + 1})` },
+			{ role: "assistant", text: "", tool_calls: [{ name: tool, arguments: { name: vm } }] },
+			{ role: "toolResult", tool, text: JSON.stringify({ vm, round: round + 1, ok: true }) },
+			{ role: "assistant", text: a(vm, round) },
+		];
+		for (const s of steps) if (out.length < 450) out.push({ id: out.length + 1, ...s });
+	}
+	return out;
+})();
+
 /** The usual live case between fresh dom0 reads: no tempC on this tick, the last real ssacli sample (52 C) taken 3 minutes
  *  ago in ctrl_last, which the panel shows with its age. */
 export function mockHardwareBetween() {

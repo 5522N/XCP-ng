@@ -13,7 +13,7 @@ import { createServer } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { dirname, join, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mockApi, onEvent, transcriptOf } from "./mock-api.js";
+import { mockApi, onEvent, streamBacklog, liveOf } from "./mock-api.js";
 import { MOCK_RESTORE_SHOT } from "./fixtures.js";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
@@ -36,9 +36,21 @@ createServer(async (req, res) => {
 		if (stream) {
 			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", ...SECURITY_HEADERS });
 			const conv = decodeURIComponent(p.split("/")[3]);
-			const send = (type, data, c = conv) => { if (c === conv) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
-			send("entries", transcriptOf(conv)); send("live", { busy: false });
-			const off = onEvent(send); req.on("close", off);
+			// As ui.ts (Atlas phase 2 Task 8): the newest 200 entries after ?after=, a gap event first when 200 came back,
+			// the conversation's current live summary, then new entries past the last id sent and every live event.
+			const b = streamBacklog(conv, url.searchParams.get("after"));
+			const afterRaw = url.searchParams.get("after") ?? "0";
+			let last = b.entries.length ? b.entries.at(-1).id : /^[0-9]{1,15}$/.test(afterRaw) ? Number(afterRaw) : 0;
+			const write = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+			if (b.gap) write("gap", b.gap);
+			if (b.entries.length) write("entries", b.entries);
+			write("live", liveOf(conv));
+			const off = onEvent((type, data, c) => {
+				if (c !== conv) return;
+				if (type === "entries") { const fresh = data.filter((e) => e.id > last); if (fresh.length) { last = fresh.at(-1).id; write("entries", fresh); } }
+				else write(type, data);
+			});
+			req.on("close", off);
 			return;
 		}
 		// Ruling M: the signed-in boot screenshot route (ui.ts) answers the fixture's placeholder PNG as image/png, so the real
@@ -51,7 +63,11 @@ createServer(async (req, res) => {
 		}
 		let body = "";
 		for await (const c of req) body += c;
-		const r = await mockApi(p + url.search, { method: req.method, body: body || undefined });
+		// A send mode that fails the request (mock-api.js sendMode "network" or "lost-reply") rejects: the socket is destroyed
+		// with no answer, so the page's fetch() rejects with a TypeError as on a real network failure.
+		let r;
+		try { r = await mockApi(p + url.search, { method: req.method, body: body || undefined }); }
+		catch { res.destroy(); return; }
 		res.writeHead(r.status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS });
 		res.end(JSON.stringify(r.body));
 		return;

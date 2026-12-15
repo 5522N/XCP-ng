@@ -2,8 +2,8 @@
 // no network access, inside the single-file mock-up that build-mockup.mjs writes. Never loaded by the served console.
 //
 // What it fakes: every GET the console makes (/api/conversations, /api/status, /api/view/<verb>, /api/watch,
-// /api/approvals), the conversation stream (an EventSource look-alike that replays MOCK_TRANSCRIPT and answers new
-// messages with a canned reply), POST /api/inventory/refresh (started, then 409 while "running", then 429 for 2 min, as
+// /api/approvals), the conversation stream (mock-api.js's EventSource look-alike: the newest 200 entries after ?after=,
+// a gap event, then relayed entries and live events; new messages get a canned reply), POST /api/inventory/refresh (started, then 409 while "running", then 429 for 2 min, as
 // the contract says), the emergency stop/release POSTs and the console's deny. (No Touch ID stand-in any more: since roadmap
 // 3.2 stage 2 the console approves nothing, so nothing in it calls WebAuthn.)
 //
@@ -13,7 +13,7 @@
 
 import { setTransport, hooks, $, media } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC } from "./fixtures.js";
-import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
+import { mockApi, mockStream, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -27,16 +27,8 @@ if (hash.size) {
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 
-/** An EventSource look-alike: replays the transcript once, then relays emit() calls. */
-function mockStream(url) {
-	const conv = decodeURIComponent(url.match(/\/api\/conversations\/([^/]+)\/stream/)?.[1] ?? "ops");
-	const handlers = {};
-	const es = { readyState: 1, onopen: null, onerror: null, addEventListener: (t, f) => { (handlers[t] ??= []).push(f); }, close() { off(); es.readyState = 2; } };
-	const fwd = (t, d, c = conv) => { if (c === conv) (handlers[t] ?? []).forEach((f) => f({ data: JSON.stringify(d) })); };
-	const off = onEvent(fwd);
-	setTimeout(() => { es.onopen?.(); fwd("entries", transcriptOf(conv)); fwd("live", { busy: false }); }, 50);
-	return es;
-}
+// The EventSource look-alike lives in mock-api.js (mockStream, Atlas phase 2 Task 8), so Node tests can drive it: it honours
+// ?after=, sends the newest 200 with a "gap" event as ui.ts does, and can be dropped (mock-sim.js's dropStream).
 setTransport({ api: mockApi, stream: mockStream });
 
 // "Sign out" would navigate to / (nothing there in a file): swallow it in the mock-up.
