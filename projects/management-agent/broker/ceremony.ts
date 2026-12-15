@@ -181,6 +181,14 @@ export type CeremonyMemory = {
 	/** RSI R1 Task 2: the suspended heads (memory.ts suspended): a retract, supersede or reinstate draft may name one, and the page
 	 *  shows it as the entry the draft replaces. Optional: a store without it has none (every target must then be current). */
 	suspended?: () => any[];
+	/** RSI R1 Task 5 (controller's ruling T2d): the store's dry run of a batch (memory.ts prepare: the lines it WOULD write, each
+	 *  built on the ones before; nothing written). The review step runs it so drafts that rule each other out (a retract and a
+	 *  reinstate of one head, a retract and a supersede) are refused BEFORE any Touch ID. Optional: without it the confirm's
+	 *  own prepare still refuses such a batch (nothing written). */
+	prepare?: (items: { kind: string; content: MemoryContent | null; meta: Record<string, unknown> }[]) => any[];
+	/** RSI R1 Task 5: a draft's TRIAL line (trials.ts trialCard), or null. Evidence for the owner's eyes, like `evidence`: never
+	 *  part of the batch hash, so a trial landing between review and confirm does not void a batch. Optional. */
+	trialOf?: (draft: any) => unknown | null;
 	write: (items: { kind: "entry" | "supersede" | "retract" | "reinstate"; content: MemoryContent | null; meta: Record<string, unknown> }[],
 		rec: { author: "owner"; drafts: string[]; assertion: Record<string, unknown>; content_hash: string }) => Promise<any[]>;
 };
@@ -340,7 +348,7 @@ export function createCeremony(d: CeremonyDeps) {
 	let memQueue: Promise<unknown> = Promise.resolve();
 	const serial = <T>(fn: () => Promise<T> | T): Promise<T> => { const r = memQueue.then(fn, fn); memQueue = r.then(() => {}, () => {}); return r; };
 	/** The page's view of one draft (memory.ts MemoryDraft without anything else): the text fields as stored, the source as text. */
-	function draftCard(x: any, current: Map<string, any>, suspended: Map<string, any> = new Map()) {
+	function draftCard(x: any, current: Map<string, any>, suspended: Map<string, any> = new Map(), trialOf?: (d: any) => unknown | null) {
 		const src = x?.source && typeof x.source === "object" ? x.source : {};
 		// Fix round 1 (review I1): a supersede or retract draft carries the CURRENT entry it replaces, from the broker's own file
 		// (the owner reads what the Touch ID replaces); null when that entry is no longer current (the draft cannot be confirmed).
@@ -354,7 +362,33 @@ export function createCeremony(d: CeremonyDeps) {
 			source: { conversation: src.conversation, ...(src.submission !== undefined ? { submission: src.submission } : {}), by: src.by },
 			// Controller's ruling (Task 5 review): what backs the draft, for the owner's eyes only (the page shows it as text under
 			// "Backed by"); never part of the entry nor of the purpose hash.
-			...(x.evidence && typeof x.evidence === "object" ? { evidence: { alerts: Array.isArray(x.evidence.alerts) ? x.evidence.alerts : [], plans: Array.isArray(x.evidence.plans) ? x.evidence.plans : [] } } : {}) };
+			...(x.evidence && typeof x.evidence === "object" ? { evidence: { alerts: Array.isArray(x.evidence.alerts) ? x.evidence.alerts : [], plans: Array.isArray(x.evidence.plans) ? x.evidence.plans : [] } } : {}),
+			// RSI R1 Task 5: the draft's TRIAL line (spec section 5), evidence like the above: shown, never hashed.
+			...trialField(x, trialOf) };
+	}
+	/** The card's `trial` field from CeremonyMemory.trialOf (absent when the store gives none or it fails). */
+	function trialField(x: any, trialOf?: (d: any) => unknown | null): { trial?: unknown } {
+		if (!trialOf) return {};
+		try { const t = trialOf(x); return t ? { trial: t } : {}; } catch { return {}; }
+	}
+	/** RSI R1 Task 5 (ruling T2d): a placeholder with the shape of a kept passkey assertion, ONLY for the review step's dry run
+	 *  (memory.ts build checks an owner line's assertion by shape). Never written, never verified, never sent anywhere. */
+	const DRY_ASSERTION = { credential: "dry-run", purpose: "dry-run", nonce: "dry-run", authenticatorData: "dry-run", clientDataJSON: "dry-run", signature: "dry-run" };
+	/** Ruling T2d: refuse a batch whose drafts rule each other out, with words the owner can act on, by running the store's own
+	 *  prepare over the batch WITHOUT writing. Drafts naming the same head are named; any other refusal of the dry run keeps the
+	 *  store's words. Called by the review step (and again by confirm) before any challenge is issued. */
+	function refuseClashes(m: CeremonyMemory, drafts: any[], contents: MemoryContent[]): void {
+		if (!m.prepare) return;
+		const items = drafts.map((dr: any, i: number) => ({ kind: dr.kind, content: repeatsHead(dr.kind) ? null : contents[i],
+			meta: { author: "owner", draft: dr.id, assertion: DRY_ASSERTION, ...(dr.target !== undefined ? { target: dr.target } : {}), ...(dr.reason !== undefined ? { reason: dr.reason } : {}) } }));
+		try { m.prepare(items); } catch (e: any) {
+			if (!(e instanceof MemoryError)) throw e;
+			const byTarget = new Map<string, string[]>();
+			for (const dr of drafts) if (dr.kind !== "entry" && typeof dr.target === "string") byTarget.set(dr.target, [...(byTarget.get(dr.target) ?? []), `${dr.id} (${dr.kind})`]);
+			const clash = [...byTarget.entries()].find(([, ds]) => ds.length > 1);
+			if (clash) throw new CeremonyError(409, `${clash[1].join(", ")} all name ${clash[0]} and rule each other out: confirming one changes ${clash[0]} so the others no longer fit. Tick only one of them (dismiss the others). Nothing was asked for and nothing was written.`);
+			throw new CeremonyError(e.status === 400 || e.status === 404 ? e.status : 409, `${e.message}: nothing was asked for and nothing was written`);
+		}
 	}
 	const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
 	/** RSI R1 Task 2: the head a supersede, retract or reinstate draft names, as the store's build() would accept it NOW: supersede
@@ -418,6 +452,8 @@ export function createCeremony(d: CeremonyDeps) {
 		});
 		// Fix round 1 (controller's addition): the hash covers each item's kind and target with its content (memory.ts batchHash),
 		// the same form memoryWrite checks and the audit verifier recomputes. The purpose string's format is unchanged.
+		// RSI R1 Task 5 (ruling T2d): drafts that rule each other out are refused here, at review, before any Touch ID.
+		refuseClashes(m, drafts, contents);
 		const hash = batchHash(drafts.map((x, i) => ({ kind: x.kind, ...(x.kind !== "entry" ? { target: x.target } : {}), ...contents[i] })));
 		return { ids, drafts, contents, hash, purpose: memoryPurpose(ids, hash) };
 	}
@@ -470,7 +506,7 @@ export function createCeremony(d: CeremonyDeps) {
 			const byId = new Map(open.map((x: any) => [x.id, x]));
 			const current = new Map<string, any>(memCall(() => m.current()).map((e: any) => [e.id, e]));
 			const suspended = memCall(() => suspendedMap(m));
-			return { origin, rp_id: RP_ID, drafts: order.map((id) => draftCard(byId.get(id), current, suspended)),
+			return { origin, rp_id: RP_ID, drafts: order.map((id) => draftCard(byId.get(id), current, suspended, m.trialOf)),
 				limits: { title: TITLE_MAX, cause: CAUSE_MAX, fix: FIX_MAX, batch: MEMORY_BATCH_MAX }, audit: footer() };
 		}],
 	];

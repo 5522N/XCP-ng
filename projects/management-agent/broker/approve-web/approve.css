@@ -127,3 +127,9 @@ textarea.input { height: auto; min-height: var(--control-h); padding: var(--sp-2
   .meta-row { grid-template-columns: 1fr; gap: var(--sp-1); }
 }
 @media (prefers-reduced-motion: reduce) { .btn { transition: none; } }
+/* RSI R1 Task 5: a draft card's TRIAL line (the lesson replayed with and without it) and the batch sentence above Touch ID.
+   Hurts and floor lines use the warning colour; the text itself is the broker's, set as text. */
+.trial-line { display: flex; align-items: baseline; gap: var(--sp-2); margin: var(--sp-2) 0 0; font-family: var(--font-mono); font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
+.trial-line.trial-warn .trial-text { color: var(--warning-text); }
+.trial-earlier { margin: var(--sp-1) 0 0; overflow-wrap: anywhere; }
+.trial-batch { color: var(--warning-text); }

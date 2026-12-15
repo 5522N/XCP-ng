@@ -16,6 +16,10 @@
 //     history at the top of the tab instead. No form, input or button: only native <details> disclosures.
 //   * Served without sign-in like every root .js: no site values and no secrets here (placeholders only in web-dev/).
 //   * No inline style attributes (CSP): every colour comes from app.css classes on the console's own tokens.
+//   * RSI R1 Task 5: each entry shows its newest lesson-trial verdict and night (the broker's word, from a fixed list; "origin
+//     unknown" when the trial may have included the incident the lesson came from), and the entries the broker's trial rule
+//     SUSPENDED are listed in their own group below the current ones (triage does not see them; the owner confirms the retract
+//     or reinstate draft on the broker page).
 
 import { $, h, view, fmtDate, hooks } from "./core.js";
 
@@ -105,16 +109,31 @@ function historyDisclosure(id) {
 	} }, h("summary", { class: "label mem-hist-sum", text: "history" }), body);
 }
 
+/** RSI R1 Task 5: the trial words the broker may give (memory-view.ts TRIAL_WORDS); anything else is not shown. */
+const TRIAL_WORDS = ["untested", "helps", "no clear effect", "hurts", "floor", "untested (stale)", "untested (changed since tested)"];
+const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** The entry's trial tag: "trial: hurts · 2026.12.16 · origin unknown", marked for hurts and floor; null when none. */
+function trialTag(e) {
+	const t = e && typeof e.trial === "object" && e.trial ? e.trial : null;
+	if (!t || !TRIAL_WORDS.includes(t.verdict)) return null;
+	const night = typeof t.night === "string" && NIGHT_RE.test(t.night) ? ` · ${t.night.replace(/-/g, ".")}` : "";
+	const bad = t.verdict === "hurts" || t.verdict === "floor";
+	return h("span", { class: `tag ${bad ? "warn" : "muted"} mem-trial${bad ? " mem-trial-bad" : ""}`, text: `trial: ${t.verdict}${night}${t.origin_unknown === true ? " · origin unknown" : ""}` });
+}
+
 /** One entry as a card: head (id, author, date, title; a supersede names the entry it replaces; Task 5's computed flags), then
  *  cause, fix, plans, references, the match it is chosen by and the computed figures. */
-function entryCard(e) {
+function entryCard(e, suspended = false) {
 	const id = String(e?.id ?? "");
-	return h("article", { class: `mem-entry${mstate.focus === id ? " is-focus" : ""}`, id: ID_RE.test(id) ? `mem-${id}` : null, "data-id": id },
+	// A suspended entry's card has its own class (mem-entry-suspended), so the current list's cards stay `.mem-entry` alone.
+	return h("article", { class: `${suspended ? "mem-entry-suspended" : "mem-entry"}${mstate.focus === id ? " is-focus" : ""}`, id: ID_RE.test(id) ? `mem-${id}` : null, "data-id": id },
 		h("div", { class: "mem-head" },
 			h("span", { class: "mono mem-id", text: id }),
 			h("span", { class: `tag muted mem-author${e?.author === "owner" ? " mem-owner" : ""}`, text: authorWords(e?.author) }),
 			h("span", { class: "mono mem-date", text: e?.date ? fmtDate(`${e.date}T00:00`).slice(0, 10) : "date unknown" }),
 			e?.kind === "supersede" && e?.target ? h("span", { class: "tag muted mem-replaces", text: `replaces ${e.target}` }) : null,
+			suspended ? h("span", { class: "tag warn mem-suspended-tag", text: "suspended" }) : null,
+			trialTag(e),
 			...insightTags(e)),
 		h("div", { class: "mem-title", text: e?.title || "untitled" }),
 		h("dl", { class: "mem-meta" },
@@ -141,10 +160,15 @@ export function memoryBlock(m) {
 			h("span", { class: "hint", text: drafts ? " waiting for your Touch ID" : " none waiting" })),
 		h("span", { class: "label muted", text: "confirm at" }),
 		h("span", {}, h("a", { id: "mem-approve", class: "mono", href: MEMORY_APPROVE, target: "_blank", rel: "noopener noreferrer", text: "localhost:8471/approve/memory" })));
-	const list = rows.length ? h("div", { id: "mem-list", class: "mem-list" }, rows.map(entryCard))
+	const list = rows.length ? h("div", { id: "mem-list", class: "mem-list" }, rows.map((e) => entryCard(e)))
 		: h("div", { class: "hint", text: "No confirmed entries yet. Claude Code adds entries from the Mac; triage's drafts become entries once you confirm them." });
+	// RSI R1 Task 5: the entries the broker's trial rule suspended, in their own group (only when there are any).
+	const sus = Array.isArray(m.suspended) ? m.suspended : [];
+	const susGroup = sus.length ? [h("div", { class: "section-label", text: `suspended by the trial rule · ${sus.length}` }),
+		h("div", { id: "mem-suspended", class: "mem-list mem-suspended" }, sus.map((e) => entryCard(e, true))),
+		h("div", { class: "hint", text: "Triage does not see a suspended entry. Nothing is deleted: confirm its reinstate draft (or its retract draft) on the broker page with Touch ID." })] : [];
 	return h("div", { id: "memory" }, label, meta,
-		h("div", { class: "section-label", text: `current entries · newest first · ${rows.length}` }), list,
+		h("div", { class: "section-label", text: `current entries · newest first · ${rows.length}` }), list, ...susGroup,
 		h("div", { class: "hint", text: "Read only. Triage cites an entry as 'matches memory m<id>'; memory never closes, quiets or acknowledges an alert. Superseded and retracted entries are not listed here (the broker serves current entries only): open an entry's history to see what it replaced, and a report's link to an entry that is no longer current shows that entry's history above." }),
 		h("div", { id: "mem-computed", class: "hint", text: typeof m.insight_at === "string"
 			? `Fix checks, contradiction flags and the obsolete list are computed by the agent from its kept incident reports (90 days) and alert ledger, last at ${fmtDate(m.insight_at)} UTC. They inform only.`
@@ -158,7 +182,7 @@ export async function renderMemory() {
 	body.replaceChildren(memoryBlock(m));
 	// Final review I4: a citation of an entry that is no longer current (superseded or retracted) has no card: its history is
 	// shown at the top instead, so the owner can see what replaced it or why it was retracted.
-	const cur = Array.isArray(m?.entries) ? m.entries.map((e) => e?.id) : [];
+	const cur = [...(Array.isArray(m?.entries) ? m.entries : []), ...(Array.isArray(m?.suspended) ? m.suspended : [])].map((e) => e?.id);
 	if (mstate.focus && m && m.error !== true && !cur.includes(mstate.focus)) {
 		const id = mstate.focus;
 		mstate.focus = null;

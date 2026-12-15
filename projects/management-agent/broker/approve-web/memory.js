@@ -12,6 +12,11 @@
 //      hash's first 8 hex beside the Touch ID button.
 //   2. Confirm: navigator.credentials.get (Touch ID) for that challenge, then POST /ceremony/memory/confirm with the same drafts.
 // Dismissing an open draft needs no passkey (POST /ceremony/memory/drafts/<id>/dismiss). Nothing here can act on the host.
+//
+// RSI R1 Task 5: each card carries ONE "TRIAL" line under its content (the broker's trials.ts trialCard: the lesson replayed with
+// and without it on past cases; spec section 5), as text. Hurts and floor lines are marked in the warning colour, never
+// pre-unticked or hidden: the owner still decides. When the ticked drafts include a hurts or floor verdict, one sentence above
+// the Touch ID button says how many. The trial line is evidence, like "backed by": it is not part of what Touch ID signs.
 import { $, api, assertWith, callout, el, fmtTime, initTheme, left, renderAudit, visible } from "/approve/common.js";
 
 /** A list typed into one field ("a, b c") as its items. */
@@ -42,6 +47,8 @@ function rows(pairs) {
 /** RSI R1 Task 2: the draft kinds whose content repeats the entry they name (never edited here): a retract, and a reinstate of a
  *  suspended entry. */
 const repeatsHead = (kind) => kind === "retract" || kind === "reinstate";
+/** RSI R1 Task 5: a card's trial block when it has the expected shape (text, warn), else null. */
+const trialOf = (x) => (x && typeof x.trial === "object" && x.trial && typeof x.trial.text === "string" ? { text: x.trial.text, warn: x.trial.warn === true, earlier: x.trial.earlier } : null);
 /** The tag's colour per kind: a retract removes (bad), a supersede changes (warn), a reinstate gives a suspended entry back (ok). */
 const kindTag = (kind) => (kind === "retract" ? "bad" : kind === "supersede" ? "warn" : kind === "reinstate" ? "ok" : "");
 
@@ -86,6 +93,15 @@ function draftBlock(x) {
 		add("match · subject", "subject", visible(m.subject ?? ""), false);
 	}
 	if ((x.refs ?? []).length) parts.push(rows([["refs", x.refs.join(", ")]]));
+	// RSI R1 Task 5: the TRIAL line (text only; the broker's words), marked when it hurts or breaks a floor, and up to two earlier
+	// nights' verdicts. Never part of the hash.
+	const tr = trialOf(x);
+	if (tr) {
+		const line = el("p", `trial-line${tr.warn ? " trial-warn" : ""}`, undefined, el("span", `tag${tr.warn ? " warn" : ""}`, "trial"), el("span", "trial-text", visible(tr.text)));
+		parts.push(line);
+		const earlier = (Array.isArray(tr.earlier) ? tr.earlier : []).filter((h) => typeof h?.verdict === "string" && typeof h?.night === "string").slice(0, 2);
+		if (earlier.length) parts.push(el("p", "label nocase muted trial-earlier", visible(`earlier nights: ${earlier.map((h) => `${h.verdict} ${h.night.replace(/-/g, ".")}`).join(" · ")}`)));
+	}
 	// Controller's ruling (Task 5 review): what backs the draft, as text only, under "Backed by". Never part of the entry.
 	const ev = x.evidence;
 	if (ev && ((ev.alerts ?? []).length || (ev.plans ?? []).length)) {
@@ -97,12 +113,19 @@ function draftBlock(x) {
 	dismiss.addEventListener("click", () => dismissDraft(x.id, dismiss));
 	parts.push(el("div", "row", undefined, dismiss));
 	forms.set(x.id, { pick, fields: f, kind: x.kind });
-	pick.addEventListener("change", () => unprepare());
+	pick.addEventListener("change", () => { unprepare(); updateTrialWarn(); });
 	for (const b of Object.values(f)) b.addEventListener("input", () => unprepare());
 	return el("section", "draft", undefined, ...parts);
 }
 
 let limits = { title: 100, cause: 1000, fix: 1000, batch: 20 };
+/** RSI R1 Task 5: the sentence above the Touch ID button while ticked drafts include a hurts or floor trial verdict. */
+const trialWarn = el("p", "body-sm trial-batch"); trialWarn.setAttribute("role", "note"); trialWarn.hidden = true;
+function updateTrialWarn() {
+	const n = selected().filter((id) => trialOf(drafts.find((x) => x.id === id))?.warn).length;
+	trialWarn.hidden = n === 0;
+	trialWarn.textContent = n === 0 ? "" : `${n} of the ticked drafts ${n === 1 ? "has" : "have"} a trial verdict of hurts or floor (marked TRIAL lines): in replay, triage did worse with ${n === 1 ? "it" : "them"}. You still decide.`;
+}
 const out = el("div", "", undefined); out.setAttribute("role", "status");
 const review = el("button", "btn", "review selected"); review.type = "button";
 const confirm = el("button", "btn accent", "confirm with touch id"); confirm.type = "button"; confirm.disabled = true;
@@ -213,7 +236,8 @@ async function load() {
 	if (!n) { $("#view").replaceChildren(...head, Object.assign(el("a", "label", "← approvals"), { href: "/approve/" })); return; }
 	const blocks = drafts.map(draftBlock);
 	const controls = el("div", "row confirm-row", undefined, review, confirm, el("span", "label muted", "content"), hex);
-	$("#view").replaceChildren(...head, ...blocks, controls, out,
+	updateTrialWarn();
+	$("#view").replaceChildren(...head, ...blocks, trialWarn, controls, out,
 		el("p", "body-sm", "The broker stores exactly the reviewed text and checks your Touch ID itself; the agent cannot change what you confirm here. Memory informs triage; it never acts."),
 		Object.assign(el("a", "label", "← approvals"), { href: "/approve/" }));
 }

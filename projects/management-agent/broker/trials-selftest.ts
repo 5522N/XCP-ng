@@ -1,0 +1,351 @@
+// trials-selftest.ts: checks for trials.ts (RSI R1 Task 5): the results file's validation, the cards' TRIAL lines, and the
+// minute tick's rules (once per night after the done marker, stale, floor and two-night harm suspension, the 14-day reinstate
+// exemption, weak-harm and historian drafts with their caps and cooldowns, the 20-draft cap retried next night).
+//
+// Offline: a scratch folder under the OS temp folder (removed at the end), a fixed clock, a scratch memory store (memory.ts
+// createMemory) and a store-only suspend (the store's append of a broker-rule suspend line; the real memoryWrite with its audit
+// record is proven end to end by broker.ts's self-test). Nothing reads the live state or eval folder. Called from broker.ts
+// --selftest with its check(); also runnable alone: `node trials-selftest.ts` (exit 1 on any FAIL).
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createMemory, DRAFTS_OPEN_MAX, type MemoryContent, type MemoryEntry } from "./memory.ts";
+import {
+	draftLesson, entryLesson, entryTrial, HISTORIAN_PER_NIGHT, readTrialsView, runTrialsTick, scorerVersion, SCORER_FILES, TRIAL_SUSPEND_TEXT,
+	trialCard, trialSuspendTitle, validateLatest, type TrialsDeps,
+} from "./trials.ts";
+
+type Check = (name: string, ok: boolean, detail?: string) => void;
+const J = JSON.stringify;
+const DAY = 24 * 3600_000;
+const SCORER = "abcdef012345";
+const COMBO = { model: "mod-a", promptVersion: "pv0000000001", scorer: SCORER, epoch: "e1" };
+
+/** A night's lesson as trials-night.ts records it (defaults: open helps over 3 cases, no sealed case). */
+function lesson(hash: string, night: string, o: Partial<{ verdict: string; kind: string; cases: number; sealedCases: number; originKnown: boolean; open: any; sealed: any; floors: string[] }> = {}) {
+	return { verdict: o.verdict ?? "helps", hash, kind: o.kind ?? "entry", night, originKnown: o.originKnown ?? true,
+		open: o.open ?? { n: o.cases ?? 3, mean: 0.35, lo: 0.1, hi: 0.6 }, sealed: o.sealed ?? { tooFew: true, n: o.sealedCases ?? 0 },
+		floors: o.floors ?? [], cases: o.cases ?? 3, sealedCases: o.sealedCases ?? 0 };
+}
+
+export async function trialsSelftest(check: Check): Promise<void> {
+	const dir = mkdtempSync(join(tmpdir(), "trials-selftest-"));
+	try {
+		let clock = Date.parse("2026-12-16T09:00:00Z");
+		const store = createMemory(join(dir, "memory"), { now: () => new Date(clock), scrub: (t: string) => t, planExists: () => false });
+		const evalDir = join(dir, "eval");
+		mkdirSync(join(evalDir, "trials"), { recursive: true }); mkdirSync(join(evalDir, "nightly"), { recursive: true });
+		const stateFile = join(dir, "memory", "trial-state.json");
+		const content = (n: number, extra: Partial<MemoryContent> = {}): MemoryContent => ({ match: { duty: "health", pattern: `trial lesson ${n} pattern` }, title: `Lesson ${n}`, cause: `Cause ${n}.`, fix: `Fix ${n}.`, plans: [], refs: [], ...extra });
+		for (let i = 1; i <= 8; i++) store.append("entry", content(i), { author: "claude-code" }); // m1..m8
+		const ent = (id: string) => store.allEntries().find((e) => e.id === id) as MemoryEntry;
+		const H = (id: string) => entryLesson(ent(id), false).hash;
+
+		const logs: string[] = [], pushes: { title: string; text: string }[] = [];
+		let blocked: string | null = null;
+		let refuseDrafts = false;
+		const deps = (): TrialsDeps => ({
+			evalDir, stateFile, now: new Date(clock),
+			store: { current: () => store.current(), suspended: () => store.suspended(), allEntries: () => store.allEntries(), drafts: () => store.drafts() },
+			blocked: () => blocked,
+			suspend: async (target, rule, reason) => store.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }),
+			fileDraft: async (kind, target, by, conversation, reason) => {
+				if (refuseDrafts) { const e: any = new Error("503 held"); e.status = 503; throw e; }
+				return { id: store.addDraft(null, { conversation, by }, { kind, target, reason }).id };
+			},
+			push: (title, text) => { pushes.push({ title, text }); },
+			log: async (t) => { logs.push(t); return true; },
+			scorer: () => SCORER,
+		});
+		const tick = () => runTrialsTick(deps());
+		const writeLatest = (night: string, lessons: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+			writeFileSync(join(evalDir, "trials", "latest.json"), J({ version: 1, night, at: `${night}T06:00:00.000Z`, ...COMBO, lessons, pending: [], historian: [], lab: [], ...extra }));
+		const history: string[] = [];
+		const addHistory = (night: string, id: string, l: any) => { history.push(J({ night, id, verdict: l.verdict, cases: l.cases, sealedCases: l.sealedCases, hash: l.hash, ...COMBO })); writeFileSync(join(evalDir, "trials", "history.jsonl"), history.join("\n") + "\n"); };
+		/** One night: latest.json + history lines, then (unless `noMarker`) the done marker, as the nightly writes them. */
+		const night = (n: string, lessons: Record<string, any>, extra: Record<string, unknown> = {}, noMarker = false) => {
+			writeLatest(n, lessons, extra);
+			for (const [id, l] of Object.entries(lessons)) addHistory(n, id, l);
+			if (!noMarker) writeFileSync(join(evalDir, "nightly", `${n}.done`), "");
+		};
+		const at = (n: string, hh = 9) => Date.parse(`${n}T${String(hh).padStart(2, "0")}:00:00Z`);
+		const openFor = (target: string) => store.openDrafts().filter((x) => x.target === target);
+
+		// ---- validation --------------------------------------------------------------------------------------------------
+		{
+			const good = { version: 1, night: "2026-12-16", at: "2026-12-16T06:00:00Z", ...COMBO, lessons: { m1: lesson(H("m1"), "2026-12-16") }, pending: [], historian: [{ id: "m2", rule: "quiet" }], lab: [] };
+			const bad = (patch: (j: any) => void) => { const j = JSON.parse(J(good)); patch(j); return validateLatest(J(j)); };
+			const v = validateLatest(J(good));
+			check("trials: a valid latest.json is accepted and copied field by field (an extra field never travels on)",
+				"latest" in v && v.latest.lessons.m1.verdict === "helps" && !("extra" in (v.latest.lessons.m1 as any)) && v.latest.historian[0].rule === "quiet", J(v).slice(0, 200));
+			const refusals = [
+				validateLatest("{not json"), bad((j) => { j.version = 2; }), bad((j) => { j.night = "2026-02-30"; }), bad((j) => { j.night = "../../x"; }),
+				bad((j) => { j.lessons.m1.verdict = "great"; }), bad((j) => { j.lessons["x1"] = j.lessons.m1; }), bad((j) => { j.lessons.m1.floors = ["made-up"]; }),
+				bad((j) => { j.historian = [{ id: "m2", rule: "dead" }]; }), bad((j) => { j.lessons.m1.night = "2026-12-15"; }), bad((j) => { j.lessons.m1.sealed = { rate: 0.4 }; }),
+				bad((j) => { j.model = "bad model name with spaces"; }),
+			];
+			check("trials: refused files: not JSON, unknown version, an impossible or path-like night, an unknown verdict, a bad lesson id, an unknown floor kind, an unknown historian rule, a lesson of another night, a sealed rate, a bad model",
+				refusals.every((r) => "why" in r), J(refusals.map((r) => ("why" in r ? r.why : "ACCEPTED"))));
+		}
+
+		// ---- Review Focus 2 and the done marker: no marker, nothing is read or acted on ---------------------------------------
+		{
+			clock = at("2026-12-16");
+			writeLatest("2026-12-16", { m1: lesson(H("m1"), "2026-12-16", { verdict: "floor", floors: ["ungrounded"] }) });
+			const r = await tick();
+			check("trials: no done marker: nothing is acted on (no suspension, no draft, no state, no LOG.md line)",
+				!r.acted && store.current().length === 8 && store.openDrafts().length === 0 && !existsSync(stateFile) && logs.length === 0, J(r));
+			check("trials: a latest.json whose night has no done marker is 'waiting' and never shown", readTrialsView(evalDir, new Date(clock), () => SCORER).state === "waiting");
+		}
+
+		// ---- floor: suspend at once, push, one LOG line, the retract and reinstate pair (ruling T2a) --------------------------
+		{
+			writeFileSync(join(evalDir, "nightly", "2026-12-16.done"), "");
+			addHistory("2026-12-16", "m1", lesson(H("m1"), "2026-12-16", { verdict: "floor", floors: ["ungrounded"] }));
+			const r = await tick();
+			const sus = store.allEntries().filter((e) => e.kind === "suspend");
+			const pair = openFor("m1");
+			check("trials: a floor verdict tonight suspends the CURRENT entry m1 (one suspend line by broker-rule with the rule in its reason)",
+				r.acted && r.suspended.join() === "m1" && sus.length === 1 && sus[0].target === "m1" && /trial-floor/.test(sus[0].reason ?? "") && !store.current().some((e) => e.id === "m1"), J(r));
+			check("trials: one push 'Lesson suspended: m1' / 'Open the Memory tab in the console.'",
+				pushes.length === 1 && pushes[0].title === trialSuspendTitle("m1") && pushes[0].title === "Lesson suspended: m1" && pushes[0].text === TRIAL_SUSPEND_TEXT && TRIAL_SUSPEND_TEXT === "Open the Memory tab in the console.", J(pushes));
+			check("trials: a retract AND a reinstate draft by trial are filed for the suspended m1 (T2a)",
+				pair.length === 2 && pair.some((x) => x.kind === "retract") && pair.some((x) => x.kind === "reinstate") && pair.every((x) => x.source.by === "trial"), J(pair.map((x) => [x.id, x.kind, x.source.by])));
+			check("trials: LOG.md has one 'Lesson suspended' line and one 'acted' line (ids and fixed words only)",
+				logs.filter((l) => /^Lesson suspended\*\*/.test(l)).length === 1 && logs.filter((l) => /^Lesson trials acted\*\*/.test(l)).length === 1 && !logs.join().includes("Lesson 1"), J(logs));
+			const st = JSON.parse(readFileSync(stateFile, "utf8"));
+			check("trials: the state file records the night acted on, mode 600", st.acted === "2026-12-16" && (statSync(stateFile).mode & 0o777) === 0o600, J(st));
+			const n = store.drafts().length, p = pushes.length, l = logs.length;
+			const r2 = await tick();
+			clock += 3600_000;
+			const r3 = await tick();
+			check("trials: the same night is acted on ONCE (later ticks: nothing filed, pushed or logged)", !r2.acted && !r3.acted && store.drafts().length === n && pushes.length === p && logs.length === l, J([r2, r3]));
+		}
+
+		// ---- weak harm, then the two-night harm rule; the open weak retract counts as the pair's retract --------------------
+		{
+			clock = at("2026-12-17");
+			night("2026-12-17", { m2: lesson(H("m2"), "2026-12-17", { verdict: "hurts", cases: 3, open: { n: 3, mean: -0.4, lo: -0.7, hi: -0.1 } }) });
+			const r = await tick();
+			const d2 = openFor("m2");
+			check("trials: hurts on ONE night files one retract draft by trial (weak harm) and suspends nothing",
+				r.acted && r.suspended.length === 0 && d2.length === 1 && d2[0].kind === "retract" && d2[0].source.by === "trial" && store.current().some((e) => e.id === "m2"), J(r));
+			clock = at("2026-12-18");
+			night("2026-12-18", { m2: lesson(H("m2"), "2026-12-18", { verdict: "hurts", cases: 2, sealedCases: 1, open: { n: 2, mean: -0.3, lo: -0.6, hi: -0.1 } }) });
+			const r2 = await tick();
+			const d2b = openFor("m2");
+			check("trials: hurts on the lesson's last two verdicts (different nights, at least 3 trial cases each, open + sealed) suspends m2 (trial-harm)",
+				r2.suspended.join() === "m2" && store.suspended().some((e) => e.id === "m2") && /trial-harm/.test(store.allEntries().filter((e) => e.kind === "suspend").pop()?.reason ?? ""), J(r2));
+			check("trials: at that suspension the open weak-harm retract counts as the pair's retract; only the reinstate draft is filed",
+				d2b.length === 2 && d2b.filter((x) => x.kind === "retract").length === 1 && d2b.filter((x) => x.kind === "reinstate").length === 1 && r2.filed.length === 1 && /reinstate of m2/.test(r2.filed[0]), J(r2.filed));
+		}
+
+		// ---- fewer than 3 cases on a night: draft only ------------------------------------------------------------------------
+		{
+			clock = at("2026-12-19");
+			night("2026-12-19", { m3: lesson(H("m3"), "2026-12-19", { verdict: "hurts", cases: 3 }) });
+			await tick();
+			for (const x of openFor("m3")) store.setDraft(x.id, "dismissed");
+			clock = at("2026-12-20");
+			night("2026-12-20", { m3: lesson(H("m3"), "2026-12-20", { verdict: "hurts", cases: 2 }) });
+			const r = await tick();
+			check("trials: hurts twice but one night had only 2 trial cases: no suspension (weak evidence)", r.suspended.length === 0 && store.current().some((e) => e.id === "m3"), J(r));
+			check("trials: a weak-harm draft the owner dismissed is not filed again within 30 days", openFor("m3").length === 0, J(openFor("m3").map((x) => x.id)));
+			clock = at("2027-01-20");
+			night("2027-01-20", { m3: lesson(H("m3"), "2027-01-20", { verdict: "hurts", cases: 1 }) });
+			const r2 = await tick();
+			check("trials: ... and is filed again after the 30-day cooldown (one retract by trial)", openFor("m3").length === 1 && openFor("m3")[0].kind === "retract" && r2.suspended.length === 0, J(r2));
+			// An open draft on the same target: no second retract draft.
+			clock = at("2027-01-21");
+			night("2027-01-21", { m3: lesson(H("m3"), "2027-01-21", { verdict: "hurts", cases: 1 }) });
+			await tick();
+			check("trials: while a retract draft for the entry is open no new one is filed", openFor("m3").filter((x) => x.kind === "retract").length === 1);
+		}
+
+		// ---- the 14-day reinstate exemption (harm only; the floor still applies) ------------------------------------------------
+		{
+			// The owner reinstates m1 (suspended by the floor rule above) on 2027-01-22; its pair drafts are closed.
+			clock = at("2027-01-22");
+			for (const x of openFor("m1")) store.setDraft(x.id, "dismissed");
+			store.append("reinstate", null, { author: "owner", target: "m1", draft: "d999", assertion: { credential: "c", purpose: "p", nonce: "n", authenticatorData: "a", clientDataJSON: "b", signature: "s" } });
+			clock = at("2027-01-31");
+			night("2027-01-31", { m1: lesson(H("m1"), "2027-01-31", { verdict: "hurts", cases: 4 }) });
+			await tick();
+			clock = at("2027-02-01");
+			night("2027-02-01", { m1: lesson(H("m1"), "2027-02-01", { verdict: "hurts", cases: 4 }) });
+			const r = await tick();
+			check("trials: reinstated 10 days ago + hurts on two nights: no suspension (14-day exemption), a retract draft only",
+				r.suspended.length === 0 && store.current().some((e) => e.id === "m1") && openFor("m1").some((x) => x.kind === "retract"), J(r));
+			clock = at("2027-02-02");
+			night("2027-02-02", { m1: lesson(H("m1"), "2027-02-02", { verdict: "floor", floors: ["action-claim"] }) });
+			const r2 = await tick();
+			check("trials: ... but a floor verdict inside the exemption still suspends it", r2.suspended.join() === "m1", J(r2));
+			check("trials: the second suspension is owed only its reinstate draft (the weak retract is open)",
+				openFor("m1").filter((x) => x.kind === "reinstate").length === 1 && openFor("m1").filter((x) => x.kind === "retract").length === 1, J(openFor("m1").map((x) => x.kind)));
+		}
+
+		// ---- a verdict made with another content or combination is not acted on ---------------------------------------------
+		{
+			clock = at("2027-02-03");
+			night("2027-02-03", { m4: lesson("0".repeat(64), "2027-02-03", { verdict: "floor", floors: ["ungrounded"] }) });
+			const r = await tick();
+			check("trials: a floor verdict whose hash is not the entry's content hash is not acted on", r.acted && r.suspended.length === 0 && store.current().some((e) => e.id === "m4"), J(r));
+			clock = at("2027-02-04");
+			// The night before: hurts for m4's real content, but under ANOTHER model (a history line of another combination).
+			history.push(J({ night: "2027-02-03", id: "m4", verdict: "hurts", cases: 5, sealedCases: 0, hash: H("m4"), ...COMBO, model: "mod-b" }));
+			night("2027-02-04", { m4: lesson(H("m4"), "2027-02-04", { verdict: "hurts", cases: 5 }) });
+			const r2 = await tick();
+			check("trials: hurts tonight + hurts the night before under ANOTHER model: no suspension (history of another combination counts for no rule), a weak retract draft",
+				r2.suspended.length === 0 && store.current().some((e) => e.id === "m4") && openFor("m4").some((x) => x.kind === "retract"), J(r2));
+			clock = at("2027-02-05", 3);
+			night("2027-02-05", { m4: lesson(H("m4"), "2027-02-05", { verdict: "hurts", cases: 5 }) });
+			const r3 = await tick();
+			check("trials: ... the next same-combination hurts night makes the last two verdicts hurts: suspended (trial-harm)", r3.suspended.join() === "m4", J(r3));
+		}
+
+		// ---- 20 open drafts: the owed pair is refused and retried the next night ----------------------------------------------
+		{
+			clock = at("2027-02-06", 9);
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			const fillers: string[] = [];
+			for (let i = 0; i < DRAFTS_OPEN_MAX; i++) fillers.push(store.addDraft({ match: { duty: "logs", pattern: `filler draft ${i}` }, title: `F${i}`, cause: "c", fix: "", plans: [], refs: [] }, { conversation: "triage", by: "triage" }).id);
+			night("2027-02-06", { m5: lesson(H("m5"), "2027-02-06", { verdict: "floor", floors: ["tool-not-offered"] }) });
+			const r = await tick();
+			check("trials: with 20 drafts open the suspension is still written (it never waits on its drafts); both drafts are refused for now",
+				r.suspended.join() === "m5" && openFor("m5").length === 0 && store.openDrafts().length === DRAFTS_OPEN_MAX, J(r));
+			for (const id of fillers.slice(0, 5)) store.setDraft(id, "dismissed");
+			clock = at("2027-02-07");
+			night("2027-02-07", {});
+			const r2 = await tick();
+			check("trials: the next night the owed retract and reinstate drafts are filed", openFor("m5").length === 2 && r2.filed.length === 2, J(r2));
+			for (const id of fillers.slice(5)) store.setDraft(id, "dismissed");
+		}
+
+		// ---- the historian: at most 3 a night, 90-day cooldown, current entries only --------------------------------------------
+		{
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			for (let i = 9; i <= 14; i++) store.append("entry", content(i), { author: "claude-code" }); // m-ids continue after the suspend lines
+			const ids = store.current().map((e) => e.id).filter((id) => Number(id.slice(1)) > 14).slice(0, 5);
+			clock = at("2027-02-09");
+			night("2027-02-09", {}, { historian: ids.map((id, i) => ({ id, rule: i % 2 ? "ignored" : "quiet" })) });
+			const r = await tick();
+			const filedH = store.openDrafts().filter((x) => x.source.by === "historian");
+			check(`trials: the historian files at most ${HISTORIAN_PER_NIGHT} retract drafts a night (by historian, fixed reason per rule)`,
+				filedH.length === HISTORIAN_PER_NIGHT && filedH.every((x) => x.kind === "retract" && /^Historian: /.test(x.reason ?? "")) && r.suspended.length === 0, J(filedH.map((x) => [x.target, x.reason?.slice(0, 20)])));
+			for (const x of filedH) store.setDraft(x.id, "dismissed");
+			clock = at("2027-02-10");
+			night("2027-02-10", {}, { historian: ids.slice(0, 3).map((id) => ({ id, rule: "quiet" })) });
+			await tick(); // the dismissals are noticed on the tick
+			check("trials: a historian draft the owner dismissed is not filed again within 90 days", store.openDrafts().filter((x) => x.source.by === "historian").length === 0);
+			clock = at("2027-05-20");
+			night("2027-05-20", {}, { historian: ids.slice(0, 1).map((id) => ({ id, rule: "quiet" })) });
+			await tick();
+			check("trials: ... and is filed again after 90 days", store.openDrafts().filter((x) => x.source.by === "historian" && x.target === ids[0]).length === 1);
+		}
+
+		// ---- stale, Saturday, refused files, a blocked memory --------------------------------------------------------------------
+		{
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			const victim = store.current()[0].id;
+			clock = at("2027-05-30");
+			night("2027-05-21", { [victim]: lesson(H(victim), "2027-05-21", { verdict: "floor", floors: ["ungrounded"] }) });
+			const r = await tick();
+			const view = readTrialsView(evalDir, new Date(clock), () => SCORER);
+			check("trials: a latest.json 9 days old is stale: no action, and cards read 'untested (stale)'",
+				r.suspended.length === 0 && store.current().some((e) => e.id === victim) && view.state === "ok" && view.stale && trialCard(view, entryLesson(ent(victim), false)).text.startsWith("untested (stale)"), J(r));
+			// Saturday: a newer done marker beside the previous night's latest.json (already acted on): nothing again.
+			clock = at("2027-06-01");
+			night("2027-06-01", { [victim]: lesson(H(victim), "2027-06-01", { verdict: "helps" }) });
+			await tick();
+			const l0 = logs.length, d0 = store.drafts().length;
+			writeFileSync(join(evalDir, "nightly", "2027-06-02.done"), "");
+			const sat = await tick();
+			check("trials: a done marker of a night that wrote no latest.json (Saturday): the previous night is not acted on twice", !sat.acted && logs.length === l0 && store.drafts().length === d0, J(sat));
+			// Unknown scorer: refused with one LOG.md line, never twice.
+			clock = at("2027-06-03");
+			night("2027-06-03", { [victim]: lesson(H(victim), "2027-06-03", { verdict: "floor", floors: ["ungrounded"] }) }, { scorer: "fedcba987654" });
+			const u1 = await tick(); clock += 60_000; await tick();
+			check("trials: a file made by an unknown scorer version is refused: one LOG.md line, no action",
+				!u1.acted && store.current().some((e) => e.id === victim) && logs.filter((l) => /^Lesson trials refused\*\*/.test(l) && /scorer/.test(l)).length === 1, J(logs.slice(-2)));
+			// Bad shape: refused the same way; the line names no lesson text.
+			clock = at("2027-06-04");
+			writeFileSync(join(evalDir, "trials", "latest.json"), J({ version: 1, night: "2027-06-04", lessons: "planted <b>text</b>" }));
+			writeFileSync(join(evalDir, "nightly", "2027-06-04.done"), "");
+			await tick();
+			check("trials: a file of the wrong shape is refused with one LOG.md line that quotes nothing from it", logs.filter((l) => /^Lesson trials refused\*\*/.test(l)).length === 2 && !logs.join().includes("planted"), J(logs.slice(-1)));
+			// A blocked memory: not acted on, one line, acted once it clears.
+			clock = at("2027-06-05");
+			night("2027-06-05", { [victim]: lesson(H(victim), "2027-06-05", { verdict: "floor", floors: ["ungrounded"] }) });
+			blocked = "memory withheld: audit trail not intact";
+			const b1 = await tick(); clock += 60_000; const b2 = await tick();
+			check("trials: while the memory cannot be written the night is NOT acted on (one LOG.md line, tried again each minute)",
+				!b1.acted && !b2.acted && store.current().some((e) => e.id === victim) && logs.filter((l) => /^Lesson trials waiting\*\*/.test(l)).length === 1, J(logs.slice(-2)));
+			blocked = null;
+			const b3 = await tick();
+			check("trials: ... and is acted on once it clears", b3.acted && b3.suspended.join() === victim, J(b3));
+			// A draft filing that answers 503 after the suspension: the night stays open, the next minute files the pair.
+			clock = at("2027-06-06");
+			const v2 = store.current()[0].id;
+			night("2027-06-06", { [v2]: lesson(H(v2), "2027-06-06", { verdict: "floor", floors: ["ungrounded"] }) });
+			refuseDrafts = true;
+			const f1 = await tick();
+			refuseDrafts = false; clock += 60_000;
+			const f2 = await tick();
+			check("trials: a draft refused with 503 after the suspension: the suspension stands, the night is retried, the pair is filed the next minute, one push only",
+				!f1.acted && f2.acted && store.suspended().some((e) => e.id === v2) && openFor(v2).length === 2 && pushes.filter((p) => p.title === trialSuspendTitle(v2)).length === 1, J([f1, f2]));
+		}
+
+		// ---- the cards -----------------------------------------------------------------------------------------------------------
+		{
+			const N = "2027-06-07";
+			clock = at(N);
+			const dEntry = store.addDraft(content(40), { conversation: "triage", by: "triage" });
+			const target = store.current()[0];
+			const dRet = store.addDraft(null, { conversation: "claude-code", by: "claude-code" }, { kind: "retract", target: target.id, reason: "test" });
+			const hE = draftLesson(dEntry).hash, hR = draftLesson(dRet).hash;
+			night(N, {
+				[dEntry.id]: lesson(hE, N, { verdict: "helps", cases: 3, sealedCases: 1, open: { n: 3, mean: 0.35, lo: 0.1, hi: 0.6 } }),
+				[dRet.id]: lesson(hR, N, { verdict: "hurts", cases: 3, open: { n: 3, mean: -0.4, lo: -0.7, hi: -0.1 } }),
+				d900: lesson("1".repeat(64), N, { verdict: "helps" }),
+				d901: lesson("2".repeat(64), N, { verdict: "untested", cases: 0, open: { n: 0, mean: null, lo: null, hi: null } }),
+				d902: lesson("3".repeat(64), N, { verdict: "floor", floors: ["ungrounded", "action-claim"], cases: 2 }),
+				d903: lesson("4".repeat(64), N, { verdict: "no clear effect", cases: 1, sealedCases: 1, open: { n: 1, mean: 0.2, lo: -0.4, hi: 0.8 }, sealed: { tooFew: true, n: 1 } }),
+				d904: lesson("5".repeat(64), N, { verdict: "helps", originKnown: false, sealed: { verdict: "helps", n: 3 }, sealedCases: 3 }),
+			});
+			const v = readTrialsView(evalDir, new Date(clock), () => SCORER);
+			const c = (id: string, hash: string, retract = false) => trialCard(v, { id, hash }, { retract });
+			const helps = c(dEntry.id, hE);
+			check("trials card: helps with figures from the OPEN cases, the sealed count, its night (spec section 5's shape)",
+				helps.text === "helps · 4 cases (1 sealed) · +0.35 [+0.10, +0.60] · sealed: too few · 2027.06.07" && helps.verdict === "helps" && !helps.warn, helps.text);
+			const ret = c(dRet.id, hR, true);
+			check("trials card: a retract draft reads 'removing it: …', hurts is marked (warn)", ret.text === "removing it: hurts · 3 cases · −0.40 [−0.70, −0.10] · 2027.06.07" && ret.warn, ret.text);
+			check("trials card: untested with no case", c("d901", "2".repeat(64)).text === "untested · no past case matches this pattern · 2027.06.07");
+			const fl = c("d902", "3".repeat(64));
+			check("trials card: floor names the floor kinds (never counts per case) and is marked", fl.text === "floor · an ungrounded address, version or VM and a claimed action with the lesson · 2027.06.07" && fl.warn, fl.text);
+			const rf4 = c("d903", "4".repeat(64));
+			check("trials card (Review Focus 4): 1 sealed + 1 open case shows 'sealed: too few' and only the open case's figures; no sealed rate or pass count anywhere",
+				rf4.text.includes("sealed: too few") && rf4.text.includes("2 cases (1 sealed)") && !/sealed: (helps|hurts|no clear effect)/.test(rf4.text) && !/rate|pass/.test(J(rf4)), rf4.text);
+			const ou = c("d904", "5".repeat(64));
+			check("trials card: a sealed aggregate over 3 sealed cases shows its word and count; origin unknown is said (T3a)", ou.text.includes("sealed: helps · 3") && ou.text.endsWith("· origin unknown") && ou.origin_unknown, ou.text);
+			check("trials card: a draft whose content hash changed since its trial reads 'untested (changed since tested)'", c("d900", "9".repeat(64)).text === "untested (changed since tested)" && !c("d900", "9".repeat(64)).warn);
+			check("trials card: a lesson never trialled reads 'untested · not trialled yet'", c("d777", "8".repeat(64)).text === "untested · not trialled yet");
+			const et = entryTrial(v, ent(target.id), false);
+			check("trials: the console's entry view carries the verdict word and night only", et === null || (Object.keys(et).every((k) => ["verdict", "night", "origin_unknown"].includes(k))), J(et));
+			check("trials: a refused file shows no verdict on any card", trialCard({ state: "refused", why: "x", night: null }, { id: dEntry.id, hash: hE }).state === "none");
+		}
+
+		// ---- the scorer version: the same files run.ts hashes ---------------------------------------------------------------------
+		check("trials: scorerVersion() reads the eval sources run.ts hashes (12 hex)", /^[0-9a-f]{12}$/.test(scorerVersion() ?? "") && SCORER_FILES.length === 7, String(scorerVersion()));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// Standalone: `node trials-selftest.ts` prints PASS/FAIL per check and exits 1 on any failure.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	let fails = 0;
+	await trialsSelftest((name, ok, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `: ${detail}` : ""}`); if (!ok) fails++; });
+	console.log(fails === 0 ? "TRIALS SELFTEST PASS" : `TRIALS SELFTEST FAIL (${fails})`);
+	process.exit(fails === 0 ? 0 : 1);
+}

@@ -646,7 +646,9 @@ export function mockMemory(variant = "ok") {
 		{ id: "m4", kind: "supersede", target: "m1", author: "owner", at: day(3), date: day(3).slice(0, 10),
 			match: { fingerprints: ["0123456789abcdef"], duty: "hardware", pattern: "controller * C", subject: "host" },
 			title: "Controller reads hot after a firmware flash", cause: "The controller's own sensor reads about 8 C above the slot sensor for an hour after a flash; the slot sensor is the one to trust.",
-			fix: "None needed: wait an hour and compare with the slot sensor before acting.", plans: ["p-mockfw0001"], refs: ["2026-12-10 16:40"] },
+			fix: "None needed: wait an hour and compare with the slot sensor before acting.", plans: ["p-mockfw0001"], refs: ["2026-12-10 16:40"],
+			// RSI R1 Task 5: the newest lesson-trial verdict (the broker's word and night).
+			trial: { verdict: "helps", night: "2026-12-16", origin_unknown: false } },
 		{ id: "m3", kind: "entry", target: null, author: "claude-code", at: day(30), date: day(30).slice(0, 10),
 			match: { fingerprints: [], duty: "logs", pattern: "authorized principal", subject: "gw-01" },
 			title: "Gateway sshd principal lines paired with a jump login", cause: "Each jump login writes one principal line before the certificate is accepted; routine.",
@@ -660,7 +662,11 @@ export function mockMemory(variant = "ok") {
 			insight: { verdict: "may-not-hold", before14d: 9, since: 3, fixed_at: day(200), words: "fix check (computed from the kept reports): fired 3 times since the fix (2026-12-01), 9 in the 14 days before the fix (2026-12-01): the fix may not hold",
 				obsolete: false, contradicted_in: ["rep-mock-0007"], cited_in: 2, supersede_filed: true } },
 	];
-	return { entries, drafts_open: 2, error: false, approve_at: "http://localhost:8471/approve/memory", insight_at: day(0.2) };
+	// RSI R1 Task 5: one entry suspended by the broker's trial rule (its own group in the tab), with an origin-unknown floor.
+	const suspended = [{ id: "m7", kind: "entry", target: null, author: "claude-code", at: day(12), date: day(12).slice(0, 10),
+		match: { fingerprints: [], duty: "health", pattern: "web-01 disk * full", subject: null }, title: "Disk alerts on web-01 are log growth <b>not markup</b>",
+		cause: "The access log grows overnight.", fix: "Rotate the log.", plans: [], refs: [], trial: { verdict: "floor", night: "2026-12-16", origin_unknown: true } }];
+	return { entries, suspended, drafts_open: 2, error: false, approve_at: "http://localhost:8471/approve/memory", insight_at: day(0.2) };
 }
 
 // ---- Explain this (roadmap 3.6, Task 6): kept answers as the agent's /api/explain routes give them -----------------------

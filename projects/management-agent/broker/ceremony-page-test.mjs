@@ -68,7 +68,15 @@ mem.addDraft({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, 
 mem.append("entry", { match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after a firmware flash", cause: "The slot sensor reads 8 C higher for an hour.", fix: "Wait an hour.", plans: [], refs: [] }, { author: "claude-code" });
 mem.addDraft({ match: { duty: "hardware", pattern: "controller temperature high" }, title: "Controller sensor reads hot after any reboot", cause: "Seen after reboots too.", fix: "Wait an hour.", plans: [], refs: [] }, { conversation: "triage", by: "triage" }, { kind: "supersede", target: "m1", reason: "seen after reboots too" });
 const memWrites = [];
+// RSI R1 Task 5: each card's TRIAL line (a fixed fake of trials.ts trialCard): d1 carries planted markup in its text (must stay
+// inert), d2 hurts (marked), d3 helps. The dry-run prepare is the store's own (ruling T2d).
+const TRIALS = {
+	d1: { state: "tested", verdict: "helps", night: "2026-12-16", text: `helps · 3 cases · ${PLANT} · 2026.12.16`, warn: false, origin_unknown: false, earlier: [] },
+	d2: { state: "tested", verdict: "hurts", night: "2026-12-16", text: "hurts · 3 cases · \u22120.40 [\u22120.70, \u22120.10] · 2026.12.16", warn: true, origin_unknown: false, earlier: [{ verdict: "hurts", night: "2026-12-15" }] },
+	d3: { state: "tested", verdict: "helps", night: "2026-12-16", text: "helps · 4 cases (1 sealed) · +0.35 [+0.10, +0.60] · sealed: too few · 2026.12.16", warn: false, origin_unknown: false, earlier: [] },
+};
 const memory = { openDrafts: () => mem.openDrafts(), getDraft: (id) => mem.getDraft(id), validate: (c) => mem.validate(c), setDraft: (id, st) => mem.setDraft(id, st), ownedDrafts: () => mem.ownedDraftIds(), current: () => mem.current(),
+	prepare: (items) => mem.prepare(items), trialOf: (d) => TRIALS[d.id] ?? null,
 	write: async (items, rec) => { const lines = mem.prepare(items); if (batchHash(lines) !== rec.content_hash) throw new VerbError(409, "content hash mismatch"); mem.appendPrepared(lines); memWrites.push(rec); return lines; } };
 let verifies = 0;
 const cer = createCeremony({
@@ -246,6 +254,24 @@ try {
 	check("memory page (ruling): the evidence is shown as text under 'Backed by', with its plan ids, inert and escaped",
 		/backed by/i.test(await ev(`${sec1}.textContent`)) && (await ev(`${sec1}.querySelector(".evidence li").textContent`)).includes("<script>") && (await ev(`${sec1}.querySelector(".evidence li").textContent`)).includes("\\u202ereversed")
 		&& /p-pageevidence01/.test(await ev(`${sec1}.querySelector(".evidence-plans").textContent`)), await ev(`${sec1}.querySelector(".evidence li")?.textContent ?? ""`));
+	// RSI R1 Task 5: the TRIAL line per card, as text, marked for hurts; the batch sentence only while a marked draft is ticked.
+	const trialText = (i) => ev(`document.querySelectorAll("section.draft")[${i}].querySelector(".trial-line")?.textContent ?? ""`);
+	check("memory page (R1 T5): every card shows ONE TRIAL line under its content; d2's hurts line is marked (warning colour), d3's helps is not; d2 shows its earlier night",
+		(await ev(`[...document.querySelectorAll("section.draft")].every((x) => x.querySelectorAll(".trial-line").length === 1)`)) && /^trialhurts · 3 cases · −0\.40/.test(await trialText(1))
+		&& (await ev(`document.querySelectorAll("section.draft")[1].querySelector(".trial-line").classList.contains("trial-warn")`)) && !(await ev(`document.querySelectorAll("section.draft")[2].querySelector(".trial-line").classList.contains("trial-warn")`))
+		&& /earlier nights: hurts 2026\.12\.15/.test(await ev(`document.querySelectorAll("section.draft")[1].querySelector(".trial-earlier")?.textContent ?? ""`)), await trialText(1));
+	check("memory page (R1 T5): a TRIAL line's text is inert (planted markup in it is shown as text; nothing ran, no element made)",
+		(await trialText(0)).includes("<script>window.__pwned=1</script>") && (await ev(`window.__pwned === undefined`)) && (await ev(`document.querySelectorAll("img").length`)) === 0, await trialText(0));
+	const batchNote = () => ev(`(() => { const x = document.querySelector(".trial-batch"); return x && !x.hidden ? x.textContent : ""; })()`);
+	const before = await batchNote();
+	await ev(`(document.querySelectorAll("section.draft .pick")[1].click(), true)`); await wait(100);
+	const ticked = await batchNote();
+	await shot("memory-trial-dark");
+	await ev(`(document.querySelectorAll("section.draft .pick")[1].click(), true)`); await wait(100);
+	const after = await batchNote();
+	check("memory page (R1 T5): ticking the hurts draft shows ONE sentence above the Touch ID button saying how many; unticking hides it",
+		before === "" && /^1 of the ticked drafts has a trial verdict of hurts or floor/.test(ticked) && after === ""
+		&& (await ev(`document.querySelector(".trial-batch").nextElementSibling === document.querySelector(".confirm-row")`)), `${before}|${ticked}|${after}`);
 	check("memory page: before a review the Touch ID button is disabled and the hash beside it is blank", (await ev(`document.querySelector(".confirm-row .btn.accent").disabled`)) && (await text(".purpose-hex")) === "--------");
 	// d1 is over the limits: the review is refused by the broker and the page says why; nothing is written.
 	await ev(`(document.querySelectorAll("section.draft .pick")[0].click(), true)`);

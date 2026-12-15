@@ -589,6 +589,8 @@ export async function ceremonySelftest(check: Check) {
 		{
 			const sdir = join(dir, "memory-r1"); mkdirSync(sdir, { recursive: true });
 			const ss = createMemory(sdir, { now: () => new Date(t), scrub: (x: string) => x, planExists: () => false });
+			// RSI R1 Task 5: each card's TRIAL line comes from trialOf (here a fixed fake that the checks switch); never hashed.
+			let trialWord: string | null = "hurts";
 			const sc = createCeremony({
 				plans: () => pp as any, wa: () => wa as any, audit: () => null, now, VerbError,
 				respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
@@ -596,6 +598,8 @@ export async function ceremonySelftest(check: Check) {
 				logmd: async () => {}, push: async () => {}, setTimer: () => ({}), clearTimer: () => {},
 				memory: () => ({ openDrafts: () => ss.openDrafts(), getDraft: (id: string) => ss.getDraft(id), validate: (c: unknown) => ss.validate(c), ownedDrafts: () => ss.ownedDraftIds(), current: () => ss.current(),
 					suspended: () => (ss as any).suspended(), setDraft: (id: string, status: any) => ss.setDraft(id, status),
+					prepare: (items: any[]) => ss.prepare(items as any),
+					trialOf: (d: any) => (trialWord === null ? null : { state: "tested", verdict: trialWord, night: "2026-12-16", text: `${trialWord} · 3 cases · 2026.12.16`, warn: trialWord === "hurts", origin_unknown: false, earlier: [], draft: d.id }),
 					write: async (items: any[], rec: any) => {
 						const lines = ss.prepare(items as any);
 						if (batchHash(lines) !== rec.content_hash) throw new VerbError(409, "content hash mismatch");
@@ -624,11 +628,29 @@ export async function ceremonySelftest(check: Check) {
 				const edit = await SP("/ceremony/memory/options", { drafts: [{ id: dRei.id, content: { match: dSup.match, title: "x", cause: "x", fix: "", plans: [] } }] });
 				check("memory R1: a reinstate draft's content cannot be edited (400, as a retract's)", edit.status === 400 && /reinstate/.test(edit.text), `${edit.status} ${edit.text.slice(0, 120)}`);
 				const size0 = ss.entriesSize();
+				// RSI R1 Task 5: each card carries its TRIAL line (from trialOf), as evidence beside the draft.
+				check("memory R1 T5: every card on the page carries its trial line (trialOf); the TRIAL text is the store's, as given", [dRet.id, dRei.id, dSup.id].every((id) => card(id)?.trial?.text === "hurts · 3 cases · 2026.12.16" && card(id)?.trial?.draft === id), JSON.stringify(card(dRet.id)?.trial));
 				const three = { drafts: [{ id: dRet.id }, { id: dRei.id }, supBody] };
-				const o3 = json((await SP("/ceremony/memory/options", three)).text);
-				const c3 = await SP("/ceremony/memory/confirm", { ...three, assertion: softAssertion(k1, o3?.publicKey?.challenge, ORIGIN_BROKER) });
-				check("memory R1 (Review Focus 3): retract + reinstate + supersede of one suspended head in ONE batch: options 200, confirm 409 (prepared in order, the later drafts no longer name a head), nothing written, all three open",
-					typeof o3?.purpose_hash === "string" && c3.status === 409 && ss.entriesSize() === size0 && [dRet.id, dRei.id, dSup.id].every((id) => ss.getDraft(id)?.status === "open"), `${c3.status} ${c3.text.slice(0, 160)}`);
+				const o3r = await SP("/ceremony/memory/options", three);
+				const c3 = await SP("/ceremony/memory/confirm", { ...three, assertion: softAssertion(k1, "no-challenge-was-issued", ORIGIN_BROKER) });
+				// RSI R1 Task 5, ruling T2d (this check said "options 200" in Task 2): drafts that rule each other out are refused at
+				// the REVIEW step (options: no challenge, no Touch ID asked for), naming the drafts and the head; confirm refuses too.
+				check("memory R1 (Review Focus 3, T2d): retract + reinstate + supersede of one suspended head in ONE batch: options 409 naming the drafts and m1 ('rule each other out'), no challenge; confirm 409; nothing written, all three open",
+					o3r.status === 409 && /rule each other out/.test(o3r.text) && o3r.text.includes(`${dRet.id} (retract)`) && o3r.text.includes(`${dRei.id} (reinstate)`) && o3r.text.includes("m1") && !/challenge/.test(o3r.text)
+					&& c3.status === 409 && ss.entriesSize() === size0 && [dRet.id, dRei.id, dSup.id].every((id) => ss.getDraft(id)?.status === "open"), `${o3r.status} ${o3r.text.slice(0, 200)} | ${c3.status}`);
+				const pairRR = await SP("/ceremony/memory/options", { drafts: [{ id: dRet.id }, { id: dRei.id }] });
+				check("memory R1 T5 (T2d): the retract + reinstate pair the trial rule files for one suspension is refused at review (409, tick only one)",
+					pairRR.status === 409 && /Tick only one of them/.test(pairRR.text), `${pairRR.status} ${pairRR.text.slice(0, 160)}`);
+				// The trial line is not part of the batch hash: the same batch reviewed with another (or no) trial line hashes the same.
+				const hA = json((await SP("/ceremony/memory/options", { drafts: [{ id: dRei.id }] })).text)?.purpose_hash;
+				trialWord = "helps";
+				const hB = json((await SP("/ceremony/memory/options", { drafts: [{ id: dRei.id }] })).text)?.purpose_hash;
+				trialWord = null;
+				const hC = json((await SP("/ceremony/memory/options", { drafts: [{ id: dRei.id }] })).text)?.purpose_hash;
+				const noTrial = json((await rawHttp(sport, "GET", "/ceremony/memory/drafts", page)).text);
+				trialWord = "hurts";
+				check("memory R1 T5: the trial line is NOT in the batch hash (hurts, helps and no trial line give one purpose hash); without a trial line a card has no trial field",
+					typeof hA === "string" && hA === hB && hB === hC && (noTrial?.drafts ?? []).every((x: any) => !("trial" in x)), `${hA} ${hB} ${hC}`);
 				const two = { drafts: [{ id: dRei.id }, supBody] };
 				const o2 = json((await SP("/ceremony/memory/options", two)).text);
 				const c2 = await SP("/ceremony/memory/confirm", { ...two, assertion: softAssertion(k1, o2?.publicKey?.challenge, ORIGIN_BROKER) });

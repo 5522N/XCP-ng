@@ -52,13 +52,30 @@ export type MemoryEntryView = {
 	author: MemoryAuthor; /** ISO time of the write or confirmation, or null when unreadable */ at: string | null;
 	/** YYYY-MM-DD of `at` (UTC), or null */ date: string | null;
 	match: MemoryMatchView; title: string; cause: string; fix: string; plans: string[]; refs: string[];
+	/** RSI R1 Task 5: the newest lesson-trial verdict the broker names for this entry (plain list only: the console's Memory tab
+	 *  and cli.ts memory; never on ?match or ?search, so never in triage's context). A fixed word and a night; absent when none. */
+	trial?: MemoryTrialView;
 };
+/** RSI R1 Task 5: one entry's trial word as the broker gives it (broker trials.ts entryTrial), read against fixed lists. */
+export type MemoryTrialView = { verdict: string; night: string | null; origin_unknown: boolean };
+/** The verdict words the broker may name (anything else is dropped, never shown). */
+export const TRIAL_WORDS: readonly string[] = ["untested", "helps", "no clear effect", "hurts", "floor", "untested (stale)", "untested (changed since tested)"];
+const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** A trial field read field by field: a known word, a night of the date shape or null, origin_unknown only when exactly true. */
+export function trialOf(x: unknown): MemoryTrialView | null {
+	if (!isObj(x) || typeof x.verdict !== "string" || !TRIAL_WORDS.includes(x.verdict)) return null;
+	const night = typeof x.night === "string" && NIGHT_RE.test(x.night) ? x.night : null;
+	return { verdict: x.verdict, night, origin_unknown: x.origin_unknown === true };
+}
 export type MemoryFacts = {
 	entries: MemoryEntryView[];
 	/** open drafts waiting for the owner (a count only: the route never gives their text); null when not given */
 	drafts_open: number | null;
 	/** the answer was not the expected object: entries is empty because UNKNOWN, never because there are none */
 	error: boolean;
+	/** RSI R1 Task 5: the entries the broker's trial rule SUSPENDED (triage does not see them), newest first, only when the answer
+	 *  lists them (the plain read does; ?match and ?search never do). For the console's own "suspended" group, never the context. */
+	suspended?: MemoryEntryView[];
 };
 
 const isObj = (x: unknown): x is Record<string, any> => !!x && typeof x === "object" && !Array.isArray(x);
@@ -105,6 +122,8 @@ function entryOf(e: unknown): MemoryEntryView | null {
 		plans: (Array.isArray(e.plans) ? e.plans : []).filter((p: unknown) => typeof p === "string" && PLAN_RE.test(p)).slice(0, PLANS_MAX),
 		// refs are short free references (a LOG.md date-time, a commit hash); the broker refuses URLs. Flattened and cut.
 		refs: (Array.isArray(e.refs) ? e.refs : []).map((r: unknown) => flat(r, REF_MAX)).filter(Boolean).slice(0, REFS_MAX),
+		// RSI R1 Task 5: the trial word, only when the broker gave one of the expected shape.
+		...((t) => (t ? { trial: t } : {}))(trialOf(e.trial)),
 	};
 }
 
@@ -118,7 +137,13 @@ export function memoryFacts(raw: unknown): MemoryFacts {
 		if (e && !seen.has(e.id)) { seen.add(e.id); entries.push(e); }
 	}
 	const d = raw.drafts_open;
-	return { entries, drafts_open: typeof d === "number" && Number.isSafeInteger(d) && d >= 0 ? d : null, error: false };
+	// RSI R1 Task 5: the suspended entries, read the same way (an id also current is dropped: current wins).
+	let suspended: MemoryEntryView[] | undefined;
+	if (Array.isArray(raw.suspended)) {
+		suspended = [];
+		for (const r of raw.suspended.slice(0, 2000)) { const e = entryOf(r); if (e && !seen.has(e.id)) { seen.add(e.id); suspended.push(e); } }
+	}
+	return { entries, drafts_open: typeof d === "number" && Number.isSafeInteger(d) && d >= 0 ? d : null, error: false, ...(suspended ? { suspended } : {}) };
 }
 
 /** The entry's number (for ordering by id). */

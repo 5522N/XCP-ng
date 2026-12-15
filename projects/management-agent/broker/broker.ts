@@ -42,6 +42,9 @@ import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, 
 import { restoresSelftest } from "./restores-selftest.ts";
 import { biosSelftest } from "./bios-selftest.ts";
 import { memorySelftest } from "./memory-selftest.ts";
+// RSI R1 Task 5: the lesson trials' results file, the cards' TRIAL lines and the broker's once-a-night tick (trials.ts).
+import { createTrialsReader, draftLesson, entryLesson, entryTrial, runTrialsTick, scorerVersion, trialCard, TRIAL_SUSPEND_TEXT, trialSuspendTitle, type TrialsTickResult } from "./trials.ts";
+import { trialsSelftest } from "./trials-selftest.ts";
 import { biosMetricsFrom } from "./bios.ts";
 import { biosPlansSelftest } from "./bios-plans-selftest.ts";
 import { isRestoreCopy, lockVmNameOk } from "./vmtags.ts";
@@ -2290,7 +2293,15 @@ function memoryRead(q: URLSearchParams) {
 			const text = q.get("search");
 			if (text !== null && text.length > MEMORY_SEARCH_MAX) throw new VerbError(400, `search is longer than ${MEMORY_SEARCH_MAX} characters`);
 			list = m.search({ text: text ?? undefined, duty: q.get("duty") ?? undefined, fingerprint: q.get("fingerprint") ?? undefined });  // memory.ts searchEntries, via the store
-		} else list = m.current();
+		} else {
+			// RSI R1 Task 5: the plain list (the console's Memory tab, cli.ts memory) also names each entry's newest trial verdict
+			// and night (trials.ts entryTrial: the word and the night only, plus "origin unknown"), and lists the SUSPENDED
+			// entries apart (`suspended`, for the console's own group). Never on ?match or ?search: triage's context is unchanged
+			// and a suspended entry never reaches it.
+			const view = trialsView();
+			const withTrial = (e: MemoryEntry, sus: boolean) => { const t = entryTrial(view, e, sus); return { ...entryView(e), ...(t ? { trial: t } : {}) }; };
+			return { current: m.current().map((e) => withTrial(e, false)), suspended: m.suspended().map((e) => withTrial(e, true)), drafts_open: memoryDraftsCount(m) };
+		}
 		// Final fix wave M12: a broken drafts file (torn or hand-edited) never takes the confirmed entries down with it: they are
 		// served with drafts_open null (the agent reads "unknown") and the broken file is reported once (memoryDraftsCount).
 		return { current: list.map(entryView), drafts_open: memoryDraftsCount(m) };
@@ -2579,6 +2590,10 @@ export function ceremonyMemoryOf(m: MemoryStore): CeremonyMemory {
 	return { openDrafts: () => r(() => m.openDrafts()), getDraft: (id: string) => r(() => m.getDraft(id)), validate: (c: unknown) => m.validate(c),
 		setDraft: (id, status) => r(() => m.setDraft(id, status)), ownedDrafts: () => r(() => m.ownedDraftIds()), current: () => r(() => m.current()),
 		suspended: () => r(() => m.suspended()), // RSI R1 Task 2: a draft may name a suspended head
+		// RSI R1 Task 5: the dry run of a batch (nothing written: ruling T2d, drafts that rule each other out are refused at
+		// review, before any Touch ID) and each draft's TRIAL line (never part of the batch hash).
+		prepare: (items) => r(() => m.prepare(items as any)),
+		trialOf: (d: any) => { try { return trialCard(trialsView(), draftLesson(d), { retract: d?.kind === "retract" }); } catch { return null; } },
 		write: (items, rec) => memoryWrite(items as MemoryWriteItem[], rec as any) };
 }
 /**
@@ -2654,6 +2669,52 @@ export async function memoryNudgeTick(file: string, now: Date = new Date(), log:
 		void Promise.resolve(pushSender().send(0, memoryNudgeTitle(open), MEMORY_NUDGE_TEXT)).catch(() => {});
 		return true;
 	} catch { return false; }
+}
+/** RSI R1 Task 5: the eval folder the trials are read from (the self-test points it at a scratch folder). */
+let trialsEvalDir = join(STATE_DIR, "eval");
+/** The trials as the routes show them (trials.ts readTrialsView, re-read only when a file changed). */
+const trialsView = (() => { const r = createTrialsReader(() => trialsEvalDir, scorerVersion); return (now: Date = new Date()) => r(now); })();
+/** One tick at a time (a slow write must not let the next minute's tick start beside it). */
+let trialsTickBusy = false;
+/**
+ * RSI R1 Task 5: the broker's lesson-trial tick (trials.ts runTrialsTick), on a 60 s interval beside the nudge. It acts at most
+ * once per night, after that night's done marker: it suspends a current entry on strong evidence through memoryWrite (author
+ * broker-rule, ONE audit record of kind memory), pushes "Lesson suspended: m<n>", and files the owed drafts (by trial or
+ * historian) through the same gates as memoryDraftWrite. No route calls it: only this interval (and the self-test). `stateDir`
+ * holds memory/trial-state.json; the eval folder is `trialsEvalDir`. Never throws.
+ */
+export async function trialsTick(stateDir: string = STATE_DIR, now: Date = new Date(), log: (t: string) => Promise<boolean> = logmd): Promise<TrialsTickResult> {
+	const none: TrialsTickResult = { acted: false, suspended: [], filed: [] };
+	if (trialsTickBusy) return none;
+	trialsTickBusy = true;
+	try {
+		const m = memory;
+		if (!m) return none;
+		return await runTrialsTick({
+			evalDir: trialsEvalDir, stateFile: join(stateDir, "memory", "trial-state.json"), now,
+			store: { current: () => m.current(), suspended: () => m.suspended(), allEntries: () => m.allEntries(), drafts: () => m.drafts() },
+			blocked: () => {
+				memoryHoldRefresh(m);
+				if (m.isHeld()) return MEMORY_WITHHELD;
+				return audit ? audit.memoryBlocked() || null : "no audit key";
+			},
+			suspend: (target, rule, reason) => memoryWrite([{ kind: "suspend", content: null, meta: { author: "broker-rule", target, reason } }], { author: "broker-rule", rule }),
+			// The same gates as memoryDraftWrite (the audit trail can record, no uncovered tail, the entries file verifies), then the
+			// store's own addDraft (its 20-draft cap and clash rules answer 409 with their machine reason).
+			fileDraft: async (kind, target, by, conversation, reason) => {
+				await memoryWritable();
+				return memoryCall(() => {
+					const v = m.verifyFile();
+					if (!v.ok) throw new MemoryError(500, `memory file is broken: ${v.why}`);
+					return { id: m.addDraft(null, { conversation, by }, { kind, target, reason }).id };
+				});
+			},
+			push: (title, text) => { void Promise.resolve(pushSender().send(0, title, text)).catch(() => {}); },
+			log: (t) => Promise.resolve(log(t)).catch(() => false),
+			scorer: scorerVersion,
+		});
+	} catch { return none; }
+	finally { trialsTickBusy = false; }
 }
 /** The audit verify's reader of the memory file (controller ruling 1): the store's own reader, through memoryFileViewOf. */
 const auditMemoryView = () => { if (!memory) throw new Error("the incident memory is not loaded"); return memoryFileViewOf(memory); };
@@ -3704,10 +3765,13 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			const dSup = mm.addDraft(cc(11) as any, src, { kind: "supersede", target: "m1", reason: "clearer" });
 			const supItem = { id: dSup.id, content: { match: dSup.match, title: dSup.title, cause: dSup.cause, fix: dSup.fix, plans: dSup.plans } };
 			const three = [{ id: dRet.id }, { id: dRei.id }, supItem];
-			const o3 = J((await post("/ceremony/memory/options", { drafts: three })).text);
+			const o3r = await post("/ceremony/memory/options", { drafts: three });
+			const o3 = J(o3r.text);
 			const c3 = await post("/ceremony/memory/confirm", { drafts: three, assertion: softAssertion(kr, o3?.publicKey?.challenge, ORIGIN_BROKER) });
-			check("memory R1 (Review Focus 3): the three drafts in ONE batch prepare in order and the later ones no longer name a head: 409, nothing written, no record, all three open; the verify still passes both ways",
-				c3.status === 409 && statSync(mm.entriesFile).size === size1 && chainCount() === c1 && [dRet, dRei, dSup].every((d) => mm.getDraft(d.id)?.status === "open") && verifyNow()?.ok === true,
+			// RSI R1 Task 5, ruling T2d (Task 2 had options answer 200 here): the REVIEW step already refuses (no challenge issued),
+			// through ceremonyMemoryOf's real prepare; the confirm refuses too.
+			check("memory R1 (Review Focus 3, T2d): the three drafts in ONE batch rule each other out: the review (options) refuses 409 before any challenge, confirm 409, nothing written, no record, all three open; the verify still passes both ways",
+				o3r.status === 409 && /rule each other out/.test(o3r.text) && o3?.publicKey === undefined && c3.status === 409 && statSync(mm.entriesFile).size === size1 && chainCount() === c1 && [dRet, dRei, dSup].every((d) => mm.getDraft(d.id)?.status === "open") && verifyNow()?.ok === true,
 				`${c3.status} ${c3.text.slice(0, 160)}`);
 			const two = [{ id: dRei.id }, supItem];
 			const o2 = J((await post("/ceremony/memory/options", { drafts: two })).text);
@@ -3741,6 +3805,74 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			const s503 = await status(() => sus("m4"));
 			check("memory R1: with no audit key a suspension is refused 503 and nothing is written", s503 === 503 && statSync(mm.entriesFile).size === size3, String(s503));
 		} finally { memory = savedMem; audit = savedAudit; pushSenderOne = savedPush; rmSync(dn, { recursive: true, force: true }); }
+	}
+
+	// ---- RSI R1 Task 5: the trial tick through the REAL write path (memoryWrite with a scratch audit trail), the real routes and
+	// the real ceremony (ceremonyMemoryOf: prepare and trialOf wired). The rules themselves are trials-selftest.ts's.
+	{
+		const savedMem = memory, savedAudit = audit, savedPush = pushSenderOne, savedEval = trialsEvalDir;
+		const tp: { prio: number; title: string; text: string }[] = [];
+		pushSenderOne = { send: async (prio: number, title: string, text: string) => { tp.push({ prio, title, text }); return "sent"; }, flush: async () => {} } as any;
+		const dn = join(tmpdir(), `vmh000-trials-r1-selftest-${process.pid}`);
+		rmSync(dn, { recursive: true, force: true });
+		mkdirSync(join(dn, "audit"), { recursive: true }); mkdirSync(join(dn, "plans"), { recursive: true });
+		mkdirSync(join(dn, "eval", "trials"), { recursive: true }); mkdirSync(join(dn, "eval", "nightly"), { recursive: true });
+		const kn = generateKeyPairSync("ed25519").privateKey;
+		writeFileSync(join(dn, "audit", "key.pub"), publicPem(kn));
+		const startAudit = (key: any = kn) => { const a = createAudit({ file: join(dn, "audit", "chain.jsonl"), pubFile: join(dn, "audit", "key.pub"), key, keyNote: "no audit key (selftest)", planDir: join(dn, "plans"), scrub: (t: string) => scrub(t),
+			logmd: async () => true, logText: () => "", warn: () => {}, memory: auditMemoryView, verifyCacheMs: 0 }); a.start(); audit = a; return a; };
+		const verifyNow = () => (audit!.view(1, { credentials: passkeyCredentials(), retiredError: null }) as any).verify;
+		const tl: string[] = [];
+		const logRec = async (t: string) => { tl.push(t); return true; };
+		const cc = (n: number) => ({ match: { duty: "health", pattern: `trial tick case ${n}`, fingerprints: [`${n}`.repeat(16).slice(0, 16)] }, title: `Trial tick ${n}`, cause: `Cause ${n}.`, fix: "", plans: [], refs: [] });
+		const N = "2026-12-16";
+		const head = (id: string) => memory!.allEntries().find((e) => e.id === id)!;
+		const writeNight = (lessons: Record<string, unknown>) => writeFileSync(join(dn, "eval", "trials", "latest.json"), JSON.stringify({ version: 1, night: N, at: `${N}T06:00:00Z`, model: "mod-a", promptVersion: "pv0000000001",
+			scorer: scorerVersion(), epoch: "e1", lessons, pending: [], historian: [], lab: [] }));
+		try {
+			memory = memoryStoreAt(join(dn, "memory"), join(dn, "plans"));
+			startAudit();
+			await memoryRepair("selftest start");
+			trialsEvalDir = join(dn, "eval");
+			await memoryWrite([{ kind: "entry", content: cc(1) as any, meta: { author: "claude-code" } }], { author: "claude-code" }); // m1
+			await memoryWrite([{ kind: "entry", content: cc(2) as any, meta: { author: "claude-code" } }], { author: "claude-code" }); // m2
+			const h1 = entryLesson(head("m1"), false).hash, h2 = entryLesson(head("m2"), false).hash;
+			const L = (hash: string, verdict: string, floors: string[] = []) => ({ verdict, hash, kind: "entry", night: N, originKnown: false, open: { n: 3, mean: 0.2, lo: 0.1, hi: 0.3 }, sealed: { tooFew: true, n: 0 }, floors, cases: 3, sealedCases: 0 });
+			writeNight({ m1: L(h1, "floor", ["ungrounded"]), m2: L(h2, "helps") });
+			const c0 = chainCount();
+			const noMarker = await trialsTick(dn, new Date(`${N}T09:00:00Z`), logRec);
+			check("trials R1 T5: before the night's done marker the tick does nothing (no suspension, no record, no draft)",
+				!noMarker.acted && memory!.current().length === 2 && chainCount() === c0 && memory!.drafts().length === 0, JSON.stringify(noMarker));
+			writeFileSync(join(dn, "eval", "nightly", `${N}.done`), "");
+			const r = await trialsTick(dn, new Date(`${N}T09:01:00Z`), logRec);
+			const rec = (audit!.view(1, { credentials: [], retiredError: null }) as any).records ?? [];
+			const v = verifyNow();
+			const drafts = memory!.openDrafts().filter((x) => x.target === "m1");
+			check("trials R1 T5: after the done marker a floor verdict suspends m1 through memoryWrite: ONE suspend line, ONE audit record approved via broker-rule trial-floor; the full verify passes both ways",
+				r.acted && r.suspended.join() === "m1" && head("m3")?.kind === "suspend" && head("m3")?.author === "broker-rule" && chainCount() === c0 + 1
+					&& rec.some((x: any) => x?.approval?.via === "broker-rule" && x?.approval?.rule === "trial-floor") && v?.ok === true && v?.counts?.memory_broker === 1, `${JSON.stringify(r)} ${JSON.stringify(v).slice(0, 200)}`);
+			check("trials R1 T5: one push 'Lesson suspended: m1' / 'Open the Memory tab in the console.' at the memory pushes' priority (0)",
+				tp.filter((p) => p.title.startsWith("Lesson suspended")).length === 1 && tp.some((p) => p.title === trialSuspendTitle("m1") && p.text === TRIAL_SUSPEND_TEXT && p.prio === 0), JSON.stringify(tp));
+			check("trials R1 T5: the retract and reinstate drafts (by trial) are filed through the draft gates; LOG.md lines name ids only",
+				drafts.length === 2 && drafts.every((x) => x.source.by === "trial") && tl.some((t) => /^Lesson suspended\*\* \(broker, trial rule trial-floor\): m1 /.test(t)) && !tl.join().includes("Trial tick 1"), JSON.stringify(tl));
+			const g = J((await get("/v1/memory")).text);
+			const gm = J((await get(`/v1/memory?match=${encodeURIComponent(JSON.stringify([{ duty: "health", text: "trial tick case 1", fingerprint: "1111111111111111" }]))}`)).text);
+			check("trials R1 T5: GET /v1/memory: m1 is only in `suspended` (with its verdict word and night), m2 current with { verdict, night, origin_unknown } and nothing more; ?match never serves m1 and carries no trial field",
+				(g?.current ?? []).map((e: any) => e.id).join() === "m2" && (g?.suspended ?? []).map((e: any) => e.id).join() === "m1"
+					&& g.current[0].trial?.verdict === "helps" && g.current[0].trial?.night === N && g.current[0].trial?.origin_unknown === true && Object.keys(g.current[0].trial).sort().join() === "night,origin_unknown,verdict"
+					&& (gm?.current ?? []).length === 0 && !("suspended" in (gm ?? {})) && JSON.stringify(gm).indexOf("trial") < 0, JSON.stringify(g).slice(0, 300));
+			const cards = J((await rawHttp(port, "GET", "/ceremony/memory/drafts", { host: CEREMONY_HOST })).text);
+			const cm = (cards?.drafts ?? []).filter((x: any) => x.target === "m1");
+			check("trials R1 T5: the approval page's cards carry their TRIAL line (ceremonyMemoryOf.trialOf; never-trialled drafts read 'untested · not trialled yet')",
+				cm.length === 2 && cm.every((x: any) => x.trial?.text === "untested · not trialled yet" && x.trial?.warn === false), JSON.stringify(cm.map((x: any) => x.trial)));
+			const both = await rawHttp(port, "POST", "/ceremony/memory/options", { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" }, { drafts: cm.map((x: any) => ({ id: x.id })) });
+			check("trials R1 T5 (T2d): the real page refuses the retract + reinstate pair of m1 at review (409, before any challenge)", both.status === 409 && /rule each other out/.test(both.text) && !/challenge/.test(both.text), `${both.status} ${both.text.slice(0, 160)}`);
+			const again = await trialsTick(dn, new Date(`${N}T09:02:00Z`), logRec);
+			check("trials R1 T5: the next minute's tick does nothing more (once per night)", !again.acted && chainCount() === c0 + 1 && memory!.drafts().length === 2, JSON.stringify(again));
+			const routes = await Promise.all(["/v1/trials", "/v1/memory/trials", "/v1/memory/suspend", "/v1/admin/memory/trials"].map(async (p) => (await fetch(`http://127.0.0.1:${port}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: "{}" })).status));
+			check("trials R1 T5: no route runs the tick or writes a suspension (POST /v1/trials, /v1/memory/trials, /v1/memory/suspend, /v1/admin/memory/trials: none answers 2xx) and nothing changed",
+				routes.every((st) => st >= 400) && chainCount() === c0 + 1, routes.join());
+		} finally { memory = savedMem; audit = savedAudit; pushSenderOne = savedPush; trialsEvalDir = savedEval; rmSync(dn, { recursive: true, force: true }); }
 	}
 }
 
@@ -5567,6 +5699,7 @@ async function selftest(): Promise<number> {
 		// Roadmap 3.3 (Task 1): the incident memory store (memory-selftest.ts: hash chain, supersede/retract, validation and
 		// cleaning, matching, drafts, fail-closed reads; a scratch folder, a fixed clock and a stub scrubber).
 		await memorySelftest(check);
+		await trialsSelftest(check); // RSI R1 Task 5
 		// Task 7: the owner's Stop (console and CLI through the agent; never MCP) is a POST route of its own.
 		check("route: the broker's POST route table matches /v1/plans/p-…/stop",
 			POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abcdefghij12/stop")) && !POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abc/stop")));
@@ -5771,6 +5904,8 @@ if (process.argv.includes("--selftest")) {
 		// Roadmap 3.3 Task 3: "Memory drafts waiting: N", at most once per 24 h while drafts are open (memoryNudgeTick never
 		// throws; the stamp file keeps the rule across broker restarts).
 		setInterval(() => { void memoryNudgeTick(join(STATE_DIR, "memory", "nudge.json")).catch(() => {}); }, 60_000).unref();
+		// RSI R1 Task 5: the lesson trials (acts at most once per night, after the nightly's done marker; nothing else calls it).
+		setInterval(() => { void trialsTick().catch(() => {}); }, 60_000).unref();
 	}
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	// Roadmap 2.7: the restore rotation (Wednesday 11:00 local, retried daily to Sunday after a skip; R6). Every minute: the

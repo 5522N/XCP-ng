@@ -230,7 +230,8 @@ export function consoleMemory(body: unknown, insight?: MemoryInsightSnapshot | n
 		const x = by && Object.hasOwn(by, e.id) ? by[e.id] : null;
 		return x ? { ...e, insight: { verdict: x.hold.verdict, before14d: x.hold.before14d, since: x.hold.since, fixed_at: x.hold.fixed_at, words: fixHoldWords(x.hold), obsolete: x.obsolete, contradicted_in: x.contradicted_in, cited_in: x.cited_in, supersede_filed: x.supersede_filed === true } } : e;
 	});
-	return { ...f, entries, approve_at: MEMORY_APPROVE, ...(by && Number.isFinite(insight!.at) ? { insight_at: new Date(insight!.at).toISOString() } : {}) };
+	// RSI R1 Task 5: the suspended entries in their own list (newest first), for the tab's "suspended" group.
+	return { ...f, entries, suspended: byNewest(f.suspended ?? []), approve_at: MEMORY_APPROVE, ...(by && Number.isFinite(insight!.at) ? { insight_at: new Date(insight!.at).toISOString() } : {}) };
 }
 /** The wiring's last computation of the memory's figures (main.ts, every MEMORY_INSIGHT_MS): when, and per entry id. */
 export type MemoryInsightSnapshot = { at: number; byId: Record<string, EntryInsight> };

@@ -684,6 +684,17 @@ for (const theme of ["dark", "light"]) {
 		&& /computed by the agent from its kept incident reports/.test(await ev(`document.querySelector("#mem-computed")?.textContent ?? ""`)));
 	check(`memory (${theme}): everything is text (a <b> in a cause stays text), and the tab has no button or form (read only)`,
 		(await ev(`document.querySelectorAll("#memory b, #memory script, #memory img, #memory button, #memory form, #memory input").length`)) === 0 && /<b>not markup<\/b>/.test(await ev(`document.querySelector('#memory .mem-entry[data-id="m2"]').textContent`)));
+	// RSI R1 Task 5: the trial word per entry and the suspended group (text only, marked for hurts and floor).
+	check(`memory (${theme}) R1 T5: an entry shows its trial verdict and night ("trial: helps · 2026.12.16"); the suspended entry m7 is in its own group, marked suspended, with "trial: floor · 2026.12.16 · origin unknown", outside the current list`,
+		(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] .mem-trial')?.textContent ?? ""`)) === "trial: helps · 2026.12.16"
+		&& !(await ev(`document.querySelector('#memory .mem-entry[data-id="m4"] .mem-trial').classList.contains("mem-trial-bad")`))
+		&& (await ev(`[...document.querySelectorAll("#mem-suspended .mem-entry-suspended")].map((e) => e.dataset.id).join()`)) === "m7"
+		&& (await ev(`document.querySelector('#mem-suspended [data-id="m7"] .mem-trial')?.textContent ?? ""`)) === "trial: floor · 2026.12.16 · origin unknown"
+		&& (await ev(`document.querySelector('#mem-suspended [data-id="m7"] .mem-trial').classList.contains("mem-trial-bad")`))
+		&& (await ev(`document.querySelector('#mem-suspended [data-id="m7"] .mem-suspended-tag')?.textContent ?? ""`)) === "suspended"
+		&& /suspended by the trial rule · 1/.test(await ev(`document.querySelector("#memory").textContent`))
+		&& (await ev(`document.querySelectorAll("#memory .mem-entry").length`)) === 3 && /<b>not markup<\/b>/.test(await ev(`document.querySelector('#mem-suspended [data-id="m7"]').textContent`)),
+		await ev(`document.querySelector("#mem-suspended")?.textContent?.slice(0, 200) ?? "no #mem-suspended"`));
 	// Final review I4: each card carries a "history" disclosure (native <details>, no button) that reads ?history=<id> only
 	// when opened, and draws the chain oldest first as text (the entry, then its supersede with the reason).
 	if (theme === "dark") {

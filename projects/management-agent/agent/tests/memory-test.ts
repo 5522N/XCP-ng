@@ -338,5 +338,18 @@ try {
 		/memory: \(\) => brokerGet\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, "memory"\)/.test(src) && /answers: reportAnswers, cited: reportCited/.test(src) && /reportCited\.set\(reportId, citations\(/.test(src));
 }
 
+// ---- RSI R1 Task 5: the trial word per entry and the suspended list (plain read only) ------------------------------------
+{
+	const f = MV.memoryFacts({ current: [entry({ id: "m1", trial: { verdict: "hurts", night: "2026-12-16", origin_unknown: true, effect: 0.4 } }), entry({ id: "m2", trial: { verdict: "<b>great</b>", night: "2026-12-16" } }),
+		entry({ id: "m3", trial: { verdict: "helps", night: "../x" } })], suspended: [entry({ id: "m4", trial: { verdict: "floor", night: "2026-12-16" } }), entry({ id: "m1" }), { id: "m5", kind: "suspend", author: "broker-rule" }], drafts_open: 0 });
+	check("memoryFacts R1 T5: an entry's trial is read field by field (known word, night of the date shape, origin_unknown only when true; extra fields dropped)",
+		J(f.entries[0].trial) === J({ verdict: "hurts", night: "2026-12-16", origin_unknown: true }) && !("trial" in f.entries[1]) && J(f.entries[2].trial) === J({ verdict: "helps", night: null, origin_unknown: false }), J(f.entries.map((e) => e.trial)));
+	check("memoryFacts R1 T5: the suspended list is read like current entries (an id also current, or a suspend line, is dropped) and never mixed into entries",
+		J((f.suspended ?? []).map((e) => e.id)) === J(["m4"]) && J(f.entries.map((e) => e.id)) === J(["m1", "m2", "m3"]), J(f.suspended));
+	const g = MV.memoryFacts({ current: [entry({ id: "m1" })], drafts_open: 0 });
+	check("memoryFacts R1 T5: an answer without a suspended list (?match, ?search) gives no `suspended` field and no trial", !("suspended" in g) && !("trial" in g.entries[0]));
+	check("memoryFacts R1 T5: the triage context lines never carry the trial word", !MV.memorySectionLines(f.entries, 5).join("\n").includes("hurts"), MV.memorySectionLines(f.entries, 5).join(" | "));
+}
+
 if (fails) { console.log(`${fails} FAILED`); process.exit(1); }
 console.log("ALL PASS");

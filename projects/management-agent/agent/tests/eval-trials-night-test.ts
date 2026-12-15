@@ -400,6 +400,21 @@ fs.writeFileSync(path.join(out, "runs", spec.night, spec.lesson.id + ".complete.
 	check("e2e: no Keychain, docker, curl or launchctl call", !fs.existsSync(forbidden), fs.existsSync(forbidden) ? fs.readFileSync(forbidden, "utf8") : "");
 }
 
+// ---- RSI R1 Task 5: the broker's reader (broker/trials.ts) agrees with this side: the scorer version it recomputes equals
+// run.ts's SCORER_VERSION (same files, same order), its lesson hash equals trials.ts lessonHash for every kind, and the
+// latest.json this test's record step wrote passes its validation.
+{
+	const BT = await import("../../broker/trials.ts");
+	const { lessonHash } = await import("../eval/trials.ts");
+	check("broker trials.ts scorerVersion() equals run.ts SCORER_VERSION (the broker refuses any other scorer)", BT.scorerVersion() === SCORER_VERSION, `${BT.scorerVersion()} ${SCORER_VERSION}`);
+	const c = { match: { duty: "health", pattern: "disk on web-01 full" }, title: "T", cause: "C", fix: "F", plans: ["p-abcdefghij12"], refs: ["m1"] };
+	check("broker trials.ts lessonHashOf equals trials.ts lessonHash (entry, supersede, retract, reinstate)",
+		(["entry", "supersede", "retract", "reinstate"] as const).every((k) => BT.lessonHashOf(k, k === "entry" ? undefined : "m3", c as any) === lessonHash(k, k === "entry" ? undefined : "m3", c as any)));
+	const lf = path.join(evalDir, "trials", "latest.json");
+	const v = fs.existsSync(lf) ? BT.validateLatest(fs.readFileSync(lf, "utf8")) : { why: "no latest.json written" };
+	check("broker trials.ts validateLatest accepts the latest.json recordNight wrote", "latest" in v, JSON.stringify(v).slice(0, 200));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `FAILED ${fails}` : "ALL PASS");
 process.exit(fails ? 1 : 0);

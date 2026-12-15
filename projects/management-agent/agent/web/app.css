@@ -696,8 +696,10 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
    (hairline, no shadow), the head in mono with the id first; the entry an incident report's citation opened is marked with
    the ink border (not the accent: the accent stays for the one accent button and the selection). Tokens only: no new colours. */
 .mem-list { display: grid; gap: var(--sp-3); }
-.mem-entry { border: var(--rule); border-radius: var(--r-sm); padding: var(--sp-3); background: var(--surface); scroll-margin-top: var(--sp-4); }
-.mem-entry.is-focus { border-color: var(--ink); }
+.mem-entry, .mem-entry-suspended { border: var(--rule); border-radius: var(--r-sm); padding: var(--sp-3); background: var(--surface); scroll-margin-top: var(--sp-4); }
+.mem-entry.is-focus, .mem-entry-suspended.is-focus { border-color: var(--ink); }
+/* RSI R1 Task 5: a suspended entry (triage does not see it) is drawn with a dashed warning rule. */
+.mem-entry-suspended { border-style: dashed; border-color: var(--warning); }
 .mem-entry:focus { outline: none; }
 .mem-head { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: baseline; font-family: var(--font-mono); font-size: var(--mono-sm-size); }
 .mem-id { color: var(--ink); }
