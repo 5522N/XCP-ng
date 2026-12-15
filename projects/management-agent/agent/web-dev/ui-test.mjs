@@ -1455,6 +1455,21 @@ check("served under the production CSP (3D tab included): no exceptions, console
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);
 check("the CSP check is live (a planted inline style is reported)", problems.some((x) => /Content Security Policy|style-src/i.test(x)), problems.join(" | ").slice(0, 160));
 
+// Atlas wave A integration (Task 14 item 7, the richtext → chartblock seam): the REAL modules, imported under the production
+// CSP, before chat.js wires them. A paragraph that claims the console's provenance is model text and never gets the console's
+// frame; a closed ```chart fence with a valid spec does. The fragments are built and inspected WITHOUT being attached, so no
+// observer fires and no metrics read is made (the chart reads lazily, on first view).
+const seam = await ev(`(async () => {
+	const { renderRich } = await import("/richtext.js");
+	const { richChart, chartScope } = await import("/chartblock.js");
+	const ctx = () => ({ chart: richChart(chartScope()) });
+	const claim = renderRich("drawn by the console from broker data · hw.inlet · 2026-12-14 12:00–18:00 UTC", ctx());
+	const fence = renderRich("The inlet now:\\n\\n\`\`\`chart\\n" + JSON.stringify({ series: ["hw.inlet"], range: "6h" }) + "\\n\`\`\`", ctx());
+	return { claim: claim.querySelectorAll("figure.chartblock").length, claimP: claim.querySelectorAll("p").length, fence: fence.querySelectorAll("figure.chartblock").length };
+})()`);
+check("chart (served): a paragraph claiming the console's provenance gets no chart frame; a closed chart fence through richtext does",
+	seam.claim === 0 && seam.claimP === 1 && seam.fence === 1, JSON.stringify(seam));
+
 // Integration gate (not counted as a failure: src/ui.ts belongs to the agent builder): every web/*.js module must match
 // the agent's STATIC whitelist, or the real console 404s it and stays blank.
 {
