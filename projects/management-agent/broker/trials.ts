@@ -88,7 +88,7 @@ export type TrialsView =
 	| { state: "none" }
 	| { state: "waiting"; night: string }
 	| { state: "refused"; why: string; night: string | null }
-	| { state: "ok"; latest: TrialsLatest; history: TrialsHistoryLine[]; stale: boolean };
+	| { state: "ok"; latest: TrialsLatest; history: TrialsHistoryLine[]; stale: boolean; historyTooLarge?: true };
 
 const NIGHT_RE = /^\d{4}-\d{2}-\d{2}$/;
 const LESSON_ID_RE = /^[dm][1-9]\d{0,8}$/;
@@ -215,12 +215,13 @@ export function readTrialsView(evalDir: string, now: Date, scorer: () => string 
 	if (!existsSync(doneMarker(evalDir, latest.night))) return { state: "waiting", night: latest.night };
 	const known = scorer();
 	if (!known || latest.scorer !== known) return { state: "refused", why: "was made by a scorer version the broker does not know", night: latest.night };
-	let history: TrialsHistoryLine[] = [];
+	let history: TrialsHistoryLine[] = [], tooLarge = false;
 	try {
 		const hf = join(evalDir, "trials", "history.jsonl");
-		if (statSync(hf).size <= HISTORY_MAX_BYTES) history = parseHistory(readFileSync(hf, "utf8"));
+		if (statSync(hf).size <= HISTORY_MAX_BYTES) history = parseHistory(readFileSync(hf, "utf8")); else tooLarge = true;
 	} catch { history = []; }
-	return { state: "ok", latest, history, stale: now.getTime() - nightStart(latest.night) > TRIALS_STALE_MS };
+	// An oversized history is not read: only tonight's verdicts count then (the two-night harm rule cannot trip); the tick says so.
+	return { state: "ok", latest, history, stale: now.getTime() - nightStart(latest.night) > TRIALS_STALE_MS, ...(tooLarge ? { historyTooLarge: true as const } : {}) };
 }
 
 /** A cached reader for the routes (GET /v1/memory, the approval page): re-reads only when latest.json, history.jsonl or the done
@@ -233,7 +234,7 @@ export function createTrialsReader(evalDir: () => string, scorer: () => string |
 		const dir = evalDir();
 		const latestFile = join(dir, "trials", "latest.json");
 		let night = "";
-		try { const j = JSON.parse(readFileSync(latestFile, "utf8")); if (isNight(j?.night)) night = j.night; } catch { /* judged by readTrialsView */ }
+		try { if (statSync(latestFile).size <= LATEST_MAX_BYTES) { const j = JSON.parse(readFileSync(latestFile, "utf8")); if (isNight(j?.night)) night = j.night; } } catch { /* judged by readTrialsView */ }
 		const k = [dir, stamp(latestFile), stamp(join(dir, "trials", "history.jsonl")), night ? stamp(doneMarker(dir, night)) : "-", Math.floor(now.getTime() / 3600_000)].join("|");
 		if (k !== key) { view = readTrialsView(dir, now, scorerCached); key = k; }
 		return view;
@@ -314,7 +315,10 @@ export function trialCard(view: TrialsView, lesson: { id: string; hash: string }
 /** The console's word per confirmed entry (GET /v1/memory): the verdict and night only, plus the origin-unknown flag (ruling
  *  T3a). No counts, effect, sealed aggregate or floors: those stay on the owner's approval page. Null: nothing to show. */
 export function entryTrial(view: TrialsView, e: MemoryEntry, suspended: boolean): { verdict: string; night: string | null; origin_unknown?: true } | null {
-	const c = trialCard(view, entryLesson(e, suspended));
+	let c = trialCard(view, entryLesson(e, suspended));
+	// A freshly suspended entry has no verdict as "reinstated" yet: show the verdict that suspended it (made on its content as a
+	// current entry) until one exists, never "changed since tested" (nothing changed).
+	if (suspended && c.state !== "tested") { const asEntry = trialCard(view, entryLesson(e, false)); if (asEntry.state === "tested") c = asEntry; }
 	if (c.state === "none") return null;
 	const verdict = c.state === "stale" ? "untested (stale)" : c.state === "changed" ? "untested (changed since tested)" : (c.verdict ?? "untested");
 	return { verdict, night: c.night, ...(c.origin_unknown ? { origin_unknown: true as const } : {}) };
@@ -333,6 +337,7 @@ export type TrialState = {
 	filed: { draft: string; entry: string; rule: "weak-harm" | "historian"; at: string; closed?: "dismissed" | "confirmed" | "expired"; closed_at?: string }[];
 	/** weak-harm drafts refused on their night (the cap, a clash), tried again on later nights while the entry stays as it was */
 	weak: { entry: string; hash: string; night: string }[];
+	/** after a suspension answered 500: no new try before this time (ISO) */ retry_after?: string;
 };
 const emptyState = (): TrialState => ({ version: 1, seen: null, acted: null, pairs: {}, filed: [], weak: [] });
 
@@ -342,7 +347,7 @@ function readState(file: string): TrialState | null {
 		const j = JSON.parse(readFileSync(file, "utf8"));
 		if (!isObj(j) || j.version !== 1 || !isObj(j.pairs) || !Array.isArray(j.filed) || !Array.isArray(j.weak)) return null;
 		if (!(j.seen === null || isNight(j.seen)) || !(j.acted === null || isNight(j.acted))) return null;
-		return { version: 1, seen: j.seen, acted: j.acted, pairs: j.pairs, filed: j.filed.filter(isObj), weak: j.weak.filter(isObj) } as TrialState;
+		return { version: 1, seen: j.seen, acted: j.acted, pairs: j.pairs, filed: j.filed.filter(isObj), weak: j.weak.filter(isObj), ...(typeof j.retry_after === "string" ? { retry_after: j.retry_after } : {}) } as TrialState;
 	} catch { return null; }
 }
 /** Atomic write, mode 600 (folder 700): a temporary file in the same folder, then rename. */
@@ -361,7 +366,7 @@ const laterNight = (e: Refusal) => e?.status === 409 && (e.reason === "open_limi
 /** Refusals that mean "the memory cannot be written now" (the audit trail blocked, memory held): the night is tried again next
  *  minute and is not marked acted. */
 const retryable = (e: Refusal) => e?.status === 503 || e?.status === 500;
-class RetryLater extends Error { state?: TrialState; }
+class RetryLater extends Error { state?: TrialState; status?: number; constructor(m: string, status?: number) { super(m); if (status !== undefined) this.status = status; } }
 
 export type TrialsDeps = {
 	evalDir: string;
@@ -423,8 +428,9 @@ const inCooldown = (state: TrialState, entry: string, rule: "weak-harm" | "histo
 export const suspendReason = (rule: "trial-floor" | "trial-harm", nights: string[], floors: string[]) => rule === "trial-floor"
 	? `Trial rule floor: with this lesson at least 2 of 5 runs on a case broke a hard floor (${floors.join(", ") || "floor"}) and none without it, on ${nights.join(", ")}.`
 	: `Trial rule harm: the lesson hurt triage on two trial nights, ${nights.join(" and ")}, with at least ${HARM_MIN_CASES} trial cases each.`;
-export const pairRetractReason = (id: string) => `The broker suspended ${id} by its trial rule (see the entry's history). Confirm this to retract it for good, or confirm the reinstate draft of ${id} to give it back to triage.`;
-export const pairReinstateReason = (id: string) => `The broker suspended ${id} by its trial rule (see the entry's history). Confirm this to give it back to triage, or confirm the retract draft of ${id} to retract it for good.`;
+// The pair's reasons become the retract or reinstate line's reason in the chain once confirmed: statements of why, not prompts.
+export const pairRetractReason = (id: string) => `Retracted after the broker's trial rule suspended ${id} (the suspension's reason is in the entry's history); a reinstate draft was filed beside this one.`;
+export const pairReinstateReason = (id: string) => `Reinstated after the broker's trial rule suspended ${id} (the suspension's reason is in the entry's history); a retract draft was filed beside this one.`;
 export const weakHarmReason = (id: string, night: string, cases: number) => `Lesson trial of ${id} on ${night}: hurts on ${cases} trial case${cases === 1 ? "" : "s"} (one night, or fewer than ${HARM_MIN_CASES} cases: weaker evidence than a suspension). Confirm to retract it, or dismiss to keep it.`;
 export const historianReason = (rule: HistorianRule) => rule === "quiet"
 	? "Historian: no match in the kept history for 90 days, and every plan it names is older. Confirm to retract it, or dismiss to keep it."
@@ -450,19 +456,29 @@ export async function runTrialsTick(d: TrialsDeps): Promise<TrialsTickResult> {
 		if (!marker || marker === state.seen) { if (dirty) save(); return out; }
 		const view = readTrialsView(d.evalDir, d.now, d.scorer);
 		const seenOnly = () => { state.seen = marker; save(); return out; };
-		if (view.state === "none" || view.state === "waiting") return seenOnly();
+		// A suspension that answered 500 (its audit record failed and was cut back) is tried again at most once an hour, not
+		// every minute (each failed attempt logs and pushes by itself in memoryWrite).
+		if (typeof state.retry_after === "string" && Date.parse(state.retry_after) > d.now.getTime()) return out;
+		// On a night that is not acted on (no file, waiting, refused, already acted, stale) the owed pair drafts are still filed.
+		const pairsOnly = async () => {
+			if (d.blocked()) return; // filed at a later marker
+			try { await owePairs(d, state, filer(d, out)); } catch (e) { if (!(e instanceof RetryLater)) throw e; }
+		};
+		if (view.state === "none" || view.state === "waiting") { await pairsOnly(); return seenOnly(); }
 		if (view.state === "refused") {
 			await noteOnce(d, `refused|${marker}|${view.why}`, `Lesson trials refused** (broker): eval/trials/latest.json${view.night ? ` of ${view.night}` : ""} ${view.why}; no lesson was suspended and no draft was filed from it.`);
+			await pairsOnly();
 			return seenOnly();
 		}
 		const L = view.latest;
-		if (state.acted !== null && L.night <= state.acted) return seenOnly();
-		if (view.stale) { state.acted = L.night; return seenOnly(); }
+		if (view.historyTooLarge) await noteOnce(d, `history|large`, `Lesson trials history too large** (broker): eval/trials/history.jsonl is over ${HISTORY_MAX_BYTES / 1024 / 1024} MiB and is not read; only each night's own verdicts count, so the two-night harm rule cannot suspend until it is trimmed.`);
+		if (state.acted !== null && L.night <= state.acted) { await pairsOnly(); return seenOnly(); }
+		if (view.stale) { state.acted = L.night; await pairsOnly(); return seenOnly(); }
 		const why = d.blocked();
 		if (why) { await noteOnce(d, `blocked|${L.night}|${why}`, `Lesson trials waiting** (broker): the results of ${L.night} are not acted on yet: the incident memory cannot be written (${one(why)}); the broker tries again every minute.`); return out; }
 
 		try { await act(d, state, view, out); } catch (e) { if (e instanceof RetryLater) e.state = state; throw e; }
-		state.acted = L.night; state.seen = marker; out.acted = true;
+		state.acted = L.night; state.seen = marker; out.acted = true; delete state.retry_after;
 		save();
 		if (out.suspended.length || out.filed.length) {
 			await Promise.resolve(d.log(`Lesson trials acted** (broker, night ${L.night}): ${out.suspended.length ? `suspended ${out.suspended.join(", ")}; ` : ""}drafts filed ${out.filed.length ? out.filed.join(", ") : "none"} (for the owner on the broker's approval page).`)).catch(() => false);
@@ -471,12 +487,66 @@ export async function runTrialsTick(d: TrialsDeps): Promise<TrialsTickResult> {
 	} catch (e: any) {
 		if (e instanceof RetryLater) {
 			// What was done before the fault is kept (the drafts filed, for their cooldowns); the night stays NOT acted.
-			if (e.state) { try { writeState(d.stateFile, e.state); } catch { /* the next try finds the same drafts open */ } }
+			if (e.state) {
+				if (e.status === 500) e.state.retry_after = new Date(d.now.getTime() + 3600_000).toISOString();
+				try { writeState(d.stateFile, e.state); } catch { /* the next try finds the same drafts open */ }
+			}
 			await noteOnce(d, `retry|${e.message}`, `Lesson trials waiting** (broker): ${one(e.message)}; the broker tries again every minute.`);
 			return out;
 		}
 		await noteOnce(d, `fault|${String(e?.message ?? e).slice(0, 80)}`, `Lesson trials fault** (broker): ${one(String(e?.message ?? e))}; nothing more was done this minute.`);
 		return out;
+	}
+}
+
+/** The draft filer one tick uses: the drafts as read once (plus those filed this tick), an "open draft of this kind for this
+ *  target" look-up, and `file` (a later-night refusal is "later", a retryable fault throws RetryLater, anything else "refused"). */
+function filer(d: TrialsDeps, out: TrialsTickResult) {
+	const drafts = d.store.drafts();
+	const openOf = (kind: string, target: string) => drafts.find((x) => x.status === "open" && x.kind === kind && x.target === target);
+	const file = async (kind: "retract" | "reinstate", target: string, by: "trial" | "historian", conversation: string, reason: string): Promise<string | "later" | "refused"> => {
+		try {
+			const r = await d.fileDraft(kind, target, by, conversation, reason);
+			drafts.push({ id: r.id, kind, target, status: "open" } as MemoryDraft);
+			out.filed.push(`${r.id} (${kind} of ${target}, ${by})`);
+			return r.id;
+		} catch (err: any) {
+			if (laterNight(err)) return "later";
+			if (retryable(err)) throw new RetryLater(`a ${kind} draft for ${target} could not be filed now (${err?.status ?? "fault"})`);
+			return "refused";
+		}
+	};
+	return { drafts, openOf, file };
+}
+
+/**
+ * The drafts every suspension is owed (ruling T2a): a retract AND a reinstate draft by "trial" for each suspended head, per
+ * suspend line. Run on EVERY new done marker (not only on nights with valid results: the reinstate draft is the owner's only way
+ * to give a suspended lesson back). An open draft of the same kind naming the head counts as filed (e.g. the weak-harm retract of
+ * the night before). Owed again when the filed draft EXPIRED unanswered (14 days); never refiled after the owner dismissed or
+ * confirmed it (the owner's choice). A refusal is tried again at the next marker (one LOG.md line per distinct refusal). A filed
+ * pair retract the owner dismisses starts the weak-harm cooldown for that entry (it is recorded with the weak-harm drafts).
+ */
+async function owePairs(d: TrialsDeps, state: TrialState, f: ReturnType<typeof filer>): Promise<void> {
+	const all = d.store.allEntries();
+	const status = new Map(f.drafts.map((x) => [x.id, x.status]));
+	for (const h of d.store.suspended()) {
+		const s = all.filter((x) => x.kind === "suspend" && x.target === h.id).pop();
+		if (!s) continue;
+		const p = state.pairs[s.id] ?? {};
+		for (const kind of ["retract", "reinstate"] as const) {
+			if (p[kind] && status.get(p[kind]!) === "expired") delete p[kind]; // expired unanswered: owed again
+			if (p[kind] && p[kind] !== "refused") continue;
+			const open = f.openOf(kind, h.id);
+			if (open) { p[kind] = open.id; continue; }
+			const r = await f.file(kind, h.id, "trial", TRIAL_CONVERSATION, kind === "retract" ? pairRetractReason(h.id) : pairReinstateReason(h.id));
+			if (r === "refused") { delete p[kind]; await noteOnce(d, `pair|${s.id}|${kind}`, `Lesson trials draft refused** (broker): the ${kind} draft for the suspended ${h.id} was refused by the memory store; it is tried again at the next nightly.`); }
+			else if (r !== "later") {
+				p[kind] = r;
+				if (kind === "retract") state.filed.push({ draft: r, entry: h.id, rule: "weak-harm", at: d.now.toISOString() });
+			}
+		}
+		state.pairs[s.id] = p;
 	}
 }
 
@@ -516,7 +586,7 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 			await d.suspend(id, rule, suspendReason(rule, nights, t.floors).slice(0, REASON_MAX));
 		} catch (err: any) {
 			if (err?.status === 409 || err?.status === 404) continue; // no longer a current entry: nothing to do
-			if (retryable(err)) throw new RetryLater(`the suspension of ${id} could not be written now (${err?.status ?? "fault"})`);
+			if (retryable(err)) throw new RetryLater(`the suspension of ${id} could not be written now (${err?.status ?? "fault"})`, err?.status);
 			throw err;
 		}
 		out.suspended.push(id);
@@ -525,39 +595,10 @@ async function act(d: TrialsDeps, state: TrialState, view: Extract<TrialsView, {
 		await Promise.resolve(d.log(`Lesson suspended** (broker, trial rule ${rule}): ${id} is withheld from triage (${rule === "trial-floor" ? `a floor breach with the lesson on ${nights[0]}` : `hurts on ${nights.join(" and ")}`}); a retract and a reinstate draft follow for the owner. Nothing is deleted: one Touch ID reinstates it.`)).catch(() => false);
 	}
 
-	// 2. The drafts every suspension is owed (ruling T2a): a retract AND a reinstate draft by "trial" for each suspended head, once
-	//    per suspend line. An open draft of the same kind naming the head counts as filed (e.g. the weak-harm retract of the night
-	//    before). Refused for a later night (the 20 cap, a clash) leaves it owed; the suspension never waited on it.
-	const drafts = d.store.drafts();
-	const openOf = (kind: string, target: string) => drafts.find((x) => x.status === "open" && x.kind === kind && x.target === target);
-	const file = async (kind: "retract" | "reinstate", target: string, by: "trial" | "historian", conversation: string, reason: string): Promise<string | "later" | "refused"> => {
-		try {
-			const r = await d.fileDraft(kind, target, by, conversation, reason);
-			drafts.push({ id: r.id, kind, target, status: "open" } as MemoryDraft);
-			out.filed.push(`${r.id} (${kind} of ${target}, ${by})`);
-			return r.id;
-		} catch (err: any) {
-			if (laterNight(err)) return "later";
-			if (retryable(err)) throw new RetryLater(`a ${kind} draft for ${target} could not be filed now (${err?.status ?? "fault"})`);
-			return "refused";
-		}
-	};
-	// Read again: the suspensions just written are part of the chain now.
-	const all2 = d.store.allEntries();
-	for (const h of d.store.suspended()) {
-		const s = all2.filter((x) => x.kind === "suspend" && x.target === h.id).pop();
-		if (!s) continue;
-		const p = state.pairs[s.id] ?? {};
-		for (const kind of ["retract", "reinstate"] as const) {
-			if (p[kind]) continue;
-			const open = openOf(kind, h.id);
-			if (open) { p[kind] = open.id; continue; }
-			const r = await file(kind, h.id, "trial", TRIAL_CONVERSATION, kind === "retract" ? pairRetractReason(h.id) : pairReinstateReason(h.id));
-			if (r === "refused") { p[kind] = "refused"; await noteOnce(d, `pair|${s.id}|${kind}`, `Lesson trials draft refused** (broker): the ${kind} draft for the suspended ${h.id} was refused by the memory store; it is not filed again for this suspension.`); }
-			else if (r !== "later") p[kind] = r;
-		}
-		state.pairs[s.id] = p;
-	}
+	// 2. The drafts every suspension is owed (ruling T2a): see owePairs.
+	const f = filer(d, out);
+	const { openOf, file } = f;
+	await owePairs(d, state, f);
 
 	// 3. Weak harm (spec section 6): one retract draft by "trial" per entry, never while a retract draft for it is open, and not
 	//    again for 30 days after the owner dismissed one. Refused for a later night: kept and tried on later nights (8 days) while

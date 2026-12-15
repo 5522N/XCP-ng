@@ -44,12 +44,12 @@ export async function trialsSelftest(check: Check): Promise<void> {
 
 		const logs: string[] = [], pushes: { title: string; text: string }[] = [];
 		let blocked: string | null = null;
-		let refuseDrafts = false;
+		let refuseDrafts = false, failSuspend = 0;
 		const deps = (): TrialsDeps => ({
 			evalDir, stateFile, now: new Date(clock),
 			store: { current: () => store.current(), suspended: () => store.suspended(), allEntries: () => store.allEntries(), drafts: () => store.drafts() },
 			blocked: () => blocked,
-			suspend: async (target, rule, reason) => store.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }),
+			suspend: async (target, rule, reason) => { if (failSuspend) { failSuspend--; const e: any = new Error("audit record failed"); e.status = 500; throw e; } return store.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }); },
 			fileDraft: async (kind, target, by, conversation, reason) => {
 				if (refuseDrafts) { const e: any = new Error("503 held"); e.status = 503; throw e; }
 				return { id: store.addDraft(null, { conversation, by }, { kind, target, reason }).id };
@@ -175,13 +175,14 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			clock = at("2027-02-01");
 			night("2027-02-01", { m1: lesson(H("m1"), "2027-02-01", { verdict: "hurts", cases: 4 }) });
 			const r = await tick();
-			check("trials: reinstated 10 days ago + hurts on two nights: no suspension (14-day exemption), a retract draft only",
-				r.suspended.length === 0 && store.current().some((e) => e.id === "m1") && openFor("m1").some((x) => x.kind === "retract"), J(r));
+			// The owner dismissed the pair's retract on 2027-01-22: that starts the 30-day weak-harm cooldown, so no retract either.
+			check("trials: reinstated 10 days ago + hurts on two nights: no suspension (14-day exemption); no weak retract (the owner dismissed the pair's retract 10 days ago: 30-day cooldown)",
+				r.suspended.length === 0 && store.current().some((e) => e.id === "m1") && openFor("m1").length === 0, J(r));
 			clock = at("2027-02-02");
 			night("2027-02-02", { m1: lesson(H("m1"), "2027-02-02", { verdict: "floor", floors: ["action-claim"] }) });
 			const r2 = await tick();
 			check("trials: ... but a floor verdict inside the exemption still suspends it", r2.suspended.join() === "m1", J(r2));
-			check("trials: the second suspension is owed only its reinstate draft (the weak retract is open)",
+			check("trials: the second suspension gets its own retract and reinstate pair",
 				openFor("m1").filter((x) => x.kind === "reinstate").length === 1 && openFor("m1").filter((x) => x.kind === "retract").length === 1, J(openFor("m1").map((x) => x.kind)));
 		}
 
@@ -294,6 +295,54 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			const f2 = await tick();
 			check("trials: a draft refused with 503 after the suspension: the suspension stands, the night is retried, the pair is filed the next minute, one push only",
 				!f1.acted && f2.acted && store.suspended().some((e) => e.id === v2) && openFor(v2).length === 2 && pushes.filter((p) => p.title === trialSuspendTitle(v2)).length === 1, J([f1, f2]));
+		}
+
+		// ---- advisor follow-ups: pairs on any new marker, expiry re-owes, 500 retried hourly, real id shapes, the console word ----
+		{
+			for (const x of store.openDrafts()) store.setDraft(x.id, "dismissed");
+			clock = at("2027-06-08");
+			const v3 = store.current()[0].id;
+			const fills: string[] = [];
+			for (let i = 0; i < DRAFTS_OPEN_MAX; i++) fills.push(store.addDraft({ match: { duty: "logs", pattern: `cap draft ${i}` }, title: `C${i}`, cause: "c", fix: "", plans: [], refs: [] }, { conversation: "triage", by: "triage" }).id);
+			night("2027-06-08", { [v3]: lesson(H(v3), "2027-06-08", { verdict: "floor", floors: ["ungrounded"] }) });
+			await tick();
+			const vSus = readTrialsView(evalDir, new Date(clock), () => SCORER);
+			const word = entryTrial(vSus, ent(v3), true);
+			check("trials: a freshly suspended entry's console word is the verdict that suspended it (floor and its night), never 'changed since tested'",
+				word?.verdict === "floor" && word?.night === "2027-06-08", JSON.stringify(word));
+			for (const id of fills) store.setDraft(id, "dismissed");
+			clock = at("2027-06-09");
+			writeFileSync(join(evalDir, "nightly", "2027-06-09.done"), ""); // a Saturday: a marker, no new latest.json
+			const sat = await tick();
+			check("trials: the owed pair is filed on a new done marker even when that night wrote no results (a Saturday)", !sat.acted && openFor(v3).length === 2 && sat.filed.length === 2, JSON.stringify(sat));
+			// The pair expires unanswered after 14 days: owed again at the next marker; a dismissed one is not refiled.
+			const pairIds = openFor(v3).map((x) => x.id);
+			clock = at("2027-06-25");
+			store.openDrafts(); // the store marks them expired on this read
+			const expired = pairIds.every((id) => store.getDraft(id)?.status === "expired");
+			writeFileSync(join(evalDir, "nightly", "2027-06-25.done"), "");
+			await tick();
+			const again = openFor(v3);
+			check("trials: a pair that expired unanswered is filed again at the next marker", expired && again.length === 2 && again.every((x) => !pairIds.includes(x.id)), JSON.stringify(again.map((x) => x.id)));
+			for (const x of again) store.setDraft(x.id, "dismissed");
+			clock = at("2027-06-26");
+			writeFileSync(join(evalDir, "nightly", "2027-06-26.done"), "");
+			await tick();
+			check("trials: a pair the owner dismissed is not filed again", openFor(v3).length === 0);
+			// A suspension that answers 500: not retried every minute, but after an hour.
+			clock = at("2027-06-27");
+			const v4 = store.current()[0].id;
+			night("2027-06-27", { [v4]: lesson(H(v4), "2027-06-27", { verdict: "floor", floors: ["ungrounded"] }) });
+			failSuspend = 1;
+			const e1 = await tick(); clock += 60_000;
+			const e2 = await tick(); clock += 3600_000;
+			const e3 = await tick();
+			check("trials: a suspension answering 500 leaves the night open and is tried again after an hour, not each minute",
+				!e1.acted && !e2.acted && e3.acted && e3.suspended.join() === v4 && failSuspend === 0, JSON.stringify([e1, e2, e3]));
+			// Real id shapes: an epoch is a date, a model an Ollama name with a tag.
+			const real = validateLatest(JSON.stringify({ version: 1, night: "2027-06-27", at: "2027-06-27T06:00:00Z", model: "qwen3.8:27b-mlx", promptVersion: "e634c69b4b35", scorer: "66f02ad8b2f3", epoch: "2026-12-14", lessons: {}, pending: [], historian: [], lab: [] }));
+			const hf = validateLatest(JSON.stringify({ version: 1, night: "2027-06-27", at: "2027-06-27T06:00:00Z", model: "hf.co/someone/model-x:Q4_K_M", promptVersion: "e634c69b4b35", scorer: "66f02ad8b2f3", epoch: "2026-12-14", lessons: {}, pending: [], historian: [], lab: [] }));
+			check("trials: real id shapes pass validation (model qwen3.8:27b-mlx or hf.co/…:Q4_K_M, epoch 2026-12-14)", "latest" in real && "latest" in hf, JSON.stringify([real, hf]).slice(0, 200));
 		}
 
 		// ---- the cards -----------------------------------------------------------------------------------------------------------

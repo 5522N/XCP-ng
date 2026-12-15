@@ -2298,7 +2298,8 @@ function memoryRead(q: URLSearchParams) {
 			// and night (trials.ts entryTrial: the word and the night only, plus "origin unknown"), and lists the SUSPENDED
 			// entries apart (`suspended`, for the console's own group). Never on ?match or ?search: triage's context is unchanged
 			// and a suspended entry never reaches it.
-			const view = trialsView();
+			let view: ReturnType<typeof trialsView>;
+			try { view = trialsView(); } catch { view = { state: "none" }; } // a trials fault never takes the memory read down
 			const withTrial = (e: MemoryEntry, sus: boolean) => { const t = entryTrial(view, e, sus); return { ...entryView(e), ...(t ? { trial: t } : {}) }; };
 			return { current: m.current().map((e) => withTrial(e, false)), suspended: m.suspended().map((e) => withTrial(e, true)), drafts_open: memoryDraftsCount(m) };
 		}
@@ -3858,7 +3859,7 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 			const g = J((await get("/v1/memory")).text);
 			const gm = J((await get(`/v1/memory?match=${encodeURIComponent(JSON.stringify([{ duty: "health", text: "trial tick case 1", fingerprint: "1111111111111111" }]))}`)).text);
 			check("trials R1 T5: GET /v1/memory: m1 is only in `suspended` (with its verdict word and night), m2 current with { verdict, night, origin_unknown } and nothing more; ?match never serves m1 and carries no trial field",
-				(g?.current ?? []).map((e: any) => e.id).join() === "m2" && (g?.suspended ?? []).map((e: any) => e.id).join() === "m1"
+				(g?.current ?? []).map((e: any) => e.id).join() === "m2" && (g?.suspended ?? []).map((e: any) => e.id).join() === "m1" && g.suspended[0].trial?.verdict === "floor" && g.suspended[0].trial?.night === N
 					&& g.current[0].trial?.verdict === "helps" && g.current[0].trial?.night === N && g.current[0].trial?.origin_unknown === true && Object.keys(g.current[0].trial).sort().join() === "night,origin_unknown,verdict"
 					&& (gm?.current ?? []).length === 0 && !("suspended" in (gm ?? {})) && JSON.stringify(gm).indexOf("trial") < 0, JSON.stringify(g).slice(0, 300));
 			const cards = J((await rawHttp(port, "GET", "/ceremony/memory/drafts", { host: CEREMONY_HOST })).text);
