@@ -43,7 +43,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { batchHash, REASON_MAX, type MemoryContent, type MemoryDraft, type MemoryEntry } from "./memory.ts";
+import { batchHash, DRAFTS_OPEN_MAX, REASON_MAX, type MemoryContent, type MemoryDraft, type MemoryEntry } from "./memory.ts";
 
 // ---- constants (plan Global Constraints) ----------------------------------------------------------------------------------
 
@@ -642,10 +642,11 @@ export async function runTrialsTick(d: TrialsDeps): Promise<TrialsTickResult> {
 function filer(d: TrialsDeps, out: TrialsTickResult) {
 	const drafts = d.store.drafts();
 	const openOf = (kind: string, target: string) => drafts.find((x) => x.status === "open" && x.kind === kind && x.target === target);
-	const file = async (kind: "retract" | "reinstate", target: string, by: "trial" | "historian", conversation: string, reason: string): Promise<string | "later" | "refused"> => {
+	const file = async (kind: "retract" | "reinstate", target: string, by: "trial" | "historian", conversation: string, reason: string, pair = false): Promise<string | "later" | "refused"> => {
 		// Ruling F8: owed for a later night while the open drafts leave no room for triage's (this tick's filed drafts counted).
+		// Ruling F12: the suspension's T2a pair is exempt (only the store's own 20 cap applies; owePairs checks both fit first).
 		const open = openDraftCount(drafts);
-		if (open >= BROKER_DRAFTS_ROOM) { await roomNote(d, open); return "later"; }
+		if (!pair && open >= BROKER_DRAFTS_ROOM) { await roomNote(d, open); return "later"; }
 		try {
 			const r = await d.fileDraft(kind, target, by, conversation, reason);
 			drafts.push({ id: r.id, kind, target, status: "open" } as MemoryDraft);
@@ -657,7 +658,7 @@ function filer(d: TrialsDeps, out: TrialsTickResult) {
 			return "refused";
 		}
 	};
-	return { drafts, openOf, file };
+	return { drafts, openOf, file, openCount: () => openDraftCount(drafts) };
 }
 
 /**
@@ -675,12 +676,25 @@ async function owePairs(d: TrialsDeps, state: TrialState, f: ReturnType<typeof f
 		const s = all.filter((x) => x.kind === "suspend" && x.target === h.id).pop();
 		if (!s) continue;
 		const p = state.pairs[s.id] ?? {};
+		// Which of the two are still owed (an open draft of the same kind counts as filed).
+		const owed: ("retract" | "reinstate")[] = [];
 		for (const kind of ["retract", "reinstate"] as const) {
 			if (p[kind] && status.get(p[kind]!) === "expired") delete p[kind]; // expired unanswered: owed again
 			if (p[kind] && p[kind] !== "refused") continue;
 			const open = f.openOf(kind, h.id);
 			if (open) { p[kind] = open.id; continue; }
-			const r = await f.file(kind, h.id, "trial", TRIAL_CONVERSATION, kind === "retract" ? pairRetractReason(h.id) : pairReinstateReason(h.id));
+			owed.push(kind);
+		}
+		// Ruling F12: the pair is filed only when every owed draft fits under the store's 20 cap (never one without the other, so
+		// neither reason can name a draft that was not filed); otherwise both wait for the next nightly, said once per head.
+		const free = DRAFTS_OPEN_MAX - f.openCount();
+		if (owed.length && free < owed.length) {
+			await noteOnce(d, `pairroom|${s.id}|${f.openCount()}`, `Lesson trials pair held** (broker): the ${owed.join(" and ")} draft${owed.length > 1 ? "s" : ""} for the suspended ${h.id} need ${owed.length} free draft place${owed.length > 1 ? "s" : ""} and ${f.openCount()} of ${DRAFTS_OPEN_MAX} drafts are open; tried again at the next nightly (the suspension stands).`);
+			state.pairs[s.id] = p;
+			continue;
+		}
+		for (const kind of owed) {
+			const r = await f.file(kind, h.id, "trial", TRIAL_CONVERSATION, kind === "retract" ? pairRetractReason(h.id) : pairReinstateReason(h.id), true);
 			if (r === "refused") { delete p[kind]; await noteOnce(d, `pair|${s.id}|${kind}`, `Lesson trials draft refused** (broker): the ${kind} draft for the suspended ${h.id} was refused by the memory store; it is tried again at the next nightly.`); }
 			else if (r !== "later") {
 				p[kind] = r;

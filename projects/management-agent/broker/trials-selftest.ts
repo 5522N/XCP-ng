@@ -226,21 +226,25 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			const r = await tick();
 			check("trials: with 20 drafts open the suspension is still written (it never waits on its drafts); both drafts are refused for now",
 				r.suspended.join() === "m5" && openFor("m5").length === 0 && store.openDrafts().length === DRAFTS_OPEN_MAX, J(r));
-			// Ruling F8: 5 dismissed leaves 15 open, still no room for the broker's own drafts (below 15 only): held again, said once.
-			for (const id of fillers.slice(0, 5)) store.setDraft(id, "dismissed");
+			// Ruling F12: the T2a pair is exempt from the broker's 15 room; it needs both places under the store's 20 cap. 19 open
+			// (one place): neither is filed, one LOG.md line says why (once, not again on a second tick of the same state).
+			store.setDraft(fillers[0], "dismissed");
 			clock = at("2027-02-07");
 			night("2027-02-07", {});
 			const rHeld = await tick();
-			check("F8: with 15 drafts open the broker files none of its own (5 stay for triage); the pair is owed, one LOG.md line says why",
-				rHeld.acted && rHeld.filed.length === 0 && openFor("m5").length === 0 && store.openDrafts().length === BROKER_DRAFTS_ROOM && BROKER_DRAFTS_ROOM === 15
-				&& logs.filter((l) => l.startsWith("Lesson trials drafts held** (broker): 15 drafts are open")).length === 1, J({ rHeld, logs: logs.slice(-3) }));
-			// 13 open: room for exactly two more (13 -> 15), so the owed pair is filed.
-			for (const id of fillers.slice(5, 7)) store.setDraft(id, "dismissed");
+			const heldLines = () => logs.filter((l) => l.startsWith("Lesson trials pair held** (broker): the retract and reinstate drafts for the suspended m5 need 2 free draft places and 19 of 20"));
+			check("F12: with 19 drafts open neither pair draft is filed (never one without the other); one LOG.md line says why",
+				rHeld.acted && rHeld.filed.length === 0 && openFor("m5").length === 0 && store.openDrafts().length === 19 && heldLines().length === 1, J({ rHeld, logs: logs.slice(-3) }));
+			clock = at("2027-02-07", 10);
+			await tick();
+			check("F12: the held pair is said once (a later tick of the same state writes no second line)", heldLines().length === 1);
+			// 18 open: room for both (18 -> 20), above the broker's own 15 room: the pair is filed.
+			store.setDraft(fillers[1], "dismissed");
 			clock = at("2027-02-08");
 			night("2027-02-08", {});
 			const r2 = await tick();
-			check("trials: the next night the owed retract and reinstate drafts are filed", openFor("m5").length === 2 && r2.filed.length === 2, J(r2));
-			for (const id of fillers.slice(7)) store.setDraft(id, "dismissed");
+			check("trials (F12): the next night, with 18 open, the owed retract and reinstate drafts are both filed", openFor("m5").length === 2 && r2.filed.length === 2 && store.openDrafts().length === 20, J(r2));
+			for (const id of fillers.slice(2)) store.setDraft(id, "dismissed");
 		}
 
 		// ---- the historian: at most 3 a night, 90-day cooldown, current entries only --------------------------------------------
@@ -735,6 +739,34 @@ export async function trialsSelftest(check: Check): Promise<void> {
 			fNight("2027-10-12", {});
 			const r5 = await runTrialsTick(fDeps());
 			check("F8: once room is back (14 open) the held lab winner is filed", r5.acted && labFiled === 1, J(r5));
+		}
+
+		// ---- Ruling F12: the suspension pair with 14, 15 and 18 drafts open (both filed), each in a fresh store -------------------------
+		for (const n of [14, 15, 16, 17, 18, 19]) {
+			const pdir = join(dir, `pair-${n}`);
+			const pclock = Date.parse("2027-11-02T09:00:00Z");
+			const ps = createMemory(join(pdir, "memory"), { now: () => new Date(pclock), scrub: (t: string) => t, planExists: () => false });
+			const pe = join(pdir, "eval"); mkdirSync(join(pe, "trials"), { recursive: true }); mkdirSync(join(pe, "nightly"), { recursive: true });
+			ps.append("entry", content(400), { author: "claude-code" }); // m1
+			for (let i = 0; i < n; i++) ps.addDraft({ match: { duty: "logs", pattern: `pair filler ${i}` }, title: `P${i}`, cause: "c", fix: "", plans: [], refs: [] }, { conversation: "triage", by: "triage" });
+			const hash = entryLesson(ps.allEntries()[0] as MemoryEntry, false).hash;
+			writeFileSync(join(pe, "trials", "latest.json"), J({ version: 1, night: "2027-11-02", at: "2027-11-02T06:00:00.000Z", ...COMBO, lessons: { m1: lesson(hash, "2027-11-02", { verdict: "floor", floors: ["ungrounded"] }) }, pending: [], historian: [], lab: [] }));
+			writeFileSync(join(pe, "nightly", "2027-11-02.done"), "");
+			const r = await runTrialsTick({
+				evalDir: pe, stateFile: join(pdir, "memory", "trial-state.json"), now: new Date(pclock),
+				store: { current: () => ps.current(), suspended: () => ps.suspended(), allEntries: () => ps.allEntries(), drafts: () => ps.drafts() },
+				blocked: () => null,
+				suspend: async (target, rule, reason) => ps.append("suspend", null, { author: "broker-rule", target, reason: `${rule}: ${reason}`.slice(0, 500) }),
+				fileDraft: async (kind, target, by, conversation, reason) => ({ id: ps.addDraft(null, { conversation, by }, { kind, target, reason }).id }),
+				push: () => {}, log: async () => true, scorer: () => SCORER,
+			});
+			const pair = ps.openDrafts().filter((x) => x.target === "m1");
+			if (n === 19) {
+				check("F12: with 19 drafts open (fresh store) the suspension is still written and NEITHER pair draft is filed", r.suspended.join() === "m1" && pair.length === 0 && ps.openDrafts().length === 19, J(r));
+				continue;
+			}
+			check(`F12: with ${n} drafts open the suspension is written and BOTH pair drafts are filed (the broker's 15 room does not apply to the pair)`,
+				r.suspended.join() === "m1" && pair.length === 2 && pair.some((x) => x.kind === "retract") && pair.some((x) => x.kind === "reinstate"), J({ r, open: ps.openDrafts().length }));
 		}
 
 		// ---- the scorer version: the same files run.ts hashes ---------------------------------------------------------------------

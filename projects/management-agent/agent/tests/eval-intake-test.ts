@@ -199,6 +199,17 @@ function fakeClef(over: Partial<ClefClient> = {}, log: string[] = []): ClefClien
 	const r7 = await intake({ evalDir: dir7, storeCopy: storeFile, worldDir: world, explanations: expl, memoryCopy: memCopy, site: { hostName: "lab-host", names: ["web-01", "db-01"], addresses: ["192.0.2.10"] }, now: NOW });
 	const pk = fs.readdirSync(path.join(dir7, "packets")).sort();
 	check("with site values given, a scrubbed packet is written for every new case (mode 600, folder 700)", r7.added === 3 && J(pk) === J(["t-100.md", "t-200.md", "t-300.md"]) && (fs.statSync(path.join(dir7, "packets")).mode & 0o777) === 0o700 && (fs.statSync(path.join(dir7, "packets", "t-100.md")).mode & 0o777) === 0o600);
+	// Ruling F12 (M2): a packet that cannot be written is said per case on stderr, but a SEALED case (t-200) only as "a sealed case".
+	{
+		const dir7b = path.join(tmp, "eval7b"); fs.mkdirSync(dir7b, { recursive: true }); fs.writeFileSync(path.join(dir7b, "packets"), "not a folder");
+		const lines7: string[] = []; (process.stderr as any).write = (m: any) => { lines7.push(String(m)); return true; };
+		let r7b: any;
+		try { r7b = await intake({ evalDir: dir7b, storeCopy: storeFile, worldDir: world, explanations: expl, memoryCopy: memCopy, site: { hostName: "lab-host", names: ["web-01", "db-01"], addresses: ["192.0.2.10"] }, now: NOW }); }
+		finally { (process.stderr as any).write = origErr; }
+		const pl = lines7.join("").split("\n").filter((l) => l.startsWith("intake: no packet"));
+		check("F12 (M2): a packet failure names an open case but never a sealed one ('a sealed case', no error text)",
+			r7b.skipped.no_packet === 3 && pl.length === 3 && pl.includes("intake: no packet for a sealed case") && pl.some((l) => l.startsWith("intake: no packet for t-100 (")) && !lines7.join("").includes("t-200"), J({ pl, skipped: r7b?.skipped }));
+	}
 	check("a packet holds no site value", pk.every((f) => !/web-01|db-01|lab-host|192\.0\.2\./.test(fs.readFileSync(path.join(dir7, "packets", f), "utf8"))));
 }
 

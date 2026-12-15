@@ -244,7 +244,12 @@ export async function intake(o: IntakeOpts): Promise<IntakeResult> {
 			for (const a of added) {
 				const found = loadCase(path.join(o.evalDir, "cases", a.sealed ? "sealed" : "open", `${a.id}.json`));
 				const l = labels.get(a.id);
-				if (found && l) { try { writePacket(o.evalDir, found, l, o.site); } catch (e: any) { say(`intake: no packet for ${a.id} (${String(e?.message ?? e).slice(0, 100)})`); bump(res.skipped, "no_packet"); } }
+				if (found && l) { try { writePacket(o.evalDir, found, l, o.site); } catch (e: any) {
+					// RSI R1 final review (ruling F12, M2): stderr reaches the nightly's job log, so a SEALED case is never named there, and
+					// the error text (which can carry the case's path) is left out for it.
+					say(a.sealed ? "intake: no packet for a sealed case" : `intake: no packet for ${a.id} (${String(e?.message ?? e).slice(0, 100)})`);
+					bump(res.skipped, "no_packet");
+				} }
 			}
 		}
 	} finally { fs.rmSync(scratch, { recursive: true, force: true }); }
