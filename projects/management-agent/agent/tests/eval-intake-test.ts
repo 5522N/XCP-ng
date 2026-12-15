@@ -320,6 +320,37 @@ function fakeClef(over: Partial<ClefClient> = {}, log: string[] = []): ClefClien
 	check("a later Monday keeps the re-opened case in force (it is in the previous manifest) and the correction stays queued", (ep === null ? readEpoch(d, "2026-12-14")! : ep).cases.some((c) => c.id === "t-200") && readQueue(d).some((e) => e.id === "t-200" && e.correction));
 }
 
+// ---- RSI R1 Task 7: coverage of the three sources that turn the owner's judgement into cases and labels ---------------------------
+// (1) an incident report the owner gave a verdict, (2) an explanation rated right or wrong, (3) an owner correction. In R0 an owner
+// verdict on an incident is an owner label on its triage case (hand label or a 'right' rating); an owner correction is a 'wrong'
+// rating (R0 has no other representation: the owner never edits a case). Result of the check: no gap in intake.ts or extract.ts.
+{
+	const { countsAsReviewed } = await import("../eval/review.ts");
+	const { upsertLabel } = await import("../eval/review.ts");
+	const dir = path.join(tmp, "eval-r1t7"), exr = path.join(tmp, "ex-r1t7.json");
+	exFile(exr, [{ sub: "300", rating: "wrong", note: "it was the backup, not the disk" }]);
+	const r = await intake({ evalDir: dir, storeCopy: storeFile, worldDir: world, explanations: exr, memoryCopy: memCopy, now: NOW });
+	const inc = ["t-100", "t-200"].every((id) => fs.existsSync(path.join(dir, "cases", "open", `${id}.json`)) || fs.existsSync(path.join(dir, "cases", "sealed", `${id}.json`)));
+	check("R1 T7: each incident report conversation becomes a triage case with a proposed, unreviewed label", r.added === 3 && inc
+		&& ["t-100", "t-200"].every((id) => { const l = loadLabels(path.join(dir, "labels.json")).get(id)!; return l.reviewed === false && !countsAsReviewed(l, []); }), J(r));
+	// The owner's verdict on incident t-100 (a hand label in labels.json: no reviewed_by, as before R0).
+	const l0 = loadLabels(path.join(dir, "labels.json")).get("t-100")!;
+	upsertLabel(dir, { ...l0, verdict: "fault", reviewed: true, reviewed_by: "owner" });
+	const r2 = await intake({ evalDir: dir, storeCopy: storeFile, worldDir: world, explanations: exr, memoryCopy: memCopy, now: new Date(NOW.getTime() + 86400_000) });
+	const l1 = loadLabels(path.join(dir, "labels.json")).get("t-100")!;
+	check("R1 T7: the owner's verdict on an incident survives a later intake and counts as reviewed with no spot-checks", r2.added === 0 && l1.verdict === "fault" && l1.reviewed === true && countsAsReviewed(l1, []), J({ r2, l1 }));
+	// Rated explanations, both ways, on separate scratch folders.
+	const dR = path.join(tmp, "eval-r1t7-right"), eR = path.join(tmp, "ex-r1t7-right.json");
+	exFile(eR, [{ sub: "300", rating: "right", verdict: "act" }]);
+	const rr = await intake({ evalDir: dR, storeCopy: storeFile, worldDir: world, explanations: eR, memoryCopy: memCopy, now: NOW });
+	const lr = loadLabels(path.join(dR, "labels.json")).get("t-300")!;
+	check("R1 T7: an explanation rated right gives a case and an owner label with its verdict that counts as reviewed", rr.added === 3 && rr.corrections === 0 && lr.verdict === "act" && lr.reviewed === true && countsAsReviewed(lr, []), J({ rr, lr }));
+	const lw = loadLabels(path.join(dir, "labels.json")).get("t-300")!, qw = readQueue(dir).find((e) => e.id === "t-300");
+	check("R1 T7: an explanation rated wrong gives a case, a correction queue entry and an unreviewed 'unclear' label carrying the owner's note, which never counts",
+		r.corrections === 1 && !!qw && qw.correction === true && lw.verdict === "unclear" && lw.reviewed === false && lw.note === "it was the backup, not the disk" && !countsAsReviewed(lw, []), J({ lw, qw }));
+	// (the owner's correction of a DELEGATE's label, a late wrong rating, is checked by the I3 cases above)
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);
