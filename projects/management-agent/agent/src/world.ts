@@ -51,11 +51,13 @@ export type WorldSnapshot = {
 	alerts?: WorldAlert[];
 };
 
-/** One alert a run was started for (RSI R1 E6). `vm`: the uuid of the VM the alert was scoped to, when its scope names
- *  exactly ONE VM of this snapshot's `vms` list (an exact name match; "host", a name no VM has or two VMs share: left out).
+/** One alert a run was started for (RSI R1 E6). `scope`: the alert's scope exactly as the caller held it ("host" when it had
+ *  none, else the VM name, cut to 80): the eval treats it as authoritative, so a host alert that names a VM in its text stays
+ *  host. `vm`: the uuid of that VM when the name is held by exactly ONE VM of this snapshot's `vms` list (an exact name match;
+ *  "host", a name no VM has or two VMs share: left out).
  *  `fp`: the alert's ledger fingerprint as the agent held it (the feed item's `fp`, 16 hex), when it had one. The eval joins
  *  these onto the replayed prompt's alerts by index (eval/memory-asof.ts withWorldAlerts). */
-export type WorldAlert = { duty: string; text: string; vm?: string; fp?: string };
+export type WorldAlert = { duty: string; text: string; scope: string; vm?: string; fp?: string };
 /** What a caller hands over per alert: the feed item's fields as it holds them (scope = the VM NAME or "host"). */
 export type WorldAlertInput = { duty: unknown; text: unknown; scope?: unknown; fp?: unknown };
 /** At most this many alerts are kept (a triage batch holds at most 8), each text cut to WORLD_ALERT_TEXT_MAX. */
@@ -76,9 +78,9 @@ export function worldAlerts(input: readonly WorldAlertInput[], vmsBody: unknown)
 		return uuids.size === 1 ? [...uuids][0] : undefined;
 	};
 	return input.slice(0, WORLD_ALERTS_MAX).map((a) => {
-		const scope = typeof a?.scope === "string" ? a.scope : "";
-		const vm = scope && scope !== "host" ? uuidOf(scope) : undefined;
-		return { duty: String(a?.duty ?? "").slice(0, 80), text: String(a?.text ?? "").slice(0, WORLD_ALERT_TEXT_MAX),
+		const scope = typeof a?.scope === "string" && a.scope ? a.scope.slice(0, 80) : "host";
+		const vm = scope !== "host" ? uuidOf(scope) : undefined;
+		return { duty: String(a?.duty ?? "").slice(0, 80), text: String(a?.text ?? "").slice(0, WORLD_ALERT_TEXT_MAX), scope,
 			...(vm ? { vm } : {}), ...(typeof a?.fp === "string" && FP_RE.test(a.fp) ? { fp: a.fp } : {}) };
 	});
 }

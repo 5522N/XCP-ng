@@ -212,6 +212,7 @@ const snapA = { version: 1 as const, at: "2026-12-14T10:00:00.000Z", conversatio
 	const al = alertSaves[0]?.alerts;
 	check("record: alerts kept in order; the scope web-01 becomes its uuid (lower-case), exact name only (not web-010)", al?.length === 5 && al[0].vm === UA && al[0].fp === "0123456789abcdef" && al[0].duty === "inventory" && al[0].text === "unit failed on web-01", J(al));
 	check("record: host, a name two VMs share, a name no VM has, and no scope get no vm; a malformed fp is left out", [1, 2, 3, 4].every((i) => al?.[i] && al[i].vm === undefined) && al?.[1].fp === undefined && al?.[2].fp === undefined, J(al));
+	check("record (fix round 1): each alert keeps its scope as the caller held it; none or empty is host", J(al?.map((x: any) => x.scope)) === J(["web-01", "host", "dup", "web-0", "host"]), J(al));
 	const noAlerts: any[] = [];
 	const rn = W.startWorldRecord("incident-x-9", { ...base(), save: async (_d: string, _id: string, sn: any) => { noAlerts.push(sn); } });
 	rn.attach("4243"); await sleep(60);

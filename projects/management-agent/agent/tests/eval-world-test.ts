@@ -109,19 +109,19 @@ const triageCase = (calls: Case["calls"] = [], extra: Partial<Case> = {}): Case 
 	(process.stderr as any).write = orig;
 	// RSI R1 E6: the optional alerts field (WORLD_VERSION stays 1). A record with alerts loads them; an old one (no field) still
 	// loads; a malformed list is dropped without making the snapshot unreadable (the case stays class world).
-	await saveWorld(worldDir, "4250", { ...SNAP, alerts: [{ duty: "inventory", text: "unit failed on web-01", vm: UUID_A, fp: "0123456789abcdef" }] } as any);
+	await saveWorld(worldDir, "4250", { ...SNAP, alerts: [{ duty: "inventory", text: "unit failed on web-01", scope: "web-01", vm: UUID_A, fp: "0123456789abcdef" }] } as any);
 	const wa = loadWorld(path.join(worldDir, "4250.json.gz"));
-	check("loadWorld: a record with alerts keeps them (vm, fp); worldAlertsOf reads them", J(wa?.alerts) === J([{ duty: "inventory", text: "unit failed on web-01", vm: UUID_A, fp: "0123456789abcdef" }]) && worldAlertsOf(wa)?.length === 1);
+	check("loadWorld: a record with alerts keeps them (vm, fp); worldAlertsOf reads them", J(wa?.alerts) === J([{ duty: "inventory", text: "unit failed on web-01", scope: "web-01", vm: UUID_A, fp: "0123456789abcdef" }]) && worldAlertsOf(wa)?.length === 1);
 	check("loadWorld: an old record without alerts still loads (no field, worldAlertsOf undefined)", w !== null && !("alerts" in (w as any)) && worldAlertsOf(w) === undefined);
 	const warnA: string[] = [];
 	(process.stderr as any).write = (s: string) => { warnA.push(String(s)); return true; };
-	for (const [id, alerts] of [["4251", "not a list"], ["4252", [{ duty: 1, text: "x" }]], ["4253", Array.from({ length: 21 }, () => ({ duty: "d", text: "t" }))]] as const) {
+	for (const [id, alerts] of [["4251", "not a list"], ["4252", [{ duty: 1, text: "x" }]], ["4254", [{ duty: "d", text: "x", scope: 7 }]], ["4253", Array.from({ length: 21 }, () => ({ duty: "d", text: "t" }))]] as const) {
 		fs.writeFileSync(path.join(worldDir, `${id}.json.gz`), gzipSync(Buffer.from(J({ ...SNAP, submission: id, alerts }))));
 	}
-	const m1 = loadWorld(path.join(worldDir, "4251.json.gz")), m2 = loadWorld(path.join(worldDir, "4252.json.gz")), m3 = loadWorld(path.join(worldDir, "4253.json.gz"));
+	const m1 = loadWorld(path.join(worldDir, "4251.json.gz")), m2 = loadWorld(path.join(worldDir, "4252.json.gz")), m3 = loadWorld(path.join(worldDir, "4253.json.gz")), m4 = loadWorld(path.join(worldDir, "4254.json.gz"));
 	(process.stderr as any).write = orig;
-	check("loadWorld: a malformed alerts list (not a list, a bad item, too many) is dropped; the snapshot still loads, no warning",
-		[m1, m2, m3].every((x) => x !== null && !("alerts" in (x as any)) && Object.keys(x!.verbs).length > 0) && warnA.length === 0, J(warnA));
+	check("loadWorld: a malformed alerts list (not a list, a bad item, a scope that is not text, too many) is dropped; the snapshot still loads, no warning",
+		[m1, m2, m3, m4].every((x) => x !== null && !("alerts" in (x as any)) && Object.keys(x!.verbs).length > 0) && warnA.length === 0, J(warnA));
 	const ok = loadCaseWorld(triageCase(), worldDir);
 	check("loadCaseWorld: a case whose world file loads is class world; no world id is class tape",
 		ok.cls === "world" && ok.world?.submission === "4242" && loadCaseWorld(triageCase([], { world: undefined }), worldDir).cls === "tape");

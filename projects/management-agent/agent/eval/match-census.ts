@@ -14,8 +14,12 @@
 //                            that appears in the text as a whole token, hashed as scope = that name with subject absent and
 //                            with subject = that name (duties.ts diff(..., "vm")). Events whose subject is something else
 //                            (guard rule, inventory problem key, autopilot runbook) cannot be rebuilt from the text.
+// `fingerprint` is split by mechanism: `fingerprintFp` = cases matched through a fingerprint the world record kept (exact),
+// `fingerprintRebuilt` = cases matched only through a rebuilt one.
 // `perVmOnly` = the entry has fingerprints, matched no case before E6 (patternHost 0, host 0), and matches at least one case
-// now (fingerprint) or by the estimate (perVm): the entries a per-VM scope brings (or could bring) into trials.
+// now (fingerprint) or by the estimate (perVm): the entries a per-VM scope brings (or could bring) into trials. It is split
+// the same way: `perVmOnlyFp` (some case through a recorded fp) and `perVmOnlyRebuilt` (some case through a VM rebuild, now or
+// by the estimate); an entry can be both.
 // Totals also say how many cases carried a recorded fp ("fp recorded") and how many were matched by rebuild only ("rebuilt").
 //
 // Matching ignores time on purpose: a trial tests a lesson on past cases whatever the lesson's date (memory-asof.ts
@@ -39,7 +43,8 @@ import { fingerprint } from "../src/ledger.ts";
 export { nameInText };
 
 /** One current entry's counts (cases, not alerts: a case with three matching alerts counts once). */
-export type CensusRow = { id: string; patternHost: number; host: number; pattern: number; fingerprint: number; perVm: number; perVmOnly: boolean };
+export type CensusRow = { id: string; patternHost: number; host: number; pattern: number; fingerprint: number; fingerprintFp: number; fingerprintRebuilt: number;
+	perVm: number; perVmOnly: boolean; perVmOnlyFp: boolean; perVmOnlyRebuilt: boolean };
 
 /** A parser for a triage prompt's alerts (replay.ts parseTriagePrompt, injected: replay.ts needs the SITE_* environment). */
 export type AlertParser = (prompt: string) => { alerts: AsOfAlert[] } | null;
@@ -92,15 +97,21 @@ function censusWith(prepared: readonly Prepared[], entries: readonly MemoryEntry
 	const current = currentAsOf(entries, new Date(last).toISOString());
 	return current.map((e) => {
 		const fe = fpOnly(e), pe = patternOnly(e);
-		let patternHost = 0, host = 0, pattern = 0, fp = 0, perVm = 0;
+		let patternHost = 0, host = 0, pattern = 0, fp = 0, viaFp = 0, perVm = 0;
 		for (const c of prepared) {
 			if (pe && matchEntries([pe], c.plain).length) patternHost++;
 			if (fe && matchEntries([fe], c.plain).length) host++;
 			if (pe && matchEntries([pe], c.joined, c.scopeOf).length) pattern++;
-			if (fe && matchEntries([fe], c.joined, c.scopeOf).length) fp++;
+			if (fe && matchEntries([fe], c.joined, c.scopeOf).length) {
+				fp++;
+				// The mechanism: one of the entry's fingerprints is a fingerprint the record kept (exact), else a rebuild matched.
+				if (fe.match.fingerprints!.some((f) => c.joined.some((a) => a.fp === f))) viaFp++;
+			}
 			if (fe && fe.match.fingerprints!.some((f) => c.vmFps.has(f))) perVm++;
 		}
-		return { id: e.id, patternHost, host, pattern, fingerprint: fp, perVm, perVmOnly: !!fe && patternHost === 0 && host === 0 && (fp > 0 || perVm > 0) };
+		const perVmOnly = !!fe && patternHost === 0 && host === 0 && (fp > 0 || perVm > 0);
+		return { id: e.id, patternHost, host, pattern, fingerprint: fp, fingerprintFp: viaFp, fingerprintRebuilt: fp - viaFp, perVm, perVmOnly,
+			perVmOnlyFp: perVmOnly && viaFp > 0, perVmOnlyRebuilt: perVmOnly && (fp - viaFp > 0 || perVm > 0) };
 	});
 }
 
@@ -112,6 +123,8 @@ export function censusTotals(rows: readonly CensusRow[], cases: number, triagePa
 		matching_now: rows.filter((r) => r.pattern + r.fingerprint > 0).length,
 		matching_none_now: rows.filter((r) => r.pattern + r.fingerprint === 0).length,
 		per_vm_only: rows.filter((r) => r.perVmOnly).length,
+		per_vm_only_via_fp: rows.filter((r) => r.perVmOnlyFp).length,
+		per_vm_only_via_rebuild: rows.filter((r) => r.perVmOnlyRebuilt).length,
 	};
 }
 
@@ -157,8 +170,8 @@ export async function main(argv: readonly string[], out: (s: string) => void = (
 	const rows = censusWith(prepared, entries);
 	const totals = censusTotals(rows, cases.length, prepared.length, prepared.filter((p) => p.fpRecorded).length);
 	if (json) { out(JSON.stringify({ totals, rows })); return 0; }
-	out(`census: ${totals.cases} cases (${totals.triage_parsed} triage with alerts: ${totals.fp_recorded} fp recorded, ${totals.rebuilt} rebuilt), ${totals.entries_current} current entries: ${totals.matching_before} matched some case before E6, ${totals.matching_now} now, ${totals.matching_none_now} none now, ${totals.per_vm_only} only by a per-VM fingerprint`);
-	for (const r of rows) out(`${r.id} before: pattern=${r.patternHost} fingerprint=${r.host} now: pattern=${r.pattern} fingerprint=${r.fingerprint} per_vm_estimate=${r.perVm}${r.perVmOnly ? " per_vm_only" : ""}`);
+	out(`census: ${totals.cases} cases (${totals.triage_parsed} triage with alerts: ${totals.fp_recorded} fp recorded, ${totals.rebuilt} rebuilt), ${totals.entries_current} current entries: ${totals.matching_before} matched some case before E6, ${totals.matching_now} now, ${totals.matching_none_now} none now, ${totals.per_vm_only} only by a per-VM fingerprint (${totals.per_vm_only_via_fp} via a recorded fp, ${totals.per_vm_only_via_rebuild} via a VM rebuild)`);
+	for (const r of rows) out(`${r.id} before: pattern=${r.patternHost} fingerprint=${r.host} now: pattern=${r.pattern} fingerprint=${r.fingerprint} (fp=${r.fingerprintFp} rebuilt=${r.fingerprintRebuilt}) per_vm_estimate=${r.perVm}${r.perVmOnly ? ` per_vm_only(${[r.perVmOnlyFp ? "fp" : "", r.perVmOnlyRebuilt ? "rebuild" : ""].filter(Boolean).join("+")})` : ""}`);
 	return 0;
 }
 

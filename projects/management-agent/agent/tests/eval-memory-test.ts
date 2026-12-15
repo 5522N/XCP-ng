@@ -148,6 +148,34 @@ check("before the first entry, and with an unreadable or missing time: nothing (
 		verbs: { vms: { ok: true, body: [{ name: "web-01", uuid: UUID_A }] } }, alerts: [{ duty: "guard", text: T_GUARD, vm: UUID_A, fp: FP_GUARD }] };
 	const gc: Case = { id: "t-900", kind: "triage", source: "900", world: "900", reference: "", calls: [], prompt: triagePrompt(guard, 0, REPLAY_CONTEXT) };
 	check("memoryLinesOfCase: without the world none matching; with it the recorded fp serves m2", memoryLinesOfCase(gc, e6).join() === MEMORY_NONE && memoryLinesOfCase(gc, e6, world)[0]?.startsWith("m2 "), memoryLinesOfCase(gc, e6, world).join("|"));
+	// Fix round 1 (review I1): a HOST alert whose text names one VM (duties.ts patching diff, guard issues, autopilot breakers)
+	// keeps every match it had before E6 when its scope is only inferred: the host fingerprint and the "host" subject stay.
+	const T_PATCH = "patching: web-01 needs a reboot";
+	const FP_PATCH_HOST = lid("patching", { text: T_PATCH });
+	let t2 = new Date("2026-12-11T00:00:00.000Z");
+	const st2 = createMemory(path.join(tmp, "store-e6b"), { now: () => t2, scrub: (x) => x, planExists: () => true });
+	st2.append("entry", body({ fingerprints: [FP_PATCH_HOST] }, "Patch host fp"), { author: "claude-code" });                        // m1
+	st2.append("entry", body({ duty: "patching", pattern: "*needs a reboot*", subject: "host" }, "Patch host subject"), { author: "claude-code" }); // m2
+	st2.append("entry", body({ duty: "patching", pattern: "*needs a reboot*", subject: "web-01" }, "Patch VM subject"), { author: "claude-code" }); // m3
+	const c2 = path.join(tmp, "e6b-copy.jsonl"); fs.copyFileSync(st2.entriesFile, c2);
+	const e6b = loadMemoryCopy(c2);
+	const patch = [{ at: "2026-12-12T09:00:00.000Z", duty: "patching", text: T_PATCH }];
+	check("review I1: no world: the host fingerprint and the host-subject pattern match (m1, m2)", ids(matchEntries(e6b, patch)) === "m1,m2", ids(matchEntries(e6b, patch)));
+	check("review I1: an OLD world record (scope inferred from the text) keeps m1 and m2 and only ADDS the VM-subject m3", ids(matchEntries(e6b, patch, scopeByName(names))) === "m1,m3,m2", ids(matchEntries(e6b, patch, scopeByName(names))));
+	// Review I2: a NEW record says the alert was host-scoped: the text is not scanned, the subject stays host (m3 must not match).
+	const hostRec = withWorldAlerts(patch, [{ duty: "patching", text: T_PATCH, scope: "host" }]);
+	check("review I2: a recorded host scope is authoritative (scopeOfAlert host, scopeByName host), whatever the text names", hostRec[0].scope === "host" && scopeOfAlert(hostRec[0], names) === "host" && scopeByName(names)(hostRec[0]) === "host");
+	check("review I2: a recorded host alert naming web-01 matches m1 and m2 only (no VM subject)", ids(matchEntries(e6b, hostRec, scopeByName(names))) === "m1,m2", ids(matchEntries(e6b, hostRec, scopeByName(names))));
+	const dir4 = path.join(tmp, "store4"); fs.mkdirSync(dir4, { recursive: true, mode: 0o700 });
+	fs.copyFileSync(c2, path.join(dir4, "entries.jsonl")); fs.chmodSync(path.join(dir4, "entries.jsonl"), 0o600);
+	const live4 = createMemory(dir4, { now: () => new Date(), scrub: (x) => x, planExists: () => true });
+	const hostFp = withWorldAlerts(patch, [{ duty: "patching", text: T_PATCH, scope: "host", fp: FP_PATCH_HOST }]);
+	const liveHost = ids(live4.matching([{ duty: "patching", text: normaliseAlert(T_PATCH), fingerprint: FP_PATCH_HOST, subject: "host" }]));
+	check("review I2 parity: a host alert whose text names a VM, recorded with its fp, matches what the broker's matching returns", ids(matchEntries(e6b, hostFp, scopeByName(names))) === liveHost && liveHost === "m1,m2", `${ids(matchEntries(e6b, hostFp, scopeByName(names)))} vs ${liveHost}`);
+	const vmRec = withWorldAlerts(patch, [{ duty: "patching", text: T_PATCH, scope: "web-01", vm: UUID_A }]);
+	check("a recorded VM scope is used as recorded (subject web-01 only: m3, not the host-subject m2)", ids(matchEntries(e6b, vmRec, scopeByName(names))) === "m3", ids(matchEntries(e6b, vmRec, scopeByName(names))));
+	const gone = withWorldAlerts(patch, [{ duty: "patching", text: T_PATCH, scope: "old-vm" }]);
+	check("a recorded scope naming a VM missing from the as-of list stays that name (scopeByName) and has no uuid (scopeOfAlert host)", scopeByName(names)(gone[0]) === "old-vm" && scopeOfAlert(gone[0], names) === "host");
 	const { SCORER_VERSION } = await import("../eval/run.ts");
 	check("SCORER_VERSION moved with memory-asof.ts (pre-E6 value 686bf419d8fc)", /^[0-9a-f]{12}$/.test(SCORER_VERSION) && SCORER_VERSION !== "686bf419d8fc", SCORER_VERSION);
 }

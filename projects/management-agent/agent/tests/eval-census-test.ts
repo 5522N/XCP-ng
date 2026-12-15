@@ -55,7 +55,7 @@ await saveWorld(worldDir, "501", { version: 1, at: "2026-12-05T10:00:00.000Z", c
 // A world record written since R1 (alerts with the exact ledger fingerprint and VM), for the guard case.
 await saveWorld(worldDir, "502", { version: 1, at: "2026-12-05T10:00:00.000Z", conversation: "incident-guard-1",
 	verbs: { vms: { ok: true, body: [{ name: "web-01", uuid: UUID_A, tags: [] }] } }, dropped: [], ms: 1,
-	alerts: [{ duty: "guard", text: T_GUARD, vm: UUID_A, fp: FP_GUARD }] });
+	alerts: [{ duty: "guard", text: T_GUARD, scope: "web-01", vm: UUID_A, fp: FP_GUARD }] });
 // An old record (no alerts) for a guard case: its subject (the rule) cannot be rebuilt.
 await saveWorld(worldDir, "506", { version: 1, at: "2026-12-05T10:00:00.000Z", conversation: "incident-guard-2",
 	verbs: { vms: { ok: true, body: [{ name: "web-01", uuid: UUID_A, tags: [] }] } }, dropped: [], ms: 1 });
@@ -73,16 +73,18 @@ check("fixture prompts parse (three triage cases with alerts)", cases.filter((c)
 const rows = census(cases, entries, worldDir, parseTriagePrompt as any);
 const row = (id: string) => rows.find((r) => r.id === id);
 check("current entries only: m1-m4 (m5 retracted)", rows.map((r) => r.id).join() === "m1,m2,m3,m4", J(rows));
-const R = (id: string, patternHost: number, host: number, pattern: number, fingerprint: number, perVm: number, perVmOnly: boolean) => J({ id, patternHost, host, pattern, fingerprint, perVm, perVmOnly });
-check("m1 matches one case by pattern, before and now", J(row("m1")) === R("m1", 1, 0, 1, 0, 0, false), J(row("m1")));
-check("m2 (per-VM fingerprint, diff shape, old world record): no case before E6, one now through the text's single VM name: perVmOnly", J(row("m2")) === R("m2", 0, 0, 0, 1, 1, true), J(row("m2")));
-check("m3 (guard, subject = rule): no case before, one now through the world record's recorded fp; not in the text estimate", J(row("m3")) === R("m3", 0, 0, 0, 1, 0, true), J(row("m3")));
-check("m4 (host fingerprint) matches its case by fingerprint, before and now", J(row("m4")) === R("m4", 0, 1, 0, 1, 0, false), J(row("m4")));
+// fp = cases matched through a recorded fp; the rest of `fingerprint` through a rebuild. vo = perVmOnly as "", "fp", "rebuild" or "both".
+const R = (id: string, patternHost: number, host: number, pattern: number, fingerprint: number, fp: number, perVm: number, vo: "" | "fp" | "rebuild" | "both") =>
+	J({ id, patternHost, host, pattern, fingerprint, fingerprintFp: fp, fingerprintRebuilt: fingerprint - fp, perVm, perVmOnly: vo !== "", perVmOnlyFp: vo === "fp" || vo === "both", perVmOnlyRebuilt: vo === "rebuild" || vo === "both" });
+check("m1 matches one case by pattern, before and now", J(row("m1")) === R("m1", 1, 0, 1, 0, 0, 0, ""), J(row("m1")));
+check("m2 (per-VM fingerprint, diff shape, old world record): no case before E6, one now through the text's single VM name: perVmOnly", J(row("m2")) === R("m2", 0, 0, 0, 1, 0, 1, "rebuild"), J(row("m2")));
+check("m3 (guard, subject = rule): no case before, one now through the world record's recorded fp; not in the text estimate", J(row("m3")) === R("m3", 0, 0, 0, 1, 1, 0, "fp"), J(row("m3")));
+check("m4 (host fingerprint) matches its case by fingerprint, before and now", J(row("m4")) === R("m4", 0, 1, 0, 1, 0, 0, ""), J(row("m4")));
 check("totals: 3 triage parsed (1 fp recorded, 2 rebuilt), 2 entries matched before E6, 4 now, 2 only per VM",
-	J(censusTotals(rows, 4, 3, 1)) === J({ cases: 4, triage_parsed: 3, fp_recorded: 1, rebuilt: 2, entries_current: 4, matching_before: 2, matching_now: 4, matching_none_now: 0, per_vm_only: 2 }), J(censusTotals(rows, 4, 3, 1)));
+	J(censusTotals(rows, 4, 3, 1)) === J({ cases: 4, triage_parsed: 3, fp_recorded: 1, rebuilt: 2, entries_current: 4, matching_before: 2, matching_now: 4, matching_none_now: 0, per_vm_only: 2, per_vm_only_via_fp: 1, per_vm_only_via_rebuild: 1 }), J(censusTotals(rows, 4, 3, 1)));
 {
 	const old = census([tc("t-506", [{ duty: "guard", text: T_GUARD }], { world: "506", meta: { conversation: "incident-guard-2" } })], entries, worldDir, parseTriagePrompt as any).find((x) => x.id === "m3");
-	check("the known limit: a guard case with an OLD world record (no fp) still misses its per-VM entry", J(old) === R("m3", 0, 0, 0, 0, 0, false), J(old));
+	check("the known limit: a guard case with an OLD world record (no fp) still misses its per-VM entry", J(old) === R("m3", 0, 0, 0, 0, 0, 0, ""), J(old));
 }
 // The tape's VM records give names too (no world): the same case without its snapshot, its name from a vm_list result.
 {
@@ -106,7 +108,7 @@ check("nameInText: a name with regex characters is taken literally; an empty nam
 	const out: string[] = [], err: string[] = [];
 	const rc = await main(["--cases", casesDir, "--memory", copy, "--world", worldDir], (s) => out.push(s), (s) => err.push(s));
 	const all = out.join("\n");
-	check("CLI: exit 0, a totals line and one line per current entry", rc === 0 && out.length === 5 && out[0] === "census: 4 cases (3 triage with alerts: 1 fp recorded, 2 rebuilt), 4 current entries: 2 matched some case before E6, 4 now, 0 none now, 2 only by a per-VM fingerprint" && out[2] === "m2 before: pattern=0 fingerprint=0 now: pattern=0 fingerprint=1 per_vm_estimate=1 per_vm_only", J(out));
+	check("CLI: exit 0, a totals line and one line per current entry", rc === 0 && out.length === 5 && out[0] === "census: 4 cases (3 triage with alerts: 1 fp recorded, 2 rebuilt), 4 current entries: 2 matched some case before E6, 4 now, 0 none now, 2 only by a per-VM fingerprint (1 via a recorded fp, 1 via a VM rebuild)" && out[2] === "m2 before: pattern=0 fingerprint=0 now: pattern=0 fingerprint=1 (fp=0 rebuilt=1) per_vm_estimate=1 per_vm_only(rebuild)", J(out));
 	check("CLI: no case id, alert text or VM name in the output", !/t-50|o-1|web-01|disk|nginx|guard G2/.test(all) && err.length === 0, all);
 	const outJ: string[] = [];
 	const rcJ = await main(["--cases", casesDir, "--memory", copy, "--world", worldDir, "--json"], (s) => outJ.push(s), () => {});

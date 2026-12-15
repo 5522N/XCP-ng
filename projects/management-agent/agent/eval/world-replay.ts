@@ -73,12 +73,13 @@ export function loadCaseWorld(c: Case, dir: string): { world: WorldSnapshot | nu
 }
 
 /** The snapshot's recorded alerts (RSI R1 E6, world.ts WorldAlert), or undefined when it has none or the list is malformed
- *  (not an array, more than WORLD_ALERTS_MAX items, an item without string duty and text, a `vm` or `fp` that is not a string). */
+ *  (not an array, more than WORLD_ALERTS_MAX items, an item without string duty and text, a `scope`, `vm` or `fp` that is not
+ *  a string). */
 export function worldAlertsOf(snap: { alerts?: unknown } | null): WorldAlert[] | undefined {
 	const a = snap?.alerts;
 	if (!Array.isArray(a) || a.length > WORLD_ALERTS_MAX) return undefined;
 	const ok = a.every((x: any) => x && typeof x === "object" && typeof x.duty === "string" && typeof x.text === "string"
-		&& (x.vm === undefined || typeof x.vm === "string") && (x.fp === undefined || typeof x.fp === "string"));
+		&& (x.scope === undefined || typeof x.scope === "string") && (x.vm === undefined || typeof x.vm === "string") && (x.fp === undefined || typeof x.fp === "string"));
 	return ok ? (a as WorldAlert[]) : undefined;
 }
 
