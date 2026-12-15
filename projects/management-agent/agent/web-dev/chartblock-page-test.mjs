@@ -12,8 +12,7 @@
 
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync, statSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, statSync, rmSync } from "node:fs";
 import { join, dirname, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mockApi, metricsLog, metricsVariant } from "./mock-api.js";
@@ -52,7 +51,10 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 
 // ---- a minimal CDP client (as ui-test.mjs) --------------------------------------------------------------------------------
-const udd = mkdtempSync(join(tmpdir(), "t14-chartblock-chrome-"));
+// The Chrome profile lives in the task's scratch folder (builder rule 4), a fresh one per run.
+const SCRATCH = process.env.T14_SCRATCH ?? "/private/tmp/claude-501/s/524177001839/scratchpad/atlas/t14";
+mkdirSync(SCRATCH, { recursive: true });
+const udd = mkdtempSync(join(SCRATCH, "t14-chrome-"));
 const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1200,800", "about:blank"], { stdio: "ignore" });
 let cdpPort = null;
 for (let i = 0; i < 100 && !cdpPort; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) cdpPort = Number(readFileSync(f, "utf8").split("\n")[0]); }
@@ -73,6 +75,8 @@ const ev = async (expression) => { const r = await send("Runtime.evaluate", { ex
 /** Wait (at most `ms`) until the expression is truthy; returns its last value. */
 async function until(expression, ms = 4000) { let v; for (const t0 = Date.now(); Date.now() - t0 < ms; await wait(80)) { v = await ev(expression); if (v) return v; } return v; }
 await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
+// A zone that is never UTC (+05:30 all year): the caption says UTC, so the chart's axis must too, whatever the browser's zone.
+await send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Kolkata" });
 
 const dataReads = () => metricsLog.filter((q) => q.includes("series="));
 const listReads = () => metricsLog.filter((q) => q.includes("list=1"));
@@ -94,10 +98,11 @@ try {
 	await scrollEach("#top figure.chartblock");
 	await until(`${blocks("top")}.filter((f) => f.dataset.chart === "drawn").length >= 2`);
 	const absQ = dataReads().find((q) => q.includes("2026-12-14T12%3A00%3A00.000Z"));
-	const absState = await ev(`(() => { const f = ${blocks("top")}.find((x) => /2026-12-14 12:00–18:00 UTC/.test(x.querySelector(".chartblock-caption")?.textContent ?? "")); return f ? { state: f.dataset.chart, svg: !!f.querySelector(".chartblock-plot svg path.ch-line"), head: f.querySelector(".chartblock-head")?.textContent ?? "", cap: f.querySelector(".chartblock-caption").textContent, owned: f.hasAttribute("data-console-chart"), legend: f.querySelector(".chartblock-legend")?.textContent ?? "" } : null; })()`);
+	const absState = await ev(`(() => { const f = ${blocks("top")}.find((x) => /2026\\.12\\.14 12:00–18:00 UTC/.test(x.querySelector(".chartblock-caption")?.textContent ?? "")); return f ? { state: f.dataset.chart, svg: !!f.querySelector(".chartblock-plot svg path.ch-line"), head: f.querySelector(".chartblock-head")?.textContent ?? "", tick0: f.querySelector(".ch-tick.ch-x")?.textContent ?? "", tz: new Date(0).getTimezoneOffset(), cap: f.querySelector(".chartblock-caption").textContent, owned: f.hasAttribute("data-console-chart"), legend: f.querySelector(".chartblock-legend")?.textContent ?? "" } : null; })()`);
 	check("chart: drawn inside the console's own frame with the provenance caption; the data came from the metrics route (metricsLog), not the text",
 		!!absState && absState.state === "drawn" && absState.svg && absState.owned && /BROKER METRICS/.test(absState.head) && absState.cap.startsWith("drawn by the console from broker data · ") && !!absQ && /to=2026-12-14T18%3A00%3A00.000Z/.test(absQ),
 		JSON.stringify(absState));
+	check("chart: the axis is in UTC like the caption, in a browser whose zone is not UTC", !!absState && absState.tz === -330 && absState.tick0 === "12:00", `tick ${absState?.tick0} · offset ${absState?.tz}`);
 	check("chart: the legend names the VM from the broker's labels (as text: the markup in the fixture name is not parsed)", !!absState && absState.legend.includes("web-01") && (await ev(`!document.querySelector(".chartblock-legend i")`)), absState?.legend);
 	const relState = await ev(`(() => { const f = ${blocks("top")}.find((x) => /live window, drawn now \\d\\d:\\d\\d UTC/.test(x.querySelector(".chartblock-caption")?.textContent ?? "")); return f ? f.dataset.chart : null; })()`);
 	const relQ = dataReads().find((q) => q.includes("series=hw.inlet%2Chw.ctrl"));
@@ -146,6 +151,13 @@ try {
 	const genBefore = await ev(`window.__t14.used("seven")`);
 	await ev(`window.__t14.reset("seven")`);
 	check("chart: a reset gives the view six slots again", (await ev(`window.__t14.used("seven")`)) === 0 && genBefore >= 6, `used before ${genBefore}`);
+	// A block in view starts its read (mockApi answers in 60-180 ms); the view is reset at once: its answer must draw nothing.
+	await ev(`window.scrollTo(0, 0), true`);
+	await ev(`window.__t14.add("\`\`\`chart\\n{\\"series\\":[\\"hw.cpu2\\"],\\"range\\":\\"48h\\"}\\n\`\`\`")`);
+	// Watched and reset INSIDE the page (a 10 ms poll), so the reset lands while the read is in flight, not after it.
+	const late = await ev(`(async () => { const f = document.querySelector("#top figure.chartblock"); for (let i = 0; i < 200 && f.dataset.chart !== "loading"; i++) await new Promise((r) => setTimeout(r, 10)); if (f.dataset.chart !== "loading") return false; window.__t14.reset("top"); return true; })()`);
+	await wait(900);
+	check("chart: an answer that lands after a reset draws nothing", late === true && (await ev(`document.querySelector("#top figure.chartblock").dataset.chart`)) === "loading" && !(await ev(`!!document.querySelector("#top figure.chartblock").querySelector("svg")`)), `${late} · ${await ev(`document.querySelector("#top figure.chartblock").dataset.chart + " " + document.querySelector("#top figure.chartblock").textContent.slice(0, 120)`)}`);
 
 	// ---- the console's rules ------------------------------------------------------------------------------------------------
 	check("chart: no style attribute anywhere in the blocks (CSP: CSSOM only)", (await ev(`document.querySelectorAll("figure.chartblock [style], figure.chartblock[style], .chartblock-fallback [style]").length`)) === 0);

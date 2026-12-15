@@ -88,17 +88,26 @@ export function chartWindow(spec, now) {
 }
 
 const pad2 = (n) => String(n).padStart(2, "0");
-const utcDay = (d) => `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+// Dates dotted as the console writes them (Intersect: 2026.12.14), clock times 24-hour; everything in UTC.
+const utcDay = (d) => `${d.getUTCFullYear()}.${pad2(d.getUTCMonth() + 1)}.${pad2(d.getUTCDate())}`;
 const utcHm = (d) => `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+
+/** The chart's time-axis labels in UTC (metrics.js chart's opts.timeFmt), so the axis agrees with the UTC caption: HH:MM for a
+ *  span up to 48 h, MM.DD above (as metrics.js fmtTime, which is browser-local). */
+export function fmtTimeUtc(ms, spanMs) {
+	const d = new Date(ms);
+	return spanMs <= 48 * 3600_000 ? utcHm(d) : `${pad2(d.getUTCMonth() + 1)}.${pad2(d.getUTCDate())}`;
+}
 
 /**
  * The provenance caption. Pure; UTC, so it reads the same on every machine.
- *   absolute: "drawn by the console from broker data · <series> · 2026-12-14 12:00–18:00 UTC" (both dates when they differ)
- *   relative: "drawn by the console from broker data · <series> · last 6h · live window, drawn now 18:04 UTC"
+ *   absolute: "drawn by the console from broker data · <series> · 2026.12.14 12:00–18:00 UTC" (both dates when they differ)
+ *   relative: "drawn by the console from broker data · <series> · live window, drawn now 18:04 UTC" (the range asked for is in
+ *             the block's meta line: "last 6h")
  */
 export function chartCaption(spec, drawnAt) {
 	const head = `drawn by the console from broker data · ${spec.series.join(", ")}`;
-	if (spec.range) return `${head} · last ${spec.range} · live window, drawn now ${utcHm(new Date(drawnAt))} UTC`;
+	if (spec.range) return `${head} · live window, drawn now ${utcHm(new Date(drawnAt))} UTC`;
 	const a = new Date(Date.parse(spec.from)), b = new Date(Date.parse(spec.to));
 	const end = utcDay(a) === utcDay(b) ? utcHm(b) : `${utcDay(b)} ${utcHm(b)}`;
 	return `${head} · ${utcDay(a)} ${utcHm(a)}–${end} UTC`;
@@ -129,7 +138,8 @@ async function seriesList(scope) {
  *   "unknown"      a series the broker's list does not have (nothing else fetched)
  *   "unavailable"  the list or the data could not be read, or the store answered an error / off
  *   "empty"        an answer with no reading in the window
- *   "drawn"        an answer to draw (answer: the broker's { series, markers, labels })
+ *   "drawn"        an answer to draw (answer: the broker's { series, markers, labels }); missing: the spec's series the answer
+ *                  did not carry (named in the meta line, never dropped silently)
  */
 export async function loadChart(spec, scope, now) {
 	const { from, to } = chartWindow(spec, now);
@@ -145,8 +155,10 @@ export async function loadChart(spec, scope, now) {
 	// Only the series the spec asked for are drawn, each once, whatever else the answer carries.
 	const seen = new Set();
 	const series = a.series.filter((sr) => sr && spec.series.includes(sr.name) && Array.isArray(sr.points) && !seen.has(sr.name) && seen.add(sr.name));
-	if (!series.some((sr) => sr.points.some((p) => Array.isArray(p) && fin(p[0]) && fin(p[1])))) return { state: "empty", from, to };
-	return { state: "drawn", from, to, answer: { series, markers: Array.isArray(a.markers) ? a.markers : [], labels: a.labels && typeof a.labels === "object" ? a.labels : {} } };
+	const hasValue = (sr) => sr.points.some((p) => Array.isArray(p) && fin(p[0]) && fin(p[1]));
+	if (!series.some(hasValue)) return { state: "empty", from, to };
+	const missing = spec.series.filter((n) => !series.some((sr) => sr.name === n && hasValue(sr)));
+	return { state: "drawn", from, to, missing, answer: { series, markers: Array.isArray(a.markers) ? a.markers : [], labels: a.labels && typeof a.labels === "object" ? a.labels : {} } };
 }
 
 /** A legend line for a series: the VM's name from the broker's labels (text) and the metric in words; hardware names as they are. */
@@ -199,7 +211,7 @@ export function chartBlock(spec, raw, scope) {
 		}
 		if (r.state === "empty") { set("empty", "no readings in this window"); foot.replaceChildren(h("figcaption", { class: "chartblock-caption", text: chartCaption(sp, now) })); return; }
 		const { series, markers, labels } = r.answer;
-		const res = chart(plot, series, markers, { from: r.from, to: r.to });
+		const res = chart(plot, series.filter((sr) => !r.missing.includes(sr.name)), markers, { from: r.from, to: r.to }, { timeFmt: fmtTimeUtc });
 		const shown = series.filter((sr) => res.drawn.includes(sr.name));
 		set("drawn");
 		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: seriesClass(i, shown.length) }, h("span", { class: "sw" }), " ", seriesText(sr.name, labels))));
@@ -207,9 +219,10 @@ export function chartBlock(spec, raw, scope) {
 		const steps = [...new Set(shown.map((sr) => STEP_WORDS[sr.step] ?? "readings"))].join(", ");
 		const pts = shown.flatMap((sr) => sr.points.filter((p) => Array.isArray(p) && fin(p[0])));
 		const present = pts.filter((p) => fin(p[1])).length;
-		const skipped = series.filter((sr) => !res.drawn.includes(sr.name));
-		meta.textContent = [steps, `${present} of ${pts.length} readings present`, `retrieved ${utcHm(new Date(now))} UTC`,
-			skipped.length ? `not drawn (at most two units per chart): ${skipped.map((sr) => `${seriesText(sr.name, labels)} (${unitOf(sr.name) || "value"})`).join(", ")}` : ""].filter(Boolean).join(" · ");
+		const skipped = series.filter((sr) => !res.drawn.includes(sr.name) && !r.missing.includes(sr.name));
+		meta.textContent = [sp.range ? `last ${sp.range}` : "", steps, `${present} of ${pts.length} readings present`, `retrieved ${utcHm(new Date(now))} UTC`,
+			skipped.length ? `not drawn (at most two units per chart): ${skipped.map((sr) => `${seriesText(sr.name, labels)} (${unitOf(sr.name) || "value"})`).join(", ")}` : "",
+			r.missing.length ? `no readings: ${r.missing.map((n) => seriesText(n, labels)).join(", ")}` : ""].filter(Boolean).join(" · ");
 		foot.replaceChildren(h("figcaption", { class: "chartblock-caption", text: chartCaption(sp, now) }));
 	}
 

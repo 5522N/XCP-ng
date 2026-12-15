@@ -6,7 +6,7 @@
 // chartblock.js is import-clean (no DOM, timer or observer at import), so it is imported directly. The lead may fold these
 // checks into web-dev/units-test.mjs at merge. Every check prints PASS/FAIL; the exit code is the number of failures.
 
-import { parseChartSpec, chartCaption, chartWindow, chartScope, takeSlot, resetScope, loadChart, CHART_LIMIT, CHART_RANGES } from "../web/chartblock.js";
+import { parseChartSpec, chartCaption, chartWindow, fmtTimeUtc, chartScope, takeSlot, resetScope, loadChart, CHART_LIMIT, CHART_RANGES } from "../web/chartblock.js";
 
 let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
@@ -49,12 +49,14 @@ check("parse: not a string", parseChartSpec(undefined) === null && parseChartSpe
 
 // ---- chartCaption (UTC, so the result does not depend on the machine's zone) --------------------------------------------
 const drawnAt = Date.UTC(2026, 11, 15, 18, 4, 30);
-check("caption: absolute names the interval", chartCaption(abs, drawnAt) === `drawn by the console from broker data · vm.${U}.cpu · 2026-12-14 12:00–18:00 UTC`, chartCaption(abs, drawnAt));
+check("caption: absolute names the interval", chartCaption(abs, drawnAt) === `drawn by the console from broker data · vm.${U}.cpu · 2026.12.14 12:00–18:00 UTC`, chartCaption(abs, drawnAt));
 const across = parseChartSpec(J({ series: ["hw.inlet", "hw.ctrl"], from: "2026-12-14T22:00:00Z", to: "2026-12-15T02:30:00Z" }));
-check("caption: an interval across midnight names both dates", chartCaption(across, drawnAt) === "drawn by the console from broker data · hw.inlet, hw.ctrl · 2026-12-14 22:00–2026-12-15 02:30 UTC", chartCaption(across, drawnAt));
-check("caption: relative says live window, drawn now HH:MM", chartCaption(rel, drawnAt) === "drawn by the console from broker data · hw.inlet, hw.ctrl · last 6h · live window, drawn now 18:04 UTC", chartCaption(rel, drawnAt));
+check("caption: an interval across midnight names both dates", chartCaption(across, drawnAt) === "drawn by the console from broker data · hw.inlet, hw.ctrl · 2026.12.14 22:00–2026.12.15 02:30 UTC", chartCaption(across, drawnAt));
+check("caption: relative says live window, drawn now HH:MM", chartCaption(rel, drawnAt) === "drawn by the console from broker data · hw.inlet, hw.ctrl · live window, drawn now 18:04 UTC", chartCaption(rel, drawnAt));
 const off = parseChartSpec(J({ series: ["hw.inlet"], from: "2026-12-14T13:00+01:00", to: "2026-12-14T19:00+01:00" }));
-check("caption: an offset interval is shown in UTC", chartCaption(off, drawnAt).endsWith("2026-12-14 12:00–18:00 UTC"), chartCaption(off, drawnAt));
+check("caption: an offset interval is shown in UTC", chartCaption(off, drawnAt).endsWith("2026.12.14 12:00–18:00 UTC"), chartCaption(off, drawnAt));
+
+check("axis: UTC labels (HH:MM up to 48 h, MM.DD above), as the caption", fmtTimeUtc(drawnAt, 6 * 3600_000) === "18:04" && fmtTimeUtc(drawnAt, 7 * 86_400_000) === "12.15");
 
 // ---- chartWindow ---------------------------------------------------------------------------------------------------
 const wa = chartWindow(abs, drawnAt), wr = chartWindow(rel, drawnAt);
@@ -79,7 +81,7 @@ globalThis.fetch = async (path) => {
 	const u = new URL(String(path), "http://agent.invalid");
 	const body = mode === "error" ? { error: "metrics store unavailable" }
 		: u.searchParams.get("list") === "1" ? { names: NAMES }
-		: { series: u.searchParams.get("series").split(",").map((name) => ({ name, step: "raw", points: [[Date.parse(u.searchParams.get("from")), mode === "empty" ? null : 1], [Date.parse(u.searchParams.get("to")), mode === "empty" ? null : 2]] })), markers: [], labels: {} };
+		: { series: u.searchParams.get("series").split(",").filter((n) => !(mode === "partial" && n === "hw.ctrl")).map((name) => ({ name, step: "raw", points: [[Date.parse(u.searchParams.get("from")), mode === "empty" ? null : 1], [Date.parse(u.searchParams.get("to")), mode === "empty" ? null : 2]] })), markers: [], labels: {} };
 	return { ok: true, status: 200, json: async () => body };
 };
 const sc2 = chartScope();
@@ -96,6 +98,10 @@ check("load: an absolute spec asks for its own interval", qa.get("from") === "20
 const n0 = calls.length;
 const unk = await loadChart(parseChartSpec(J({ series: ["hw.inlet", `vm.${U}.gpu_temp`], range: "1h" })), sc2, drawnAt);
 check("load: a series the list lacks is 'unknown' and nothing is fetched for it", unk.state === "unknown" && J(unk.unknown) === J([`vm.${U}.gpu_temp`]) && calls.length === n0, J(unk));
+mode = "partial";
+const pa = await loadChart(rel, sc2, drawnAt);
+check("load: a series the answer did not carry is named as missing (never dropped silently)", pa.state === "drawn" && JSON.stringify(pa.missing) === JSON.stringify(["hw.ctrl"]), JSON.stringify(pa.missing));
+check("load: a whole answer has nothing missing", JSON.stringify(r1.missing) === "[]", JSON.stringify(r1.missing));
 mode = "empty";
 const em = await loadChart(rel, sc2, drawnAt);
 check("load: an answer with no value is 'empty' (shown as such, not as a flat chart)", em.state === "empty", em.state);
