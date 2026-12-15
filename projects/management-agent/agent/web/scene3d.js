@@ -31,7 +31,7 @@
 //
 // Safety: every string from the server is inserted as text (h()'s "text"), as everywhere in the console.
 
-import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref } from "./core.js";
+import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion } from "./core.js";
 import { fleet, loadFleet, ISSUES } from "./model.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId } from "./scene3d-layout.js";
@@ -54,12 +54,14 @@ const S = {
 	data: {}, stats: new Map(), statsOff: 0, statsCursor: 0, statsBusy: false,
 	layout: null, prev: null, card: null, labels: new Map(), timer: 0, sweepTimer: 0, changes: [],
 	labelMode: loadPref("vmh-3d-labels", "auto", (v) => ["auto", "all", "off"].includes(v)),
-	motion: loadPref("vmh-3d-motion", true, (v) => typeof v === "boolean"),
 	legend: loadPref("vmh-3d-legend", true, (v) => typeof v === "boolean"), // open on the first visit; a dismissal is remembered
 	hoverKey: null, focusKey: null, desc: new Map(), lastSig: "",
 };
+// Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
+// call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
+// the system preference changes.
 const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-const reduced = () => Boolean(mq?.matches) || !S.motion;
+const reduced = reducedMotion;
 
 /** Issue priority for the one marker a VM shows, with its legend glyph and the word that goes with it. */
 const MARKS = [
@@ -83,25 +85,47 @@ const FLOWS = {
 };
 
 // ---- palette from the page's tokens ----------------------------------------------------------------------------------
-const probe = document.createElement("canvas").getContext("2d");
+// Tokens can be plain colours or, since the Atlas theme (Atlas phase 1 Task 1), color-mix() expressions with the variables
+// already substituted ("color-mix(in srgb, … 60%, …)"). Every value is resolved by the browser itself: set as the colour of
+// a hidden probe element (through the CSSOM, which the CSP allows), read back as its computed colour (rgb()/rgba(), or
+// color(srgb r g b / a) for a mix), and only a form neither pattern reads is painted on a 1x1 canvas and read as sRGB.
+const px = document.createElement("canvas"); px.width = px.height = 1;
+const pxc = px.getContext("2d", { willReadFrequently: true });
+let probeEl = null;
+const hex2 = (n) => Math.max(0, Math.min(255, Math.round(Number(n)))).toString(16).padStart(2, "0");
+/** A CSS colour → { css: "#rrggbb", a }, or null when the browser does not take it as a colour. */
+function resolveColour(v) {
+	v = (v || "").trim();
+	if (!v || !CSS.supports("color", v)) return null;
+	probeEl ??= document.body.appendChild(h("span", { class: "sr-only", "aria-hidden": "true" }));
+	probeEl.style.color = v;
+	const c = getComputedStyle(probeEl).color;
+	let m = c.match(/^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/);
+	if (m) return { css: `#${hex2(m[1])}${hex2(m[2])}${hex2(m[3])}`, a: m[4] === undefined ? 1 : Number(m[4]) };
+	m = c.match(/^color\(srgb ([\d.e-]+) ([\d.e-]+) ([\d.e-]+)(?: \/ ([\d.]+))?\)$/);
+	if (m) return { css: `#${hex2(m[1] * 255)}${hex2(m[2] * 255)}${hex2(m[3] * 255)}`, a: m[4] === undefined ? 1 : Number(m[4]) };
+	pxc.clearRect(0, 0, 1, 1); pxc.fillStyle = c; pxc.fillRect(0, 0, 1, 1);
+	const d = pxc.getImageData(0, 0, 1, 1).data;
+	return { css: `#${hex2(d[0])}${hex2(d[1])}${hex2(d[2])}`, a: d[3] / 255 };
+}
 /** A CSS colour (any form, custom properties already substituted) → { css: "#rrggbb", a }. `fallback` (a CSS colour,
- *  the muted token's value by default) stands in for an empty or unreadable value. */
+ *  the muted token's value by default) stands in for an empty or unreadable value, and the token's name is recorded in
+ *  `paletteMiss` (shown on the stage as data-palette-miss, so a theme whose token the scene cannot read is visible). */
 let mutedCss = "";
-function cssColour(v, fallback = mutedCss) {
-	probe.fillStyle = fallback; probe.fillStyle = (v || "").trim() || fallback;
-	const s = probe.fillStyle;
-	if (s.startsWith("#")) return { css: s, a: 1 };
-	const m = s.match(/rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/);
-	if (!m) return { css: fallback, a: 1 };
-	const hex = (n) => Math.round(Number(n)).toString(16).padStart(2, "0");
-	return { css: `#${hex(m[1])}${hex(m[2])}${hex(m[3])}`, a: m[4] === undefined ? 1 : Number(m[4]) };
+let paletteMiss = [];
+function cssColour(v, fallback = mutedCss, name = "") {
+	const c = resolveColour(v);
+	if (c) return c;
+	if (name) paletteMiss.push(name);
+	return resolveColour(fallback) ?? { css: "grey", a: 1 }; // (only when even --muted cannot be read)
 }
 function readPalette() {
-	const cs = getComputedStyle(document.documentElement), t = (n) => cssColour(cs.getPropertyValue(n));
+	paletteMiss = [];
+	const cs = getComputedStyle(document.documentElement), t = (n) => cssColour(cs.getPropertyValue(n), mutedCss, n);
 	mutedCss = cs.getPropertyValue("--muted").trim(); // the fallback for a token that is missing
-	const dark = document.documentElement.dataset.theme === "dark";
+	const dark = document.documentElement.dataset.theme !== "light"; // atlas and dark are both dark scenes
 	const withA = (c, a) => ({ css: c.css, a });
-	return {
+	const pal = {
 		dark,
 		canvas: t("--canvas"), floor: t("--inset"), grid: withA(t("--ink"), dark ? 0.07 : 0.09), sky: t("--grey-0"),
 		node: t("--node-fill"), sandboxFill: t("--data-muted-1"), ghost: t("--muted"), chassis: dark ? t("--surface-strong") : t("--grey-200"),
@@ -111,6 +135,9 @@ function readPalette() {
 		gauge: t("--ink-2"), success: t("--success"), warning: t("--warning"), error: t("--error"), info: t("--info"), muted: t("--muted"), ink: t("--ink"), accent: t("--accent"),
 		"data-3": t("--data-3"), "data-4": t("--data-4"), "data-5": t("--data-5"), "data-6": t("--data-6"), live: t("--live"), net: t("--ink-2"),
 	};
+	// Which tokens fell back to muted ("" when none): a test hook and a visible sign of a theme the scene cannot read.
+	const st = document.getElementById("s3-stage"); if (st) st.dataset.paletteMiss = [...new Set(paletteMiss)].join(",");
+	return pal;
 }
 
 // ---- mount -------------------------------------------------------------------------------------------------------------
@@ -127,7 +154,7 @@ function mount() {
 		h("div", { class: "grow" }),
 		btn("s3-reset", "reset view", "Frame the whole environment again (0)", () => S.gfx?.resetView()),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
-		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => { S.motion = !S.motion; savePref("vmh-3d-motion", S.motion); motionChanged(); }),
+		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
 		btn("s3-legend-btn", "legend", "Show or hide the legend", () => { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); $("#s3-legend").hidden = !S.legend; $("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend)); }));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !S.legend, "aria-label": "Legend" },
 		h("div", { class: "label muted", text: "markers" }),
@@ -143,6 +170,8 @@ function mount() {
 	S.mounted = true;
 	// Theme: recolour in place when the console switches theme.
 	new MutationObserver(() => S.gfx?.setPalette(readPalette())).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+	// Motion: the global switch changed (the header's "." key or this tab's button): relabel, and drop or allow particles.
+	new MutationObserver(motionChanged).observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion"] });
 	// Run only while this tab is on show and the page is visible (battery).
 	new MutationObserver(syncRunning).observe(document.body, { attributes: true, attributeFilter: ["data-tab"] });
 	document.addEventListener("visibilitychange", syncRunning);
@@ -151,8 +180,10 @@ function mount() {
 	document.addEventListener("vmh:refresh", () => { if (S.gfx && S.drawn && visible()) refresh(false, true).catch(() => {}); });
 	mq?.addEventListener?.("change", motionChanged);
 }
-const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${S.motion ? "on" : "off"}`);
-function motionChanged() { $("#s3-motion").textContent = motionText(); S.gfx?.reducedChanged(); syncRunning(); }
+const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${motionOn() ? "on" : "off"}`);
+// statsAt = 0: the frame that reducedChanged() kicks writes the stage's stats at once (a frame with no particles), instead of
+// leaving the last second's figures on the stage while the scene, now still, draws no further frames.
+function motionChanged() { $("#s3-motion").textContent = motionText(); statsAt = 0; S.gfx?.reducedChanged(); syncRunning(); }
 const visible = () => document.body.dataset.tab === "3d" && !document.hidden;
 function syncRunning() {
 	if (!S.gfx) return;

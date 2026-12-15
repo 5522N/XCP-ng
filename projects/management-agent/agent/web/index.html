@@ -3,14 +3,14 @@
      Intersect app layout (ui_kits/app): top bar, conversation rail, chat, and a resizable right-hand panel
      with the fleet (default), network, 3d, host, backups, log, watch, digest, audit and memory tabs, plus the VM inspector drawer
      (phase 9). Behaviour is in app.js and the ES modules it imports (core, model, fleet, inspector, netmap,
-     panels, approvals, layout, digest, audit, memory); styling in app.css and the Intersect tokens (no inline styles or scripts:
+     panels, approvals, layout, digest, audit, memory); styling in app.css, the Atlas theme (atlas.css, the default) and the Intersect tokens (no inline styles or scripts:
      the Content-Security-Policy forbids them). -->
-<html lang="en-GB" data-theme="dark" data-density="compact">
+<html lang="en-GB" data-theme="atlas" data-density="compact">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>vmh000 agent</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/tokens.css">
+<link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/tokens.css"><link rel="stylesheet" href="/atlas.css">
 <link rel="stylesheet" href="/intersect/bundle.css">
 <link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/scene3d.css">
 <script type="module" src="/app.js"></script>
@@ -25,7 +25,7 @@
     <button class="seg-opt active" data-density="compact">compact</button><button class="seg-opt" data-density="default">default</button>
   </div>
   <a class="btn ghost" href="/passkeys">passkeys</a>
-  <button class="btn ghost icon" id="theme" aria-label="Toggle light or dark theme">◐</button>
+  <button class="btn ghost icon" id="theme" aria-label="Theme: atlas, light or dark (cycles)" title="Theme: atlas → light → dark">◐</button>
   <button class="btn ghost" id="logout">sign out</button>
 </header>
 

@@ -7,18 +7,19 @@
 // the contract says), the emergency stop/release POSTs and the console's deny. (No Touch ID stand-in any more: since roadmap
 // 3.2 stage 2 the console approves nothing, so nothing in it calls WebAuthn.)
 //
-// Scripted views for screenshots: a URL hash such as #theme=light&density=default&tab=network&vm=db-01&itab=patch&focus=1
+// Scripted views for screenshots: a URL hash such as #theme=light&motion=off&density=default&tab=network&vm=db-01&itab=patch&focus=1
 // &w=900&issue=security&group=network&sel=web-01,web-02&report=<id> sets the console's stored preferences BEFORE the modules read
 // them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens like the console.
 
-import { setTransport, hooks, $, media } from "./core.js";
+import { setTransport, hooks, $, media, reducedMotion } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC } from "./fixtures.js";
 import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 if (hash.size) {
-	if (hash.get("theme")) put("vmh-theme", hash.get("theme"));
+	if (hash.get("theme")) put("vmh-theme", hash.get("theme")); // atlas | light | dark (Atlas phase 1 Task 1)
+	if (hash.get("motion")) put("vmh-motion", hash.get("motion")); // on | off: the global motion switch
 	put("vmh-density", hash.get("density") ?? "compact");
 	if (hash.get("tab")) put("vmh-tab", hash.get("tab"));
 	put("vmh-insp-tab", JSON.stringify(hash.get("itab") ?? "overview"));
@@ -48,7 +49,7 @@ document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout"))
 // Ruling M: a file:// page has no agent to ask for a boot screenshot: the fixture's placeholder PNG, as a data: URL (img-src allows data:).
 media.restoreShot = (uuid) => { shotLog.push(uuid); return MOCK_RESTORE_SHOT; };
 // Final review I4: memoryLog (history queries) and openMemory (a report citation's link, for an entry that is not current).
-window.__mock = { explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
+window.__mock = { reducedMotion, explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
 
 // A visible marker in the top bar, and the scripted view once the console has started.
 setTimeout(() => {

@@ -47,7 +47,7 @@ ws.addEventListener("message", (m) => {
 const dialogs = [];
 const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
 const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
-const KEYS = { Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""] };
+const KEYS = { ".": [190, "."], Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""] };
 async function key(k) {
 	const [code, text] = KEYS[k] ?? [k.toUpperCase().charCodeAt(0), k];
 	await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, windowsVirtualKeyCode: code, text: text || undefined });
@@ -1055,8 +1055,81 @@ await ev(`(window.__mock.digestVariant.v = "off", true)`); await key("d"); await
 check("digest: AGENT_DIGEST=off: the tab reads 'digest off'", /^digest off: AGENT_DIGEST=off/.test(await ev(`document.querySelector("#digest-off")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-tiles").length`)) === 0);
 await ev(`(window.__mock.digestVariant.v = "on", true)`);
 
+// ---- Atlas phase 1 Task 1: the Atlas theme, the theme cycle and the global motion switch -----------------------------
+// Theme: data-theme is atlas | light | dark; a fresh preference (no vmh-theme, or one that is not a theme) opens in atlas,
+// whatever the system appearance; the button cycles atlas → light → dark → atlas and the choice survives a reload.
+// Motion: html[data-motion] is "on" | "off" (vmh-motion; an old vmh-3d-motion=false migrates to off); "." toggles it;
+// core.js reducedMotion() is the switch OR prefers-reduced-motion, and the 3D scene draws no particles under either.
+const ATLAS_KEYS = ["vmh-theme", "vmh-motion", "vmh-3d-motion"];
+const forget = (keys = ATLAS_KEYS) => ev(`(${JSON.stringify(keys)}.forEach((k) => localStorage.removeItem(k)), true)`);
+const themeNow = () => ev(`document.documentElement.dataset.theme`);
+await forget(); await go(`file://${MOCK}`, 2200);
+check("theme: a fresh preference opens in atlas", (await themeNow()) === "atlas", await themeNow());
+check("theme: atlas resolves the Atlas canvas and ink (#05141D, #EDF8FF)",
+	(await ev(`(() => { const c = document.createElement("canvas").getContext("2d"), cs = getComputedStyle(document.body); c.fillStyle = cs.backgroundColor; const bg = c.fillStyle; c.fillStyle = cs.color; return bg + " " + c.fillStyle; })()`)) === "#05141d #edf8ff",
+	await ev(`getComputedStyle(document.body).backgroundColor + " " + getComputedStyle(document.body).color`));
+{
+	const seen = [await themeNow()];
+	await ev(`document.querySelector("#theme").click(), true`); seen.push(await themeNow());
+	await go(`file://${MOCK}`, 2200); const afterReload = await themeNow();
+	await ev(`document.querySelector("#theme").click(), true`); seen.push(await themeNow());
+	await ev(`document.querySelector("#theme").click(), true`); seen.push(await themeNow());
+	await go(`file://${MOCK}`, 2200); const afterReload2 = await themeNow();
+	check("theme: the button cycles atlas → light → dark → atlas and the choice survives a reload",
+		seen.join(">") === "atlas>light>dark>atlas" && afterReload === "light" && afterReload2 === "atlas", `${seen.join(">")} reload1=${afterReload} reload2=${afterReload2}`);
+}
+await ev(`(localStorage.setItem("vmh-theme", "light"), true)`); await go(`file://${MOCK}`, 2200);
+check("theme: a stored light is honoured", (await themeNow()) === "light");
+await ev(`(localStorage.setItem("vmh-theme", "constructor"), true)`); await go(`file://${MOCK}`, 2200);
+check("theme: a stored value that is not a theme falls back to atlas", (await themeNow()) === "atlas");
+// Motion switch.
+const motionNow = () => ev(`document.documentElement.dataset.motion ?? "absent"`);
+await forget(); await go(`file://${MOCK}#theme=atlas&tab=fleet`, 2200);
+const m0 = await motionNow();
+await key("."); const m1 = await motionNow(); const stored1 = await ev(`localStorage.getItem("vmh-motion")`);
+const btnOff = await ev(`(() => { const b = document.querySelector(".top .btn"); return b ? getComputedStyle(b).transitionDuration : "no button"; })()`);
+await key("."); const m2 = await motionNow(); const stored2 = await ev(`localStorage.getItem("vmh-motion")`);
+const btnOn = await ev(`getComputedStyle(document.querySelector(".top .btn")).transitionDuration`);
+check("motion: . sets data-motion=off and back, stored as vmh-motion", m0 === "on" && m1 === "off" && stored1 === "off" && m2 === "on" && stored2 === "on", `${m0} ${m1}/${stored1} ${m2}/${stored2}`);
+check("motion: off stops the console's transitions (a button's transition computes to 0s), on restores them", /^0s(, 0s)*$/.test(btnOff) && !/^0s(, 0s)*$/.test(btnOn), `off=${btnOff} on=${btnOn}`);
+await ev(`(document.querySelector("#fleet-q").focus(), true)`); await key(".");
+check("motion: . typed in the fleet search is text, not the switch", (await motionNow()) === "on" && (await ev(`document.querySelector("#fleet-q").value`)) === ".");
+await ev(`(document.querySelector("#fleet-q").value = "", document.querySelector("#fleet-q").dispatchEvent(new Event("input", { bubbles: true })), document.activeElement.blur(), true)`);
+await ev(`(localStorage.removeItem("vmh-motion"), localStorage.setItem("vmh-3d-motion", "false"), true)`); await go(`file://${MOCK}`, 2200);
+check("motion: an old vmh-3d-motion=false migrates to the global switch (off)", (await motionNow()) === "off" && (await ev(`localStorage.getItem("vmh-motion")`)) === "off");
+// The 3D scene follows the global switch: on draws particles (the sensitivity of the checks below), off draws none, and the
+// scene's own motion button drives the same switch.
+const s3stats = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
+await forget(); await go(`file://${MOCK}#theme=atlas&tab=3d&focus=1`, 4500);
+let s3 = await s3stats();
+check("motion: with motion on the 3D scene draws particles (atlas)", !!s3 && s3.particles > 0 && (await ev(`window.__mock.reducedMotion()`)) === false, JSON.stringify(s3));
+check("theme: the 3D palette reads every Atlas token (no colour fell back to muted)", (await ev(`document.querySelector("#s3-stage")?.dataset.paletteMiss ?? "unset"`)) === "", await ev(`document.querySelector("#s3-stage")?.dataset.paletteMiss ?? "unset"`));
+await ev(`document.querySelector("#s3-motion").click(), true`); await wait(1500);
+s3 = await s3stats();
+check("motion: the 3D toolbar's motion button drives the global switch, and off draws no particles",
+	(await motionNow()) === "off" && (await ev(`window.__mock.reducedMotion()`)) === true && s3?.particles === 0 && /off/.test(await ev(`document.querySelector("#s3-motion").textContent`)), JSON.stringify(s3));
+await key("."); await wait(300);
+check("motion: . turns it back on and the 3D button says so", (await motionNow()) === "on" && /motion · on/.test(await ev(`document.querySelector("#s3-motion").textContent`)));
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+await go(`file://${MOCK}#theme=atlas&tab=3d&focus=1`, 4500);
+s3 = await s3stats();
+check("motion: prefers-reduced-motion (Emulation.setEmulatedMedia) makes reducedMotion() true and the 3D scene draws no particles",
+	(await ev(`window.__mock.reducedMotion()`)) === true && s3?.particles === 0 && /system/.test(await ev(`document.querySelector("#s3-motion").textContent`)), JSON.stringify(s3));
+check("motion: prefers-reduced-motion also stops the console's transitions", /^0s(, 0s)*$/.test(await ev(`getComputedStyle(document.querySelector(".top .btn")).transitionDuration`)));
+await send("Emulation.setEmulatedMedia", { features: [] });
+{
+	// atlas.css holds the spec's Atlas literals and nothing else: every other colour is a color-mix() of them (spec §8 and the
+	// lead's ruling on open decision 3: live dots #86DDFF).
+	const ALLOWED = ["#05141d", "#0a1b26", "#051019", "#75f5d2", "#ffcc73", "#ff918d", "#a8cfff", "#edf8ff", "#9eb8c7", "#213c4b", "#86ddff"];
+	const src = existsSync(join(DEV, "../web/atlas.css")) ? readFileSync(join(DEV, "../web/atlas.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "") : "";
+	const lits = [...src.matchAll(/#[0-9a-fA-F]{3,8}\b/g)].map((m) => m[0].toLowerCase());
+	check("theme: atlas.css uses only the Atlas literals (all others are color-mix() of them) and no rgb()/hsl()",
+		!!src && lits.length > 0 && lits.every((l) => ALLOWED.includes(l)) && !/\b(rgba?|hsla?)\(/.test(src), `${lits.filter((l) => !ALLOWED.includes(l)).join(",") || (src ? "ok" : "no atlas.css")}`);
+}
+await forget();
+
 // ---- Task 7: the Intersect house style, audited on computed styles ---------------------------------------------------
-// Each rule is checked in BOTH themes over the views the owner looks at most (fleet table, inspector on its History and
+// Each rule is checked in all THREE themes (atlas since Atlas phase 1 Task 1, dark, light) over the views the owner looks at most (fleet table, inspector on its History and
 // Overview tabs, approvals card (in the chat column of every view), host tab with metrics and Arc gaps, Watch feed,
 // network map). Every view starts from a fresh navigation with an explicit theme, because earlier checks toggle it.
 // STYLE_AUDIT installs window.__style in the page: small functions that return lists of offenders as short strings
@@ -1107,8 +1180,9 @@ const STYLE_AUDIT = String.raw`(() => {
 const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"], ["audit", "tab=audit"], ["memory", "tab=memory"]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
-const colouredSeen = { dark: {}, light: {} };
-for (const theme of ["dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
+let atlasInk2 = ""; // atlas: "success = ink-2, info = ink-2, warning differs, error differs" as four booleans
+const colouredSeen = { atlas: {}, dark: {}, light: {} };
+for (const theme of ["atlas", "dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
 	await go(`file://${MOCK}#theme=${theme}&${q}`, 2600);
 	await ev(STYLE_AUDIT);
 	for (const r of STYLE_RULES) {
@@ -1118,6 +1192,8 @@ for (const theme of ["dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
 		for (const x of bad) styleFound[r].push(`${view}/${theme}: ${x}`);
 	}
 	const col = await ev(`window.__style.coloured()`);
+	// Atlas: do success and info compute to exactly --ink-2's colour (and warning, error to something else)?
+	if (theme === "atlas" && !atlasInk2) atlasInk2 = await ev(`(() => { const c = (v) => { const p = document.createElement("span"); p.style.color = "var(--" + v + ")"; document.body.append(p); const x = getComputedStyle(p).color; p.remove(); return x; }; const i = c("ink-2"); return [c("success") === i, c("info") === i, c("warning") !== i, c("error") !== i].join(); })()`);
 	for (const k of Object.keys(col)) { const t = (colouredSeen[theme][k] ??= { n: 0, text: col[k].text, raw: col[k].raw }); t.n += col[k].n; }
 	if (view === "fleet") { // focus states: a focused input must not grow a shadow either
 		for (const sel of ["#fleet-q", "#prompt"]) { await ev(`(document.querySelector("${sel}").focus(), true)`); await wait(150); for (const x of await ev(`window.__style.shadows()`)) styleFound.shadows.push(`${view}/${theme} (${sel} focused): ${x}`); }
@@ -1186,13 +1262,17 @@ styleCheck("style: no element with font-weight above 500", "weights");
 styleCheck("style: every th, button and .label computes to JetBrains Mono", "mono");
 styleCheck("style: at most one element per view has the accent background", "accent");
 styleCheck("style: numeric cells use tabular-nums", "tabular");
-styleCheck("style: both themes: every text element meets 4.5:1 against its background", "contrast");
-// The coloured status words are really there in both themes (so the contrast audit above covers them), dark uses the status
-// tokens as they are, and light uses a colour of its own (the token mixed toward ink).
-check("style: both themes show success, warning and error words in their status text colour (covered by the contrast audit)",
-	["dark", "light"].every((t) => ["success", "warning", "error"].every((k) => (colouredSeen[t][k]?.n ?? 0) > 0)), JSON.stringify(colouredSeen));
-check("style: status text colours are the tokens in dark and darker mixes of them in light",
-	["success", "warning", "error", "info"].every((k) => colouredSeen.dark[k]?.text === colouredSeen.dark[k]?.raw && colouredSeen.light[k]?.text !== colouredSeen.light[k]?.raw), JSON.stringify(colouredSeen));
+styleCheck("style: all three themes (atlas, dark, light): every text element meets 4.5:1 against its background", "contrast");
+// The coloured status words are really there in every theme (so the contrast audit above covers them), dark and atlas use the
+// status tokens as they are, and light uses a colour of its own (the token mixed toward ink). In atlas success and info have
+// no colour of their own (--ink-2; the lead's ruling on open decision 3): the glyph and the word carry the state, so only the
+// warning (amber) and error (coral) words are required there, and success and info must equal --ink-2.
+check("style: dark and light show success, warning and error words in their status text colour, atlas its warning and error words (covered by the contrast audit)",
+	["dark", "light"].every((t) => ["success", "warning", "error"].every((k) => (colouredSeen[t][k]?.n ?? 0) > 0)) && ["warning", "error"].every((k) => (colouredSeen.atlas[k]?.n ?? 0) > 0), JSON.stringify(colouredSeen));
+check("style: status text colours are the tokens in dark and atlas and darker mixes of them in light",
+	["success", "warning", "error", "info"].every((k) => colouredSeen.dark[k]?.text === colouredSeen.dark[k]?.raw && colouredSeen.atlas[k]?.text === colouredSeen.atlas[k]?.raw && colouredSeen.light[k]?.text !== colouredSeen.light[k]?.raw), JSON.stringify(colouredSeen));
+check("style: atlas gives success and info no colour of their own (both are --ink-2) and warning and error differ from it",
+	atlasInk2 === "true,true,true,true", `success=ink-2, info=ink-2, warning differs, error differs: ${atlasInk2}`);
 {
 	// Colours in the console's scripts come from the tokens at run time (getComputedStyle), never from literals. The
 	// patterns: a quoted or spaced "#" followed by 3, 4, 6 or 8 hex digits and a word end (so "#fleet-q" and other id
@@ -1282,7 +1362,7 @@ await key("h"); await wait(900);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");
 // Task 7: the fonts must really LOAD from /fonts/ under the CSP (a computed font-family names the family even when the
 // file never arrived, and the Google Fonts @import of the upstream bundle would be refused by the CSP), on the console
-// and on the two pages served without a session. Those pages ship in the dark theme only, so they are audited as shipped.
+// and on the two pages served without a session. Those pages ship in the atlas theme (Atlas phase 1 Task 1), so they are audited as shipped.
 const fontsLoaded = () => ev(`document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/"/g, "")).sort().join(","))`);
 check("style: served: Instrument Sans and JetBrains Mono load from the console's own /fonts/", /Instrument Sans/.test(await fontsLoaded()) && /JetBrains Mono/.test(await fontsLoaded()), await fontsLoaded());
 // Roadmap 3.2: the passkeys page links to the broker's own passkey page (new tab, no opener, no referrer).

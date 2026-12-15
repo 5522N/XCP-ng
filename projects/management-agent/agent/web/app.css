@@ -27,7 +27,8 @@
   --error-text: color-mix(in oklab, var(--error) 75%, var(--ink));
   --info-text: color-mix(in oklab, var(--info) 75%, var(--ink));
 }
-[data-theme="dark"] { --success-text: var(--success); --warning-text: var(--warning); --error-text: var(--error); --info-text: var(--info); }
+/* Atlas (atlas.css) as dark: the tokens as they are (success and info are --ink-2 there; amber and coral hold 4.5:1). */
+[data-theme="dark"], [data-theme="atlas"] { --success-text: var(--success); --warning-text: var(--warning); --error-text: var(--error); --info-text: var(--info); }
 
 /* Tabular lining figures everywhere: numbers line up in every table, counter, timestamp and metric, and prose is
    unharmed (Instrument Sans's tabular figures are only slightly wider). */
@@ -46,6 +47,16 @@ strong, b, th { font-weight: 500; }
 .wordmark { font-weight: 500; white-space: nowrap; }
 .wordmark .dot { color: var(--accent-text); }
 [hidden] { display: none !important; }
+/* Motion switch (Atlas phase 1 Task 1): atlas.css sets every duration token to 0 under html[data-motion="off"] or
+   prefers-reduced-motion; these rules stop the console's own transitions and animations by class too, including the
+   vendored bundle's blinking cursor (a fixed 1 s animation, not a token). Two blocks: a media query and an attribute
+   selector cannot share one rule. Polling is untouched. */
+@media (prefers-reduced-motion: reduce) {
+  .panel-handle::after, .btn, .switch, .switch::after, a { transition: none; }
+  .cursor { animation: none; }
+}
+html[data-motion="off"] :is(.panel-handle, .btn, .switch, a), html[data-motion="off"] :is(.panel-handle, .switch)::after { transition: none; }
+html[data-motion="off"] .cursor { animation: none; }
 
 /* ---- console grid ------------------------------------------------------------------------------- */
 /* The panel's width comes from --panel-w (set by layout.js when the owner drags the handle; kept in localStorage),

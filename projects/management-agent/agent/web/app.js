@@ -31,7 +31,7 @@
 // then) · Z focus mode · / search the fleet · j/k move · Enter inspect · x tick · [ ] previous /
 // next VM in the inspector · 1-8 inspector sections (8 = history) · Esc closes the inspector.
 
-import { $, $$, h, api, md, openStream, hooks, oneOf, ago } from "./core.js";
+import { $, $$, h, api, md, openStream, hooks, oneOf, ago, initMotion, setMotion, motionOn } from "./core.js";
 import { renderFleet, fleetKey, fleetReady } from "./fleet.js";
 import { openInspector, closeInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
@@ -310,13 +310,22 @@ $$(".tabs .nav-item[data-tab]").forEach((b) => b.addEventListener("click", () =>
 const DENSITY = { compact: 1, default: 1 };
 function setDensity(d) { document.documentElement.dataset.density = d; $$(".top .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.density === d)); lsSet("vmh-density", d); }
 $$(".top .seg-opt").forEach((b) => b.addEventListener("click", () => setDensity(b.dataset.density)));
-$("#theme").addEventListener("click", () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark"; lsSet("vmh-theme", r.dataset.theme); });
+// Theme (Atlas phase 1 Task 1): the button cycles atlas → light → dark → atlas and keeps the choice in vmh-theme (a plain
+// string). shell.js takes this over in Task 3.
+const THEMES = ["atlas", "light", "dark"];
+$("#theme").addEventListener("click", () => {
+	const r = document.documentElement, i = THEMES.indexOf(r.dataset.theme);
+	r.dataset.theme = THEMES[(i + 1) % THEMES.length]; // an unknown current value (i = -1) goes to atlas
+	lsSet("vmh-theme", r.dataset.theme);
+});
 $("#logout").addEventListener("click", async () => { await fetch("/api/ui/logout", { method: "POST", headers: { "x-requested-with": "vmh000-ui" } }).catch(() => {}); location.href = "/"; });
 document.addEventListener("keydown", (ev) => {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 	if (inspectorKey(ev)) { ev.preventDefault(); return; }
 	if (ev.target.closest("input, textarea, select")) return;
 	if (ev.target.closest("button") && (ev.key === "Enter" || ev.key === " ")) return; // let buttons act on their own keys
+	// "." toggles the global motion switch (Atlas phase 1 Task 1); after the input guard above, so it still types a dot.
+	if (ev.key === ".") { ev.preventDefault(); setMotion(!motionOn()); return; }
 	if (tab === "fleet" && fleetKey(ev)) { ev.preventDefault(); return; }
 	if (ev.key === "/") { ev.preventDefault(); if (tab !== "fleet") showTab("fleet"); setTimeout(() => $("#fleet-q")?.focus(), 0); return; }
 	if (ev.key === "z" || ev.key === "Z") { toggleFocusMode(); return; }
@@ -324,8 +333,11 @@ document.addEventListener("keydown", (ev) => {
 	if (k) showTab(k);
 });
 
-// Theme: the stored choice, else the system's (prefers-color-scheme), so a first visit matches the Mac's appearance.
-{ const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = t === "light" || t === "dark" ? t : matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"; }
+// Theme: the stored choice if it is one of THEMES, else atlas. A fresh preference opens in Atlas whatever the system
+// appearance (the lead's ruling on open decision 4); index.html already carries data-theme="atlas", so a fresh visit has no
+// flash of another theme. Motion: the stored switch (core.js initMotion; vmh-3d-motion=false migrates to off).
+{ const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = THEMES.includes(t) ? t : "atlas"; }
+initMotion();
 { const d = lsGet("vmh-density"); if (oneOf(DENSITY, d)) setDensity(d); }
 initLayout();
 await loadConversations().catch(() => {});

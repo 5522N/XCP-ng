@@ -8,6 +8,11 @@ import { fmtDate } from "./core.js";
 
 const $ = (s) => document.querySelector(s);
 
+// Theme (Atlas phase 1 Task 1): the page ships in atlas (passkeys.html); the console's stored choice (vmh-theme, a plain
+// string) is applied when it is one of the three themes, so the page matches the console. Storage can throw (blocked site
+// data): then the shipped atlas stays.
+{ let t = null; try { t = localStorage.getItem("vmh-theme"); } catch {} if (["atlas", "light", "dark"].includes(t)) document.documentElement.dataset.theme = t; }
+
 /** GET one agent route; a signed-out session goes back to the sign-in page. */
 async function api(path) {
 	const r = await fetch(path, { credentials: "same-origin", headers: { "x-requested-with": "vmh000-ui" } });

@@ -9,7 +9,7 @@
 // the same page, with no loader, so scene3d.js does its plain relative import("./vendor/r185/three.module.min.js") and the two
 // vendor files are copied next to it.
 //
-// What it does: reads web/index.html, inlines the Intersect CSS (fonts, tokens, bundle) and app.css (fonts embedded as data: URLs, so the file
+// What it does: reads web/index.html, inlines the Intersect CSS (fonts, tokens, bundle), atlas.css, app.css and scene3d.css (fonts embedded as data: URLs, so the file
 // needs no network), and replaces the module <script> with ONE inline module that holds every console module plus
 // web-dev/fixtures.js and web-dev/mock-shim.js. Each module is wrapped in its own function scope; `import { a, b as c }
 // from "./x.js"` becomes `const { a, b: c } = __m["x"]`, and `export` declarations are collected into the module's
@@ -20,7 +20,7 @@
 // Limits: the tiny module transform handles only the import/export forms this codebase uses (named imports from
 // relative "./x.js" paths; `export` before function/const/let/class). It refuses anything else rather than guess.
 
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -51,9 +51,12 @@ function transform(name, src) {
 }
 
 const font = (f) => `url("data:font/ttf;base64,${readFileSync(join(WEB, "fonts", f)).toString("base64")}")`;
-// The order of the served pages: fonts, the vendored tokens and bundle (Intersect), then the console's own CSS.
-const css = ["fonts", "tokens", "bundle"].map((n) => readFileSync(join(WEB, "intersect", `${n}.css`), "utf8"))
-	.concat(readFileSync(join(WEB, "app.css"), "utf8"), readFileSync(join(WEB, "scene3d.css"), "utf8")).join("\n")
+// The order of the served pages (index.html's <link> order): fonts and the vendored tokens (Intersect), the Atlas theme's
+// tokens (atlas.css, Atlas phase 1 Task 1), the vendored bundle, then the console's own CSS (app, shell once Task 3 adds
+// it, scene3d). A listed file that is missing is refused, never skipped: a mock-up without a stylesheet would pass for one.
+const CSS_ORDER = [["intersect", "fonts"], ["intersect", "tokens"], [".", "atlas"], ["intersect", "bundle"], [".", "app"], [".", "scene3d"]];
+for (const [dir, n] of CSS_ORDER) if (!existsSync(join(WEB, dir, `${n}.css`))) throw new Error(`${dir}/${n}.css is listed in CSS_ORDER but missing`);
+const css = CSS_ORDER.map(([dir, n]) => readFileSync(join(WEB, dir, `${n}.css`), "utf8")).join("\n")
 	.replace(/url\("\.\.\/fonts\/([A-Za-z0-9-]+\.ttf)"\)/g, (_m, f) => font(f));
 const js = `const __m = {};\n${ORDER.map(([n, dir]) => transform(n, readFileSync(join(dir, `${n}.js`), "utf8"))).join("\n")}`;
 // The inline module must not contain "</script" (a string in the code could end the element early).

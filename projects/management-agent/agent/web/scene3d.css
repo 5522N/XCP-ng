@@ -85,6 +85,9 @@
 .s3-card[hidden] { display: none; }
 @keyframes s3-unfurl { from { clip-path: inset(0 0 100% 0); opacity: 0.3; } to { clip-path: inset(0 0 0 0); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .s3-card { animation: none; } .s3-lbl { transition: none; } }
+/* The console's motion switch (html[data-motion="off"], Atlas phase 1 Task 1) stops them too. */
+html[data-motion="off"] .s3-card { animation: none; }
+html[data-motion="off"] .s3-lbl { transition: none; }
 .s3-card-head { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: 2px var(--sp-2); }
 .s3-card-head .label { grid-column: 1; }
 .s3-card-head .s3-card-title { grid-column: 1; margin: 0; font-size: 20px; font-weight: 400; letter-spacing: -0.02em; line-height: 1.2; outline: none; word-break: break-word; }

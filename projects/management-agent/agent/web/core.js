@@ -131,6 +131,35 @@ export function savePref(key, value) { try { localStorage.setItem(key, JSON.stri
 /** Is v one of the own keys of the table (never an inherited name)? */
 export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table, v);
 
+// ---- the global motion switch (Atlas phase 1 Task 1) --------------------------------------------------------------
+// html[data-motion] is "on" or "off", kept in localStorage vmh-motion as the plain string. The header's "." key (app.js)
+// and the 3D toolbar's motion button (scene3d.js) both drive it; atlas.css, app.css and scene3d.css stop transitions and
+// animations under "off" or prefers-reduced-motion. It never touches a timer: pausing motion never pauses polling.
+// Import-clean: nothing here runs at import (web-dev/units-test.mjs imports core.js in Node); the DOM and storage are
+// touched only when a function is called.
+const MOTION_KEY = "vmh-motion";
+/** True when the page should not animate: the console's switch is off OR the system asks for reduced motion. Read
+ *  fresh on every call (scene3d-gfx asks once per frame decision), so either change applies at once. */
+export function reducedMotion() {
+	if (typeof document === "undefined") return false;
+	return document.documentElement.dataset.motion === "off" || Boolean(globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+}
+/** The switch's own state (the system preference aside): true when motion is on. */
+export const motionOn = () => typeof document === "undefined" || document.documentElement.dataset.motion !== "off";
+/** Set the switch, store it, and say so on <html> (observers such as the 3D scene react to the attribute). */
+export function setMotion(on) {
+	document.documentElement.dataset.motion = on ? "on" : "off";
+	try { localStorage.setItem(MOTION_KEY, on ? "on" : "off"); } catch {}
+}
+/** Apply the stored switch at start. An absent or unknown value means on, except that the 3D tab's old switch
+ *  (vmh-3d-motion, JSON false) migrates to off: an owner who turned the scene's motion off keeps it off. */
+export function initMotion() {
+	let v = null, old = null;
+	try { v = localStorage.getItem(MOTION_KEY); old = localStorage.getItem("vmh-3d-motion"); } catch {}
+	if (v === "on" || v === "off") { document.documentElement.dataset.motion = v; return; }
+	setMotion(old !== "false");
+}
+
 // ---- hooks between modules --------------------------------------------------------------------------------------
 // app.js sets these at start; modules call them instead of importing app.js (no import cycles, and the mock-up bundle
 // can concatenate the modules in a fixed order).

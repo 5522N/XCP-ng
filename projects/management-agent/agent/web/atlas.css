@@ -1,0 +1,126 @@
+/* atlas.css: the Atlas theme (Atlas console design §8 and §12, Atlas phase 1 Task 1) and the console's motion tokens.
+   Loaded after intersect/tokens.css and before intersect/bundle.css and app.css, on every console page (index, login,
+   passkeys). Served without sign-in like every root file: nothing site-specific here.
+
+   The theme is a THIRD data-theme beside Intersect light and dark: [data-theme="atlas"] maps the Atlas colours onto the
+   console's existing token NAMES, so every module, chart and the 3D scene keep working unchanged. Because tokens.css
+   declares the light values on :root, any colour role this block omitted would silently take its LIGHT value under atlas:
+   so it declares every colour role the dark block declares.
+
+   Literals: only the spec's Atlas colours (canvas, surface, inset, mint, amber, coral, blue), the Atlas reference's ink,
+   muted and hairline, and the cyan the lead ruled for live dots (open decision 3). Everything else is a color-mix() of
+   these (ui-test.mjs checks that this file holds no other literal). Colour roles are never shared: mint = selection and
+   focus, amber = attention, coral = fault, blue = comparison and the data ramp, cyan = live dots only. Success and info have
+   NO colour of their own in Atlas (both are --ink-2): their glyph and word carry the state (the lead's ruling).
+
+   Contrast: every text role holds WCAG AA (4.5:1) on canvas, surface, inset and the selected row; ui-test.mjs audits the
+   rendered pages in all three themes. --faint (muted mixed toward canvas) is decorative only, never text.
+
+   Motion: the tokens below (160 / 320 / 620 / 750 ms, one easing) and the global motion switch. html[data-motion="off"]
+   (the header's "." key or the 3D toolbar's motion button, kept in localStorage vmh-motion) and the system's
+   prefers-reduced-motion both set every duration token to 0, so token-driven transitions (the vendored bundle's buttons,
+   links and switches included) stop; app.css and scene3d.css turn off the console's own animations by class. Pausing
+   motion never pauses polling (nothing here or in the switch touches a timer). */
+
+[data-theme="atlas"] {
+  /* The Atlas literals (private names; the roles below are what modules read). */
+  --atlas-canvas: #05141D;
+  --atlas-surface: #0A1B26;
+  --atlas-inset: #051019;
+  --atlas-ink: #EDF8FF;
+  --atlas-muted: #9EB8C7;
+  --atlas-hairline: #213C4B;
+  --atlas-mint: #75F5D2;
+  --atlas-amber: #FFCC73;
+  --atlas-coral: #FF918D;
+  --atlas-blue: #A8CFFF;
+  --atlas-cyan: #86DDFF;
+
+  /* Surfaces: surface mixed with the hairline for the stronger card, the frame and the on-card fill. */
+  --canvas: var(--atlas-canvas);
+  --surface: var(--atlas-surface);
+  --inset: var(--atlas-inset);
+  --surface-strong: color-mix(in srgb, var(--atlas-surface) 85%, var(--atlas-hairline));
+  --frame: color-mix(in srgb, var(--atlas-surface) 80%, var(--atlas-hairline));
+  --on-card: color-mix(in srgb, var(--atlas-surface) 90%, var(--atlas-hairline));
+  --overlay: color-mix(in srgb, var(--atlas-inset) 75%, transparent);
+  /* No shadows on chrome; media only (as in Intersect dark), in the inset colour rather than black. */
+  --shadow-media: 0 8px 24px color-mix(in srgb, var(--atlas-inset) 60%, transparent);
+
+  /* Text. --ink-2 sits between ink and muted; --faint is decorative only (never text: it falls under 4.5:1). */
+  --ink: var(--atlas-ink);
+  --ink-2: color-mix(in srgb, var(--atlas-ink) 60%, var(--atlas-muted));
+  --muted: var(--atlas-muted);
+  --faint: color-mix(in srgb, var(--atlas-muted) 55%, var(--atlas-canvas));
+  --on-ink: var(--atlas-canvas);
+
+  /* Rules and chips: "N % transparent" = the colour at N % opacity (as Intersect dark's rgba tokens). */
+  --hairline: var(--atlas-hairline);
+  --hairline-soft: color-mix(in srgb, var(--atlas-hairline) 55%, transparent);
+  --chip: color-mix(in srgb, var(--atlas-ink) 7%, transparent);
+
+  /* Selection and focus: mint, and only mint. Text on a mint fill is the canvas colour. */
+  --accent: var(--atlas-mint);
+  --accent-hover: color-mix(in srgb, var(--atlas-mint) 80%, var(--atlas-ink));
+  --accent-press: color-mix(in srgb, var(--atlas-mint) 85%, var(--atlas-canvas));
+  --accent-text: var(--atlas-mint);
+  --on-accent: var(--atlas-canvas);
+  --accent-wash: color-mix(in srgb, var(--atlas-mint) 14%, transparent);
+  --focus: var(--atlas-mint);
+
+  /* States: attention amber, fault coral; success and info carry no colour (glyph and word only); live dots cyan. */
+  --success: var(--ink-2);
+  --info: var(--ink-2);
+  --warning: var(--atlas-amber);
+  --error: var(--atlas-coral);
+  --live: var(--atlas-cyan);
+
+  /* Code: Intersect dark's syntax colours (code blocks only); comments in muted so they stay readable. */
+  --syn-teal: var(--syn-teal-dark);
+  --syn-blue: var(--syn-blue-dark);
+  --syn-purple: var(--syn-purple-dark);
+  --syn-amber: var(--syn-amber-dark);
+  --syn-rose: var(--syn-rose-dark);
+  --syn-comment: var(--atlas-muted);
+
+  /* Data: ink first, mint the highlighted series, blue the comparison and then a single sequential ramp of blue mixed
+     toward the canvas (75 / 55 / 40 %). The muted series are muted mixed toward the canvas. */
+  --data-primary: var(--atlas-ink);
+  --data-accent: var(--atlas-mint);
+  --data-grid: var(--hairline-soft);
+  --data-axis: var(--hairline);
+  --data-muted-1: color-mix(in srgb, var(--atlas-muted) 30%, var(--atlas-canvas));
+  --data-muted-2: color-mix(in srgb, var(--atlas-muted) 55%, var(--atlas-canvas));
+  --data-muted-3: var(--atlas-muted);
+  --data-1: var(--atlas-ink);
+  --data-2: var(--atlas-mint);
+  --data-3: var(--atlas-blue);
+  --data-4: color-mix(in srgb, var(--atlas-blue) 75%, var(--atlas-canvas));
+  --data-5: color-mix(in srgb, var(--atlas-blue) 55%, var(--atlas-canvas));
+  --data-6: color-mix(in srgb, var(--atlas-blue) 40%, var(--atlas-canvas));
+  /* The 3D scene's server and VM blocks: the hairline mixed into the surface. */
+  --node-fill: color-mix(in srgb, var(--atlas-hairline) 70%, var(--atlas-surface));
+}
+/* Form controls and scroll bars in their dark form (html[…] outranks the vendored bundle's later :root rule). */
+html[data-theme="atlas"] { color-scheme: dark; }
+
+/* Motion tokens, every theme. */
+:root {
+  --motion-1: 160ms;
+  --motion-2: 320ms;
+  --motion-3: 620ms;
+  --motion-4: 750ms;
+  --motion-ease: cubic-bezier(.2, 0, 0, 1);
+}
+/* The switch off, or the system asking for reduced motion: every duration token is 0, the vendored bundle's --dur-*
+   included (html:root and html[…] outrank the bundle's later :root declaration of them). */
+html[data-motion="off"] {
+  --motion-1: 0ms; --motion-2: 0ms; --motion-3: 0ms; --motion-4: 0ms;
+  --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  html:root {
+    --motion-1: 0ms; --motion-2: 0ms; --motion-3: 0ms; --motion-4: 0ms;
+    --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms;
+  }
+}
