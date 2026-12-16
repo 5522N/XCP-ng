@@ -1763,7 +1763,20 @@ await ev(`document.querySelector("#reports tr.rep-row").focus(), true`); await k
 check("parity: Enter on a report row opens the report", (await ev(`!!document.querySelector("#report-view")`)) === true);
 await ev(`document.querySelector("#report-back")?.click(), true`); await wait(300);
 });
-// (Cmd-K / Ctrl-K: Task 6 adds its row.) The source check: every key shell.js's VIEWS and KEYMAP handle is in this test's literal.
+// ⌘K / Ctrl-K (Atlas Task 6): handled by shell.js before the modifier guard, so it opens the palette from anywhere, a field included.
+await t3section("parity: ⌘K / Ctrl-K", async () => {
+	await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 4500);
+	await blur(); await keyMod("k", 4); await wait(150);
+	const cmd = { shown: await ev(`!document.querySelector("#palette")?.hidden`), focus: await ev(`document.activeElement?.id ?? null`), view: await viewNow() };
+	await key("Escape"); await wait(150);
+	await ev(`(document.querySelector("#fleet-q").focus(), true)`); await keyMod("k", 2); await wait(150);
+	const ctrl = { shown: await ev(`!document.querySelector("#palette")?.hidden`), focus: await ev(`document.activeElement?.id ?? null`), q: await ev(`document.querySelector("#fleet-q").value`) };
+	await key("Escape"); await wait(150);
+	check("parity: ⌘K and Ctrl-K open the command palette (Ctrl-K from the fleet search too), nothing else moves; Esc closes it",
+		cmd.shown === true && cmd.focus === "palette-q" && cmd.view === "environment" && ctrl.shown === true && ctrl.focus === "palette-q" && ctrl.q === ""
+		&& (await ev(`document.querySelector("#palette").hidden`)) === true && (await ev(`document.activeElement?.id ?? null`)) === "fleet-q", JSON.stringify({ cmd, ctrl }));
+});
+// The source check: every key shell.js's VIEWS and KEYMAP handle is in this test's literal.
 await t3section("parity: source check", async () => {
 {
 	const src = existsSync(join(DEV, "../web/shell.js")) ? readFileSync(join(DEV, "../web/shell.js"), "utf8") : "";
@@ -1921,23 +1934,33 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 	})()`);
 	const ok = (x) => x.clipped.length === 0 && !x.overlap && x.headerFits && x.sw <= x.cw + 1
 		&& (x.off.length === 0 ? x.more === null : x.more === `+${x.off.length}` && x.listed.join("|") === x.off.join("|"));
-	const at = async (w) => {
+	// `zero` (Atlas Task 6): nothing pending, so #reviews-btn reads "reviews · 0" (it is always on show) beside the now-enabled ⌘K button.
+	const at = async (w, zero = false) => {
 		await send("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: false });
 		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+		if (zero) await ev(`(window.__mock.misc.approvals.pending = [], true)`);
 		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: ${JSON.stringify(LONG)} } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
 		const lockT = await ev(`document.querySelector("#chip-lock")?.title ?? ""`);
 		await ev(`document.querySelector("#runtime-btn").click(), true`); await wait(200);
 		const evLock = await ev(`document.querySelector('#evidence [data-ev="lock"]')?.textContent ?? null`);
 		await ev(`document.querySelector("#runtime-btn").click(), true`); await wait(100);
-		return { ...(await room(w)), evLock, lockTitle: lockT === `lock held by ${LONG}`, watch: await ev(`document.querySelector("#watch-tag")?.textContent ?? null`), mock: await ev(`!!document.querySelector("#mock-tag")`) };
+		return { ...(await room(w)), evLock, lockTitle: lockT === `lock held by ${LONG}`, watch: await ev(`document.querySelector("#watch-tag")?.textContent ?? null`), mock: await ev(`!!document.querySelector("#mock-tag")`),
+			reviews: await ev(`document.querySelector("#reviews-btn")?.textContent ?? null`),
+			// the ⌘K button (Task 6): on show, enabled, wholly inside the header
+			palette: await ev(`(() => { const b = document.querySelector("#palette-btn"), r = b?.getBoundingClientRect(), hb = document.querySelector("header.top").getBoundingClientRect(); return !!b && !b.disabled && b.getClientRects().length > 0 && r.left >= hb.left - 0.5 && r.right <= hb.right + 0.5; })()`) };
 	};
-	const wide = await at(2560), mid = await at(1440), narrow = await at(1180);
+	const wide = await at(2560), mid = await at(1440), zero = await at(1440, true), narrow = await at(1180); // (zero: Atlas Task 6)
 	check("chips: at 2560 px every chip fits (no +N), with the long lock holder, a Watch count and the mock-up tag", ok(wide) && wide.off.length === 0 && wide.more === null && wide.lockTitle && wide.watch === "watch · 1" && wide.mock, JSON.stringify(wide));
 	check("chips: at 1440 px the chips on show fit without overlap or clipping, and any that cannot are summarised by +N", ok(mid) && mid.lockTitle && mid.mock, JSON.stringify(mid));
 	// Ruling T4-a: at 1440 px in this setup at most 2 chips go under +N (the agent chip first, then the model), never approvals, the
 	// window or the lock; the lock shows a shortened holder and its whole text is in the +N list and the evidence panel.
 	check("chips: at 1440 px at most 2 chips are under +N (agent, then model), and approvals, window and lock stay on show (ruling T4-a)",
 		mid.off.length <= 2 && mid.safeHidden.length === 0 && (mid.off.length < 1 || mid.off[0].startsWith("agent ·")) && (mid.off.length < 2 || mid.off[1].startsWith("model ·")), JSON.stringify({ off: mid.off, safeHidden: mid.safeHidden }));
+	// Atlas Task 6 (the lead's ruling T4-a, carried): the enabled ⌘K button pushes no safety chip under +N, with 1 review pending and
+	// with 0 (#reviews-btn is always on show, reading "reviews · 0").
+	const t4a = (x) => ok(x) && x.off.length <= 2 && x.safeHidden.length === 0 && (x.off.length < 1 || x.off[0].startsWith("agent ·")) && (x.off.length < 2 || x.off[1].startsWith("model ·")) && x.palette === true;
+	check("chips: at 1440 px with the ⌘K button enabled, at most 2 chips are under +N and approvals, window and lock stay on show, with 1 review pending and with 0 (ruling T4-a)",
+		t4a(mid) && mid.reviews === "reviews · 1" && t4a(zero) && zero.reviews === "reviews · 0", JSON.stringify({ mid: { off: mid.off, safe: mid.safeHidden, reviews: mid.reviews, palette: mid.palette }, zero: { off: zero.off, safe: zero.safeHidden, reviews: zero.reviews, palette: zero.palette, fits: zero.headerFits } }));
 	check("chips: the shortened lock holder's whole text is in the +N list and the evidence panel (ruling T4-a)",
 		mid.detail === `lock held by ${LONG}` && mid.evLock?.includes(LONG) === true, JSON.stringify({ detail: mid.detail, evLock: mid.evLock }));
 	check("chips: at 1180 px the overflow is summarised (+N lists the chips that do not fit, the agent chip first; the stream chip stays)", ok(narrow) && narrow.off.length > 0 && narrow.more === `+${narrow.off.length}`
@@ -2166,6 +2189,151 @@ await t3section("reviews: a failed revoke or withdraw", async () => {
 		w1.enabled && /^Not done: /.test(w1.error) && w2, JSON.stringify({ w1, w2 }));
 });
 
+// ---- T6 BEGIN: Atlas phase 1 Task 6, the command palette (web/palette.js; spec §4.1, §9) --------------------------------------
+// ⌘K / Ctrl-K (or the header's ⌘K button) opens a modal dialog #palette: a combobox field #palette-q over a listbox #palette-list
+// whose options carry data-kind (view | action | guest | conversation) and the label as text (.pal-label). It lists views,
+// actions, guests and conversations, never reviews or approvals, and links nowhere. Esc closes it and the focus goes back.
+const T6_PAL = `document.querySelector("#palette")`;
+const t6state = () => ev(`(() => { const p = ${T6_PAL}, d = p?.querySelector('[role="dialog"]'), q = document.querySelector("#palette-q");
+	return { shown: !!p && !p.hidden && p.getClientRects().length > 0, modal: d?.getAttribute("aria-modal") ?? null, label: d?.getAttribute("aria-label") ?? null,
+		focus: document.activeElement?.id ?? null, combo: q?.getAttribute("role") ?? null, ctl: q?.getAttribute("aria-controls") ?? null,
+		listbox: document.querySelector("#palette-list")?.getAttribute("role") ?? null, active: q?.getAttribute("aria-activedescendant") ?? null }; })()`);
+const t6opts = () => ev(`[...document.querySelectorAll('#palette-list [role="option"]')].map((o) => ({ kind: o.dataset.kind ?? null, label: o.querySelector(".pal-label")?.textContent ?? null, id: o.id, sel: o.getAttribute("aria-selected") }))`);
+// Set the field's text as typing would (one input event); Input.insertText is used where the real typing path matters.
+const t6type = async (q) => { await ev(`(() => { const i = document.querySelector("#palette-q"); i.value = ${JSON.stringify(q)}; i.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`); await wait(120); };
+const t6openKey = async (mod = 4) => { await keyMod("k", mod); await wait(150); };
+await t3section("palette: open and close", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(300); // a selection Esc must not clear
+	await ev(`(document.querySelector("#focus-toggle").focus(), true)`);
+	await t6openKey(4);
+	const cmd = await t6state();
+	await key("Tab"); await wait(100);
+	const tabbed = await ev(`document.activeElement?.id ?? null`);
+	await t6openKey(4); // ⌘K again while open: still open, the focus target is not re-recorded
+	const again = await t6state();
+	await key("Escape"); await wait(150);
+	const shut = { ...(await t6state()), insp: await inspTitle() };
+	await ev(`(document.querySelector("#prompt").focus(), true)`);
+	const v0 = await ev(`document.querySelector("#prompt").value`);
+	await t6openKey(2);
+	const ctrl = await t6state();
+	await key("Escape"); await wait(150);
+	const shut2 = { ...(await t6state()), value: await ev(`document.querySelector("#prompt").value`) };
+	check("palette: Cmd-K and Ctrl-K open it with focus in the field; Esc closes and focus returns",
+		cmd.shown && cmd.modal === "true" && cmd.label === "Command palette" && cmd.focus === "palette-q" && cmd.combo === "combobox" && cmd.ctl === "palette-list" && cmd.listbox === "listbox"
+		&& tabbed === "palette-q" && again.shown && again.focus === "palette-q"
+		&& !shut.shown && shut.focus === "focus-toggle" && shut.insp === "db-01"
+		&& ctrl.shown && ctrl.focus === "palette-q" && !shut2.shown && shut2.focus === "prompt" && shut2.value === v0,
+		JSON.stringify({ cmd, tabbed, again, shut, ctrl, shut2 }));
+	// The header's ⌘K button opens it too (enabled, says what it opens).
+	const btn = await ev(`(() => { const b = document.querySelector("#palette-btn"); return { disabled: b.disabled, label: b.getAttribute("aria-label"), pop: b.getAttribute("aria-haspopup"), text: b.textContent }; })()`);
+	await ev(`(document.querySelector("#palette-btn").focus(), document.querySelector("#palette-btn").click(), true)`); await wait(150);
+	const byBtn = await t6state();
+	await key("Escape"); await wait(150);
+	check("palette: the header's ⌘K button opens it (enabled, aria-haspopup dialog) and Esc gives the focus back to it",
+		!btn.disabled && /command palette/i.test(btn.label ?? "") && btn.pop === "dialog" && btn.text === "⌘K" && byBtn.shown && byBtn.focus === "palette-q" && (await ev(`document.activeElement?.id ?? null`)) === "palette-btn",
+		JSON.stringify({ btn, byBtn }));
+});
+await t3section("palette: views", async () => {
+	await blur(); await t6openKey(4);
+	await send("Input.insertText", { text: "host" }); await wait(150);
+	const o = await t6opts(), st = await t6state();
+	await key("Enter"); await wait(400);
+	check("palette: 'host' lists the Host view; Enter opens it",
+		o[0]?.kind === "view" && o[0]?.label === "Host" && o[0]?.sel === "true" && st.active === o[0]?.id && (await viewNow()) === "host" && !(await t6state()).shown,
+		JSON.stringify({ first: o[0], active: st.active, view: await viewNow() }));
+});
+await t3section("palette: guests", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await blur(); await t6openKey(4); await t6type("db-02");
+	const o = await t6opts();
+	await key("Enter"); await wait(500);
+	const after = { sel: await ev(`window.__mock.selection()?.name ?? null`), mode: await dockMode(), title: await inspTitle(), shown: (await t6state()).shown };
+	// ↓ moves the active option (aria-activedescendant, aria-selected); Enter runs the one it points at.
+	await t6openKey(4); await t6type("web-0");
+	const o2 = await t6opts();
+	await key("ArrowDown"); await wait(100);
+	const st2 = await t6state(), o2b = await t6opts();
+	await key("Enter"); await wait(500);
+	check("palette: a guest name selects that VM and opens the Inspector",
+		o[0]?.kind === "guest" && o[0]?.label === "db-02" && after.sel === "db-02" && after.mode === "inspector" && after.title === "db-02" && !after.shown
+		&& o2.length >= 2 && st2.active === o2[1].id && o2b[1].sel === "true" && o2b[0].sel === "false" && (await ev(`window.__mock.selection()?.name ?? null`)) === o2[1].label,
+		JSON.stringify({ first: o[0], after, o2: o2.map((x) => x.label), active: st2.active, picked: await ev(`window.__mock.selection()?.name ?? null`) }));
+});
+await t3section("palette: conversations", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=inspector`, 4500);
+	await blur(); await t6openKey(4); await t6type("triage");
+	const o = await t6opts();
+	const before = await dockMode();
+	await key("Enter"); await wait(800);
+	check("palette: a conversation name opens it in the Agent dock",
+		before === "inspector" && o[0]?.kind === "conversation" && o[0]?.label === "triage" && (await dockMode()) === "agent" && (await ev(`document.querySelector("#conv-title")?.textContent ?? null`)) === "triage",
+		JSON.stringify({ first: o[0], before, mode: await dockMode(), title: await ev(`document.querySelector("#conv-title")?.textContent ?? null`) }));
+});
+await t3section("palette: actions", async () => {
+	// Each action: open, type a query, the first option is the action, Enter runs it.
+	const runAction = async (q) => { await blur(); await t6openKey(4); await t6type(q); const o = await t6opts(); await key("Enter"); await wait(300); return o[0] ?? null; };
+	const got = {};
+	got.insp = { o: await runAction("show the inspector"), mode: await dockMode() };
+	got.agent = { o: await runAction("show the agent"), mode: await dockMode() };
+	got.focusOn = { o: await runAction("focus mode"), hidden: await ev(`document.body.classList.contains("focus-workspace")`) };
+	got.focusOff = { o: await runAction("focus mode"), hidden: await ev(`document.body.classList.contains("focus-workspace")`) };
+	const th0 = await ev(`document.documentElement.dataset.theme`);
+	got.theme = { o: await runAction("theme"), from: th0, to: await ev(`document.documentElement.dataset.theme`) };
+	got.motionOff = { o: await runAction("motion"), m: await ev(`document.documentElement.dataset.motion`) };
+	got.motionOn = { o: await runAction("motion"), m: await ev(`document.documentElement.dataset.motion`) };
+	const kinds = Object.values(got).every((g) => g.o?.kind === "action");
+	check("palette: actions (dock agent, dock inspector, focus mode, theme, motion) run",
+		kinds && got.insp.mode === "inspector" && got.agent.mode === "agent" && got.focusOn.hidden === true && got.focusOff.hidden === false
+		&& got.theme.from === "atlas" && got.theme.to === "light" && got.motionOff.m === "off" && got.motionOn.m === "on",
+		JSON.stringify(got));
+	await ev(`(document.documentElement.dataset.theme = "atlas", localStorage.setItem("vmh-theme", "atlas"), true)`);
+});
+await t3section("palette: never reviews", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&vms=60`, 5000);
+	const planId = await ev(`window.__mock.misc.approvals.pending[0]?.id ?? null`);
+	await blur(); await t6openKey(4);
+	const res = {};
+	for (const q of ["p-", "approve", "approval", "review", "reviews", "deny", planId]) {
+		await t6type(q);
+		res[q] = await ev(`(() => { const p = ${T6_PAL}; const opts = [...p.querySelectorAll('[role="option"]')];
+			return { n: opts.length, kinds: [...new Set(opts.map((o) => o.dataset.kind))], planLike: opts.filter((o) => /^p-[a-z0-9]{10,40}$/.test(o.querySelector(".pal-label")?.textContent ?? "")).length,
+				links: p.querySelectorAll("a, [href]").length, broker: /8471|localhost/.test(p.innerHTML) }; })()`);
+	}
+	await key("Escape"); await wait(150);
+	const okKinds = (r) => r.kinds.every((k) => ["view", "action", "guest", "conversation"].includes(k));
+	check("palette: never lists reviews or approvals: 'p-', 'approve', 'review' and a pending plan's id give no review item and no link to the broker origin",
+		!!planId && Object.values(res).every((r) => okKinds(r) && r.planLike === 0 && r.links === 0 && !r.broker) && res[planId].n === 0
+		&& !res["approve"].kinds.includes("review") && res["p-"].kinds.every((k) => k === "guest" || k === "conversation" || k === "view" || k === "action"),
+		JSON.stringify({ planId, res }));
+});
+await t3section("palette: 60 guests", async () => {
+	// (Still on the #vms=60 page.) Every guest is reachable by typing its name: its option is listed (the cap is 50 options).
+	const names = await rowNames();
+	await blur(); await t6openKey(4);
+	const miss = await ev(`(() => { const names = ${JSON.stringify(names)}, i = document.querySelector("#palette-q"), miss = [];
+		for (const n of names) { i.value = n; i.dispatchEvent(new Event("input", { bubbles: true }));
+			const hit = [...document.querySelectorAll('#palette-list [role="option"][data-kind="guest"]')].some((o) => o.querySelector(".pal-label")?.textContent === n);
+			if (!hit) miss.push(n); }
+		i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true }));
+		return miss; })()`);
+	const capped = await ev(`document.querySelectorAll('#palette-list [role="option"]').length`);
+	await key("Escape"); await wait(150);
+	check("palette: with #vms=60 all 60 guests are reachable", names.length === 60 && miss.length === 0 && capped <= 50, `${names.length} names · missing: ${miss.join(",") || "none"} · empty query lists ${capped}`);
+});
+await t3section("palette: guests before the fleet was shown", async () => {
+	// Started on Host, the fleet model may not be loaded yet: the palette loads it and lists the guests.
+	await go(`file://${MOCK}#theme=atlas&tab=host&dock=agent`, 3500);
+	const vms0 = await ev(`window.__mock.apiCount("/api/view/vms")`); // 0 here: nothing on Host reads the VM list at start
+	await blur(); await t6openKey(4); await t6type("db-01"); await wait(1500); await t6type("db-01");
+	const o = await t6opts(), vms1 = await ev(`window.__mock.apiCount("/api/view/vms")`);
+	await key("Escape"); await wait(150);
+	check("palette: guests are listed even when the console started on another view (the palette reads the fleet model itself)",
+		vms0 === 0 && vms1 >= 1 && o.some((x) => x.kind === "guest" && x.label === "db-01"), JSON.stringify({ vms0, vms1, o: o.slice(0, 4) }));
+});
+// ---- T6 END -----------------------------------------------------------------------------------------------------------------
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================
@@ -2260,6 +2428,12 @@ for (const pg of ["login.html", "passkeys.html"]) {
 	check(`style: served: ${pg} passes the style audit and loads both fonts`, !bad.length && /Instrument Sans/.test(fl) && /JetBrains Mono/.test(fl), [...bad, `fonts: ${fl}`].join(" | "));
 }
 await go("http://127.0.0.1:8479/", 2500);
+// Atlas Task 6: the palette on the real modules under the CSP (palette.js served as a root module): ⌘K opens it, a view runs.
+await blur(); await keyMod("k", 4); await wait(200);
+await send("Input.insertText", { text: "watch" }); await wait(200);
+const t6served = { shown: await ev(`!document.querySelector("#palette").hidden`), first: await ev(`document.querySelector('#palette-list [role="option"] .pal-label')?.textContent ?? null`) };
+await key("Enter"); await wait(600);
+check("served: ⌘K opens the command palette under the CSP and Enter on 'watch' opens the Watch view", t6served.shown && t6served.first === "Watch" && (await viewNow()) === "watch" && (await ev(`document.querySelector("#palette").hidden`)) === true, JSON.stringify(t6served));
 check("served under the production CSP (3D tab included): no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
 // Sensitivity: a deliberate inline style attribute must be reported, or the check above proves nothing.
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);

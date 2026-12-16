@@ -25,9 +25,12 @@
 // Keys (KEYMAP; spec §9 parity, every old key keeps its meaning): F N E H B L W D A M S open the views · Z hides the dock ·
 // C / I show the Agent / Inspector in the dock · V collapses the scene band · . motion · / search the fleet · j k ↓ ↑ Home End
 // Enter x Space work the fleet table whenever it is on show (Fleet, or Environment unless the band is full) · [ ] 1-8 Esc act on
-// the selected guest (the inspector, first). Guards kept from app.js: no key with ⌘/Ctrl/Alt (⌘K / Ctrl-K is Task 6's), none
+// the selected guest (the inspector, first). Guards kept from app.js: no key with ⌘/Ctrl/Alt (except ⌘K / Ctrl-K, below), none
 // typed in a field, and a button keeps its own Enter and Space. X on Host is explain.js's own listener; the 3D stage, the dock's
 // handle, the composer, the Explain follow-up box and report rows handle their own keys on the element.
+// ⌘K / Ctrl-K (Atlas Task 6) opens the command palette (palette.js) from anywhere, a field included: onKey checks it BEFORE the
+// modifier guard. It is not a KEYMAP row (KEYMAP rows are plain keys, and "k" is already the fleet's cursor up); while the palette
+// is open, its own capture-phase handler takes every key first, so none reaches this handler.
 
 import { $, $$, hooks, loadPref, savePref, setMotion, motionOn } from "./core.js";
 import { setDockMode, toggleFocusMode } from "./dock.js";
@@ -39,6 +42,7 @@ import { renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { renderDigest, digestOpened } from "./digest.js";
 import { renderAudit } from "./audit.js";
 import { renderMemory } from "./memory.js";
+import { initPalette, openPalette, paletteKey } from "./palette.js";
 
 // Storage can throw (blocked site data, some private windows): reads and writes go through these, so the console still starts.
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -282,6 +286,8 @@ for (const r of KEYMAP) { if (!KEYS.has(r.key)) KEYS.set(r.key, []); KEYS.get(r.
 
 /** The document's one keydown handler. */
 function onKey(ev) {
+	// ⌘K / Ctrl-K first: it is the one key with a modifier the page acts on (the browser's own Ctrl-K is prevented).
+	if (paletteKey(ev)) { ev.preventDefault(); openPalette(); return; }
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 	const rows = KEYS.get(ev.key.length === 1 ? ev.key.toLowerCase() : ev.key);
 	if (!rows) return;
@@ -292,7 +298,8 @@ function onKey(ev) {
 }
 
 // ---- start --------------------------------------------------------------------------------------------------------------------
-/** Wire the header, the menus, theme, density, the band and the keys, and read the stored view (shown by app.js's showView). */
+/** Wire the header, the menus, theme, density, the band, the keys and the command palette, and read the stored view (shown by
+ *  app.js's showView). */
 export function initShell() {
 	// Theme first (before anything paints): the stored choice if it is one of THEMES, else atlas.
 	{ const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = THEMES.includes(t) ? t : "atlas"; }
@@ -325,7 +332,9 @@ export function initShell() {
 	applySections();
 	initBandHandle(); applyBandH();
 	document.addEventListener("keydown", onKey);
+	initPalette(); // the dialog and the header's ⌘K button (Atlas Task 6)
 	hooks.showTab = showView;
+	hooks.views = () => VIEWS; // the palette's views (palette.js comes before shell.js: no import back)
 	hooks.currentTab = currentView;
 	hooks.fleetOnShow = fleetOnShow;
 	hooks.setSceneBand = setSceneBand;

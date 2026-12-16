@@ -291,6 +291,8 @@ hooks.askAbout = askAbout;
 // the Agent (Atlas Task 2), or the link would seem to do nothing while the dock shows the Inspector.
 hooks.openConversation = (name) => { setDockMode("agent"); openConversation(name); };
 hooks.notify = notify;
+// Atlas Task 6: the command palette lists the conversations the switcher knows (palette.js comes before app.js in the bundle).
+hooks.conversations = () => conv.rows;
 /** An EXPLICIT open of a guest (Enter on a row, a double-click, the 3D card's button, a network chip, the mock-up's &vm=):
  *  select it AND switch the dock to the Inspector (leaving focus mode), then put the keyboard focus on its title. A plain
  *  selection (a row click, a 3D pick) is selection.set() and never switches the dock (spec §12, 001-03). */

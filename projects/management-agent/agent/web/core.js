@@ -232,6 +232,8 @@ export const selection = {
 //   openReport(id)         open an incident report's view in the Watch tab (panels.js sets it; the mock-up's &report=)
 //   openMemory(id)         open the Memory tab on one entry (memory.js sets it; an incident report's citation links)
 //   openConversation(name) show a conversation in the chat column (app.js sets it; an explanation's "explain-…" link)
+//   views()                the views in the header's order, [{ id, key, label, more }] (shell.js VIEWS; the palette, Atlas Task 6)
+//   conversations()        the conversation rows the switcher lists, [{ name, id, archived, … }] (app.js; the palette, Atlas Task 6)
 /** URLs of signed-in media the console shows as images (an <img> asks with the session cookie). The mock-up replaces these
  *  with data: URLs, since a file:// page has no agent to ask (mock-shim.js). */
 /** Roadmap 3.2: the broker's own approval page and passkey page (served by the broker on the Mac, never by the agent; every
@@ -242,4 +244,4 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
  *  the same pattern), safe to put in the broker page's URL path. Anything else gets no link. */
 export const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
-export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, openReview() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}) };
+export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, openReview() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}), views: () => [], conversations: () => [] };

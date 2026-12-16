@@ -20,7 +20,7 @@
 <body class="console">
 <!-- Atlas phase 1 Task 3 (shell.js): the header holds the views (Environment, Fleet, Signals, Host, Watch, and More for Network,
      Backups, Log, Digest, Audit, Memory: each still opens by its key), the notice line, the runtime pair and status chips (Task 4),
-     focus mode, the command palette's button (Task 6 wires it), the theme button and the account menu (Passkeys, density,
+     focus mode, the command palette's button (palette.js, Task 6), the theme button and the account menu (Passkeys, density,
      Sign out). The two menus are disclosure buttons: aria-expanded, Esc closes them and focus returns to the button. -->
 <header class="top">
   <span class="label wordmark">vmh000<span class="dot">.</span>agent</span>
@@ -75,7 +75,7 @@
     <div class="menu chip-overflow" id="chip-overflow" role="group" aria-label="More status" hidden></div>
   </div>
   <button type="button" class="nav-item focus-btn" id="focus-toggle" aria-pressed="false"><span class="kbd">[Z]</span><span class="focus-word"> focus</span></button>
-  <button type="button" class="btn ghost palette-btn" id="palette-btn" disabled title="Command palette (⌘K / Ctrl-K): arrives in a later task">⌘K</button>
+  <button type="button" class="btn ghost palette-btn" id="palette-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="palette" aria-label="Command palette (⌘K or Ctrl-K)" title="Command palette: views, actions, guests, conversations (⌘K / Ctrl-K)">⌘K</button>
   <button type="button" class="btn ghost icon" id="theme" aria-label="Theme: atlas, light or dark (cycles)" title="Theme: atlas → light → dark">◐</button>
   <div class="menu-wrap">
     <button type="button" class="btn ghost" id="account-btn" aria-expanded="false" aria-controls="account-menu">account<span class="menu-mark" aria-hidden="true"> ▾</span></button>
@@ -165,6 +165,19 @@
     </section>
   </div>
 </aside>
+
+<!-- Atlas Task 6 (palette.js): the command palette, a modal dialog over a dimmed page, opened by ⌘K / Ctrl-K or the header's ⌘K
+     button. The field is a combobox over the listbox of matches (views, actions, conversations, guests; never reviews or
+     approvals, and no links); palette.js fills the options, as text. Esc or a pointer down on the dimmed page closes it. -->
+<div class="palette-layer" id="palette" hidden>
+  <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="palette-head"><span class="label">| go to</span><span class="hint">views · actions · conversations · guests</span></div>
+    <input type="text" class="input palette-q" id="palette-q" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" aria-label="Find a view, action, conversation or guest" autocomplete="off" spellcheck="false" placeholder="type a view, action, conversation or guest">
+    <ul class="palette-list" id="palette-list" role="listbox" aria-label="Matches"></ul>
+    <div class="hint palette-empty" id="palette-empty" role="status" hidden></div>
+    <div class="hint palette-foot"><span class="kbd">[↑ ↓]</span> choose · <span class="kbd">[⏎]</span> run · <span class="kbd">[esc]</span> close</div>
+  </div>
+</div>
 
 </body>
 </html>

@@ -59,7 +59,6 @@ html[data-motion="off"] .env-handle::after { transition: none; }
 .top .focus-btn, .top .more-btn { border: 0; background: transparent; cursor: pointer; flex: none; }
 .more-btn.active { background: var(--ink); color: var(--on-ink); }
 .menu-mark { color: inherit; opacity: .7; }
-.palette-btn[disabled] { opacity: .45; cursor: default; }
 .top .palette-btn, .top #account-btn { padding-left: var(--sp-2); padding-right: var(--sp-2); }
 /* A menu: a small panel under its button (disclosure: shell.js keeps aria-expanded; Esc closes it). */
 .menu-wrap { position: relative; flex: none; }
@@ -293,3 +292,26 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .chartblock-caption { font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .chartblock[data-chart="unavailable"] .chartblock-status { color: var(--warning); }
 .chartblock-fallback .chartblock-why { margin: 8px 0 4px; }
+
+/* ---- the command palette (Atlas Task 6, palette.js) ------------------------------------------------------------------------------
+   A modal dialog over the whole page (position fixed: outside the body's grid), above the header's menus (50) and the reviews
+   tray (60). The page behind is dimmed with a mix of the canvas. The active option carries the selection mark (the accent, mint
+   in Atlas) as an inset rule, the text stays ink. No transition: nothing animates (the motion switch has nothing to stop). */
+.palette-layer { position: fixed; inset: 0; z-index: 80; display: grid; justify-items: center; align-items: start; padding-top: 12vh;
+  background: color-mix(in srgb, var(--canvas) 72%, transparent); }
+.palette-layer[hidden] { display: none; }
+.palette { width: min(640px, calc(100vw - 32px)); max-height: 70vh; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  gap: var(--sp-2); padding: var(--sp-3); background: var(--surface); border: var(--rule); border-radius: var(--r-md); min-height: 0; }
+.palette-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
+.palette-q { width: 100%; box-sizing: border-box; font-family: var(--font-mono); }
+.palette-q:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.palette-list { list-style: none; margin: 0; padding: 0; overflow: auto; min-height: 0; display: grid; align-content: start; gap: 1px; }
+.palette-list [role="option"] { display: grid; grid-template-columns: 13ch minmax(0, 1fr) auto; align-items: baseline; gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2); border-radius: var(--r-sm); cursor: pointer; color: var(--ink); }
+.palette-list [role="option"][aria-selected="true"] { background: var(--chip); box-shadow: inset 2px 0 0 var(--accent); }
+.palette-list .pal-kind, .palette-list .pal-hint { font-family: var(--font-mono); font-size: var(--label-size); color: var(--muted); }
+.palette-list .pal-kind { text-transform: uppercase; letter-spacing: .06em; }
+.palette-list .pal-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette-list .pal-hint { white-space: nowrap; }
+.palette-empty[hidden] { display: none; }
+.palette-foot { font-family: var(--font-mono); font-size: var(--label-size); }
