@@ -69,6 +69,12 @@ const inspTitle = () => ev(`document.querySelector("#insp-dock #inspector #insp-
 const dockMode = () => ev(`document.body.dataset.dockMode ?? null`);
 const dockShown = () => ev(`document.body.dataset.dock ?? null`);
 const paneShown = (id) => ev(`(() => { const e = document.querySelector("#${id}"); if (!e) return null; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`);
+// Atlas Task 11: the composer keeps a draft (text and context chips) per conversation in localStorage, across reloads. A check that
+// pre-fills it clears it completely afterwards (the chips' remove buttons, the field, the stored drafts), so a later send in
+// another section carries no "About:" line from this one.
+const clearComposer = () => ev(`(() => { for (const b of [...document.querySelectorAll("#composer-ctx .ctx-x")]) b.click(); const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); try { localStorage.removeItem("vmh-drafts"); } catch {} return true; })()`);
+/** The context chips on show, by name. */
+const ctxChips = () => ev(`[...document.querySelectorAll("#composer-ctx .ctx-chip .ctx-name")].map((n) => n.textContent)`);
 
 // ==== part 1: the mock-up ===========================================================================================
 await go(`file://${MOCK}#theme=dark&tab=fleet`);
@@ -135,10 +141,25 @@ check("collect again within 2 minutes shows the 429 text", /under 2 minutes/.tes
 
 // Ask the agent about the ticked rows.
 await ev(`document.querySelector('tr.vrow[data-vm="web-03"] input').click(), true`);
-await ev(`[...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent)).click(), true`);
-const prompt = await ev(`document.querySelector("#prompt").value`);
-check("ask the agent pre-fills the composer", /web-01, web-03/.test(prompt) && (await ev(`document.activeElement?.id`)) === "prompt" && (await dockMode()) === "agent" && (await dockShown()) === "agent", `${prompt} · dock ${await dockMode()}`);
-await ev(`(document.querySelector("#prompt").value = "", document.activeElement.blur(), true)`);
+// Atlas Task 11: "ask the agent" adds one removable context chip per VM (the field is left as it is), shows the Agent and focuses
+// the field; a removed chip goes, asking again adds it back after the others; the sent text starts with the chips' "About:" line.
+const askSel = `[...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent))`;
+await ev(`${askSel}.click(), true`); await wait(200);
+{
+	const chips1 = await ctxChips(), focused = await ev(`document.activeElement?.id`), field1 = await ev(`document.querySelector("#prompt").value`);
+	await ev(`[...document.querySelectorAll("#composer-ctx .ctx-chip")].find((c) => c.querySelector(".ctx-name")?.textContent === "web-03")?.querySelector(".ctx-x")?.click(), true`); await wait(100);
+	const chips2 = await ctxChips();
+	await ev(`${askSel}.click(), true`); await wait(200);
+	const chips3 = await ctxChips();
+	const n0 = await ev(`window.__mock.sendLog.length`);
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "why are these behind?"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(900);
+	const sent = await ev(`window.__mock.sendLog.at(-1)?.text ?? ""`);
+	check("composer: ask about two VMs adds two removable chips and the sent text starts 'About: web-01, web-03'",
+		chips1.join() === "web-01,web-03" && field1 === "" && focused === "prompt" && (await dockMode()) === "agent" && (await dockShown()) === "agent" && chips2.join() === "web-01" && chips3.join() === "web-01,web-03"
+		&& (await ev(`window.__mock.sendLog.length`)) === n0 + 1 && sent === "About: web-01, web-03\nwhy are these behind?" && (await ctxChips()).length === 0 && (await ev(`document.querySelector("#prompt").value`)) === "",
+		JSON.stringify({ chips1, field1, focused, chips2, chips3, sent, after: await ctxChips(), dock: await dockMode() }));
+}
+await clearComposer(); await ev(`(document.activeElement.blur(), true)`);
 
 await key("z"); check("Z turns focus mode on (the dock is hidden, body.focus-workspace)", (await ev(`document.body.classList.contains("focus-workspace")`)) === true && (await paneShown("dock")) === false);
 await key("z"); check("Z turns it off (the dock is shown again)", (await ev(`document.body.classList.contains("focus-workspace")`)) === false && (await paneShown("dock")) === true);
@@ -913,7 +934,7 @@ await ev(`document.querySelector("#report-propose").click(), true`); await wait(
 check("report view: 'propose' pre-fills the composer with the verb and the report id, and sends nothing",
 	/^Propose vm_clean_reboot/.test(await ev(`document.querySelector("#prompt").value`)) && (await ev(`document.querySelector("#prompt").value`)).includes(REP_A) && (await ev(`document.querySelectorAll("#transcript .msg").length`)) === sent0,
 	`${prompt0} -> ${await ev(`document.querySelector("#prompt").value`)}`);
-await ev(`(document.querySelector("#prompt").value = "", true)`);
+await clearComposer(); // (Atlas Task 11: the field, the chips and the stored drafts)
 await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="watch"]').click(), true`); await wait(900);
 check("report view: the open report survives a repaint of the Watch tab", (await ev(`document.querySelector("#report-view")?.dataset.id ?? null`)) === REP_A);
@@ -975,7 +996,7 @@ await ev(`document.querySelector("#ex-propose").click(), true`); await wait(300)
 check("explain: 'propose next step' pre-fills the composer (through hooks.askAbout) with the key and conversation only (never the model's words) and sends nothing",
 	/^Propose the next step that the explanation feed:[0-9a-f]{12} \(conversation explain-0a1b2c3d4e\) suggests\./.test(await ev(`document.querySelector("#prompt").value`)) && !(await ev(`document.querySelector("#prompt").value`)).includes("Release sbx-alpha-03") && (await ev(`document.querySelectorAll("#transcript .msg").length`)) === sentBefore,
 	await ev(`document.querySelector("#prompt").value`));
-await ev(`(document.querySelector("#prompt").value = "", true)`);
+await clearComposer(); // (Atlas Task 11: the field, the chips and the stored drafts)
 await ev(`(() => { const n = document.querySelector("#ex-panel .ex-note"); n.value = "it was a drill"; return true; })()`);
 await ev(`document.querySelector('#ex-panel .ex-rate button[data-rating="wrong"]').click(), true`); await wait(600);
 check("explain: rating 'wrong' with a note is sent (rate {rating, note}) and the button shows pressed",
@@ -998,10 +1019,10 @@ check("I4: an explain-… conversation opens with the composer disabled and the 
 	(await ev(`document.querySelector("#prompt").disabled && document.querySelector("#send").disabled`)) === true && /explain-\* conversations are read-only/.test(await ev(`document.querySelector("#prompt").placeholder`)));
 const hadPropose = await ev(`!!document.querySelector("#ex-propose")`);
 if (hadPropose) { await ev(`document.querySelector("#prompt").value = "", document.querySelector("#ex-propose").click(), true`); await wait(600); }
-check("I4: 'propose next step' while a read-only conversation is open moves to ops and pre-fills an enabled composer",
-	hadPropose === true && (await ev(`document.querySelector("#conv-title")?.textContent`)) === "ops" && (await ev(`document.querySelector("#prompt").disabled`)) === false && /^Propose the next step/.test(await ev(`document.querySelector("#prompt").value`)),
-	JSON.stringify({ hadPropose, title: await ev(`document.querySelector("#conv-title")?.textContent`), dis: await ev(`document.querySelector("#prompt").disabled`), val: await ev(`document.querySelector("#prompt").value`) }));
-await ev(`document.querySelector("#prompt").value = "", true`);
+check("I4: 'propose next step' while a read-only conversation is open moves to ops and pre-fills an enabled composer (its scope as one context chip, Atlas Task 11)",
+	hadPropose === true && (await ev(`document.querySelector("#conv-title")?.textContent`)) === "ops" && (await ev(`document.querySelector("#prompt").disabled`)) === false && /^Propose the next step/.test(await ev(`document.querySelector("#prompt").value`)) && (await ctxChips()).length === 1,
+	JSON.stringify({ hadPropose, title: await ev(`document.querySelector("#conv-title")?.textContent`), dis: await ev(`document.querySelector("#prompt").disabled`), val: await ev(`document.querySelector("#prompt").value`), chips: await ctxChips() }));
+await clearComposer(); // (Atlas Task 11: the field, the chips and the stored drafts)
 await ev(`document.querySelector('#conversations [data-conv="ops"], .conv[data-conv="ops"]')?.click(), true`); await wait(400);
 await ev(`document.querySelector("#ex-close").click(), true`); await wait(300);
 check("explain: close removes the panel", (await ev(`document.querySelectorAll("#ex-panel").length`)) === 0);
@@ -2734,6 +2755,149 @@ await t3section("activity: a saved partial does not come back (review F1)", asyn
 		JSON.stringify({ before, sameAfter, label, fresh, freshStrong }));
 });
 // ---- T10 END ----------------------------------------------------------------------------------------------------------------
+// ---- T11 BEGIN: drafts and sends (Atlas phase 2 Task 11) ---------------------------------------------------------------------
+// The composer (composer.js) keeps a draft per conversation (text and context chips) in localStorage ("vmh-drafts", drafts.js),
+// saved 300 ms after input and restored on a reload or a switch. A send keeps its text in the field, marked sending, until the
+// POST is accepted; a network failure leaves it "unknown" with Check (reads the entries after the send for the user entry) and
+// Retry (the SAME request id: the agent treats it as the same send). The state, Check and Retry belong to the conversation the
+// message was sent to (Review Focus 4); storage that throws only says "draft not saved" (Review Focus 3).
+const t11 = () => ev(`(() => { const q = (s) => document.querySelector(s), shown = (s) => { const e = q(s); return !!e && !e.hidden && e.getClientRects().length > 0; };
+	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, check: shown("#send-check"), retry: shown("#send-retry"),
+		draft: shown("#draft-line") ? q("#draft-line").textContent : null, conv: q("#conv-title").textContent, errors: document.querySelectorAll("#transcript .callout.error").length }; })()`);
+const t11type = async (text) => { await ev(`(document.querySelector("#prompt").focus(), true)`); await send("Input.insertText", { text }); };
+const t11submit = () => ev(`(document.querySelector("#composer").requestSubmit(), true)`);
+const t11users = (text) => ev(`[...document.querySelectorAll("#transcript .msg.user .body")].filter((b) => b.textContent === ${JSON.stringify(text)}).length`);
+const t11sends = (text) => ev(`window.__mock.sendLog.filter((x) => x.text === ${JSON.stringify(text)}).map((x) => ({ conv: x.conv, request_id: x.request_id, mode: x.mode }))`);
+const t11page = async () => { await ev(`(localStorage.removeItem("vmh-drafts"), true)`); await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops(); await clearComposer(); };
+
+await t3section("drafts: per conversation, across a reload", async () => {
+	await t11page();
+	await t11type("a draft to keep"); await wait(500);
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops();
+	const kept = await t11();
+	check("drafts: a typed draft survives a reload", kept.value === "a draft to keep", JSON.stringify(kept));
+	await t9open("triage");
+	const triage0 = (await t11()).value;
+	await t11type("the triage draft"); await wait(100); // switched away before the 300 ms save: the switch saves it
+	await t9open("ops"); const ops1 = (await t11()).value;
+	await t9open("triage"); const triage1 = (await t11()).value;
+	check("drafts: each conversation keeps its own draft", triage0 === "" && ops1 === "a draft to keep" && triage1 === "the triage draft", JSON.stringify({ triage0, ops1, triage1 }));
+	await clearComposer();
+});
+
+await t3section("drafts: storage failing (Review Focus 3)", async () => {
+	await t11page();
+	await ev(`window.__mock.storageFail(true)`);
+	try {
+		await t11type("words that cannot be stored"); await wait(500);
+		const s1 = await t11(), n0 = await ev(`window.__mock.sendLog.length`);
+		await t11submit(); await wait(900);
+		const s2 = await t11(), sent = await t11sends("words that cannot be stored");
+		check("drafts: storage failing shows 'draft not saved' and sending still works",
+			s1.draft === "draft not saved" && s1.value === "words that cannot be stored" && (await ev(`window.__mock.sendLog.length`)) === n0 + 1 && sent.length === 1 && s2.send === "accepted" && s2.value === "",
+			JSON.stringify({ s1, s2, sent }));
+	} finally { await ev(`window.__mock.storageFail(false)`); }
+	await clearComposer();
+});
+
+await t3section("send: sending, accepted, unknown, Check and Retry", async () => {
+	await t11page();
+	// sending → accepted: the text stays (marked) while the POST is out.
+	await ev(`window.__mock.sendMode("slow")`);
+	await t11type("a slow message"); await t11submit(); await wait(500);
+	const s1 = await t11(); await wait(3500); const s2 = await t11();
+	check("send: the text stays in the field (marked sending) until the POST succeeds, then clears",
+		s1.value === "a slow message" && s1.send === "sending" && /^sending/.test(s1.line ?? "") && !s1.check && !s1.retry && s2.value === "" && s2.send === "accepted",
+		JSON.stringify({ s1, s2 }));
+	// Edits typed while the send is out stay as the next draft (the sent text itself goes).
+	await t11type("first part"); await t11submit(); await wait(400);
+	await t11type("\nnext thoughts"); await wait(3600);
+	const e1 = await t11(), firstSent = await t11sends("first part");
+	await ev(`window.__mock.sendMode("ok")`);
+	check("send: edits typed during an outstanding send are kept as the next draft", e1.value === "next thoughts" && e1.send === "accepted" && firstSent.length === 1, JSON.stringify({ e1, firstSent }));
+	await clearComposer();
+	// A network failure: unknown, with Check and Retry; the text stays.
+	await ev(`window.__mock.sendMode("network")`);
+	await t11type("lost in the network"); await t11submit(); await wait(600);
+	const u1 = await t11();
+	check("send: a network failure shows 'unknown: not known whether it arrived' with Check and Retry",
+		u1.send === "unknown" && u1.line === "unknown: not known whether it arrived" && u1.check && u1.retry && u1.value === "lost in the network" && u1.errors === 0, JSON.stringify(u1));
+	// The same request then arrives (posted by the mock with the SAME id): the stream's user entry settles it by itself.
+	await ev(`window.__mock.sendMode("ok")`);
+	const rid = (await t11sends("lost in the network"))[0]?.request_id ?? "";
+	await ev(`window.__mock.post("ops", "lost in the network", ${JSON.stringify(rid)})`); await wait(900);
+	const u2 = await t11();
+	check("send: the stream delivering the user entry turns unknown into accepted by itself",
+		/^[0-9a-f-]{36}$/.test(rid) && u2.send === "accepted" && u2.value === "" && !u2.check && !u2.retry && (await t11users("lost in the network")) === 1, JSON.stringify({ rid, u2 }));
+	// A lost reply with the stream down: Check reads the entries after the send and finds the user entry.
+	await ev(`window.__mock.dropStream("ops", "transient", 6000)`); await wait(200);
+	await ev(`window.__mock.sendMode("lost-reply")`);
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	await t11type("check this one"); await t11submit(); await wait(700);
+	const c1 = await t11();
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
+	const c2 = await t11(), read = await ev(`window.__mock.calls.some((c) => /^\\/api\\/conversations\\/ops\\/entries\\?after=\\d+/.test(c.path))`);
+	check("send: Check finds the entry after a lost reply and marks it accepted", c1.send === "unknown" && c1.check && read && c2.send === "accepted" && c2.value === "" && !c2.check && !c2.retry, JSON.stringify({ c1, c2, read }));
+	await wait(5500); // the stream comes back (and replays)
+	// Retry: a lost reply again, then Retry with the SAME request id; the agent records one entry.
+	await ev(`window.__mock.dropStream("ops", "transient", 4000)`); await wait(200);
+	await ev(`window.__mock.sendMode("lost-reply")`);
+	await t11type("retry me"); await t11submit(); await wait(700);
+	const r1 = await t11();
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(900);
+	const r2 = await t11(); await wait(4500);
+	const sends = await t11sends("retry me"), users = await t11users("retry me");
+	check("send: Retry sends the SAME request_id (sendLog) and the conversation holds one user entry",
+		r1.send === "unknown" && r1.retry && r2.send === "accepted" && r2.value === "" && sends.length === 2 && sends[0].request_id && sends[0].request_id === sends[1].request_id && users === 1,
+		JSON.stringify({ r1, r2, sends, users }));
+});
+
+await t3section("send: switching conversation while unknown (Review Focus 4)", async () => {
+	await t11page();
+	await t9open("triage"); await t11type("triage words"); await t9open("ops");
+	// The failure arrives AFTER the switch to triage (the POST is held 1.2 s): it belongs to ops, never to the view on show.
+	await ev(`(window.__mock.postDelay(1200), window.__mock.sendMode("network"), true)`);
+	await t11type("sent from ops"); await t11submit(); await wait(200);
+	await t9open("triage", 300); await wait(1600);
+	const onTriage = await t11();
+	await ev(`(window.__mock.postDelay(0), window.__mock.sendMode("ok"), true)`);
+	await t9open("ops");
+	const onOps = await t11();
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(900);
+	const done = await t11(), sends = await t11sends("sent from ops");
+	check("send: switching conversation while unknown keeps Check and Retry with the conversation it was sent to",
+		onTriage.conv === "triage" && onTriage.send === "idle" && !onTriage.check && !onTriage.retry && onTriage.value === "triage words" && onTriage.errors === 0
+		&& onOps.send === "unknown" && onOps.check && onOps.retry && onOps.value === "sent from ops" && done.send === "accepted" && sends.length === 2 && sends.every((x) => x.conv === "ops" && x.request_id === sends[0].request_id),
+		JSON.stringify({ onTriage, onOps, done, sends }));
+	// Up in the empty field recalls the last message sent in this conversation.
+	await clearComposer();
+	await ev(`(document.querySelector("#prompt").focus(), true)`); await key("ArrowUp");
+	const up = await t11();
+	check("composer: Up recalls the last sent message in an empty field", up.value === "sent from ops" && up.conv === "ops", JSON.stringify(up));
+	await clearComposer();
+	// A read-only conversation: the field and the button are disabled, with its line; no send state of its own.
+	await t9open("incident-guard-web-01-1");
+	const ro = await t11();
+	check("composer: a read-only conversation disables the field with its line",
+		(await ev(`document.querySelector("#prompt").disabled && document.querySelector("#send").disabled`)) === true && /read-only/.test(await ev(`document.querySelector("#prompt").placeholder`)) && ro.send === "idle" && !ro.check && !ro.retry,
+		JSON.stringify(ro));
+	await t9open("ops");
+});
+
+await t3section("composer: auto-grow", async () => {
+	await t11page();
+	const fill = (n) => ev(`(() => { const p = document.querySelector("#prompt"); p.value = Array.from({ length: ${n} }, (_, i) => "line " + i).join("\\n"); p.dispatchEvent(new Event("input")); return Math.round(p.getBoundingClientRect().height); })()`);
+	await ev(`window.__mock.appendEntries("ops", 30)`); await wait(700);
+	const h0 = await fill(0), h6 = await fill(6), h12 = await fill(12), h30 = await fill(30); await wait(300);
+	const strip = await ev(`Math.round(document.querySelector("#activity").getBoundingClientRect().height)`), bottom = await t9atBottom();
+	const lh = await ev(`parseFloat(getComputedStyle(document.querySelector("#prompt")).lineHeight)`);
+	check("composer: the field grows from 3 to 12 lines and no further; the activity strip stays 96 px and a following transcript stays at the bottom",
+		h6 > h0 && h12 > h6 && h30 === h12 && Math.abs((h12 - h0) - 9 * lh) <= 4 && strip === 96 && bottom, JSON.stringify({ h0, h6, h12, h30, lh, strip, bottom }));
+	await fill(0); await clearComposer();
+});
+// ---- T11 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
@@ -2877,8 +3041,14 @@ check("chart (served): a paragraph claiming the console's provenance gets no cha
 // page: the click POSTs /api/ui/logout (seen by the network domain) and the page goes to /.
 await go("http://127.0.0.1:8479/", 2500);
 check("account menu: Passkeys links to /passkeys", (await ev(`document.querySelector("#account-menu a.acct-passkeys")?.getAttribute("href") ?? null`)) === "/passkeys", await ev(`document.querySelector("#account-menu a.acct-passkeys")?.getAttribute("href") ?? "no link"`));
+// Atlas Task 11: Sign out clears the drafts ("vmh-drafts") BEFORE it posts the logout (a wrapped fetch records the key at that moment).
+await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "a draft at sign-out"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(500);
+const t11hadDraft = await ev(`localStorage.getItem("vmh-drafts") !== null`);
+await ev(`(() => { sessionStorage.removeItem("t11-at-logout"); const f = window.fetch; window.fetch = (u, o) => { if (/logout/.test(String(u))) sessionStorage.setItem("t11-at-logout", String(localStorage.getItem("vmh-drafts"))); return f(u, o); }; return true; })()`);
 await send("Network.enable"); netLog.length = 0;
 await ev(`(history.replaceState(null, "", "/?t3=signed-in"), document.querySelector("#account-btn")?.click(), document.querySelector("#logout")?.click(), true)`); await wait(1500);
+{ const at = await ev(`sessionStorage.getItem("t11-at-logout")`), now = await ev(`localStorage.getItem("vmh-drafts")`);
+check("served: Sign out clears vmh-drafts before posting logout", t11hadDraft === true && at === "null" && now === null, JSON.stringify({ t11hadDraft, at, now })); }
 check("served: Sign out posts /api/ui/logout and returns to /", netLog.some((r) => r.method === "POST" && /\/api\/ui\/logout$/.test(r.url)) && (await ev(`location.pathname + location.search`)) === "/", `${JSON.stringify(netLog.filter((r) => /logout/.test(r.url)))} · ${await ev(`location.href`)}`);
 await send("Network.disable");
 server.kill(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });

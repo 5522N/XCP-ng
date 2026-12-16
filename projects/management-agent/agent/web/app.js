@@ -21,7 +21,9 @@
 //                  one document keydown handler (KEYMAP) (Atlas phase 1 Task 3)
 //   chat.js        the dock's Agent pane: the conversation switcher, the live stream and the transcript (Atlas Task 9;
 //                  its pure rules in chat-logic.js)
-//   app.js         (this file) the composer and askAbout (until Task 11), the explicit-open hook, the scheduler's job list
+//   composer.js    the composer: drafts per conversation (drafts.js), context chips and askAbout, sends with their state,
+//                  Check and Retry (Atlas Task 11)
+//   app.js         (this file) the explicit-open hook, the scheduler's job list, the start order
 //
 // Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
 //   /api/conversations                         names → ids (the rail)
@@ -44,23 +46,9 @@ import { initReviews, refreshReviews } from "./reviews.js";
 import { fleet, loadFleet } from "./model.js";
 import { every } from "./poll.js";
 import { initRuntime } from "./runtime.js";
-import { initChat, openConversation, currentConversation, readOnlyLine, sendMessage } from "./chat.js";
+import { initChat } from "./chat.js";
+import { initComposer } from "./composer.js";
 import { initShell, showView, currentView, refreshView } from "./shell.js";
-
-/** Pre-fill the composer with a question about these VMs (fleet selection bar, inspector) and put the caret at the
- *  end, so the owner only types the question. Shows the dock's Agent pane (leaving focus mode) so the composer can be
- *  seen. Never sends by itself. */
-function askAbout(names, text) {
-	if (!names.length) return;
-	setDockMode("agent");
-	// I4: a read-only conversation (incident-*, explain-*) has a disabled composer: the question goes to ops instead. Judged by
-	// the composer itself (what the owner sees) as well as by the open conversation's name.
-	if ($("#prompt").disabled || readOnlyLine(currentConversation())) openConversation("ops");
-	const p = $("#prompt");
-	const lead = text ?? `About ${names.length === 1 ? `the VM ${names[0]}` : `these VMs: ${names.join(", ")}`}: `;
-	p.value = p.value.trim() ? `${p.value.trim()}\n${lead}` : lead;
-	p.focus(); p.setSelectionRange(p.value.length, p.value.length);
-}
 
 // ---- the scheduler's jobs (Atlas Task 4; poll.js) ------------------------------------------------------------------------------
 // Budget (idle and visible on Environment, 29 guests; spec §12): the approvals list 10 s (6 a minute), the delegated windows 30 s
@@ -87,8 +75,8 @@ function startJobs() {
 	every("view", 60_000, () => refreshView(), { when: () => !["environment", "fleet", "network", "log", "signals"].includes(currentView()), defer: true });
 }
 
-// (hooks.renderApprovals and hooks.openReview: reviews.js initReviews sets them.)
-hooks.askAbout = askAbout;
+// (hooks.renderApprovals and hooks.openReview: reviews.js initReviews sets them; hooks.askAbout and hooks.setComposerFor: composer.js
+// initComposer, Atlas Task 11.)
 // (hooks.openConversation and hooks.conversations: chat.js initChat sets them, Atlas Task 9.)
 hooks.notify = notify;
 /** An EXPLICIT open of a guest (Enter on a row, a double-click, the 3D card's button, a network chip, the mock-up's &vm=):
@@ -109,15 +97,14 @@ hooks.openInspector = async (vm) => {
 };
 
 // ---- wiring ------------------------------------------------------------------------------------------------------
-$("#composer").addEventListener("submit", (ev) => { ev.preventDefault(); const t = $("#prompt").value.trim(); if (t) { $("#prompt").value = ""; sendMessage(t); } });
-$("#prompt").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("#composer").requestSubmit(); } });
-// (Views, theme, density, sign out and the keys: shell.js, Atlas phase 1 Task 3.)
+// (The composer: composer.js initComposer, Atlas Task 11. Views, theme, density, sign out and the keys: shell.js, Atlas phase 1 Task 3.)
 // Motion: the stored switch (core.js initMotion; vmh-3d-motion=false migrates to off).
 initShell();
 initMotion();
 initDock(); initInspector();
 initReviews(); // the reviews button, tray and strip (Atlas Task 5)
 initRuntime(); // the chips and their reads (status, lock, health, Watch count, host: at the scheduler's next tick)
+initComposer(); // the composer (drafts, chips, sends; Atlas Task 11): BEFORE initChat, whose first open points it at a conversation
 await initChat(); // the switcher, the transcript and the open conversation's stream (Atlas Task 9)
 showView(currentView());
 refreshReviews(); // the list and the windows, once at start; then the scheduler's jobs

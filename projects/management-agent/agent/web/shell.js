@@ -43,6 +43,8 @@ import { renderDigest, digestOpened } from "./digest.js";
 import { renderAudit } from "./audit.js";
 import { renderMemory } from "./memory.js";
 import { initPalette, openPalette, paletteKey } from "./palette.js";
+// (Sign out empties the drafts first: Atlas Task 11.)
+import { clearDrafts } from "./composer.js";
 
 // Storage can throw (blocked site data, some private windows): reads and writes go through these, so the console still starts.
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -311,6 +313,7 @@ export function initShell() {
 	{ const d = lsGet("vmh-density"); if (DENSITIES.includes(d)) setDensity(d); }
 	for (const o of $$("#account-menu .seg-opt[data-density]")) o.addEventListener("click", () => setDensity(o.dataset.density));
 	$("#logout")?.addEventListener("click", async () => {
+		clearDrafts(); // Atlas Task 11 (spec §12): the drafts go BEFORE the logout is posted, so none outlives the session
 		await fetch("/api/ui/logout", { method: "POST", headers: { "x-requested-with": "vmh000-ui" } }).catch(() => {});
 		location.href = "/";
 	});

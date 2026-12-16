@@ -219,7 +219,10 @@ export const selection = {
 //   openInspector(vm)      an EXPLICIT open (vm = a name or { uuid, name }; uuid first): select the VM and switch the dock to the Inspector (Atlas Task 2; Enter on a row,
 //                          the 3D card's "open in inspector", a network chip); a plain selection is selection.set()
 //   setDockMode(mode)      show the dock's "agent" or "inspector" (dock.js sets it; it also leaves focus mode)
-//   askAbout(names, text?) pre-fill the composer with a question about these VMs and focus it
+//   askAbout(names, text?) add these VMs as context chips of the composer's draft (text, if any, into the field), show the Agent and
+//                          focus the field; never sends (composer.js sets it, Atlas Task 11)
+//   setComposerFor(name)   point the composer at the conversation just opened (composer.js sets it; chat.js calls it, since
+//                          composer.js comes after chat.js in the bundle: Atlas Task 11)
 //   renderApprovals(opts?) re-read the approvals list and redraw the reviews tray (reviews.js refreshReviews since Atlas Task 5;
 //                          the name is kept: approvals.js's deny, withdraw and revoke and inspector.js's STOP call it)
 //   openReview(planId)     open the reviews tray on one plan (reviews.js; richtext's plan chips, later tasks)
@@ -244,4 +247,4 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
  *  the same pattern), safe to put in the broker page's URL path. Anything else gets no link. */
 export const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
-export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, openReview() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}), views: () => [], conversations: () => [] };
+export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, setComposerFor() {}, renderApprovals() {}, openReview() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}), views: () => [], conversations: () => [] };

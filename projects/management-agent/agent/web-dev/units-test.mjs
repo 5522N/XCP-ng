@@ -92,5 +92,91 @@ check("agentWord: no live summary is unknown; with the stream down it says so",
 	L.agentWord(null) === "unknown" && L.agentWord(null, "reconnecting") === "unknown (stream reconnecting)" && L.agentWord(null, "offline") === "unknown (stream offline)" && L.agentWord(null, "live") === "unknown");
 check("agentWord: control characters in a reason become spaces", L.agentWord({ busy: false, failure: "a\nb" }) === "stopped: a b");
 
+// ---- Task 11: drafts.js, the per-conversation drafts (storage injected, clock injected) and the send's pure rules -------------
+// A fake store (a Map behind getItem/setItem/removeItem) and a clock the checks move by hand.
+{
+	const D = await import("../web/drafts.js");
+	const DAY = 86_400_000;
+	const fakeStore = () => { const m = new Map(); return { m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(k, String(v)); }, removeItem: (k) => { m.delete(k); } }; };
+	check("drafts: the constants are vmh-drafts, 30 days and 50", D.DRAFT_KEY === "vmh-drafts" && D.DRAFT_DAYS === 30 && D.DRAFT_MAX === 50);
+	{
+		const s = fakeStore(); let t = 1_700_000_000_000;
+		const d = D.createDrafts(s, () => t);
+		const pending = { request_id: "r-1", text: "About: web-01\nwhy?", ctx: ["web-01"], state: "unknown", after: 41 };
+		const ok = d.put("ops", { text: "half a question", ctx: ["web-01", "web-03"], at: t, pending });
+		const got = d.get("ops");
+		check("drafts: put/get round trip (text, chips, time and the pending send with its request id)",
+			ok === true && got?.text === "half a question" && got.ctx.join() === "web-01,web-03" && got.at === t && got.pending?.request_id === "r-1" && got.pending.state === "unknown" && got.pending.after === 41 && got.pending.text === pending.text && d.get("lab") === null,
+			JSON.stringify(got));
+		got.ctx.push("mutated");
+		check("drafts: get returns a copy (changing it changes nothing stored)", d.get("ops").ctx.length === 2);
+		check("drafts: each conversation has its own draft", d.put("lab", { text: "other", ctx: [], at: t }) && d.get("lab").text === "other" && d.get("ops").text === "half a question");
+		d.clear("lab");
+		check("drafts: clear(conv) removes that conversation's draft only", d.get("lab") === null && d.get("ops") !== null);
+		d.put("ops", { text: "", ctx: [], at: t });
+		check("drafts: an empty draft with no pending send is not kept", d.get("ops") === null);
+	}
+	{
+		const s = fakeStore(); let t = 1_700_000_000_000;
+		const d = D.createDrafts(s, () => t);
+		d.put("old-one", { text: "from last month", ctx: [], at: t - 31 * DAY });
+		d.put("fresh", { text: "from yesterday", ctx: [], at: t - DAY });
+		check("drafts: a 31-day-old draft is pruned on read; a 1-day-old one stays", d.get("old-one") === null && d.get("fresh")?.text === "from yesterday");
+		t += 30 * DAY;
+		check("drafts: the same draft is pruned once the clock passes 30 days", d.get("fresh") === null);
+	}
+	{
+		const s = fakeStore(); const t = 1_700_000_000_000;
+		const d = D.createDrafts(s, () => t);
+		for (let i = 0; i < 51; i++) d.put(`c-${i}`, { text: `draft ${i}`, ctx: [], at: t - (51 - i) * 1000 }); // c-0 the oldest
+		const kept = Object.keys(JSON.parse(s.getItem(D.DRAFT_KEY)));
+		check("drafts: the 51st draft drops the oldest (50 newest by time kept)", kept.length === 50 && !kept.includes("c-0") && d.get("c-0") === null && d.get("c-1")?.text === "draft 1" && d.get("c-50")?.text === "draft 50", `${kept.length} kept`);
+	}
+	{
+		const s = fakeStore(); const t = 1_700_000_000_000;
+		s.setItem = () => { const e = new Error("full"); e.name = "QuotaExceededError"; throw e; };
+		const d = D.createDrafts(s, () => t);
+		check("drafts: a throwing setItem makes put return false (and nothing throws)", d.put("ops", { text: "x", ctx: [], at: t }) === false);
+		const blocked = D.createDrafts({ getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); }, removeItem() { throw new Error("blocked"); } }, () => t);
+		let threw = false;
+		try { blocked.get("ops"); blocked.put("ops", { text: "x", ctx: [], at: t }); blocked.clear("ops"); blocked.clearAll(); } catch { threw = true; }
+		check("drafts: storage that throws on every call reads as empty and never throws", !threw && blocked.get("ops") === null);
+	}
+	{
+		const t = 1_700_000_000_000;
+		const bad = ["{not json", "null", "[1,2]", '"text"', JSON.stringify({ ops: "a string" }), JSON.stringify({ ops: { text: 5, ctx: [], at: t } })];
+		const empty = bad.map((raw) => { const s = fakeStore(); s.setItem(D.DRAFT_KEY, raw); return D.createDrafts(s, () => t).get("ops") === null; });
+		check("drafts: corrupt JSON (or a wrong shape) reads as empty", empty.every(Boolean), JSON.stringify(empty));
+		const s = fakeStore(); s.setItem(D.DRAFT_KEY, JSON.stringify({ ops: { text: "kept", ctx: ["web-01", 7], at: t, pending: { request_id: 3, text: "x", ctx: [], state: "sending", after: 1 } } }));
+		const g = D.createDrafts(s, () => t).get("ops");
+		check("drafts: a malformed pending is dropped and non-string chips are skipped (the text is kept)", g?.text === "kept" && g.ctx.join() === "web-01" && g.pending === undefined, JSON.stringify(g));
+		const p = fakeStore(); p.setItem(D.DRAFT_KEY, JSON.stringify({ constructor: { text: "c", ctx: [], at: t } }));
+		check("drafts: an inherited name (constructor) is an ordinary key, never Object.prototype's", D.createDrafts(p, () => t).get("toString") === null && D.createDrafts(p, () => t).get("constructor")?.text === "c");
+	}
+	{
+		const s = fakeStore(); const t = 1_700_000_000_000;
+		const d = D.createDrafts(s, () => t);
+		d.put("ops", { text: "x", ctx: [], at: t });
+		d.clearAll();
+		check("drafts: clearAll removes the key", s.getItem(D.DRAFT_KEY) === null && !s.m.has(D.DRAFT_KEY));
+	}
+	// The ONE wire text (send, Retry, Check and the stream's match all use it): the chips as an "About:" line, then the question.
+	check("wireText: chips become the first line 'About: web-01, web-03'", D.wireText(["web-01", "web-03"], "why are they behind?") === "About: web-01, web-03\nwhy are they behind?");
+	check("wireText: no chips, the text alone", D.wireText([], "hello") === "hello");
+	// What stays in the field once a send is accepted: nothing if it was not edited; only the edits typed after the sent text.
+	check("nextDraftText: an unedited field clears", D.nextDraftText("hello", "hello") === "" && D.nextDraftText("  hello \n", "hello") === "");
+	check("nextDraftText: text typed after the sent text is kept as the next draft", D.nextDraftText("hello\nand another thing", "hello") === "and another thing");
+	check("nextDraftText: a rewritten field is kept whole", D.nextDraftText("something else", "hello") === "something else");
+	// The stream's (or Check's) proof that the send arrived: the user entry with the same wire text, newer than the send's `after`.
+	const pend = { request_id: "r", text: "About: web-01\nwhy?", ctx: ["web-01"], state: "unknown", after: 40 };
+	check("isOwnEntry: a user entry with the sent text after `after` is the send",
+		D.isOwnEntry({ id: 41, role: "user", text: "About: web-01\nwhy?" }, pend) === true
+		&& D.isOwnEntry({ id: 40, role: "user", text: "About: web-01\nwhy?" }, pend) === false
+		&& D.isOwnEntry({ id: 42, role: "assistant", text: "About: web-01\nwhy?" }, pend) === false
+		&& D.isOwnEntry({ id: 43, role: "user", kind: "pi.compaction", text: "About: web-01\nwhy?" }, pend) === false
+		&& D.isOwnEntry({ id: 44, role: "user", text: "why?" }, pend) === false
+		&& D.isOwnEntry({ id: 45, role: "user", text: "About: web-01\nwhy?" }, null) === false);
+}
+
 console.log(`${failures ? "FAIL" : "PASS"} units-test: ${failures} failure(s)`);
 process.exit(failures);

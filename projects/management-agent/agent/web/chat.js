@@ -28,9 +28,10 @@
 // kept in memory: plan decision "Unread in the switcher") and, for the OPEN conversation only, a running dot from its live state.
 // It is re-read every 30 s while the Agent pane is on show (poll job "conversations").
 //
-// Exports beyond the brief's initChat/openConversation/currentConversation (the composer and askAbout stay in app.js until Task 11):
-// sendMessage(text), readOnlyLine(name), onEntries/onLive (from chat-logic.js: Tasks 10 and 11 import them from there, since they
-// come before this module in the bundle), renderEntry(e).
+// Exports beyond the brief's initChat/openConversation/currentConversation: sendMessage(text, { conv, requestId }) (the POST only:
+// composer.js, Task 11, owns the send's state, Check and Retry), readOnlyLine(name), onEntries/onLive (from chat-logic.js: Tasks 10
+// and 11 import them from there), renderEntry(e). The composer (composer.js, after this module in the bundle) is told which
+// conversation is open through hooks.setComposerFor.
 //
 // Atlas Task 10: the run in progress is NOT drawn here. Each live summary goes to the subscribers (emitLive: activity.js paints the
 // activity strip and tells runtime.js the agent's state); a stream error tells activity.js the state is unknown
@@ -38,7 +39,7 @@
 // running dot from the live summary. Entries reach the transcript here only, once per id, and then the subscribers (activity.js's
 // "last saved" line).
 
-import { $, h, api, md, openStream, hooks, ago } from "./core.js";
+import { $, h, api, ApiError, md, openStream, hooks, ago } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { every } from "./poll.js";
 import { setStream, noteStreamEvent } from "./runtime.js";
@@ -320,7 +321,7 @@ function connect() {
 	};
 }
 
-// ---- read-only conversations and the composer's state -----------------------------------------------------------------------------
+// ---- read-only conversations --------------------------------------------------------------------------------------------------
 /** I3 (task 3b fix round 1): incident-* conversations belong to the automatic investigation and are read-only here; the agent
  *  refuses a message to them too (same line). The composer is disabled with that line as its placeholder. */
 const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
@@ -329,12 +330,7 @@ const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong 
 const EXPLAIN_READ_ONLY = "explain-* conversations are read-only: they belong to Explain this; ask a follow-up in the explanation's panel, or ask in another conversation (for example ops)";
 /** The read-only line for a conversation name, or null when the owner may write to it. */
 export const readOnlyLine = (name) => (name.startsWith("incident-") ? INCIDENT_READ_ONLY : name.startsWith("explain-") ? EXPLAIN_READ_ONLY : null);
-let PROMPT_PLACEHOLDER = "";
-function setComposerFor(name) {
-	const line = readOnlyLine(name);
-	$("#prompt").disabled = !!line; $("#send").disabled = !!line;
-	$("#prompt").placeholder = line ?? PROMPT_PLACEHOLDER;
-}
+// (The composer's field, draft, chips and send state for a conversation: composer.js setComposerFor, through hooks.setComposerFor.)
 
 // ---- opening a conversation ------------------------------------------------------------------------------------------------------
 /** The open conversation's name. */
@@ -348,7 +344,7 @@ export function openConversation(name) {
 	let v = views.get(name);
 	if (v?.placeholder) { views.delete(name); v = null; } // the "new conversation" hint: the real one starts fresh
 	if (!v) { v = newView(name); views.set(name, v); }
-	st.conv = name; lsSet("vmh-conv", name); setComposerFor(name);
+	st.conv = name; lsSet("vmh-conv", name); hooks.setComposerFor(name);
 	$("#conv-title").textContent = name;
 	attach(v); evict();
 	shownAt.set(name, Date.now());
@@ -367,7 +363,7 @@ function openNewConversation(name) {
 	if (cur) { detach(cur); shownAt.set(cur.name, Date.now()); }
 	views.delete(name);
 	const v = newView(name); v.placeholder = true; views.set(name, v);
-	st.conv = name; lsSet("vmh-conv", name); setComposerFor(name);
+	st.conv = name; lsSet("vmh-conv", name); hooks.setComposerFor(name);
 	attach(v); evict();
 	st.stream?.close();
 	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks st.stream, and must not open a
@@ -397,20 +393,21 @@ function waitForNewConversation(name) {
 	}, { when: () => st.newConv !== null, defer: true });
 }
 
-/** Send a message to the open conversation (the composer, app.js). A failure is shown in the transcript as an error line. */
-export async function sendMessage(text) {
-	if (readOnlyLine(st.conv)) return; // read-only (I3, I4); the composer is disabled anyway
-	const btn = $("#send"); btn.disabled = true;
-	try { await api(`/api/conversations/${encodeURIComponent(st.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
-	catch (e) {
-		T.append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` })));
-		if (cur?.follow) toBottom();
+/**
+ * POST a message to a conversation: `conv` (default the open one) and `requestId` (the composer's, kept until the send is accepted;
+ * a Retry passes the same one). Resolves with the agent's answer, rejects with its error (ApiError with the status, or the network
+ * failure): the composer (composer.js) owns the send's state and shows it in the conversation it was SENT to, never in the view on
+ * show (Atlas Task 11, deferred minor M4). Afterwards, either way: a conversation with no stream yet (a new name whose wait gave
+ * up) is waited for again if it is still open, and an archived one is reloaded into the main list (a message restores it).
+ */
+export async function sendMessage(text, { conv: name = st.conv, requestId = crypto.randomUUID() } = {}) {
+	const line = readOnlyLine(name);
+	if (line) throw new ApiError(line, 403); // read-only (I3, I4): the agent refuses it too; the composer is disabled anyway
+	try { return await api(`/api/conversations/${encodeURIComponent(name)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: requestId }) }); }
+	finally {
+		if (name === st.conv && !st.stream && !st.newConv) waitForNewConversation(name);
+		if (conv.rows.some((r) => r.name === name && r.archived)) loadConversations().catch(() => {});
 	}
-	finally { btn.disabled = false; setComposerFor(st.conv); } // N7: the view may have changed to an incident meanwhile
-	// A conversation with no stream yet (a new name whose wait gave up) is waited for again after a send.
-	if (!st.stream && !st.newConv && !readOnlyLine(st.conv)) waitForNewConversation(st.conv);
-	// A message restores an archived conversation (agent side): reload the list so it moves back to the main list.
-	if (conv.rows.some((r) => r.name === st.conv && r.archived)) loadConversations().catch(() => {});
 }
 
 // ---- the switcher's list -------------------------------------------------------------------------------------------------------
@@ -492,7 +489,6 @@ const agentShown = () => { const b = document.body; return (b.dataset.dock === "
  *  conversation; register the switcher's 30 s job. (app.js awaits it before showing the stored view.) */
 export async function initChat() {
 	T = $("#transcript"); EARLIER = $("#load-earlier");
-	PROMPT_PLACEHOLDER = $("#prompt").placeholder;
 	initActivity(); // (subscribes to this module's live summaries and entries before the first conversation opens)
 	// Following is a flag per conversation, set by scroll events (read once per frame at most); a hidden box (0 px) is no place.
 	let frame = 0;

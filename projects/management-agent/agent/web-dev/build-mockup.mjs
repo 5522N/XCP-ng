@@ -45,7 +45,10 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // stream, transcript; imports core, dock, poll, approvals, reviews, runtime and chat-logic) after scene3d, before palette and app.
 // Atlas Task 10: activity (the activity strip; imports core, chat-logic, approvals, reviews, runtime and richtext) after scene3d,
 // before chat (which imports it).
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["chat-logic", WEB], ["highlight", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
+// Atlas Task 11: drafts (the composer's drafts store and the send's pure rules; imports nothing) right after dock; composer (the
+// composer, drafts and sends; imports core, dock, chat-logic, chat and drafts) after chat (ruling T9-c), before palette, shell (which
+// imports its clearDrafts for Sign out) and app.
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops

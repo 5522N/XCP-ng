@@ -368,3 +368,27 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .palette-list .pal-hint { white-space: nowrap; }
 .palette-empty[hidden] { display: none; }
 .palette-foot { font-family: var(--font-mono); font-size: var(--label-size); }
+
+/* ---- the composer's drafts and sends (Atlas Task 11, composer.js) -------------------------------------------------------------- */
+/* The context chips ("about" then one chip per VM, each with its remove button) sit above the field, only while there are some (an
+   explicit action adds or removes them, so the transcript's row may change then: chat.js keeps the reader's place). */
+.composer-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); min-width: 0; font-family: var(--font-mono); font-size: var(--label-size); }
+.composer-ctx[hidden] { display: none; }
+.ctx-label { color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-right: var(--sp-1); }
+.ctx-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0 0 0 var(--sp-2); border: var(--rule); border-radius: var(--r-sm); background: var(--chip); color: var(--ink); }
+.ctx-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-x { padding: 0 var(--sp-2); border: 0; background: transparent; color: var(--muted); font: inherit; line-height: 1.6; cursor: pointer; border-radius: var(--r-sm); }
+.ctx-x:hover { color: var(--ink); }
+.ctx-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* (The field grows with its text through its rows attribute, 3 to 12 lines, composer.js; app.css turns manual resizing off.) Its
+   measuring copy is out of the flow and unseen: one line high, so its scrollHeight is the text's own height at the field's width. */
+.composer-measure { position: absolute; left: -10000px; top: 0; visibility: hidden; pointer-events: none; height: auto; overflow: hidden; }
+/* A send that is out keeps its text in the field, marked: a dashed rule and muted ink until the agent has it. */
+.composer[data-send="sending"] textarea { border-style: dashed; color: var(--ink-2); }
+/* The bar's one line: the hint, or the send's state with Check and Retry, or "draft not saved". It never wraps, so the composer's
+   height never changes with the state; a long reason is cut with an ellipsis (its full text is the line's textContent). */
+.send-line, .draft-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--label-size); color: var(--ink-2); }
+.send-line.bad { color: var(--warning-text); }
+.draft-line { color: var(--warning-text); flex: none; }
+.send-line[hidden], .draft-line[hidden], .send-act[hidden] { display: none; }
+.send-act { flex: none; }

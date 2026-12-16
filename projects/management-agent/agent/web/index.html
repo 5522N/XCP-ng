@@ -178,10 +178,15 @@
         </div>
         <div class="act-saved" id="act-saved">nothing saved yet in this view</div>
       </section>
-      <form class="composer" id="composer">
+      <!-- Atlas Task 11 (composer.js): a draft per conversation (drafts.js), its context chips ("about", each removable; sent as the
+           message's first line "About: a, b"), and the send's state in the bar: sending / accepted / unknown, with Check and Retry
+           (the same request id) for an unknown send, and "draft not saved" when storage refuses the draft. The state, Check and
+           Retry live in the bar's one line (replacing the hint), so they never change the composer's height. -->
+      <form class="composer" id="composer" data-send="idle">
+        <div class="composer-ctx" id="composer-ctx" aria-label="Context of the next message" hidden></div>
         <label class="sr-only" for="prompt">Message to the agent</label>
         <textarea class="input" id="prompt" rows="3" placeholder="Ask about vmh000: VMs, health, storage, backups, patching…"></textarea>
-        <div class="row composer-bar"><span class="hint">enter sends · shift+enter new line · changes wait for your touch id approval</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
+        <div class="row composer-bar"><span class="hint" id="composer-hint">enter sends · shift+enter new line · changes wait for your touch id approval</span><span class="send-line" id="send-line" role="status" hidden></span><button type="button" class="btn ghost send-act" id="send-check" title="Read the conversation for this message" hidden>check</button><button type="button" class="btn ghost send-act" id="send-retry" title="Send it again with the same request id (the agent records it once)" hidden>retry</button><span class="draft-line" id="draft-line" role="status" hidden>draft not saved</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
       </form>
     </section>
   </div>
