@@ -50,8 +50,10 @@ const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
 // conv: the open conversation; live: its newest live summary (null = unknown); rows: the tool rows of the current run; watching:
 // a live event has arrived on this stream (entries after it are new, before it the opening backlog); down: the stream errored and
 // has not sent a live event since; partialGone: a durable assistant entry landed after the shown partial (it is saved now, and the
-// next live event carries the next partial); sleeping: a parked tool was in the last live event; lastPaint/timer: the throttle.
-const A = { conv: null, live: null, rows: new Map(), watching: false, down: false, partialGone: false, sleeping: false, lastPaint: -Infinity, timer: 0 };
+// partial stays hidden while live events keep sending the SAME text: gonePartial, the partial received when the entry landed, or
+// goneText, the entry's own text; review F1: ui.ts sends generation.message as it stands, and if pi-durable keeps the committed
+// message there, the saved answer must not come back under "not saved yet"); // next live event carries the next partial); sleeping: a parked tool was in the last live event; lastPaint/timer: the throttle.
+const A = { conv: null, live: null, rows: new Map(), watching: false, down: false, partialGone: false, gonePartial: null, goneText: null, sleeping: false, lastPaint: -Infinity, timer: 0 };
 /** conv -> { id, role, kind, at, backlog }: the newest durable entry this console has seen in that conversation. */
 const saved = new Map();
 /** The strip's paint counter for the tests (window.__mock.activityStats): paints, and the newest paint times (performance.now()). */
@@ -75,7 +77,10 @@ export function renderActivity(conv, live) {
 	const now = Date.now();
 	if (live.busy && !A.live?.busy) A.rows = new Map(); // a new run starts with no rows
 	A.rows = trim(toolRows(A.rows, live, now));
-	A.live = live; A.down = false; A.watching = true; A.partialGone = false;
+	// The saved answer stays hidden until a partial that differs from it arrives (the next model message), or the run ends.
+	const p = typeof live.partial === "string" ? live.partial : "";
+	if (A.partialGone && (!live.busy || (p !== "" && p !== A.gonePartial && p !== A.goneText))) Object.assign(A, { partialGone: false, gonePartial: null, goneText: null });
+	A.live = live; A.down = false; A.watching = true;
 	setAgent(live);
 	// A parked change tool: re-read the plans and, on the change INTO sleeping only, pulse the reviews count once.
 	const sleeping = !!live.busy && (Array.isArray(live.tools) ? live.tools : []).some((t) => t?.status === "sleeping");
@@ -97,14 +102,17 @@ function trim(rows) {
  * becomes the strip's "last saved" line. An assistant entry is the partial now saved: the shown partial goes at once (not at the
  * next throttled paint), so nothing under "not saved yet" is in fact saved. Entries without a role (bookkeeping) are skipped.
  */
-export function noteDurable(conv, entry) {
+export function noteDurable(conv, entry) { // entry: { id, role, kind?, text? } (text: to recognise the saved answer if it is re-sent)
 	if (conv !== A.conv || !Number.isSafeInteger(entry?.id) || !entry.role) return;
 	const prev = saved.get(conv);
 	if (prev && prev.id >= entry.id) return;
 	saved.delete(conv); // (re-inserted: the Map's order is the least recently used first)
 	saved.set(conv, { id: entry.id, role: entry.role, kind: entry.kind, at: Date.now(), backlog: !A.watching });
 	while (saved.size > MAX_SAVED) saved.delete(saved.keys().next().value);
-	if (entry.role === "assistant" && A.live?.busy) { A.partialGone = true; $("#act-partial")?.replaceChildren(); }
+	if (entry.role === "assistant" && A.live?.busy) {
+		Object.assign(A, { partialGone: true, gonePartial: typeof A.live.partial === "string" ? A.live.partial : null, goneText: typeof entry.text === "string" ? entry.text : null });
+		const el = $("#act-partial"); if (el) { el.replaceChildren(); el.hidden = true; }
+	}
 	paintSaved();
 }
 
@@ -112,7 +120,7 @@ export function noteDurable(conv, entry) {
  *  last saved line is kept (durable); tool rows, partial and the throttle start again. */
 export function resetActivity(conv) {
 	clearTimeout(A.timer);
-	Object.assign(A, { conv, live: null, rows: new Map(), watching: false, down: false, partialGone: false, sleeping: false, timer: 0 });
+	Object.assign(A, { conv, live: null, rows: new Map(), watching: false, down: false, partialGone: false, gonePartial: null, goneText: null, sleeping: false, timer: 0 });
 	setAgent(null); paint();
 }
 

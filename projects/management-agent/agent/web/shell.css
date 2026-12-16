@@ -182,10 +182,10 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 
 /* ---- the activity strip (Atlas Task 10, activity.js) ---------------------------------------------------------------------------- */
 /* The chat grid's fourth row (the old live box's): ALWAYS present at a fixed height, so the transcript's row never changes size
-   when a run starts or ends (chat.js's ResizeObserver sees nothing). 120 px holds the head line, about three lines of tools or
-   partial, and the last saved line; longer content scrolls inside .act-body (activity.js keeps it at its newest line). */
+   when a run starts or ends (chat.js's ResizeObserver sees nothing). 96 px (lead's ruling T10-b) holds the head line, about two
+   lines of tools or partial, and the last saved line; longer content scrolls inside .act-body (activity.js keeps it at its newest line). */
 .chat > .activity { grid-row: 4; }
-.activity { height: 120px; box-sizing: border-box; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 2px; min-width: 0; padding: var(--sp-2) var(--sp-5);
+.activity { height: 96px; box-sizing: border-box; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 2px; min-width: 0; padding: var(--sp-2) var(--sp-5);
   border-top: var(--rule); overflow: hidden; }
 .act-head { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; font-family: var(--font-mono); font-size: var(--label-size); white-space: nowrap; overflow: hidden; }
 .act-head:not(:has(> :not([hidden]))) { display: none; }

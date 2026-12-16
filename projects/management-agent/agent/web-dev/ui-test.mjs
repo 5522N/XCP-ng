@@ -2712,6 +2712,27 @@ await t3section("activity: header room with the long agent words (ruling T4-a)",
 			&& down.agent === "agent · unknown (stream reconnecting)" && down.run === "unknown (stream reconnecting)", JSON.stringify({ stopped, down }));
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
 });
+await t3section("activity: a saved partial does not come back (review F1)", async () => {
+	// pi-durable may keep the committed message in the live summary after the durable entry lands: the SAME text then keeps arriving
+	// and must stay hidden (it is saved, not "not saved yet"); a NEW partial (the next model message) shows.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	const same = "The **first** answer, complete.";
+	const steps = [{ at: 0, busy: true, partial: same }, { at: 300, entries: [{ role: "assistant", text: same }] }];
+	for (const at of [400, 600, 800, 1000, 1200]) steps.push({ at, busy: true, partial: same, tools: [] });
+	steps.push({ at: 1900, busy: true, partial: "A **second** message starts" });
+	steps.push({ at: 2900, busy: false });
+	await ev(`window.__mock.streamRun("ops", ${JSON.stringify(steps)})`); await wait(200);
+	const before = await t10text("#act-partial");
+	await wait(1500); // 1700 ms: the same partial was re-sent five times after the entry
+	const sameAfter = await t10text("#act-partial"), label = await t10text("#act-label");
+	await wait(600); // 2300 ms: a new partial
+	const fresh = await t10text("#act-partial"), freshStrong = await ev(`document.querySelector("#act-partial strong")?.textContent ?? null`);
+	await wait(1000);
+	check("activity: the SAME partial re-sent after its durable entry stays hidden; a NEW partial shows",
+		/first answer/.test(before ?? "") && !sameAfter && label === "agent working · not saved yet" && /second message starts/.test(fresh ?? "") && freshStrong === "second",
+		JSON.stringify({ before, sameAfter, label, fresh, freshStrong }));
+});
 // ---- T10 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
