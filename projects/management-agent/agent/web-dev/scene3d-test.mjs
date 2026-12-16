@@ -213,7 +213,11 @@ check("a new sandbox appears in the scene", (await ev(`!![...document.querySelec
 check("a VM's state change reaches the scene", /ci-runner-03/.test(await ev(`document.querySelector("#s3-changes").textContent`)), await ev(`document.querySelector("#s3-changes").textContent`));
 check("updates keep the camera where it was", (await ev(`document.querySelector('.s3-lbl[data-key="c:host"]').style.transform`)) === t0);
 st = await stats();
-check("activity flows run (lock held, backup)", st && st.flows > 29, JSON.stringify(st));
+// (Atlas Task 4: the scene reads one guest's vm-stats per 10 s tick, not three, so fewer measured-traffic flows exist after 43 s;
+// the check names the activity itself, from the scene's text summary: at 43 s the simulated backup run is going, the lock window
+// 10-40 s has just closed.)
+const active = await ev(`document.querySelector("#s3-summary")?.textContent.match(/Active now: [^.]*/)?.[0] ?? ""`);
+check("activity flows run (lock held, backup)", st && st.flows > 20 && /backup run/.test(active), `${active} · ${JSON.stringify(st)}`);
 await shot("after-change");
 await wait(60_000);
 // The simulation pauses off the 3D tab: on the fleet tab the row count stays put for 25 s.

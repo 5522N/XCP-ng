@@ -247,7 +247,7 @@ const fleetWanted = () => ["environment", "fleet", "network"].includes(currentVi
  *  scene hears "vmh:shared" and redraws from the new model without asking again. */
 async function refreshFleet() {
 	const v = currentView();
-	if (v === "environment" || v === "fleet" || v === "network") await refreshView({ scene: false });
+	if (v === "environment" || v === "fleet" || v === "network") await refreshView({ scene: false, poll: true }); // (poll: availability is its own 5-minute job)
 	else await loadFleet().catch(() => {});
 	if (inspectorOpen()) refreshInspector();
 	document.dispatchEvent(new Event("vmh:shared"));

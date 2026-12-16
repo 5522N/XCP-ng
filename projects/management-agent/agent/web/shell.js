@@ -79,7 +79,7 @@ const RENDER = {
 	// band). renderScene3d never throws; a fleet failure reaches refreshView's error note.
 	// (opts.scene false: the scheduler's fleet job, app.js, repaints the table only; the scene has its own job and redraws from
 	// the shared model on "vmh:shared", Atlas Task 4.)
-	environment: (opts = {}) => Promise.all([renderFleet(), band === "collapsed" || opts.scene === false ? null : renderScene3d()]),
+	environment: (opts = {}) => Promise.all([renderFleet(opts), band === "collapsed" || opts.scene === false ? null : renderScene3d()]),
 	fleet: renderFleet, signals: renderSignals, host: renderHost, watch: renderWatch,
 	network: renderNetwork, backups: renderBackups, log: renderLog, digest: renderDigest, audit: renderAudit, memory: renderMemory,
 };
@@ -168,7 +168,8 @@ export function showView(id) {
 	refreshView();
 }
 
-/** Draw the view on show (also the scheduler's 60 s jobs, app.js). A failure shows in the view, never throws. `opts.scene` false
+/** Draw the view on show (also the scheduler's 60 s jobs, app.js). A failure shows in the view, never throws. `opts.poll` (the
+ *  scheduler's fleet job) leaves availability to its own job; `opts.scene` false
  *  leaves Environment's scene to its own job. */
 export async function refreshView(opts = {}) {
 	const id = view, main = $(id === "environment" ? "#tab-fleet" : `#tab-${id}`);

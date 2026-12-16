@@ -434,13 +434,14 @@ export async function refreshAvailability() {
 	await loadAvailability();
 	if (ui.built && fleet.loadedAt) paint();
 }
-export async function renderFleet() {
+export async function renderFleet(opts = {}) {
 	const body = $("#tab-fleet");
 	if (!ui.built) buildSkeleton(body);
 	const sc = $("#fleet-scroll"), top = sc.scrollTop;
-	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—"). Read here
-	// only the first time (Atlas Task 4: then every 5 min, refreshAvailability).
-	await Promise.all([loadFleet(), availAt ? null : loadAvailability()]);
+	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—"). Atlas Task 4:
+	// read with every explicit paint (the view shown), but not by the scheduler's 60 s fleet job (opts.poll), which leaves them to
+	// the 5-minute availability job (refreshAvailability).
+	await Promise.all([loadFleet(), opts.poll && availAt ? null : loadAvailability()]);
 	// Forget ticks for VMs that no longer exist.
 	for (const n of [...ui.selected]) if (!fleet.byName.has(n)) ui.selected.delete(n);
 	paint();

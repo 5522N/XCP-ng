@@ -1929,6 +1929,8 @@ await t3section("evidence", async () => {
 	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t4justdone01", verb: "vm_clean_reboot", status: "done", summary: "T4 reboot web-03", created: ${JSON.stringify(nowIso)}, decision: { at: ${JSON.stringify(nowIso)} }, final_at: ${JSON.stringify(nowIso)} },
 		{ id: "p-t4notime0001", verb: "snapshot_create", status: "done", summary: "T4 snapshot with no time", created: null }), document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2000);
 	await ev(`document.querySelector("#runtime-btn")?.click(), true`); await wait(300);
+	// (the approvals job may have been mid-read when the event came: wait for its next read, at most 12 s)
+	for (let t0 = Date.now(); Date.now() - t0 < 12_000 && !(await ev(`/T4 snapshot with no time/.test(document.querySelector("#evidence")?.textContent ?? "")`)); ) await wait(500);
 	const ev1 = await ev(`(() => { const e = document.querySelector("#evidence"); if (!e || e.hidden) return null; const row = (k) => e.querySelector('[data-ev="' + k + '"]')?.textContent ?? null;
 		const plan = (s) => [...e.querySelectorAll(".ev-plan")].find((p) => p.textContent.includes(s))?.textContent ?? null;
 		return { exp: document.querySelector("#runtime-btn").getAttribute("aria-expanded"), stream: row("stream"), agent: row("agent"), busy: row("busy"), model: row("model"), just: plan("T4 reboot web-03"), notime: plan("T4 snapshot with no time"), old: plan("Patch web-02") }; })()`);
