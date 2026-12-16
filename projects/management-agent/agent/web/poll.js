@@ -1,0 +1,75 @@
+// poll.js: the console's ONE poll scheduler (Atlas phase 1 Task 4; spec §12, review 001-07: the measured request budget).
+//
+// Every periodic read of the console is a named job here: every(name, ms, fn, { when }). A single one-second clock (no request
+// of its own) runs each job whose period has passed, whose `when` holds (a job that only matters while something is on show)
+// and whose previous run has finished (a slow route never stacks reads). Nothing runs while the page is hidden: 0 requests in a
+// background tab; the conversation stream is an EventSource, not a job, and stays open.
+//
+// Becoming visible (a visibilitychange with the page visible) runs every job whose `when` holds ONCE, at once, and restarts its
+// period from then, so each source is re-read exactly once and the jobs keep their spacing afterwards. A bare visibilitychange
+// event while the page is already visible does the same: the mock-up's tests and simulation use it as "refresh everything now".
+// Such a run passes { wake: true } to the job, so a job that otherwise reads only what is due (the scene) can read all of its own.
+//
+// Budget (idle and visible on Environment, 29 guests; spec §12): see app.js's job list and scene3d.js's; the sum is about 26
+// requests a minute, at most 30. Registering a job again under the same name replaces it (its period and run count are kept).
+// Plain timers that never ask the server stay plain timers (the approvals' 1 s countdowns, the scene's 1 s clock).
+//
+// Limits: the clock's resolution is one second, so a job's period is its `ms` rounded up to the next second; a job that throws or
+// rejects is counted as run and tried again after its period. `opts.defer` (true) starts the period at registration (also when
+// the name is registered again) instead of running the job at the next tick: a source the page has just read on its own.
+
+import { hooks } from "./core.js";
+
+/** name → { name, ms, fn, when, last (ms), busy (a run in flight) } */
+const jobs = new Map();
+const runs = {};
+let clock = 0;
+// The scheduler's own clock is the monotonic performance.now(): a wall-clock change (or the mock-up's shiftClock) never makes
+// every job due at once.
+const mono = () => performance.now();
+
+/** Is the page hidden (a background tab, a minimised window)? Read fresh: the mock-up's setHidden overrides document.hidden. */
+export const pageHidden = () => typeof document !== "undefined" && document.hidden === true;
+
+/** How many times each job has run since the page loaded: { name: count } (the tests' settle check and the evidence). */
+export const pollRuns = () => ({ ...runs });
+hooks.pollRuns = pollRuns; // (the mock-up's window.__mock.pollRuns reads it through hooks: the shim loads before this module)
+
+/** Run one job now (unless a run is still in flight), stamping its period from now. */
+function fire(j, wake) {
+	if (j.busy) return;
+	j.last = mono(); j.busy = true;
+	runs[j.name] = (runs[j.name] ?? 0) + 1;
+	let p;
+	try { p = Promise.resolve(j.fn(wake ? { wake: true } : {})); } catch { p = Promise.resolve(); }
+	p.catch(() => {}).finally(() => { j.busy = false; });
+}
+const active = (j) => { try { return !j.when || j.when(); } catch { return false; } };
+
+/** The one-second clock: run every due, active job. Nothing while the page is hidden. */
+function tick() {
+	if (pageHidden()) return;
+	const now = mono();
+	for (const j of jobs.values()) if (now - j.last >= j.ms && active(j)) fire(j, false);
+}
+
+/** Visible again (or asked to refresh): every active job once, at once. */
+function wake() {
+	if (pageHidden()) return;
+	for (const j of jobs.values()) if (active(j)) fire(j, true);
+}
+
+/**
+ * Register a periodic job. `ms` is its period; `fn` may return a promise (the next run waits for it to settle); `opts.when`, if
+ * given, must return true for the job to run (checked at each tick); `opts.defer` starts the period now instead of running the
+ * job at the next tick (and restarts it when the name is registered again). Registering a name again replaces that job's period,
+ * function and condition.
+ */
+export function every(name, ms, fn, opts = {}) {
+	const old = jobs.get(name);
+	jobs.set(name, { name, ms: Math.max(1000, Number(ms) || 1000), fn, when: opts.when ?? null, last: opts.defer ? mono() : old?.last ?? -Infinity, busy: old?.busy ?? false });
+	if (!clock && typeof setInterval === "function") {
+		clock = setInterval(tick, 1000);
+		document.addEventListener("visibilitychange", wake);
+	}
+}

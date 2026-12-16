@@ -88,8 +88,15 @@ export function shortOs(pretty, kind) {
 	return m ? `${m[1].toLowerCase()}${m[2] ? ` ${m[2]}` : ""}` : s.slice(0, 14);
 }
 
-/** Load (or reload) the fleet. A failing inventory route leaves rows without inventory; a failing VM list throws. */
-export async function loadFleet() {
+/** Load (or reload) the fleet. A failing inventory route leaves rows without inventory; a failing VM list throws.
+ *  Atlas Task 4: callers that ask while a load is in flight share it (the table, the scene and the inspector often ask in the same
+ *  moment): one set of reads, one answer. */
+let inflight = null;
+export function loadFleet() {
+	inflight ??= readFleet().finally(() => { inflight = null; });
+	return inflight;
+}
+async function readFleet() {
 	const [vms, inventory, networks] = await Promise.all([view("vms"), view("inventory").catch((e) => ({ error: e.message })), view("networks").catch(() => fleet.networks)]);
 	const invByUuid = new Map(), invByName = new Map();
 	for (const e of inventory?.vms ?? []) { if (e.uuid) invByUuid.set(e.uuid, e); invByName.set(e.vm, e); }

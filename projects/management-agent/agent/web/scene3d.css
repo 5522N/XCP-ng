@@ -110,3 +110,7 @@ html[data-motion="off"] .s3-lbl { transition: none; }
 
 /* Narrow panels: two legend columns (the legend button still works); the label and motion switches step aside. */
 @container panel (max-width: 520px) { .s3-legend { max-height: 60%; overflow: auto; } .s3-leg-grid { grid-template-columns: repeat(2, auto); } .s3-btn#s3-labels-btn, .s3-btn#s3-motion { display: none; } }
+
+/* Atlas Task 4: a VM label's stats age ("4 min old"), shown only while its figures are stale (scene3d.js paintAges). */
+.s3-lbl .age { margin-left: 4px; color: var(--warning-text); }
+.s3-lbl .age:empty { display: none; }

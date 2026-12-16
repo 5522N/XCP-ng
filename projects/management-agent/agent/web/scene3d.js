@@ -11,13 +11,18 @@
 //   vm-stats, the ops lock, backup runs, the inventory collection, a patch run) and a slow idle shimmer otherwise.
 //
 // Data (all through core.js's api layer, every source optional: a missing route degrades to "no data", never an error):
-//   the fleet model (model.js: /api/view/vms, inventory, networks), /api/view/host, srs, health (panels.js's cache
-//   first), backups, lock, patch-status, /api/approvals, /api/watch, /api/status, and /api/view/vm-stats?name= for
-//   running VMs that are ON SCREEN (switched off for 10 min when the route is missing). Request budget (RATE below):
-//   a 10 s tick that fetches only what is due: the fleet (3 calls) every 30 s, the ops lock and approvals every 20 s,
-//   backups, patch status and the watch feed every 60 s, the agent's status every 5 min, host/SR/health from the rail's
-//   own cache (panels.js) when it is fresh; plus at most 3 vm-stats per tick. About 33 calls a minute with any fleet
-//   size, and NONE while the scene is not on show (another view, the band collapsed) or the page is not visible.
+//   the fleet model (model.js: /api/view/vms, inventory, networks), and the shared reads' copies: host, srs, health, lock,
+//   the agent's status and the Watch feed's duty states (panels.js's panelCache, filled by runtime.js), the plans waiting
+//   (approvals.js); its OWN reads are only backups and patch-status (60 s) and /api/view/vm-stats?name= for ONE running VM
+//   ON SCREEN per 10 s tick (switched off for 10 min when the route is missing). Atlas Task 4: the tick is a job of the
+//   console's one scheduler (poll.js, "scene"): 2 + 6 calls a minute with any fleet size, and NONE while the scene is not on
+//   show (another view, the band collapsed) or the page is not visible. The fleet model is the scheduler's "fleet" job's
+//   (app.js, 60 s); the scene reads it itself only when it is older than 150 s, at its first draw when it has none, and on
+//   "vmh:refresh". It redraws from the shared copies when they change ("vmh:shared", no request).
+//   Stats age: one guest per tick means a healthy guest's figures are up to (on-screen running guests x 10 s) old. A guest's
+//   figures count as stale past max(3 min, 2 x that cycle), or past 3 min while vm-stats reads are failing; a stale guest's
+//   label says "N min old" and its traffic flow stops; while reads fail and the newest figures are past 3 min the caption
+//   says "flow data stale".
 //   Honesty rule: a flow is drawn moving only when data says it is happening (lock held, a run in progress, measured
 //   traffic). There is no invented "idle" motion: without data the path is a faint line and nothing moves.
 //
@@ -39,6 +44,8 @@
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection } from "./core.js";
 import { fleet, loadFleet, ISSUES } from "./model.js";
+import { every, pageHidden } from "./poll.js";
+import { approvals, renderApprovals } from "./approvals.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
@@ -51,14 +58,20 @@ export const THREE_DIR = "vendor/r185";
 const loadThree = () => (globalThis.__vmhLoadThree ? globalThis.__vmhLoadThree() : import("./vendor/r185/three.module.min.js"));
 
 const POLL_MS = 10_000;
-/** How often each source is re-read (ms). The tick runs every POLL_MS; a source is fetched when its time is due. */
-const RATE = { fleet: 30_000, lock: 20_000, approvals: 20_000, backups: 60_000, patch: 60_000, watch: 60_000, status: 300_000, host: 120_000, srs: 120_000, health: 300_000 };
-const FLEET_BACKOFF_MAX = 300_000; // a failing VM list is retried at 30 s, 60 s, 120 s … up to 5 min, not every tick
-const STATS_PER_TICK = 3;
+/** How often the scene's OWN sources are re-read (ms). The tick runs every POLL_MS; a source is fetched when its time is due. The
+ *  fleet entry is the age past which the scene reads the fleet model itself (the scheduler's fleet job keeps it at 60 s). */
+const RATE = { fleet: 150_000, backups: 60_000, patch: 60_000 };
+const FLEET_BACKOFF_MAX = 300_000; // a failing VM list is retried at 150 s, then doubling up to 5 min, not every tick
+const STATS_PER_TICK = 1; // Atlas Task 4 (the idle budget): one guest's vm-stats per 10 s tick
+/** A guest's figures are stale past this age while vm-stats reads fail, and never fresh for less (ms). */
+const STATS_STALE_MIN = 180_000;
 const S = {
 	mounted: false, gfx: null, THREE: null, failed: null, loading: null,
 	data: {}, stats: new Map(), statsOff: 0, statsCursor: 0, statsBusy: false,
-	layout: null, prev: null, card: null, labels: new Map(), timer: 0, sweepTimer: 0, changes: [],
+	// statsFailSince: when vm-stats reads started failing (null while they work); statsOkAt: the last successful read;
+	// statsOn: how many running guests were on screen at the last stats tick (the round robin's length).
+	statsFailSince: null, statsOkAt: 0, statsOn: 0, staleSig: "",
+	layout: null, prev: null, card: null, labels: new Map(), sweepTimer: 0, changes: [],
 	labelMode: loadPref("vmh-3d-labels", "auto", (v) => ["auto", "all", "off"].includes(v)),
 	legend: loadPref("vmh-3d-legend", true, (v) => typeof v === "boolean"), // full height: open on the first visit; a dismissal is remembered
 	// Atlas Task 3: in the band above the fleet the legend would cover about half the scene (and take the clicks meant for the
@@ -195,14 +208,19 @@ function mount() {
 	document.addEventListener("visibilitychange", syncRunning);
 	// "vmh:refresh": any module (and the mock-up's simulation) can ask the 3D tab to re-read everything now, instead of
 	// waiting for each source's next turn in RATE. Ignored while the tab is not on show.
-	document.addEventListener("vmh:refresh", () => { if (S.gfx && S.drawn && visible()) refresh(false, true).catch(() => {}); });
+	document.addEventListener("vmh:refresh", () => { if (S.gfx && S.drawn && visible()) refresh(false, "all").catch(() => {}); });
+	// "vmh:shared" (Atlas Task 4): a shared read (runtime.js) or the fleet job (app.js) has new data: redraw from the copies, no request.
+	document.addEventListener("vmh:shared", () => { if (S.gfx && S.drawn && visible()) refresh(false, "none").catch(() => {}); });
+	// The scene's tick: a job of the console's one scheduler (poll.js). Its own sources when due and one guest's vm-stats; on
+	// becoming visible ({ wake }) its own sources at once.
+	every("scene", POLL_MS, (o) => refresh(false, o?.wake ? "own" : "due"), { when: () => Boolean(S.gfx) && visible(), defer: true });
 	mq?.addEventListener?.("change", motionChanged);
 }
 const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${motionOn() ? "on" : "off"}`);
 // statsAt = 0: the frame that reducedChanged() kicks writes the stage's stats at once (a frame with no particles), instead of
 // leaving the last second's figures on the stage while the scene, now still, draws no further frames.
 function motionChanged() { $("#s3-motion").textContent = motionText(); statsAt = 0; S.gfx?.reducedChanged(); syncRunning(); }
-const visible = () => document.body.dataset.tab === "environment" && document.body.dataset.band !== "collapsed" && !document.hidden;
+const visible = () => document.body.dataset.tab === "environment" && document.body.dataset.band !== "collapsed" && !pageHidden();
 /** Does the scene have the whole workspace (the band "full")? */
 const fullBand = () => document.body.dataset.band === "full";
 /** Is the legend open in the scene's current size (its own preference in the band and at full height)? */
@@ -229,19 +247,22 @@ function syncRunning() {
 	if (!S.gfx) return;
 	if (visible()) {
 		S.gfx.start();
-		if (!S.timer) S.timer = setInterval(() => { if (visible()) refresh().catch(() => {}); }, POLL_MS);
 		// One second clock, no requests: (a) the guard sweep, one calm ring across the floor per guard check, ONLY when the
 		// watch feed says when the guard last ran (its checks are every 30 s; no data, no ring); (b) the backup and patch
-		// flows walk their candidate VMs every 8 s (FLOW_SLOT_MS), so the flows are recomputed when the slot changes.
+		// flows walk their candidate VMs every 8 s (FLOW_SLOT_MS), so the flows are recomputed when the slot changes; (c) the
+		// stats ages (Atlas Task 4): the labels' "N min old" and the caption follow the clock, and a guest whose figures turn
+		// stale loses its flow (a redraw only when the set of stale guests changes).
 		if (!S.sweepTimer) S.sweepTimer = setInterval(() => {
 			if (!visible() || !S.drawn) return;
+			paintAges();
+			if (staleSig() !== S.staleSig) draw(false);
 			const last = Date.parse(S.data.watch?.status?.guard?.last ?? ""), now = Date.now();
 			if (Number.isFinite(last) && (now - last) % 30_000 < 1000 && now - (S.lastSweep ?? 0) > 5000) { S.lastSweep = now; S.gfx.sweep(); }
 			const slot = Math.floor(now / FLOW_SLOT_MS);
 			if (slot !== S.slot && (backupRunning() || patchRunning())) { S.slot = slot; draw(false); }
 		}, 1000);
 	} else {
-		S.gfx.stop(); clearInterval(S.timer); clearInterval(S.sweepTimer); S.timer = 0; S.sweepTimer = 0;
+		S.gfx.stop(); clearInterval(S.sweepTimer); S.sweepTimer = 0; // (the scene's job stops by its own condition, poll.js)
 	}
 }
 
@@ -249,27 +270,35 @@ function syncRunning() {
 const soft = (p) => p.catch(() => null);
 const fetchedAt = {};
 const due = (k) => Date.now() - (fetchedAt[k] ?? 0) >= RATE[k];
-/** Re-read what is due (see RATE). A failed source keeps its last value (never cleared to "no data" by one error). */
-async function gather(all = false) {
+/**
+ * Re-read the scene's own sources and take the shared copies. `mode`: "due" (the tick: what is due in RATE), "own" (becoming
+ * visible: backups and patch status now), "first" (the first draw: own sources, and the fleet model only if there is none or it is
+ * old), "all" (vmh:refresh: everything now, the fleet model and the shared reads included), "none" (a shared read changed: copies
+ * only, no request). A failed source keeps its last value (never cleared to "no data" by one error).
+ */
+async function gather(mode = "due") {
 	const jobs = [];
-	const get = (k, fn, field = k) => { if (all || due(k)) { fetchedAt[k] = Date.now(); jobs.push(fn().then((v) => { if (v !== null && v !== undefined) S.data[field] = v; }, () => {})); } };
-	// The fleet (VMs, inventory, networks) is shared with the fleet tab: a fresh load there counts here. Every source is
-	// caught on its own, so one failing route never stops the others from being drawn; a failing fleet backs off.
+	const own = mode === "all" || mode === "own" || mode === "first";
+	const get = (k, fn, field = k) => { if (mode !== "none" && (own || due(k))) { fetchedAt[k] = Date.now(); jobs.push(fn().then((v) => { if (v !== null && v !== undefined) S.data[field] = v; }, () => {})); } };
+	// The fleet (VMs, inventory, networks) is the scheduler's fleet job's (app.js); the scene reads it only when it has none or it is
+	// older than RATE.fleet (backing off while it fails), and on vmh:refresh. loadFleet shares a load already in flight.
 	const fleetWait = S.fleetFails ? Math.min(FLEET_BACKOFF_MAX, RATE.fleet * 2 ** S.fleetFails) : RATE.fleet;
 	const fleetDue = !fleet.loadedAt || Date.now() - Math.max(fleet.loadedAt, S.fleetTriedAt ?? 0) >= fleetWait;
-	if (all || fleetDue) {
+	if (mode === "all" || (mode !== "none" && fleetDue)) {
 		S.fleetTriedAt = Date.now();
 		jobs.push(loadFleet().then(() => { S.fleetFails = 0; S.fleetError = null; }, (e) => { S.fleetFails = Math.min(8, (S.fleetFails ?? 0) + 1); S.fleetError = String(e?.message ?? e); }));
 	}
-	get("lock", () => view("lock")); get("approvals", () => api("/api/approvals"));
-	get("backups", () => view("backups")); get("patch", () => view("patch-status")); get("watch", () => api("/api/watch?items=20"));
-	get("status", () => api("/api/status"));
-	// Host, storage and health: the rail (panels.js) re-reads host and SRs every 60 s and health every 2 min; use its copy
-	// when it has one, and fetch only when it has none.
-	if (panelCache.host) { S.data.host = panelCache.host; S.data.srs = panelCache.srs ?? S.data.srs; } else { get("host", () => view("host")); get("srs", () => view("srs")); }
-	if (panelCache.health) S.data.health = panelCache.health; else get("health", () => view("health"));
+	get("backups", () => view("backups")); get("patch", () => view("patch-status"));
+	// vmh:refresh re-reads the shared sources too (the mock-up's simulation changes the lock and the plans), through their owners.
+	if (mode === "all") jobs.push(Promise.resolve(hooks.refreshShared?.()).catch(() => {}), renderApprovals({ windows: false }).catch(() => {}));
 	await Promise.all(jobs);
-	pollStats(); // in the background: the scene is redrawn when stats arrive
+	takeShared();
+	if (mode === "due" || mode === "own" || mode === "first" || mode === "all") pollStats(); // in the background: the scene is redrawn when stats arrive
+}
+/** The shared reads' copies (runtime.js keeps them in panelCache; approvals.js the plans waiting). */
+function takeShared() {
+	for (const k of ["host", "srs", "health", "lock", "status", "watch"]) if (panelCache[k] !== undefined) S.data[k] = panelCache[k];
+	S.data.approvals = { pending: approvals.pending };
 }
 /** vm-stats for at most STATS_PER_TICK running VMs per tick, round robin over the VMs ON SCREEN (inside the stage at the
  *  current camera); switched off for 10 min when the route is missing. Never while the tab is hidden (the tick stops). */
@@ -279,6 +308,7 @@ async function pollStats() {
 	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
 	// (vm-stats is asked by NAME, the broker's key: two VMs sharing a name would share these figures)
 	const running = [...new Set(fleet.rows.filter((r) => r.running && onScreen(r)).map((r) => r.name))];
+	S.statsOn = running.length;
 	if (!running.length) return;
 	S.statsBusy = true;
 	const batch = [];
@@ -288,12 +318,46 @@ async function pollStats() {
 		{
 			const got = await Promise.all(batch.map((n) => view("vm-stats", nameQ(n)).then((s) => [n, s], (e) => [n, e])));
 			for (const [n, s] of got) {
-				if (s instanceof Error) { if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; } continue; }
+				if (s instanceof Error) {
+					if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; }
+					S.statsFailSince ??= Date.now(); // a failing read (502, a timeout): the figures on show age from here
+					continue;
+				}
+				S.statsFailSince = null; S.statsOkAt = Date.now();
 				if (s?.cpu_pct_all_vcpus) S.stats.set(n, { at: Date.now(), cpu: s.cpu_pct_all_vcpus.last_min_avg, tx: s.net_tx_mib_s?.last_min_avg ?? 0, rx: s.net_rx_mib_s?.last_min_avg ?? 0, free: s.memory_free_mib?.last_min_avg ?? null });
 			}
 		}
 	} finally { S.statsBusy = false; }
 	if (S.gfx && visible()) draw(false);
+}
+
+// ---- stats ages (Atlas Task 4) ---------------------------------------------------------------------------------------------------
+/** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
+const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
+/** A guest's figures if they are fresh enough to draw from, else null. */
+const freshStats = (name) => { const st = S.stats.get(name); return st && Date.now() - st.at <= statsLimit() ? st : null; };
+/** The running guests whose figures are stale (their labels say how old; their flows stop). */
+const staleNames = () => fleet.rows.filter((r) => r.running && S.stats.has(r.name) && !freshStats(r.name)).map((r) => r.name);
+const staleSig = () => staleNames().join("|");
+/** Reads failing, and the newest figures past the limit: the caption's "flow data stale". */
+const flowDataStale = () => S.statsFailSince !== null && Date.now() - (S.statsOkAt || S.statsFailSince) > STATS_STALE_MIN;
+/** Each VM label's "N min old" (empty while its figures are fresh) and the caption's stale note. No request, no redraw. */
+function paintAges() {
+	for (const [key, b] of S.labels) {
+		if (!key.startsWith("vm:")) continue;
+		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(r.name) : null;
+		const word = r?.running && st && !freshStats(r.name) ? `${Math.floor((Date.now() - st.at) / 60_000)} min old` : "";
+		let a = b.querySelector(":scope > .age");
+		if (!a && word) { a = h("span", { class: "age" }); b.append(a); }
+		if (a && a.textContent !== word) a.textContent = word;
+	}
+	const cap = $("#s3-caption");
+	if (cap) {
+		const base = cap.textContent.replace(/ · flow data stale$/, "");
+		const want = flowDataStale() ? `${base} · flow data stale` : base;
+		if (cap.textContent !== want) cap.textContent = want;
+		cap.classList.toggle("stale", Boolean(S.fleetError) || flowDataStale());
+	}
 }
 
 // ---- derive the scene state from the data ---------------------------------------------------------------------------------
@@ -315,7 +379,7 @@ function vmIssues(r) { // every issue word for the card and the label's accessib
 	return out;
 }
 function vmState(r) {
-	const st = S.stats.get(r.name), fresh = st && Date.now() - st.at < 300_000 ? st : null;
+	const fresh = freshStats(r.name);
 	const cpuFrac = fresh && r.vcpus ? Math.min(1, fresh.cpu / (100 * r.vcpus)) : null; // cpu_pct_all_vcpus: the sum over vCPUs (fixtures; set, not tested against the broker)
 	const mem = r.eff?.memory;
 	const memFrac = fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
@@ -357,7 +421,7 @@ function flowDefs() {
 	if (backupRunning()) for (const r of cycle(running.filter((x) => !x.sandbox), 4)) out.push({ key: `flow:backup:${sceneId(r)}`, kind: "backup", vm: r.name, role: FLOWS.backup.role, route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`, `spine:${sceneId(r)}`, "hostfront", "vault"], rate: 4, active: true });
 	if (patchRunning()) for (const r of cycle(running.filter((x) => !x.sandbox && x.policy === "auto"), 3)) out.push({ key: `flow:patch:${sceneId(r)}`, kind: "patch", vm: r.name, role: FLOWS.patch.role, route: ["hostfront", `spine:${sceneId(r)}`, `bus:${sceneId(r)}`, `vm:${sceneId(r)}`], rate: 3, active: true });
 	for (const r of running) {
-		const st = S.stats.get(r.name), fresh = st && Date.now() - st.at < 300_000;
+		const st = freshStats(r.name), fresh = Boolean(st);
 		const rate = (mib) => Math.min(9, 0.6 + 2.2 * Math.log2(1 + mib * 4));
 		// Sandbox egress: the path through the gateway is drawn; particles only for MEASURED traffic (vm-stats send rate).
 		if (r.sandbox && S.layout?.gateways.length) out.push({ key: `flow:egress:${sceneId(r)}`, kind: "egress", vm: r.name, role: FLOWS.egress.role, route: [`vm:${sceneId(r)}`, `sbxbus:${sceneId(r)}`, "gate", "uplink", "out"], rate: fresh && st.tx > 0.02 ? rate(st.tx) : 0, active: Boolean(fresh && st.tx > 0.02), mib: fresh ? st.tx : null });
@@ -378,6 +442,10 @@ function draw(initial) {
 	const flows = flowDefs();
 	S.flows = new Map(flows.map((f) => [f.key, f]));
 	S.gfx.setModel(layout, { vms: states, comps: compState() }, flows, { initial });
+	// Atlas Task 4: how many measured-traffic flows move now (the tests read it: a stale guest's flow stops), and the stale set
+	// this draw used (the 1 s clock redraws when it changes).
+	$("#s3-stage").dataset.netFlows = String(flows.filter((f) => (f.kind === "net" || f.kind === "egress") && f.active).length);
+	S.staleSig = staleSig();
 	announce(states);
 	syncLabels(layout, states);
 	selectionChanged(); // a new or rebuilt label, or the selected guest's block after a redraw
@@ -388,6 +456,7 @@ function draw(initial) {
 	const stale = Boolean(S.fleetError); // the latest attempt to re-read the VM list failed: say how old the picture is
 	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB")}`;
 	cap.classList.toggle("stale", Boolean(stale)); cap.title = stale ? `The VM list could not be re-read: ${S.fleetError}` : "";
+	paintAges(); // the labels' ages and the caption's "flow data stale"
 	if (S.card) fillCard(S.card); // the open card shows the new figures
 }
 /** Changes since the last draw: announced to screen readers and listed briefly in the corner. */
@@ -703,10 +772,13 @@ async function boot() {
 		return false;
 	}
 }
-async function refresh(initial = false, all = initial) {
-	await gather(all);
+/** Gather (`mode`, see gather) and redraw when something changed. `initial` frames the view (the first successful draw). */
+async function refresh(initial = false, mode = initial ? "first" : "due") {
+	await gather(mode);
 	// Redraw only when something was actually re-read (a quiet tick costs no frame at all: true idle).
-	const sig = JSON.stringify([fleet.loadedAt, S.fleetError, S.fleetFails, fetchedAt, [...S.stats.values()].map((x) => x.at)]);
+	// (The shared copies enter by content, not by read time: a re-read that brings the same answer costs no frame.)
+	const d = S.data, shared = [d.host, d.srs, d.health, d.lock, d.watch?.status?.guard, d.approvals?.pending?.length];
+	const sig = JSON.stringify([fleet.loadedAt, S.fleetError, S.fleetFails, fetchedAt, shared, [...S.stats.values()].map((x) => x.at)]);
 	if (!initial && sig === S.dataSig) return;
 	S.dataSig = sig;
 	draw(initial);

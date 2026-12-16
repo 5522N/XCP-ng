@@ -164,7 +164,8 @@ details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px
 .tag.warn::before { background: var(--warning); }
 /* the approvals and watch tags are buttons (they jump somewhere): keep the tag look, not the browser's button fill */
 button.tag { background: transparent; cursor: pointer; font-family: var(--font-mono); }
-/* When the top bar is short of room the subtitle gives way first (it shrinks 100 times faster), then the status tags. */
+/* When the top bar is short of room the subtitle gives way first (it shrinks 100 times faster), then the status chips (laid out
+   by runtime.js, Atlas Task 4: the chips that do not fit are summarised under +N; shell.css). */
 .top #status-tags { min-width: 0; overflow: hidden; flex: 0 1 auto; }
 .top > .label.muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 100 auto; }
 .top .seg, .top .btn { flex: none; }

@@ -25,7 +25,8 @@
 // look-alike, the send route): sendMode(mode) ("ok" | "network" | "lost-reply" | "slow"), sendLog (every send's
 // { conv, request_id, text, mode, at }), streamRun(conv, script) (live events and durable entries over time),
 // dropStream(conv, "transient" | "closed", ms?) (a transient drop reconnects with the ORIGINAL ?after= and replays),
-// appendEntries(conv, n), storageFail(on) (localStorage.setItem throws while on) and post(conv, text, requestId). They never start the activity cycle.
+// appendEntries(conv, n), storageFail(on) (localStorage.setItem throws while on), post(conv, text, requestId) and (Atlas Task 4)
+// setHidden(on) (document.hidden overridden, visibilitychange dispatched). They never start the activity cycle.
 // The long conversation is the fixture "long-run" (450 entries; mock-api.js).
 // Scale test: a hash such as #vms=60 adds placeholder VMs (app-01 …) until the fleet has that many, before the console
 // loads, to check the 3D layout and frame time with a large fleet.
@@ -89,6 +90,16 @@ const hooksChat = {
 	dropStream: (conv, mode = "transient", ms = 3000) => dropStream(conv, mode, ms),
 	appendEntries: (conv, n) => appendEntries(conv, n),
 	storageFail: (on) => storageFail(!!on),
+	/** Atlas Task 4: pretend the tab is hidden (on) or visible again (off): document.hidden and visibilityState are overridden on
+	 *  the document itself (shadowing Document.prototype's getters) and a visibilitychange event is dispatched, as a browser does
+	 *  when the owner switches tabs. → the new document.hidden */
+	setHidden(on) {
+		const hidden = !!on;
+		Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+		Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (hidden ? "hidden" : "visible") });
+		document.dispatchEvent(new Event("visibilitychange"));
+		return document.hidden;
+	},
 	/** POST a message straight to the mock route with a chosen request id (the composer makes a new id per send), so a
 	 *  test can repeat an id. → the route's status, or "rejected" when the send mode fails the request. */
 	post: (conv, text, requestId) => mockApi(`/api/conversations/${encodeURIComponent(conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: requestId }) }).then((r) => r.status, () => "rejected"),

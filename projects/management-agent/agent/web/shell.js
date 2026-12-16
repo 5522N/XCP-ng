@@ -77,7 +77,9 @@ function renderSignals() {
 const RENDER = {
 	// Environment: the fleet always; the scene only while its band is not collapsed (so three.js is never loaded for a collapsed
 	// band). renderScene3d never throws; a fleet failure reaches refreshView's error note.
-	environment: () => Promise.all([renderFleet(), band === "collapsed" ? null : renderScene3d()]),
+	// (opts.scene false: the scheduler's fleet job, app.js, repaints the table only; the scene has its own job and redraws from
+	// the shared model on "vmh:shared", Atlas Task 4.)
+	environment: (opts = {}) => Promise.all([renderFleet(), band === "collapsed" || opts.scene === false ? null : renderScene3d()]),
 	fleet: renderFleet, signals: renderSignals, host: renderHost, watch: renderWatch,
 	network: renderNetwork, backups: renderBackups, log: renderLog, digest: renderDigest, audit: renderAudit, memory: renderMemory,
 };
@@ -166,11 +168,12 @@ export function showView(id) {
 	refreshView();
 }
 
-/** Draw the view on show (also the 60 s refresh). A failure shows in the view, never throws. */
-export async function refreshView() {
+/** Draw the view on show (also the scheduler's 60 s jobs, app.js). A failure shows in the view, never throws. `opts.scene` false
+ *  leaves Environment's scene to its own job. */
+export async function refreshView(opts = {}) {
 	const id = view, main = $(id === "environment" ? "#tab-fleet" : `#tab-${id}`);
 	if (!main.childElementCount) { const s = document.createElement("span"); s.className = "hint"; s.textContent = "loading…"; main.replaceChildren(s); }
-	try { await RENDER[id](); } catch (e) {
+	try { await RENDER[id](opts); } catch (e) {
 		// The fleet keeps its skeleton (filters, scroll) on a failed refresh: the error goes above the table instead.
 		const note = $("#fleet-note");
 		if ((id === "fleet" || id === "environment") && note) {

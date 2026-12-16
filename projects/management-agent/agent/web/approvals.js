@@ -8,9 +8,14 @@
 // compare there. The only decision made here is deny (no passkey: a denial is always safe), and withdrawing an approved
 // plan that has not started under "recent decisions". No WebAuthn code is left in this file.
 
-import { $, $$, h, api, fmtDate, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
+import { $, $$, h, api, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
+import { every, pageHidden } from "./poll.js";
 
-export const approvals = { pending: [], busy: new Set() };
+// Atlas Task 4: the list and the open delegated windows are read separately (poll.js jobs in app.js: the list every 10 s, the
+// windows every 30 s); both are kept here so either read can redraw the cards from the other's last answer. `last` is the
+// broker's last list ({ pending, recent, running }) or null before the first read; `windows` the open windows. Other modules
+// read them (runtime.js: the window chip and the evidence's recent plans; scene3d.js: the plans waiting).
+export const approvals = { pending: [], recent: [], last: null, windows: [], busy: new Set() };
 const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
@@ -120,7 +125,7 @@ function runningCard(p) {
 	// `load(first)`: the very first read runs before the card is on the page (renderApprovals attaches it after one more
 	// await), so only later reads are skipped for a detached card; a hidden tab does not poll (as the list's own refresh).
 	const load = async (first) => {
-		if (!first && (!card.isConnected || document.hidden)) return;
+		if (!first && (!card.isConnected || pageHidden())) return;
 		try {
 			const j = await api(`/api/plans/${p.id}/job?lines=${JOB_LINES}`);
 			// The broker's jobView answers { output: "<last lines>" } (already scrubbed and cut there); show the tail as text.
@@ -128,17 +133,40 @@ function runningCard(p) {
 		} catch (e) { pre.textContent = `(job log not available: ${e.message})`; }
 	};
 	load(true);
-	// The timer ends only once the card has been on the page at least once and is gone again: a slow list read between
-	// building and attaching the card must not kill it (it would then stay frozen for the whole wait).
-	let seen = false;
-	const timer = setInterval(() => { if (card.isConnected) { seen = true; load(false); } else if (seen) clearInterval(timer); }, JOB_REFRESH_MS);
+	// Atlas Task 4: later reads come from ONE scheduler job for every running card ("job-lines" below), which re-reads each card
+	// on the page every JOB_REFRESH_MS while the page is visible: a card built while a slow read held it off the page is read as
+	// soon as it is attached, and a card that has left the page is never read again.
+	card.__load = load;
 	return card;
 }
 
-export async function renderApprovals() {
-	let a;
-	try { a = await api("/api/approvals"); } catch { return; }
-	approvals.pending = a.pending;
+/** The running cards' job lines: one job for all of them (a running host plan is not an idle console: each card on the page
+ *  costs one read every JOB_REFRESH_MS). */
+every("job-lines", JOB_REFRESH_MS, () => Promise.all($$("#approvals .plan.running").map((c) => c.__load?.(false))), { when: () => !!$("#approvals .plan.running"), defer: true });
+
+/** Read the open delegated windows (phase 10 stage 3). A broker without windows answers an error: none then. Tells runtime.js
+ *  (the window chip) through hooks.windowsChanged. */
+export async function loadWindows() {
+	let wins = [];
+	try { wins = await api("/api/delegations"); } catch { wins = []; }
+	approvals.windows = Array.isArray(wins) ? wins : [];
+	hooks.windowsChanged?.(approvals.windows);
+	return approvals.windows;
+}
+
+/**
+ * Draw the cards. `opts.list` (default true) re-reads the broker's list; `opts.windows` (default true) re-reads the open windows.
+ * An explicit act (a deny, a revoke, the agent waiting) re-reads both; the scheduler's jobs re-read one each and draw from the
+ * other's last answer. A failed list read leaves the cards as they are.
+ */
+export async function renderApprovals(opts = {}) {
+	const list = opts.list !== false, windows = opts.windows !== false;
+	let a = approvals.last;
+	if (list) { try { a = await api("/api/approvals"); } catch { if (windows) await loadWindows(); return; } }
+	if (windows) await loadWindows();
+	if (!a) return; // no list read yet: the windows alone are kept for the next draw
+	approvals.last = a; approvals.pending = a.pending ?? []; approvals.recent = a.recent ?? [];
+	hooks.approvalsChanged?.(a);
 	const box = $("#approvals");
 	// Keep cards with a deny in flight; rebuild the rest from the broker's list.
 	const keep = new Map($$(".plan", box).filter((c) => approvals.busy.has(c.dataset.plan)).map((c) => [c.dataset.plan, c]));
@@ -154,9 +182,7 @@ export async function renderApprovals() {
 			h("td", {}, p.status === "approved" ? h("button", { class: "btn ghost", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "withdrawn in the console" }) }).catch(() => {}); renderApprovals(); } }, "withdraw") : null)))))) : null;
 	// Phase 10 stage 3: open delegated windows, each with its time left and a Revoke button (no Touch ID: closing a window
 	// is always safe, like a denial). A broker without windows answers an error: nothing is shown then.
-	let wins = [];
-	try { wins = await api("/api/delegations"); } catch { wins = []; }
-	const winCards = (Array.isArray(wins) ? wins : []).map((w) => h("article", { class: "plan window", "data-window": w.id },
+	const winCards = approvals.windows.map((w) => h("article", { class: "plan window", "data-window": w.id },
 		h("span", { class: "label", text: "| delegated window open" }),
 		h("div", { class: "summary", text: `Conversation "${w.conversation}" may set up and run commands on ${w.vms.map((v) => v.name).join(", ")} without asking.${w.note ? ` (${w.note})` : ""}` }),
 		h("div", { class: "row" },
@@ -166,11 +192,8 @@ export async function renderApprovals() {
 	box.replaceChildren(...winCards, ...cards, ...runCards, ...(recent ? [recent] : []));
 	if (open && recent) recent.open = true;
 	box.hidden = !winCards.length && !cards.length && !runCards.length && !recent;
+	// The header's approvals chip (index.html, a fixed element since Atlas Task 4: runtime.js lays the chips out).
 	const tag = $("#approval-tag");
-	if (a.pending.length) {
-		const t = tag ?? h("button", { id: "approval-tag", class: "tag warn", onclick: () => $("#approvals").scrollIntoView() });
-		t.textContent = `approvals · ${a.pending.length}`;
-		if (!tag) $("#status-tags").prepend(t);
-	} else tag?.remove();
+	if (tag) { tag.hidden = !a.pending.length; tag.textContent = a.pending.length ? `approvals · ${a.pending.length}` : ""; }
 }
 setInterval(() => $$("#approvals .countdown").forEach((el) => { el.textContent = left(el.dataset.expires); }), 1000);

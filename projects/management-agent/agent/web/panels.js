@@ -1,44 +1,18 @@
-// panels.js: the smaller panels of the console, moved out of app.js in phase 9 with their behaviour unchanged:
-// the status tags in the top bar, the host summary in the rail (the ONE compact place the host is shown outside the
-// host tab), and the host, backups, log and watch tabs.
+// panels.js: the smaller panels of the console, moved out of app.js in phase 9 with their behaviour unchanged: the host,
+// backups, log and watch tabs. (The header's status chips and the host summary moved to runtime.js in Atlas Task 4.)
+// panelCache: the last answers of the shared sources (runtime.js fills host, srs, health, lock, status and watch, with the time
+// of each read in panelCache.at), read by the scene (scene3d.js) instead of asking again.
 
-import { $, $$, h, api, view, fmtDate, fmtMonth, kv, bar, md, hooks, media } from "./core.js";
+import { $, $$, h, api, view, fmtDate, fmtMonth, bar, md, hooks, media } from "./core.js";
 import { sparkline, chart, seriesClass, fmtTime } from "./metrics.js";
-import { renderApprovals } from "./approvals.js";
 import { timelineSvg } from "./timeline.js";
 import { biosBlock } from "./bios.js";
 import { feedKey, explainableRow, keptAnswers, rowControl, openPanel, restorePanel, keepChartPanel, setChartContext, setXTarget, trendOfLabel } from "./explain.js";
 
-export const panelCache = {};
+export const panelCache = { at: {} };
 
-export async function renderStatusTags() {
-	const tags = $("#status-tags");
-	const out = [];
-	try { const s = await api("/api/status"); out.push(h("span", { class: "tag", title: s.llm, text: `llm · ${String(s.model).split(":")[0]}` })); } catch { out.push(h("span", { class: "tag bad", text: "agent · unreachable" })); }
-	try { const hl = await view("health"); const checks = hl.checks.filter((c) => c.result !== "INFO"); const pass = checks.filter((c) => c.result === "PASS").length;
-		out.push(h("span", { class: pass === checks.length ? "tag" : "tag bad", title: `checked ${fmtDate(hl.checked_at)}`, text: `health · ${pass}/${checks.length}` })); panelCache.health = hl;
-	} catch { out.push(h("span", { class: "tag bad", title: "the broker or Xen Orchestra did not answer", text: "broker · unreachable" })); }
-	try { const l = await view("lock"); out.push(h("span", { class: l.held ? "tag live" : "tag muted", text: l.held ? `lock · ${l.patch_run ? "patch run" : l.info?.holder ?? "held"}` : "lock · free" })); } catch {}
-	// Keep the approvals and watch tags (other modules own them) and any tag marked data-keep (the mock-up's marker), and replace
-	// the rest.
-	const keep = [$("#approval-tag"), $("#watch-tag"), ...tags.querySelectorAll(":scope > [data-keep]")].filter(Boolean);
-	tags.replaceChildren(...keep, ...out);
-	renderApprovals();
-	if (hooks.currentTab() !== "watch") renderWatch().catch(() => {}); // keeps the "watch · N" tag current
-}
-
-export async function renderHostMini() {
-	const [host, srs] = await Promise.all([view("host"), view("srs")]);
-	panelCache.host = host; panelCache.srs = srs;
-	const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
-	const memPct = (host.memory_gib.used / host.memory_gib.total) * 100;
-	const up = Math.floor((Date.now() - Date.parse(host.up_since)) / 86400_000);
-	$("#host-mini").replaceChildren(
-		kv("host", host.name), kv("product", host.product), kv("cpu", `${host.cpu.threads} threads`),
-		kv("memory", `${host.memory_gib.used} / ${host.memory_gib.total} GiB`), bar(memPct),
-		kv("disk", `${sr.physical_used_gib} / ${sr.size_gib} GiB`), bar(sr.physical_used_pct),
-		kv("up", up === 0 ? "< 1 day" : `${up} day${up === 1 ? "" : "s"}`));
-}
+// (Atlas Task 4: the header's status chips and the switcher's host summary moved to runtime.js, which reads their sources on the
+// console's one scheduler and keeps the copies here in panelCache.)
 
 export async function renderHost() {
 	// The hardware monitor is optional (an older broker has no /v1/hardware): its section is left out when the read fails.
@@ -672,9 +646,7 @@ export async function renderWatch() {
 	const w = await api("/api/watch?items=60");
 	const names = Object.keys(w.status).sort();
 	const bad = names.filter((n) => !w.status[n].ok).length;
-	const tag = $("#watch-tag");
-	if (bad) { const t = tag ?? h("button", { id: "watch-tag", class: "tag bad", onclick: () => hooks.showTab("watch") }); t.textContent = `watch · ${bad}`; if (!tag) $("#status-tags").prepend(t); }
-	else tag?.remove();
+	hooks.setWatchCount?.(bad, w); // the header's Watch chip (runtime.js) from this read too
 	if (reportState.open) {
 		const id = reportState.open;
 		let d = null, why = "";

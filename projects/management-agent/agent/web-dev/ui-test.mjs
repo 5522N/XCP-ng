@@ -1528,13 +1528,11 @@ await ev(`(localStorage.removeItem("vmh-tab"), true)`); await go(`file://${MOCK}
 check("views: a stored vmh-tab of 3d opens Environment; a fresh preference opens Environment", from3d === "environment" && (await viewNow()) === "environment", `3d → ${from3d}, fresh → ${await viewNow()}`);
 });
 await t3section("environment at 1440 x 920", async () => {
-await t3section("header room and the band's legend", async () => {
-	// At 1440 px (the test window) every status chip is wholly visible in the header (the mock-up's own "mock-up" tag is removed
-	// first: the console has none). The band's legend starts closed (open, it covered half the scene and took the clicks meant
-	// for the blocks under it); at full height it is open, as the old 3D tab's was, and each size remembers its own choice.
+await t3section("the band's legend", async () => {
+	// (The header's room for the status chips at 1440 px is Atlas Task 4's: "chips: header room at 1440 px (ruling T3-a)" below.)
+	// The band's legend starts closed (open, it covered half the scene and took the clicks meant for the blocks under it); at full
+	// height it is open, as the old 3D tab's was, and each size remembers its own choice.
 	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
-	const chips = await ev(`(() => { document.querySelector("#mock-tag")?.remove(); const t = document.querySelector("#status-tags"), r = t.getBoundingClientRect(); return { n: t.children.length, clipped: [...t.children].filter((c) => { const b = c.getBoundingClientRect(); return b.left < r.left - 0.5 || b.right > r.right + 0.5; }).map((c) => c.textContent), sw: t.scrollWidth, cw: t.clientWidth, w: innerWidth }; })()`);
-	check("header: at 1440 px every status chip is wholly visible", chips.n >= 5 && chips.clipped.length === 0 && chips.sw <= chips.cw + 1 && chips.w === 1440, JSON.stringify(chips));
 	const inBand = { hidden: await ev(`document.querySelector("#s3-legend").hidden`), pressed: await ev(`document.querySelector("#s3-legend-btn").getAttribute("aria-pressed")`) };
 	await ev(`document.querySelector("#s3-full").click(), true`); await wait(500);
 	const atFull = { hidden: await ev(`document.querySelector("#s3-legend").hidden`), pressed: await ev(`document.querySelector("#s3-legend-btn").getAttribute("aria-pressed")`) };
@@ -1760,6 +1758,189 @@ await t3section("parity: source check", async () => {
 	const missing = [...new Set(keysIn)].filter((k) => !T3_KEYS.includes(k));
 	check("parity: every key in shell.js's VIEWS and KEYMAP is in this test's parity literal", keysIn.length >= 30 && missing.length === 0, `${keysIn.length} keys${missing.length ? `, missing: ${missing.map((k) => JSON.stringify(k)).join(" ")}` : ""}`);
 }
+});
+
+// ---- Atlas phase 1 Task 4: one poll scheduler, the header chips, runtime evidence and the idle budget (spec §12, 001-07) ------
+// The budget is measured on REAL 60 s windows (the brief allows it when virtual time is flaky: Emulation.setVirtualTimePolicy
+// cannot be switched back to real time on a page, and the scene's WebGL frame loop runs on requestAnimationFrame). Every call the
+// mock answers is in window.__mock.calls ({ path, method, at }); callCounts() counts them per path (no query string). The idle
+// windows load with running=0 (no running host plan: each running plan's card reads its job lines every 5 s while it is on show,
+// which is not an idle console) and settle until the scene has drawn and the scheduler's jobs have each run once.
+const t4counts = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.callCounts())`));
+const t4sum = (c) => Object.values(c).reduce((a, b) => a + b, 0);
+const t4show = (c) => Object.entries(c).sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p.replace(/^\/api\/(view\/)?/, "")} ${n}`).join(", ");
+/** Load a page and wait until it is settled: the scene drawn (a canvas and its caption) and the scheduler's jobs all run once. */
+async function t4load(hashq) {
+	await go(`file://${MOCK}#${hashq}`, 3000);
+	for (let t0 = Date.now(); Date.now() - t0 < 15_000; await wait(250)) {
+		const ok = await ev(`(() => { const r = window.__mock.pollRuns?.() ?? {}; return !!document.querySelector("#s3-stage canvas") && (r.fleet ?? 0) >= 1 && (r.approvals ?? 0) >= 1 && (r.scene ?? 0) >= 1; })()`);
+		if (ok) break;
+	}
+	await wait(5000);
+}
+/** One real window of `ms`: empty the call log, wait (running `during` meanwhile, if given), count. */
+async function t4window(ms = 60_000, during = null) {
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	const t0 = Date.now();
+	if (during) await during();
+	await wait(Math.max(0, ms - (Date.now() - t0)));
+	return t4counts();
+}
+// Each path's most in a 60 s window under the allocation (spec §12: approvals 10 s, delegations and lock 30 s, status 60 s, health,
+// watch, host and srs 120 s, the conversation list 30 s while the Agent shows, the fleet model 60 s, availability 300 s, backups
+// and patch status 60 s, vm-stats one per 10 s tick). A window can catch a job once more than its period gives (its phase).
+const T4_CEIL = { "/api/approvals": 7, "/api/delegations": 3, "/api/status": 2, "/api/view/lock": 3, "/api/view/health": 1, "/api/watch": 1, "/api/view/host": 1, "/api/view/srs": 1,
+	"/api/conversations/list": 3, "/api/view/vms": 2, "/api/view/inventory": 2, "/api/view/networks": 2, "/api/view/availability": 1, "/api/view/backups": 2, "/api/view/patch-status": 2, "/api/view/vm-stats": 7 };
+const t4over = (c) => Object.entries(c).filter(([p, n]) => n > (T4_CEIL[p] ?? 0)).map(([p, n]) => `${p} ${n} > ${T4_CEIL[p] ?? 0}`);
+
+await t3section("budget: Environment, band shown", async () => {
+	await t4load("theme=atlas&tab=environment&dock=agent&running=0");
+	const a = await t4window();
+	check("budget: idle and visible on Environment, at most 30 requests in a 60 s window", t4sum(a) <= 30 && t4sum(a) >= 15 && t4over(a).length === 0, `${t4sum(a)} a minute: ${t4show(a)}${t4over(a).length ? ` · over: ${t4over(a).join(", ")}` : ""}`);
+	// The motion switch (.) twice in a second window: pausing motion never pauses polling, and switching it reads nothing. Each
+	// press is watched for 1.5 s: every call in that time must belong to a scheduler job that ran in it (pollRuns), never to the
+	// press. (Comparing two windows' totals cannot show it: the 120 s jobs fall in every other window.)
+	const T4_JOB_PATHS = { approvals: ["/api/approvals"], delegations: ["/api/delegations"], conversations: ["/api/conversations/list"], fleet: ["/api/view/vms", "/api/view/inventory", "/api/view/networks"],
+		availability: ["/api/view/availability"], status: ["/api/status"], lock: ["/api/view/lock"], health: ["/api/view/health"], watch: ["/api/watch"], host: ["/api/view/host", "/api/view/srs"], scene: ["/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats"] };
+	const unowned = [];
+	const press = async () => {
+		const r0 = JSON.parse(await ev(`JSON.stringify(window.__mock.pollRuns())`)), n0 = await ev(`window.__mock.calls.length`);
+		await key("."); await wait(1500);
+		const r1 = JSON.parse(await ev(`JSON.stringify(window.__mock.pollRuns())`)), paths = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.slice(${n0}).map((c) => c.path.split("?")[0]))`));
+		const ran = Object.keys(r1).filter((k) => (r1[k] ?? 0) > (r0[k] ?? 0));
+		const ok = new Set(ran.flatMap((k) => T4_JOB_PATHS[k] ?? []));
+		unowned.push(...paths.filter((p) => !ok.has(p)));
+	};
+	const b = await t4window(60_000, async () => { await wait(15_000); await blur(); await press(); await wait(15_000); await press(); });
+	check("motion: . during the budget window does not change the request count", t4sum(b) <= 30 && unowned.length === 0 && t4over(b).length === 0 && (await ev(`document.documentElement.dataset.motion ?? "on"`)) !== "off",
+		`${t4sum(b)} with . pressed twice (${t4sum(a)} in the window before); calls after a press not from a job: ${unowned.join(", ") || "none"} · ${t4show(b)}`);
+	// Hidden for 60 s: nothing is asked, and the conversation stream stays open (an EventSource is not closed by a hidden tab).
+	await ev(`window.__mock.setHidden(true)`); await wait(3000);
+	const h = await t4window();
+	const streams = JSON.parse(await ev(`JSON.stringify(window.__mock.streamStates())`));
+	check("budget: 0 requests while hidden for 60 s, and the stream is not closed", t4sum(h) === 0 && streams.length >= 1 && streams.every((s) => s.readyState === 1), `${t4sum(h)} calls: ${t4show(h)} · streams ${JSON.stringify(streams)}`);
+	// Visible again: every job re-reads once, at once (each path exactly once within 6 s).
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	await ev(`window.__mock.setHidden(false)`); await wait(6000);
+	const v = await t4counts();
+	const want = ["/api/approvals", "/api/delegations", "/api/status", "/api/view/lock", "/api/view/health", "/api/watch", "/api/view/host", "/api/view/srs", "/api/conversations/list", "/api/view/vms", "/api/view/inventory", "/api/view/networks", "/api/view/availability", "/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats"];
+	const off = want.filter((p) => v[p] !== 1).map((p) => `${p} ${v[p] ?? 0}`).concat(Object.keys(v).filter((p) => !want.includes(p)).map((p) => `${p} (extra) ${v[p]}`));
+	check("budget: becoming visible re-reads each job exactly once", off.length === 0, off.length ? off.join(", ") : `${t4sum(v)} calls, one per path`);
+});
+await t3section("budget: Environment, band full", async () => {
+	await t4load("theme=atlas&tab=environment&dock=agent&running=0&band=full");
+	const f = await t4window();
+	check("budget: idle and visible on Environment with the band full, at most 30 requests in a 60 s window", (await bandNow()) === "full" && t4sum(f) <= 30 && t4sum(f) >= 15 && t4over(f).length === 0, `${t4sum(f)} a minute: ${t4show(f)}${t4over(f).length ? ` · over: ${t4over(f).join(", ")}` : ""}`);
+});
+await t3section("budget: 60 guests", async () => {
+	await t4load("theme=atlas&tab=environment&dock=agent&running=0&vms=60");
+	const s = await t4window();
+	check("budget: with #vms=60 still at most 30", (await rowNames()).length === 60 && t4sum(s) <= 30 && t4over(s).length === 0, `${(await rowNames()).length} rows · ${t4sum(s)} a minute: ${t4show(s)}`);
+});
+
+await t3section("chips", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	const txt = (id) => ev(`document.querySelector("#${id}")?.textContent ?? null`);
+	const shownEl = (id) => ev(`(() => { const e = document.querySelector("#${id}"); return !!e && e.getClientRects().length > 0 && !e.classList.contains("chip-off"); })()`);
+	const got = { lock: await txt("chip-lock"), window: await txt("chip-window"), health: await txt("chip-health"), model: await txt("chip-model"), watch: await txt("watch-tag") };
+	await key("z"); await wait(300);
+	const focusWin = { focus: await ev(`document.body.classList.contains("focus-workspace")`), shown: await shownEl("chip-window") };
+	await key("z"); await wait(300);
+	check("chips: lock, delegated window (visible with the dock hidden), health, model and Watch count show their fixture values",
+		got.lock === "lock · free" && got.window === "window · lab-03-setup" && got.health === "health · 5/5" && got.model === "model · local-llm" && got.watch === "watch · 1" && focusWin.focus === true && focusWin.shown === true,
+		JSON.stringify({ ...got, focusWin }));
+	// The stream chip: live; a transient drop says since when it reconnects; live again once the stream reopens.
+	const conv = await ev(`document.querySelector("#conv-title")?.textContent ?? "ops"`);
+	const s0 = await txt("chip-stream");
+	await ev(`window.__mock.dropStream(${JSON.stringify(conv)}, "transient", 2500)`); await wait(200);
+	const s1 = await txt("chip-stream");
+	await wait(3500);
+	const s2 = await txt("chip-stream");
+	check("chips: stream reads live, then 'reconnecting since HH:MM' after a drop, then live", s0 === "stream · live" && /^stream · reconnecting since \d\d:\d\d$/.test(s1 ?? "") && s2 === "stream · live", JSON.stringify([s0, s1, s2]));
+	// The agent chip: unknown while no live event has arrived on the current stream (a closed stream forgets it), then idle.
+	const a0 = await txt("chip-agent");
+	await ev(`window.__mock.dropStream(${JSON.stringify(conv)}, "closed")`); await wait(200);
+	const a1 = await txt("chip-agent");
+	await wait(4500);
+	const a2 = await txt("chip-agent");
+	check("chips: agent reads unknown until a live event arrives, then idle", a0 === "agent · idle" && a1 === "agent · unknown" && a2 === "agent · idle", JSON.stringify([a0, a1, a2]));
+});
+
+await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
+	// The longest realistic lock holder (a broker plan's holder text), a non-zero Watch count and the mock-up's own tag: every chip
+	// on show fits the header without overlap or clipping, and chips that cannot fit are SUMMARISED (+N, which lists them), never
+	// silently hidden. Checked at 2560 px (all fit: no +N), at 1440 px (either: the test window) and at 1180 px (summarised).
+	const LONG = "broker-plan:p-mxlqga0tf878a18d72 host_maintenance reboot (guests down, XO last, Arc checked)";
+	const room = (w) => ev(`(() => {
+		const t = document.querySelector("#status-tags"), r = t.getBoundingClientRect();
+		const on = [...t.querySelectorAll(".chip")].filter((c) => c.getClientRects().length && !c.classList.contains("chip-off"));
+		const boxes = on.map((c) => c.getBoundingClientRect());
+		const clipped = on.filter((c, i) => boxes[i].left < r.left - 0.5 || boxes[i].right > r.right + 0.5 || c.scrollWidth > c.clientWidth + 1).map((c) => c.id || c.textContent);
+		const overlap = boxes.some((b, i) => boxes.some((o, j) => j > i && b.left < o.right - 0.5 && o.left < b.right - 0.5));
+		const off = [...t.querySelectorAll(".chip.chip-off")].map((c) => c.textContent);
+		const more = document.querySelector("#chip-more"), moreOn = !!more && more.getClientRects().length > 0;
+		const listed = [...document.querySelectorAll("#chip-overflow .ov-item")].map((e) => e.textContent);
+		const hb = document.querySelector("header.top").getBoundingClientRect();
+		return { w: innerWidth, on: on.length, clipped, overlap, off, more: moreOn ? more.textContent : null, listed, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, sw: t.scrollWidth, cw: t.clientWidth };
+	})()`);
+	const ok = (x) => x.clipped.length === 0 && !x.overlap && x.headerFits && x.sw <= x.cw + 1
+		&& (x.off.length === 0 ? x.more === null : x.more === `+${x.off.length}` && x.listed.join("|") === x.off.join("|"));
+	const at = async (w) => {
+		await send("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: false });
+		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: ${JSON.stringify(LONG)} } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
+		const lockT = await ev(`document.querySelector("#chip-lock")?.title ?? ""`);
+		return { ...(await room(w)), lockTitle: lockT === `lock held by ${LONG}`, watch: await ev(`document.querySelector("#watch-tag")?.textContent ?? null`), mock: await ev(`!!document.querySelector("#mock-tag")`) };
+	};
+	const wide = await at(2560), mid = await at(1440), narrow = await at(1180);
+	check("chips: at 2560 px every chip fits (no +N), with the long lock holder, a Watch count and the mock-up tag", ok(wide) && wide.off.length === 0 && wide.more === null && wide.lockTitle && wide.watch === "watch · 1" && wide.mock, JSON.stringify(wide));
+	check("chips: at 1440 px the chips on show fit without overlap or clipping, and any that cannot are summarised by +N", ok(mid) && mid.lockTitle && mid.mock, JSON.stringify(mid));
+	check("chips: at 1180 px the overflow is summarised (+N lists the chips that do not fit; the stream and agent chips stay)", ok(narrow) && narrow.off.length > 0 && narrow.more === `+${narrow.off.length}`
+		&& (await ev(`["chip-stream", "chip-agent"].every((id) => !document.querySelector("#" + id).classList.contains("chip-off"))`)) === true, JSON.stringify(narrow));
+	// +N opens the rest (a disclosure), Esc closes it.
+	await ev(`document.querySelector("#chip-more")?.click(), true`); await wait(150);
+	const opened = { exp: await ev(`document.querySelector("#chip-more")?.getAttribute("aria-expanded") ?? null`), shown: await ev(`!document.querySelector("#chip-overflow")?.hidden`) };
+	await key("Escape"); await wait(150);
+	check("chips: +N is a disclosure that shows the summarised chips, and Esc closes it", opened.exp === "true" && opened.shown === true && (await ev(`document.querySelector("#chip-overflow").hidden`)) === true, JSON.stringify(opened));
+	await send("Emulation.clearDeviceMetricsOverride"); await wait(300);
+});
+
+await t3section("scene: stale vm-stats", async () => {
+	// vm-stats failing for 4 minutes (simFailing through failView, then the page's clock moved on by 4 min: ages jump without a
+	// real wait): the block whose figures are now 4 minutes old says so on its label, its traffic flow stops, and the caption
+	// says the flow data is stale.
+	await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 6000);
+	for (let t0 = Date.now(); Date.now() - t0 < 15_000 && Number(await ev(`document.querySelector("#s3-stage")?.dataset.netFlows ?? 0`)) === 0; ) await wait(500);
+	const before = { flows: Number(await ev(`document.querySelector("#s3-stage")?.dataset.netFlows ?? -1`)), cap: await ev(`document.querySelector("#s3-caption")?.textContent ?? ""`) };
+	await ev(`window.__mock.failView("vm-stats", true)`); await wait(1500);
+	await ev(`window.__mock.shiftClock(4 * 60_000 + 5000)`); await wait(2500);
+	const after = { flows: Number(await ev(`document.querySelector("#s3-stage")?.dataset.netFlows ?? -1`)), cap: await ev(`document.querySelector("#s3-caption")?.textContent ?? ""`),
+		ages: await ev(`[...document.querySelectorAll(".s3-lbl.vm .age")].map((e) => e.textContent).filter(Boolean).join("|")`) };
+	await ev(`window.__mock.failView("vm-stats", false)`);
+	check("scene: with vm-stats failing for 4 minutes (simFailing), a block's label reads '4 min old', its flow stops and the caption says 'flow data stale'",
+		before.flows > 0 && !/flow data stale/.test(before.cap) && after.ages.split("|").includes("4 min old") && after.flows === 0 && /flow data stale/.test(after.cap), JSON.stringify({ before, after }));
+});
+
+await t3section("evidence", async () => {
+	// The runtime evidence: a disclosure under the stream and agent chips. Plans: one just executed (no inventory after it yet),
+	// one with no end time at all, and the fixture's older ones (the inventory was collected after them).
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	const nowIso = await ev(`new Date().toISOString()`);
+	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t4justdone01", verb: "vm_clean_reboot", status: "done", summary: "T4 reboot web-03", created: ${JSON.stringify(nowIso)}, decision: { at: ${JSON.stringify(nowIso)} }, final_at: ${JSON.stringify(nowIso)} },
+		{ id: "p-t4notime0001", verb: "snapshot_create", status: "done", summary: "T4 snapshot with no time", created: null }), document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2000);
+	await ev(`document.querySelector("#runtime-btn")?.click(), true`); await wait(300);
+	const ev1 = await ev(`(() => { const e = document.querySelector("#evidence"); if (!e || e.hidden) return null; const row = (k) => e.querySelector('[data-ev="' + k + '"]')?.textContent ?? null;
+		const plan = (s) => [...e.querySelectorAll(".ev-plan")].find((p) => p.textContent.includes(s))?.textContent ?? null;
+		return { exp: document.querySelector("#runtime-btn").getAttribute("aria-expanded"), stream: row("stream"), agent: row("agent"), busy: row("busy"), model: row("model"), just: plan("T4 reboot web-03"), notime: plan("T4 snapshot with no time"), old: plan("Patch web-02") }; })()`);
+	check("evidence: the panel lists stream state with last event time, agent state from live, busy from /api/status with its read time, the model, and recent executed plans with 'verification pending' until the inventory is newer than the execution",
+		!!ev1 && ev1.exp === "true" && /live/.test(ev1.stream ?? "") && /last event \d\d:\d\d:\d\d/.test(ev1.stream ?? "") && /idle/.test(ev1.agent ?? "") && /no \(\/api\/status, read \d\d:\d\d:\d\d\)/.test(ev1.busy ?? "")
+		&& /local-llm:27b/.test(ev1.model ?? "") && /verification pending/.test(ev1.just ?? "") && /verification time unknown/.test(ev1.notime ?? "") && /inventory read after it/.test(ev1.old ?? ""), JSON.stringify(ev1));
+	// The inventory is collected after the plan: the next fleet read moves it from pending to read.
+	await ev(`(window.__mock.inventory.generated_at = new Date(Date.now() + 1000).toISOString(), document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500);
+	const just2 = await ev(`[...document.querySelectorAll("#evidence .ev-plan")].find((p) => p.textContent.includes("T4 reboot web-03"))?.textContent ?? null`);
+	check("evidence: once the inventory is newer than the plan's end, the plan reads 'inventory read after it'", /inventory read after it/.test(just2 ?? ""), just2 ?? "no row");
+	await key("Escape"); await wait(150);
+	check("evidence: Esc closes the panel and focus returns to its button", (await ev(`document.querySelector("#evidence").hidden`)) === true && (await ev(`document.activeElement?.id ?? null`)) === "runtime-btn");
 });
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

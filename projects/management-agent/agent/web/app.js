@@ -9,14 +9,16 @@
 //   netmap.js      NETWORK tab: one row per network with VM chips
 //   scene3d.js     the Environment view's scene band: a live 3D view of the environment (scene3d-layout.js, scene3d-gfx.js;
 //                  three.js loaded lazily)
-//   panels.js      status tags, rail host summary, host / backups / log / watch tabs
+//   poll.js        the ONE poll scheduler: every periodic read is a named job (Atlas Task 4; the idle budget, spec §12)
+//   runtime.js     the header's runtime pair (stream, agent) and status chips, the evidence panel, the shared reads (Task 4)
+//   panels.js      host / backups / log / watch tabs (and panelCache, the shared reads' copies)
 //   approvals.js   plans waiting for the owner (approved with Touch ID in the broker window; deny here)
 //   digest.js      DIGEST tab: the live view since the owner last looked, and the stored daily and weekly digests
 //   audit.js       AUDIT tab (roadmap 3.2): the broker's signed audit trail, its verification and the last records (read only)
 //   memory.js      MEMORY tab (roadmap 3.3): the confirmed incident memory triage reads and cites, open drafts' count (read only)
 //   shell.js       the header's views and More menu, the account menu, theme and density, the Environment view's band and the
 //                  one document keydown handler (KEYMAP) (Atlas phase 1 Task 3)
-//   app.js         (this file) conversations and their live stream (the dock's Agent pane), the refresh loop
+//   app.js         (this file) conversations and their live stream (the dock's Agent pane), the scheduler's job list
 //
 // Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
 //   /api/conversations                         names → ids (the rail)
@@ -33,12 +35,13 @@
 
 import { $, h, api, md, openStream, hooks, ago, initMotion, selection } from "./core.js";
 import { initDock, setDockMode, notify } from "./dock.js";
-import { renderFleet, fleetReady } from "./fleet.js";
+import { renderFleet, fleetReady, refreshAvailability } from "./fleet.js";
 import { initInspector, refreshInspector, inspectorOpen } from "./inspector.js";
-import { renderStatusTags, renderHostMini } from "./panels.js";
 import { approvals, renderApprovals } from "./approvals.js";
-import { fleet } from "./model.js";
-import { initShell, showView, currentView, refreshView, fleetOnShow } from "./shell.js";
+import { fleet, loadFleet } from "./model.js";
+import { every } from "./poll.js";
+import { initRuntime, setStream, noteStreamEvent, setAgent } from "./runtime.js";
+import { initShell, showView, currentView, refreshView } from "./shell.js";
 
 // ---- conversations and the live stream -----------------------------------------------------------------------
 // newConvPoll: the interval that waits for a new conversation to exist (see the #new-conv handler); at most one runs.
@@ -146,7 +149,7 @@ function renderLive(live) {
 	if (live.retry) kids.push(h("div", { class: "tools", text: `↻ model request failed, retrying: ${live.retry}` }));
 	// A parked change tool ("sleeping") is either waiting for the owner (a pending plan is shown above) or polling its job.
 	const what = (x) => x.status === "sleeping" ? (approvals.pending.length ? "waiting for your approval (above)" : "waiting (job running or approval settling)") : x.status;
-	if (running.some((x) => x.status === "sleeping")) renderApprovals();
+	if (running.some((x) => x.status === "sleeping")) renderApprovals({ windows: false });
 	if (running.length) kids.push(h("div", { class: "tools", text: running.map((x) => `↻ ${x.name}${x.status ? ` · ${what(x)}` : ""}`).join("   ") }));
 	kids.push(h("div", { class: "partial" }, live.partial ?? "", h("span", { class: "cursor" })));
 	box.replaceChildren(...kids);
@@ -173,6 +176,7 @@ function openConversation(name) {
 	state.seen.clear(); state.lastId = 0; state.retryMs = 3000;
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
 	state.stream?.close();
+	setAgent(null); // the new stream's first live event says what the agent is doing in this conversation
 	connect();
 	loadConversations().catch(() => {});
 }
@@ -180,18 +184,24 @@ function connect() {
 	const name = state.conv;
 	const es = openStream(`/api/conversations/${encodeURIComponent(name)}/stream?after=${state.lastId}`);
 	state.stream = es;
-	es.addEventListener("entries", (ev) => { if (state.conv === name) JSON.parse(ev.data).forEach(renderEntry); });
-	es.addEventListener("live", (ev) => { if (state.conv === name) renderLive(JSON.parse(ev.data)); });
-	es.addEventListener("gap", (ev) => { if (state.conv === name && !$("#transcript .gap")) $("#transcript").prepend(h("div", { class: "hint gap", text: `Earlier entries (before #${JSON.parse(ev.data).before}) are not shown: this conversation is long. Ask the agent, or use cli.ts entries, to read them.` })); });
-	es.onopen = () => { state.retryMs = 3000; };
+	// Atlas Task 4: the runtime chips (runtime.js) follow THIS stream only: an event or error of a stream already replaced is ignored.
+	const mine = () => state.stream === es;
+	es.addEventListener("entries", (ev) => { if (mine()) noteStreamEvent(); if (state.conv === name) JSON.parse(ev.data).forEach(renderEntry); });
+	es.addEventListener("live", (ev) => { const live = JSON.parse(ev.data); if (mine()) { noteStreamEvent(); setAgent(live); } if (state.conv === name) renderLive(live); });
+	es.addEventListener("gap", (ev) => { if (mine()) noteStreamEvent(); if (state.conv === name && !$("#transcript .gap")) $("#transcript").prepend(h("div", { class: "hint gap", text: `Earlier entries (before #${JSON.parse(ev.data).before}) are not shown: this conversation is long. Ask the agent, or use cli.ts entries, to read them.` })); });
+	es.onopen = () => { state.retryMs = 3000; if (mine()) setStream("live"); };
 	// EventSource reconnects with its original URL; reopen it ourselves so "after" is current (no duplicates either way: entries are de-duplicated by id).
 	// CLOSED means the server refused the stream (401 once the session ended or after a logout in another tab, 404
 	// for an unknown conversation), so it is not reopened blindly every 3 s (E080): ask /api/status once, which sends
 	// the page to the login page on a 401, and back off (3 s doubling to 60 s; reset when a stream opens). The timer
 	// reconnects only if this stream is still the current one: a conversation opened in the meantime has its own.
 	es.onerror = () => {
-		if (es.readyState !== EventSource.CLOSED || state.stream !== es) return;
-		api("/api/status").catch(() => {});
+		if (!mine()) return;
+		// Any error: the stream is reconnecting (the browser reopens a CONNECTING one by itself; a CLOSED one is reopened below), and
+		// what the agent is doing is unknown until the reopened stream's first live event.
+		setStream("reconnecting"); setAgent(null);
+		if (es.readyState !== EventSource.CLOSED) return;
+		api("/api/status").catch(() => { if (state.stream === es) setStream("offline"); });
 		const wait = state.retryMs; state.retryMs = Math.min(wait * 2, 60_000);
 		setTimeout(() => { if (state.stream === es) connect(); }, wait);
 	};
@@ -223,14 +233,32 @@ function askAbout(names, text) {
 	p.focus(); p.setSelectionRange(p.value.length, p.value.length);
 }
 
-// ---- the refresh loop -----------------------------------------------------------------------------------------------------
-/** The 60 s refresh: the view on show (in place for the fleet and network), and the selected guest's model-based sections. */
-async function refreshAll() {
-	if (currentView() !== "log") await refreshView(); // the log view is left alone (it is read top to bottom; a refresh would jump)
-	if (inspectorOpen()) {
-		if (!fleetOnShow() && currentView() !== "network") await renderFleet().catch(() => {}); // the inspector reads the fleet model
-		refreshInspector();
-	}
+// ---- the scheduler's jobs (Atlas Task 4; poll.js) ------------------------------------------------------------------------------
+// Budget (idle and visible on Environment, 29 guests; spec §12): the approvals list 10 s (6 a minute), the delegated windows 30 s
+// (2), the conversation list 30 s while the Agent shows (2), the fleet model 60 s (vms, inventory, networks: 3), availability
+// 300 s (0.2); runtime.js adds status 60 s (1), lock 30 s (2), health 120 s (0.5), the Watch count 120 s (0.5) and host + srs
+// 120 s (1); scene3d.js backups and patch status 60 s (2) and one vm-stats per 10 s tick (6). About 26 a minute, at most 30;
+// none while the page is hidden. The other views (host, watch, backups, digest, audit, memory) re-read every 60 s while on show.
+/** Is the Agent pane on show (the dock shows it, alone or in split, and focus mode has not hidden the dock)? */
+const agentShown = () => { const b = document.body; return (b.dataset.dock === "agent" || b.dataset.dock === "split") && !b.classList.contains("focus-workspace"); };
+/** Does anything on show read the fleet model (the table, the scene, the network view, an inspector)? */
+const fleetWanted = () => ["environment", "fleet", "network"].includes(currentView()) || Boolean(inspectorOpen());
+/** The fleet model's job: re-read it and repaint what shows it, in place (the log view is left alone: a refresh would jump). The
+ *  scene hears "vmh:shared" and redraws from the new model without asking again. */
+async function refreshFleet() {
+	const v = currentView();
+	if (v === "environment" || v === "fleet" || v === "network") await refreshView({ scene: false });
+	else await loadFleet().catch(() => {});
+	if (inspectorOpen()) refreshInspector();
+	document.dispatchEvent(new Event("vmh:shared"));
+}
+function startJobs() {
+	every("approvals", 10_000, () => renderApprovals({ windows: false }), { defer: true }); // a local file read at the broker: cheap
+	every("delegations", 30_000, () => renderApprovals({ list: false }), { defer: true });
+	every("conversations", 30_000, () => loadConversations(), { when: agentShown, defer: true });
+	every("fleet", 60_000, refreshFleet, { when: fleetWanted, defer: true });
+	every("availability", 300_000, refreshAvailability, { when: fleetWanted, defer: true });
+	every("view", 60_000, () => refreshView(), { when: () => !["environment", "fleet", "network", "log", "signals"].includes(currentView()), defer: true });
 }
 
 hooks.renderApprovals = renderApprovals;
@@ -309,13 +337,10 @@ $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidit
 initShell();
 initMotion();
 initDock(); initInspector();
+initRuntime(); // the chips and their reads (status, lock, health, Watch count, host: at the scheduler's next tick)
 await loadConversations().catch(() => {});
 openConversation(state.conv);
 showView(currentView());
-renderStatusTags(); renderHostMini().catch(() => {});
-// Polling pauses while the tab is hidden; health is cached for 5 minutes by the agent anyway.
-setInterval(() => { if (!document.hidden) renderStatusTags(); }, 120_000);
-setInterval(() => { if (!document.hidden) renderApprovals(); }, 5_000); // a local file read at the broker: cheap
-setInterval(() => { if (!document.hidden) renderHostMini().catch(() => {}); }, 60_000);
-setInterval(() => { if (!document.hidden) refreshAll(); }, 60_000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { renderStatusTags(); refreshAll(); } });
+renderApprovals(); // the list and the windows, once at start; then the scheduler's jobs
+// Every periodic read from here on is a poll.js job: none while the page is hidden, each re-read once when it is visible again.
+startJobs();

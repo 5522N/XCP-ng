@@ -34,7 +34,11 @@ export const badgeClass = (text) => /\b(unplanned|unexplained|planned)\s*$/.exec
 export const classTone = (cls) => (cls === "unplanned" ? "bad" : cls === "unexplained" ? "warn" : "");
 const isoOf = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 const minOf = (ms) => `${Math.round((ms ?? 0) / 60_000)} min`;
+/** When the availability figures were last read (0 = never). Atlas Task 4: they are read with the first fleet paint, then by the
+ *  scheduler's "availability" job (app.js) every 5 minutes, never with each fleet refresh (the figures move slowly). */
+let availAt = 0;
 async function loadAvailability() {
+	availAt = Date.now();
 	try {
 		const r = await view("availability", "?days=7");
 		if (r?.error) { avail.clear(); availError = String(r.error); return; }
@@ -424,12 +428,19 @@ export function focusCursorRow() { if (ui.cursor) ui.rowEls.get(`v:${ui.cursor}`
 
 /** Load the data and paint. Keeps the scroll position of the table (the reconcile keeps nodes; this is a guard for
  *  the rare full rebuild). */
+/** The scheduler's availability job (app.js, every 5 minutes while the fleet model is wanted): re-read the figures and repaint the
+ *  table in place if it is built. */
+export async function refreshAvailability() {
+	await loadAvailability();
+	if (ui.built && fleet.loadedAt) paint();
+}
 export async function renderFleet() {
 	const body = $("#tab-fleet");
 	if (!ui.built) buildSkeleton(body);
 	const sc = $("#fleet-scroll"), top = sc.scrollTop;
-	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—").
-	await Promise.all([loadFleet(), loadAvailability()]);
+	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—"). Read here
+	// only the first time (Atlas Task 4: then every 5 min, refreshAvailability).
+	await Promise.all([loadFleet(), availAt ? null : loadAvailability()]);
 	// Forget ticks for VMs that no longer exist.
 	for (const n of [...ui.selected]) if (!fleet.byName.has(n)) ui.selected.delete(n);
 	paint();

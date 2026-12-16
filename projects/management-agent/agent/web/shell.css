@@ -79,6 +79,27 @@ html[data-motion="off"] .env-handle::after { transition: none; }
 .top .tabs.views > .nav-item, .top .more-btn { padding: 6px 7px; }
 @media (max-width: 1800px) { .top .tabs.views > .nav-item .kbd, .top .more-btn .kbd, .top .focus-btn .focus-word, .top .menu-mark { display: none; } }
 
+/* ---- the runtime pair and the status chips (Atlas Task 4, runtime.js) ---------------------------------------------------
+   The pair (stream, agent) is one button that opens the evidence panel; the chips after it are laid out by runtime.js: a chip
+   that does not fit gets .chip-off and is listed under +N (#chip-more), never clipped (the row's overflow is only a guard).
+   .tag sets display, which beats the hidden attribute: hidden chips need the rule below. */
+.top .status-chips { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--sp-1); min-width: 0; overflow: hidden; flex: 0 1 auto; }
+.top .chip, .top .chip-more { flex: none; }
+/* Header chips are a little tighter than the bundle's tags (2 px less padding each side, half the tracking): the row needs the room. */
+.top .chip, .top .chip-more { padding: 3px 6px; letter-spacing: .03em; gap: 5px; }
+.top .chip[hidden], .top .chip.chip-off, .top .chip-more[hidden] { display: none; }
+.chip-pair { display: flex; align-items: center; gap: var(--sp-1); padding: 0; border: 0; background: transparent; cursor: pointer; flex: none; font: inherit; color: inherit; }
+.chip-pair[aria-expanded="true"] .chip { border-color: var(--ink); }
+.chip-pair:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.evidence { min-width: 380px; max-width: 540px; gap: var(--sp-1); }
+.evidence .ev-row { display: grid; grid-template-columns: 10ch minmax(0, 1fr); gap: var(--sp-2); padding: 2px var(--sp-1); }
+.evidence .ev-row > .label { color: var(--muted); }
+.evidence .ev-val, .evidence .ev-plan { font-family: var(--font-mono); font-size: var(--label-size); overflow-wrap: anywhere; }
+.evidence .ev-plans { display: grid; gap: 2px; padding: 0 var(--sp-1); }
+.evidence .ev-plan.pending { color: var(--warning-text); }
+.chip-overflow { left: auto; right: 0; min-width: 200px; }
+.chip-overflow .ov-item { justify-content: flex-start; }
+
 /* ---- the dock ---------------------------------------------------------------------------------------------------- */
 .dock { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; border-left: var(--rule); }
 .dock-bar { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border-bottom: var(--rule); min-width: 0; }

@@ -20,11 +20,12 @@
 
 import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks, selection } from "./core.js";
 import { fleet } from "./model.js";
+import { every } from "./poll.js";
 import { setDockLabel } from "./dock.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone } from "./fleet.js";
 
 const TABS = { overview: "overview", patch: "patch", processes: "processes", performance: "performance", snapshots: "snapshots", activity: "activity", safety: "safety", history: "history" };
-const insp = { name: null, uuid: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), statsTimer: 0, seq: 0 };
+const insp = { name: null, uuid: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), seq: 0 };
 
 export const inspectorOpen = () => insp.name;
 /** The fleet row of the guest on show: by uuid first (a rename keeps it), by name only when no uuid is known. Null when the
@@ -372,9 +373,10 @@ function showInspectorTab(k) {
 const paneShown = () => Boolean($("#insp-dock")?.getClientRects().length);
 /** Poll vm-stats every 10 s, only while the inspector is on the performance tab, its pane is on show and the page is visible
  *  (a guest selected while the dock shows the Agent costs no polling). */
+// Atlas Task 4: a job of the console's one scheduler (poll.js), registered again (its 10 s restarted) whenever the guest or the
+// section changes; its condition keeps it at 0 requests on any other section, with the pane hidden or the page hidden.
 function armStats() {
-	clearInterval(insp.statsTimer); insp.statsTimer = 0;
-	if (insp.name && insp.tab === "performance") insp.statsTimer = setInterval(() => { if (!document.hidden && paneShown()) paintTab(true); }, 10_000);
+	every("inspector-stats", 10_000, () => paintTab(true), { when: () => Boolean(insp.name) && insp.tab === "performance" && paneShown(), defer: true });
 }
 
 /** Draw the inspector on a VM (the selection's listener calls this; it never moves the keyboard focus: an explicit open
@@ -420,7 +422,7 @@ function follow(vm, source) {
 		return;
 	}
 	if (!insp.name) return;
-	insp.name = null; insp.uuid = null; clearInterval(insp.statsTimer); insp.seq++;
+	insp.name = null; insp.uuid = null; insp.seq++; // (the stats job's condition ends with insp.name)
 	paintEmpty(); setOpen(null); setDockLabel("");
 }
 /** Start following the workspace selection (app.js calls this once at start). */

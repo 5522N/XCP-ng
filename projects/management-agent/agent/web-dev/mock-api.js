@@ -239,7 +239,11 @@ function mockDigest(p, url) {
 	return Object.hasOwn(MOCK_DIGEST[kind], id) ? json(MOCK_DIGEST[kind][id]) : json({ error: `no ${kind} digest ${id}` }, 404);
 }
 
+/** Atlas Task 4 (the idle budget): every call mockApi answers, in order, as { path, method, at } (at = Date.now() when it was
+ *  asked). The ui-test clears it (calls.length = 0) at the start of a window and counts the paths in it. */
+export const callLog = [];
 export async function mockApi(path, opts = {}) {
+	callLog.push({ path: String(path), method: opts.method ?? "GET", at: Date.now() });
 	const url = new URL(path, "http://mock.invalid");
 	if (url.pathname === "/api/ui/client-error" || url.pathname === "/api/ui/logout") return json({ ok: true });
 	const p = url.pathname, method = opts.method ?? "GET", body = opts.body ? JSON.parse(opts.body) : {};
@@ -528,6 +532,8 @@ export function mockStream(url) {
 	const g = gen; setTimeout(() => open(g), OPEN_MS);
 	return es;
 }
+/** Atlas Task 4: every stream not yet closed, as [{ conv, readyState }] (the hidden-tab check: a hidden tab keeps its stream). */
+export const streamStates = () => [...streams].map((es) => ({ conv: es.conv, readyState: es.readyState }));
 /** Drop every open stream of a conversation: "transient" (default; reconnects after ms, default 3 s, with the ORIGINAL
  *  after and replays, duplicates included) or "closed" (stays CLOSED). → how many streams were dropped */
 export function dropStream(conv, mode = "transient", ms = 3000) {

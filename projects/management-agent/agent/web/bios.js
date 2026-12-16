@@ -17,6 +17,7 @@
 
 import { $$, h, view, fmtDate } from "./core.js";
 import { experimentChart } from "./metrics.js";
+import { every } from "./poll.js";
 
 const MIN = 60_000, DAY = 86_400_000;
 const fin = (x) => typeof x === "number" && Number.isFinite(x);
@@ -186,8 +187,8 @@ function fanBars(r, rep) {
 }
 
 /** The running experiment: phase strip (host cycle → watch with its countdown → result, or back-out), live readings. It
- *  re-reads the view every 30 s and counts down every 15 s while it is on the page and the tab is visible; its timer ends
- *  once the card has left the page. */
+ *  re-reads the view every 30 s and counts down every 15 s while it is on the page and the tab is visible (poll.js job
+ *  "bios-run", idle once the card has left the page). */
 function runningCard(rn, rule) {
 	const watchMin = rule?.watch_min ?? 30;
 	const at = rn.phase === "experiment" ? 0 : rn.phase === "watch" ? 1 : rn.phase === "backout" || rn.phase === "done" ? 2 : -1;
@@ -206,17 +207,15 @@ function runningCard(rn, rule) {
 		h("div", { class: "rp-head" }, h("span", { class: "rp-name mono", text: `${rn.setting ?? "?"} → ${rn.value ?? "?"}` }), h("span", { class: "tag bx-live", text: rn.status === "resuming" ? "resuming" : "running" })),
 		h("div", { class: "hint mono", text: `${rn.plan} · the owner's Stop is on the plan's running card (approvals)` }),
 		strip, figure("live watch", 1, `°C · ${rn.readings_tail?.length ?? 0} readings`, box, legend));
-	let seen = false;
-	const born = Date.now();
-	const timer = setInterval(async () => {
-		// Ends once the card has been on the page and left it, or if it never reached the page within a minute.
-		if (card.isConnected) seen = true; else { if (seen || Date.now() - born > 60_000) clearInterval(timer); return; }
-		if (document.hidden) return;
+	// Atlas Task 4: a job of the console's one scheduler (poll.js) instead of an own timer. One job for the one running card
+	// (a newer card registers the same name and replaces it); it runs only while this card is on the page, never while the page
+	// is hidden (poll.js), and the re-read replaces the whole section (and with it the card, which ends this job's condition).
+	every("bios-run", TICK_MS, async () => {
 		setCd();
 		if ((Date.now() - (card.__last ?? 0)) < REFRESH_MS) return;
 		card.__last = Date.now();
-		try { const sec = $$("#bios")[0]; if (sec) sec.replaceWith(biosBlock(await view("bios"))); clearInterval(timer); } catch { /* the next tick tries again */ }
-	}, TICK_MS);
+		try { const sec = $$("#bios")[0]; if (sec) sec.replaceWith(biosBlock(await view("bios"))); } catch { /* the next tick tries again */ }
+	}, { when: () => card.isConnected, defer: true });
 	card.__last = Date.now();
 	return card;
 }

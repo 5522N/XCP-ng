@@ -18,8 +18,8 @@
 // the 3D scene (mock-sim.js) runs only with sim=1.
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
-import { MOCK_RESTORE_SHOT, MOCK_MISC } from "./fixtures.js";
-import { mockApi, mockStream, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
+import { MOCK_RESTORE_SHOT, MOCK_MISC, MOCK_INVENTORY } from "./fixtures.js";
+import { mockApi, callLog, streamStates, mockStream, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -37,6 +37,9 @@ if (hash.size) {
 	put("vmh-dock-split", JSON.stringify(hash.get("split") === "1"));
 	put("vmh-dock-w-agent", "null"); put("vmh-dock-w-insp", "null");
 	if (/^[0-9]{3,4}$/.test(hash.get("dw") ?? "")) put(dockMode === "inspector" ? "vmh-dock-w-insp" : "vmh-dock-w-agent", hash.get("dw"));
+	// Atlas Task 4: running=0 starts with no running host plans. Each running plan's card reads its job lines every 5 s while
+	// it is on show, which is not an idle console; the idle-budget checks load with running=0 and say so.
+	if (hash.get("running") === "0") MOCK_MISC.approvals.running = [];
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 
@@ -57,7 +60,16 @@ document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout"))
 media.restoreShot = (uuid) => { shotLog.push(uuid); return MOCK_RESTORE_SHOT; };
 // Final review I4: memoryLog (history queries) and openMemory (a report citation's link, for an entry that is not current).
 // (Atlas Task 2 fix round 1: renameVm, and selection() reads the workspace selection, a module-scoped value in the bundle.)
-window.__mock = { apiCount: (prefix) => apiLog.filter((p) => p.startsWith(prefix)).length, reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
+// Atlas Task 4: calls (mock-api.js callLog: every call with its time; a test empties it with calls.length = 0), callCounts()
+// (the calls since it was emptied, counted per path without the query string, as one small object for the DevTools protocol),
+// misc and inventory (the fixtures' MOCK_MISC and MOCK_INVENTORY, so a test can set the lock holder, add a recent plan or move the
+// inventory's collection time), streamStates() (mock-api.js), pollRuns() (poll.js through hooks: each job's run count) and shiftClock(ms) (moves Date.now()
+// by ms from now on: ages computed by the console jump without a real wait; timers are not touched).
+const realNow = Date.now.bind(Date);
+let clockShift = 0;
+Date.now = () => realNow() + clockShift;
+const callCounts = () => { const out = {}; for (const c of callLog) { const k = c.path.split("?")[0]; out[k] = (out[k] ?? 0) + 1; } return out; };
+window.__mock = { calls: callLog, callCounts, misc: MOCK_MISC, inventory: MOCK_INVENTORY, streamStates, pollRuns: () => hooks.pollRuns(), shiftClock: (ms) => { clockShift += Number(ms) || 0; return clockShift; }, apiCount: (prefix) => apiLog.filter((p) => p.startsWith(prefix)).length, reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
 
 // A visible marker among the header's status chips (data-keep: panels.js's chip refresh keeps it), and the scripted view once the
 // console has started.
