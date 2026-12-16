@@ -1,6 +1,7 @@
 // units-test.mjs: DEV ONLY. Node unit checks of the console's import-clean (pure) web modules, no browser (Atlas phase 2; spec
 // "Import-clean modules for Node tests"). It starts with chat-logic.js (Task 9: following(), the pill and return-point labels, the
-// anchor arithmetic, the switcher's "new activity" rule, the entries/live subscriber registry) and grows in Tasks 11-13.
+// anchor arithmetic, the switcher's "new activity" rule, the entries/live subscriber registry) and grows in Tasks 11-13. Since Task 15
+// it also runs richtext-units-test.mjs and chartblock-units-test.mjs (each still runs alone too) and checks chartblock's scope hook.
 //
 //   node projects/management-agent/agent/web-dev/units-test.mjs      (exit code = number of failures)
 //
@@ -229,6 +230,33 @@ check("agentWord: control characters in a reason become spaces", L.agentWord({ b
 		check(`chips: at most CHIP_CAP (${R.CHIP_CAP}) id chips per entry; the rest stay text, parsed quickly (${ms.toFixed(0)} ms)`, n === R.CHIP_CAP && ms < 200, `${n} chips`);
 	}
 	check("chips: INERT_CTX (the activity strip's) carries no chip or find hook", !("onPlan" in R.INERT_CTX) && !("onMemory" in R.INERT_CTX) && !("onFind" in R.INERT_CTX) && !("vmNames" in R.INERT_CTX));
+}
+
+// ---- Atlas Task 15: chartblock.js's scope hook (the fallback swap tells chat.js which node to watch) ----------------------------------
+{
+	const C = await import("../web/chartblock.js");
+	const f = () => {};
+	check("chart scope: no onReplace unless one is given; a given function is kept, anything else is dropped",
+		C.chartScope().onReplace === null && C.chartScope({ onReplace: f }).onReplace === f && C.chartScope({ onReplace: "x" }).onReplace === null);
+	const sc = C.chartScope(); sc.used = 4;
+	C.releaseBlocks(null, sc); C.releaseBlocks({}, sc);
+	check("chart scope: releaseBlocks with no DOM root gives nothing back and does not throw", sc.used === 4);
+}
+
+// ---- Atlas Task 15: the two wave A unit suites run as part of this one (one command for the "pure web modules" row) ----------------
+// richtext-units-test.mjs (Task 12: parseRich, linkTarget, langOf, tokenise) and chartblock-units-test.mjs (Task 14: the chart
+// spec, caption, window, budget, coverage and load with a fake fetch) keep their own files and can still run alone; here each runs
+// as a child process with its output shown, and a failing suite counts as (at least) one failure.
+{
+	const { spawnSync } = await import("node:child_process");
+	const { fileURLToPath } = await import("node:url");
+	for (const f of ["richtext-units-test.mjs", "chartblock-units-test.mjs"]) {
+		const r = spawnSync(process.execPath, [fileURLToPath(new URL(`./${f}`, import.meta.url))], { encoding: "utf8" });
+		const lines = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n");
+		const ok = (l) => /^(PASS|ok)\s/.test(l) && !/^PASS (chartblock|richtext) units:/.test(l); // (a suite's own summary line is shown)
+		for (const l of lines) if (!ok(l)) console.log(`  ${f}: ${l}`);
+		check(`suite: ${f} passes (${lines.filter(ok).length} passing checks)`, r.status === 0, r.status === 0 ? "" : `exit ${r.status}`);
+	}
 }
 
 console.log(`${failures ? "FAIL" : "PASS"} units-test: ${failures} failure(s)`);

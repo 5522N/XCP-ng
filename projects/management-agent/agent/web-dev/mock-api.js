@@ -6,20 +6,37 @@
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
 import { MOCK_VMS, mockBios, mockAudit, mockMemory, mockMemoryHistory, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST, MOCK_EXPLAIN, MOCK_LONG_RUN } from "./fixtures.js";
+import { RICH_EVERY, RICH_HOSTILE } from "./richtext-fixtures.js";
+import { MOCK_CHART_TEXTS } from "./chart-fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
 const TRIAGE = [{ id: 1, role: "user", text: "Alert from guard: sbx-alpha-03 probed 14 ports on the backend network." }, { id: 2, role: "assistant", text: "**Lead:** the probes came from a port scanner started inside the sandbox at 18:51. It was contained (paused) at 18:52; nothing reached the backend VMs. Releasing it needs the owner's Touch ID." }];
+// Atlas Task 15: the "rich" conversation: every construct, the hostile text, a 20-line code block with a tool call whose arguments
+// run past the card's 120-character summary, its JSON result, and an owner line full of markdown characters (shown as typed).
+const RICH_LONG_CODE = "A long block:\n\n```bash\n" + Array.from({ length: 20 }, (_, i) => `if true; then echo "line ${i + 1}"; fi # c`).join("\n") + "\n```";
+const RICH_CALL_ARGS = { name: "web-01", command: "journalctl -u nginx --since '-2h' --no-pager | tail -n 200", reason: "the owner asked why nginx restarted twice this morning", window: "w-mock0001" };
+const RICH_CONV = [{ id: 1, role: "user", text: "Show me every construct, then the hostile one." }, { id: 2, role: "assistant", text: RICH_EVERY }, { id: 3, role: "assistant", text: RICH_HOSTILE },
+	{ id: 4, role: "assistant", text: RICH_LONG_CODE, tool_calls: [{ name: "vm_exec", arguments: RICH_CALL_ARGS }] },
+	{ id: 5, role: "toolResult", tool: "vm_exec", text: JSON.stringify({ exit: 0, lines: 2, out: ["nginx restarted", "nginx restarted"] }) },
+	{ id: 6, role: "user", text: "**not bold** `not code` # not a heading [not](https://example.org/) <b>x</b>" }];
 const transcripts = new Map([["ops", MOCK_TRANSCRIPT.slice()], ["triage", TRIAGE], ["lab-03-setup", []], ["old-drill", [{ id: 1, role: "user", text: "Run the restore drill on test-arch-01." }]],
 	// Task 3b: a per-incident triage conversation (read-only in the console; the agent refuses messages to it).
 	["incident-guard-web-01-1", [{ id: 1, role: "assistant", text: "SUMMARY: expected: a planned scan of web-01." }]],
 	// Atlas phase 2 Task 8: a 450-entry conversation (the stream opens on its newest 200 with a gap; older pages by ?before=).
-	["long-run", MOCK_LONG_RUN.slice()]]);
+	["long-run", MOCK_LONG_RUN.slice()],
+	// Atlas Task 15: the rich-text fixtures (Task 12) and the chart blocks (Task 14) as durable assistant entries, each in a
+	// conversation of its own so ops's counts stay as they were and "seven" is alone in its view (six drawn, the seventh capped).
+	// "charts" holds the absolute, relative and unknown blocks and the paragraph that only CLAIMS the console's provenance.
+	["rich", RICH_CONV],
+	["charts", [{ id: 1, role: "user", text: "Chart the CPUs, the inlet and the controller." }, { id: 2, role: "assistant", text: MOCK_CHART_TEXTS.absolute }, { id: 3, role: "assistant", text: MOCK_CHART_TEXTS.relative },
+		{ id: 4, role: "assistant", text: MOCK_CHART_TEXTS.unknown }, { id: 5, role: "assistant", text: MOCK_CHART_TEXTS.claim }]],
+	["charts-seven", [{ id: 1, role: "user", text: "Seven charts at once." }, { id: 2, role: "assistant", text: MOCK_CHART_TEXTS.seven }]]]);
 // Archiving (agent src/archive.ts): "old-drill" starts archived by the automatic sweep; the rules mirror the agent's
 // (ops refused, unknown names refused, a message restores). lastUsed: hours since each conversation was used.
 const PROTECTED = ["ops", "watch", "triage"];
 const archived = new Map([["old-drill", { at: new Date(Date.now() - 2 * 86400_000).toISOString(), by: "auto" }]]);
-const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130, "incident-guard-web-01-1": 2, "long-run": 1 };
+const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130, "incident-guard-web-01-1": 2, "long-run": 1, rich: 1.5, charts: 1.6, "charts-seven": 1.7 };
 // Atlas Task 9: last_active is fixed at load time (T0 minus lastUsedH) and moves only when an entry is recorded (touched), as the
 // agent's does; computing it from "now" on every read made every conversation look freshly active to the switcher's activity dot.
 const T0 = Date.now();
@@ -249,6 +266,9 @@ export const callLog = [];
 /** Atlas Task 9 fix round 1: list reads to fail (n), and the delay (ms) of a ?before= entries read. */
 export const convReadFail = { n: 0 };
 export const entriesDelay = { ms: 0 };
+/** Atlas Task 15: the delay (ms) of a metrics DATA read (?series=; never the ?list=1 read), so a test can scroll while a chart
+ *  block's data is on its way and check where the reader is once it grows in place (ruling T9-e). */
+export const metricsDelay = { ms: 0 };
 export async function mockApi(path, opts = {}) {
 	callLog.push({ path: String(path), method: opts.method ?? "GET", at: Date.now() });
 	const url = new URL(path, "http://mock.invalid");
@@ -291,7 +311,7 @@ export async function mockApi(path, opts = {}) {
 			case "inventory": return json({ ...MOCK_INVENTORY, running: Date.now() < refresh.runningUntil });
 			case "networks": return json(MOCK_NETWORKS);
 			case "hardware": return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : MOCK_MISC.hardware);
-			case "metrics": return mockMetrics(url);
+			case "metrics": if (metricsDelay.ms && url.searchParams.has("series")) await delay(metricsDelay.ms); return mockMetrics(url);
 			case "availability": case "outages": case "arc-gaps": {
 				availLog.push(`${verb}${url.search}`);
 				if (availVariant.v === "error") return json({ error: "availability unavailable" });

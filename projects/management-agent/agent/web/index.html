@@ -2,11 +2,13 @@
 <!-- index.html: the vmh000 management agent console (PLAN.md phases 4-5; changes need the owner's approval).
      Atlas shell (phase 1 Tasks 2 and 3): the header (views, More and account menus), the workspace (environment (default:
      the 3D scene above the fleet), fleet, signals, host, watch, and network, backups, log, digest, audit and memory under
-     More) and the resizable right-hand dock holding the VM inspector or the agent (conversation switcher, approvals,
-     transcript, composer). Behaviour is in app.js and the ES modules it imports (core, model, dock, fleet, inspector, netmap,
-     panels, approvals, reviews, digest, audit, memory, shell); styling in app.css, shell.css (the header, the grid and the dock), the
-     Atlas theme (atlas.css, the default) and the Intersect tokens (no inline styles or scripts:
-     the Content-Security-Policy forbids them). -->
+     More) and the resizable right-hand dock holding the VM inspector or the agent (conversation switcher, reviews strip,
+     transcript, activity strip, composer). Behaviour is in app.js and the ES modules it imports (core, model, poll, dock, fleet,
+     inspector, netmap, scene3d, panels, runtime, approvals, reviews, digest, audit, memory, chat with chat-logic, activity,
+     richtext, highlight and chartblock, composer with drafts, palette, shell; app.js's header lists them); styling in app.css,
+     shell.css (the header, the grid, the dock, the chat's rich text, tool cards, chart blocks and motion), the Atlas theme
+     (atlas.css, the default, and the motion tokens) and the Intersect tokens (no inline styles or scripts: the
+     Content-Security-Policy forbids them). -->
 <html lang="en-GB" data-theme="atlas" data-density="compact">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -158,7 +160,8 @@
       <!-- Atlas Task 9 (chat.js): the transcript is ONE scroll container (focusable: Home, End, PageUp and PageDown scroll it). It
            follows new entries only at the bottom; scrolled up, the "N new" pill counts them and the return point takes the reader
            back. "load earlier" (the old gap hint) reads older entries 100 at a time. The pill and the return point float over the
-           transcript's row (their wrapper holds the row), so they never move it. -->
+           transcript's row (their wrapper holds the row), so they never move it. Agent entries are rich text with id chips, tool
+           cards and chart blocks; an arriving entry fades in and the pill slides in (Task 15), never under the motion switch. -->
       <div class="transcript-wrap">
         <div class="transcript" id="transcript" tabindex="0" role="log" aria-label="Conversation transcript" aria-live="polite">
           <button type="button" class="btn ghost gap load-earlier" id="load-earlier" hidden>load earlier entries</button>

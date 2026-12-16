@@ -31,7 +31,28 @@
 // Environment view with its scene band no longer full); the selection, the ticks, the open row and the dock stay as they were.
 // When the fleet model is re-read (model.js "vmh:fleet"), find buttons whose name has left the fleet are removed (the name
 // stays text), in the transcript and in the views kept for other conversations; bodies drawn before the first fleet read are
-// drawn again once, so the start's backlog gets its find buttons too. Chart blocks are not wired here yet (Task 15).
+// drawn again once, so the start's backlog gets its find buttons too.
+//
+// Chart blocks (Atlas Task 15; chartblock.js, spec §5.3 and §12 Q4): each conversation view keeps ONE chartblock scope (its six
+// lazily fetched charts, its series list, its observer), made with the view and reset only when the view's nodes are thrown away
+// (a gap restart, eviction). A kept view that is switched away and back keeps its scope, so a block still waiting to come into
+// view draws when it does (a reset on every open would leave those blocks dead). The RichCtx gives richtext.js chart:
+// richChart(scope); richtext.js calls it only for a CLOSED fence whose info string is exactly `chart` (ruling IA-1), and the
+// activity strip's INERT_CTX has no chart hook. A body drawn again after the first fleet read gives its blocks' slots back first
+// (releaseBlocks). A block grows in place when its data lands (ruling T9-e): a ResizeObserver on the frames keeps a reader at the
+// bottom at the bottom and, for a reader scrolled up, takes a growth above the box's top edge back out of scrollTop, so the
+// first visible line stays where it was.
+//
+// Tool calls and results (spec §5.3, Task 12's chat part, built here in Task 15): each call is a collapsed card (<details>) with
+// the tool's name and its arguments as JSON cut to 120 characters; opening it shows the full arguments as highlighted JSON. A
+// tool result keeps its <details> with its size, and shows highlighted JSON when opened (plain text when it is not JSON or is
+// larger than richtext.js's HL_LIMIT). Highlighting happens on first open only, so a long transcript costs nothing for results
+// nobody opens. A compaction summary is a folded card "earlier conversation compacted" (<details>, closed). Every <details>
+// opening or closing re-measures "following" (the toggle listener below).
+//
+// Motion (spec §5.4, Task 15): an entry that arrives while the view is on show and already holds entries carries the class
+// "enter" until its fade-and-rise (shell.css, 160 ms, opacity and transform only, so offsets and the one-read batch rule are
+// untouched) has run; the backlog of a newly opened view, a re-attached view and load-earlier pages never animate.
 //
 // The switcher (#conv-switch over #conv-pop, Atlas Task 2) lists every conversation with its last activity, a "new activity" dot
 // (last_active later than when this page last showed it; a conversation this page has never shown counts from the page's start;
@@ -51,7 +72,9 @@
 
 import { $, h, api, ApiError, openStream, hooks, ago } from "./core.js";
 import { fleet } from "./model.js";
-import { renderRich } from "./richtext.js";
+import { renderRich, HL_LIMIT } from "./richtext.js";
+import { tokenise } from "./highlight.js";
+import { chartScope, resetScope, richChart, releaseBlocks } from "./chartblock.js";
 import { searchFleet } from "./fleet.js";
 import { setDockMode } from "./dock.js";
 import { every } from "./poll.js";
@@ -102,9 +125,11 @@ let layoutReads = 0;
  * follow: the reader is at the bottom; anchor: { id, off } the first visible entry and its offset from the box's top, when not
  * following; pill: new entries not yet seen (scrolled up); ret: the return point { id, off }; placeholder: the "new conversation"
  * hint of a name not yet created (dropped when the conversation is opened for real); usedAt: when it was last on show (eviction);
- * gen: bumped when a gap restarts the view in place (fix round 1, Minor 2), so a load-earlier read started before it is dropped.
+ * gen: bumped when a gap restarts the view in place (fix round 1, Minor 2), so a load-earlier read started before it is dropped;
+ * charts: its chartblock scope (Task 15); rich: its RichCtx, made again when the fleet model is re-read ({ at, ctx }).
  */
-const newView = (name) => ({ name, nodes: [], seen: new Set(), lastId: 0, oldest: null, more: false, loading: false, follow: true, anchor: null, pill: 0, ret: null, placeholder: false, usedAt: Date.now(), gen: 0 });
+const newView = (name) => ({ name, nodes: [], seen: new Set(), lastId: 0, oldest: null, more: false, loading: false, follow: true, anchor: null, pill: 0, ret: null, placeholder: false, usedAt: Date.now(), gen: 0,
+	charts: chartScope({ onReplace: swapChart }), rich: null });
 const views = new Map();
 let cur = null; // the view on show
 let T = null, EARLIER = null; // #transcript and #load-earlier (set in initChat)
@@ -113,7 +138,7 @@ let T = null, EARLIER = null; // #transcript and #load-earlier (set in initChat)
 function evict() {
 	if (views.size <= MAX_VIEWS) return;
 	const old = [...views.values()].filter((v) => v !== cur).sort((a, b) => a.usedAt - b.usedAt);
-	for (const v of old.slice(0, views.size - MAX_VIEWS)) views.delete(v.name);
+	for (const v of old.slice(0, views.size - MAX_VIEWS)) { resetScope(v.charts); views.delete(v.name); }
 }
 /** Is the transcript laid out (the Agent pane on show)? A hidden box measures 0 and must not be read as a place. */
 const laidOut = () => { layoutReads++; return T.clientHeight > 0; };
@@ -187,36 +212,125 @@ function findName(name) {
 	if (hooks.fleetOnShow()) return;
 	if (hooks.currentTab() === "environment") hooks.setSceneBand("shown"); else hooks.showTab("fleet");
 }
-/** The RichCtx for durable entries, made again only when the fleet model was re-read (its names are those of that read). */
-let richMemo = null;
-function richCtx() {
-	if (richMemo?.at !== fleet.loadedAt) {
-		richMemo = { at: fleet.loadedAt, ctx: { vmNames: new Set(fleet.byName.keys()), onPlan: (id) => hooks.openReview(id), onMemory: (id) => hooks.openMemory(id), onFind: findName } };
+/**
+ * The RichCtx for a view's durable entries (null: one with no chart hook, for a caller with no view), made again only when the
+ * fleet model was re-read (its names are those of that read). Its chart hook draws into the view's own scope, and every frame it
+ * makes is watched for growth (watchChart).
+ */
+function richCtx(v) {
+	if (v?.rich && v.rich.at === fleet.loadedAt) return v.rich.ctx;
+	const ctx = { vmNames: new Set(fleet.byName.keys()), onPlan: (id) => hooks.openReview(id), onMemory: (id) => hooks.openMemory(id), onFind: findName };
+	if (v) {
+		const draw = richChart(v.charts);
+		ctx.chart = (spec, raw) => { const n = draw(spec, raw); if (n) watchChart(n); return n; };
+		v.rich = { at: fleet.loadedAt, ctx };
 	}
-	return richMemo.ctx;
+	return ctx;
 }
-/** A rich body: rendered with the current RichCtx. Drawn before the first fleet read, it keeps its source to be drawn again
+/** A rich body: rendered with the view's RichCtx. Drawn before the first fleet read, it keeps its source to be drawn again
  *  once the names are known (data-rich-early; reconcileNames). */
-function richBody(text) {
+function richBody(text, ctx) {
 	const body = h("div", { class: "body rich" });
-	body.append(renderRich(text, richCtx()));
+	body.append(renderRich(text, ctx));
 	if (!fleet.loadedAt) { body.dataset.richEarly = "1"; body.__richSrc = text; }
 	return body;
 }
-/** Every place entry nodes live: the transcript and the detached nodes of the views kept for other conversations. */
-const entryRoots = () => [T, ...[...views.values()].filter((v) => v !== cur).flatMap((v) => v.nodes)].filter(Boolean);
+/** Where a view's entry nodes live: the transcript for the view on show, its detached nodes for the others. */
+const rootsOf = (v) => (v === cur ? [T] : v.nodes).filter(Boolean);
 /** Remove the find buttons whose name is no longer in the fleet (the name's text stays). */
 function pruneFinds() {
-	for (const r of entryRoots()) for (const b of r.querySelectorAll(".rt-find")) if (!fleet.byName.has(b.dataset.name)) b.remove();
+	for (const v of views.values()) for (const r of rootsOf(v)) for (const b of r.querySelectorAll(".rt-find")) if (!fleet.byName.has(b.dataset.name)) b.remove();
 }
-/** After a fleet read: draw the bodies made before the first read again, then prune the gone names. */
+/**
+ * After a fleet read: draw the bodies made before the first read again, then prune the gone names. A chart block already made in
+ * such a body is REUSED by the redraw (matched by its fence's text, in order), so it keeps its slot, its state and its data and is
+ * never fetched twice; a block the redraw does not reuse gives its slot back (releaseBlocks).
+ */
 function reconcileNames() {
 	if (!fleet.loadedAt) return;
-	for (const r of entryRoots()) for (const b of r.querySelectorAll(".body[data-rich-early]")) {
+	for (const v of views.values()) for (const r of rootsOf(v)) for (const b of r.querySelectorAll(".body[data-rich-early]")) {
 		const src = b.__richSrc; delete b.dataset.richEarly; b.__richSrc = undefined;
-		if (typeof src === "string") b.replaceChildren(renderRich(src, richCtx()));
+		if (typeof src !== "string") continue;
+		const old = new Map(); // fence text → the blocks made for it, in order
+		for (const n of b.querySelectorAll("figure.chartblock, [data-chart=fallback]")) if (typeof n.__chartRaw === "string") (old.get(n.__chartRaw) ?? old.set(n.__chartRaw, []).get(n.__chartRaw)).push(n);
+		const base = richCtx(v);
+		const frag = renderRich(src, { ...base, chart: (spec, raw) => old.get(raw)?.shift() ?? base.chart(spec, raw) });
+		releaseBlocks(b, v.charts); // (the reused blocks have moved into frag: only the others are still under b)
+		b.replaceChildren(frag);
 	}
 	pruneFinds();
+}
+
+// ---- chart blocks growing in place (ruling T9-e) --------------------------------------------------------------------------------
+/** Each chart frame's height as last seen on show (border box, px). */
+const chartH = new WeakMap();
+let growRO = null; // made in initChat
+/** Watch a chart frame's size (a frame made before initChat is never on show, so it needs no watching). */
+function watchChart(n) { growRO?.observe(n); }
+/** chartblock.js swapped a frame for its code fallback (an unknown series): watch the new node from the old one's height, so the
+ *  swap itself counts as growth (or shrinkage). */
+function swapChart(old, node) {
+	if (!growRO) return;
+	growRO.unobserve(old);
+	if (chartH.has(old)) chartH.set(node, chartH.get(old));
+	growRO.observe(node);
+}
+/**
+ * Chart frames changed size. Only frames on show count (a detached view's or a hidden pane's report 0 and are skipped without
+ * being recorded, so re-attaching them is no growth). Following: back to the bottom. Scrolled up: a frame whose top is above the
+ * box's top edge pushed everything below it down by its change, so scrollTop takes that change back (the transcript has
+ * overflow-anchor: none, so the browser does not); a frame lower down moves nothing on show. Then the anchor is measured again,
+ * as the toggle listener does.
+ */
+function onChartResize(items) {
+	if (!cur || !laidOut()) return;
+	layoutReads++;
+	const top = T.getBoundingClientRect().top;
+	let shift = 0, changed = false;
+	for (const it of items) {
+		const n = it.target;
+		if (!n.isConnected || !T.contains(n)) continue;
+		const now = it.borderBoxSize?.[0]?.blockSize ?? n.offsetHeight;
+		if (!now) continue;
+		const before = chartH.get(n);
+		chartH.set(n, now);
+		if (before === undefined || Math.abs(now - before) < 0.5) continue;
+		changed = true;
+		if (!cur.follow && n.getBoundingClientRect().top < top) shift += now - before;
+	}
+	if (!changed) return;
+	if (cur.follow) { toBottom(); return; }
+	if (shift) T.scrollTop = Math.max(0, T.scrollTop + shift);
+	cur.anchor = firstVisible();
+}
+
+// ---- tool calls and results (spec §5.3) -----------------------------------------------------------------------------------------
+/** A tool call's arguments in one line, cut to 120 characters (an ellipsis takes the last). */
+export const CALL_SUMMARY = 120;
+function callSummary(args) {
+	let s;
+	try { s = JSON.stringify(args ?? {}) ?? "{}"; } catch { s = "{…}"; }
+	return s.length > CALL_SUMMARY ? `${s.slice(0, CALL_SUMMARY - 1)}…` : s;
+}
+/** Fill a <pre> with highlighted JSON (span.hl-* text nodes, as richtext.js's code blocks) or, over HL_LIMIT, plain text. */
+function fillJson(pre, text) {
+	if (text.length > HL_LIMIT) { pre.textContent = text; return; }
+	const frag = document.createDocumentFragment();
+	for (const t of tokenise("json", text)) frag.append(t.c ? h("span", { class: `hl-${t.c}`, text: t.t }) : document.createTextNode(t.t));
+	pre.replaceChildren(frag);
+}
+/** One tool call: a collapsed card (name and the cut arguments); opened, the full arguments as highlighted JSON (built then). */
+function callCard(c) {
+	const pre = h("pre", { class: "code call-args-full" });
+	const d = h("details", { class: "call" },
+		h("summary", {}, h("span", { class: "name", text: String(c?.name ?? "") }), " ", h("span", { class: "call-args", text: callSummary(c?.arguments) })), pre);
+	d.addEventListener("toggle", () => {
+		if (!d.open || pre.firstChild) return;
+		let full;
+		try { full = JSON.stringify(c?.arguments ?? {}, null, 2) ?? "{}"; } catch { full = "{…}"; }
+		fillJson(pre, full);
+	});
+	return d;
 }
 
 // ---- entries -------------------------------------------------------------------------------------------------------------------
@@ -225,26 +339,39 @@ function reconcileNames() {
  * Pure apart from the RichCtx it reads: no de-duplication, scroll or state. The node carries data-id = the entry id. The
  * assistant and compaction bodies are rich text (richtext.js, Atlas Task 13); everything else stays as it is.
  */
-export function renderEntry(e) {
+export function renderEntry(e, ctx = richCtx(null)) {
 	let node = null;
 	// A compaction summary (pi-durable kind "pi.compaction") is stored as a USER message that wraps the model-written summary in
 	// a fixed sentence and <summary> tags. It is the agent's own text, not the owner's: shown as its own block, rendered as
 	// markdown like an agent reply (richtext.js: text nodes only), without the wrapper.
 	if (e.kind === "pi.compaction") {
 		const body = String(e.text ?? "").replace(/^[^\n]*compacted into the following summary:\s*/, "").replace(/^\s*<summary>\s*/, "").replace(/\s*<\/summary>\s*$/, "");
-		node = h("div", { class: "msg compaction" }, h("span", { class: "label", text: `earlier conversation compacted · summary · #${e.id}` }), richBody(body));
+		node = h("details", { class: "msg compaction" }, h("summary", { class: "label", text: `earlier conversation compacted · summary · #${e.id}` }), richBody(body, ctx));
 	} else if (e.role === "user") node = h("div", { class: "msg user" }, h("span", { class: "label", text: `you · #${e.id}` }), h("div", { class: "body", text: e.text ?? "" }));
 	else if (e.role === "assistant") {
 		node = h("div", { class: "msg agent" }, h("span", { class: "label", text: `agent · #${e.id}` }));
-		if (e.text) node.append(richBody(e.text));
-		if (e.tool_calls?.length) node.append(h("div", { class: "calls" }, e.tool_calls.map((c) => h("div", {}, "→ ", h("span", { class: "name", text: c.name }), ` ${JSON.stringify(c.arguments ?? {})}`))));
+		if (e.text) node.append(richBody(e.text, ctx));
+		if (e.tool_calls?.length) node.append(h("div", { class: "calls" }, e.tool_calls.map(callCard)));
 	} else if (e.role === "toolResult") {
-		let pretty = e.text ?? "";
-		try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch {}
-		node = h("details", { class: `result${e.is_error ? " err" : ""}` }, h("summary", { text: `${e.tool}${e.is_error ? " · error" : ""} · ${(pretty.length / 1024).toFixed(1)} KB` }), h("pre", { class: "code", text: pretty }));
+		let pretty = e.text ?? "", json = false;
+		try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); json = true; } catch {}
+		const pre = h("pre", { class: "code", text: pretty });
+		node = h("details", { class: `result${e.is_error ? " err" : ""}` }, h("summary", { text: `${e.tool}${e.is_error ? " · error" : ""} · ${(pretty.length / 1024).toFixed(1)} KB` }), pre);
+		// Highlighted on first open (plain text until then, and for a result that is not JSON).
+		if (json) node.addEventListener("toggle", () => { if (node.open && !pre.querySelector("span")) fillJson(pre, pretty); });
 	}
 	if (node) node.dataset.id = String(e.id);
 	return node;
+}
+
+/** How long an arriving entry keeps its "enter" class: its fade-and-rise (160 ms) and some slack. Removed afterwards, so the node
+ *  never animates again when its view is re-attached. */
+const ENTER_MS = 400;
+function markEnter(n) {
+	n.classList.add("enter");
+	const done = () => n.classList.remove("enter");
+	n.addEventListener("transitionend", (ev) => { if (ev.target === n) done(); });
+	setTimeout(done, ENTER_MS);
 }
 
 /**
@@ -253,6 +380,7 @@ export function renderEntry(e) {
  * Scrolled up: the pill counts the new nodes and nothing moves.
  */
 function addEntries(v, list) {
+	const had = v.lastId > 0; // (a fresh view's backlog, or one restarted by a gap, never animates)
 	const fresh = [];
 	for (const e of Array.isArray(list) ? list : []) {
 		if (!Number.isSafeInteger(e?.id)) continue;
@@ -262,9 +390,11 @@ function addEntries(v, list) {
 	if (!fresh.length) return;
 	if (v.oldest === null) v.oldest = fresh[0].id;
 	if (v === cur) emitEntries(v.name, fresh);
-	const nodes = fresh.map(renderEntry).filter(Boolean);
+	const ctx = richCtx(v);
+	const nodes = fresh.map((e) => renderEntry(e, ctx)).filter(Boolean);
 	if (!nodes.length) return;
 	if (v !== cur) { v.nodes.push(...nodes); return; }
+	if (had) for (const n of nodes) markEnter(n);
 	const frag = document.createDocumentFragment();
 	frag.append(...nodes);
 	T.append(frag);
@@ -293,6 +423,7 @@ function onGap(v, before) {
 	else if (before > v.lastId + 1) {
 		for (const n of (v === cur ? [...T.children].filter((x) => x !== EARLIER) : v.nodes)) n.remove();
 		Object.assign(v, { nodes: [], seen: new Set(), lastId: 0, oldest: before, more: true, follow: true, anchor: null, pill: 0, ret: null, gen: v.gen + 1 });
+		resetScope(v.charts); // (its blocks went with the nodes: six slots again for the backlog)
 	} else return;
 	if (v === cur) { paintEarlier(); paintFloats(); }
 }
@@ -315,7 +446,8 @@ async function loadEarlier() {
 	for (const e of list) v.seen.add(e.id);
 	if (list.length) v.oldest = Math.min(v.oldest, ...list.map((e) => e.id));
 	v.more = j?.more === true && list.length > 0;
-	const nodes = list.sort((a, b) => a.id - b.id).map(renderEntry).filter(Boolean);
+	const ctx = richCtx(v);
+	const nodes = list.sort((a, b) => a.id - b.id).map((e) => renderEntry(e, ctx)).filter(Boolean);
 	if (v !== cur) { v.nodes.unshift(...nodes); return; }
 	// Measure the first visible entry BEFORE any change above it (the new nodes, and the button that may now go), then put it back.
 	const a = laidOut() ? firstVisible() : null;
@@ -564,11 +696,12 @@ export async function initChat() {
 	// The box itself changed size (the dock was resized, shown again or split; the activity strip's row is fixed, so a run never
 	// resizes it): keep the reader's place.
 	new ResizeObserver(() => { boxH = T.clientHeight; if (cur && laidOut()) restorePlace(cur); }).observe(T);
+	growRO = new ResizeObserver(onChartResize); // chart blocks growing in place (Task 15, ruling T9-e)
 	// Content that grows or shrinks IN PLACE fires no scroll event and does not change the box (fix round 1, Important 1): a reader
 	// at the bottom who opens a tool result is no longer at the bottom, and the next entry must leave them there. A <details>
 	// opening or closing (tool results, the only entries that change size after they are drawn today) fires "toggle", which does
 	// not bubble: listened for in the capture phase on the transcript. The re-measure happens here, not in addEntries, so a batch
-	// still costs one layout read. (Task 14's chart blocks will grow in place too: they must tell this module the same way.)
+	// still costs one layout read. (Chart blocks grow in place too: onChartResize, Task 15.)
 	T.addEventListener("toggle", () => {
 		if (!cur || !laidOut()) return;
 		layoutReads++;

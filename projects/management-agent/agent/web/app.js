@@ -20,23 +20,40 @@
 //   shell.js       the header's views and More menu, the account menu, theme and density, the Environment view's band and the
 //                  one document keydown handler (KEYMAP) (Atlas phase 1 Task 3)
 //   chat.js        the dock's Agent pane: the conversation switcher, the live stream and the transcript (Atlas Task 9;
-//                  its pure rules in chat-logic.js)
+//                  its pure rules in chat-logic.js): rich agent entries, tool cards, chart blocks, entry motion (Tasks 13, 15)
+//   chat-logic.js  the transcript's pure rules (following, labels, anchoring) and the entries/live subscriber registry
+//   activity.js    the Agent dock's activity strip: the run in progress, its tools and partial answer (Atlas Task 10)
+//   drafts.js      the composer's drafts store and the send's pure rules (Atlas Task 11)
+//   richtext.js    safe rich text for agent entries: a fixed element set built with createElement, link rules, id chips
+//                  and "find <name>" (Atlas Tasks 12, 13); highlight.js its tokeniser for code blocks and tool JSON
+//   chartblock.js  ```chart blocks in agent entries: drawn by the console from the broker's metrics route, six per view,
+//                  lazily, with a provenance caption (Atlas Task 14); metrics.js draws the chart itself
+//   palette.js     the command palette (⌘K / Ctrl-K): views, actions, guests, conversations (Atlas Task 6)
 //   composer.js    the composer: drafts per conversation (drafts.js), context chips and askAbout, sends with their state,
 //                  Check and Retry (Atlas Task 11)
 //   app.js         (this file) the explicit-open hook, the scheduler's job list, the start order
 //
 // Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
-//   /api/conversations                         names → ids (the rail)
-//   /api/conversations/<name>/stream?after=ID  Server-Sent Events: "entries" (new transcript entries)
-//                                              and "live" (busy, partial answer, running tools)
+//   /api/conversations                         names → ids (a new conversation's wait)
+//   /api/conversations/list                    the switcher: last activity, archived, protected (Atlas Task 9)
+//   POST /api/conversations/archive|restore    archive or restore conversations (the switcher's select)
+//   /api/conversations/<name>/stream?after=ID  Server-Sent Events: "entries" (new transcript entries), "gap" (the backlog
+//                                              was cut at 200) and "live" (busy, partial answer, running tools)
+//   /api/conversations/<name>/entries?before=  older entries for "load earlier" (Atlas Task 7)
 //   POST /api/conversations/<name>/messages    send a message (wait_s 0: the stream shows the answer)
-//   /api/view/<verb>                           broker read verbs for the panels (vms, inventory, networks, host, …)
+//   /api/view/<verb>                           broker read verbs for the panels (vms, inventory, networks, host, …);
+//                                              /api/view/metrics also for chart blocks in agent entries (Atlas Task 14)
 //   POST /api/inventory/refresh                collect the inventory now (read-only on the guests)
 //   /api/approvals, POST …/<plan>/deny   (phase 5) plans waiting for the owner (approve: the broker window, roadmap 3.2)
-// Safety: every string from the server is inserted as text (textContent) or through esc(); the small markdown
-// renderer escapes first and only then adds a fixed set of tags.
+// Safety: every string from the server is inserted as text (textContent) or through esc(); agent entries go through
+// richtext.js, which builds a fixed element set with createElement and text nodes only (no innerHTML for model text); the
+// Log view's small markdown renderer escapes first and only then adds a fixed set of tags.
 //
-// Keys: shell.js (KEYMAP), one document handler; see its header for the list.
+// Keys: shell.js (KEYMAP), one document handler; see its header for the list. Views F N E H B L W D A M S (N B L D A M also
+// under More), the dock C (Agent) and I (Inspector), Z focus mode, V the scene band, "." motion, ⌘K / Ctrl-K the palette, "/"
+// the fleet search, j k x [ ] 1-8 Esc X Enter; Home/End/PageUp/PageDown scroll the transcript when it has focus (chat.js).
+// Motion: core.js initMotion (the "." switch, html[data-motion]) and prefers-reduced-motion stop every transition (atlas.css's
+// tokens, shell.css's chat rules); pausing motion never pauses polling.
 
 import { $, hooks, initMotion, selection } from "./core.js";
 import { initDock, setDockMode, notify } from "./dock.js";

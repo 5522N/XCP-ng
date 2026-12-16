@@ -213,8 +213,9 @@ export const selection = {
 };
 
 // ---- hooks between modules --------------------------------------------------------------------------------------
-// app.js and shell.js set these at start; modules call them instead of importing app.js or shell.js (no import cycles, and
-// the mock-up bundle can concatenate the modules in a fixed order: shell comes after every view module).
+// The module named with each hook sets it at start; modules call them instead of importing a module that comes LATER in the
+// bundle (no import cycles, and the mock-up bundle can concatenate the modules in a fixed order: build-mockup.mjs ORDER, where
+// shell and app come after every view module). Each default below is a no-op, so a hook called before its module ran does nothing.
 //   showTab(name)          switch the workspace's view (shell.js showView; Atlas Task 3)
 //   openInspector(vm)      an EXPLICIT open (vm = a name or { uuid, name }; uuid first): select the VM and switch the dock to the Inspector (Atlas Task 2; Enter on a row,
 //                          the 3D card's "open in inspector", a network chip); a plain selection is selection.set()
@@ -225,7 +226,7 @@ export const selection = {
 //                          composer.js comes after chat.js in the bundle: Atlas Task 11)
 //   renderApprovals(opts?) re-read the approvals list and redraw the reviews tray (reviews.js refreshReviews since Atlas Task 5;
 //                          the name is kept: approvals.js's deny, withdraw and revoke and inspector.js's STOP call it)
-//   openReview(planId)     open the reviews tray on one plan (reviews.js; richtext's plan chips, later tasks)
+//   openReview(planId)     open the reviews tray on one plan (reviews.js; richtext's plan chips in the transcript, Atlas Task 13)
 //   currentTab()           the view on show (shell.js currentView): environment, fleet, signals, host, watch, network, …
 //   fleetOnShow()          is the fleet table on show (Fleet, or Environment unless its scene band is full; shell.js)? Ask
 //                          this, never currentTab() === "fleet", wherever the question is "can the owner see the table"
@@ -233,10 +234,18 @@ export const selection = {
 //                          "full height" button)
 //   notify(text)           a short note in the header's notice line (e.g. "db-01 is no longer in Xen Orchestra")
 //   openReport(id)         open an incident report's view in the Watch tab (panels.js sets it; the mock-up's &report=)
-//   openMemory(id)         open the Memory tab on one entry (memory.js sets it; an incident report's citation links)
-//   openConversation(name) show a conversation in the chat column (app.js sets it; an explanation's "explain-…" link)
+//   openMemory(id)         open the Memory tab on one entry (memory.js sets it; an incident report's citation links, richtext's
+//                          memory chips in the transcript, Atlas Task 13)
+//   openConversation(name) show a conversation in the Agent dock (chat.js sets it, Atlas Task 9; an explanation's "explain-…"
+//                          link, the palette's conversations)
 //   views()                the views in the header's order, [{ id, key, label, more }] (shell.js VIEWS; the palette, Atlas Task 6)
-//   conversations()        the conversation rows the switcher lists, [{ name, id, archived, … }] (app.js; the palette, Atlas Task 6)
+//   conversations()        the conversation rows the switcher lists, [{ name, id, archived, … }] (chat.js; the palette, Atlas Task 6)
+//   setWatchCount(n), refreshShared(), windowsChanged(), approvalsChanged()
+//                          runtime.js (Atlas Task 4): the Watch chip's count, a re-read of the shared sources (the scene's
+//                          vmh:refresh), the delegated-window chip and the evidence panel after the approvals changed
+//   pollRuns()             poll.js: each job's run count (the mock-up's window.__mock.pollRuns; the idle-budget checks)
+//   chatStats(), activityStats()
+//                          chat.js and activity.js: their counters for the tests (window.__mock.chatStats / activityStats)
 /** URLs of signed-in media the console shows as images (an <img> asks with the session cookie). The mock-up replaces these
  *  with data: URLs, since a file:// page has no agent to ask (mock-shim.js). */
 /** Roadmap 3.2: the broker's own approval page and passkey page (served by the broker on the Mac, never by the agent; every

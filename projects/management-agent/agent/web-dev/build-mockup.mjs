@@ -48,7 +48,9 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // Atlas Task 11: drafts (the composer's drafts store and the send's pure rules; imports nothing) right after dock; composer (the
 // composer, drafts and sends; imports core, dock, chat-logic, chat and drafts) after chat (ruling T9-c), before palette, shell (which
 // imports its clearDrafts for Sign out) and app.
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
+// Atlas Task 15: richtext-fixtures and chart-fixtures (Tasks 12 and 14's fixture texts; they import nothing) before mock-api, which
+// serves them as the "rich", "charts" and "charts-seven" conversations.
+const ORDER = [["core", WEB], ["fixtures", DEV], ["richtext-fixtures", DEV], ["chart-fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops
@@ -76,7 +78,11 @@ const CSS_ORDER = [["intersect", "fonts"], ["intersect", "tokens"], [".", "atlas
 for (const [dir, n] of CSS_ORDER) if (!existsSync(join(WEB, dir, `${n}.css`))) throw new Error(`${dir}/${n}.css is listed in CSS_ORDER but missing`);
 const css = CSS_ORDER.map(([dir, n]) => readFileSync(join(WEB, dir, `${n}.css`), "utf8")).join("\n")
 	.replace(/url\("\.\.\/fonts\/([A-Za-z0-9-]+\.ttf)"\)/g, (_m, f) => font(f));
-const js = `const __m = {};\n${ORDER.map(([n, dir]) => transform(n, readFileSync(join(dir, `${n}.js`), "utf8"))).join("\n")}`;
+// The hostile rich-text fixture (Atlas Task 15) holds "</script" inside its string literals: written "<\/script" there (the same
+// string in JS), so the inline module element cannot end early. Only that dev file is rewritten; anywhere else the check below
+// still refuses the bundle.
+const srcOf = (n, dir) => { const t = readFileSync(join(dir, `${n}.js`), "utf8"); return n === "richtext-fixtures" ? t.replace(/<\/(script)/gi, "<\\/$1") : t; };
+const js = `const __m = {};\n${ORDER.map(([n, dir]) => transform(n, srcOf(n, dir))).join("\n")}`;
 // The inline module must not contain "</script" (a string in the code could end the element early).
 if (/<\/script/i.test(js)) throw new Error("the bundle contains </script");
 // three.js for the 3D tab (web/vendor, two ES modules: three.module.min.js imports ./three.core.min.js). The bundler

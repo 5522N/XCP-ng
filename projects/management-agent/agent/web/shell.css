@@ -285,7 +285,7 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .rich a { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; word-break: break-all; unicode-bidi: isolate; direction: ltr; }
 /* Review C1: a link is its own left-to-right island, so no bidi control in the text around it can reorder the URL a reader
    sees. (richtext.js also shows every bidi control as a visible escape and links nothing on a line holding one.) */
-.rt-bidi { font-family: var(--font-mono); font-size: 0.85em; color: var(--warning, var(--muted)); unicode-bidi: isolate; }
+.rt-bidi { font-family: var(--font-mono); font-size: 0.85em; color: var(--warning-text, var(--muted)); unicode-bidi: isolate; } /* (-text: 4.5:1 in light too, Task 15) */
 .rich :not(pre) > code { font-family: var(--font-mono); font-size: 0.9em; padding: 0 3px; border-radius: 2px; background: var(--chip, var(--inset)); }
 /* Ids and names (Atlas Task 13; review 001-01 "find, not identity"). An id chip (plan p-…, memory m…) is a quiet mono button
    that reads as the id itself; a "find <name>" button is visibly a search (dashed edge, the word "find"), set after the name's
@@ -306,7 +306,7 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 /* Code blocks: a head row (language label, copy, wrap), then an optional line-number gutter beside the pre. */
 .rt-code { margin: 8px 0; border: 1px solid var(--hairline); border-radius: 3px; background: var(--inset); color: var(--ink); overflow: hidden; }
 .rt-code-head { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--hairline); }
-.rt-code-lang { font-family: var(--font-mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: auto; }
+.rt-code-lang { font-family: var(--font-mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); margin-right: auto; } /* (ink-2: muted is under 4.5:1 on the inset in light, Task 15) */
 .rt-code-head button { font-family: var(--font-mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; background: none; border: 1px solid var(--hairline); border-radius: 2px; color: var(--ink-2); padding: 1px 6px; cursor: pointer; }
 .rt-code-head button:hover, .rt-code-head button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink-2); }
 .rt-code-head button:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 1px; }
@@ -315,25 +315,28 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .rt-code pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* The gutter is one text node ("1\n2\n…"): numbers are never copied with the code. Wrapped lines no longer line up with
    it, so it is hidden while wrap is on. */
-.rt-lines { margin: 0; padding: 8px 8px 8px 12px; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; white-space: pre; text-align: right; color: var(--faint); user-select: none; border-right: 1px solid var(--hairline); }
+.rt-lines { margin: 0; padding: 8px 8px 8px 12px; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; white-space: pre; text-align: right; color: var(--ink-2); user-select: none; border-right: 1px solid var(--hairline); }
 .rt-code-body:has(> pre.wrap) > .rt-lines { display: none; }
-.rt-note { font-family: var(--font-mono); font-size: 12px; color: var(--muted); padding: 0 12px 6px; }
+.rt-note { font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); padding: 0 12px 6px; } /* (line numbers above and this note: text, so ink-2, never faint or muted on the inset; Task 15) */
 
-/* Highlight classes (highlight.js tokenise → span.hl-<class>). Syntax colours are for code only (house rule). */
-.hl-kw { color: var(--syn-purple); }
-.hl-str { color: var(--syn-teal); }
-.hl-num { color: var(--syn-amber); }
-.hl-com { color: var(--syn-comment); font-style: italic; }
-.hl-key { color: var(--syn-blue); }
+/* Highlight classes (highlight.js tokenise → span.hl-<class>). Syntax colours are for code only (house rule). Atlas Task 15's
+   style audit (rich entries and tool JSON on show in all three themes) found the raw --syn-* tokens under 4.5:1 on the code
+   block's inset (purple 4.3 in atlas and dark, teal, blue and amber lower in light): each is mixed 30 % toward --ink, which
+   moves it away from the background in every theme (ink is the theme's text colour), as app.css does for the status words. */
+.hl-kw { color: color-mix(in oklab, var(--syn-purple) 70%, var(--ink)); }
+.hl-str { color: color-mix(in oklab, var(--syn-teal) 70%, var(--ink)); }
+.hl-num { color: color-mix(in oklab, var(--syn-amber) 70%, var(--ink)); }
+.hl-com { color: color-mix(in oklab, var(--syn-comment) 60%, var(--ink)); font-style: italic; } /* (60 %: the comment grey is the dimmest; 70 % left dark at 4.4:1) */
+.hl-key { color: color-mix(in oklab, var(--syn-blue) 70%, var(--ink)); }
 .hl-op { color: var(--ink-2); }
-.hl-var { color: var(--syn-rose); }
-.hl-add { color: var(--success, var(--syn-teal)); }
-.hl-del { color: var(--error, var(--syn-rose)); }
-.hl-hunk { color: var(--syn-blue); }
-.hl-lvl-err { color: var(--error, var(--syn-rose)); }
-.hl-lvl-warn { color: var(--warning, var(--syn-amber)); }
-.hl-lvl-info { color: var(--syn-blue); }
-.hl-ts { color: var(--muted); }
+.hl-var { color: color-mix(in oklab, var(--syn-rose) 70%, var(--ink)); }
+.hl-add { color: var(--success-text, var(--syn-teal)); }
+.hl-del { color: var(--error-text, var(--syn-rose)); }
+.hl-hunk { color: color-mix(in oklab, var(--syn-blue) 70%, var(--ink)); }
+.hl-lvl-err { color: var(--error-text, var(--syn-rose)); }
+.hl-lvl-warn { color: var(--warning-text, var(--syn-amber)); }
+.hl-lvl-info { color: color-mix(in oklab, var(--syn-blue) 70%, var(--ink)); }
+.hl-ts { color: var(--ink-2); }
 
 /* -- Chart blocks (web/chartblock.js; Task 14): a console-owned surface, distinct from assistant prose (an inset panel with
  *    a hairline and a mono label row). The chart's own SVG classes (trend-svg, ch-*) and the legend (trend-legend) are the
@@ -369,7 +372,11 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .palette-list { list-style: none; margin: 0; padding: 0; overflow: auto; min-height: 0; display: grid; align-content: start; gap: 1px; }
 .palette-list [role="option"] { display: grid; grid-template-columns: 13ch minmax(0, 1fr) auto; align-items: baseline; gap: var(--sp-2);
   padding: var(--sp-1) var(--sp-2); border-radius: var(--r-sm); cursor: pointer; color: var(--ink); }
-.palette-list [role="option"][aria-selected="true"] { background: var(--chip); box-shadow: inset 2px 0 0 var(--accent); }
+/* The selected option: the chip background and an accent rule on its left edge (a border, not an inset shadow: the house style has
+   no shadows, Task 15's audit). Every option carries the 2 px edge, so selecting one moves nothing. */
+.palette-list [role="option"] { border-left: 2px solid transparent; }
+.palette-list [role="option"][aria-selected="true"] { background: var(--chip); border-left-color: var(--accent); }
+.palette-list [role="option"][aria-selected="true"] :is(.pal-kind, .pal-hint) { color: var(--ink-2); } /* (muted on the chip is 4.4:1 in light) */
 .palette-list .pal-kind, .palette-list .pal-hint { font-family: var(--font-mono); font-size: var(--label-size); color: var(--muted); }
 .palette-list .pal-kind { text-transform: uppercase; letter-spacing: .06em; }
 .palette-list .pal-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -400,3 +407,33 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .draft-line { color: var(--warning-text); flex: none; }
 .send-line[hidden], .draft-line[hidden], .send-act[hidden] { display: none; }
 .send-act { flex: none; }
+
+/* ---- tool cards, the folded compaction card and the chat's motion (Atlas Task 15; spec §5.3 and §5.4, chat.js) -------------------- */
+/* A tool call: a collapsed card, the tool's name and its arguments cut to 120 characters on one line; opened, the full arguments as
+   highlighted JSON (span.hl-*, the same classes as richtext.js's code blocks). A tool result keeps app.css's details.result look. */
+.calls { gap: var(--sp-1); }
+details.call { max-width: 78ch; }
+details.call > summary { cursor: pointer; list-style: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+details.call > summary::-webkit-details-marker { display: none; }
+details.call > summary::before { content: "→ "; }
+details.call[open] > summary::before { content: "↓ "; }
+details.call > summary:focus-visible, details.result > summary:focus-visible, details.compaction > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.call-args { color: var(--muted); }
+details.call > pre { margin: var(--sp-2) 0 0; max-height: 280px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+/* The compaction summary: a folded card, closed until the reader opens it (its label is the summary line). */
+details.msg.compaction > summary { cursor: pointer; list-style: none; }
+details.msg.compaction > summary::-webkit-details-marker { display: none; }
+details.msg.compaction > summary::before { content: "+ "; }
+details.msg.compaction[open] > summary::before { content: "− "; }
+
+/* Motion: an arriving entry (chat.js adds .enter while the view is on show) fades in and rises 4 px over --motion-1 (160 ms);
+   opacity and transform only, so no offset chat.js measures changes. @starting-style gives the transition its first frame. The
+   "N new" pill slides up as it appears; the activity strip's tool rows change colour and background on a status change. All of it
+   stops under the motion switch and prefers-reduced-motion (the tokens are 0 there too; these rules make it explicit). */
+.transcript > .enter { transition: opacity var(--motion-1) var(--motion-ease), transform var(--motion-1) var(--motion-ease); }
+@starting-style { .transcript > .enter { opacity: 0; transform: translateY(4px); } }
+.chat-float.new-pill { transition: opacity var(--motion-1) var(--motion-ease), transform var(--motion-1) var(--motion-ease); }
+@starting-style { .chat-float.new-pill { opacity: 0; transform: translate(-50%, 8px); } }
+.act-tool { transition: color var(--motion-1) var(--motion-ease), background-color var(--motion-1) var(--motion-ease); }
+html[data-motion="off"] :is(.transcript > .enter, .chat-float.new-pill, .act-tool) { transition: none; }
+@media (prefers-reduced-motion: reduce) { :is(.transcript > .enter, .chat-float.new-pill, .act-tool) { transition: none; } }

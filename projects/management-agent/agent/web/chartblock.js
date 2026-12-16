@@ -114,14 +114,32 @@ export function chartCaption(spec, drawnAt) {
 }
 
 /**
- * A fresh scope (one per view: chat.js keeps one per opened conversation). used: slots taken; gen: bumped by resetScope, so an
+ * A fresh scope (one per view: chat.js keeps one per conversation view). used: slots taken; gen: bumped by resetScope, so an
  * answer that lands after a reset draws nothing; list: the cached `?list=1` promise; io: the scope's observer (made lazily).
+ * onReplace(old, node) (optional, Atlas Task 15): called when a block's frame is swapped for another node (an unknown series falls
+ * back to the JSON as code), so a caller that watches the frame's size (chat.js keeps a reader's place when a block grows in
+ * place, ruling T9-e) can watch the new node instead.
  */
-export function chartScope() { return { used: 0, gen: 0, list: null, io: null }; }
+export function chartScope(opts = {}) { return { used: 0, gen: 0, list: null, io: null, onReplace: typeof opts.onReplace === "function" ? opts.onReplace : null }; }
 /** Take one of the scope's CHART_LIMIT slots (true) or none is left (false). */
 export function takeSlot(scope) { if (scope.used >= CHART_LIMIT) return false; scope.used++; return true; }
-/** A conversation opened: six slots again, the list read again, and blocks of the old generation never fetch or draw. */
+/** A view started again: six slots again, the list read again, and blocks of the old generation never fetch or draw. */
 export function resetScope(scope) { scope.used = 0; scope.gen++; scope.list = null; scope.io?.disconnect(); scope.io = null; }
+/**
+ * The blocks under `root` are about to be thrown away (Atlas Task 15: chat.js redraws a body made before the first fleet read once
+ * the names are known; the redraw reuses the old blocks by their text, and calls this for the ones still left under the old body):
+ * each gives back the slot it took, leaves the scope's observer and never fetches or draws. Blocks elsewhere in the scope are
+ * untouched (no generation change).
+ */
+export function releaseBlocks(root, scope) {
+	for (const fig of root?.querySelectorAll?.("figure.chartblock") ?? []) {
+		if (fig.__chartDead) continue;
+		fig.__chartDead = true;
+		if (fig.__chartSlot) scope.used = Math.max(0, scope.used - 1);
+		delete fig.__chartLoad;
+		scope.io?.unobserve(fig);
+	}
+}
 
 /** The broker's series names as a Set, read once per scope; null when the read failed (the next block tries again). */
 async function seriesList(scope) {
@@ -216,9 +234,11 @@ function seriesText(name, labels) {
 
 /** The JSON as code (an invalid spec, or an unknown series), with the reason when there is one. */
 function codeFallback(raw, why) {
-	return h("div", { class: "chartblock-fallback", "data-chart": "fallback" },
+	const fb = h("div", { class: "chartblock-fallback", "data-chart": "fallback" },
 		why ? h("div", { class: "hint chartblock-why", text: why }) : null,
 		h("pre", { class: "code" }, h("code", { class: "lang-json", text: raw })));
+	fb.__chartRaw = raw; // (the fence's text: chat.js reuses a block by it when it draws a body again)
+	return fb;
 }
 
 /**
@@ -238,8 +258,9 @@ export function chartBlock(spec, raw, scope) {
 	const fig = h("figure", { class: "chartblock", "data-console-chart": "", "data-chart": "waiting" },
 		h("div", { class: "chartblock-head" }, h("span", { class: "chartblock-src", text: "BROKER METRICS" }), h("span", { class: "chartblock-by", text: "requested by the agent" })),
 		status, plot, legend, meta, foot);
+	fig.__chartRaw = String(raw); // (the fence's text: chat.js reuses a block by it when it draws a body again)
 	const set = (state, words = "") => { fig.dataset.chart = state; status.textContent = words; };
-	const stale = () => scope.gen !== gen;
+	const stale = () => scope.gen !== gen || fig.__chartDead === true;
 
 	async function load() {
 		if (stale()) return;
@@ -248,7 +269,12 @@ export function chartBlock(spec, raw, scope) {
 		const now = Date.now();
 		const r = await loadChart(sp, scope, now);
 		if (stale() || !fig.isConnected) return;
-		if (r.state === "unknown") { fig.replaceWith(codeFallback(raw, `not drawn: unknown series ${r.unknown.join(", ")}`)); return; }
+		if (r.state === "unknown") {
+			const fb = codeFallback(raw, `not drawn: unknown series ${r.unknown.join(", ")}`);
+			fig.replaceWith(fb);
+			scope.onReplace?.(fig, fb);
+			return;
+		}
 		if (r.state === "unavailable") {
 			set("unavailable", "not drawn: broker metrics unavailable");
 			foot.replaceChildren(h("button", { type: "button", class: "btn chartblock-retry", text: "try again", onclick: () => { load(); } }));
@@ -273,9 +299,10 @@ export function chartBlock(spec, raw, scope) {
 
 	if (!takeSlot(scope)) {
 		set("capped", `not drawn: ${CHART_LIMIT} charts per view`);
-		foot.replaceChildren(h("button", { type: "button", class: "btn chartblock-draw", text: "draw", onclick: () => { scope.used++; load(); } }));
+		foot.replaceChildren(h("button", { type: "button", class: "btn chartblock-draw", text: "draw", onclick: () => { scope.used++; fig.__chartSlot = true; load(); } }));
 		return fig;
 	}
+	fig.__chartSlot = true; // (releaseBlocks gives it back)
 	set("waiting", "drawn when it comes into view");
 	if (typeof IntersectionObserver !== "function") { queueMicrotask(load); return fig; }
 	if (!scope.io) {

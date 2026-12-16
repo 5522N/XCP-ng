@@ -287,8 +287,11 @@ await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].cli
 { const t = await ev(`document.querySelector("#insp-body .stop-panel .outcome").textContent`);
 check("any other VM's stop waits for Touch ID, and points at the reviews tray", /Waiting for your Touch ID/.test(t) && /reviews tray/.test(t) && !/under approvals/.test(t), t); }
 await key("Escape");
-// A compaction summary renders as markdown in its own block (not as a message from the owner), from escaped text only.
+// A compaction summary renders as markdown in its own block (not as a message from the owner), from escaped text only. Since
+// Atlas Task 15 it is a folded card (<details>, closed): the four checks below open it first ("compaction: folded card" in the T15
+// section checks that it starts closed).
 const cmp = `document.querySelector("#transcript .msg.compaction")`;
+await ev(`(${cmp}.open = true, true)`); await wait(100);
 check("compaction summary: its own block, labelled, not shown as the owner's message", (await ev(`!!${cmp} && /compacted/.test(${cmp}.querySelector(".label").textContent) && !${cmp}.classList.contains("user")`)) === true);
 check("compaction summary: headings, lists, bold and code rendered", (await ev(`(() => { const b = ${cmp}.querySelector(".body"); return b.querySelectorAll("h3,h4").length >= 3 && b.querySelectorAll("li").length >= 3 && !!b.querySelector("strong") && !!b.querySelector("code") && !!b.querySelector("blockquote"); })()`)) === true);
 check("compaction summary: task boxes shown as ticks, no raw markdown or wrapper left", (await ev(`(() => { const b = ${cmp}.querySelector(".body"), t = b.textContent; return b.querySelectorAll(".task.done").length === 1 && b.querySelectorAll(".task.open").length === 1 && !/[#][#] |\\[x\\]|<summary>|compacted into the following/.test(t); })()`)) === true);
@@ -1383,13 +1386,24 @@ const STYLE_AUDIT = String.raw`(() => {
 	};
 	return true;
 })()`;
-const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"], ["audit", "tab=audit"], ["memory", "tab=memory"]];
+// Atlas Task 15: four more views, each opened by an action after the navigation (a click; the third element is evaluated in the
+// page): the reviews tray open, the Agent dock on the "rich" fixture conversation (every construct, the hostile entry, a long code
+// block, a tool card and its result opened, so the highlighted spans are on show), the command palette open, the More menu open.
+const T15_RICH_OPEN = `(() => { for (const d of document.querySelectorAll("#transcript details")) d.open = true; document.querySelector('#transcript [data-id="4"]')?.scrollIntoView({ block: "start" }); return true; })()`;
+const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"], ["audit", "tab=audit"], ["memory", "tab=memory"],
+	["tray-open", "tab=fleet&dock=agent", `(document.querySelector("#reviews-btn").click(), true)`],
+	["agent-rich", "tab=fleet&dock=agent&conv=rich", T15_RICH_OPEN],
+	["palette-open", "tab=fleet&dock=agent", `(document.querySelector("#palette-btn").click(), true)`],
+	["more-open", "tab=fleet&dock=agent", `(document.querySelector("#more-btn").click(), true)`]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 let atlasInk2 = ""; // atlas: "success = ink-2, info = ink-2, warning differs, error differs" as four booleans
 const colouredSeen = { atlas: {}, dark: {}, light: {} };
-for (const theme of ["atlas", "dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
+for (const theme of ["atlas", "dark", "light"]) for (const [view, q, act] of STYLE_VIEWS) {
 	await go(`file://${MOCK}#theme=${theme}&${q}`, 2600);
+	if (act) { await ev(act); await wait(700); }
+	// (Task 15: the new views as screenshots for the review, scratch only: the hook refuses an unreviewed image.)
+	if (act && process.env.UI_SHOT_DIR) { (await import("node:fs")).mkdirSync(process.env.UI_SHOT_DIR, { recursive: true }); const r = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(join(process.env.UI_SHOT_DIR, `t15-style-${view}-${theme}.png`), Buffer.from(r.result.data, "base64")); }
 	await ev(STYLE_AUDIT);
 	for (const r of STYLE_RULES) {
 		const list = await ev(`window.__style.${r}()`);
@@ -3022,6 +3036,246 @@ await t3section("chips: the activity strip stays inert", async () => {
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(400);
 });
 // ---- T13 END ----------------------------------------------------------------------------------------------------------------
+// ---- T15 BEGIN: rich entries, tool cards, chart blocks and motion in the transcript (Atlas phase 2 Task 15) ----------------------
+// The fixture conversations (mock-api.js): "rich" (Task 12's RICH_EVERY and RICH_HOSTILE, a 20-line code block, a tool call whose
+// arguments run past 120 characters, its JSON result and an owner line full of markdown characters), "charts" (Task 14's absolute,
+// relative and unknown blocks and a paragraph that only CLAIMS the console's provenance) and "charts-seven" (seven blocks in one
+// entry). Task 12's seven richtext checks and Task 14's transcript checks run here against the real chat.js; the page tests
+// (richtext-page-test.mjs, chartblock-page-test.mjs) keep the renderer-level checks.
+const { RICH_HOSTILE_KEEP } = await import("./richtext-fixtures.js");
+const T15_U1 = "00000011-0000-4000-8000-000000000011", T15_U2 = "00000012-0000-4000-8000-000000000012"; // chart-fixtures.js's uuids
+const t15entry = (id) => `document.querySelector('#transcript [data-id="${id}"]')`;
+/** Open a fixture conversation through the switcher (as t9open, the switcher shown first). */
+const t15open = async (name, ms = 1500) => { await ev(`document.querySelector("#conv-switch").click(), true`); await wait(200); await t9open(name, ms); };
+/** The chart frames and fallbacks of the transcript on show, in order: their data-chart states. */
+const t15states = () => ev(`[...document.querySelectorAll("#transcript figure.chartblock, #transcript [data-chart=fallback]")].map((f) => f.dataset.chart)`);
+
+await t3section("richtext: the rich conversation", async () => {
+	const d0 = dialogs.length;
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=rich`, 3000);
+	check("richtext: the fixture conversation 'rich' is open", (await ev(`document.querySelector("#conv-title").textContent`)) === "rich");
+	const every = await ev(`(() => { const r = ${t15entry(2)}.querySelector(".body.rich"); const q = (s) => r.querySelectorAll(s).length;
+		return { h3: q("h3"), h4: q("h4"), nestedUl: q("ol li ul li ul"), ol: q("ol"), done: q("li > input.task.done[type=checkbox][disabled]:checked"),
+			open: q("li > input.task.open[type=checkbox][disabled]:not(:checked)"), th: [...r.querySelectorAll("thead th")].map((t) => t.className).join(),
+			td: [...r.querySelectorAll("tbody tr:first-child td")].map((t) => t.className).join(), quote: q("blockquote p"), del: q("p del"), strong: q("p strong"), em: q("p em"),
+			icode: q("p code"), pre: q("pre code"), hr: q("hr") }; })()`);
+	const src = ["richtext.js", "chat.js"].map((f) => readFileSync(join(DEV, "../web", f), "utf8").replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, ""));
+	const noHtml = src.every((t) => !/innerHTML|\bhtml:/.test(t));
+	check("richtext: headings, nested lists, table alignment, task boxes (.task.done/.task.open kept), quote, strikethrough and code render; no innerHTML used",
+		every.h3 === 2 && every.h4 === 1 && every.nestedUl === 1 && every.ol === 1 && every.done === 1 && every.open === 1 && every.th === "al-left,al-center,al-right"
+		&& every.td === "al-left,al-center,al-right" && every.quote === 1 && every.del === 1 && every.strong === 1 && every.em === 1 && every.icode === 1 && every.pre === 8 && every.hr === 1 && noHtml,
+		JSON.stringify({ ...every, noHtml }));
+	const link = await ev(`(() => { const p = [...${t15entry(2)}.querySelectorAll(".rich p")].find((x) => x.textContent.startsWith("See ")); const as = [...p.querySelectorAll("a")];
+		return { text: p.textContent, links: as.map((a) => ({ text: a.textContent, href: a.getAttribute("href"), target: a.target, rel: a.rel })) }; })()`);
+	check("richtext: a [label](url) shows the label as text and the full URL as the link, new tab, noopener noreferrer",
+		link.text.startsWith("See the release notes https://example.org/notes_(v2) or https://example.org/a_(b).") && link.links.length === 2
+		&& link.links.every((a) => a.text === a.href && a.target === "_blank" && a.rel === "noopener noreferrer") && link.links[0].href === "https://example.org/notes_(v2)", JSON.stringify(link));
+	const hostile = await ev(`(() => { const e = ${t15entry(3)}, r = e.querySelector(".body.rich"), text = r.textContent;
+		return { xss: window.__xss, imgs: e.querySelectorAll("img, script, iframe, object, embed, style, link").length, links: [...r.querySelectorAll("a")].map((a) => a.getAttribute("href")),
+			missing: ${JSON.stringify(RICH_HOSTILE_KEEP)}.filter((k) => !text.includes(k)) }; })()`);
+	const privateHost = /^https?:\/\/(?:[^/]*@|localhost|[^/]*\.localhost|127\.|\[|0\.|10\.|169\.254\.|172\.16\.|192\.168\.|[^/.]+\/|[^/]*\.(?:local|lan|internal|home\.arpa)\/)/i;
+	check("richtext: the hostile entry makes no link to a private, loopback or broker host, no img, no script ran (window.__xss unset), and its text is all still there",
+		hostile.xss === undefined && hostile.imgs === 0 && hostile.links.every((x) => !privateHost.test(x) && !x.includes(":8471")) && hostile.missing.length === 0 && dialogs.length === d0,
+		JSON.stringify(hostile).slice(0, 400));
+	// The 20-line block of entry 4: language label, line numbers, wrap toggle, copy (headless Chrome needs focus emulation for the
+	// Clipboard API; a refusal must say "copy failed", never stay silent).
+	await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+	await send("Browser.grantPermissions", { permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }).catch(() => {});
+	const code = await ev(`(async () => { const b = ${t15entry(4)}.querySelector(".rt-code"); const pre = b.querySelector("pre"), wrap = b.querySelector("button.rt-wrap"), copy = b.querySelector("button.rt-copy");
+		const nums = b.querySelector(".rt-lines")?.textContent ?? ""; const spansOk = [...b.querySelectorAll("span[class^=hl-]")].every((s) => s.childNodes.length === 1 && s.firstChild.nodeType === 3);
+		const classes = [...new Set([...b.querySelectorAll("span[class^=hl-]")].map((s) => s.className))];
+		const w0 = pre.classList.contains("wrap") + ":" + wrap.getAttribute("aria-pressed"); wrap.click(); const w1 = pre.classList.contains("wrap") + ":" + wrap.getAttribute("aria-pressed"); wrap.click();
+		copy.click(); await new Promise((x) => setTimeout(x, 300));
+		return { label: b.querySelector(".rt-code-lang")?.textContent, nums: nums.split("\\n").length, last: nums.split("\\n").at(-1), spansOk, classes, w0, w1, copied: copy.textContent }; })()`);
+	check("code: label, copy, wrap toggle and line numbers on a long block; highlighted spans are text nodes only",
+		code.label === "bash" && code.nums === 20 && code.last === "20" && code.spansOk && ["hl-com", "hl-kw", "hl-str"].every((c) => code.classes.includes(c)) && code.w0 === "false:false" && code.w1 === "true:true"
+		&& ["copied", "copy failed"].includes(code.copied), JSON.stringify(code));
+	await send("Emulation.setFocusEmulationEnabled", { enabled: false });
+	const call = await ev(`(async () => { const d = ${t15entry(4)}.querySelector(".calls details.call"); const sum = d.querySelector("summary"), args = sum.querySelector(".call-args").textContent;
+		const closed = !d.open, before = d.querySelectorAll("pre span").length; sum.click();
+		await new Promise((x) => setTimeout(x, 150)); // ("toggle" fires after the click's task)
+		const pre = d.querySelector("pre"); const spans = [...pre.querySelectorAll("span[class^=hl-]")];
+		return { closed, before, name: sum.querySelector(".name").textContent, args, len: args.length, open: d.open, keys: spans.filter((s) => s.className === "hl-key").length, strs: spans.filter((s) => s.className === "hl-str").length,
+			textOnly: spans.every((s) => s.childNodes.length === 1 && s.firstChild.nodeType === 3), full: pre.textContent }; })()`);
+	let pretty = false; try { pretty = JSON.stringify(JSON.parse(call.full), null, 2) === call.full && call.full.includes("journalctl -u nginx"); } catch {}
+	const res = await ev(`(async () => { const d = ${t15entry(5)}; const before = d.querySelectorAll("pre span").length; d.querySelector("summary").click(); await new Promise((x) => setTimeout(x, 150));
+		return { tag: d.tagName, before, size: / · \\d+\\.\\d KB$/.test(d.querySelector("summary").textContent), spans: d.querySelectorAll("pre span[class^=hl-]").length }; })()`);
+	check("tool calls: collapsed card with a 120-character summary; expand shows highlighted JSON",
+		call.closed && call.before === 0 && call.name === "vm_exec" && call.len === 120 && call.args.endsWith("…") && call.open && call.keys >= 4 && call.strs >= 4 && call.textOnly && pretty
+		&& res.tag === "DETAILS" && res.before === 0 && res.size && res.spans > 0, JSON.stringify({ ...call, full: call.full.length, res }));
+	const user = await ev(`(() => { const b = ${t15entry(6)}.querySelector(".body"); return { text: b.textContent, els: b.querySelectorAll("*").length, rich: b.classList.contains("rich") }; })()`);
+	check("user entries stay plain text (markdown characters shown as typed)", user.text === "**not bold** `not code` # not a heading [not](https://example.org/) <b>x</b>" && user.els === 0 && !user.rich, JSON.stringify(user));
+	if (process.env.UI_SHOT_DIR) { const r = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(join(process.env.UI_SHOT_DIR, "t15-rich-atlas.png"), Buffer.from(r.result.data, "base64")); }
+});
+await t3section("compaction: folded card", async () => {
+	await t15open("ops");
+	const c = await ev(`(() => { const d = document.querySelector("#transcript .msg.compaction"); return { tag: d?.tagName, open: d?.open, label: d?.querySelector("summary.label")?.textContent ?? "" }; })()`);
+	check("compaction: folded card", c.tag === "DETAILS" && c.open === false && /^earlier conversation compacted/.test(c.label), JSON.stringify(c));
+});
+
+// ---- chart blocks in the transcript (Task 14's checks through the real chat.js; ruling T9-e) ----------------------------------------
+await t3section("chart: the charts conversation", async () => {
+	// (a fresh page: window.__mock.metricsLog holds this page's metrics reads only, the list read included)
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=charts`, 2500);
+	// Every block of this short conversation is on show, so all of them load; scroll each into view to be sure.
+	for (const id of [2, 3, 4]) { await ev(`(${t15entry(id)}?.scrollIntoView({ block: "center" }), true)`); await wait(500); }
+	await wait(1500);
+	const abs = await ev(`(() => { const f = ${t15entry(2)}.querySelector("figure.chartblock[data-console-chart]"); return f ? { state: f.dataset.chart, svg: !!f.querySelector(".chartblock-plot svg"), cap: f.querySelector(".chartblock-caption")?.textContent ?? "", legend: f.querySelectorAll(".chartblock-legend li").length } : null; })()`);
+	const log = await ev(`window.__mock.metricsLog.slice()`);
+	const want = `series=${encodeURIComponent(`vm.${T15_U1}.cpu,vm.${T15_U2}.cpu`)}&from=${encodeURIComponent("2026-12-14T12:00:00.000Z")}&to=${encodeURIComponent("2026-12-14T18:00:00.000Z")}`;
+	check("chart: drawn inside the console's own frame with the provenance caption; the data came from the metrics route (metricsLog), not the text",
+		abs?.state === "drawn" && abs.svg && abs.legend === 2 && abs.cap === `drawn by the console from broker data · vm.${T15_U1}.cpu, vm.${T15_U2}.cpu · 2026.12.14 12:00–18:00 UTC`
+		&& log.some((q) => q.includes(want)) && log.filter((q) => q.includes("list=1")).length === 1, JSON.stringify({ abs, log }).slice(0, 600));
+	const rel = await ev(`(() => { const f = ${t15entry(3)}.querySelector("figure.chartblock"); return f ? { state: f.dataset.chart, cap: f.querySelector(".chartblock-caption")?.textContent ?? "", meta: f.querySelector(".chartblock-meta")?.textContent ?? "" } : null; })()`);
+	check("chart: a relative block says it is a live window drawn now", rel?.state === "drawn" && /· live window, drawn now \d\d:\d\d UTC$/.test(rel.cap) && /^last 6h/.test(rel.meta), JSON.stringify(rel));
+	const unk = await ev(`(() => { const e = ${t15entry(4)}; return { frames: e.querySelectorAll("figure.chartblock").length, fb: e.querySelector("[data-chart=fallback] .chartblock-why")?.textContent ?? "", code: e.querySelector("[data-chart=fallback] pre code")?.textContent ?? "" }; })()`);
+	check("chart: an unknown series falls back to the JSON as code", unk.frames === 0 && unk.fb === `not drawn: unknown series vm.${T15_U1}.gpu_temp` && unk.code.includes("gpu_temp"), JSON.stringify(unk));
+	const claim = await ev(`(() => { const e = ${t15entry(5)}; return { frames: e.querySelectorAll("figure, [data-console-chart], .chartblock-caption").length, text: e.querySelector(".body").textContent }; })()`);
+	check("chart: model text claiming 'drawn by the console' in a paragraph has no frame", claim.frames === 0 && claim.text.startsWith("drawn by the console from broker data"), JSON.stringify(claim));
+	if (process.env.UI_SHOT_DIR) { await ev(`(${t15entry(2)}.scrollIntoView({ block: "start" }), true)`); await wait(300); const r = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(join(process.env.UI_SHOT_DIR, "t15-charts-atlas.png"), Buffer.from(r.result.data, "base64")); }
+});
+await t3section("chart: seven in one view", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=charts-seven`, 2500); // (a fresh page: a fresh metricsLog)
+	// Opened at the bottom: the first block is out of view and waits. Switch away and back (the view is kept): it must still draw once
+	// it comes into view (the scope is kept with the view, not reset on every open).
+	const first0 = await ev(`document.querySelector("#transcript figure.chartblock")?.dataset.chart ?? null`);
+	await t15open("ops", 1200); await t15open("charts-seven", 1200);
+	await ev(`(document.querySelector("#transcript figure.chartblock").scrollIntoView({ block: "center" }), true)`); await wait(1800);
+	const first1 = await ev(`document.querySelector("#transcript figure.chartblock")?.dataset.chart ?? null`);
+	check("chart: a kept view's waiting block still draws after switching away and back", first0 === "waiting" && first1 === "drawn", `${first0} → ${first1}`);
+	for (let i = 0; i < 7; i++) { await ev(`([...document.querySelectorAll("#transcript figure.chartblock")][${i}]?.scrollIntoView({ block: "center" }), true)`); await wait(450); }
+	await wait(1200);
+	const st = await t15states(), reads = (await ev(`window.__mock.metricsLog.slice()`)).filter((q) => q.includes("series=")).length;
+	check("chart: at most 6 fetched in one view; the 7th offers draw", st.length === 7 && st.slice(0, 6).every((s) => s === "drawn") && st[6] === "capped" && reads === 6
+		&& (await ev(`!![...document.querySelectorAll("#transcript figure.chartblock")][6].querySelector("button.chartblock-draw")`)), `${st.join()} · ${reads} reads · ${(await ev(`window.__mock.metricsLog.filter((q) => q.includes("series=")).map((q) => decodeURIComponent(q.split("&")[0]))`)).join(" ")}`);
+	await ev(`[...document.querySelectorAll("#transcript figure.chartblock")][6].querySelector("button.chartblock-draw").click(), true`); await wait(1500);
+	check("chart: 'draw' fetches the 7th on the owner's click", (await t15states())[6] === "drawn" && (await ev(`window.__mock.metricsLog.filter((q) => q.includes("series=")).length`)) === 7);
+});
+await t3section("chart: growth in place (ruling T9-e)", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=charts`, 2500);
+	await ev(`(${T9}.scrollTop = ${T9}.scrollHeight, true)`); await wait(800);
+	// A reader at the bottom: a new entry with a relative block arrives, loads while it is on show and grows when its data lands.
+	await ev(`window.__mock.metricsDelay(1500)`);
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, entries: [{ role: "assistant", text: "The controller now:\\n\\n\`\`\`chart\\n{\\"series\\": [\\"hw.ctrl\\"], \\"range\\": \\"1h\\"}\\n\`\`\`" }] }])`);
+	await wait(700);
+	const mid = { bottom: await t9atBottom(), state: await ev(`[...document.querySelectorAll("#transcript figure.chartblock")].at(-1)?.dataset.chart ?? null`) };
+	await wait(2200);
+	const end = { bottom: await t9atBottom(), state: await ev(`[...document.querySelectorAll("#transcript figure.chartblock")].at(-1)?.dataset.chart ?? null`) };
+	check("chart: a block that grows when its data lands keeps a reader at the bottom at the bottom", mid.state === "loading" && mid.bottom && end.state === "drawn" && end.bottom, JSON.stringify({ mid, end }));
+	// A reader scrolled up: a block starts loading at the bottom, a long answer pushes it up out of view, the reader scrolls up a little
+	// (still below the block), and the block's growth above them must not move what they read.
+	await ev(`window.__mock.metricsDelay(2500)`);
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, entries: [{ role: "assistant", text: "The inlet now:\\n\\n\`\`\`chart\\n{\\"series\\": [\\"hw.inlet\\"], \\"range\\": \\"1h\\"}\\n\`\`\`" }] }])`);
+	await wait(700);
+	const long = Array.from({ length: 70 }, (_, i) => `Line ${i + 1} of a long answer about the inlet.`).join("\n\n");
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, entries: [{ role: "assistant", text: ${JSON.stringify(long)} }] }])`);
+	await wait(700);
+	await ev(`(${T9}.scrollTop = ${T9}.scrollTop - 160, true)`); await wait(400);
+	const ref = () => ev(`(() => { const t = ${T9}, top = t.getBoundingClientRect().top; const ps = [...([...t.querySelectorAll(".msg.agent")].at(-1)?.querySelectorAll(".body p") ?? [])];
+		const p = ps.find((x) => x.getBoundingClientRect().top >= top); const fig = [...t.querySelectorAll("figure.chartblock")].at(-1);
+		return { text: p?.textContent ?? null, off: p ? Math.round(p.getBoundingClientRect().top - top) : null, figAbove: fig ? fig.getBoundingClientRect().bottom < top : null, state: fig?.dataset.chart ?? null }; })()`);
+	const r0 = await ref();
+	await wait(2800);
+	const r1 = await ref();
+	await ev(`window.__mock.metricsDelay(0)`);
+	check("chart: a block growing above a reader who scrolled up leaves the line they read where it was",
+		r0.state === "loading" && r0.figAbove === true && r1.state === "drawn" && r0.text !== null && r1.text === r0.text && Math.abs(r1.off - r0.off) <= 2 && !(await t9atBottom()), JSON.stringify({ r0, r1 }));
+});
+await t3section("chart: the activity strip stays inert", async () => {
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, busy: true, partial: "Drawing:\\n\\n\`\`\`chart\\n{\\"series\\": [\\"hw.inlet\\"], \\"range\\": \\"1h\\"}\\n\`\`\`\\n" }])`); await wait(600);
+	const s = await ev(`(() => { const p = document.querySelector("#act-partial"); return { frames: p ? p.querySelectorAll("figure, [data-console-chart]").length : -1, code: p?.querySelector("pre code")?.textContent ?? "" }; })()`);
+	check("chart: the activity strip's partial keeps a closed chart fence as code", s.frames === 0 && s.code.includes("hw.inlet"), JSON.stringify(s));
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, busy: false }])`); await wait(400);
+});
+
+// ---- motion (spec §5.4): an arriving entry fades and rises over 160 ms; nothing under the switch or reduced motion -----------------
+await t3section("motion: entries", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	// A MutationObserver reads each added entry's transition at the moment it is inserted (the "enter" class lasts 400 ms).
+	await ev(`(() => { window.__t15enter = []; new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1 && n.dataset.id) window.__t15enter.push({ cls: n.className, td: getComputedStyle(n).transitionDuration, op: getComputedStyle(n).opacity }); }).observe(${T9}, { childList: true }); return true; })()`);
+	const add = async (text) => { await ev(`(window.__t15enter.length = 0, window.__mock.streamRun("ops", [{ at: 0, entries: [{ role: "assistant", text: ${JSON.stringify(text)} }] }]))`); await wait(900); return ev(`window.__t15enter.slice()`); };
+	const on = await add("Motion on.");
+	await blur(); await key("."); const off = await add("Motion off."); await key(".");
+	await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(200);
+	const reduced = await add("Reduced motion.");
+	await send("Emulation.setEmulatedMedia", { features: [] }); await wait(200);
+	const later = await ev(`[...${T9}.querySelectorAll("[data-id]")].at(-1).className`);
+	const zero = (x) => /^0s(, 0s)*$/.test(x?.[0]?.td ?? "");
+	check("motion: a new entry animates (transition-duration 160ms) and not under prefers-reduced-motion or with the switch off (0s)",
+		on.length === 1 && /\benter\b/.test(on[0].cls) && /^0\.16s(, 0\.16s)*$/.test(on[0].td) && zero(off) && zero(reduced) && !/\benter\b/.test(later), JSON.stringify({ on, off, reduced, later }));
+	// The backlog of a conversation opened afresh never animates.
+	await ev(`(window.__t15enter.length = 0, true)`); await t15open("triage", 1200);
+	const backlog = await ev(`window.__t15enter.filter((x) => /\\benter\\b/.test(x.cls)).length`);
+	check("motion: a conversation's backlog does not animate when it opens", backlog === 0, String(backlog));
+	// The "N new" pill slides in (a transition on opacity and transform), and not with the switch off.
+	await t15open("ops", 1200);
+	const pill = await ev(`(() => { const p = document.querySelector("#new-pill"); p.hidden = false; const a = getComputedStyle(p).transitionDuration; p.hidden = true; return a; })()`);
+	await blur(); await key("."); const pillOff = await ev(`(() => { const p = document.querySelector("#new-pill"); p.hidden = false; const a = getComputedStyle(p).transitionDuration; p.hidden = true; return a; })()`); await key(".");
+	check("motion: the new-entries pill slides in (160 ms), and not with the switch off", /^0\.16s(, 0\.16s)*$/.test(pill) && /^0s(, 0s)*$/.test(pillOff), `${pill} / ${pillOff}`);
+});
+
+// ---- parity: the spec's parity table (§9, with §12 001-06), one check per row, each asserting presence plus one action ---------------
+await t3section("parity table", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&conv=ops`, 4500);
+	await blur();
+	// Tabs: every view by its key (the keyboard parity above presses each); N B L D A M also sit under More, and an item there opens its view.
+	await ev(`document.querySelector("#more-btn").click(), true`); await wait(200);
+	const more = await ev(`[...document.querySelectorAll("#more-menu button.nav-item")].map((b) => b.dataset.tab).join()`);
+	await ev(`document.querySelector('#more-menu button[data-tab="backups"]').click(), true`); await wait(500);
+	const viaMore = await viewNow(); await blur(); await key("m"); await wait(400);
+	check("parity table: tabs keep their keys; N B L D A M sit under More, which opens them too", more === "network,backups,log,digest,audit,memory" && viaMore === "backups" && (await viewNow()) === "memory", `${more} · ${viaMore}`);
+	// The conversation rail's actions in the switcher: list, archived list, select, new conversation; opening a row switches.
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(300);
+	const sw = await ev(`(() => ({ rows: document.querySelectorAll("#conv-list button.conv").length, archived: !!document.querySelector("#conv-archived summary"), select: [...document.querySelectorAll("#conv-tools button")].some((b) => /select/.test(b.textContent)), form: !!document.querySelector("#new-conv #new-conv-name") }))()`);
+	await t9open("triage", 1000);
+	check("parity table: the switcher holds the rail's actions (list, archived, select, new) and opens a conversation", sw.rows >= 4 && sw.archived && sw.select && sw.form && (await ev(`document.querySelector("#conv-title").textContent`)) === "triage", JSON.stringify(sw));
+	await t15open("ops", 1000);
+	// Approvals: the reviews tray holds the same cards and actions (deny on the card, approval only on the broker's page).
+	await ev(`document.querySelector("#reviews-btn").click(), true`); await wait(400);
+	const tray = await ev(`(() => { const c = document.querySelector('#reviews-tray #approvals .plan[data-plan="p-7f31aa00bb"]'); return { card: !!c, deny: !!c && [...c.querySelectorAll("button")].some((b) => b.textContent === "deny"), broker: !!c && [...c.querySelectorAll("a")].some((a) => /^http:\\/\\/localhost:8471\\/approve\\/p-7f31aa00bb$/.test(a.getAttribute("href") ?? "")), strip: !!document.querySelector("#review-strip") }; })()`);
+	await key("Escape"); await wait(200);
+	check("parity table: approvals are cards in the reviews tray (deny on the card, approval on the broker page) plus the dock's one-line strip", tray.card && tray.deny && tray.broker && tray.strip, JSON.stringify(tray));
+	// The inspector: in the dock, the same sections, keys 1-8 and [ ].
+	await blur(); await key("f"); await wait(500);
+	await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(400); await blur(); await key("i"); await wait(300);
+	const secs = await ev(`document.querySelectorAll("#insp-dock [role=tab][id^=itab-]").length`);
+	await key("3"); await wait(300); const third = await ev(`document.querySelector("#insp-dock [role=tab][aria-selected=true]")?.id ?? null`);
+	await key("]"); await wait(400); const next = await inspTitle();
+	check("parity table: the inspector sits in the dock with its eight sections; 3 picks the third, ] the next guest", secs === 8 && !!third && next !== "db-01" && (await dockMode()) === "inspector", `${secs} ${third} ${next}`);
+	// Focus mode: Z hides the dock.
+	await blur(); await key("z"); const zOff = await paneShown("dock"); await key("z");
+	check("parity table: Z hides the dock and brings it back", zOff === false && (await paneShown("dock")) === true);
+	// Theme cycles three; density unchanged (the account menu's switch).
+	const themes = [await ev(`document.documentElement.dataset.theme`)];
+	for (let i = 0; i < 3; i++) { await ev(`document.querySelector("#theme").click(), true`); await wait(150); themes.push(await ev(`document.documentElement.dataset.theme`)); }
+	await ev(`document.querySelector("#account-btn").click(), true`); await wait(150);
+	await ev(`document.querySelector('#account-menu .seg-opt[data-density="default"]').click(), true`); await wait(150); const dens = await ev(`document.documentElement.dataset.density`);
+	await ev(`document.querySelector('#account-menu .seg-opt[data-density="compact"]').click(), true`); await wait(150);
+	await key("Escape"); await wait(150);
+	check("parity table: the theme cycles atlas → light → dark → atlas; density switches default and back", themes.join() === "atlas,light,dark,atlas" && dens === "default" && (await ev(`document.documentElement.dataset.density`)) === "compact", `${themes.join()} · ${dens}`);
+	// Host: the header's health and lock chips; H opens the Host view with its hardware section.
+	const chips = await ev(`({ health: document.querySelector("#chip-health")?.textContent ?? "", lock: document.querySelector("#chip-lock")?.textContent ?? "" })`);
+	await blur(); await key("h"); await wait(1500);
+	check("parity table: health and lock chips in the header; H opens the Host view", /^health · \d+\/\d+$/.test(chips.health) && /^lock · /.test(chips.lock) && (await viewNow()) === "host" && (await ev(`document.querySelectorAll("#tab-host #hw .hw-sensor").length`)) > 0, JSON.stringify(chips));
+	// The views whose content is unchanged, restyled: one check each, content present.
+	await blur(); await key("w"); await wait(1200);
+	await ev(`[...document.querySelectorAll("#tab-watch .log-entry .ex-q")][0]?.click(), true`); await wait(1200);
+	check("parity table: Explain this: the Watch feed's [?] opens the explanation panel", (await ev(`document.querySelectorAll("#tab-watch .ex-q").length`)) > 0 && (await ev(`!!document.querySelector("#ex-panel")`)) === true);
+	await key("Escape"); await blur(); await key("d"); await wait(1500);
+	check("parity table: Digest shows its sections", (await viewNow()) === "digest" && (await ev(`document.querySelectorAll("#tab-digest .dg-sec").length`)) > 0);
+	await blur(); await key("a"); await wait(1500);
+	check("parity table: Audit shows the verification and the records", (await viewNow()) === "audit" && (await ev(`!!document.querySelector("#au-verify")`)) && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) > 0);
+	await blur(); await key("m"); await wait(1500);
+	check("parity table: Memory shows the confirmed entries", (await viewNow()) === "memory" && (await ev(`document.querySelectorAll("#memory .mem-entry").length`)) > 0);
+	await blur(); await key("b"); await wait(1500);
+	check("parity table: Backups shows its jobs, runs and restore proofs", (await viewNow()) === "backups" && (await ev(`document.querySelectorAll("#tab-backups #restores .rp-card").length`)) > 0);
+	await blur(); await key("l"); await wait(1500);
+	check("parity table: Log shows LOG.md's entries", (await viewNow()) === "log" && (await ev(`(document.querySelector("#tab-log")?.textContent ?? "").length`)) > 200);
+	// Environment: E opens the view with the 3D map.
+	await blur(); await key("e"); await wait(2500);
+	check("parity table: E opens Environment with the 3D map", (await viewNow()) === "environment" && (await ev(`!!document.querySelector("#s3-stage canvas")`)) === true);
+});
+// ---- T15 END --------------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
