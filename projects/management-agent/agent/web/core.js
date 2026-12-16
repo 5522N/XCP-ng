@@ -188,16 +188,20 @@ export const selection = {
 };
 
 // ---- hooks between modules --------------------------------------------------------------------------------------
-// app.js sets these at start; modules call them instead of importing app.js (no import cycles, and the mock-up bundle
-// can concatenate the modules in a fixed order).
-//   showTab(name)          switch the workspace's view
+// app.js and shell.js set these at start; modules call them instead of importing app.js or shell.js (no import cycles, and
+// the mock-up bundle can concatenate the modules in a fixed order: shell comes after every view module).
+//   showTab(name)          switch the workspace's view (shell.js showView; Atlas Task 3)
 //   openInspector(vm)      an EXPLICIT open (vm = a name or { uuid, name }; uuid first): select the VM and switch the dock to the Inspector (Atlas Task 2; Enter on a row,
 //                          the 3D card's "open in inspector", a network chip); a plain selection is selection.set()
 //   setDockMode(mode)      show the dock's "agent" or "inspector" (dock.js sets it; it also leaves focus mode)
 //   askAbout(names, text?) pre-fill the composer with a question about these VMs and focus it
 //   renderApprovals()      re-read the approvals list (after a stop/release request)
-//   currentTab()           the panel tab on show
-//   notify(text)           a short note in the workspace's tab bar (e.g. "db-01 is no longer in Xen Orchestra")
+//   currentTab()           the view on show (shell.js currentView): environment, fleet, signals, host, watch, network, …
+//   fleetOnShow()          is the fleet table on show (Fleet, or Environment unless its scene band is full; shell.js)? Ask
+//                          this, never currentTab() === "fleet", wherever the question is "can the owner see the table"
+//   setSceneBand(band)     the Environment view's scene band: "shown" | "collapsed" | "full" (shell.js; the scene's
+//                          "full height" button)
+//   notify(text)           a short note in the header's notice line (e.g. "db-01 is no longer in Xen Orchestra")
 //   openReport(id)         open an incident report's view in the Watch tab (panels.js sets it; the mock-up's &report=)
 //   openMemory(id)         open the Memory tab on one entry (memory.js sets it; an incident report's citation links)
 //   openConversation(name) show a conversation in the chat column (app.js sets it; an explanation's "explain-…" link)
@@ -211,4 +215,4 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
  *  the same pattern), safe to put in the broker page's URL path. Anything else gets no link. */
 export const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
-export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {}, openReport() {}, openMemory() {}, openConversation() {} };
+export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {} };

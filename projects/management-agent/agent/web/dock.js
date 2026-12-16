@@ -16,7 +16,7 @@
 // - Focus mode (Z, vmh-focus): the dock is hidden and the workspace takes the whole width (body.focus-workspace).
 // - The handle is a real focusable separator: ←/→ resize by 40 px (← widens), Home/End jump to the limits, double-click resets
 //   the shown pane's width to its default. Pointer capture keeps a fast drag on the handle.
-// - notify(): a short note (20 s) in the workspace's tab bar (#panel-notice), moved here from layout.js.
+// - notify(): a short note (20 s) in the header's notice line (#panel-notice, index.html since Atlas Task 3).
 // State for tests and later tasks is reflected on <body>: data-dock-mode = the selected mode, data-dock = what is on show
 // (agent | inspector | split), class focus-workspace. Below 900 px wide the page stacks (shell.css) and the handle steps aside.
 
@@ -98,7 +98,7 @@ export const toggleFocusMode = () => setFocusMode(!st.focus);
 /** Want the split (it shows only while the window is 1800 px wide or more). */
 export function setSplit(on) { st.split = Boolean(on); savePref("vmh-dock-split", st.split); apply(); }
 
-/** Show a short note in the workspace's tab bar for 20 s (the full text stays in its tooltip). One note at a time. */
+/** Show a short note in the header's notice line for 20 s (the full text stays in its tooltip). One note at a time. */
 let noticeTimer = 0;
 export function notify(text) {
 	const n = $("#panel-notice"); if (!n) return;
@@ -130,9 +130,8 @@ export function initDock() {
 	$("#dock-insp-btn")?.addEventListener("click", () => setDockMode("inspector"));
 	$("#dock-agent-btn")?.addEventListener("click", () => setDockMode("agent"));
 	$("#dock-split")?.addEventListener("click", () => setSplit(!st.split));
-	// The workspace's tab bar keeps the notice line and the focus-mode button (Task 3 rebuilds the header and moves them).
-	const tabs = $(".workspace .tabs");
-	tabs?.append(h("div", { class: "grow" }), h("span", { class: "panel-notice", id: "panel-notice", role: "status" }), h("button", { type: "button", class: "nav-item focus-btn", id: "focus-toggle", "aria-pressed": "false", onclick: toggleFocusMode }, h("span", { class: "kbd", text: "[Z]" }), " focus"));
+	// The notice line and the focus-mode button sit in the header (index.html, Atlas Task 3); the button's label is set by apply().
+	$("#focus-toggle")?.addEventListener("click", toggleFocusMode);
 	window.addEventListener("resize", apply); // recompute only: a resize never changes a stored preference
 	hooks.setDockMode = setDockMode;
 	st.ready = true;

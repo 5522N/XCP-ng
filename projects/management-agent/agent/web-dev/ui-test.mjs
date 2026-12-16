@@ -13,7 +13,7 @@
 // strings, numbers, booleans and small arrays).
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,15 +39,16 @@ ws.addEventListener("message", (m) => {
 	const msg = JSON.parse(m.data);
 	if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); return; }
 	if (msg.method === "Runtime.exceptionThrown") problems.push(`exception: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`.slice(0, 300));
+	if (msg.method === "Network.requestWillBeSent") netLog.push({ method: msg.params.request.method, url: msg.params.request.url }); // Atlas Task 3: the sign-out check
 	if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") problems.push(`console.error: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`.slice(0, 300));
 	if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error" && !/favicon/.test(msg.params.entry.url ?? "")) problems.push(`log: ${msg.params.entry.text}`.slice(0, 300));
 	// Roadmap 3.6: a fixture carries onerror=alert(1); a dialog would block every later evaluate, so it is dismissed and recorded.
 	if (msg.method === "Page.javascriptDialogOpening") { dialogs.push(msg.params.message); ws.send(JSON.stringify({ id: ++seq, method: "Page.handleJavaScriptDialog", params: { accept: true } })); }
 });
-const dialogs = [];
+const dialogs = [], netLog = [];
 const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
 const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
-const KEYS = { ".": [190, "."], Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""], Home: [36, ""], End: [35, ""] };
+const KEYS = { ".": [190, "."], Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""], Home: [36, ""], End: [35, ""], Tab: [9, ""], " ": [32, " "], "/": [191, "/"], "+": [187, "+"], "-": [189, "-"] };
 async function key(k) {
 	const [code, text] = KEYS[k] ?? [k.toUpperCase().charCodeAt(0), k];
 	await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, windowsVirtualKeyCode: code, text: text || undefined });
@@ -275,9 +276,10 @@ check("send shows the message and the streamed reply", (await ev(`document.query
 const theme0 = await ev(`document.documentElement.dataset.theme`);
 await ev(`document.querySelector("#theme").click(), true`);
 check("theme toggles", (await ev(`document.documentElement.dataset.theme`)) !== theme0);
-await ev(`document.querySelector('.top .seg-opt[data-density="default"]').click(), true`);
-check("density switches", (await ev(`document.documentElement.dataset.density`)) === "default");
-await ev(`document.querySelector('.top .seg-opt[data-density="compact"]').click(), true`);
+// Atlas Task 3: density lives in the header's account menu.
+await ev(`document.querySelector('#account-menu .seg-opt[data-density="default"]')?.click(), true`);
+check("density switches (the account menu's control)", (await ev(`document.documentElement.dataset.density`)) === "default");
+await ev(`document.querySelector('#account-menu .seg-opt[data-density="compact"]')?.click(), true`);
 
 // Layout: drag the dock's handle, keyboard on the handle, persistence across a reload (Atlas Task 2: the dock replaces the
 // panel; its width is the shown mode's, here the Agent's).
@@ -1067,7 +1069,8 @@ for (const theme of ["dark", "light"]) {
 		await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
 }
 // Roadmap 3.2: the Audit tab (key A) comes after the digest.
-check("digest: the D key's tab button is there, after watch (then audit and memory)", (await ev(`[...document.querySelectorAll(".tabs .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`)) === "fleet,network,3d,host,backups,log,watch,digest,audit,memory");
+// (Atlas Task 3: the header's five views, then More's six; the digest sits in More after log.)
+check("digest: the D key's view button is there, in More after log (then audit and memory)", (await ev(`[...document.querySelectorAll(".tabs .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`)) === "environment,fleet,signals,host,watch,network,backups,log,digest,audit,memory");
 check("digest: five headline tiles; a count the agent could not read is 'unknown', never 0",
 	(await ev(`[...document.querySelectorAll("#dg-tiles .stat .label")].map((l) => l.textContent).join()`)) === "incidents opened,incidents closed,serious,approvals waiting,due soon"
 	&& (await ev(`[...document.querySelectorAll("#dg-tiles .stat .value")].map((v) => v.textContent).join()`)) === "2,1,unknown,1,2");
@@ -1208,7 +1211,8 @@ check("motion: an old vmh-3d-motion=false migrates to the global switch (off)", 
 // The 3D scene follows the global switch: on draws particles (the sensitivity of the checks below), off draws none, and the
 // scene's own motion button drives the same switch.
 const s3stats = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
-await forget(); await go(`file://${MOCK}#theme=atlas&tab=3d&focus=1`, 4500);
+// (sim=1: the simulated activity, which makes the flows that carry particles, starts only on request since Atlas Task 3.)
+await forget(); await go(`file://${MOCK}#theme=atlas&tab=3d&focus=1&sim=1`, 4500);
 let s3 = await s3stats();
 check("motion: with motion on the 3D scene draws particles (atlas)", !!s3 && s3.particles > 0 && (await ev(`window.__mock.reducedMotion()`)) === false, JSON.stringify(s3));
 check("theme: the 3D palette reads every Atlas token (no colour fell back to muted)", (await ev(`document.querySelector("#s3-stage")?.dataset.paletteMiss ?? "unset"`)) === "", await ev(`document.querySelector("#s3-stage")?.dataset.paletteMiss ?? "unset"`));
@@ -1449,6 +1453,267 @@ check("style: atlas gives success and info no colour of their own (both are --in
 	check("style: no hex or rgb literal colours left in web/*.js", hits.length === 0, hits.join(", "));
 }
 
+// ---- Atlas phase 1 Task 3: the header's views and More menu, the account menu, the Environment view and keyboard parity ------
+// VIEWS and KEYMAP (web/shell.js) are module-scoped in the bundle, so this test keeps its own literal of both and a source check
+// fails when shell.js handles a key that this literal does not list (a key added without its parity check). body[data-tab] is
+// the view on show; body[data-band] the scene band ("shown" | "collapsed" | "full").
+const T3_VIEWS = [["environment", "e", false], ["fleet", "f", false], ["signals", "s", false], ["host", "h", false], ["watch", "w", false],
+	["network", "n", true], ["backups", "b", true], ["log", "l", true], ["digest", "d", true], ["audit", "a", true], ["memory", "m", true]];
+const T3_KEYS = ["e", "f", "s", "h", "w", "n", "b", "l", "d", "a", "m", "z", "c", "i", "v", ".", "/", "j", "k", "ArrowDown", "ArrowUp", "Home", "End", "Enter", "x", " ",
+	"[", "]", "1", "2", "3", "4", "5", "6", "7", "8", "Escape"];
+const viewNow = () => ev(`document.body.dataset.tab ?? null`);
+const bandNow = () => ev(`document.body.dataset.band ?? null`);
+const t3stats = () => ev(`document.querySelector("#s3-stage")?.dataset.stats ?? null`);
+// A key with modifiers (CDP: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift); `text` only when the key would type something.
+async function keyMod(k, modifiers, text) {
+	const [code] = KEYS[k] ?? [k.toUpperCase().charCodeAt(0)];
+	await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, windowsVirtualKeyCode: code, modifiers, text });
+	await send("Input.dispatchKeyEvent", { type: "keyUp", key: k, windowsVirtualKeyCode: code, modifiers });
+	await wait(150);
+}
+// A section that throws (an element the console does not have yet) records one failure and lets the next section run.
+async function t3section(name, fn) { try { await fn(); } catch (e) { check(`${name}: aborted`, false, String(e?.message ?? e).slice(0, 200)); } }
+const blur = () => ev(`(document.activeElement?.blur(), true)`);
+await t3section("views and menus", async () => {
+await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 4500);
+{
+	const bad = [];
+	for (const [id, k, more] of T3_VIEWS) {
+		await key(id === "host" ? "f" : "h"); await wait(200); // start from another view
+		if (more) { await ev(`document.querySelector("#more-btn").click(), true`); await wait(100); }
+		await ev(`document.querySelector('.tabs.views [data-tab="${id}"]').click(), true`); await wait(300);
+		const byClick = await viewNow(), menuShut = await ev(`document.querySelector("#more-menu")?.hidden ?? null`);
+		await key(id === "host" ? "f" : "h"); await wait(200); await blur();
+		await key(k); await wait(300);
+		const byKey = await viewNow();
+		if (byClick !== id || byKey !== id || menuShut !== true) bad.push(`${id}: click ${byClick}, key ${byKey}, menu shut ${menuShut}`);
+	}
+	check("views: every primary view and every More item opens by click and by its key, and body[data-tab] says which", bad.length === 0, bad.join(" | ") || "11 views");
+	const primary = await ev(`[...document.querySelectorAll(".tabs.views > .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`);
+	const inMore = await ev(`[...document.querySelectorAll("#more-menu [data-tab]")].map((b) => b.dataset.tab + ":" + (b.querySelector(".kbd")?.textContent ?? "")).join()`);
+	check("views: the header lists Environment, Fleet, Signals, Host, Watch; More holds Network, Backups, Log, Digest, Audit, Memory with their key hints",
+		primary === "environment,fleet,signals,host,watch" && inMore === "network:[N],backups:[B],log:[L],digest:[D],audit:[A],memory:[M]", `${primary} · ${inMore}`);
+	const badKey = [];
+	for (const [id, k, more] of T3_VIEWS.filter((v) => v[2])) {
+		await key("h"); await wait(150); await blur(); await key(k); await wait(250);
+		const st = { view: await viewNow(), menu: await ev(`document.querySelector("#more-menu")?.hidden ?? null`), exp: await ev(`document.querySelector("#more-btn")?.getAttribute("aria-expanded") ?? null`), on: await ev(`document.querySelector("#more-btn")?.classList.contains("active") ?? null`) };
+		if (st.view !== id || st.menu !== true || st.exp !== "false" || st.on !== true) badKey.push(`${id} ${JSON.stringify(st)}`);
+	}
+	check("views: More items open directly by key without opening the menu", badKey.length === 0, badKey.join(" | ") || "6 items");
+	check("views: Signals is a placeholder that says when it arrives", (await ev(`/Signals arrives in a later phase/.test(document.querySelector("#tab-signals")?.textContent ?? "")`)) === true);
+	// Menus are disclosure buttons: aria-expanded, Esc closes and gives focus back to the button (and never clears the selection).
+	await key("e"); await wait(300);
+	await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(300);
+	const menus = [];
+	for (const [btn, menu] of [["more-btn", "more-menu"], ["account-btn", "account-menu"]]) {
+		await ev(`(document.querySelector("#${btn}").focus(), document.querySelector("#${btn}").click(), true)`); await wait(150);
+		const open = { exp: await ev(`document.querySelector("#${btn}").getAttribute("aria-expanded")`), shown: await ev(`!document.querySelector("#${menu}").hidden`), inside: await ev(`!!document.activeElement?.closest("#${menu}")`) };
+		await key("Escape"); await wait(150);
+		const shut = { exp: await ev(`document.querySelector("#${btn}").getAttribute("aria-expanded")`), hidden: await ev(`document.querySelector("#${menu}").hidden`), focus: await ev(`document.activeElement?.id ?? null`) };
+		menus.push({ btn, open, shut });
+	}
+	check("menus: More and the account menu are disclosure buttons (aria-expanded); Esc closes them, focus returns to the button and the selection stays",
+		menus.every((m) => m.open.exp === "true" && m.open.shown && m.open.inside && m.shut.exp === "false" && m.shut.hidden && m.shut.focus === m.btn) && (await inspTitle()) === "db-01", JSON.stringify(menus) + ` · ${await inspTitle()}`);
+	await ev(`(document.querySelector("#account-btn").click(), true)`); await wait(100);
+	check("account menu: Passkeys, density (compact | default) and Sign out", (await ev(`(() => { const m = document.querySelector("#account-menu"); return !!m.querySelector("a.acct-passkeys") && m.querySelectorAll('.seg-opt[data-density]').length === 2 && !!m.querySelector("#logout"); })()`)) === true);
+	await ev(`(document.querySelector("#account-btn").click(), true)`); await wait(100);
+}
+});
+await t3section("stored view", async () => {
+// The stored view: an old "3d" opens Environment; no stored view (a fresh preference) opens Environment too. No hash, so the
+// mock-up's scripted view writes nothing and the console reads the stored value itself.
+await ev(`(localStorage.setItem("vmh-tab", "3d"), true)`); await go(`file://${MOCK}?t3=stored`, 3000);
+const from3d = await viewNow();
+await ev(`(localStorage.removeItem("vmh-tab"), true)`); await go(`file://${MOCK}?t3=fresh`, 3000);
+check("views: a stored vmh-tab of 3d opens Environment; a fresh preference opens Environment", from3d === "environment" && (await viewNow()) === "environment", `3d → ${from3d}, fresh → ${await viewNow()}`);
+});
+await t3section("environment at 1440 x 920", async () => {
+// Environment at the size the spec names: the scene band above, and at least eight fleet rows wholly visible below it.
+await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 920, deviceScaleFactor: 1, mobile: false });
+await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+{
+	const lay = await ev(`(() => { const b = document.querySelector("#tab-3d").getBoundingClientRect(), sc = document.querySelector("#fleet-scroll").getBoundingClientRect(), head = document.querySelector("#fleet-scroll thead").getBoundingClientRect();
+		const rows = [...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.getBoundingClientRect()).filter((r) => r.top >= Math.max(sc.top, head.bottom) - 0.5 && r.bottom <= sc.bottom + 0.5 && r.height > 0);
+		return { band: [Math.round(b.top), Math.round(b.bottom)], scroll: [Math.round(sc.top), Math.round(sc.bottom)], rows: rows.length, below: rows.every((r) => r.top >= b.bottom), canvas: !!document.querySelector("#s3-stage canvas") }; })()`);
+	check("environment: at 1440 x 920 at least eight fleet rows are fully visible below the scene band", lay.rows >= 8 && lay.below && lay.band[1] - lay.band[0] >= 200 && lay.canvas && (await bandNow()) === "shown", JSON.stringify(lay));
+	if (process.env.UI_SHOT_DIR) { const r = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(join(process.env.UI_SHOT_DIR, "t3-environment-1440x920.png"), Buffer.from(r.result.data, "base64")); }
+}
+});
+await send("Emulation.clearDeviceMetricsOverride"); await wait(300);
+await t3section("environment band and selection", async () => {
+await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 4500);
+await blur();
+{
+	await key("v"); await wait(1500);
+	const hidden = { band: await bandNow(), shown: await paneShown("tab-3d"), fleet: await paneShown("fleet-scroll") };
+	const s1 = await t3stats(); await wait(3000); const s2 = await t3stats();
+	await key("v"); await wait(2500);
+	const s3a = await t3stats();
+	check("environment: V collapses the band (the scene stops: no frame drawn for 3 s, stats unchanged) and V shows it again",
+		hidden.band === "collapsed" && hidden.shown === false && hidden.fleet === true && s1 !== null && s1 === s2 && (await bandNow()) === "shown" && (await paneShown("tab-3d")) === true && s3a !== s2,
+		JSON.stringify({ hidden, same: s1 === s2, after: await bandNow(), moved: s3a !== s2 }));
+	await ev(`document.querySelector("#s3-full").click(), true`); await wait(600);
+	const full = { band: await bandNow(), fleet: await paneShown("fleet-scroll"), pressed: await ev(`document.querySelector("#s3-full").getAttribute("aria-pressed")`) };
+	await ev(`document.querySelector("#s3-full").click(), true`); await wait(600);
+	check("environment: the scene's 'full height' button gives it the whole workspace (the fleet steps aside) and gives the fleet back",
+		full.band === "full" && full.fleet === false && full.pressed === "true" && (await bandNow()) === "shown" && (await paneShown("fleet-scroll")) === true, JSON.stringify(full));
+	// Selecting a row selects the same guest in the scene: its label button is pressed, no other is.
+	await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(600);
+	const pressed = await ev(`[...document.querySelectorAll(".s3-lbl.vm[aria-pressed='true']")].map((b) => b.querySelector(".n")?.textContent).join()`);
+	const notPressed = await ev(`[...document.querySelectorAll(".s3-lbl.vm")].filter((b) => b.getAttribute("aria-pressed") === "false").length`);
+	check("environment: selecting a row selects the same VM in the scene (its button aria-pressed)", pressed === "db-01" && notPressed >= 28 && (await ev(`document.querySelector("#s3-card").hidden`)) === true, `${pressed} · ${notPressed} not pressed`);
+	await key("Escape"); await wait(200);
+}
+});
+// ---- keyboard parity (spec §9 and §12 001-06): one check per row of the brief's table, each asserting the effect --------------
+await t3section("parity: view keys", async () => {
+await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 4500);
+await blur();
+{
+	const seen = [];
+	for (const [k, id] of [["f", "fleet"], ["n", "network"], ["e", "environment"], ["h", "host"], ["b", "backups"], ["l", "log"], ["w", "watch"], ["d", "digest"], ["a", "audit"], ["m", "memory"], ["s", "signals"]]) { await blur(); await key(k); await wait(250); seen.push(`${k}=${await viewNow()}${await viewNow() === id ? "" : "!"}`); }
+	check("parity: F N E H B L W D A M S open fleet, network, environment, host, backups, log, watch, digest, audit, memory, signals", !seen.some((s) => s.endsWith("!")), seen.join(" "));
+}
+});
+await t3section("parity: Z", async () => {
+await key("e"); await wait(400); await blur();
+await key("z"); const zHidden = await paneShown("dock"); await key("z");
+check("parity: Z hides the dock, then shows it", zHidden === false && (await paneShown("dock")) === true);
+});
+await t3section("parity: C/I", async () => {
+await key("i"); const iMode = await dockMode(); await key("c");
+check("parity: I shows the Inspector in the dock, C the Agent", iMode === "inspector" && (await dockMode()) === "agent" && (await paneShown("agent-dock")) === true, `${iMode} → ${await dockMode()}`);
+});
+await t3section("parity: V", async () => {
+await key("v"); const vBand = await bandNow(); await key("v");
+check("parity: V collapses the scene band, then shows it", vBand === "collapsed" && (await bandNow()) === "shown");
+});
+await t3section("parity: .", async () => {
+await key("."); const dotM = await ev(`document.documentElement.dataset.motion`); await key(".");
+check("parity: . turns motion off, then on", dotM === "off" && (await ev(`document.documentElement.dataset.motion`)) === "on");
+});
+await t3section("parity: /", async () => {
+await key("/"); await wait(200);
+const slashEnv = { focus: await ev(`document.activeElement?.id ?? null`), view: await viewNow() };
+await key("Escape"); await blur(); await key("h"); await wait(300); await key("/"); await wait(400);
+check("parity: / focuses #fleet-q, keeps Environment on show, and from Host shows the Fleet", slashEnv.focus === "fleet-q" && slashEnv.view === "environment" && (await viewNow()) === "fleet" && (await ev(`document.activeElement?.id ?? null`)) === "fleet-q", `${JSON.stringify(slashEnv)} · host → ${await viewNow()}`);
+});
+await t3section("parity: fleet and inspector keys", async () => {
+await key("Escape"); await blur(); await key("e"); await wait(400); await blur();
+{
+	const cur = () => ev(`document.querySelector("tr.vrow.is-cursor")?.dataset.vm ?? null`);
+	const order = await rowNames();
+	await key("j"); await key("j"); const afterJ = await cur(); await key("k"); const afterK = await cur();
+	await blur(); await key("ArrowDown"); const bodyDown = await cur();
+	await ev(`document.querySelector("tr.vrow.is-cursor").focus(), true`);
+	await key("ArrowDown"); const down = await cur(); await key("ArrowUp"); const up = await cur(); await key("End"); const end = await cur(); await key("Home"); const home = await cur();
+	check("parity: j k move the fleet cursor; ↓ ↑ Home End move it only with focus in the table",
+		afterJ === order[1] && afterK === order[0] && bodyDown === order[0] && down === order[1] && up === order[0] && end === order.at(-1) && home === order[0], JSON.stringify({ afterJ, afterK, bodyDown, down, up, end, home }));
+	await key("j"); await blur(); await key("Enter"); await wait(400);
+	check("parity: Enter opens the Inspector on the cursor row (the dock switches)", (await inspTitle()) === order[1] && (await dockMode()) === "inspector", `${await inspTitle()} · ${await dockMode()}`);
+	await key("c"); await blur();
+	const ticked = () => ev(`[...document.querySelectorAll("#fleet-body tr.vrow input:checked")].map((i) => i.closest("tr").dataset.vm).join()`);
+	await key("x"); const tx = await ticked();
+	await blur(); await key(" "); const tBody = await ticked();
+	await ev(`document.querySelector("tr.vrow.is-cursor").focus(), true`); await key(" "); const tRow = await ticked();
+	check("parity: x ticks the cursor row; Space ticks it only in the table", tx === order[1] && tBody === order[1] && tRow === "", JSON.stringify({ tx, tBody, tRow }));
+	await key("/"); await send("Input.insertText", { text: "web" }); await wait(200);
+	await key("Escape"); await wait(150); const cleared = { q: await ev(`document.querySelector("#fleet-q").value`), focus: await ev(`document.activeElement?.id ?? null`) };
+	await key("Escape"); await wait(150); const blurred = await ev(`document.activeElement?.id ?? null`);
+	await key("/"); await key("ArrowDown"); await wait(150); const downTo = await ev(`document.activeElement?.dataset?.vm ?? null`);
+	await key("/"); await key("Enter"); await wait(150); const enterTo = await ev(`document.activeElement?.dataset?.vm ?? null`);
+	check("parity: Esc in the search clears it, a second Esc leaves it; ↓ or Enter in the search puts the cursor onto the table",
+		cleared.q === "" && cleared.focus === "fleet-q" && blurred !== "fleet-q" && !!downTo && !!enterTo && (await viewNow()) === "environment", JSON.stringify({ cleared, blurred, downTo, enterTo }));
+	await blur(); await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(400); await blur();
+	await key("]"); const next = await inspTitle(); await key("["); const prev = await inspTitle(); await key("2"); await wait(300);
+	check("parity: ] and [ step to the next and previous VM, 1-8 pick the inspector section", next !== "db-01" && !!next && prev === "db-01" && (await ev(`document.querySelector("#itab-patch")?.getAttribute("aria-selected")`)) === "true", `${next} / ${prev}`);
+	await blur(); await key("i"); await wait(200); // the Inspector on show (the dock went back to the Agent above), so its tab bar can take focus
+	await ev(`document.querySelector("#itab-patch").focus(), true`); await key("ArrowRight"); await wait(250);
+	const right = await ev(`document.activeElement?.id ?? null`); await key("ArrowLeft"); await wait(250);
+	check("parity: ← → on the inspector's tab bar move to the previous / next section", right === "itab-processes" && (await ev(`document.activeElement?.id ?? null`)) === "itab-patch" && (await ev(`document.querySelector("#itab-patch").getAttribute("aria-selected")`)) === "true", `${right} → ${await ev(`document.activeElement?.id ?? null`)}`);
+	await blur(); await key("Escape"); await wait(250);
+	check("parity: Esc with a guest selected (Environment) clears the selection and puts the focus on its row", (await inspTitle()) === null && (await ev(`window.__mock.selection?.() ?? null`)) === null && (await ev(`document.activeElement?.dataset?.vm ?? null`)) === "db-01", `${await inspTitle()} · ${await ev(`document.activeElement?.dataset?.vm ?? document.activeElement?.id ?? null`)}`);
+}
+});
+await t3section("parity: composer", async () => {
+{
+	// The composer: Enter sends, Shift+Enter is a new line.
+	const n0 = await ev(`window.__mock.sendLog.length`);
+	await blur(); await key("c"); await wait(200); // the Agent on show, so the composer can take focus
+	await ev(`(document.querySelector("#prompt").focus(), true)`); await send("Input.insertText", { text: "line one" });
+	await keyMod("Enter", 8, "\r"); const typed = await ev(`document.querySelector("#prompt").value`);
+	await key("Enter"); await wait(600);
+	check("parity: Shift+Enter in the composer is a new line; Enter sends", typed === "line one\n" && (await ev(`window.__mock.sendLog.length`)) === n0 + 1 && (await ev(`document.querySelector("#prompt").value`)) === "", `${JSON.stringify(typed)} · sends ${await ev(`window.__mock.sendLog.length`)} (was ${n0})`);
+	await blur();
+}
+});
+await t3section("parity: 3D stage", async () => {
+{
+	// The 3D stage (Environment's band): arrows orbit, Shift+arrows pan, + − zoom, 0 resets; Tab walks the overlay buttons; Esc closes a card.
+	const hostT = () => ev(`document.querySelector('.s3-lbl[data-key="c:host"]')?.style.transform ?? ""`);
+	await ev(`document.querySelector("#s3-stage").focus(), true`);
+	const t0 = await hostT(); await key("ArrowLeft"); await wait(300); const t1 = await hostT();
+	await keyMod("ArrowUp", 8); await wait(300); const t2 = await hostT();
+	await key("+"); await wait(300); const t3 = await hostT(); await key("-"); await wait(300); const t4 = await hostT(); await key("0"); await wait(900); const t5 = await hostT();
+	check("parity: on the 3D stage arrows orbit, Shift+arrows pan, + and − zoom, 0 resets (the camera moves each time)", t0 && t1 !== t0 && t2 !== t1 && t3 !== t2 && t4 !== t3 && t5 !== t4, JSON.stringify([t0, t1, t2, t3, t4, t5].map((t) => t.slice(0, 40))));
+	await ev(`document.querySelector("#s3-stage").focus(), true`); await key("Tab"); const tab1 = await ev(`document.activeElement?.dataset?.key ?? null`); await key("Tab"); const tab2 = await ev(`document.activeElement?.dataset?.key ?? null`);
+	check("parity: Tab from the 3D stage walks its overlay buttons", tab1 === "c:host" && !!tab2 && tab2 !== tab1 && (await ev(`!!document.activeElement?.closest("#s3-labels")`)) === true, `${tab1} → ${tab2}`);
+	await ev(`[...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "web-02").click(), true`); await wait(400);
+	const open = await ev(`!document.querySelector("#s3-card").hidden`); await key("Escape"); await wait(250);
+	check("parity: Esc on the 3D stage closes the card", open === true && (await ev(`document.querySelector("#s3-card").hidden`)) === true);
+	await blur();
+}
+});
+await t3section("parity: dock handle", async () => {
+{
+	// The dock's handle: ← widens by 40 px, → narrows by 40 px, Home and End go to the limits (360 px to the window less 640 px).
+	await ev(`document.querySelector("#dock-handle").focus(), true`);
+	const w0 = await dockW(); await key("ArrowLeft"); const wl = await dockW(); await key("ArrowRight"); const wr = await dockW();
+	await key("Home"); const wh = await dockW(); await key("End"); const we = await dockW(); const iw = await ev(`innerWidth`);
+	check("parity: on the dock's handle ← → change the width by 40 px; Home and End go to the limits", Math.abs(wl - w0 - 40) <= 2 && Math.abs(wr - w0) <= 2 && Math.abs(wh - (iw - 640)) <= 2 && Math.abs(we - 360) <= 2, JSON.stringify([w0, wl, wr, wh, we].map(Math.round)));
+	await ev(`(document.querySelector("#dock-handle").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })), true)`); await blur();
+}
+});
+await t3section("parity: modifiers and fields", async () => {
+{
+	// Modifiers and fields: nothing happens.
+	await key("e"); await wait(300); await blur();
+	await keyMod("h", 4); await keyMod("n", 2); await keyMod("w", 1);
+	const afterMods = await viewNow();
+	await ev(`(document.querySelector("#fleet-q").focus(), true)`); await key("h"); await key("z"); await key("v");
+	check("parity: a letter with ⌘, Ctrl or Alt, or typed in a field, does nothing", afterMods === "environment" && (await viewNow()) === "environment" && (await ev(`document.querySelector("#fleet-q").value`)) === "hzv"
+		&& (await paneShown("dock")) === true && (await bandNow()) === "shown", `${afterMods} · ${await ev(`document.querySelector("#fleet-q").value`)}`);
+	await ev(`(document.querySelector("#fleet-q").value = "", document.querySelector("#fleet-q").dispatchEvent(new Event("input", { bubbles: true })), document.activeElement.blur(), true)`);
+}
+});
+// X on Host, Enter in the Explain follow-up box and Enter on a report row (from their own views).
+await t3section("parity: X on Host", async () => {
+await go(`file://${MOCK}#theme=dark&tab=host`, 2600);
+await ev(`document.querySelector("#hw-trends rect.ch-band.down").dispatchEvent(new MouseEvent("click", { bubbles: true })), true`); await wait(200); await blur();
+await key("x"); await wait(900);
+check("parity: X on Host opens the explanation panel for the selected band", /^unusual:hw\.inlet:down:\d+$/.test(await ev(`document.querySelector("#ex-panel")?.dataset.key ?? ""`)), await ev(`document.querySelector("#ex-panel")?.dataset.key ?? "none"`));
+});
+await t3section("parity: explain follow-up and report row", async () => {
+await go(`file://${MOCK}#theme=dark&tab=watch`, 2600);
+await ev(`[...document.querySelectorAll("#tab-watch .log-entry")].find((r) => r.querySelector(".feed-text")?.textContent.startsWith("sbx-alpha-03 probed")).querySelector(".ex-tag").click(), true`); await wait(900);
+await ev(`(document.querySelector("#ex-ask-text").focus(), true)`); await send("Input.insertText", { text: "parity follow-up" }); await key("Enter"); await wait(400);
+check("parity: Enter in the Explain follow-up box sends the follow-up", (await ev(`window.__mock.explainLog.some((x) => x.path.endsWith("/ask") && x.body?.text === "parity follow-up")`)) === true);
+await ev(`document.querySelector("#ex-close")?.click(), true`); await wait(200);
+await ev(`document.querySelector("#reports tr.rep-row").focus(), true`); await key("Enter"); await wait(800);
+check("parity: Enter on a report row opens the report", (await ev(`!!document.querySelector("#report-view")`)) === true);
+await ev(`document.querySelector("#report-back")?.click(), true`); await wait(300);
+});
+// (Cmd-K / Ctrl-K: Task 6 adds its row.) The source check: every key shell.js's VIEWS and KEYMAP handle is in this test's literal.
+await t3section("parity: source check", async () => {
+{
+	const src = existsSync(join(DEV, "../web/shell.js")) ? readFileSync(join(DEV, "../web/shell.js"), "utf8") : "";
+	const block = (name) => { const i = src.indexOf(`export const ${name}`); if (i < 0) return ""; const j = src.indexOf("\n];", i); return j < 0 ? "" : src.slice(i, j); };
+	const keysIn = [...`${block("VIEWS")}\n${block("KEYMAP")}`.matchAll(/\bkey:\s*"((?:[^"\\]|\\.)*)"/g)].map((m) => JSON.parse(`"${m[1]}"`));
+	const missing = [...new Set(keysIn)].filter((k) => !T3_KEYS.includes(k));
+	check("parity: every key in shell.js's VIEWS and KEYMAP is in this test's parity literal", keysIn.length >= 30 && missing.length === 0, `${keysIn.length} keys${missing.length ? `, missing: ${missing.map((k) => JSON.stringify(k)).join(" ")}` : ""}`);
+}
+});
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================
@@ -1466,7 +1731,7 @@ await key("n"); await wait(800);
 check("served: network tab renders", (await ev(`document.querySelectorAll("#tab-network .vm-chip").length`)) > 29);
 // The 3D tab on the real modules (three.js from /vendor/ under the CSP; software WebGL in this headless Chrome).
 await key("e"); await wait(3500);
-check("served: the 3D tab draws (canvas, a button per VM, no failure message)", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`)) === true,
+check("served: Environment draws the scene above the fleet (canvas, a button per VM, no failure message, the band over the table)", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29 && document.body.dataset.tab === "environment" && document.querySelector("#tab-3d").getBoundingClientRect().bottom <= document.querySelector("#fleet-scroll").getBoundingClientRect().top + 1 && document.querySelectorAll("#fleet-body tr.vrow").length === 29`)) === true,
 	await ev(`document.querySelector("#s3-msg")?.textContent ?? "no stage"`));
 await ev(`[...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "db-01").click(), true`); await wait(500);
 check("served: a 3D card unfurls", (await ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`)) === "db-01");
@@ -1581,6 +1846,14 @@ check("chart (served): a paragraph claiming the console's provenance gets no cha
 	check("favicon: every page links it, STATIC serves it, and it is inert SVG", !pages.length && re.test("/favicon.svg") && /^<svg [^>]*viewBox/.test(svg) && !/<script|href=|xlink|on[a-z]+=|url\(/i.test(svg), `pages without it: ${pages.join(", ") || "none"}`);
 	check("favicon: the mock-up carries it inline (data: URI, allowed by img-src)", /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml/.test(readFileSync(MOCK, "utf8")));
 }
+// Atlas Task 3: the account menu on the real page (the mock-up points Passkeys at "#"), and Sign out, last because it leaves the
+// page: the click POSTs /api/ui/logout (seen by the network domain) and the page goes to /.
+await go("http://127.0.0.1:8479/", 2500);
+check("account menu: Passkeys links to /passkeys", (await ev(`document.querySelector("#account-menu a.acct-passkeys")?.getAttribute("href") ?? null`)) === "/passkeys", await ev(`document.querySelector("#account-menu a.acct-passkeys")?.getAttribute("href") ?? "no link"`));
+await send("Network.enable"); netLog.length = 0;
+await ev(`(history.replaceState(null, "", "/?t3=signed-in"), document.querySelector("#account-btn")?.click(), document.querySelector("#logout")?.click(), true)`); await wait(1500);
+check("served: Sign out posts /api/ui/logout and returns to /", netLog.some((r) => r.method === "POST" && /\/api\/ui\/logout$/.test(r.url)) && (await ev(`location.pathname + location.search`)) === "/", `${JSON.stringify(netLog.filter((r) => /logout/.test(r.url)))} · ${await ev(`location.href`)}`);
+await send("Network.disable");
 server.kill(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

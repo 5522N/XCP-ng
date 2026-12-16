@@ -1,4 +1,5 @@
-// scene3d.js: the 3D tab (phase 9): a live, interactive 3D view of the environment, generated from the console's model.
+// scene3d.js: the 3D scene (phase 9; since Atlas phase 1 Task 3 the Environment view's band above the fleet table, shell.js):
+// a live, interactive 3D view of the environment, generated from the console's model.
 //
 // What it shows (layout: scene3d-layout.js; drawing: scene3d-gfx.js):
 //   the host as a rack chassis at the back; each network as a lane with its VMs on it (multi-homed VMs arc across to
@@ -16,13 +17,18 @@
 //   a 10 s tick that fetches only what is due: the fleet (3 calls) every 30 s, the ops lock and approvals every 20 s,
 //   backups, patch status and the watch feed every 60 s, the agent's status every 5 min, host/SR/health from the rail's
 //   own cache (panels.js) when it is fresh; plus at most 3 vm-stats per tick. About 33 calls a minute with any fleet
-//   size, and NONE while this tab is hidden or the page is not visible.
+//   size, and NONE while the scene is not on show (another view, the band collapsed) or the page is not visible.
 //   Honesty rule: a flow is drawn moving only when data says it is happening (lock held, a run in progress, measured
 //   traffic). There is no invented "idle" motion: without data the path is a faint line and nothing moves.
 //
 // Lifecycle: the first renderScene3d() mounts the tab ONCE (canvas, overlay, toolbar) and loads three.js lazily from
 // web/vendor/ (the rest of the console never loads it); later calls only refresh the data and diff the scene. It never
-// throws (app.js's refreshTab would replace the tab body, and with it the canvas and the owner's camera).
+// throws (shell.js's refreshView would replace the view's body, and with it the canvas and the owner's camera). It runs only
+// while <body data-tab> is "environment", <body data-band> is not "collapsed" (shell.js) and the page is visible; shell.js
+// never calls renderScene3d while the band is collapsed, so three.js is not loaded for a collapsed band.
+// Selection (Atlas phase 1 Task 3): the workspace selection (core.js) is the scene's selection too: the selected guest's label
+// button is aria-pressed and its block takes the accent, whether it was picked here or in the fleet table; an open card's
+// subject takes the accent while the card is open.
 //
 // Accessibility: every component has a real button (its label) in a sensible tab order: Tab walks host, Mac, storage,
 // backups, then each lane followed by its VMs; Enter or a click unfurls the component's card; Esc closes it. Arrow keys
@@ -144,7 +150,7 @@ function readPalette() {
 
 // ---- mount -------------------------------------------------------------------------------------------------------------
 function mount() {
-	const body = $("#tab-3d");
+	const body = $("#tab-3d"); // the Environment view's band (shell.js)
 	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view; Tab walks the components.", "aria-describedby": "s3-summary" },
 		h("div", { class: "s3-labels", id: "s3-labels" }),
 		h("div", { class: "s3-tip", id: "s3-tip", hidden: true, "aria-hidden": "true" }),
@@ -155,6 +161,8 @@ function mount() {
 		h("span", { class: "label muted s3-caption", id: "s3-caption", text: "3d · environment" }),
 		h("div", { class: "grow" }),
 		btn("s3-reset", "reset view", "Frame the whole environment again (0)", () => S.gfx?.resetView()),
+		// Atlas Task 3: the band can take the whole workspace (the fleet steps aside) and give it back (shell.js keeps the state).
+		btn("s3-full", "full height", "Give the scene the whole workspace; again to bring the fleet table back", () => hooks.setSceneBand(document.body.dataset.band === "full" ? "shown" : "full")),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
 		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
 		btn("s3-legend-btn", "legend", "Show or hide the legend", () => { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); $("#s3-legend").hidden = !S.legend; $("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend)); }));
@@ -168,14 +176,17 @@ function mount() {
 	body.replaceChildren(stage, bar, legend, changes,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	$("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend));
+	bandChanged();
 	stage.addEventListener("keydown", stageKey);
 	S.mounted = true;
 	// Theme: recolour in place when the console switches theme.
 	new MutationObserver(() => S.gfx?.setPalette(readPalette())).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 	// Motion: the global switch changed (the header's "." key or this tab's button): relabel, and drop or allow particles.
 	new MutationObserver(motionChanged).observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion"] });
-	// Run only while this tab is on show and the page is visible (battery).
-	new MutationObserver(syncRunning).observe(document.body, { attributes: true, attributeFilter: ["data-tab"] });
+	// Run only while the scene is on show (the Environment view, its band not collapsed) and the page is visible (battery).
+	new MutationObserver(() => { bandChanged(); syncRunning(); }).observe(document.body, { attributes: true, attributeFilter: ["data-tab", "data-band"] });
+	// The workspace selection (a row click in the fleet table, a pick here, Esc): pressed label and accent block follow it.
+	selection.on(selectionChanged);
 	document.addEventListener("visibilitychange", syncRunning);
 	// "vmh:refresh": any module (and the mock-up's simulation) can ask the 3D tab to re-read everything now, instead of
 	// waiting for each source's next turn in RATE. Ignored while the tab is not on show.
@@ -186,7 +197,21 @@ const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${
 // statsAt = 0: the frame that reducedChanged() kicks writes the stage's stats at once (a frame with no particles), instead of
 // leaving the last second's figures on the stage while the scene, now still, draws no further frames.
 function motionChanged() { $("#s3-motion").textContent = motionText(); statsAt = 0; S.gfx?.reducedChanged(); syncRunning(); }
-const visible = () => document.body.dataset.tab === "3d" && !document.hidden;
+const visible = () => document.body.dataset.tab === "environment" && document.body.dataset.band !== "collapsed" && !document.hidden;
+/** The "full height" button says whether the band has the whole workspace. */
+function bandChanged() { $("#s3-full")?.setAttribute("aria-pressed", document.body.dataset.band === "full" ? "true" : "false"); }
+/** The scene key (vm:<uuid>) of the selected guest when it is in the scene, else null. */
+function selKey() {
+	const s = selection.get(); if (!s || !S.rowBySid) return null;
+	for (const [sid, r] of S.rowBySid) if ((s.uuid && r.uuid === s.uuid) || (!s.uuid && r.name === s.name)) return `vm:${sid}`;
+	return null;
+}
+/** Mark the selected guest: its label pressed (every other VM label not), its block in the accent unless a card is open. */
+function selectionChanged() {
+	const k = selKey();
+	for (const [key, b] of S.labels) if (key.startsWith("vm:")) b.setAttribute("aria-pressed", key === k ? "true" : "false");
+	if (!S.card) S.gfx?.setSelected(k);
+}
 function syncRunning() {
 	if (!S.gfx) return;
 	if (visible()) {
@@ -342,6 +367,7 @@ function draw(initial) {
 	S.gfx.setModel(layout, { vms: states, comps: compState() }, flows, { initial });
 	announce(states);
 	syncLabels(layout, states);
+	selectionChanged(); // a new or rebuilt label, or the selected guest's block after a redraw
 	describe(layout);
 	// The caption says how fresh the picture is; when the VM list could not be re-read, it says so with the time of the
 	// data on show (warning colour, and the reason in its tooltip).
@@ -514,7 +540,7 @@ function closeCard() {
 	if (!S.card) return;
 	const key = S.card.key;
 	S.card = null; $("#s3-card").hidden = true; $("#s3-card").replaceChildren(); delete $("#s3-card").dataset.sig;
-	S.gfx?.setSelected(null);
+	S.gfx?.setSelected(selKey()); // back to the workspace selection (none: nothing in the accent)
 	(S.labels.get(key) ?? $("#s3-stage"))?.focus({ preventScroll: true });
 }
 function fillCard(card) {
@@ -672,7 +698,8 @@ async function refresh(initial = false, all = initial) {
 	S.dataSig = sig;
 	draw(initial);
 }
-/** The tab's render function (app.js RENDER["3d"]): mounts on first use, then refreshes. Never throws. */
+/** The scene's render function (shell.js's Environment view, while the band is not collapsed): mounts on first use, then
+ *  refreshes. Never throws. */
 export async function renderScene3d() {
 	try {
 		if (!S.mounted) mount();

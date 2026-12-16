@@ -5,7 +5,8 @@
    The page is three areas: the header (.top, app.css), the WORKSPACE (the current view) and the right-hand DOCK (dock.js).
    The dock's column is the width of what it shows: --dock-w-agent or --dock-w-insp (set on <body> by dock.js, always the
    effective width), or both side by side in split. The fallbacks below are dock.js's defaults, used only before it runs.
-   Task 3 adds the header, views and menus here; the "Atlas chat" section still in app.css moves here then too. */
+   Task 3 adds the header's views and menus, the Environment view's band, and the "Atlas chat" section (moved from app.css
+   unchanged, at the end of this file). */
 
 /* ---- the grid ---------------------------------------------------------------------------------------------------- */
 body.console { height: 100vh; display: grid; overflow: hidden;
@@ -21,8 +22,46 @@ body.console.focus-workspace .dock { display: none; }
 /* ---- the workspace ---------------------------------------------------------------------------------------------- */
 /* The container keeps the name "panel": the view rules in app.css and scene3d.css (@container panel …) were written for
    the old right-hand panel and now size against the workspace. */
-.workspace { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; container: panel / inline-size; }
-.workspace > .tab-body { grid-row: 2; grid-column: 1; }
+.workspace { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; min-width: 0; container: panel / inline-size; }
+.workspace > .tab-body, .workspace > .env-strip { grid-row: 1; grid-column: 1; }
+
+/* ---- the Environment view (Atlas Task 3, shell.js): the scene's band above the fleet table ---------------------------------
+   body[data-band]: "shown" (the band at --env-band-h, the fleet below), "collapsed" (a one-line strip instead of the band) or
+   "full" (the scene takes the whole workspace; the fleet section is hidden by shell.js). --env-band-h is sized so that at
+   1440 x 920 at least eight fleet rows stay wholly visible below the band (spec §12; a ui-test check measures it): about 36 %
+   of the workspace's height, never under 200 px, never over 480 px. */
+body[data-tab="environment"] .workspace { grid-template-rows: auto minmax(0, 1fr); }
+body[data-tab="environment"] .workspace > #tab-fleet { grid-row: 2; }
+body[data-tab="environment"][data-band="full"] .workspace { grid-template-rows: minmax(0, 1fr); }
+.env-band { --env-band-h: clamp(200px, calc((100vh - var(--nav-h)) * 0.36), 480px); }
+body[data-tab="environment"][data-band="shown"] .env-band { height: var(--env-band-h); border-bottom: var(--rule); }
+.env-strip { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-1) var(--sp-4); border-bottom: var(--rule); min-width: 0; }
+.env-strip[hidden] { display: none; }
+#s3-full[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
+
+/* ---- the header (Atlas Task 3, shell.js): views, More, the notice line, chips, focus mode, ⌘K, theme, account ---------------
+   Above the workspace and the dock in the stacking order, so its menus hang over them. */
+.top { position: relative; z-index: 40; }
+.top .host-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.top .tabs.views { display: flex; align-items: center; gap: var(--sp-1); padding: 0; border-bottom: 0; overflow: visible; flex: 0 0 auto; }
+.top .panel-notice { flex: 0 1 auto; }
+.top .focus-btn, .top .more-btn { border: 0; background: transparent; cursor: pointer; flex: none; }
+.more-btn.active { background: var(--ink); color: var(--on-ink); }
+.menu-mark { color: inherit; opacity: .7; }
+.palette-btn[disabled] { opacity: .45; cursor: default; }
+/* A menu: a small panel under its button (disclosure: shell.js keeps aria-expanded; Esc closes it). */
+.menu-wrap { position: relative; flex: none; }
+.menu { position: absolute; top: calc(100% + 8px); left: 0; z-index: 50; min-width: 220px; display: grid; gap: 2px; align-content: start;
+  padding: var(--sp-2); background: var(--surface); border: var(--rule); border-radius: var(--r-md); }
+.menu[hidden] { display: none; }
+.account-menu { left: auto; right: 0; }
+.menu .nav-item { display: flex; align-items: center; gap: var(--sp-2); width: 100%; text-align: left; border: 0; background: transparent; cursor: pointer; text-decoration: none; color: var(--ink); }
+.menu .nav-item:hover { background: var(--chip); }
+.menu .nav-item.active { background: var(--ink); color: var(--on-ink); }
+.menu .nav-item.active .kbd { color: inherit; opacity: .7; }
+.menu-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-1) var(--sp-2); }
+/* Narrower windows: the key hints step aside first, then the host name (app.css .hide-narrow at 1180 px). */
+@media (max-width: 1400px) { .top .tabs.views > .nav-item .kbd, .top .more-btn .kbd, .top .focus-btn .kbd { display: none; } }
 
 /* ---- the dock ---------------------------------------------------------------------------------------------------- */
 .dock { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; border-left: var(--rule); }
@@ -79,3 +118,87 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
   body.console.focus-workspace .dock { display: grid; }
   .dock-handle, .focus-btn, .dock-split { display: none; }
 }
+
+/* (Atlas Task 3: the section below moved here from app.css verbatim, still last in the cascade.) */
+/* ==== Atlas chat: rich text and chart blocks (Atlas wave A integration) ===============================================
+ * Moved here unchanged from the builders' staging copies (web-dev/richtext.css, Task 12; web-dev/chartblock-styles.css,
+ * Task 14), which are deleted. They belong in shell.css: Task 3 creates web/shell.css and moves this whole section there.
+ * Until chat.js (Task 9) renders through richtext.js, only the two page tests (richtext-page-test.mjs,
+ * chartblock-page-test.mjs) exercise these rules. Colours are tokens only (no literal), so every theme, Atlas included,
+ * styles them. Appended last so the cascade is the one both page tests ran under (app.css, then the staged file). */
+
+/* -- Rich text and highlighting (web/richtext.js, web/highlight.js; Task 12): everything hangs off .rich (the holder chat.js
+ *    puts renderRich's fragment into) or the rt-/hl- classes that richtext.js alone sets. -- */
+.rich { overflow-wrap: anywhere; }
+/* Soft line breaks inside a paragraph arrive as "\n" in a text node (richtext.js makes no <br>). */
+.rich p, .rich li, .rich td, .rich th, .rich h3, .rich h4 { white-space: pre-line; }
+.rich h3, .rich h4 { font-weight: 500; letter-spacing: -0.01em; margin: 12px 0 4px; }
+.rich ul, .rich ol { padding-left: 1.4em; margin: 4px 0; }
+.rich li:has(> input.task) { list-style: none; margin-left: -1.4em; }
+.rich input.task { margin: 0 6px 0 0; vertical-align: -1px; accent-color: var(--accent); pointer-events: none; }
+.rich blockquote { margin: 8px 0; padding: 0 0 0 12px; border-left: 2px solid var(--hairline); color: var(--ink-2); }
+.rich del { color: var(--muted); }
+.rich hr { border: 0; border-top: 1px solid var(--hairline); margin: 12px 0; }
+.rich a { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; word-break: break-all; unicode-bidi: isolate; direction: ltr; }
+/* Review C1: a link is its own left-to-right island, so no bidi control in the text around it can reorder the URL a reader
+   sees. (richtext.js also shows every bidi control as a visible escape and links nothing on a line holding one.) */
+.rt-bidi { font-family: var(--font-mono); font-size: 0.85em; color: var(--warning, var(--muted)); unicode-bidi: isolate; }
+.rich :not(pre) > code { font-family: var(--font-mono); font-size: 0.9em; padding: 0 3px; border-radius: 2px; background: var(--chip, var(--inset)); }
+
+/* Tables: alignment by class (no align attribute, no inline style). */
+.rich table { border-collapse: collapse; margin: 8px 0; font-variant-numeric: tabular-nums lining-nums; }
+.rich th, .rich td { border-bottom: 1px solid var(--hairline); padding: 4px 10px 4px 0; text-align: left; vertical-align: top; }
+.rich th { font-family: var(--font-mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 400; }
+.rich .al-center { text-align: center; }
+.rich .al-right { text-align: right; }
+
+/* Code blocks: a head row (language label, copy, wrap), then an optional line-number gutter beside the pre. */
+.rt-code { margin: 8px 0; border: 1px solid var(--hairline); border-radius: 3px; background: var(--inset); color: var(--ink); overflow: hidden; }
+.rt-code-head { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--hairline); }
+.rt-code-lang { font-family: var(--font-mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: auto; }
+.rt-code-head button { font-family: var(--font-mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; background: none; border: 1px solid var(--hairline); border-radius: 2px; color: var(--ink-2); padding: 1px 6px; cursor: pointer; }
+.rt-code-head button:hover, .rt-code-head button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink-2); }
+.rt-code-head button:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 1px; }
+.rt-code-body { display: flex; align-items: flex-start; overflow-x: auto; }
+.rt-code pre { margin: 0; padding: 8px 12px; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; white-space: pre; flex: 1; min-width: 0; }
+.rt-code pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The gutter is one text node ("1\n2\n…"): numbers are never copied with the code. Wrapped lines no longer line up with
+   it, so it is hidden while wrap is on. */
+.rt-lines { margin: 0; padding: 8px 8px 8px 12px; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; white-space: pre; text-align: right; color: var(--faint); user-select: none; border-right: 1px solid var(--hairline); }
+.rt-code-body:has(> pre.wrap) > .rt-lines { display: none; }
+.rt-note { font-family: var(--font-mono); font-size: 12px; color: var(--muted); padding: 0 12px 6px; }
+
+/* Highlight classes (highlight.js tokenise → span.hl-<class>). Syntax colours are for code only (house rule). */
+.hl-kw { color: var(--syn-purple); }
+.hl-str { color: var(--syn-teal); }
+.hl-num { color: var(--syn-amber); }
+.hl-com { color: var(--syn-comment); font-style: italic; }
+.hl-key { color: var(--syn-blue); }
+.hl-op { color: var(--ink-2); }
+.hl-var { color: var(--syn-rose); }
+.hl-add { color: var(--success, var(--syn-teal)); }
+.hl-del { color: var(--error, var(--syn-rose)); }
+.hl-hunk { color: var(--syn-blue); }
+.hl-lvl-err { color: var(--error, var(--syn-rose)); }
+.hl-lvl-warn { color: var(--warning, var(--syn-amber)); }
+.hl-lvl-info { color: var(--syn-blue); }
+.hl-ts { color: var(--muted); }
+
+/* -- Chart blocks (web/chartblock.js; Task 14): a console-owned surface, distinct from assistant prose (an inset panel with
+ *    a hairline and a mono label row). The chart's own SVG classes (trend-svg, ch-*) and the legend (trend-legend) are the
+ *    host tab's trends-chart rules above. -- */
+.chartblock { margin: 12px 0; padding: 0; border: 1px solid var(--hairline); border-radius: 4px; background: var(--inset); overflow: hidden; }
+.chartblock-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 8px 12px; border-bottom: 1px solid var(--hairline);
+	font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.chartblock-src { color: var(--ink); }
+.chartblock-status:empty, .chartblock-meta:empty, .chartblock-legend:empty, .chartblock-foot:empty { display: none; }
+.chartblock-status { padding: 12px; }
+.chartblock[data-chart="waiting"] .chartblock-plot, .chartblock[data-chart="loading"] .chartblock-plot { min-height: 120px; }
+.chartblock-plot { padding: 4px 8px 0; }
+.chartblock-plot svg { display: block; width: 100%; height: auto; }
+.chartblock-legend, .chartblock-meta { padding: 0 12px; }
+.chartblock-meta { padding-bottom: 8px; overflow-wrap: anywhere; }
+.chartblock-foot { padding: 8px 12px; border-top: 1px solid var(--hairline); display: flex; gap: 12px; align-items: center; }
+.chartblock-caption { font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.chartblock[data-chart="unavailable"] .chartblock-status { color: var(--warning); }
+.chartblock-fallback .chartblock-why { margin: 8px 0 4px; }

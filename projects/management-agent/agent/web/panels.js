@@ -19,8 +19,9 @@ export async function renderStatusTags() {
 		out.push(h("span", { class: pass === checks.length ? "tag" : "tag bad", title: `checked ${fmtDate(hl.checked_at)}`, text: `health · ${pass}/${checks.length}` })); panelCache.health = hl;
 	} catch { out.push(h("span", { class: "tag bad", title: "the broker or Xen Orchestra did not answer", text: "broker · unreachable" })); }
 	try { const l = await view("lock"); out.push(h("span", { class: l.held ? "tag live" : "tag muted", text: l.held ? `lock · ${l.patch_run ? "patch run" : l.info?.holder ?? "held"}` : "lock · free" })); } catch {}
-	// Keep the approvals and watch tags (other modules own them) and replace the rest.
-	const keep = [$("#approval-tag"), $("#watch-tag")].filter(Boolean);
+	// Keep the approvals and watch tags (other modules own them) and any tag marked data-keep (the mock-up's marker), and replace
+	// the rest.
+	const keep = [$("#approval-tag"), $("#watch-tag"), ...tags.querySelectorAll(":scope > [data-keep]")].filter(Boolean);
 	tags.replaceChildren(...keep, ...out);
 	renderApprovals();
 	if (hooks.currentTab() !== "watch") renderWatch().catch(() => {}); // keeps the "watch · N" tag current

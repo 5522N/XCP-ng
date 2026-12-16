@@ -399,7 +399,7 @@ function paintEmpty() {
 		h("p", { class: "hint", text: "Click a row in the fleet or a guest in the 3D view; Enter or \"open in inspector\" also brings this pane forward." })));
 	box?.setAttribute("aria-label", "VM inspector");
 }
-/** The selected VM no longer exists: clear the selection and say so in the workspace's notice line (tab bar). */
+/** The selected VM no longer exists: clear the selection and say so in the header's notice line (#panel-notice). */
 function vmGone(name, why) {
 	closeInspector(false);
 	hooks.notify(`${name} is no longer in Xen Orchestra${why ? ` (${why})` : ""}; the inspector was cleared.`);
@@ -408,7 +408,7 @@ function vmGone(name, why) {
 export function closeInspector(refocus = true) {
 	if (!insp.name && !selection.get()) return;
 	selection.set(null, refocus ? "esc" : "gone");
-	if (refocus && hooks.currentTab() === "fleet") focusCursorRow();
+	if (refocus && hooks.fleetOnShow()) focusCursorRow(); // the table is on show (Fleet, or Environment: Atlas Task 3)
 }
 /** The selection's listener: follow it (draw the VM, or the empty state). */
 function follow(vm, source) {

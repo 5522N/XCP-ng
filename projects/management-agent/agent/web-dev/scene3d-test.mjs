@@ -10,8 +10,10 @@
 // 60-VM fleet keeps a reasonable frame time (fps and the WebGL renderer string are printed: a software renderer's
 // figure is NOT the owner's Mac).
 // Part 2 serves the REAL modules under the production CSP (serve-dev.mjs on port 8481) and checks that three.js is NOT
-// requested until the 3D tab is opened, then that it loads from /vendor/ and draws with no exception, console error or
-// CSP report.
+// requested on Fleet (and the other views), nor on Environment while its scene band is collapsed, then that showing the band
+// loads it from /vendor/ and draws with no exception, console error or CSP report.
+// (Atlas Task 3: the 3D tab became the Environment view's scene band; #tab=environment, and the old #tab=3d still maps to it.
+// The simulated activity runs only with #sim=1.)
 // Screenshots go to <screenshot-dir>/scene3d-*.png. Exit code = number of failures.
 
 import { spawn } from "node:child_process";
@@ -68,7 +70,8 @@ const cardTitle = () => ev(`document.querySelector("#s3-card:not([hidden]) #s3-c
 
 // ==== part 1: the mock-up ===========================================================================================
 const base = `file://${MOCK}`;
-await go(`${base}#theme=dark&tab=3d&w=860`, 4500);
+// (sim=1: the particles below come from the simulated activity, which starts only on request since Atlas Task 3.)
+await go(`${base}#theme=dark&tab=environment&sim=1`, 4500);
 console.log(`     webgl renderer: ${await ev(`document.querySelector("#s3-stage")?.dataset.renderer ?? "none"`)}`);
 check("the scene starts (canvas, no failure message)", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden`)) === true, await ev(`document.querySelector("#s3-msg")?.textContent`));
 check("a label per VM and component", (await ev(`document.querySelectorAll("#s3-labels .s3-lbl.vm").length`)) === 29 && (await ev(`!!document.querySelector('.s3-lbl[data-key="c:host"]')`)) === true);
@@ -147,9 +150,9 @@ await ev(`[...document.querySelectorAll("#s3-msg button")].find((b) => /try agai
 check("try again starts the scene", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden`)) === true);
 
 // Focus mode and themes.
-await go(`${base}#theme=dark&tab=3d&focus=1`, 4500); await shot("dark-focus");
-await go(`${base}#theme=light&tab=3d&focus=1`, 4500); await shot("light-focus");
-await go(`${base}#theme=light&tab=3d&w=860`, 4500); await shot("light-normal");
+await go(`${base}#theme=dark&tab=environment&focus=1`, 4500); await shot("dark-focus");
+await go(`${base}#theme=light&tab=environment&focus=1`, 4500); await shot("light-focus");
+await go(`${base}#theme=light&tab=environment`, 4500); await shot("light-normal");
 // A theme switch recolours in place (no reload): the scene keeps running.
 await ev(`document.querySelector("#theme").click(), true`); await wait(800);
 await shot("theme-switched");
@@ -163,7 +166,7 @@ await key("e"); await wait(2500);
 check("back on the 3D tab: it draws again", (await ev(`document.querySelector("#s3-stage").dataset.stats`)) !== hid1);
 
 // Name clash: guests called "host" and "broker" are VMs of their own; the components keep their own buttons and cards.
-await go(`${base}#theme=dark&tab=3d&w=860&extra=host,broker`, 4500);
+await go(`${base}#theme=dark&tab=environment&extra=host,broker`, 4500);
 check("a VM named like a component gets its own button", (await ev(`!![...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "host") && !![...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "broker") && !!document.querySelector('.s3-lbl[data-key="c:host"]') && !!document.querySelector('.s3-lbl[data-key="c:broker"]')`)) === true);
 await ev(`[...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "host").click(), true`); await wait(500);
 check("…and its own VM card", (await cardTitle()) === "host" && /open in inspector/.test(await ev(`document.querySelector("#s3-card").textContent`)));
@@ -172,7 +175,8 @@ check("…while the broker component keeps its card", (await cardTitle()) === "b
 
 // Duplicate names, a failing source, a removed VM with its card open, and a VM that comes back mid-removal.
 const L = (n) => `[...document.querySelectorAll(".s3-lbl.vm")].filter((b) => b.querySelector(".n")?.textContent === "${n}")`;
-await go(`${base}#theme=dark&tab=3d&w=860&dup=web-01`, 4500);
+// (band=full: the scene at the whole workspace, as the old 3D tab was, so a canvas pick lands on a block of the old size.)
+await go(`${base}#theme=dark&tab=environment&band=full&dup=web-01`, 4500);
 check("two VMs with the same name are two blocks (keyed by uuid)", (await ev(`(() => { const t = ${L("web-01")}; return t.length === 2 && t[0].dataset.key !== t[1].dataset.key; })()`)) === true);
 await ev(`window.__mock.failView("vms", true)`); await wait(2500);
 const capFail = await ev(`document.querySelector("#s3-caption").textContent`);
@@ -193,7 +197,8 @@ check("…and is pickable on the canvas again", (await cardTitle()) === "web-02"
 await key("Escape");
 
 // Live updates from the simulation (it starts when the 3D tab opens): a sandbox appears at 40 s, ci-runner-03 halts at 20 s.
-await go(`${base}#theme=dark&tab=3d&focus=1`, 3000);
+// (Atlas Task 3: the simulation starts only with #sim=1; Environment is the default view and must not change by itself.)
+await go(`${base}#theme=dark&tab=environment&focus=1&sim=1`, 3000);
 await shot("before-change");
 const t0 = await ev(`document.querySelector('.s3-lbl[data-key="c:host"]').style.transform`);
 await wait(43_000);
@@ -213,7 +218,7 @@ check("the sandbox is destroyed later", (await ev(`!![...document.querySelectorA
 
 // Reduced motion: static flows, no particles.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-await go(`${base}#theme=dark&tab=3d&focus=1`, 4500);
+await go(`${base}#theme=dark&tab=environment&focus=1`, 4500);
 st = await stats();
 check("reduced motion: no particles", st && st.particles === 0, JSON.stringify(st));
 // True idle: with nothing moving, no frame is drawn (the stats, refreshed only while drawing, stay the same).
@@ -223,7 +228,7 @@ await shot("reduced-motion");
 await send("Emulation.setEmulatedMedia", { features: [] });
 
 // Scale: 60 VMs, frame time.
-await go(`${base}#theme=dark&tab=3d&focus=1&vms=60`, 5000);
+await go(`${base}#theme=dark&tab=environment&focus=1&vms=60`, 5000);
 check("60 VMs: a label per VM", (await ev(`document.querySelectorAll("#s3-labels .s3-lbl.vm").length`)) === 60);
 await ev(`(() => { const s = document.querySelector("#s3-stage"); s.dispatchEvent(new PointerEvent("pointermove", { bubbles: true })); return true; })()`);
 // Keep the camera moving (keys on the focused stage) so the loop runs at full rate while measuring.
@@ -239,13 +244,22 @@ check("mock-up: no exceptions or console errors", problems.length === 0, problem
 problems.length = 0; requests.length = 0;
 const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), "8481"], { stdio: ["ignore", "pipe", "inherit"] });
 await new Promise((r) => server.stdout.once("data", r));
-await ev(`(localStorage.setItem("vmh-tab", "fleet"), true)`).catch(() => {});
-await go("http://127.0.0.1:8481/", 3000);
-await ev(`(localStorage.setItem("vmh-tab", "fleet"), true)`); await go("http://127.0.0.1:8481/", 3000);
+// The stored view is set on a page of the same origin that is not the console (login.html), so no console load has asked for
+// three.js before the checks (Environment, the default view, would).
+const three = () => requests.filter((u) => /\/vendor\/r185\/three\./.test(u));
+await go("http://127.0.0.1:8481/login.html", 1500);
+await ev(`(localStorage.setItem("vmh-tab", "fleet"), localStorage.removeItem("vmh-env-band"), true)`);
+requests.length = 0; await go("http://127.0.0.1:8481/", 3000);
 for (const k of ["n", "h", "b", "w", "f"]) { await key(k); await wait(500); }
-check("served: three.js is not requested while the 3D tab is never opened", !requests.some((u) => /\/vendor\/|scene3d/.test(u) && /three/.test(u)), requests.filter((u) => /vendor/.test(u)).join(","));
-await key("e"); await wait(4000);
-check("served: opening the 3D tab loads three.js from the versioned /vendor/r185/", requests.some((u) => /\/vendor\/r185\/three\.module\.min\.js$/.test(u)) && requests.some((u) => /\/vendor\/r185\/three\.core\.min\.js$/.test(u)));
+check("served: three.js is not requested on Fleet (or Network, Host, Backups, Watch)", three().length === 0, three().join(","));
+// A collapsed scene band: Environment shows the fleet and never asks for three.js until V brings the band back.
+await go("http://127.0.0.1:8481/login.html", 1500);
+await ev(`(localStorage.setItem("vmh-tab", "environment"), localStorage.setItem("vmh-env-band", JSON.stringify("collapsed")), true)`);
+requests.length = 0; await go("http://127.0.0.1:8481/", 3500);
+check("served: three.js is not requested on Environment while the scene band is collapsed", three().length === 0 && (await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)) === "environment/collapsed" && (await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`)) === 29,
+	`${three().join(",")} · ${await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)}`);
+await key("v"); await wait(4000);
+check("served: opening the scene on Environment loads three.js from the versioned /vendor/r185/", requests.some((u) => /\/vendor\/r185\/three\.module\.min\.js$/.test(u)) && requests.some((u) => /\/vendor\/r185\/three\.core\.min\.js$/.test(u)));
 check("served: the scene draws", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`)) === true);
 await shot("served-csp");
 check("served under the production CSP: no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));

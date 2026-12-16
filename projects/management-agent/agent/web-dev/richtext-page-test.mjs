@@ -35,9 +35,9 @@ for (const f of ["richtext.js", "highlight.js"]) {
 
 // ---- a tiny server: the test page, web/ and the four dev files, with the console's CSP ----------------------------------
 const PAGE = `<!doctype html><html lang="en-GB" data-theme="dark"><head><meta charset="utf-8"><title>richtext test</title>
-<link rel="stylesheet" href="/web/intersect/tokens.css"><link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/intersect/tokens.css"><link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/shell.css">
 </head><body><main id="out" class="msg"></main><script type="module" src="/web-dev/richtext-page.js"></script></body></html>`;
-const DEV_FILES = new Set(["richtext-page.js", "richtext-fixtures.js"]); // the rich-text CSS is in web/app.css since the wave A integration
+const DEV_FILES = new Set(["richtext-page.js", "richtext-fixtures.js"]); // the rich-text CSS is in web/shell.css since Atlas Task 3 (web/app.css before it, from the wave A integration)
 const TYPES = { ".js": "text/javascript", ".css": "text/css", ".ttf": "font/ttf", ".svg": "image/svg+xml" };
 const requests = [];
 const server = createServer((req, res) => {

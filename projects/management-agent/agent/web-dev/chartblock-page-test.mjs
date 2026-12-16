@@ -4,7 +4,7 @@
 //   node projects/management-agent/agent/web-dev/chartblock-page-test.mjs [port]     (default 8492, Task 14's port)
 //
 // It starts its own loopback server: web/ as the agent serves it, plus the dev harness (chartblock-harness.html/.js/.css,
-// chart-fixtures.js) from web-dev/ (the chart block CSS is web/app.css's, since the wave A integration), and /api answered IN PROCESS by mock-api.js's mockApi, so the test
+// chart-fixtures.js) from web-dev/ (the chart block CSS is web/shell.css's since Atlas Task 3, app.css's before), and /api answered IN PROCESS by mock-api.js's mockApi, so the test
 // reads mock-api's metricsLog (every metrics query the page made) directly. The harness stands in for richtext.js and chat.js
 // (built in parallel): the "model text claiming the console's provenance" check here only proves that a paragraph never gets the
 // frame; the same check through richtext belongs to the integration ui-test.
@@ -40,7 +40,7 @@ const lit = readFileSync(join(DEV, "../src/ui.ts"), "utf8").match(/const SECURIT
 if (!lit) throw new Error("SECURITY_HEADERS not found in src/ui.ts");
 const SECURITY_HEADERS = Function(`"use strict"; return (${lit});`)(); // a literal of string pairs from our own source
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".ttf": "font/ttf" };
-const DEV_FILES = new Set(["chartblock-harness.js", "chartblock-harness.css", "chart-fixtures.js"]); // the chart block CSS is in web/app.css since the wave A integration
+const DEV_FILES = new Set(["chartblock-harness.js", "chartblock-harness.css", "chart-fixtures.js"]); // the chart block CSS is in web/shell.css since Atlas Task 3
 const server = createServer(async (req, res) => {
 	const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
 	const p = url.pathname;

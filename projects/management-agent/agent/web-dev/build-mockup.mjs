@@ -35,7 +35,9 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // wire them into chat.js and app.js; until then they are in the bundle so the transform checks their imports.
 // Atlas Task 2: dock (imports core only) replaces layout, at the plan's final position right after model, so inspector.js
 // (setDockLabel) and app.js can import it.
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["dock", WEB], ["highlight", WEB], ["approvals", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["app", WEB]];
+// Atlas Task 3: shell (the header's views, menus and keys; imports dock, fleet, inspector, netmap, scene3d, panels, digest, audit
+// and memory) right before app, which imports it.
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["dock", WEB], ["highlight", WEB], ["approvals", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["shell", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops
@@ -83,11 +85,14 @@ globalThis.__vmhLoadThree = () => (p ??= (() => { const url = (t) => URL.createO
 // (a failed import is not cached: the 3D tab's "try again" really tries again)
 
 let html = readFileSync(join(WEB, "index.html"), "utf8");
+// The passkeys link (the account menu since Atlas Task 3) points nowhere in the mock-up: every href="/passkeys" in the page's markup (before the modules are inlined) becomes "#" with a
+// title saying so. A page without the link is refused (the link moved or was renamed: say so rather than ship a live link).
+if (!html.includes('href="/passkeys"')) throw new Error('index.html has no href="/passkeys" (the account menu\'s Passkeys link moved?)');
+html = html.replaceAll('href="/passkeys"', 'href="#" title="Passkey management (not in the mock-up)"');
 // The favicon goes in inline (a data: URI, allowed by the console's img-src), so the single-file mock-up keeps it.
 html = html.replace('href="/favicon.svg"', () => `href="data:image/svg+xml,${encodeURIComponent(readFileSync(join(WEB, "favicon.svg"), "utf8"))}"`);
 html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n${FOLDER ? "" : `<script>\n${threeLoader}\n</script>\n`}<script type="module">\n${js}\n</script>`)
-	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>")
-	.replace('<a class="btn ghost" href="/passkeys">passkeys</a>', '<a class="btn ghost" href="#" title="Passkey management (not in the mock-up)">passkeys</a>');
+	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>");
 if (!html.includes("__m[\"app\"]")) throw new Error("the app module was not inlined (index.html changed?)");
 if (FOLDER) { mkdirSync(join(FOLDER, THREE_DIR), { recursive: true }); for (const f of ["three.core.min.js", "three.module.min.js"]) copyFileSync(join(WEB, THREE_DIR, f), join(FOLDER, THREE_DIR, f)); }
 writeFileSync(OUT, html);

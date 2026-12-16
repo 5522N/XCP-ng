@@ -1,0 +1,275 @@
+// shell.js: the console's shell (Atlas phase 1 Task 3; spec §4.1, §4.2, §9 and §12 001-06): the header's views and its More
+// menu, the account menu (Passkeys, density, Sign out), the theme button, the Environment view (the 3D scene in a band above
+// the fleet table) and the ONE document keydown handler, built from KEYMAP.
+//
+// Views. The header shows Environment, Fleet, Signals, Host and Watch; More holds Network, Backups, Log, Digest, Audit and
+// Memory, each still opened directly by its key (the menu stays shut). The view on show is kept in localStorage vmh-tab
+// (validated on load: an old "3d" opens Environment, the older "map" Network, anything else or nothing Environment, the
+// default for a fresh preference) and reflected on <body data-tab>. Each view is drawn by its module's render function into
+// its own section (#tab-<id>), except Environment, which shows two: the scene (#tab-3d, scene3d.js) and the fleet (#tab-fleet,
+// fleet.js). There is ONE fleet table: Fleet and Environment show the same element, so its filters, cursor, ticks and scroll
+// carry over between them.
+//
+// The scene band (Environment only): "shown" (the scene above the fleet), "collapsed" (a one-line strip instead; V, or the
+// strip's button, brings it back) or "full" (the scene takes the whole workspace; its toolbar's "full height" button). Kept in
+// localStorage vmh-env-band and reflected on <body data-band>, which scene3d.js watches: it draws only while the view is
+// Environment, the band is not collapsed and the page is visible. While the band is collapsed the scene is never started, so
+// three.js is not even loaded until the band is shown.
+//
+// Keys (KEYMAP; spec §9 parity, every old key keeps its meaning): F N E H B L W D A M S open the views · Z hides the dock ·
+// C / I show the Agent / Inspector in the dock · V collapses the scene band · . motion · / search the fleet · j k ↓ ↑ Home End
+// Enter x Space work the fleet table whenever it is on show (Fleet, or Environment unless the band is full) · [ ] 1-8 Esc act on
+// the selected guest (the inspector, first). Guards kept from app.js: no key with ⌘/Ctrl/Alt (⌘K / Ctrl-K is Task 6's), none
+// typed in a field, and a button keeps its own Enter and Space. X on Host is explain.js's own listener; the 3D stage, the dock's
+// handle, the composer, the Explain follow-up box and report rows handle their own keys on the element.
+
+import { $, $$, hooks, loadPref, savePref, setMotion, motionOn } from "./core.js";
+import { setDockMode, toggleFocusMode } from "./dock.js";
+import { renderFleet, fleetKey } from "./fleet.js";
+import { inspectorKey } from "./inspector.js";
+import { renderNetwork } from "./netmap.js";
+import { renderScene3d } from "./scene3d.js";
+import { renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
+import { renderDigest, digestOpened } from "./digest.js";
+import { renderAudit } from "./audit.js";
+import { renderMemory } from "./memory.js";
+
+// Storage can throw (blocked site data, some private windows): reads and writes go through these, so the console still starts.
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+
+/** The views, in the header's order: `more` ones sit in the More menu. `key` is the lower-case key that opens the view. */
+export const VIEWS = [
+	{ id: "environment", key: "e", label: "Environment", more: false },
+	{ id: "fleet", key: "f", label: "Fleet", more: false },
+	{ id: "signals", key: "s", label: "Signals", more: false },
+	{ id: "host", key: "h", label: "Host", more: false },
+	{ id: "watch", key: "w", label: "Watch", more: false },
+	{ id: "network", key: "n", label: "Network", more: true },
+	{ id: "backups", key: "b", label: "Backups", more: true },
+	{ id: "log", key: "l", label: "Log", more: true },
+	{ id: "digest", key: "d", label: "Digest", more: true },
+	{ id: "audit", key: "a", label: "Audit", more: true },
+	{ id: "memory", key: "m", label: "Memory", more: true },
+];
+const BY_ID = new Map(VIEWS.map((v) => [v.id, v]));
+
+/** Signals (spec §7) arrives in phase 4: until then its view is a placeholder that says so. Built once. */
+function renderSignals() {
+	const body = $("#tab-signals");
+	if (body.querySelector(".signals-later")) return;
+	body.replaceChildren();
+	const label = document.createElement("div"); label.className = "section-label"; label.textContent = "signals";
+	const note = document.createElement("div"); note.className = "callout note signals-later";
+	const l = document.createElement("span"); l.className = "label"; l.textContent = "later";
+	const t = document.createElement("div");
+	t.textContent = "Signals arrives in a later phase: the host's and the guests' figures on one shared clock. Until then the Host view's Trends chart and the inspector's performance section show them.";
+	note.append(l, t);
+	body.append(label, note);
+}
+
+const RENDER = {
+	// Environment: the fleet always; the scene only while its band is not collapsed (so three.js is never loaded for a collapsed
+	// band). renderScene3d never throws; a fleet failure reaches refreshView's error note.
+	environment: () => Promise.all([renderFleet(), band === "collapsed" ? null : renderScene3d()]),
+	fleet: renderFleet, signals: renderSignals, host: renderHost, watch: renderWatch,
+	network: renderNetwork, backups: renderBackups, log: renderLog, digest: renderDigest, audit: renderAudit, memory: renderMemory,
+};
+
+// ---- state ------------------------------------------------------------------------------------------------------------------
+const BANDS = ["shown", "collapsed", "full"];
+let view = "environment";
+let band = "shown";
+/** The view on show (hooks.currentTab). */
+export const currentView = () => view;
+/** The scene band: "shown" | "collapsed" | "full". */
+export const sceneBand = () => band;
+/** Is the fleet table on show (Fleet, or Environment with the band not taking the whole workspace)? The fleet keys act then. */
+export const fleetOnShow = () => view === "fleet" || (view === "environment" && band !== "full");
+
+/** Which sections of the workspace are on show for the current view and band. */
+function sectionsOn() {
+	if (view !== "environment") return new Set([`tab-${view}`]);
+	if (band === "full") return new Set(["tab-3d"]);
+	return new Set([band === "collapsed" ? "env-strip" : "tab-3d", "tab-fleet"]);
+}
+function applySections() {
+	const on = sectionsOn();
+	for (const s of $$("#workspace > .tab-body, #workspace > .env-strip")) s.hidden = !on.has(s.id);
+	document.body.dataset.tab = view;
+	document.body.dataset.band = band;
+}
+
+/** Show a view (hooks.showTab). An unknown id is ignored. */
+export function showView(id) {
+	if (!BY_ID.has(id)) return;
+	// Opening the Digest from another view starts its live view from the owner's last look again; a repaint (the same view shown
+	// again, or the 60 s refresh) keeps the start it opened with (digest.js).
+	if (id === "digest" && id !== view) digestOpened();
+	view = id; lsSet("vmh-tab", id);
+	for (const b of $$(".tabs.views [data-tab]")) { const on = b.dataset.tab === id; b.classList.toggle("active", on); b.setAttribute("aria-current", on ? "page" : "false"); }
+	const more = BY_ID.get(id).more, mb = $("#more-btn");
+	if (mb) { mb.classList.toggle("active", more); $("#more-now").textContent = more ? ` · ${BY_ID.get(id).label.toLowerCase()}` : ""; }
+	applySections();
+	refreshView();
+}
+
+/** Draw the view on show (also the 60 s refresh). A failure shows in the view, never throws. */
+export async function refreshView() {
+	const id = view, main = $(id === "environment" ? "#tab-fleet" : `#tab-${id}`);
+	if (!main.childElementCount) { const s = document.createElement("span"); s.className = "hint"; s.textContent = "loading…"; main.replaceChildren(s); }
+	try { await RENDER[id](); } catch (e) {
+		// The fleet keeps its skeleton (filters, scroll) on a failed refresh: the error goes above the table instead.
+		const note = $("#fleet-note");
+		if ((id === "fleet" || id === "environment") && note) {
+			note.hidden = false; note.className = "callout error inv-note";
+			const l = document.createElement("span"); l.className = "label"; l.textContent = "error";
+			const t = document.createElement("div"); t.textContent = `Could not load the VM list: ${e.message}`;
+			note.replaceChildren(l, t);
+		} else {
+			const box = document.createElement("div"); box.className = "callout error";
+			const l = document.createElement("span"); l.className = "label"; l.textContent = "error";
+			const t = document.createElement("div"); t.textContent = e.message;
+			box.append(l, t); main.replaceChildren(box);
+		}
+	}
+}
+
+/** Set the scene band. Showing a collapsed band starts (or resumes) the scene; leaving "full" repaints the fleet in place. */
+export function setSceneBand(b) {
+	if (!BANDS.includes(b) || b === band) return;
+	const was = band;
+	band = b; savePref("vmh-env-band", b);
+	applySections();
+	const sh = $("#env-show"); if (b === "collapsed") sh?.setAttribute("aria-expanded", "false");
+	if (view !== "environment") return;
+	if (was === "collapsed") renderScene3d();
+	if (was === "full") renderFleet().catch(() => {});
+}
+/** V: collapse the band, or show it again (from "full" it collapses too). */
+const toggleBand = () => setSceneBand(band === "collapsed" ? "shown" : "collapsed");
+
+// ---- menus ------------------------------------------------------------------------------------------------------------------
+/** A disclosure button `btn` over `menu`: click toggles (aria-expanded), Esc inside either closes and gives focus back to the
+ *  button (and never reaches the page's keys, where it would clear the selection), a pointer down outside closes. Returns the
+ *  setter. */
+function disclosure(btn, menu) {
+	const set = (on, refocus = false) => {
+		if (menu.hidden === !on) { if (!on && refocus) btn.focus(); return; }
+		menu.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
+		if (on) menu.querySelector("button:not([disabled]), a")?.focus({ preventScroll: true });
+		else if (refocus) btn.focus({ preventScroll: true });
+	};
+	btn.addEventListener("click", () => set(menu.hidden));
+	const esc = (ev) => { if (ev.key !== "Escape" || menu.hidden) return; ev.stopPropagation(); ev.preventDefault(); set(false, true); };
+	btn.addEventListener("keydown", esc); menu.addEventListener("keydown", esc);
+	document.addEventListener("pointerdown", (ev) => { if (!menu.hidden && !ev.target.closest?.(`#${btn.id}, #${menu.id}`)) set(false); });
+	return set;
+}
+
+// ---- theme and density -------------------------------------------------------------------------------------------------------
+// Theme (Atlas phase 1 Task 1): the button cycles atlas → light → dark → atlas; the choice is kept in vmh-theme (a plain
+// string). A fresh preference opens in Atlas whatever the system appearance (the lead's ruling on open decision 4);
+// index.html already carries data-theme="atlas", so a fresh visit has no flash of another theme.
+const THEMES = ["atlas", "light", "dark"];
+// Density (compact | default, vmh-density since phase 9): the account menu's segmented control.
+const DENSITIES = ["compact", "default"];
+function setDensity(d) {
+	document.documentElement.dataset.density = d;
+	for (const o of $$("#account-menu .seg-opt[data-density]")) o.classList.toggle("active", o.dataset.density === d);
+	lsSet("vmh-density", d);
+}
+
+// ---- keys ---------------------------------------------------------------------------------------------------------------------
+/** The fleet table's keys (fleet.js fleetKey), whenever the table is on show. */
+const fleetRun = (ev) => fleetOnShow() && fleetKey(ev);
+/** The selected guest's keys (inspector.js inspectorKey); `early` rows run before the field guard (Esc leaves a field first). */
+const inspRun = (ev) => inspectorKey(ev);
+/**
+ * Every key the document handler acts on, one row each: `key` is ev.key (letters lower-case), `what` says what it does,
+ * `run(ev)` returns true when the key was used (the handler then calls preventDefault). Rows with `early` run before the guard
+ * for fields and buttons. ui-test.mjs keeps its own literal of these keys and fails when a key here is missing from it.
+ */
+export const KEYMAP = [
+	...VIEWS.map((v) => ({ key: v.key, what: `show ${v.label}${v.more ? " (in More)" : ""}`, run: () => { showView(v.id); return true; } })),
+	{ key: "z", what: "focus mode: hide or show the dock", run: () => { toggleFocusMode(); return true; } },
+	{ key: "c", what: "the dock shows the Agent", run: () => { setDockMode("agent"); return true; } },
+	{ key: "i", what: "the dock shows the Inspector", run: () => { setDockMode("inspector"); return true; } },
+	{ key: "v", what: "Environment: collapse the scene band, or show it again", run: () => { if (view !== "environment") return false; toggleBand(); return true; } },
+	{ key: ".", what: "motion on or off (the global switch)", run: () => { setMotion(!motionOn()); return true; } },
+	{ key: "/", what: "search the fleet (shows the Fleet unless the table is on show)", run: (ev) => {
+		if (fleetOnShow()) return fleetKey(ev);
+		showView("fleet"); setTimeout(() => { $("#fleet-q")?.focus(); $("#fleet-q")?.select(); }, 0); return true;
+	} },
+	{ key: "j", what: "fleet: cursor down", run: fleetRun },
+	{ key: "k", what: "fleet: cursor up", run: fleetRun },
+	{ key: "ArrowDown", what: "fleet: cursor down (focus in the table)", run: fleetRun },
+	{ key: "ArrowUp", what: "fleet: cursor up (focus in the table)", run: fleetRun },
+	{ key: "Home", what: "fleet: first row (focus in the table)", run: fleetRun },
+	{ key: "End", what: "fleet: last row (focus in the table)", run: fleetRun },
+	{ key: "Enter", what: "fleet: open the Inspector on the cursor row (the table or the bare page)", run: fleetRun },
+	{ key: "x", what: "fleet: tick the cursor row (on Host, explain.js's X explains the selected band)", run: fleetRun },
+	{ key: " ", what: "fleet: tick the cursor row (focus in the table)", run: fleetRun },
+	{ key: "Escape", what: "clear the selection (focus back on its row); in a field of the inspector, leave the field", run: inspRun, early: true },
+	{ key: "[", what: "inspector: previous guest", run: inspRun, early: true },
+	{ key: "]", what: "inspector: next guest", run: inspRun, early: true },
+	{ key: "1", what: "inspector: overview", run: inspRun, early: true },
+	{ key: "2", what: "inspector: patch", run: inspRun, early: true },
+	{ key: "3", what: "inspector: processes", run: inspRun, early: true },
+	{ key: "4", what: "inspector: performance", run: inspRun, early: true },
+	{ key: "5", what: "inspector: snapshots", run: inspRun, early: true },
+	{ key: "6", what: "inspector: activity", run: inspRun, early: true },
+	{ key: "7", what: "inspector: safety", run: inspRun, early: true },
+	{ key: "8", what: "inspector: history", run: inspRun, early: true },
+];
+const KEYS = new Map();
+for (const r of KEYMAP) { if (!KEYS.has(r.key)) KEYS.set(r.key, []); KEYS.get(r.key).push(r); }
+
+/** The document's one keydown handler. */
+function onKey(ev) {
+	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+	const rows = KEYS.get(ev.key.length === 1 ? ev.key.toLowerCase() : ev.key);
+	if (!rows) return;
+	for (const r of rows) if (r.early && r.run(ev)) { ev.preventDefault(); return; }
+	if (ev.target.closest?.("input, textarea, select")) return;
+	if (ev.target.closest?.("button") && (ev.key === "Enter" || ev.key === " ")) return; // buttons act on their own keys
+	for (const r of rows) if (!r.early && r.run(ev)) { ev.preventDefault(); return; }
+}
+
+// ---- start --------------------------------------------------------------------------------------------------------------------
+/** Wire the header, the menus, theme, density, the band and the keys, and read the stored view (shown by app.js's showView). */
+export function initShell() {
+	// Theme first (before anything paints): the stored choice if it is one of THEMES, else atlas.
+	{ const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = THEMES.includes(t) ? t : "atlas"; }
+	$("#theme")?.addEventListener("click", () => {
+		const r = document.documentElement, i = THEMES.indexOf(r.dataset.theme);
+		r.dataset.theme = THEMES[(i + 1) % THEMES.length]; // an unknown current value (i = -1) goes to atlas
+		lsSet("vmh-theme", r.dataset.theme);
+	});
+	{ const d = lsGet("vmh-density"); if (DENSITIES.includes(d)) setDensity(d); }
+	for (const o of $$("#account-menu .seg-opt[data-density]")) o.addEventListener("click", () => setDensity(o.dataset.density));
+	$("#logout")?.addEventListener("click", async () => {
+		await fetch("/api/ui/logout", { method: "POST", headers: { "x-requested-with": "vmh000-ui" } }).catch(() => {});
+		location.href = "/";
+	});
+	const more = disclosure($("#more-btn"), $("#more-menu"));
+	disclosure($("#account-btn"), $("#account-menu"));
+	for (const b of $$(".tabs.views [data-tab]")) b.addEventListener("click", () => {
+		const inMore = Boolean(b.closest("#more-menu"));
+		showView(b.dataset.tab);
+		if (inMore) more(false, true);
+	});
+	$("#env-show")?.addEventListener("click", () => setSceneBand("shown"));
+	// The stored view (validated): an old "3d" is Environment, the older "map" is Network; anything else (or nothing) opens
+	// Environment, the default view (spec §12: Environment only for a fresh preference).
+	const stored = lsGet("vmh-tab");
+	const id = stored === "3d" ? "environment" : stored === "map" ? "network" : stored;
+	view = BY_ID.has(id) ? id : "environment";
+	band = loadPref("vmh-env-band", "shown", (b) => BANDS.includes(b));
+	applySections();
+	document.addEventListener("keydown", onKey);
+	hooks.showTab = showView;
+	hooks.currentTab = currentView;
+	hooks.fleetOnShow = fleetOnShow;
+	hooks.setSceneBand = setSceneBand;
+}

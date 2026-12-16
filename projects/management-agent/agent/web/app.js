@@ -7,13 +7,16 @@
 //   dock.js        the right-hand dock (Inspector | Agent, separate widths, opt-in split at 1800 px), focus mode, notices
 //   inspector.js   VM inspector, the dock's Inspector pane (overview, patch, processes, performance, snapshots, activity, safety)
 //   netmap.js      NETWORK tab: one row per network with VM chips
-//   scene3d.js     3D tab: a live 3D view of the environment (scene3d-layout.js, scene3d-gfx.js; three.js loaded lazily)
+//   scene3d.js     the Environment view's scene band: a live 3D view of the environment (scene3d-layout.js, scene3d-gfx.js;
+//                  three.js loaded lazily)
 //   panels.js      status tags, rail host summary, host / backups / log / watch tabs
 //   approvals.js   plans waiting for the owner (approved with Touch ID in the broker window; deny here)
 //   digest.js      DIGEST tab: the live view since the owner last looked, and the stored daily and weekly digests
 //   audit.js       AUDIT tab (roadmap 3.2): the broker's signed audit trail, its verification and the last records (read only)
 //   memory.js      MEMORY tab (roadmap 3.3): the confirmed incident memory triage reads and cites, open drafts' count (read only)
-//   app.js         (this file) conversations and their live stream (the dock's Agent pane), tabs, keyboard, refresh loop
+//   shell.js       the header's views and More menu, the account menu, theme and density, the Environment view's band and the
+//                  one document keydown handler (KEYMAP) (Atlas phase 1 Task 3)
+//   app.js         (this file) conversations and their live stream (the dock's Agent pane), the refresh loop
 //
 // Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
 //   /api/conversations                         names → ids (the rail)
@@ -26,23 +29,16 @@
 // Safety: every string from the server is inserted as text (textContent) or through esc(); the small markdown
 // renderer escapes first and only then adds a fixed set of tags.
 //
-// Keys (ignored while typing in a field, and with ⌘/Ctrl/Alt): F fleet · N network · E 3d · H host ·
-// B backups · L log · W watch · D digest · A audit · M memory (roadmap 3.3; M was the old map key's alias for network until
-// then) · Z focus mode (hides the dock) · / search the fleet · j/k move · Enter inspect (switches the dock to the Inspector) ·
-// x tick · [ ] previous / next VM in the inspector · 1-8 inspector sections (8 = history) · Esc clears the selection.
+// Keys: shell.js (KEYMAP), one document handler; see its header for the list.
 
-import { $, $$, h, api, md, openStream, hooks, oneOf, ago, initMotion, setMotion, motionOn, selection } from "./core.js";
-import { initDock, setDockMode, toggleFocusMode, notify } from "./dock.js";
-import { renderFleet, fleetKey, fleetReady } from "./fleet.js";
-import { initInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
-import { renderNetwork } from "./netmap.js";
-import { renderScene3d } from "./scene3d.js";
-import { renderStatusTags, renderHostMini, renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
+import { $, h, api, md, openStream, hooks, ago, initMotion, selection } from "./core.js";
+import { initDock, setDockMode, notify } from "./dock.js";
+import { renderFleet, fleetReady } from "./fleet.js";
+import { initInspector, refreshInspector, inspectorOpen } from "./inspector.js";
+import { renderStatusTags, renderHostMini } from "./panels.js";
 import { approvals, renderApprovals } from "./approvals.js";
-import { renderDigest, digestOpened } from "./digest.js";
-import { renderAudit } from "./audit.js";
-import { renderMemory } from "./memory.js";
 import { fleet } from "./model.js";
+import { initShell, showView, currentView, refreshView, fleetOnShow } from "./shell.js";
 
 // ---- conversations and the live stream -----------------------------------------------------------------------
 // newConvPoll: the interval that waits for a new conversation to exist (see the #new-conv handler); at most one runs.
@@ -227,44 +223,16 @@ function askAbout(names, text) {
 	p.focus(); p.setSelectionRange(p.value.length, p.value.length);
 }
 
-// ---- panel tabs ------------------------------------------------------------------------------------------------
-const RENDER = { fleet: renderFleet, network: renderNetwork, "3d": renderScene3d, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch, digest: renderDigest, audit: renderAudit, memory: renderMemory };
-// A stored name that is not a tab (an old version's tab, or an inherited name such as "constructor") would leave
-// $("#tab-…") null and break the panel on every load until the storage entry is removed: fall back to the fleet (E083).
-// The old "map" tab became "network" in phase 9.
-const storedTab = lsGet("vmh-tab") === "map" ? "network" : lsGet("vmh-tab");
-let tab = oneOf(RENDER, storedTab) ? storedTab : "fleet";
-function showTab(name) {
-	// (Atlas Task 2: a view change keeps the selection; the inspector lives in the dock, never over the view.)
-	// Opening the Digest tab from another tab starts its live view from the owner's last look again; a repaint (the same
-	// tab shown again, or the 60 s refresh) keeps the start it opened with (digest.js).
-	if (name === "digest" && name !== tab) digestOpened();
-	tab = name; lsSet("vmh-tab", name);
-	$$(".tabs .nav-item[data-tab]").forEach((b) => { const on = b.dataset.tab === name; b.classList.toggle("active", on); b.setAttribute("aria-current", on ? "page" : "false"); });
-	$$(".tab-body").forEach((s) => { s.hidden = s.id !== `tab-${name}`; });
-	document.body.dataset.tab = name;
-	refreshTab();
-}
-async function refreshTab() {
-	const body = $(`#tab-${tab}`);
-	if (!body.childElementCount) body.replaceChildren(h("span", { class: "hint", text: "loading…" }));
-	try { await RENDER[tab](); } catch (e) {
-		// The fleet keeps its skeleton (filters, scroll) on a failed refresh: show the error above the table instead.
-		if (tab === "fleet" && $("#fleet-note")) { const n = $("#fleet-note"); n.hidden = false; n.className = "callout error inv-note"; n.replaceChildren(h("span", { class: "label", text: "error" }), h("div", { text: `Could not load the VM list: ${e.message}` })); }
-		else body.replaceChildren(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: e.message })));
-	}
-}
-/** The 60 s refresh: the visible tab (in place for fleet and network), and the open inspector's model-based tabs. */
+// ---- the refresh loop -----------------------------------------------------------------------------------------------------
+/** The 60 s refresh: the view on show (in place for the fleet and network), and the selected guest's model-based sections. */
 async function refreshAll() {
-	if (tab !== "log") await refreshTab(); // the log tab is left alone (it is read top to bottom; a refresh would jump)
+	if (currentView() !== "log") await refreshView(); // the log view is left alone (it is read top to bottom; a refresh would jump)
 	if (inspectorOpen()) {
-		if (tab !== "fleet" && tab !== "network") await renderFleet().catch(() => {}); // the inspector reads the fleet model
+		if (!fleetOnShow() && currentView() !== "network") await renderFleet().catch(() => {}); // the inspector reads the fleet model
 		refreshInspector();
 	}
 }
 
-hooks.showTab = showTab;
-hooks.currentTab = () => tab;
 hooks.renderApprovals = renderApprovals;
 hooks.askAbout = askAbout;
 // roadmap 3.6: an explanation panel's link to its explain-… conversation. An explicit open of a conversation, so the dock shows
@@ -336,44 +304,14 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	state.newConvPoll = unsub;
 });
 $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidity(""));
-$$(".tabs .nav-item[data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
-// Density: the top bar's segmented control (kept in localStorage since phase 9; validated on load).
-const DENSITY = { compact: 1, default: 1 };
-function setDensity(d) { document.documentElement.dataset.density = d; $$(".top .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.density === d)); lsSet("vmh-density", d); }
-$$(".top .seg-opt").forEach((b) => b.addEventListener("click", () => setDensity(b.dataset.density)));
-// Theme (Atlas phase 1 Task 1): the button cycles atlas → light → dark → atlas and keeps the choice in vmh-theme (a plain
-// string). shell.js takes this over in Task 3.
-const THEMES = ["atlas", "light", "dark"];
-$("#theme").addEventListener("click", () => {
-	const r = document.documentElement, i = THEMES.indexOf(r.dataset.theme);
-	r.dataset.theme = THEMES[(i + 1) % THEMES.length]; // an unknown current value (i = -1) goes to atlas
-	lsSet("vmh-theme", r.dataset.theme);
-});
-$("#logout").addEventListener("click", async () => { await fetch("/api/ui/logout", { method: "POST", headers: { "x-requested-with": "vmh000-ui" } }).catch(() => {}); location.href = "/"; });
-document.addEventListener("keydown", (ev) => {
-	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-	if (inspectorKey(ev)) { ev.preventDefault(); return; }
-	if (ev.target.closest("input, textarea, select")) return;
-	if (ev.target.closest("button") && (ev.key === "Enter" || ev.key === " ")) return; // let buttons act on their own keys
-	// "." toggles the global motion switch (Atlas phase 1 Task 1); after the input guard above, so it still types a dot.
-	if (ev.key === ".") { ev.preventDefault(); setMotion(!motionOn()); return; }
-	if (tab === "fleet" && fleetKey(ev)) { ev.preventDefault(); return; }
-	if (ev.key === "/") { ev.preventDefault(); if (tab !== "fleet") showTab("fleet"); setTimeout(() => $("#fleet-q")?.focus(), 0); return; }
-	if (ev.key === "z" || ev.key === "Z") { toggleFocusMode(); return; }
-	const k = { f: "fleet", n: "network", e: "3d", h: "host", b: "backups", l: "log", w: "watch", d: "digest", a: "audit", m: "memory" }[ev.key.toLowerCase()];
-	if (k) showTab(k);
-});
-
-// Theme: the stored choice if it is one of THEMES, else atlas. A fresh preference opens in Atlas whatever the system
-// appearance (the lead's ruling on open decision 4); index.html already carries data-theme="atlas", so a fresh visit has no
-// flash of another theme. Motion: the stored switch (core.js initMotion; vmh-3d-motion=false migrates to off).
-{ const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = THEMES.includes(t) ? t : "atlas"; }
+// (Views, theme, density, sign out and the keys: shell.js, Atlas phase 1 Task 3.)
+// Motion: the stored switch (core.js initMotion; vmh-3d-motion=false migrates to off).
+initShell();
 initMotion();
-{ const d = lsGet("vmh-density"); if (oneOf(DENSITY, d)) setDensity(d); }
 initDock(); initInspector();
 await loadConversations().catch(() => {});
 openConversation(state.conv);
-showTab(tab);
+showView(currentView());
 renderStatusTags(); renderHostMini().catch(() => {});
 // Polling pauses while the tab is hidden; health is cached for 5 minutes by the agent anyway.
 setInterval(() => { if (!document.hidden) renderStatusTags(); }, 120_000);

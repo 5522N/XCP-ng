@@ -12,7 +12,10 @@
 // BEFORE the modules read them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens
 // like the console. The dock (Atlas Task 2; #dock, #split and #dw replace the old panel width #w): every hash resets all four
 // dock preferences, so one scripted view never inherits another's: dock=agent|inspector (default agent), split=1 (default
-// off), dw=<px> the width of the mode named by dock= (the other mode's width back to its default).
+// off), dw=<px> the width of the mode named by dock= (the other mode's width back to its default). Views (Atlas Task 3): tab=<view>
+// (environment, fleet, signals, host, watch, network, backups, log, digest, audit, memory; the old tab=3d means environment) and
+// band=shown|collapsed|full (the Environment view's scene band; every hash resets it, default shown). The simulated activity of
+// the 3D scene (mock-sim.js) runs only with sim=1.
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC } from "./fixtures.js";
@@ -24,7 +27,8 @@ if (hash.size) {
 	if (hash.get("theme")) put("vmh-theme", hash.get("theme")); // atlas | light | dark (Atlas phase 1 Task 1)
 	if (hash.get("motion")) put("vmh-motion", hash.get("motion")); // on | off: the global motion switch
 	put("vmh-density", hash.get("density") ?? "compact");
-	if (hash.get("tab")) put("vmh-tab", hash.get("tab"));
+	if (hash.get("tab")) put("vmh-tab", hash.get("tab") === "3d" ? "environment" : hash.get("tab")); // (the 3D tab became Environment's band)
+	put("vmh-env-band", JSON.stringify(["shown", "collapsed", "full"].includes(hash.get("band")) ? hash.get("band") : "shown"));
 	put("vmh-insp-tab", JSON.stringify(hash.get("itab") ?? "overview"));
 	put("vmh-focus", JSON.stringify(hash.get("focus") === "1"));
 	const dockMode = hash.get("dock") === "inspector" ? "inspector" : "agent";
@@ -51,9 +55,12 @@ media.restoreShot = (uuid) => { shotLog.push(uuid); return MOCK_RESTORE_SHOT; };
 // (Atlas Task 2 fix round 1: renameVm, and selection() reads the workspace selection, a module-scoped value in the bundle.)
 window.__mock = { reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
 
-// A visible marker in the top bar, and the scripted view once the console has started.
+// A visible marker among the header's status chips (data-keep: panels.js's chip refresh keeps it), and the scripted view once the
+// console has started.
 setTimeout(() => {
-	$("#status-tags")?.parentNode.insertBefore(Object.assign(document.createElement("span"), { className: "tag muted", textContent: "mock-up", title: "Clickable mock-up of the phase 9 console. Placeholder VMs; nothing here talks to a host." }), $("#status-tags"));
+	const tag = Object.assign(document.createElement("span"), { className: "tag muted", id: "mock-tag", textContent: "mock-up", title: "Clickable mock-up of the console. Placeholder VMs; nothing here talks to a host." });
+	tag.dataset.keep = "1";
+	$("#status-tags")?.prepend(tag);
 }, 0);
 setTimeout(async () => {
 	if (hash.get("vm")) await hooks.openInspector(hash.get("vm"));

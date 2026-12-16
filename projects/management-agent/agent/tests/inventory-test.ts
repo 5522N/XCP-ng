@@ -433,10 +433,10 @@ function fakeRes() {
 	const ui = createUi({ harness: { snapshot: async () => sessions, commit: async () => {} }, context: {}, broker: { url: "http://broker.invalid", token: "t".repeat(40) }, log: () => {},
 		conversationByName: async () => undefined, simplify: (e: any) => e, textOf: () => "" } as any);
 	const st = async (p: string) => { const res = fakeRes(); const handled = await ui.handle(fakeReq("GET"), res, new URL(`http://agent${p}`), false); return { handled, status: res.status }; };
-	const ok = await Promise.all(["/app.js", "/passkeys.js"].map(st));
+	const ok = await Promise.all(["/app.js", "/passkeys.js", "/shell.js", "/dock.js"].map(st)); // (shell.js: Atlas Task 3; dock.js: Task 2)
 	const routedOnly = await st("/fleet-view.js"); // not in web/ here: matched, then 404 from sendFile
 	const refused = await Promise.all(["/App.js", "/x.min.js", "/../src/ui.js", "/sub/x.js", "/-x.js", "/.js", "/app.ts"].map(st));
-	check("static: app.js and passkeys.js still served (200)", ok.every((r) => r.handled && r.status === 200), JSON.stringify(ok));
+	check("static: app.js, passkeys.js, shell.js and dock.js served (200)", ok.every((r) => r.handled && r.status === 200), JSON.stringify(ok));
 	check("static: another lower-case root module name is routed (404 only because the file does not exist here)", routedOnly.handled && routedOnly.status === 404, JSON.stringify(routedOnly));
 	check("static: upper case, dotted, nested, leading '-', empty and .ts names are not static routes", refused.every((r) => !r.handled), JSON.stringify(refused));
 	// The 3D tab: its stylesheet and exactly the two vendored three.js files; nothing else under vendor/, no other css.
@@ -444,10 +444,10 @@ function fakeRes() {
 	const s3no = await Promise.all(["/vendor/three.core.min.js", "/vendor/three.module.min.js", "/vendor/r185/three.module.js", "/vendor/r185/three.webgpu.min.js", "/vendor/x.js", "/vendor/r185/x.js", "/vendor/rx/three.core.min.js", "/vendor/r185/three.core.min.js.map", "/vendor/r185/../r185/x.js", "/other.css", "/vendor/", "/Vendor/three.core.min.js"].map(st));
 	check("static: the 3D tab's css, modules and both vendored three.js files are served (200)", s3.every((r) => r.handled && r.status === 200), JSON.stringify(s3));
 	check("static: nothing else under vendor/ (unversioned names included) and no other css is a static route", s3no.every((r) => !r.handled), JSON.stringify(s3no));
-	// Atlas phase 1 Task 1: the Atlas theme's stylesheet is served (200) and the shell's (Task 3) is routed (404 here only
-	// until the file exists); the CSS alternation stays a closed list, so /other.css above is still not a route.
+	// Atlas phase 1 Task 1: the Atlas theme's stylesheet is served (200), and since Task 3 the shell's too (the header, the
+	// grid, the dock and the chat's rich-text rules); the CSS alternation stays a closed list, so /other.css above is still not a route.
 	const atlasCss = await st("/atlas.css"), shellCss = await st("/shell.css");
-	check("static: /atlas.css is served (200) and /shell.css is routed; /other.css still is not", atlasCss.handled && atlasCss.status === 200 && shellCss.handled && (shellCss.status === 200 || shellCss.status === 404) && s3no.every((r) => !r.handled), JSON.stringify([atlasCss, shellCss]));
+	check("static: /atlas.css and /shell.css are served (200); /other.css still is not", atlasCss.handled && atlasCss.status === 200 && shellCss.handled && shellCss.status === 200 && s3no.every((r) => !r.handled), JSON.stringify([atlasCss, shellCss]));
 	{ const res = fakeRes(); await ui.handle(fakeReq("GET"), res, new URL("http://agent/vendor/r185/three.core.min.js"), false);
 		const cc = res.headers?.["cache-control"];
 		check("static: the vendored three.js may be cached for a day", /max-age=86400/.test(String(cc)), String(cc)); }

@@ -2,10 +2,11 @@
 // It changes the fixtures IN PLACE (MOCK_VMS, MOCK_INVENTORY, MOCK_MISC), exactly as the real data would change between
 // two polls, and then nudges the console to refresh (a "visibilitychange" event: app.js refreshes the visible tab on it).
 //
-// When it runs: only after the 3D tab has been opened (it watches <body data-tab>), or when the URL hash has sim=1, so the
-// existing interaction test (web-dev/ui-test.mjs, which counts 29 rows) never sees a changing fleet. It is PAUSED whenever
-// the 3D tab is not on show (its clock is held), so the other tabs never change by themselves. Never loaded by the
-// served console (web-dev/serve-dev.mjs answers from mock-api.js alone).
+// When it runs: only when the URL hash has sim=1 (Atlas Task 3: Environment, which shows the scene, is the default view, so
+// opening it no longer starts the simulation; the interaction tests, which count 29 rows, never see a changing fleet). It is
+// PAUSED whenever the scene is not on show (another view, or Environment's scene band collapsed: <body data-tab> and
+// <body data-band>), with its clock held, so the other views never change by themselves. Never loaded by the served console
+// (web-dev/serve-dev.mjs answers from mock-api.js alone).
 //
 // A 120-second cycle, starting when the simulation starts:
 //   every 20 s   one VM changes state, in turn: ci-runner-03 halts / web-04 gets security updates / ci-runner-03 starts /
@@ -119,9 +120,9 @@ function removeSandbox() {
 const RUN = { status: "running", job: "nightly-vms", started: null, minutes: null };
 let t0 = 0, last = -1, timer = 0;
 function tick() {
-	// The simulation runs only while the 3D tab is on show: elsewhere its clock is held (t0 moves on with real time), so
-	// the fleet and network tabs never change under the owner's eyes without a word.
-	if (document.body.dataset.tab !== "3d" || document.hidden) { t0 += 1000; return; }
+	// The simulation runs only while the scene is on show: elsewhere its clock is held (t0 moves on with real time), so the
+	// fleet and network views never change under the owner's eyes without a word.
+	if (document.body.dataset.tab !== "environment" || document.body.dataset.band === "collapsed" || document.hidden) { t0 += 1000; return; }
 	const t = ((Date.now() - t0) / 1000) % 120, prevT = last;
 	last = t;
 	const crossed = (at) => (prevT < at && t >= at) || (prevT > t && t >= at && at < 5); // passed `at` since the last tick (cycle wrap included)
@@ -148,8 +149,3 @@ export function startSim() {
 	tick();
 }
 if (hash.get("sim") === "1") startSim();
-else {
-	const mo = new MutationObserver(() => { if (document.body.dataset.tab === "3d") { mo.disconnect(); startSim(); } });
-	mo.observe(document.body, { attributes: true, attributeFilter: ["data-tab"] });
-	if (document.body.dataset.tab === "3d") startSim();
-}
