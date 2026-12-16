@@ -48,7 +48,7 @@ ws.addEventListener("message", (m) => {
 const dialogs = [], netLog = [];
 const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
 const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
-const KEYS = { ".": [190, "."], Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""], Home: [36, ""], End: [35, ""], Tab: [9, ""], " ": [32, " "], "/": [191, "/"], "+": [187, "+"], "-": [189, "-"] };
+const KEYS = { ".": [190, "."], Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""], Home: [36, ""], End: [35, ""], PageUp: [33, ""], PageDown: [34, ""], Tab: [9, ""], " ": [32, " "], "/": [191, "/"], "+": [187, "+"], "-": [189, "-"] };
 async function key(k) {
 	const [code, text] = KEYS[k] ?? [k.toUpperCase().charCodeAt(0), k];
 	await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, windowsVirtualKeyCode: code, text: text || undefined });
@@ -2349,6 +2349,172 @@ await t3section("palette: guests before the fleet was shown", async () => {
 		vms0 === 0 && vms1 >= 1 && o.some((x) => x.kind === "guest" && x.label === "db-01"), JSON.stringify({ vms0, vms1, o: o.slice(0, 4) }));
 });
 // ---- T6 END -----------------------------------------------------------------------------------------------------------------
+// ---- T9 BEGIN: the transcript (Atlas phase 2 Task 9) ------------------------------------------------------------------------
+// One scroll container (#transcript) follows new entries only while the reader is within 48 px of its bottom; scrolled up, new
+// entries leave it where it is and the "N new ↓" pill (#new-pill) counts them; the pill jumps to the bottom and leaves a return
+// point (#return-point, "↑ back to #<id>") that takes the reader back to the same first visible entry. Each conversation keeps its
+// scroll position across switches; a transient stream drop replays duplicates without moving anything or counting them; a closed
+// stream backs off and reconnects with the current after; "load earlier" (#load-earlier, the old gap hint) prepends 100 older
+// entries keeping the first visible one where it was; Home/End/PageUp/PageDown scroll it when it has focus; a 200-entry backlog is
+// appended in one batch with one layout read; the switcher lists last active, a "new activity" dot and the open conversation's
+// running dot. Read through window.__mock.chatStats() (chat.js's counters: batches, layout reads, duplicates dropped).
+const T9 = `document.querySelector("#transcript")`;
+const t9m = () => ev(`(() => { const t = ${T9}; return { top: t.scrollTop, ch: t.clientHeight, sh: t.scrollHeight }; })()`);
+const t9atBottom = async () => { const m = await t9m(); return m.sh - m.ch - m.top <= 2; };
+/** The first entry whose bottom is below the box's top edge, with its offset from that edge (px). */
+const t9first = () => ev(`(() => { const t = ${T9}, top = t.getBoundingClientRect().top;
+	for (const n of t.querySelectorAll("[data-id]")) { const r = n.getBoundingClientRect(); if (r.bottom > top + 1) return { id: Number(n.dataset.id), off: Math.round((r.top - top) * 10) / 10 }; }
+	return null; })()`);
+const t9pill = () => ev(`(() => { const p = document.querySelector("#new-pill"); return p && !p.hidden && p.getClientRects().length ? p.textContent : null; })()`);
+const t9ret = () => ev(`(() => { const p = document.querySelector("#return-point"); return p && !p.hidden && p.getClientRects().length ? p.textContent : null; })()`);
+const t9ids = () => ev(`[...document.querySelectorAll("#transcript [data-id]")].map((n) => Number(n.dataset.id))`);
+const t9open = async (name, ms = 900) => { await ev(`(() => { const b = document.querySelector('#conv-list button.conv[data-conv="${name}"], #conv-archived-list button.conv[data-conv="${name}"]'); b.click(); return true; })()`); await wait(ms); };
+const t9stats = () => ev(`window.__mock.chatStats()`);
+/** A fresh page opens the conversation the last page left open (vmh-conv): put ops on show first. */
+const t9ops = async () => { if ((await ev(`document.querySelector("#conv-title").textContent`)) !== "ops") { await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("ops", 1200); } };
+
+await t3section("transcript: following, pill and return point", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	await ev(`window.__mock.appendEntries("ops", 40)`); await wait(700);
+	check("transcript: at the bottom, new entries keep it at the bottom", await t9atBottom(), JSON.stringify(await t9m()));
+	await ev(`(() => { const t = ${T9}; t.scrollTop = t.scrollHeight - t.clientHeight - 300; return true; })()`); await wait(250);
+	const s0 = (await t9m()).top;
+	await ev(`window.__mock.appendEntries("ops", 5)`); await wait(700);
+	const s1 = (await t9m()).top, p1 = await t9pill();
+	check("transcript: scrolled up 300 px, 5 new entries leave scrollTop unchanged (±2) and the pill reads '5 new ↓'", Math.abs(s1 - s0) <= 2 && p1 === "5 new ↓", JSON.stringify({ s0, s1, p1 }));
+	// Review Focus 1: the stream drops and EventSource reconnects with the ORIGINAL ?after= (0 here: ops was opened fresh), so the
+	// server replays every entry; nothing may move, the pill may not count them and no entry may be drawn twice.
+	const d0 = (await t9stats()).dups, n0 = (await t9ids()).length;
+	await ev(`window.__mock.dropStream("ops", "transient", 800)`); await wait(2000);
+	const s2 = (await t9m()).top, p2 = await t9pill(), ids = await t9ids(), d1 = (await t9stats()).dups;
+	check("transcript: a transient drop replays duplicates: scrollTop unchanged, the pill count unchanged, no duplicate node",
+		Math.abs(s2 - s0) <= 2 && p2 === "5 new ↓" && ids.length === n0 && new Set(ids).size === ids.length && d1 - d0 >= n0, JSON.stringify({ s0, s2, p2, n0, n: ids.length, dupsReplayed: d1 - d0 }));
+	const fv = await t9first();
+	await ev(`document.querySelector("#new-pill").click(), true`); await wait(500);
+	check("transcript: the pill scrolls to the bottom and disappears, and the return point reads '↑ back to #<id>'",
+		(await t9atBottom()) && (await t9pill()) === null && (await t9ret()) === `↑ back to #${fv?.id}`, JSON.stringify({ fv, ret: await t9ret(), pill: await t9pill(), m: await t9m() }));
+	await ev(`document.querySelector("#return-point").click(), true`); await wait(400);
+	const fv2 = await t9first();
+	check("transcript: the return point takes the reader back to the same first visible entry", fv2?.id === fv?.id && Math.abs(fv2.off - fv.off) <= 2 && (await t9ret()) === null, JSON.stringify({ fv, fv2 }));
+	// Scrolling back to the bottom by hand clears a pill too (following again).
+	await ev(`(() => { const t = ${T9}; t.scrollTop = 0; return true; })()`); await wait(200);
+	await ev(`window.__mock.appendEntries("ops", 2)`); await wait(600);
+	const p3 = await t9pill();
+	await ev(`(() => { const t = ${T9}; t.scrollTop = t.scrollHeight; return true; })()`); await wait(300);
+	check("transcript: reaching the bottom by hand clears the pill", p3 === "2 new ↓" && (await t9pill()) === null, JSON.stringify({ p3, after: await t9pill() }));
+});
+
+await t3section("transcript: keys", async () => {
+	// (still on ops, Fleet on show: Home/End are the fleet's keys on the page, never while the transcript has focus)
+	await ev(`(document.activeElement?.blur(), true)`); await key("j"); await key("j"); // a fleet cursor that Home/End would move
+	const cur0 = await ev(`document.querySelector("tr.vrow.is-cursor")?.dataset.vm ?? null`);
+	await ev(`(${T9}.focus(), true)`);
+	await key("Home"); await wait(150); const home = (await t9m()).top;
+	await key("PageDown"); await wait(150); const pd = await t9m();
+	await key("End"); await wait(150); const end = await t9atBottom();
+	await key("PageUp"); await wait(150); const pu = await t9m();
+	const cur1 = await ev(`document.querySelector("tr.vrow.is-cursor")?.dataset.vm ?? null`);
+	check("transcript: Home, End, PageUp and PageDown scroll it when it has focus",
+		home === 0 && pd.top > pd.ch * 0.5 && pd.top <= pd.ch && end && pu.sh - pu.ch - pu.top >= pu.ch * 0.5 && cur0 !== null && cur1 === cur0 && (await ev(`document.activeElement?.id`)) === "transcript",
+		JSON.stringify({ home, pd, end, pu, cur0, cur1 }));
+});
+
+await t3section("transcript: a closed stream", async () => {
+	const last = Math.max(...(await t9ids()));
+	await ev(`window.__mock.dropStream("ops", "closed")`); await wait(1500);
+	const early = await ev(`window.__mock.streamStates().filter((s) => s.conv === "ops" && s.readyState !== 2).length`);
+	await wait(3000);
+	const st = await ev(`window.__mock.streamStates().filter((s) => s.conv === "ops")`);
+	check("transcript: a closed stream backs off and reconnects with the current after",
+		early === 0 && st.length === 1 && new URL(st[0].url, "http://x").searchParams.get("after") === String(last), JSON.stringify({ early, st, last }));
+});
+
+await t3section("transcript: switching keeps each conversation's place", async () => {
+	// ops: somewhere in the middle; long-run: somewhere else; triage: at its bottom (short). Each comes back where it was.
+	await ev(`(() => { const t = ${T9}; t.scrollTop = Math.round((t.scrollHeight - t.clientHeight) / 3); return true; })()`); await wait(250);
+	const fOps = await t9first();
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("long-run", 1500);
+	await ev(`(() => { const t = ${T9}; t.scrollTop = Math.round((t.scrollHeight - t.clientHeight) / 2) + 7; return true; })()`); await wait(250);
+	const fLong = await t9first();
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("triage");
+	const triBottom = await t9atBottom();
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("ops");
+	const bOps = await t9first();
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("long-run", 1200);
+	const bLong = await t9first();
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("triage");
+	const bTri = await t9atBottom();
+	check("transcript: each conversation keeps its scroll position across switches",
+		fOps && fLong && bOps?.id === fOps.id && Math.abs(bOps.off - fOps.off) <= 2 && bLong?.id === fLong.id && Math.abs(bLong.off - fLong.off) <= 2 && triBottom && bTri,
+		JSON.stringify({ fOps, bOps, fLong, bLong, triBottom, bTri }));
+});
+
+await t3section("transcript: load earlier and the backlog batch", async () => {
+	// A fresh page; a MutationObserver records every batch of entry nodes the transcript receives while long-run opens.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await ev(`(() => { window.__t9batches = []; new MutationObserver((recs) => { for (const r of recs) { const n = [...r.addedNodes].filter((x) => x.dataset?.id).length; if (n) window.__t9batches.push(n); } }).observe(${T9}, { childList: true }); return true; })()`);
+	const r0 = (await t9stats()).reads;
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("long-run", 1500);
+	const batches = await ev(`window.__t9batches`), st = await t9stats();
+	check("transcript: 200-entry backlog is appended in one batch (one layout read)",
+		JSON.stringify(batches) === "[200]" && st.lastBatch?.size === 200 && st.lastBatch?.reads === 1, JSON.stringify({ batches, lastBatch: st.lastBatch, readsSinceOpen: st.reads - r0 }));
+	const btn = () => ev(`(() => { const b = document.querySelector("#load-earlier"); return b && !b.hidden && b.getClientRects().length ? b.textContent : null; })()`);
+	const label0 = await btn();
+	await ev(`(() => { const t = ${T9}; t.scrollTop = 140; return true; })()`); await wait(250);
+	const steps = [];
+	for (let i = 0; i < 3; i++) {
+		const f0 = await t9first(), n0 = (await t9ids()).length;
+		await ev(`document.querySelector("#load-earlier").click(), true`); await wait(700);
+		const f1 = await t9first(), ids = await t9ids();
+		steps.push({ f0, f1, added: ids.length - n0, min: Math.min(...ids), sorted: ids.every((x, k) => !k || ids[k - 1] < x), shown: await btn() });
+	}
+	const okStep = (s) => s.f1?.id === s.f0?.id && Math.abs(s.f1.off - s.f0.off) <= 2 && s.sorted;
+	check("load earlier: shown for the long conversation, prepends 100, keeps the first visible entry at the same offset (±2 px), and disappears when more is false",
+		/before #251/.test(label0 ?? "") && steps.every(okStep) && steps[0].added === 100 && steps[0].min === 151 && steps[1].added === 100 && steps[1].min === 51 && steps[2].added === 50 && steps[2].min === 1
+		&& steps[0].shown !== null && steps[1].shown !== null && steps[2].shown === null, JSON.stringify({ label0, steps }));
+	// A short conversation never shows it.
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("triage");
+	check("load earlier: not shown for a short conversation", (await btn()) === null);
+});
+
+await t3section("switcher", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(200);
+	const rows0 = await ev(`[...document.querySelectorAll("#conv-list button.conv")].map((b) => ({ name: b.dataset.conv, ago: b.querySelector(".conv-ago")?.textContent ?? "", dot: !!b.querySelector(".conv-new"), run: !!b.querySelector(".conv-run") }))`);
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150);
+	// Activity in a conversation this page is not showing: the next refresh (a wake runs the 30 s job at once) dots it.
+	await ev(`window.__mock.post("triage", "Something happened elsewhere", "t9-dot-1")`); await wait(2400);
+	await ev(`document.dispatchEvent(new Event("visibilitychange")), true`); await wait(800);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Working" }])`); await wait(400);
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(200);
+	const rows1 = await ev(`[...document.querySelectorAll("#conv-list button.conv")].map((b) => ({ name: b.dataset.conv, dot: !!b.querySelector(".conv-new"), run: !!b.querySelector(".conv-run") }))`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(400);
+	const runOff = await ev(`!document.querySelector("#conv-list .conv-run")`);
+	await t9open("triage");
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(200);
+	const triDotAfter = await ev(`!!document.querySelector('#conv-list button.conv[data-conv="triage"] .conv-new')`);
+	// Select, archive, restore and a new conversation still work (the full checks with their own names run earlier in part 1).
+	await ev(`document.querySelector("#conv-select").click(), true`); await wait(100);
+	const ticks = await ev(`document.querySelectorAll("#conv-list .conv-row input[type=checkbox]").length`);
+	await ev(`document.querySelector('#conv-list .conv-row[data-conv="lab-03-setup"] input').click(), true`);
+	await ev(`document.querySelector("#conv-archive").click(), true`); await wait(600);
+	const archived = await ev(`!!document.querySelector('#conv-archived-list button.conv[data-conv="lab-03-setup"]')`);
+	await ev(`document.querySelector('#conv-archived-list .conv-row[data-conv="lab-03-setup"] input').click(), true`);
+	await ev(`document.querySelector("#conv-restore").click(), true`); await wait(600);
+	const restored = await ev(`!!document.querySelector('#conv-list button.conv[data-conv="lab-03-setup"]')`);
+	await ev(`document.querySelector("#conv-done").click(), true`); await wait(150);
+	await ev(`(() => { const i = document.querySelector("#new-conv-name"); i.value = "t9-new"; document.querySelector("#new-conv").requestSubmit(); return true; })()`); await wait(300);
+	const newTitle = await ev(`document.querySelector("#conv-title").textContent`);
+	const r = (rows, n) => rows.find((x) => x.name === n) ?? {};
+	check("switcher: lists conversations with last active; archive, restore, select and new conversation still work",
+		rows0.length >= 4 && rows0.every((x) => /ago|never/.test(x.ago)) && rows0.every((x) => !x.dot) && !r(rows0, "ops").run
+		&& r(rows1, "triage").dot && !r(rows1, "ops").dot && r(rows1, "ops").run && rows1.filter((x) => x.run).length === 1 && runOff && !triDotAfter
+		&& ticks >= 3 && archived && restored && newTitle === "t9-new",
+		JSON.stringify({ rows0, rows1, runOff, triDotAfter, ticks, archived, restored, newTitle }));
+});
+// ---- T9 END -----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 

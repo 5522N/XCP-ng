@@ -40,7 +40,10 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // Atlas Task 4: poll (the one scheduler; imports core) right after model, so approvals, bios, inspector and scene3d can register
 // jobs; runtime (the header's chips and evidence; imports core, model, poll, approvals and panels) right after panels.
 // Atlas Task 5: reviews (the reviews tray; imports core and approvals) right after approvals, so scene3d and app can import it.
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["highlight", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
+// Atlas Task 9: chat-logic (the transcript's pure rules and the stream's subscriber registry; imports nothing) right after dock, at
+// the plan's position (before activity and composer, Tasks 10 and 11, which subscribe through it); chat (the Agent pane: switcher,
+// stream, transcript; imports core, dock, poll, approvals, reviews, runtime and chat-logic) after scene3d, before palette and app.
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["chat-logic", WEB], ["highlight", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["chat", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops

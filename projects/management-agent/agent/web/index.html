@@ -155,7 +155,17 @@
       <!-- Atlas Task 5: one line on the plans waiting ("1 review waiting: … → open", reviews.js); its row is reserved, so the
            transcript never moves when it changes. The cards themselves are in the header's reviews tray. -->
       <div class="review-strip empty" id="review-strip" role="status"><span class="hint">no reviews waiting</span></div>
-      <div class="transcript" id="transcript" aria-live="polite"></div>
+      <!-- Atlas Task 9 (chat.js): the transcript is ONE scroll container (focusable: Home, End, PageUp and PageDown scroll it). It
+           follows new entries only at the bottom; scrolled up, the "N new" pill counts them and the return point takes the reader
+           back. "load earlier" (the old gap hint) reads older entries 100 at a time. The pill and the return point float over the
+           transcript's row (their wrapper holds the row), so they never move it. -->
+      <div class="transcript-wrap">
+        <div class="transcript" id="transcript" tabindex="0" role="log" aria-label="Conversation transcript" aria-live="polite">
+          <button type="button" class="btn ghost gap load-earlier" id="load-earlier" hidden>load earlier entries</button>
+        </div>
+        <button type="button" class="btn chat-float return-point" id="return-point" hidden></button>
+        <button type="button" class="btn chat-float new-pill" id="new-pill" hidden></button>
+      </div>
       <div class="live" id="live" hidden></div>
       <form class="composer" id="composer">
         <label class="sr-only" for="prompt">Message to the agent</label>

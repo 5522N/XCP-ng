@@ -433,10 +433,10 @@ function fakeRes() {
 	const ui = createUi({ harness: { snapshot: async () => sessions, commit: async () => {} }, context: {}, broker: { url: "http://broker.invalid", token: "t".repeat(40) }, log: () => {},
 		conversationByName: async () => undefined, simplify: (e: any) => e, textOf: () => "" } as any);
 	const st = async (p: string) => { const res = fakeRes(); const handled = await ui.handle(fakeReq("GET"), res, new URL(`http://agent${p}`), false); return { handled, status: res.status }; };
-	const ok = await Promise.all(["/app.js", "/passkeys.js", "/shell.js", "/dock.js", "/poll.js", "/runtime.js", "/reviews.js", "/palette.js"].map(st)); // (shell.js: Atlas Task 3; dock.js: Task 2; poll.js, runtime.js: Task 4; reviews.js: Task 5; palette.js: Task 6)
+	const ok = await Promise.all(["/app.js", "/passkeys.js", "/shell.js", "/dock.js", "/poll.js", "/runtime.js", "/reviews.js", "/palette.js", "/chat.js", "/chat-logic.js"].map(st)); // (shell.js: Atlas Task 3; dock.js: Task 2; poll.js, runtime.js: Task 4; reviews.js: Task 5; palette.js: Task 6; chat.js, chat-logic.js: Task 9)
 	const routedOnly = await st("/fleet-view.js"); // not in web/ here: matched, then 404 from sendFile
 	const refused = await Promise.all(["/App.js", "/x.min.js", "/../src/ui.js", "/sub/x.js", "/-x.js", "/.js", "/app.ts"].map(st));
-	check("static: app.js, passkeys.js, shell.js, dock.js, poll.js, runtime.js, reviews.js and palette.js served (200)", ok.every((r) => r.handled && r.status === 200), JSON.stringify(ok));
+	check("static: app.js, passkeys.js, shell.js, dock.js, poll.js, runtime.js, reviews.js, palette.js, chat.js and chat-logic.js served (200)", ok.every((r) => r.handled && r.status === 200), JSON.stringify(ok));
 	check("static: another lower-case root module name is routed (404 only because the file does not exist here)", routedOnly.handled && routedOnly.status === 404, JSON.stringify(routedOnly));
 	check("static: upper case, dotted, nested, leading '-', empty and .ts names are not static routes", refused.every((r) => !r.handled), JSON.stringify(refused));
 	// The 3D tab: its stylesheet and exactly the two vendored three.js files; nothing else under vendor/, no other css.

@@ -155,6 +155,30 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 .conv-pop .section-label + * { margin-top: calc(-1 * var(--sp-1)); }
 .conv-pop #host-mini { padding-top: var(--sp-1); }
 
+/* ---- the transcript (Atlas Task 9, chat.js) ------------------------------------------------------------------------------------- */
+/* The wrapper holds the chat's third grid row (the transcript's, app.css); the transcript fills it and is the ONE scroll container.
+   The pill and the return point float over the row (absolute), so they never take room or move the transcript. position: relative
+   makes the transcript the entries' offsetParent (chat.js measures offsetTop); overflow-anchor: none because chat.js anchors a
+   prepend itself (the browser's own anchoring would move the reader a second time). */
+.chat > .transcript-wrap { grid-row: 3; position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; min-width: 0; }
+.transcript-wrap > .transcript { grid-row: 1; grid-column: 1; min-height: 0; position: relative; overflow-anchor: none; }
+.transcript:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.transcript > .load-earlier { justify-self: center; height: 26px; padding: 0 var(--sp-3); }
+.transcript > .load-earlier[disabled] { opacity: .6; cursor: default; }
+.chat-float { position: absolute; z-index: 5; height: 26px; padding: 0 var(--sp-3); background: var(--surface); border-color: var(--hairline); color: var(--ink); }
+.chat-float:hover, .chat-float:focus-visible { border-color: var(--focus); }
+.chat-float.new-pill { bottom: var(--sp-3); left: 50%; transform: translateX(-50%); border-color: var(--focus); color: var(--accent-text); }
+.chat-float.return-point { top: var(--sp-2); right: var(--sp-5); }
+/* The switcher's rows: name left, then the dots, last activity and id. The running dot is the live colour (a dot only, never text);
+   the "new activity" dot is the selection colour. */
+.conv-list .conv-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-list .conv-meta { display: inline-flex; align-items: center; gap: var(--sp-2); flex: none; }
+.conv-list .conv-ago { color: var(--muted); }
+.conv-list button.active .conv-ago { color: inherit; opacity: .7; }
+.conv-dot { display: inline-block; width: 6px; height: 6px; border-radius: var(--r-full); }
+.conv-dot.conv-new { background: var(--accent); }
+.conv-dot.conv-run { background: var(--live); }
+
 /* ---- the reviews tray and the dock strip (Atlas Task 5, reviews.js) ---------------------------------------------------------------- */
 /* The tray hangs from the header (position: relative in this file), out of the flex flow: it takes no room from the chips.
    reviews.js sets --tray-right on open so its right edge sits under #reviews-btn. Wide enough for a plan card (78ch at most). */

@@ -1,0 +1,567 @@
+// chat.js: the Agent dock's conversation: the switcher, the live stream and the transcript (Atlas phase 2 Task 9; the
+// conversation and stream code moved here from app.js).
+//
+// The transcript (#transcript) is ONE scroll container. Its rules (spec §6, plan Task 9):
+//   - It follows new entries only while the reader is at the bottom (within 48 px: chat-logic.js following()). "Following" is a
+//     flag kept per conversation and updated on scroll events, so a layout change (the live box appearing, the dock resized or
+//     hidden) never silently stops a reader at the bottom from following: a ResizeObserver re-pins a following transcript and
+//     puts a reader who has scrolled up back on the same first visible entry.
+//   - Scrolled up, new entries leave the reader where they are and the "N new ↓" pill (#new-pill) counts them. The pill scrolls
+//     to the bottom and leaves a return point (#return-point, "↑ back to #<id>") that takes the reader back to the first entry
+//     they could see.
+//   - Each conversation keeps its own view (its entry nodes, what it has seen, its scroll place, pill and return point) while
+//     another is open, for the MAX_VIEWS most recently shown; switching back re-attaches the nodes and reconnects the stream with
+//     the newest id it holds, so the place is exactly where the reader left it. An evicted conversation opens fresh at the bottom.
+//   - Entries are de-duplicated by id: EventSource reconnects a transiently dropped stream with its ORIGINAL ?after=, and the
+//     server replays up to 200 entries; the replay draws nothing, moves nothing and is never counted in the pill (spec Review
+//     Focus 1). A stream the server CLOSED is reopened by this module with the CURRENT after, backing off 3 s doubling to 60 s.
+//   - The stream's "gap" (the backlog was cut at 200) shows "load earlier" (#load-earlier, the old gap hint): it reads 100 older
+//     entries at a time from GET /api/conversations/<name>/entries?before=<oldest shown> (Task 7's route) and prepends them,
+//     keeping the first visible entry at the same offset. It disappears when the route says there is nothing more.
+//   - One event's entries are appended as ONE DocumentFragment with at most one layout read (the pin to the bottom).
+//   - Home, End, PageUp and PageDown scroll it when it has focus (handled here, never reaching the page's fleet keys).
+// Every entry's text goes in as text (textContent) or through md(), which escapes first; renderEntry is the seam Task 12 uses
+// to replace the assistant and compaction bodies.
+//
+// The switcher (#conv-switch over #conv-pop, Atlas Task 2) lists every conversation with its last activity, a "new activity" dot
+// (last_active later than when this page last showed it; a conversation this page has never shown counts from the page's start;
+// kept in memory: plan decision "Unread in the switcher") and, for the OPEN conversation only, a running dot from its live state.
+// It is re-read every 30 s while the Agent pane is on show (poll job "conversations").
+//
+// Exports beyond the brief's initChat/openConversation/currentConversation (the composer and askAbout stay in app.js until Task 11):
+// sendMessage(text), readOnlyLine(name), onEntries/onLive (from chat-logic.js: Tasks 10 and 11 import them from there, since they
+// come before this module in the bundle), renderEntry(e).
+
+import { $, h, api, md, openStream, hooks, ago } from "./core.js";
+import { setDockMode } from "./dock.js";
+import { every } from "./poll.js";
+import { approvals } from "./approvals.js";
+import { refreshReviews, pulseOnce } from "./reviews.js";
+import { setStream, noteStreamEvent, setAgent } from "./runtime.js";
+import { following, pillLabel, returnLabel, earlierLabel, anchorScrollTop, newActivity, emitEntries, emitLive, onEntries as subEntries, onLive as subLive } from "./chat-logic.js";
+
+/** Subscribe to the open conversation's new (de-duplicated) entries: fn(conv, entries). (Defined in chat-logic.js.) */
+export const onEntries = subEntries;
+/** Subscribe to the open conversation's live summaries: fn(conv, live). (Defined in chat-logic.js.) */
+export const onLive = subLive;
+
+// Storage can throw (blocked site data, some private windows): every read goes through lsGet, so the console still starts,
+// without its remembered conversation.
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+
+/** When this page started: the "new activity" baseline of a conversation it has never shown. */
+const PAGE_START = Date.now();
+/** How many conversations keep their view (nodes, place) while another is open; the least recently shown goes first. */
+const MAX_VIEWS = 8;
+/** "load earlier" reads this many entries per click (Task 7's route clamps to 1..200). */
+const EARLIER_PAGE = 100;
+
+// st.conv: the open conversation's name. stream: its EventSource (null for a new name not yet created). newConv/newConvTries:
+// the name the "new-conv" job waits for and its reads (NEW_CONV_TRIES). retryMs: the delay before a CLOSED stream is reopened.
+// sleeping: a parked change tool was seen in the last live event (the reviews pulse fires on the change into it). live: the open
+// conversation's newest live summary (the switcher's running dot).
+const st = { conv: lsGet("vmh-conv") ?? "ops", stream: null, newConv: null, newConvTries: 0, retryMs: 3000, sleeping: false, live: null };
+
+// Archiving (agent src/archive.ts, owner's request 2026-12-04): archived conversations are hidden from the main list and shown
+// under a collapsed "archived · N" list; nothing is deleted. The agent archives conversations unused for 3 days (not ops, watch,
+// triage); "select" lets the owner tick any rows and archive or restore them at once. A message to an archived conversation
+// restores it (agent side; the list is reloaded after every send). ops never gets a tick box.
+const conv = { rows: [], selecting: false, picked: new Set() };
+/** name → when this page last showed it (ms); the open one is "showing" and never dotted. */
+const shownAt = new Map();
+
+/** The transcript's counters, for the tests (window.__mock.chatStats in the mock-up): batches appended, layout reads made while
+ *  appending, duplicate entries dropped, and the last batch { size, reads }. */
+const stats = { batches: 0, reads: 0, dups: 0, lastBatch: null };
+
+// ---- per-conversation views ----------------------------------------------------------------------------------------------------
+/**
+ * A conversation's view. nodes: its entry nodes while it is NOT on show (detached); seen/lastId: the entry ids it holds; oldest:
+ * the oldest id it holds (or the gap's "before"); more: older entries can be loaded; loading: a load-earlier read in flight;
+ * follow: the reader is at the bottom; anchor: { id, off } the first visible entry and its offset from the box's top, when not
+ * following; pill: new entries not yet seen (scrolled up); ret: the return point { id, off }; placeholder: the "new conversation"
+ * hint of a name not yet created (dropped when the conversation is opened for real); usedAt: when it was last on show (eviction).
+ */
+const newView = (name) => ({ name, nodes: [], seen: new Set(), lastId: 0, oldest: null, more: false, loading: false, follow: true, anchor: null, pill: 0, ret: null, placeholder: false, usedAt: Date.now() });
+const views = new Map();
+let cur = null; // the view on show
+let T = null, EARLIER = null; // #transcript and #load-earlier (set in initChat)
+
+/** Keep at most MAX_VIEWS views: drop the least recently shown ones (never the one on show). */
+function evict() {
+	if (views.size <= MAX_VIEWS) return;
+	const old = [...views.values()].filter((v) => v !== cur).sort((a, b) => a.usedAt - b.usedAt);
+	for (const v of old.slice(0, views.size - MAX_VIEWS)) views.delete(v.name);
+}
+/** Is the transcript laid out (the Agent pane on show)? A hidden box measures 0 and must not be read as a place. */
+const laidOut = () => T.clientHeight > 0;
+
+/**
+ * The first entry whose bottom is below the box's top edge, with its offset from that edge: { id, off } or null. Binary search
+ * over the entry nodes' offsetTop (the transcript is their offsetParent: position: relative in shell.css).
+ */
+function firstVisible() {
+	const list = T.querySelectorAll(":scope > [data-id]");
+	const top = T.scrollTop;
+	let lo = 0, hi = list.length;
+	while (lo < hi) { const mid = (lo + hi) >> 1, n = list[mid]; if (n.offsetTop + n.offsetHeight > top + 1) hi = mid; else lo = mid + 1; }
+	if (lo >= list.length) return null;
+	const n = list[lo];
+	return { id: Number(n.dataset.id), off: n.offsetTop - top };
+}
+/** Scroll so the entry `a.id` sits at offset `a.off` again. → false when that entry is not in the transcript. */
+function toAnchor(a) {
+	const n = a ? T.querySelector(`:scope > [data-id="${Number(a.id)}"]`) : null;
+	if (!n) return false;
+	T.scrollTop = anchorScrollTop(T.scrollTop, n.offsetTop - T.scrollTop, a.off);
+	return true;
+}
+const toBottom = () => { T.scrollTop = T.scrollHeight; };
+/** Put the view's reader back: at the bottom when following, else on its anchor (at the bottom if the anchor is gone). */
+function restorePlace(v) {
+	if (!laidOut()) return;
+	if (v.follow || !toAnchor(v.anchor)) toBottom();
+}
+
+/** Take the view on show off the transcript: remember its place, detach its nodes (the load-earlier button stays). */
+function detach(v) {
+	if (laidOut() && !v.follow) v.anchor = firstVisible();
+	v.nodes = [...T.children].filter((n) => n !== EARLIER);
+	for (const n of v.nodes) n.remove();
+	v.usedAt = Date.now();
+}
+/** Put a view on the transcript and its reader back where they were. */
+function attach(v) {
+	cur = v; v.usedAt = Date.now();
+	const frag = document.createDocumentFragment();
+	frag.append(...v.nodes); v.nodes = [];
+	T.append(frag);
+	paintEarlier(); paintFloats();
+	restorePlace(v);
+}
+
+/** The pill and the return point of the view on show. */
+function paintFloats() {
+	const pill = $("#new-pill"), ret = $("#return-point");
+	if (pill) { pill.hidden = !(cur?.pill > 0); pill.textContent = cur?.pill > 0 ? pillLabel(cur.pill) : ""; }
+	if (ret) { ret.hidden = !cur?.ret; ret.textContent = cur?.ret ? returnLabel(cur.ret.id) : ""; }
+}
+/** The load-earlier button of the view on show (an error from the last read in its title). */
+function paintEarlier(err) {
+	if (!EARLIER) return;
+	const v = cur, on = Boolean(v?.more && v.oldest !== null);
+	EARLIER.hidden = !on;
+	EARLIER.disabled = Boolean(v?.loading);
+	if (on) EARLIER.textContent = v.loading ? "loading earlier entries…" : err ? `${earlierLabel(v.oldest)}: not loaded (${err})` : earlierLabel(v.oldest);
+}
+
+// ---- entries -------------------------------------------------------------------------------------------------------------------
+/**
+ * Build one transcript entry's node, or null for bookkeeping entries (system sections, compaction markers) that are not shown.
+ * Pure: no de-duplication, scroll or state. The node carries data-id = the entry id. Task 12 replaces the assistant and
+ * compaction bodies (the md() calls) with richtext.js; everything else stays as it is.
+ */
+export function renderEntry(e) {
+	let node = null;
+	// A compaction summary (pi-durable kind "pi.compaction") is stored as a USER message that wraps the model-written summary in
+	// a fixed sentence and <summary> tags. It is the agent's own text, not the owner's: shown as its own block, rendered as
+	// markdown like an agent reply (md() escapes first), without the wrapper.
+	if (e.kind === "pi.compaction") {
+		const body = String(e.text ?? "").replace(/^[^\n]*compacted into the following summary:\s*/, "").replace(/^\s*<summary>\s*/, "").replace(/\s*<\/summary>\s*$/, "");
+		node = h("div", { class: "msg compaction" }, h("span", { class: "label", text: `earlier conversation compacted · summary · #${e.id}` }), h("div", { class: "body", html: md(body) }));
+	} else if (e.role === "user") node = h("div", { class: "msg user" }, h("span", { class: "label", text: `you · #${e.id}` }), h("div", { class: "body", text: e.text ?? "" }));
+	else if (e.role === "assistant") {
+		node = h("div", { class: "msg agent" }, h("span", { class: "label", text: `agent · #${e.id}` }));
+		if (e.text) node.append(h("div", { class: "body", html: md(e.text) }));
+		if (e.tool_calls?.length) node.append(h("div", { class: "calls" }, e.tool_calls.map((c) => h("div", {}, "→ ", h("span", { class: "name", text: c.name }), ` ${JSON.stringify(c.arguments ?? {})}`))));
+	} else if (e.role === "toolResult") {
+		let pretty = e.text ?? "";
+		try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch {}
+		node = h("details", { class: `result${e.is_error ? " err" : ""}` }, h("summary", { text: `${e.tool}${e.is_error ? " · error" : ""} · ${(pretty.length / 1024).toFixed(1)} KB` }), h("pre", { class: "code", text: pretty }));
+	}
+	if (node) node.dataset.id = String(e.id);
+	return node;
+}
+
+/**
+ * One stream event's entries for view v: drop the ones it already holds (a reconnect's replay; counted in stats.dups), tell the
+ * subscribers about the rest, and append their nodes as ONE fragment. Following: pin to the bottom (the one layout read).
+ * Scrolled up: the pill counts the new nodes and nothing moves.
+ */
+function addEntries(v, list) {
+	const fresh = [];
+	for (const e of Array.isArray(list) ? list : []) {
+		if (!Number.isSafeInteger(e?.id)) continue;
+		if (v.seen.has(e.id)) { stats.dups++; continue; }
+		v.seen.add(e.id); v.lastId = Math.max(v.lastId, e.id); fresh.push(e);
+	}
+	if (!fresh.length) return;
+	if (v.oldest === null) v.oldest = fresh[0].id;
+	if (v === cur) emitEntries(v.name, fresh);
+	const nodes = fresh.map(renderEntry).filter(Boolean);
+	if (!nodes.length) return;
+	if (v !== cur) { v.nodes.push(...nodes); return; }
+	const frag = document.createDocumentFragment();
+	frag.append(...nodes);
+	T.append(frag);
+	let reads = 0;
+	if (v.follow) { reads = 1; toBottom(); } else { v.pill += nodes.length; paintFloats(); }
+	stats.batches++; stats.reads += reads; stats.lastBatch = { size: nodes.length, reads };
+}
+
+/**
+ * The stream's "gap" (its backlog was cut at 200 entries; `before` is the first id it sends). A view that holds nothing yet
+ * shows "load earlier" from there. A gap past the newest id the view holds means entries are missing in between (a reconnect
+ * after more than 200 new ones): the view starts again from the backlog. Any other gap is a replay of a backlog the view
+ * already holds (a transient reconnect with the original after): it changes nothing, so it never resets what "load earlier"
+ * has read or brings the button back once nothing more was left.
+ */
+function onGap(v, before) {
+	if (!Number.isSafeInteger(before) || before < 1) return;
+	if (v.lastId === 0) { v.oldest = before; v.more = true; }
+	else if (before > v.lastId + 1) {
+		for (const n of (v === cur ? [...T.children].filter((x) => x !== EARLIER) : v.nodes)) n.remove();
+		Object.assign(v, { nodes: [], seen: new Set(), lastId: 0, oldest: before, more: true, follow: true, anchor: null, pill: 0, ret: null });
+	} else return;
+	if (v === cur) { paintEarlier(); paintFloats(); }
+}
+
+/** "load earlier": read EARLIER_PAGE entries before the oldest held and prepend them, keeping the first visible entry in place.
+ *  One read at a time per view; the view may be switched away meanwhile (the entries then go into its detached nodes). */
+async function loadEarlier() {
+	const v = cur;
+	if (!v || v.loading || !v.more || v.oldest === null) return;
+	v.loading = true; paintEarlier();
+	let j;
+	try { j = await api(`/api/conversations/${encodeURIComponent(v.name)}/entries?before=${v.oldest}&limit=${EARLIER_PAGE}`); }
+	catch (e) { v.loading = false; if (v === cur) paintEarlier(e.message); return; }
+	v.loading = false;
+	if (views.get(v.name) !== v) return; // evicted or restarted meanwhile
+	const list = (Array.isArray(j?.entries) ? j.entries : []).filter((e) => Number.isSafeInteger(e?.id) && e.id < v.oldest && !v.seen.has(e.id));
+	for (const e of list) v.seen.add(e.id);
+	if (list.length) v.oldest = Math.min(v.oldest, ...list.map((e) => e.id));
+	v.more = j?.more === true && list.length > 0;
+	const nodes = list.sort((a, b) => a.id - b.id).map(renderEntry).filter(Boolean);
+	if (v !== cur) { v.nodes.unshift(...nodes); return; }
+	// Measure the first visible entry BEFORE any change above it (the new nodes, and the button that may now go), then put it back.
+	const a = laidOut() ? firstVisible() : null;
+	if (nodes.length) {
+		const frag = document.createDocumentFragment();
+		frag.append(...nodes);
+		EARLIER.after(frag);
+	}
+	paintEarlier();
+	if (a) toAnchor(a);
+}
+
+// ---- live state ----------------------------------------------------------------------------------------------------------------
+function renderLive(live) {
+	const box = $("#live"), tag = $("#run-state");
+	tag.className = live.busy ? "tag live" : live.failure ? "tag" : "tag muted";
+	tag.textContent = live.busy ? "working" : live.failure ? `stopped: ${live.failure}` : "idle";
+	paintRunDot();
+	if (!live.busy) { box.hidden = true; box.replaceChildren(); return; }
+	box.hidden = false;
+	const running = (live.tools ?? []).filter((x) => x.name);
+	// (replaceChildren(null) would insert the text "null": build the list without empty slots)
+	const kids = [];
+	if (live.compacting) kids.push(h("div", { class: "tools", text: `↻ compacting the conversation (${live.compacting})` }));
+	if (live.retry) kids.push(h("div", { class: "tools", text: `↻ model request failed, retrying: ${live.retry}` }));
+	// A parked change tool ("sleeping") is either waiting for the owner (a pending plan is shown above) or polling its job.
+	const what = (x) => x.status === "sleeping" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)") : x.status;
+	// A parked change tool: re-read the plans (its card may be new) and, on the change INTO sleeping only, pulse the header's
+	// reviews count once (Atlas Task 5: renderLive runs on every live event, so a pulse per event would loop).
+	const sleeping = running.some((x) => x.status === "sleeping");
+	if (sleeping) refreshReviews({ windows: false });
+	if (sleeping && !st.sleeping) pulseOnce();
+	st.sleeping = sleeping;
+	if (running.length) kids.push(h("div", { class: "tools", text: running.map((x) => `↻ ${x.name}${x.status ? ` · ${what(x)}` : ""}`).join("   ") }));
+	kids.push(h("div", { class: "partial" }, live.partial ?? "", h("span", { class: "cursor" })));
+	box.replaceChildren(...kids);
+}
+/** The switcher's running dot: on the open conversation's row only, while its live state says busy (in place: no redraw). */
+function paintRunDot() {
+	for (const d of document.querySelectorAll("#conv-pop .conv-run")) d.remove();
+	if (!st.live?.busy) return;
+	const btn = [...document.querySelectorAll("#conv-pop button.conv")].find((b) => b.dataset.conv === st.conv);
+	btn?.querySelector(".conv-meta")?.prepend(runDot());
+}
+const runDot = () => h("span", { class: "conv-dot conv-run", title: "the agent is working in this conversation", role: "img", "aria-label": "working" });
+
+// ---- the stream ----------------------------------------------------------------------------------------------------------------
+function connect() {
+	const v = cur, name = v.name;
+	const es = openStream(`/api/conversations/${encodeURIComponent(name)}/stream?after=${v.lastId}`);
+	st.stream = es;
+	// Atlas Task 4: the runtime chips (runtime.js) follow THIS stream only, and so does the transcript: an event of a stream already
+	// replaced (another conversation opened, or a closed one reopened) is ignored.
+	const mine = () => st.stream === es && cur === v;
+	es.addEventListener("entries", (ev) => { if (!mine()) return; noteStreamEvent(); addEntries(v, JSON.parse(ev.data)); });
+	es.addEventListener("live", (ev) => {
+		if (!mine()) return;
+		const live = JSON.parse(ev.data);
+		noteStreamEvent(); setAgent(live);
+		st.live = live; renderLive(live); emitLive(name, live);
+	});
+	es.addEventListener("gap", (ev) => { if (!mine()) return; noteStreamEvent(); onGap(v, Number(JSON.parse(ev.data)?.before)); });
+	es.onopen = () => { if (st.stream !== es) return; st.retryMs = 3000; setStream("live"); };
+	// EventSource reconnects a dropped stream by itself with its ORIGINAL url (entries de-duplicated by id). CLOSED means the server
+	// refused the stream (401 once the session ended or after a logout in another tab, 404 for an unknown conversation), so it is
+	// not reopened blindly every 3 s (E080): ask /api/status once, which sends the page to the login page on a 401, and back off
+	// (3 s doubling to 60 s; reset when a stream opens), reopening with the CURRENT after. The timer reconnects only if this
+	// stream is still the current one: a conversation opened in the meantime has its own.
+	es.onerror = () => {
+		if (st.stream !== es) return;
+		// Any error: the stream is reconnecting (the browser reopens a CONNECTING one by itself; a CLOSED one is reopened below), and
+		// what the agent is doing is unknown until the reopened stream's first live event.
+		setStream("reconnecting"); setAgent(null);
+		if (es.readyState !== EventSource.CLOSED) return;
+		api("/api/status").catch(() => { if (st.stream === es) setStream("offline"); });
+		const wait = st.retryMs; st.retryMs = Math.min(wait * 2, 60_000);
+		setTimeout(() => { if (st.stream === es && cur === v) connect(); }, wait);
+	};
+}
+
+// ---- read-only conversations and the composer's state -----------------------------------------------------------------------------
+/** I3 (task 3b fix round 1): incident-* conversations belong to the automatic investigation and are read-only here; the agent
+ *  refuses a message to them too (same line). The composer is disabled with that line as its placeholder. */
+const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
+/** I4 (final fix wave): explain-* conversations are read-only too, for every caller (the agent refuses them with the same line,
+ *  archive.ts EXPLAIN_READ_ONLY); follow-ups go through the explanation's panel. */
+const EXPLAIN_READ_ONLY = "explain-* conversations are read-only: they belong to Explain this; ask a follow-up in the explanation's panel, or ask in another conversation (for example ops)";
+/** The read-only line for a conversation name, or null when the owner may write to it. */
+export const readOnlyLine = (name) => (name.startsWith("incident-") ? INCIDENT_READ_ONLY : name.startsWith("explain-") ? EXPLAIN_READ_ONLY : null);
+let PROMPT_PLACEHOLDER = "";
+function setComposerFor(name) {
+	const line = readOnlyLine(name);
+	$("#prompt").disabled = !!line; $("#send").disabled = !!line;
+	$("#prompt").placeholder = line ?? PROMPT_PLACEHOLDER;
+}
+
+// ---- opening a conversation ------------------------------------------------------------------------------------------------------
+/** The open conversation's name. */
+export const currentConversation = () => st.conv;
+
+/** Open a conversation in the Agent pane: its kept view (place, pill, return point) or a fresh one, and its stream. */
+export function openConversation(name) {
+	st.newConv = null; // opening any conversation ends the wait for a new one (E021)
+	showSwitcher(false);
+	if (cur) { detach(cur); shownAt.set(cur.name, Date.now()); }
+	let v = views.get(name);
+	if (v?.placeholder) { views.delete(name); v = null; } // the "new conversation" hint: the real one starts fresh
+	if (!v) { v = newView(name); views.set(name, v); }
+	st.conv = name; lsSet("vmh-conv", name); setComposerFor(name);
+	$("#conv-title").textContent = name;
+	attach(v); evict();
+	shownAt.set(name, Date.now());
+	st.stream?.close(); st.stream = null; st.retryMs = 3000;
+	setAgent(null); // the new stream's first live event says what the agent is doing in this conversation
+	st.sleeping = false; // (a parked tool in the new conversation pulses the reviews count again)
+	st.live = null;
+	connect();
+	loadConversations().catch(() => {});
+}
+
+/** A new name: open it empty (a conversation is created by its first message) and wait for it. */
+function openNewConversation(name) {
+	showSwitcher(false);
+	if (cur) { detach(cur); shownAt.set(cur.name, Date.now()); }
+	views.delete(name);
+	const v = newView(name); v.placeholder = true; views.set(name, v);
+	st.conv = name; lsSet("vmh-conv", name); setComposerFor(name);
+	attach(v); evict();
+	st.stream?.close();
+	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks st.stream, and must not open a
+	// stream for this name before the first message has created it (review finding 1, E080).
+	st.stream = null; st.retryMs = 3000; st.live = null;
+	T.append(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
+	$("#conv-title").textContent = name; $("#prompt").focus();
+	// Wait until the first message has created the conversation, then attach its stream (fix round 1, review I2: a job of the one
+	// scheduler, poll.js, so it never reads while the page is hidden). Only one name is waited for, and the wait ends as soon as the
+	// owner is no longer on it (another new name, or any conversation opened), so abandoned names are not polled (E021). It gives up
+	// after NEW_CONV_TRIES reads (about 20 minutes); a send to the conversation arms it again (sendMessage()).
+	waitForNewConversation(name);
+}
+
+/** The new-conversation wait: one read of /api/conversations every 2 s (the scheduler's 1 s clock rounds 1.5 s up) while the owner
+ *  is on the new name and the page is visible, at most NEW_CONV_TRIES reads. */
+const NEW_CONV_TRIES = 600;
+function waitForNewConversation(name) {
+	st.newConv = name; st.newConvTries = 0;
+	every("new-conv", 1500, async () => {
+		const want = st.newConv;
+		if (!want || st.conv !== want) { st.newConv = null; return; }
+		if (++st.newConvTries > NEW_CONV_TRIES) { st.newConv = null; return; }
+		const map = await api("/api/conversations").catch(() => ({}));
+		if (Object.hasOwn(map, want) && st.conv === want && st.newConv === want) { st.newConv = null; openConversation(want); }
+	}, { when: () => st.newConv !== null, defer: true });
+}
+
+/** Send a message to the open conversation (the composer, app.js). A failure is shown in the transcript as an error line. */
+export async function sendMessage(text) {
+	if (readOnlyLine(st.conv)) return; // read-only (I3, I4); the composer is disabled anyway
+	const btn = $("#send"); btn.disabled = true;
+	try { await api(`/api/conversations/${encodeURIComponent(st.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
+	catch (e) {
+		T.append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` })));
+		if (cur?.follow) toBottom();
+	}
+	finally { btn.disabled = false; setComposerFor(st.conv); } // N7: the view may have changed to an incident meanwhile
+	// A conversation with no stream yet (a new name whose wait gave up) is waited for again after a send.
+	if (!st.stream && !st.newConv && !readOnlyLine(st.conv)) waitForNewConversation(st.conv);
+	// A message restores an archived conversation (agent side): reload the list so it moves back to the main list.
+	if (conv.rows.some((r) => r.name === st.conv && r.archived)) loadConversations().catch(() => {});
+}
+
+// ---- the switcher's list -------------------------------------------------------------------------------------------------------
+const lastUsed = (c) => (c.last_active ? `last used ${ago(c.last_active)}` : "last use unknown") + (c.archived ? ` · archived ${c.archived_by === "auto" ? "automatically" : "by you"} ${ago(c.archived_at)}` : "");
+function convRow(c) {
+	const open = c.name === st.conv;
+	const fresh = !open && newActivity(c.last_active, shownAt.get(c.name) ?? PAGE_START);
+	const btn = h("button", { class: `conv${open ? " active" : ""}`, "data-conv": c.name, title: lastUsed(c), onclick: () => openConversation(c.name), "aria-current": open ? "true" : null },
+		h("span", { class: "conv-name", text: c.name }),
+		h("span", { class: "conv-meta" },
+			open && st.live?.busy ? runDot() : null,
+			fresh ? h("span", { class: "conv-dot conv-new", title: "new activity since this page last showed it", role: "img", "aria-label": "new activity" }) : null,
+			h("span", { class: "conv-ago", text: c.last_active ? ago(c.last_active) : "never" }),
+			h("span", { class: "n", text: `#${c.id}` })));
+	const row = h("div", { class: "conv-row", "data-conv": c.name });
+	if (conv.selecting && c.name !== "ops") {
+		const box = h("input", { type: "checkbox", "aria-label": `select ${c.name}`, onchange: (ev) => { ev.target.checked ? conv.picked.add(c.name) : conv.picked.delete(c.name); renderConvTools(); } });
+		box.checked = conv.picked.has(c.name);
+		row.append(box);
+	}
+	row.append(btn);
+	return row;
+}
+function renderConvTools(note) {
+	const t = $("#conv-tools"), out = h("span", { class: "hint", id: "conv-out", role: "status", text: note ?? $("#conv-out")?.textContent ?? "" });
+	const picked = (archived) => [...conv.picked].filter((n) => conv.rows.some((r) => r.name === n && !!r.archived === archived));
+	const nOpen = picked(false).length, nArch = picked(true).length;
+	t.replaceChildren(...(conv.selecting ? [
+		h("button", { type: "button", class: "btn ghost", id: "conv-archive", disabled: !nOpen, onclick: () => archiveConversations("archive", picked(false)) }, `archive ${nOpen}`),
+		h("button", { type: "button", class: "btn ghost", id: "conv-restore", disabled: !nArch, onclick: () => archiveConversations("restore", picked(true)) }, `restore ${nArch}`),
+		h("button", { type: "button", class: "btn ghost", id: "conv-done", onclick: () => { conv.selecting = false; conv.picked.clear(); renderRail(""); } }, "done"),
+	] : [h("button", { type: "button", class: "btn ghost", id: "conv-select", title: "Tick conversations to archive or restore them", onclick: () => { conv.selecting = true; renderRail(); } }, "select")]), out);
+}
+async function archiveConversations(action, names) {
+	if (!names.length) return;
+	let note;
+	try {
+		const j = await api("/api/conversations/archive", { method: "POST", body: JSON.stringify({ action, names }) });
+		note = `${action === "archive" ? "archived" : "restored"} ${j.changed.length}`;
+		names.forEach((n) => conv.picked.delete(n));
+	} catch (e) { note = `not done: ${e.message}`; }
+	await loadConversations(note).catch(() => {});
+}
+/** Re-read the conversation list (with last_active and archiving; an older agent without archiving answers the plain map). */
+async function loadConversations(note) {
+	let rows;
+	try { rows = (await api("/api/conversations/list")).conversations; }
+	catch { rows = Object.entries(await api("/api/conversations")).map(([name, id]) => ({ name, id, archived: false })); } // an agent without archiving
+	conv.rows = rows;
+	for (const n of [...conv.picked]) if (!rows.some((r) => r.name === n)) conv.picked.delete(n);
+	renderRail(note);
+}
+/** Draw the list from the rows last loaded (select mode and done redraw at once, without asking the agent). */
+function renderRail(note) {
+	const rows = conv.rows;
+	const open = rows.filter((c) => !c.archived), arch = rows.filter((c) => c.archived);
+	$("#conv-list").replaceChildren(...open.map(convRow));
+	$("#conv-archived-list").replaceChildren(...arch.map(convRow));
+	$("#conv-archived").hidden = !arch.length;
+	$("#conv-archived summary").textContent = `archived · ${arch.length}`;
+	renderConvTools(note);
+}
+
+// ---- the switcher popover (Atlas Task 2: the old left rail, now a popover in the Agent pane's head) ------------------------------
+// A disclosure button (#conv-switch, aria-expanded) over #conv-pop. It closes when a conversation is opened, on a click outside
+// it, and on Esc inside it (focus then returns to the button).
+function showSwitcher(on) {
+	const pop = $("#conv-pop"), btn = $("#conv-switch");
+	if (!pop || pop.hidden === !on) return;
+	pop.hidden = !on; btn?.setAttribute("aria-expanded", on ? "true" : "false");
+	if (on) $("#conv-list button.active, #conv-list button")?.focus({ preventScroll: true });
+}
+
+/** Is the Agent pane on show (the dock shows it, alone or in split, and focus mode has not hidden the dock)? */
+const agentShown = () => { const b = document.body; return (b.dataset.dock === "agent" || b.dataset.dock === "split") && !b.classList.contains("focus-workspace"); };
+
+// ---- start ---------------------------------------------------------------------------------------------------------------------
+/** Wire the transcript, the floats, the switcher and the new-conversation form; read the list and open the remembered
+ *  conversation; register the switcher's 30 s job. (app.js awaits it before showing the stored view.) */
+export async function initChat() {
+	T = $("#transcript"); EARLIER = $("#load-earlier");
+	PROMPT_PLACEHOLDER = $("#prompt").placeholder;
+	// Following is a flag per conversation, set by scroll events (read once per frame at most); a hidden box (0 px) is no place.
+	let frame = 0;
+	T.addEventListener("scroll", () => {
+		if (frame) return;
+		frame = requestAnimationFrame(() => {
+			frame = 0;
+			if (!cur || !laidOut()) return;
+			cur.follow = following(T.scrollTop, T.clientHeight, T.scrollHeight);
+			cur.anchor = cur.follow ? null : firstVisible();
+			if (cur.follow && cur.pill) { cur.pill = 0; paintFloats(); }
+		});
+	}, { passive: true });
+	// The box itself changed size (the live box came or went, the dock was resized, shown again or split): keep the reader's place.
+	new ResizeObserver(() => { if (cur && laidOut()) restorePlace(cur); }).observe(T);
+	$("#new-pill").addEventListener("click", () => {
+		if (!cur) return;
+		cur.ret = firstVisible(); cur.pill = 0; cur.follow = true; cur.anchor = null;
+		toBottom(); paintFloats();
+	});
+	$("#return-point").addEventListener("click", () => {
+		if (!cur?.ret) return;
+		const a = cur.ret; cur.ret = null;
+		if (toAnchor(a)) { cur.follow = following(T.scrollTop, T.clientHeight, T.scrollHeight); cur.anchor = cur.follow ? null : a; }
+		paintFloats();
+	});
+	EARLIER.addEventListener("click", () => { loadEarlier(); });
+	// Home, End, PageUp and PageDown scroll the transcript when it has focus (or a part of it that is not a field); they stop here,
+	// so the page's handler (shell.js: Home/End are fleet keys) never sees them.
+	T.addEventListener("keydown", (ev) => {
+		if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.target.closest?.("input, textarea, select")) return;
+		const page = Math.max(40, Math.round(T.clientHeight * 0.9));
+		const to = { Home: 0, End: T.scrollHeight, PageUp: T.scrollTop - page, PageDown: T.scrollTop + page }[ev.key];
+		if (to === undefined) return;
+		ev.preventDefault(); ev.stopPropagation();
+		T.scrollTop = Math.max(0, to);
+	});
+
+	$("#conv-switch").addEventListener("click", () => showSwitcher($("#conv-pop").hidden));
+	$("#conv-pop").addEventListener("keydown", (ev) => {
+		// Esc in the popover (the new-conversation field included: a typed name stays in it) closes it and never reaches the page's
+		// keys, where it would clear the workspace selection.
+		if (ev.key !== "Escape") return;
+		ev.stopPropagation(); ev.preventDefault();
+		showSwitcher(false); $("#conv-switch").focus();
+	});
+	document.addEventListener("pointerdown", (ev) => { if (!ev.target.closest?.("#conv-pop, #conv-switch")) showSwitcher(false); });
+	$("#new-conv").addEventListener("submit", (ev) => {
+		ev.preventDefault();
+		const name = $("#new-conv-name").value.trim().toLowerCase();
+		if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) { $("#new-conv-name").setCustomValidity("lower-case letters, digits and dashes"); $("#new-conv-name").reportValidity(); return; }
+		if (readOnlyLine(name)) { $("#new-conv-name").setCustomValidity(readOnlyLine(name)); $("#new-conv-name").reportValidity(); return; }
+		$("#new-conv-name").value = "";
+		openNewConversation(name);
+	});
+	$("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidity(""));
+
+	// roadmap 3.6: an explanation panel's link to its explain-… conversation, the palette's conversations (Atlas Task 6) and the
+	// composer: an explicit open of a conversation shows the Agent (Atlas Task 2), or it would seem to do nothing under the Inspector.
+	hooks.openConversation = (name) => { setDockMode("agent"); openConversation(name); };
+	hooks.conversations = () => conv.rows; // (palette.js comes before chat.js in the bundle: no import back)
+	hooks.chatStats = () => ({ ...stats, lastBatch: stats.lastBatch ? { ...stats.lastBatch } : null }); // the mock-up's window.__mock.chatStats
+
+	await loadConversations().catch(() => {});
+	// The remembered conversation, if the agent still lists it, else ops. Own names only (rows.some): "constructor" fits the name
+	// pattern and is inherited by every object (E079). (Checked at start only: a later re-read never moves the open conversation,
+	// so a new name still waiting for its first message keeps its composer pointed at itself.)
+	if (!conv.rows.some((r) => r.name === st.conv)) st.conv = "ops";
+	openConversation(st.conv);
+	// The switcher's list: every 30 s while the Agent pane is on show (2 requests a minute; Atlas Task 4's budget).
+	every("conversations", 30_000, () => loadConversations(), { when: agentShown, defer: true });
+}

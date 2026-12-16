@@ -20,9 +20,13 @@ const transcripts = new Map([["ops", MOCK_TRANSCRIPT.slice()], ["triage", TRIAGE
 const PROTECTED = ["ops", "watch", "triage"];
 const archived = new Map([["old-drill", { at: new Date(Date.now() - 2 * 86400_000).toISOString(), by: "auto" }]]);
 const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130, "incident-guard-web-01-1": 2, "long-run": 1 };
+// Atlas Task 9: last_active is fixed at load time (T0 minus lastUsedH) and moves only when an entry is recorded (touched), as the
+// agent's does; computing it from "now" on every read made every conversation look freshly active to the switcher's activity dot.
+const T0 = Date.now();
+const touched = new Map(); // conv -> ms of its newest recorded entry
 const convRows = () => [...transcripts.keys()].sort((a, b) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map((k) => {
 	const a = archived.get(k);
-	return { name: k, id: MOCK_MISC.conversations[k] ?? transcripts.get(k).length, last_active: new Date(Date.now() - (lastUsedH[k] ?? 0) * 3600_000).toISOString(),
+	return { name: k, id: MOCK_MISC.conversations[k] ?? transcripts.get(k).length, last_active: new Date(touched.get(k) ?? T0 - (lastUsedH[k] ?? 0) * 3600_000).toISOString(),
 		archived: !!a, archived_at: a?.at ?? null, archived_by: a?.by ?? null, protected: PROTECTED.includes(k) };
 });
 export const transcriptOf = (conv) => transcripts.get(conv) ?? [];
@@ -389,7 +393,7 @@ export async function mockApi(path, opts = {}) {
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
 		const t = transcripts.get(conv);
 		const user = { id: newId(), role: "user", text: body.text };
-		t.push(user); emit("entries", [user], conv);
+		t.push(user); touched.set(conv, Date.now()); emit("entries", [user], conv);
 		emit("live", { busy: true, partial: "Looking at the inventory", tools: [{ name: "vm_inventory", status: "running" }] }, conv);
 		setTimeout(() => { const a = { id: newId(), role: "assistant", text: "This is the **mock-up**: no agent is behind it. In the console the agent would answer here, using `vm_inventory` for patch levels and watched units." }; t.push(a); emit("entries", [a], conv); emit("live", { busy: false }, conv); }, 1800);
 		if (mode === "lost-reply") throw new TypeError("Failed to fetch"); // recorded, but the answer never came back
@@ -460,7 +464,7 @@ function addDurable(conv, parts) {
 	if (!transcripts.has(conv)) transcripts.set(conv, []);
 	const added = parts.map((x) => ({ ...x, id: newId() }));
 	transcripts.get(conv).push(...added);
-	if (added.length) emit("entries", added, conv);
+	if (added.length) { touched.set(conv, Date.now()); emit("entries", added, conv); }
 	return added;
 }
 /** n new durable entries at once (alternating owner and agent lines), as if another client or a run wrote them. → their ids */
@@ -536,8 +540,9 @@ export function mockStream(url) {
 	const g = gen; setTimeout(() => open(g), OPEN_MS);
 	return es;
 }
-/** Atlas Task 4: every stream not yet closed, as [{ conv, readyState }] (the hidden-tab check: a hidden tab keeps its stream). */
-export const streamStates = () => [...streams].map((es) => ({ conv: es.conv, readyState: es.readyState }));
+/** Atlas Task 4: every stream not yet closed, as [{ conv, readyState, url }] (the hidden-tab check: a hidden tab keeps its stream;
+ *  Task 9: the url, so a test can read the ?after= a reopened stream asked for). */
+export const streamStates = () => [...streams].map((es) => ({ conv: es.conv, readyState: es.readyState, url: es.url }));
 /** Drop every open stream of a conversation: "transient" (default; reconnects after ms, default 3 s, with the ORIGINAL
  *  after and replays, duplicates included) or "closed" (stays CLOSED). → how many streams were dropped */
 export function dropStream(conv, mode = "transient", ms = 3000) {
