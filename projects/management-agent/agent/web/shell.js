@@ -15,6 +15,12 @@
 // localStorage vmh-env-band and reflected on <body data-band>, which scene3d.js watches: it draws only while the view is
 // Environment, the band is not collapsed and the page is visible. While the band is collapsed the scene is never started, so
 // three.js is not even loaded until the band is shown.
+// The band's height (fix round 1, ruling T3-b; spec §4.2 "resizable"): the separator #env-handle under the band is dragged
+// (pointer capture) or moved by keys (↑/↓ 40 px, Home/End the limits); a double-click resets the default. The height is kept
+// in localStorage vmh-env-band-h (px; null = the default, 36 % of the workspace's height, 200-480 px, shell.css) and reaches the
+// CSS as --env-band-px on <body> (CSSOM, allowed by the CSP), always the EFFECTIVE height: the stored value clamped to what the
+// window allows now (at least 160 px of scene, at least 240 px left for the fleet). A window resize recomputes it and never
+// changes the stored value.
 //
 // Keys (KEYMAP; spec §9 parity, every old key keeps its meaning): F N E H B L W D A M S open the views · Z hides the dock ·
 // C / I show the Agent / Inspector in the dock · V collapses the scene band · . motion · / search the fleet · j k ↓ ↑ Home End
@@ -95,9 +101,55 @@ function sectionsOn() {
 }
 function applySections() {
 	const on = sectionsOn();
-	for (const s of $$("#workspace > .tab-body, #workspace > .env-strip")) s.hidden = !on.has(s.id);
+	if (view === "environment" && band === "shown") on.add("env-handle"); // the handle only under a shown band
+	for (const s of $$("#workspace > .tab-body, #workspace > .env-strip, #workspace > .env-handle")) s.hidden = !on.has(s.id);
 	document.body.dataset.tab = view;
 	document.body.dataset.band = band;
+}
+
+// ---- the band's height (fix round 1) -------------------------------------------------------------------------------------------
+const BAND_MIN = 160, FLEET_MIN = 240, BAND_STEP = 40;
+/** The stored height (px) or null for the default; read in initShell. */
+let bandPx = null;
+/** The workspace's height now (the window less the header). */
+const roomH = () => Math.max(0, window.innerHeight - ($(".top")?.getBoundingClientRect().height ?? 56));
+/** The default height: the same rule as shell.css's --env-band-h (36 % of the workspace, 200 to 480 px). */
+const defaultBandH = () => Math.round(Math.min(480, Math.max(200, roomH() * 0.36)));
+/** The largest height the band may take now (the fleet keeps FLEET_MIN; never under BAND_MIN). */
+const maxBandH = () => Math.max(BAND_MIN, roomH() - FLEET_MIN);
+/** The height the band is drawn at now: the stored one (or the default) clamped to [BAND_MIN, maxBandH]. */
+const effBandH = () => Math.round(Math.max(BAND_MIN, Math.min(maxBandH(), bandPx ?? defaultBandH())));
+/** Put the effective height on <body> (or remove it for the default) and on the handle's aria values. Never writes storage. */
+function applyBandH() {
+	if (bandPx === null) document.body.style.removeProperty("--env-band-px");
+	else document.body.style.setProperty("--env-band-px", `${effBandH()}px`);
+	const hd = $("#env-handle");
+	if (hd) { hd.setAttribute("aria-valuenow", String(effBandH())); hd.setAttribute("aria-valuemin", String(BAND_MIN)); hd.setAttribute("aria-valuemax", String(maxBandH())); }
+}
+/** Set the band's height (px, or null for the default), clamped, and store it unless `save` is false (during a drag). */
+function setBandH(px, save = true) {
+	bandPx = px === null ? null : Math.round(Math.max(BAND_MIN, Math.min(maxBandH(), px)));
+	applyBandH();
+	if (save) savePref("vmh-env-band-h", bandPx);
+}
+/** Wire the separator: pointer drag (capture), keys, double-click. */
+function initBandHandle() {
+	const hd = $("#env-handle"); if (!hd) return;
+	hd.addEventListener("pointerdown", (ev) => {
+		ev.preventDefault(); hd.setPointerCapture(ev.pointerId); document.body.classList.add("resizing-band");
+		const y0 = ev.clientY, h0 = effBandH();
+		const move = (e) => setBandH(h0 + (e.clientY - y0), false); // the handle is under the band: moving down makes it taller
+		const up = () => { hd.removeEventListener("pointermove", move); hd.removeEventListener("pointerup", up); hd.removeEventListener("pointercancel", up); document.body.classList.remove("resizing-band"); if (bandPx !== null) savePref("vmh-env-band-h", bandPx); };
+		hd.addEventListener("pointermove", move); hd.addEventListener("pointerup", up); hd.addEventListener("pointercancel", up);
+	});
+	hd.addEventListener("dblclick", () => setBandH(null));
+	hd.addEventListener("keydown", (ev) => {
+		const h = effBandH();
+		const to = { ArrowUp: h - BAND_STEP, ArrowDown: h + BAND_STEP, Home: BAND_MIN, End: maxBandH() }[ev.key];
+		// The handle's own keys never reach the page's handler (Home/End/arrows are fleet keys there).
+		if (to !== undefined) { ev.preventDefault(); ev.stopPropagation(); setBandH(to); }
+	});
+	window.addEventListener("resize", applyBandH); // recompute only: a resize never changes the stored height
 }
 
 /** Show a view (hooks.showTab). An unknown id is ignored. */
@@ -266,7 +318,9 @@ export function initShell() {
 	const id = stored === "3d" ? "environment" : stored === "map" ? "network" : stored;
 	view = BY_ID.has(id) ? id : "environment";
 	band = loadPref("vmh-env-band", "shown", (b) => BANDS.includes(b));
+	bandPx = loadPref("vmh-env-band-h", null, (v) => v === null || (typeof v === "number" && Number.isFinite(v) && v >= BAND_MIN && v <= 4000));
 	applySections();
+	initBandHandle(); applyBandH();
 	document.addEventListener("keydown", onKey);
 	hooks.showTab = showView;
 	hooks.currentTab = currentView;

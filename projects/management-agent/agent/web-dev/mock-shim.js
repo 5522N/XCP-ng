@@ -29,6 +29,7 @@ if (hash.size) {
 	put("vmh-density", hash.get("density") ?? "compact");
 	if (hash.get("tab")) put("vmh-tab", hash.get("tab") === "3d" ? "environment" : hash.get("tab")); // (the 3D tab became Environment's band)
 	put("vmh-env-band", JSON.stringify(["shown", "collapsed", "full"].includes(hash.get("band")) ? hash.get("band") : "shown"));
+	put("vmh-env-band-h", /^[0-9]{3}$/.test(hash.get("bh") ?? "") ? hash.get("bh") : "null"); // the band's height (px); null = the default
 	put("vmh-insp-tab", JSON.stringify(hash.get("itab") ?? "overview"));
 	put("vmh-focus", JSON.stringify(hash.get("focus") === "1"));
 	const dockMode = hash.get("dock") === "inspector" ? "inspector" : "agent";
@@ -41,7 +42,10 @@ if (hash.size) {
 
 // The EventSource look-alike lives in mock-api.js (mockStream, Atlas phase 2 Task 8), so Node tests can drive it: it honours
 // ?after=, sends the newest 200 with a "gap" event as ui.ts does, and can be dropped (mock-sim.js's dropStream).
-setTransport({ api: mockApi, stream: mockStream });
+// Every API path the console asks for, in order (Atlas Task 3 fix round 1: the tests count the scene's vm-stats reads to prove
+// its polling stops when the scene is not on show). window.__mock.apiCount(prefix) counts the paths that start with it.
+const apiLog = [];
+setTransport({ api: (path, opts) => { apiLog.push(String(path)); return mockApi(path, opts); }, stream: mockStream });
 
 // "Sign out" would navigate to / (nothing there in a file): swallow it in the mock-up.
 document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout")) { ev.stopImmediatePropagation(); ev.preventDefault(); } }, true);
@@ -53,7 +57,7 @@ document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout"))
 media.restoreShot = (uuid) => { shotLog.push(uuid); return MOCK_RESTORE_SHOT; };
 // Final review I4: memoryLog (history queries) and openMemory (a report citation's link, for an entry that is not current).
 // (Atlas Task 2 fix round 1: renameVm, and selection() reads the workspace selection, a module-scoped value in the bundle.)
-window.__mock = { reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
+window.__mock = { apiCount: (prefix) => apiLog.filter((p) => p.startsWith(prefix)).length, reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
 
 // A visible marker among the header's status chips (data-keep: panels.js's chip refresh keeps it), and the scripted view once the
 // console has started.

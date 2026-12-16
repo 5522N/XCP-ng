@@ -1554,17 +1554,23 @@ await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
 });
 await send("Emulation.clearDeviceMetricsOverride"); await wait(300);
 await t3section("environment band and selection", async () => {
-await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 4500);
+// (Fix round 1: sim=1, so the scene is drawing frames (particles fly) and polling before V; the check then proves both stop.)
+await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent&sim=1`, 4500);
 await blur();
 {
+	const vmStats = () => ev(`window.__mock.apiCount("/api/view/vm-stats")`);
+	// Before: frames are being drawn (the stats line changes within 1.5 s) and the scene polls vm-stats (one 10 s tick at least).
+	const b0 = await t3stats(); const c0 = await vmStats(); await wait(12_000); const b1 = await t3stats(); const c1 = await vmStats();
 	await key("v"); await wait(1500);
 	const hidden = { band: await bandNow(), shown: await paneShown("tab-3d"), fleet: await paneShown("fleet-scroll") };
-	const s1 = await t3stats(); await wait(3000); const s2 = await t3stats();
+	const s1 = await t3stats(); const c2 = await vmStats(); await wait(3000); const s2 = await t3stats(); await wait(9500); const c3 = await vmStats();
 	await key("v"); await wait(2500);
 	const s3a = await t3stats();
+	const got = { hidden, drawingBefore: b0 !== b1, polledBefore: c1 - c0, same: s1 === s2, polledCollapsed: c3 - c2, after: await bandNow(), moved: s3a !== s2 };
 	check("environment: V collapses the band (the scene stops: no frame drawn for 3 s, stats unchanged) and V shows it again",
-		hidden.band === "collapsed" && hidden.shown === false && hidden.fleet === true && s1 !== null && s1 === s2 && (await bandNow()) === "shown" && (await paneShown("tab-3d")) === true && s3a !== s2,
-		JSON.stringify({ hidden, same: s1 === s2, after: await bandNow(), moved: s3a !== s2 }));
+		hidden.band === "collapsed" && hidden.shown === false && hidden.fleet === true && got.drawingBefore && s1 !== null && s1 === s2 && (await bandNow()) === "shown" && (await paneShown("tab-3d")) === true && s3a !== s2,
+		JSON.stringify(got));
+	check("environment: while the band is collapsed the scene asks for no vm-stats (it polled before V)", got.polledBefore > 0 && got.polledCollapsed === 0, JSON.stringify(got));
 	await ev(`document.querySelector("#s3-full").click(), true`); await wait(600);
 	const full = { band: await bandNow(), fleet: await paneShown("fleet-scroll"), pressed: await ev(`document.querySelector("#s3-full").getAttribute("aria-pressed")`) };
 	await ev(`document.querySelector("#s3-full").click(), true`); await wait(600);
@@ -1577,6 +1583,35 @@ await blur();
 	check("environment: selecting a row selects the same VM in the scene (its button aria-pressed)", pressed === "db-01" && notPressed >= 28 && (await ev(`document.querySelector("#s3-card").hidden`)) === true, `${pressed} · ${notPressed} not pressed`);
 	await key("Escape"); await wait(200);
 }
+});
+await t3section("environment band handle", async () => {
+	// Fix round 1 (ruling T3-b, spec §4.2: the band is resizable): a separator under the band, dragged or moved by keys, remembered
+	// in vmh-env-band-h; a double-click resets the default (36 % of the workspace's height, 200-480 px). The hash resets it (bh=).
+	await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 4500);
+	const bandH = () => ev(`Math.round(document.querySelector("#tab-3d").getBoundingClientRect().height)`);
+	const def = await ev(`Math.round(Math.min(480, Math.max(200, (innerHeight - 56) * 0.36)))`);
+	const h0 = await bandH();
+	const hp = await ev(`(() => { const r = document.querySelector("#env-handle")?.getBoundingClientRect(); return r && r.width > 0 ? [r.left + r.width / 2, r.top + r.height / 2] : null; })()`);
+	if (hp) {
+		await send("Input.dispatchMouseEvent", { type: "mousePressed", x: hp[0], y: hp[1], button: "left", clickCount: 1 });
+		for (let d = 20; d <= 100; d += 20) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hp[0], y: hp[1] + d, button: "left", buttons: 1 });
+		await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: hp[0], y: hp[1] + 100, button: "left", clickCount: 1 }); await wait(300);
+	}
+	const h1 = await bandH();
+	await go(`file://${MOCK}?t3=bandh`, 4500); // no hash: the stored height is what loads
+	const h2 = await bandH(), stored = await ev(`localStorage.getItem("vmh-env-band-h")`);
+	const aria = await ev(`document.querySelector("#env-handle")?.getAttribute("aria-valuenow") ?? null`);
+	check("environment: the band's height can be dragged and is remembered across a reload",
+		!!hp && Math.abs(h0 - def) <= 2 && Math.abs(h1 - h0 - 100) <= 3 && Math.abs(h2 - h1) <= 2 && Number(stored) === h1 && Number(aria) === h1, JSON.stringify({ def, h0, h1, h2, stored, aria }));
+	await ev(`document.querySelector("#env-handle").focus(), true`);
+	await key("ArrowDown"); const kd = await bandH(); await key("ArrowUp"); const ku = await bandH();
+	await key("Home"); const kh = await bandH(); await key("End"); const ke = await bandH();
+	const room = await ev(`Math.round(document.querySelector("#workspace").getBoundingClientRect().height)`);
+	check("environment: ↓ and ↑ on the band handle change the height by 40 px; Home and End go to the limits (160 px; the fleet keeps 240 px)",
+		Math.abs(kd - h2 - 40) <= 2 && Math.abs(ku - h2) <= 2 && Math.abs(kh - 160) <= 2 && Math.abs(ke - (room - 240)) <= 3 && (await viewNow()) === "environment", JSON.stringify({ h2, kd, ku, kh, ke, room }));
+	await ev(`document.querySelector("#env-handle").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })), true`); await wait(300);
+	check("environment: double-click on the band handle resets it to 36 %", Math.abs((await bandH()) - def) <= 2 && (await ev(`localStorage.getItem("vmh-env-band-h")`)) === "null", `${await bandH()} vs ${def} · stored ${await ev(`localStorage.getItem("vmh-env-band-h")`)}`);
+	await blur();
 });
 // ---- keyboard parity (spec §9 and §12 001-06): one check per row of the brief's table, each asserting the effect --------------
 await t3section("parity: view keys", async () => {

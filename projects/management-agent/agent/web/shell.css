@@ -34,7 +34,17 @@ body[data-tab="environment"] .workspace { grid-template-rows: auto minmax(0, 1fr
 body[data-tab="environment"] .workspace > #tab-fleet { grid-row: 2; }
 body[data-tab="environment"][data-band="full"] .workspace { grid-template-rows: minmax(0, 1fr); }
 .env-band { --env-band-h: clamp(200px, calc((100vh - var(--nav-h)) * 0.36), 480px); }
-body[data-tab="environment"][data-band="shown"] .env-band { height: var(--env-band-h); border-bottom: var(--rule); }
+body[data-tab="environment"][data-band="shown"] .env-band { height: var(--env-band-px, var(--env-band-h)); border-bottom: var(--rule); }
+/* The band's resize handle (fix round 1, shell.js): an 8 px separator over the band's bottom edge, in the band's grid cell.
+   --env-band-px (on <body>, set by shell.js) is the owner's height, already clamped; absent, the default above applies. */
+.workspace > .env-handle { grid-row: 1; grid-column: 1; align-self: end; position: relative; z-index: 6; height: 8px; margin-bottom: -4px; cursor: row-resize; touch-action: none; }
+.workspace > .env-handle[hidden] { display: none; }
+.env-handle::after { content: ""; position: absolute; left: 0; right: 0; top: 3px; height: 2px; background: transparent; transition: background var(--dur-1) var(--ease); }
+.env-handle:hover::after, .env-handle:focus-visible::after, body.resizing-band .env-handle::after { background: var(--ink-2); }
+.env-handle:focus-visible { outline: none; }
+body.resizing-band { cursor: row-resize; user-select: none; }
+@media (prefers-reduced-motion: reduce) { .env-handle::after { transition: none; } }
+html[data-motion="off"] .env-handle::after { transition: none; }
 .env-strip { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-1) var(--sp-4); border-bottom: var(--rule); min-width: 0; }
 .env-strip[hidden] { display: none; }
 #s3-full[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }

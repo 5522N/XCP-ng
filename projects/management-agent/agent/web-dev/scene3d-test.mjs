@@ -152,16 +152,24 @@ check("try again starts the scene", (await ev(`!!document.querySelector("#s3-sta
 // Focus mode and themes.
 await go(`${base}#theme=dark&tab=environment&focus=1`, 4500); await shot("dark-focus");
 await go(`${base}#theme=light&tab=environment&focus=1`, 4500); await shot("light-focus");
-await go(`${base}#theme=light&tab=environment`, 4500); await shot("light-normal");
+// (sim=1: frames are drawn while particles fly, so the battery checks below can see the loop stop; fix round 1.)
+await go(`${base}#theme=light&tab=environment&sim=1`, 4500); await shot("light-normal");
 // A theme switch recolours in place (no reload): the scene keeps running.
 await ev(`document.querySelector("#theme").click(), true`); await wait(800);
 await shot("theme-switched");
 check("theme switch keeps the scene", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden`)) === true);
 // Battery: on another tab the loop stops (the stats, refreshed once a second while drawing, stay the same), and resumes.
+// Fix round 1: before leaving, the loop is drawing (the stats change) and the scene polls vm-stats; away, neither happens.
 await ev(`document.activeElement?.blur(), true`);
+const vmStats = () => ev(`window.__mock.apiCount("/api/view/vm-stats")`);
+const on0 = await ev(`document.querySelector("#s3-stage").dataset.stats`), p0 = await vmStats(); await wait(12_000);
+const on1 = await ev(`document.querySelector("#s3-stage").dataset.stats`), p1 = await vmStats();
+check("on show: the 3D loop draws and the scene polls vm-stats (the checks below can fail)", on0 !== on1 && p1 > p0, JSON.stringify({ drawing: on0 !== on1, polled: p1 - p0 }));
 await key("f"); await wait(1500);
-const hid1 = await ev(`document.querySelector("#s3-stage").dataset.stats`); await wait(2500);
+const hid1 = await ev(`document.querySelector("#s3-stage").dataset.stats`), q0 = await vmStats(); await wait(2500);
 check("another tab on show: the 3D loop is stopped", (await ev(`document.querySelector("#s3-stage").dataset.stats`)) === hid1);
+await wait(9500);
+check("another tab on show: the scene asks for no vm-stats", (await vmStats()) === q0, String((await vmStats()) - q0));
 await key("e"); await wait(2500);
 check("back on the 3D tab: it draws again", (await ev(`document.querySelector("#s3-stage").dataset.stats`)) !== hid1);
 
