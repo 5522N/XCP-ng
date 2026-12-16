@@ -19,7 +19,7 @@
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC, MOCK_INVENTORY } from "./fixtures.js";
-import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
+import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -40,6 +40,8 @@ if (hash.size) {
 	// Atlas Task 4: running=0 starts with no running host plans. Each running plan's card reads its job lines every 5 s while
 	// it is on show, which is not an idle console; the idle-budget checks load with running=0 and say so.
 	if (hash.get("running") === "0") MOCK_MISC.approvals.running = [];
+	// Atlas Task 9 fix round 1: convfail=N fails the first N conversation-list reads (the agent not answering at start).
+	if (/^[0-9]$/.test(hash.get("convfail") ?? "")) convReadFail.n = Number(hash.get("convfail"));
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 
@@ -72,7 +74,7 @@ const callCounts = () => { const out = {}; for (const c of callLog) { const k = 
 // Atlas Task 5: setDigest(id, hex) (a pending plan's new digest), failApprovals(on) (/api/approvals answers 502 while on) and
 // openReview(id) (hooks.openReview: the reviews tray on one plan); fix round 1: failPost(prefix, on), postDelay(ms).
 // Atlas Task 9: chatStats() (chat.js's transcript counters through hooks: batches, layout reads, duplicates dropped, the last batch).
-window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.() ?? null, misc: MOCK_MISC, inventory: MOCK_INVENTORY, streamStates, pollRuns: () => hooks.pollRuns(), shiftClock: (ms) => { clockShift += Number(ms) || 0; return clockShift; }, apiCount: (prefix) => apiLog.filter((p) => p.startsWith(prefix)).length, reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, setDigest, failApprovals: (on) => { approvalsFail.on = Boolean(on); return true; }, openReview: (id) => hooks.openReview(id), failPost: (prefix, on) => { if (on) postSeam.fail.add(String(prefix)); else postSeam.fail.delete(String(prefix)); return true; }, postDelay: (ms) => { postSeam.delayMs = Math.max(0, Number(ms) || 0); return true; }, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
+window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.() ?? null, entriesDelay: (ms) => { entriesDelay.ms = Math.max(0, Number(ms) || 0); return true; }, misc: MOCK_MISC, inventory: MOCK_INVENTORY, streamStates, pollRuns: () => hooks.pollRuns(), shiftClock: (ms) => { clockShift += Number(ms) || 0; return clockShift; }, apiCount: (prefix) => apiLog.filter((p) => p.startsWith(prefix)).length, reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, setDigest, failApprovals: (on) => { approvalsFail.on = Boolean(on); return true; }, openReview: (id) => hooks.openReview(id), failPost: (prefix, on) => { if (on) postSeam.fail.add(String(prefix)); else postSeam.fail.delete(String(prefix)); return true; }, postDelay: (ms) => { postSeam.delayMs = Math.max(0, Number(ms) || 0); return true; }, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
 
 // A visible marker among the header's status chips (data-keep: panels.js's chip refresh keeps it), and the scripted view once the
 // console has started.

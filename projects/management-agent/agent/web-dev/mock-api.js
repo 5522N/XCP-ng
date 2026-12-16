@@ -246,6 +246,9 @@ function mockDigest(p, url) {
 /** Atlas Task 4 (the idle budget): every call mockApi answers, in order, as { path, method, at } (at = Date.now() when it was
  *  asked). The ui-test clears it (calls.length = 0) at the start of a window and counts the paths in it. */
 export const callLog = [];
+/** Atlas Task 9 fix round 1: list reads to fail (n), and the delay (ms) of a ?before= entries read. */
+export const convReadFail = { n: 0 };
+export const entriesDelay = { ms: 0 };
 export async function mockApi(path, opts = {}) {
 	callLog.push({ path: String(path), method: opts.method ?? "GET", at: Date.now() });
 	const url = new URL(path, "http://mock.invalid");
@@ -257,7 +260,13 @@ export async function mockApi(path, opts = {}) {
 	if (method === "GET") {
 		// Atlas phase 2 Task 8: a conversation's entries, ?before= as Task 7's ui.ts route and ?after= as main.ts's.
 		const ent = p.match(/^\/api\/conversations\/([^/]+)\/entries$/);
-		if (ent) return entriesRoute(decodeURIComponent(ent[1]), url.searchParams);
+		if (ent) {
+			// Atlas Task 9 fix round 1: entriesDelay holds an older-entries read (?before=) so a test can restart the view meanwhile.
+			if (url.searchParams.has("before") && entriesDelay.ms) await delay(entriesDelay.ms);
+			return entriesRoute(decodeURIComponent(ent[1]), url.searchParams);
+		}
+		// Atlas Task 9 fix round 1: convReadFail.n > 0 fails that many list reads (both routes) with 503, as an agent not answering.
+		if ((p === "/api/conversations" || p === "/api/conversations/list") && convReadFail.n > 0) { convReadFail.n--; return json({ error: "mock: the agent is not answering" }, 503); }
 		if (p === "/api/conversations") return json(Object.fromEntries([...transcripts.keys()].map((k) => [k, MOCK_MISC.conversations[k] ?? transcripts.get(k).length])));
 		if (p === "/api/conversations/list") return json({ auto_days: 3, protected: PROTECTED, conversations: convRows() });
 		if (p === "/api/status") return json(MOCK_MISC.status);

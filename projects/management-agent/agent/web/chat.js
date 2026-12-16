@@ -83,9 +83,10 @@ let layoutReads = 0;
  * the oldest id it holds (or the gap's "before"); more: older entries can be loaded; loading: a load-earlier read in flight;
  * follow: the reader is at the bottom; anchor: { id, off } the first visible entry and its offset from the box's top, when not
  * following; pill: new entries not yet seen (scrolled up); ret: the return point { id, off }; placeholder: the "new conversation"
- * hint of a name not yet created (dropped when the conversation is opened for real); usedAt: when it was last on show (eviction).
+ * hint of a name not yet created (dropped when the conversation is opened for real); usedAt: when it was last on show (eviction);
+ * gen: bumped when a gap restarts the view in place (fix round 1, Minor 2), so a load-earlier read started before it is dropped.
  */
-const newView = (name) => ({ name, nodes: [], seen: new Set(), lastId: 0, oldest: null, more: false, loading: false, follow: true, anchor: null, pill: 0, ret: null, placeholder: false, usedAt: Date.now() });
+const newView = (name) => ({ name, nodes: [], seen: new Set(), lastId: 0, oldest: null, more: false, loading: false, follow: true, anchor: null, pill: 0, ret: null, placeholder: false, usedAt: Date.now(), gen: 0 });
 const views = new Map();
 let cur = null; // the view on show
 let T = null, EARLIER = null; // #transcript and #load-earlier (set in initChat)
@@ -220,13 +221,19 @@ function addEntries(v, list) {
  * after more than 200 new ones): the view starts again from the backlog. Any other gap is a replay of a backlog the view
  * already holds (a transient reconnect with the original after): it changes nothing, so it never resets what "load earlier"
  * has read or brings the button back once nothing more was left.
+ *
+ * The real rule behind the hole test (fix round 1, Minor 5): the server sends a gap whenever its backlog came back with exactly
+ * 200 entries, so ANY gap on a stream this module opened with the view's current after means the backlog was truncated and
+ * entries may be missing. `before > lastId + 1` only approximates that, because entry ids rise across ALL conversations (pi-durable),
+ * not per conversation: a reconnect that finds exactly 200 new entries and no real hole still restarts the view (the cost: a
+ * rebuild, the reader's place and the load-earlier history), and the test misses nothing that is a real hole.
  */
 function onGap(v, before) {
 	if (!Number.isSafeInteger(before) || before < 1) return;
 	if (v.lastId === 0) { v.oldest = before; v.more = true; }
 	else if (before > v.lastId + 1) {
 		for (const n of (v === cur ? [...T.children].filter((x) => x !== EARLIER) : v.nodes)) n.remove();
-		Object.assign(v, { nodes: [], seen: new Set(), lastId: 0, oldest: before, more: true, follow: true, anchor: null, pill: 0, ret: null });
+		Object.assign(v, { nodes: [], seen: new Set(), lastId: 0, oldest: before, more: true, follow: true, anchor: null, pill: 0, ret: null, gen: v.gen + 1 });
 	} else return;
 	if (v === cur) { paintEarlier(); paintFloats(); }
 }
@@ -236,12 +243,15 @@ function onGap(v, before) {
 async function loadEarlier() {
 	const v = cur;
 	if (!v || v.loading || !v.more || v.oldest === null) return;
+	const gen = v.gen;
 	v.loading = true; paintEarlier();
 	let j;
 	try { j = await api(`/api/conversations/${encodeURIComponent(v.name)}/entries?before=${v.oldest}&limit=${EARLIER_PAGE}`); }
 	catch (e) { v.loading = false; if (v === cur) paintEarlier(e.message); return; }
 	v.loading = false;
-	if (views.get(v.name) !== v) return; // evicted or restarted meanwhile
+	// Evicted (another object now) or restarted in place by a gap (same object, new gen) meanwhile: the page belongs to the old
+	// view, and prepending it would leave a hole between it and the restarted backlog.
+	if (views.get(v.name) !== v || v.gen !== gen) { if (v === cur) paintEarlier(); return; }
 	const list = (Array.isArray(j?.entries) ? j.entries : []).filter((e) => Number.isSafeInteger(e?.id) && e.id < v.oldest && !v.seen.has(e.id));
 	for (const e of list) v.seen.add(e.id);
 	if (list.length) v.oldest = Math.min(v.oldest, ...list.map((e) => e.id));
@@ -512,6 +522,18 @@ export async function initChat() {
 	}, { passive: true });
 	// The box itself changed size (the live box came or went, the dock was resized, shown again or split): keep the reader's place.
 	new ResizeObserver(() => { if (cur && laidOut()) restorePlace(cur); }).observe(T);
+	// Content that grows or shrinks IN PLACE fires no scroll event and does not change the box (fix round 1, Important 1): a reader
+	// at the bottom who opens a tool result is no longer at the bottom, and the next entry must leave them there. A <details>
+	// opening or closing (tool results, the only entries that change size after they are drawn today) fires "toggle", which does
+	// not bubble: listened for in the capture phase on the transcript. The re-measure happens here, not in addEntries, so a batch
+	// still costs one layout read. (Task 14's chart blocks will grow in place too: they must tell this module the same way.)
+	T.addEventListener("toggle", () => {
+		if (!cur || !laidOut()) return;
+		layoutReads++;
+		cur.follow = following(T.scrollTop, T.clientHeight, T.scrollHeight);
+		cur.anchor = cur.follow ? null : firstVisible();
+		if (cur.follow && cur.pill) { cur.pill = 0; paintFloats(); }
+	}, true);
 	$("#new-pill").addEventListener("click", () => {
 		if (!cur) return;
 		cur.ret = firstVisible(); cur.pill = 0; cur.follow = true; cur.anchor = null;
@@ -564,7 +586,8 @@ export async function initChat() {
 	// The remembered conversation, if the agent still lists it, else ops. Own names only (rows.some): "constructor" fits the name
 	// pattern and is inherited by every object (E079). (Checked at start only: a later re-read never moves the open conversation,
 	// so a new name still waiting for its first message keeps its composer pointed at itself.)
-	if (!conv.rows.some((r) => r.name === st.conv)) st.conv = "ops";
+	// An empty list means the reads failed (the agent not answering): the remembered name is kept (fix round 1, Minor 1).
+	if (conv.rows.length && !conv.rows.some((r) => r.name === st.conv)) st.conv = "ops";
 	openConversation(st.conv);
 	// The switcher's list: every 30 s while the Agent pane is on show (2 requests a minute; Atlas Task 4's budget).
 	every("conversations", 30_000, () => loadConversations(), { when: agentShown, defer: true });

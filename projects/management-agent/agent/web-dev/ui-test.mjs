@@ -2537,6 +2537,41 @@ await t3section("switcher", async () => {
 		&& ticks >= 3 && archived && restored && newTitle === "t9-new",
 		JSON.stringify({ rows0, rows1, runOff, triDotAfter, ticks, archived, restored, newTitle }));
 });
+await t3section("transcript: fix round 1", async () => {
+	// Review I1: a reader at the bottom who opens a tool result (content grows in place, no scroll event) is no longer at the
+	// bottom: the next entry must leave them where they are and count in the pill.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	const big = JSON.stringify(Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`vm-${i}`, { pending: i, kernel: "6.12.0" }])));
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, entries: [{ role: "toolResult", tool: "vm_inventory", text: ${JSON.stringify(big)} }] }])`); await wait(600);
+	await ev(`(() => { const t = ${T9}; t.scrollTop = t.scrollHeight; return true; })()`); await wait(300);
+	const atB = await t9atBottom();
+	await ev(`(() => { const d = [...document.querySelectorAll("#transcript details.result")].at(-1); d.open = true; return true; })()`); await wait(400);
+	const s0 = (await t9m()).top;
+	await ev(`window.__mock.appendEntries("ops", 1)`); await wait(700);
+	const s1 = (await t9m()).top, p1 = await t9pill();
+	check("transcript: opening a tool result at the bottom stops following: the next entry leaves scrollTop unchanged and the pill reads '1 new ↓'",
+		atB && Math.abs(s1 - s0) <= 2 && p1 === "1 new ↓", JSON.stringify({ atB, s0, s1, p1 }));
+
+	// Review Minor 2: a hole restart (more than 200 entries arrived while the stream was closed) while "load earlier" is in flight:
+	// the stale older page must not be prepended onto the restarted view.
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("long-run", 1500);
+	await ev(`window.__mock.entriesDelay(5000)`);
+	await ev(`document.querySelector("#load-earlier").click(), true`); await wait(100);
+	await ev(`window.__mock.dropStream("long-run", "closed")`);
+	await ev(`window.__mock.appendEntries("long-run", 250)`); await wait(6500);
+	await ev(`window.__mock.entriesDelay(0)`);
+	const ids = await t9ids(), label = await ev(`(() => { const b = document.querySelector("#load-earlier"); return b && !b.hidden ? b.textContent : null; })()`);
+	check("load earlier: a view restarted by a gap while older entries were loading drops the stale page (no hole, oldest kept)",
+		ids.length === 200 && Math.min(...ids) >= 1000 && ids.every((x, k) => !k || ids[k - 1] < x) && label === `load earlier entries (before #${Math.min(...ids)})`,
+		JSON.stringify({ n: ids.length, min: Math.min(...ids), max: Math.max(...ids), label }));
+
+	// Review Minor 1: the agent not answering the list reads at start keeps the remembered conversation (here triage).
+	await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150); await t9open("triage");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&convfail=2`, 2500);
+	const title = await ev(`document.querySelector("#conv-title").textContent`), stored = await ev(`localStorage.getItem("vmh-conv")`);
+	check("switcher: a failed list read at start keeps the remembered conversation (not ops)", title === "triage" && stored === "triage", JSON.stringify({ title, stored }));
+});
 // ---- T9 END -----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
