@@ -16,7 +16,7 @@
 //   #chip-lock (the ops lock and its holder), #chip-health (the host checks), #chip-model (the agent's model).
 // Room (ruling T3-a): when the chips do not all fit the header, the least urgent (highest data-rank; the mock-up's own tag first)
 // step aside, one at a time, into +N (#chip-more), a disclosure that lists them; a chip is never clipped or silently hidden.
-// The stream and agent chips never step aside.
+// The stream chip never steps aside; the agent chip is the first to (ruling T4-a's fold order: agent, model, then the rest).
 //
 // Shared reads (poll.js jobs; their answers kept in panels.js's panelCache with the read time in panelCache.at, so the scene and
 // the evidence use the same copy): /api/status 60 s (model, busy), lock 30 s, health 120 s, the Watch count 120 s (/api/watch with
@@ -60,11 +60,16 @@ function paintStream() {
 }
 // The agent's word: from the live summary, or "unknown (stream reconnecting)" while the stream is down and no live event has come.
 const agentWord = () => wordOf(rt.live, rt.stream);
-// The chip never steps aside (header room, ruling T4-a), so a long "stopped: <reason>" is shortened there; the title has it whole.
+// The chip is the first to step aside into +N when the header is short (ruling T4-a), so a long "stopped: <reason>" is shortened
+// there (48 characters) to keep it on show more often; its title, +N entry and the evidence have it whole. The Agent dock's
+// #run-state tag (Atlas Task 10) shows the same word, painted here from the same state so the two never disagree.
 function paintAgent() {
 	const w = agentWord();
 	setChip("chip-agent", `agent · ${clip(w, 48)}`, rt.live?.busy ? "live" : rt.live?.failure ? "bad" : !rt.live && (rt.stream === "reconnecting" || rt.stream === "offline") ? "warn" : "muted",
 		rt.live ? `${w}: from the stream's live events, ${hhmmss(rt.liveAt)}` : "no live event on the current stream yet");
+	const tag = $("#run-state");
+	// (cut as the chip is: the dock head has one line for the title, the switcher and this tag; the title has it whole)
+	if (tag) { tag.textContent = clip(w, 48); tag.className = rt.live?.busy ? "tag live" : rt.live?.failure ? "tag bad" : "tag muted"; tag.title = rt.live ? w : ""; }
 }
 
 /**

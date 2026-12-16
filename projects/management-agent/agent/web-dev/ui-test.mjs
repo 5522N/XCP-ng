@@ -2674,6 +2674,44 @@ await t3section("activity: a stream drop", async () => {
 		&& during.state === "unknown until the stream reconnects" && !during.partial && after.chip === "agent · working",
 		JSON.stringify({ before, during, after }));
 });
+await t3section("activity: header room with the long agent words (ruling T4-a)", async () => {
+	// The agent chip now reads "agent · stopped: <reason>" (cut at 48 characters) or "agent · unknown (stream reconnecting)": in the
+	// T4-a setup at 1440 px (the longest lock holder, a Watch count, the mock-up tag) at most 2 chips go under +N, the agent chip
+	// first, and approvals, window and lock stay on show; nothing on show is clipped or overlaps. The dock's #run-state says the same.
+	const LONG = "broker-plan:p-t4lockholder000a1x host_maintenance reboot (guests down, XO last, Arc checked)";
+	const room = () => ev(`(() => {
+		const t = document.querySelector("#status-tags"), r = t.getBoundingClientRect();
+		const all = [document.querySelector("#chip-agent"), ...t.querySelectorAll(".chip")].filter(Boolean);
+		const on = all.filter((c) => c.getClientRects().length && !c.classList.contains("chip-off")), boxes = on.map((c) => c.getBoundingClientRect());
+		const clipped = on.filter((c, i) => (c.id !== "chip-agent" && (boxes[i].left < r.left - 0.5 || boxes[i].right > r.right + 0.5)) || c.scrollWidth > c.clientWidth + 1).map((c) => c.id);
+		const overlap = boxes.some((b, i) => boxes.some((o, j) => j > i && b.left < o.right - 0.5 && o.left < b.right - 0.5));
+		const off = all.filter((c) => c.classList.contains("chip-off")).map((c) => c.textContent);
+		const safeHidden = ["reviews-btn", "chip-window", "chip-lock"].filter((id) => { const c = document.querySelector("#" + id); return !c || c.classList.contains("chip-off") || !c.getClientRects().length; });
+		const hb = document.querySelector("header.top").getBoundingClientRect();
+		return { off, safeHidden, clipped, overlap, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, agent: document.querySelector("#chip-agent").textContent, run: document.querySelector("#run-state").textContent };
+	})()`);
+	// (While the stream reconnects, the STREAM chip, which never folds, reads "stream · reconnecting since HH:MM" and takes more room:
+	// more chips then fold (seen: 4). That predates Task 10 and does not depend on the agent chip, which has already folded; the
+	// safety chips must still be on show. So the 2-chip cap is checked for the stopped case only.)
+	const fine = (x, cap = 2) => x.off.length <= cap && x.safeHidden.length === 0 && x.clipped.length === 0 && !x.overlap && x.headerFits && (x.off.length < 1 || x.off[0].startsWith("agent ·"));
+	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+	try {
+		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+		await t9ops();
+		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: ${JSON.stringify(LONG)} } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
+		const reason = "max_turns: the run reached its limit of turns before the answer was finished";
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false, failure: ${JSON.stringify(reason)} }])`); await wait(700);
+		const stopped = await room();
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Working" }])`); await wait(500);
+		await ev(`window.__mock.dropStream("ops", "transient", 2500)`); await wait(300);
+		const down = await room();
+		await wait(3500);
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(500);
+		check("activity: at 1440 px a long 'stopped: <reason>' keeps at most 2 chips under +N (agent first) and, like 'unknown (stream reconnecting)', approvals, window and lock on show; #run-state says the same",
+			fine(stopped) && fine(down, Infinity) && stopped.agent === `agent · ${("stopped: " + reason).slice(0, 47)}…` && stopped.run === `${("stopped: " + reason).slice(0, 47)}…`
+			&& down.agent === "agent · unknown (stream reconnecting)" && down.run === "unknown (stream reconnecting)", JSON.stringify({ stopped, down }));
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
 // ---- T10 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

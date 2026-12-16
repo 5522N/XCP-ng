@@ -17,9 +17,10 @@
 // The strip's row is reserved in the chat grid with a fixed height (shell.css): the transcript's height never changes when a run
 // starts or ends; long content scrolls inside the strip, pinned to its newest line.
 //
-// Agent state from live only: this module is the ONE place that tells runtime.js what the agent is doing (setAgent). Its word
-// (chat-logic.js agentWord: idle, working, compacting, retrying, stopped: <reason>, unknown) is shown on the strip, the dock's
-// #run-state and the header's agent chip alike. chat.js calls renderActivity(conv, null) when the stream errors (the state is
+// Agent state from live only: this module is the ONE place that tells runtime.js what the agent is doing (setAgent); runtime.js
+// paints the header's agent chip AND the dock's #run-state from it with chat-logic.js agentWord() (idle, working, compacting,
+// retrying, stopped: <reason>, unknown, unknown (stream reconnecting|offline)), so the two never disagree; the strip's lines say
+// the same in longer words. chat.js calls renderActivity(conv, null) when the stream errors (the state is
 // then unknown: the last one is NOT kept) and resetActivity(conv) when it opens a conversation.
 //
 // A parked change tool ("sleeping") re-reads the plans (its card may be new) and pulses the header's reviews count ONCE, on the
@@ -29,7 +30,7 @@
 // Exports: initActivity(), renderActivity(conv, live), noteDurable(conv, entry), resetActivity(conv).
 
 import { $, h, hooks } from "./core.js";
-import { onLive, onEntries, toolRows, observed, agentWord } from "./chat-logic.js";
+import { onLive, onEntries, toolRows, observed } from "./chat-logic.js";
 import { approvals } from "./approvals.js";
 import { refreshReviews, pulseOnce } from "./reviews.js";
 import { setAgent } from "./runtime.js";
@@ -65,15 +66,17 @@ const stats = { paints: 0, times: [] };
 export function renderActivity(conv, live) {
 	if (conv !== A.conv) return;
 	if (!live || typeof live !== "object") {
-		A.live = null; A.down = true; A.rows = new Map(); A.sleeping = false;
-		setAgent(null); paintRunState(); schedule();
+		// (sleeping is kept: a reconnect that finds the same parked tool must not pulse the reviews count again; only opening a
+		// conversation clears it. watching goes: entries in the reconnect's backlog are older than their arrival, "before HH:MM:SS".)
+		A.live = null; A.down = true; A.rows = new Map(); A.watching = false;
+		setAgent(null); schedule();
 		return;
 	}
 	const now = Date.now();
 	if (live.busy && !A.live?.busy) A.rows = new Map(); // a new run starts with no rows
 	A.rows = trim(toolRows(A.rows, live, now));
 	A.live = live; A.down = false; A.watching = true; A.partialGone = false;
-	setAgent(live); paintRunState();
+	setAgent(live);
 	// A parked change tool: re-read the plans and, on the change INTO sleeping only, pulse the reviews count once.
 	const sleeping = !!live.busy && (Array.isArray(live.tools) ? live.tools : []).some((t) => t?.status === "sleeping");
 	if (sleeping) refreshReviews({ windows: false });
@@ -110,7 +113,7 @@ export function noteDurable(conv, entry) {
 export function resetActivity(conv) {
 	clearTimeout(A.timer);
 	Object.assign(A, { conv, live: null, rows: new Map(), watching: false, down: false, partialGone: false, sleeping: false, timer: 0 });
-	setAgent(null); paintRunState(); paint();
+	setAgent(null); paint();
 }
 
 // ---- painting ------------------------------------------------------------------------------------------------------------------
@@ -120,15 +123,6 @@ function schedule() {
 	const left = A.lastPaint + PAINT_MS - performance.now();
 	if (left <= 0) paint();
 	else A.timer = setTimeout(() => { A.timer = 0; paint(); }, left);
-}
-
-/** The dock head's run-state tag: the same word as the header's agent chip (unthrottled: one text node). */
-function paintRunState() {
-	const tag = $("#run-state");
-	if (!tag) return;
-	const live = A.live;
-	tag.textContent = agentWord(live, A.down ? "reconnecting" : undefined);
-	tag.className = live?.busy ? "tag live" : live?.failure ? "tag bad" : "tag muted";
 }
 
 const ROLE_WORD = { assistant: "agent", user: "you", toolResult: "tool result" };
