@@ -41,14 +41,16 @@ body[data-tab="environment"][data-band="shown"] .env-band { height: var(--env-ba
 
 /* ---- the header (Atlas Task 3, shell.js): views, More, the notice line, chips, focus mode, ⌘K, theme, account ---------------
    Above the workspace and the dock in the stacking order, so its menus hang over them. */
-.top { position: relative; z-index: 40; }
+.top { position: relative; z-index: 40; gap: var(--sp-2); } /* (app.css's 12 px gap is 8 px here: the chips need the room) */
+.top .panel-notice:empty { padding: 0; }
 .top .host-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.top .tabs.views { display: flex; align-items: center; gap: var(--sp-1); padding: 0; border-bottom: 0; overflow: visible; flex: 0 0 auto; }
+.top .tabs.views { display: flex; align-items: center; gap: 2px; padding: 0; border-bottom: 0; overflow: visible; flex: 0 0 auto; }
 .top .panel-notice { flex: 0 1 auto; }
 .top .focus-btn, .top .more-btn { border: 0; background: transparent; cursor: pointer; flex: none; }
 .more-btn.active { background: var(--ink); color: var(--on-ink); }
 .menu-mark { color: inherit; opacity: .7; }
 .palette-btn[disabled] { opacity: .45; cursor: default; }
+.top .palette-btn, .top #account-btn { padding-left: var(--sp-2); padding-right: var(--sp-2); }
 /* A menu: a small panel under its button (disclosure: shell.js keeps aria-expanded; Esc closes it). */
 .menu-wrap { position: relative; flex: none; }
 .menu { position: absolute; top: calc(100% + 8px); left: 0; z-index: 50; min-width: 220px; display: grid; gap: 2px; align-content: start;
@@ -60,8 +62,12 @@ body[data-tab="environment"][data-band="shown"] .env-band { height: var(--env-ba
 .menu .nav-item.active { background: var(--ink); color: var(--on-ink); }
 .menu .nav-item.active .kbd { color: inherit; opacity: .7; }
 .menu-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-1) var(--sp-2); }
-/* Narrower windows: the key hints step aside first, then the host name (app.css .hide-narrow at 1180 px). */
-@media (max-width: 1400px) { .top .tabs.views > .nav-item .kbd, .top .more-btn .kbd, .top .focus-btn .kbd { display: none; } }
+/* Room: the status chips need about 630 px (more while the reviews and watch chips show), so under 1800 px the views' key
+   hints step aside (each button's title still names its key), the focus button shows only its [Z] and the menus' ▾ marks go
+   (aria-expanded still says it); the host name shrinks
+   first of all (app.css: a muted label in the header gives way 100 times faster). */
+.top .tabs.views > .nav-item, .top .more-btn { padding: 6px 7px; }
+@media (max-width: 1800px) { .top .tabs.views > .nav-item .kbd, .top .more-btn .kbd, .top .focus-btn .focus-word, .top .menu-mark { display: none; } }
 
 /* ---- the dock ---------------------------------------------------------------------------------------------------- */
 .dock { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; border-left: var(--rule); }

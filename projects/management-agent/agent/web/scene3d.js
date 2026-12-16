@@ -60,7 +60,10 @@ const S = {
 	data: {}, stats: new Map(), statsOff: 0, statsCursor: 0, statsBusy: false,
 	layout: null, prev: null, card: null, labels: new Map(), timer: 0, sweepTimer: 0, changes: [],
 	labelMode: loadPref("vmh-3d-labels", "auto", (v) => ["auto", "all", "off"].includes(v)),
-	legend: loadPref("vmh-3d-legend", true, (v) => typeof v === "boolean"), // open on the first visit; a dismissal is remembered
+	legend: loadPref("vmh-3d-legend", true, (v) => typeof v === "boolean"), // full height: open on the first visit; a dismissal is remembered
+	// Atlas Task 3: in the band above the fleet the legend would cover about half the scene (and take the clicks meant for the
+	// blocks under it), so there it is a preference of its own, closed until the owner opens it.
+	legendBand: loadPref("vmh-3d-legend-band", false, (v) => typeof v === "boolean"),
 	hoverKey: null, focusKey: null, desc: new Map(), lastSig: "",
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
@@ -165,8 +168,11 @@ function mount() {
 		btn("s3-full", "full height", "Give the scene the whole workspace; again to bring the fleet table back", () => hooks.setSceneBand(document.body.dataset.band === "full" ? "shown" : "full")),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
 		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
-		btn("s3-legend-btn", "legend", "Show or hide the legend", () => { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); $("#s3-legend").hidden = !S.legend; $("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend)); }));
-	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !S.legend, "aria-label": "Legend" },
+		btn("s3-legend-btn", "legend", "Show or hide the legend", () => {
+			if (fullBand()) { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); } else { S.legendBand = !S.legendBand; savePref("vmh-3d-legend-band", S.legendBand); }
+			bandChanged();
+		}));
+	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !legendOn(), "aria-label": "Legend" },
 		h("div", { class: "label muted", text: "markers" }),
 		h("div", { class: "s3-leg-grid" }, MARKS.map(([k, g, w, why]) => h("div", { class: `s3-leg ${k === "stale" ? "muted" : k === "reboot" || k === "failed" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
@@ -175,7 +181,6 @@ function mount() {
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	body.replaceChildren(stage, bar, legend, changes,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
-	$("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend));
 	bandChanged();
 	stage.addEventListener("keydown", stageKey);
 	S.mounted = true;
@@ -198,8 +203,16 @@ const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${
 // leaving the last second's figures on the stage while the scene, now still, draws no further frames.
 function motionChanged() { $("#s3-motion").textContent = motionText(); statsAt = 0; S.gfx?.reducedChanged(); syncRunning(); }
 const visible = () => document.body.dataset.tab === "environment" && document.body.dataset.band !== "collapsed" && !document.hidden;
-/** The "full height" button says whether the band has the whole workspace. */
-function bandChanged() { $("#s3-full")?.setAttribute("aria-pressed", document.body.dataset.band === "full" ? "true" : "false"); }
+/** Does the scene have the whole workspace (the band "full")? */
+const fullBand = () => document.body.dataset.band === "full";
+/** Is the legend open in the scene's current size (its own preference in the band and at full height)? */
+const legendOn = () => (fullBand() ? S.legend : S.legendBand);
+/** The band changed (or the legend button was pressed): the "full height" button and the legend follow. */
+function bandChanged() {
+	$("#s3-full")?.setAttribute("aria-pressed", fullBand() ? "true" : "false");
+	const lg = $("#s3-legend"); if (lg) lg.hidden = !legendOn();
+	$("#s3-legend-btn")?.setAttribute("aria-pressed", String(legendOn()));
+}
 /** The scene key (vm:<uuid>) of the selected guest when it is in the scene, else null. */
 function selKey() {
 	const s = selection.get(); if (!s || !S.rowBySid) return null;

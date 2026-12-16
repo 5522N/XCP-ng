@@ -175,8 +175,7 @@ check("…while the broker component keeps its card", (await cardTitle()) === "b
 
 // Duplicate names, a failing source, a removed VM with its card open, and a VM that comes back mid-removal.
 const L = (n) => `[...document.querySelectorAll(".s3-lbl.vm")].filter((b) => b.querySelector(".n")?.textContent === "${n}")`;
-// (band=full: the scene at the whole workspace, as the old 3D tab was, so a canvas pick lands on a block of the old size.)
-await go(`${base}#theme=dark&tab=environment&band=full&dup=web-01`, 4500);
+await go(`${base}#theme=dark&tab=environment&dup=web-01`, 4500);
 check("two VMs with the same name are two blocks (keyed by uuid)", (await ev(`(() => { const t = ${L("web-01")}; return t.length === 2 && t[0].dataset.key !== t[1].dataset.key; })()`)) === true);
 await ev(`window.__mock.failView("vms", true)`); await wait(2500);
 const capFail = await ev(`document.querySelector("#s3-caption").textContent`);

@@ -1528,6 +1528,19 @@ await ev(`(localStorage.removeItem("vmh-tab"), true)`); await go(`file://${MOCK}
 check("views: a stored vmh-tab of 3d opens Environment; a fresh preference opens Environment", from3d === "environment" && (await viewNow()) === "environment", `3d → ${from3d}, fresh → ${await viewNow()}`);
 });
 await t3section("environment at 1440 x 920", async () => {
+await t3section("header room and the band's legend", async () => {
+	// At 1440 px (the test window) every status chip is wholly visible in the header (the mock-up's own "mock-up" tag is removed
+	// first: the console has none). The band's legend starts closed (open, it covered half the scene and took the clicks meant
+	// for the blocks under it); at full height it is open, as the old 3D tab's was, and each size remembers its own choice.
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	const chips = await ev(`(() => { document.querySelector("#mock-tag")?.remove(); const t = document.querySelector("#status-tags"), r = t.getBoundingClientRect(); return { n: t.children.length, clipped: [...t.children].filter((c) => { const b = c.getBoundingClientRect(); return b.left < r.left - 0.5 || b.right > r.right + 0.5; }).map((c) => c.textContent), sw: t.scrollWidth, cw: t.clientWidth, w: innerWidth }; })()`);
+	check("header: at 1440 px every status chip is wholly visible", chips.n >= 5 && chips.clipped.length === 0 && chips.sw <= chips.cw + 1 && chips.w === 1440, JSON.stringify(chips));
+	const inBand = { hidden: await ev(`document.querySelector("#s3-legend").hidden`), pressed: await ev(`document.querySelector("#s3-legend-btn").getAttribute("aria-pressed")`) };
+	await ev(`document.querySelector("#s3-full").click(), true`); await wait(500);
+	const atFull = { hidden: await ev(`document.querySelector("#s3-legend").hidden`), pressed: await ev(`document.querySelector("#s3-legend-btn").getAttribute("aria-pressed")`) };
+	await ev(`document.querySelector("#s3-full").click(), true`); await wait(300);
+	check("environment: the legend is closed in the band and open at full height", inBand.hidden === true && inBand.pressed === "false" && atFull.hidden === false && atFull.pressed === "true", JSON.stringify({ inBand, atFull }));
+});
 // Environment at the size the spec names: the scene band above, and at least eight fleet rows wholly visible below it.
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 920, deviceScaleFactor: 1, mobile: false });
 await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);

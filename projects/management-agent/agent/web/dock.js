@@ -72,7 +72,7 @@ function apply() {
 	const hd = $("#dock-handle");
 	if (hd) { const m = edgePane(); hd.setAttribute("aria-valuenow", String(effW(m))); hd.setAttribute("aria-valuemin", String(MIN_W)); hd.setAttribute("aria-valuemax", String(maxW(m))); hd.setAttribute("aria-label", `Resize the ${m === "agent" ? "Agent" : "Inspector"} pane`); }
 	const fb = $("#focus-toggle");
-	if (fb) { fb.setAttribute("aria-pressed", st.focus ? "true" : "false"); fb.lastChild.textContent = st.focus ? " dock" : " focus"; /* the text after the "[Z]" hint */ fb.title = st.focus ? "Bring the dock back (Z)" : "Hide the dock: the view takes the whole width (Z)"; }
+	if (fb) { fb.setAttribute("aria-pressed", st.focus ? "true" : "false"); fb.lastChild.textContent = st.focus ? " dock" : " focus"; /* the word after the "[Z]" hint (span.focus-word, hidden under 1800 px) */ fb.title = st.focus ? "Bring the dock back (Z)" : "Hide the dock: the view takes the whole width (Z)"; }
 }
 
 /** Set pane m's width (px, or null for its default), clamped, and store it unless `save` is false (during a drag). */
