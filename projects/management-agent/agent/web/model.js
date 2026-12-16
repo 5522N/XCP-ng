@@ -107,5 +107,8 @@ async function readFleet() {
 	fleet.byName = new Map(fleet.rows.map((r) => [r.name, r]));
 	fleet.byUuid = new Map(fleet.rows.filter((r) => r.uuid).map((r) => [r.uuid, r]));
 	fleet.loadedAt = Date.now();
+	// Atlas Task 13: say that the names changed (chat.js removes "find <name>" buttons whose name has gone). Only here, when a
+	// read lands: nothing at import (units tests import the console's pure modules in Node).
+	if (typeof document !== "undefined") document.dispatchEvent(new Event("vmh:fleet"));
 	return fleet;
 }

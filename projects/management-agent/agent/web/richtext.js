@@ -15,6 +15,15 @@
 // Which entries: chat.js sends ONLY assistant entries and compaction summaries here (user entries stay plain text; tool
 // results stay highlighted JSON). activity.js uses an inert context (no chart hook): chart fences stay code.
 //
+// Ids and names (Task 13; spec section 12, review 001-01 "find, not identity"): an IMMUTABLE id in prose becomes a chip
+// button, a whole word matching core.js PLAN_ID_RE (a plan: the reviews tray on the current broker record) or a whole
+// lower-case word matching MEMORY_ID_RE (a memory entry: the Memory tab). A VM name is never a chip: names are mutable
+// and reusable, so the first occurrence per entry of a whole word in ctx.vmNames (exact, case-sensitive) is merely
+// FOLLOWED by a labelled "find <name>" button that types the name into the fleet search and selects nothing. None of these
+// is ever made inside code, a link (label included) or a URL, and only when the context carries the matching hook: the
+// activity strip's INERT_CTX carries none, so a streamed partial shows ids and names as plain text. At most CHIP_CAP id
+// chips per entry (a message of 65,000 "m1" must not become 65,000 buttons); past it the ids stay text.
+//
 // Bounds (pathological model text must never hang the console): container nesting (lists and quotes together) stops at
 // MAX_DEPTH, deeper list items flatten into the deepest list and deeper quote markers stay text; emphasis nests at most
 // MAX_INLINE deep; every inline delimiter is matched through tables built once per text (brackets, parentheses) or a
@@ -26,7 +35,7 @@
 // imports parseRich and linkTarget).
 
 import { langOf, tokenise } from "./highlight.js";
-import { BROKER_APPROVE } from "./core.js";
+import { BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
 
 /** The deepest list or quote nesting kept (lists inside quotes count together). */
 export const MAX_DEPTH = 8;
@@ -41,6 +50,10 @@ export const SPAN_BUDGET = 24_000;
 const MAX_URL = 2048;
 /** A code block gets a line-number gutter when it has more lines than this. */
 const GUTTER_LINES = 12;
+/** At most this many id chips (plan and memory together) per entry; later ids stay text (Task 13). */
+export const CHIP_CAP = 200;
+/** A memory entry id as the broker makes them (memory.js ID_RE): "m" and 1 to 6 digits, no leading zero. */
+export const MEMORY_ID_RE = /^m[1-9]\d{0,5}$/;
 
 // ============================================================================================================================
 // Links
@@ -141,7 +154,9 @@ export function linkTarget(url) {
 //       | { type: "table", align: ("left" | "center" | "right" | null)[], head: inl[], rows: inl[][] }
 //       | { type: "quote", blocks } | { type: "code", info, lang, text, closed } | { type: "hr" }
 // Inline = { t: "text", v } | { t: "code", v } | { t: "strong" | "em" | "del", c: Inline[] } | { t: "link", href, label }
-// (label null for a bare URL; a link node exists only when linkTarget accepted the URL).
+//        | { t: "plan", id } | { t: "memory", id } | { t: "find", name }
+// (label null for a bare URL; a link node exists only when linkTarget accepted the URL. Task 13: the plan brief wrote these
+// nodes as { type: … }; they use the tree's existing key `t`. A find node FOLLOWS the name's text node: the name stays text.)
 
 const isBlank = (l) => !/\S/.test(l);
 const indentOf = (l) => { let n = 0; while (n < l.length && l.charCodeAt(n) === 32) n++; return n; };
@@ -215,11 +230,56 @@ function startsBlock(lines, i, containers) {
 	return !!(matchFence(l) || HEADING.test(l) || HR.test(l) || (containers && (QUOTE.test(l) || matchItem(l))) || tableStart(lines, i));
 }
 
-/** Parse model text into blocks (pure; see the Block shape above). */
-export function parseRich(src) {
+/**
+ * Parse model text into blocks (pure; see the Block shape above). `ctx.vmNames` (a Set or array of the CURRENT fleet's names;
+ * absent = none) turns on the find nodes; plan and memory nodes are always made (the renderer shows them as plain text unless
+ * its context has the hook). Everything counted "per entry" (CHIP_CAP, a name's first occurrence) is counted per call.
+ */
+export function parseRich(src, ctx = {}) {
 	const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n")
 		.map((l) => (l.startsWith("\t") || l.startsWith(" \t") ? l.replace(/^[ \t]+/, (w) => w.replace(/\t/g, "    ")) : l));
-	return parseBlocks(lines, 0);
+	const outer = scan;
+	scan = { chips: 0, seen: new Set(), ...nameMatcher(ctx?.vmNames) };
+	try { return parseBlocks(lines, 0); }
+	finally { scan = outer; }
+}
+
+// The parse in progress (set by parseRich for its synchronous run, like the renderer's budget): id chips made so far, the
+// names already given a find node, and the name matcher (first: first character → the names starting with it, longest
+// first, so most positions cost one Map look-up and a name that is a prefix of another is tried after the longer one).
+let scan = null;
+/** The longest fleet name considered (anything longer stays text): bounds the matcher. */
+const MAX_NAME = 128;
+function nameMatcher(vmNames) {
+	const list = vmNames && typeof vmNames[Symbol.iterator] === "function"
+		? [...new Set([...vmNames].filter((n) => typeof n === "string" && n.length > 0 && n.length <= MAX_NAME && /\S/.test(n)))] : [];
+	if (!list.length) return { first: null };
+	list.sort((a, b) => b.length - a.length);
+	const first = new Map();
+	for (const n of list) { if (!first.has(n[0])) first.set(n[0], []); first.get(n[0]).push(n); }
+	return { first };
+}
+// Whole-word rules for ids and names (Task 13). A word is letters, digits, "_" and "-" (VM names hold hyphens). An id or name
+// starts a word only after a non-word character that is not "/", ".", "@" or a backslash (a path, a domain, an address), and
+// ends one only before a non-word character other than "/", "@" or a backslash, and never before a "." that runs on into a
+// word ("m12." ends a sentence; "m12.5" and "db-01.example.net" are something else).
+const WORD_CH = /[\p{L}\p{N}_-]/u;
+const isWordCh = (c) => c !== undefined && WORD_CH.test(c);
+const startsWord = (s, i) => { const p = s[i - 1]; return p === undefined || (!isWordCh(p) && p !== "/" && p !== "." && p !== "@" && p !== "\\"); };
+const endsWord = (s, j) => { const c = s[j]; if (c === undefined) return true; if (isWordCh(c) || c === "/" || c === "@" || c === "\\") return false; return !(c === "." && isWordCh(s[j + 1])); };
+const PLAN_AT = /p-[a-z0-9]{10,40}/y, MEMORY_AT = /m[1-9]\d{0,5}/y;
+/** The id or fleet name starting at s[i] as a whole word: { kind: "plan" | "memory" | "name", v } or null. */
+function wordAt(s, i) {
+	const c = s[i];
+	if (!startsWord(s, i)) return null;
+	for (const [kind, re, ok] of [["plan", PLAN_AT, PLAN_ID_RE], ["memory", MEMORY_AT, MEMORY_ID_RE]]) {
+		if (c !== kind[0] || scan.chips >= CHIP_CAP) continue;
+		re.lastIndex = i;
+		const m = re.exec(s);
+		if (m && endsWord(s, i + m[0].length) && ok.test(m[0])) return { kind, v: m[0] };
+	}
+	for (const n of scan.first?.get(c) ?? []) if (s.startsWith(n, i) && endsWord(s, i + n.length)) return { kind: "name", v: n };
+	return null;
 }
 
 /** Blocks of these lines at container depth `depth` (lists and quotes are recognised only below MAX_DEPTH). */
@@ -257,6 +317,9 @@ function parseBlocks(lines, depth) {
 		if (containers && matchItem(l)) { i = parseList(lines, i, depth, out); continue; }
 		const t = tableStart(lines, i);
 		if (t) {
+			// The head is parsed before the rows (a name's first occurrence, and the chip cap, count in reading order).
+			const headGate = BIDI.test(lines[i]) ? NO_LINKS : null;
+			const head = t.head.map((c) => parseInline(c, 0, headGate));
 			i += 2;
 			const rows = [];
 			while (i < n && !isBlank(lines[i]) && lines[i].includes("|") && !startsBlock(lines, i, containers)) {
@@ -266,8 +329,7 @@ function parseBlocks(lines, depth) {
 				const gate = BIDI.test(row) ? NO_LINKS : null; // a bidi control anywhere in the row's line: no link in it
 				rows.push(cells.map((c) => parseInline(c, 0, gate)));
 			}
-			const headGate = BIDI.test(lines[i - rows.length - 2]) ? NO_LINKS : null;
-			out.push({ type: "table", align: t.align, head: t.head.map((c) => parseInline(c, 0, headGate)), rows });
+			out.push({ type: "table", align: t.align, head, rows });
 			continue;
 		}
 		// A paragraph: this line and every following non-blank line that does not start another block.
@@ -481,6 +543,18 @@ function parseInline(s, depth, gate = null) {
 			if (href) { flush(); out.push({ t: "link", href, label: null }); } else text(raw);
 			i = j; continue;
 		}
+		// Task 13: an immutable id (a chip) or a current fleet name (followed by a find node, once per entry) as a whole word. Code,
+		// images, links and URLs were consumed whole above, so none of them ever holds one.
+		if (scan && (c === "p" || c === "m" || scan.first?.has(c))) {
+			const w = wordAt(s, i);
+			if (w) {
+				if (w.kind === "name") {
+					text(w.v);
+					if (!scan.seen.has(w.v)) { scan.seen.add(w.v); flush(); out.push({ t: "find", name: w.v }); }
+				} else { scan.chips++; flush(); out.push({ t: w.kind, id: w.v }); }
+				i += w.v.length; continue;
+			}
+		}
 		if (emph && (c === "*" || c === "_" || c === "~")) {
 			const two = s[i + 1] === c;
 			if (c === "~" && !two) { text(c); i++; continue; }
@@ -510,10 +584,15 @@ function parseInline(s, depth, gate = null) {
 // ============================================================================================================================
 
 /**
- * Build DOM for model text. ctx (Tasks 13 and 14 fill it; every member optional, absent = inert):
- *   { vmNames: Set<string>, onFind(name), onPlan(id), onMemory(id), chart(spec, raw): HTMLElement }
- * Only `chart` is used here: a ```chart fence whose text is JSON is handed to it (parsed spec and the raw text), and the
- * element it returns is shown; no hook, a throw, a non-element or text that is not JSON shows the fence as code.
+ * Build DOM for model text. ctx (RichCtx; chat.js fills it; every member optional, absent = inert):
+ *   { vmNames: Set<string>, onFind(name), onPlan(id), onMemory(id), chart(spec, raw): HTMLElement, streaming: boolean }
+ * `chart`: a ```chart fence whose text is JSON is handed to it (parsed spec and the raw text), and the element it returns is
+ * shown; no hook, a throw, a non-element or text that is not JSON shows the fence as code.
+ * `onPlan` / `onMemory` (Task 13): a plan or memory id becomes a button.rt-chip (data-kind, data-ref; its text is the id) whose
+ * click calls the hook with the id, re-checked against PLAN_ID_RE / MEMORY_ID_RE here; without the hook the id is plain text.
+ * `vmNames` + `onFind`: after a name's first occurrence a button.rt-find ("find <name>", data-name) calls onFind(name); the
+ * name must be in vmNames again at render, and without onFind nothing is added. The hooks decide what a click does; this
+ * module only guarantees that a VM name never becomes a chip and that every control is labelled with what it is.
  * `streaming: true` marks a partial still being written (the activity strip, lead's ruling T12-b): an open fence is
  * normal there, so the "not closed" note is left out. Returns a DocumentFragment of the fixed element set (see the header).
  */
@@ -523,10 +602,10 @@ export const INERT_CTX = Object.freeze({ streaming: true });
 export function renderRich(src, ctx = {}) {
 	const frag = document.createDocumentFragment();
 	// spans made so far in this message (SPAN_BUDGET), bidi escape spans (BIDI_SPAN_CAP), bidi controls dropped past the cap
-	const st = { spans: 0, bidi: 0, dropped: 0 };
+	const st = { spans: 0, bidi: 0, dropped: 0, chips: 0 };
 	const outer = budget;
 	budget = st;
-	try { for (const b of parseRich(src)) frag.append(renderBlock(b, ctx ?? {}, st)); }
+	try { for (const b of parseRich(src, ctx ?? {})) frag.append(renderBlock(b, ctx ?? {}, st)); }
 	finally { budget = outer; }
 	if (st.dropped) {
 		const note = el("div", "rt-note rt-bidi-note");
@@ -584,8 +663,8 @@ function txt(v) {
 
 function renderBlock(b, ctx, st) {
 	switch (b.type) {
-		case "p": return inlineInto(el("p"), b.inl);
-		case "h": return inlineInto(el(b.level === 3 ? "h3" : "h4"), b.inl);
+		case "p": return inlineInto(el("p"), b.inl, ctx);
+		case "h": return inlineInto(el(b.level === 3 ? "h3" : "h4"), b.inl, ctx);
 		case "hr": return el("hr");
 		case "quote": { const q = el("blockquote"); for (const x of b.blocks) q.append(renderBlock(x, ctx, st)); return q; }
 		case "list": {
@@ -602,7 +681,7 @@ function renderBlock(b, ctx, st) {
 				}
 				// A tight item (one paragraph, perhaps followed by nested lists) puts its text straight into the li.
 				let rest = item.blocks;
-				if (rest[0]?.type === "p") { inlineInto(li, rest[0].inl); rest = rest.slice(1); }
+				if (rest[0]?.type === "p") { inlineInto(li, rest[0].inl, ctx); rest = rest.slice(1); }
 				for (const x of rest) li.append(renderBlock(x, ctx, st));
 				l.append(li);
 			}
@@ -611,7 +690,7 @@ function renderBlock(b, ctx, st) {
 		case "table": {
 			const wrap = el("div", "rt-table");
 			const t = el("table");
-			const cell = (tag, inl, k) => inlineInto(el(tag, b.align[k] ? `al-${b.align[k]}` : null), inl);
+			const cell = (tag, inl, k) => inlineInto(el(tag, b.align[k] ? `al-${b.align[k]}` : null), inl, ctx);
 			const thead = el("thead"), hr = el("tr");
 			b.head.forEach((inl, k) => hr.append(cell("th", inl, k)));
 			thead.append(hr);
@@ -637,8 +716,19 @@ function renderBlock(b, ctx, st) {
 	}
 }
 
+/** An id chip (Task 13): a button whose text is the id and whose click hands the id to the context's hook. */
+function chip(kind, id, hook, title) {
+	const b = el("button", "rt-chip");
+	b.type = "button";
+	b.dataset.kind = kind; b.dataset.ref = id; // (not data-id: transcript entries are [data-id], and selectors count them)
+	b.title = title;
+	b.append(txt(id));
+	b.addEventListener("click", (ev) => { ev.preventDefault(); hook(id); });
+	return b;
+}
+
 /** Append inline nodes to `parent` (text nodes and the fixed inline elements only); returns parent. */
-function inlineInto(parent, inl) {
+function inlineInto(parent, inl, ctx = {}) {
 	for (const node of inl) {
 		if (node.t === "text") parent.append(txt(node.v));
 		else if (node.t === "code") { const c = el("code"); c.append(txt(node.v)); parent.append(c); }
@@ -652,7 +742,27 @@ function inlineInto(parent, inl) {
 			a.setAttribute("rel", "noopener noreferrer");
 			a.append(txt(href));
 			parent.append(a);
-		} else if (node.t === "strong" || node.t === "em" || node.t === "del") parent.append(inlineInto(el(node.t), node.c));
+		} else if (node.t === "plan" || node.t === "memory") {
+			// Re-checked here (the renderer never trusts a tree it did not just parse): the shape, the hook, the message's cap.
+			const plan = node.t === "plan", id = String(node.id ?? ""), hook = plan ? ctx.onPlan : ctx.onMemory;
+			const ok = (plan ? PLAN_ID_RE : MEMORY_ID_RE).test(id) && typeof hook === "function" && (!budget || budget.chips < CHIP_CAP);
+			if (!ok) { parent.append(txt(id)); continue; }
+			if (budget) budget.chips++;
+			parent.append(chip(node.t, id, hook, plan ? `open ${id} in the reviews tray (the current broker record)` : `open memory entry ${id}`));
+		} else if (node.t === "find") {
+			// A labelled search, never a selection: the name's own text is already on the page (the node follows it).
+			const name = String(node.name ?? "");
+			if (typeof ctx.onFind !== "function" || typeof ctx.vmNames?.has !== "function" || !ctx.vmNames.has(name)) continue;
+			const b = el("button", "rt-find");
+			b.type = "button";
+			b.dataset.name = name;
+			b.setAttribute("aria-label", `find ${name} in the fleet search`);
+			b.title = `type ${name} into the fleet search (selects nothing)`;
+			b.append(txt(`find ${name}`));
+			const onFind = ctx.onFind;
+			b.addEventListener("click", (ev) => { ev.preventDefault(); onFind(name); });
+			parent.append(b);
+		} else if (node.t === "strong" || node.t === "em" || node.t === "del") parent.append(inlineInto(el(node.t), node.c, ctx));
 	}
 	return parent;
 }

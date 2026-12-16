@@ -2941,6 +2941,88 @@ await t3section("composer: auto-grow", async () => {
 });
 // ---- T11 END ----------------------------------------------------------------------------------------------------------------
 
+// ---- Task 13: immutable-id chips and "find <name>" (spec §12, review 001-01: find, not identity) ---------------------------------
+// An agent entry's p-… and m… ids are chips (the reviews tray on the CURRENT broker record; the Memory tab on that entry); a fleet
+// name is followed once per entry by a labelled "find <name>" button that only types the name into the fleet search. Entries are
+// injected with the mock's streamRun (a durable assistant entry, as a run would save it).
+const T13_DONE = "p-t13done00001";
+const t13body = (id) => `document.querySelector('#transcript [data-id="' + ${id} + '"] .body')`;
+/** Add one assistant entry to ops and return its id (the newest agent entry once it lands). */
+const t13entry = async (text) => {
+	await ev(`window.__mock.streamRun("ops", ${JSON.stringify([{ at: 0, entries: [{ role: "assistant", text }] }])})`); await wait(700);
+	return ev(`Number([...document.querySelectorAll("#transcript .msg.agent")].at(-1)?.dataset.id ?? 0)`);
+};
+const T13_TEXT = `Reboot db-01 under p-7f31aa00bb; the earlier ${T13_DONE} has finished. See m4 for the pattern. db-01 is named twice, web-03 once, and \`p-7f31aa00bb\` in code is not a chip.`;
+await t3section("chips: plan chips", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: ${JSON.stringify(T13_DONE)}, verb: "snapshot_create", status: "done", summary: "T13 snapshot web-02", created: new Date().toISOString(), decision: { at: new Date().toISOString() } }), true)`);
+	const id = await t13entry(T13_TEXT);
+	const chips = await ev(`[...${t13body(id)}.querySelectorAll(".rt-chip")].map((b) => b.tagName + ":" + b.dataset.kind + ":" + b.textContent).join()`);
+	check("chips: the entry's ids are chip buttons (code spans excluded)", chips === `BUTTON:plan:p-7f31aa00bb,BUTTON:plan:${T13_DONE},BUTTON:memory:m4`, chips);
+	await ev(`${t13body(id)}.querySelector('.rt-chip[data-kind="plan"]').click(), true`); await wait(1500);
+	const a = await ev(`(() => { const t = ${T5_TRAY}; const c = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); return { open: !t.hidden, focused: !!c && document.activeElement === c, note: t.querySelector(".reviews-note")?.textContent ?? "" }; })()`);
+	await key("Escape"); await wait(150);
+	await ev(`[...${t13body(id)}.querySelectorAll('.rt-chip[data-kind="plan"]')][1].click(), true`); await wait(1500);
+	const b = await ev(`(() => { const t = ${T5_TRAY}; return { open: !t.hidden, note: t.querySelector(".reviews-note")?.textContent ?? "" }; })()`);
+	check("chips: a pending plan chip opens the tray on its card; a finished plan's chip says it is no longer pending with its status",
+		a.open && a.focused && a.note === "" && b.open && b.note === `${T13_DONE} is no longer pending (done)`, JSON.stringify({ a, b }));
+	await key("Escape"); await wait(150);
+});
+await t3section("chips: memory chips", async () => {
+	const id = await ev(`Number([...document.querySelectorAll("#transcript .msg.agent")].at(-1)?.dataset.id ?? 0)`);
+	await ev(`${t13body(id)}.querySelector('.rt-chip[data-kind="memory"]').click(), true`); await wait(1500);
+	const m = await ev(`(() => ({ tab: document.body.dataset.tab, focus: document.activeElement?.dataset?.id ?? null, marked: document.querySelector('#memory .mem-entry.is-focus')?.dataset.id ?? null }))()`);
+	check("chips: a memory chip opens the Memory tab on that entry", m.tab === "memory" && m.focus === "m4" && m.marked === "m4", JSON.stringify(m));
+});
+await t3section("find: the fleet search", async () => {
+	// From another view, with a guest selected and another ticked, the dock on the Agent: find changes the search and the view only.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	await ev(`document.querySelector('tr.vrow[data-vm="web-01"]').click(), true`); await wait(300);
+	await ev(`document.querySelector('tr.vrow[data-vm="web-02"] input[type=checkbox]')?.click(), true`); await wait(200);
+	await ev(`document.querySelector("#dock-agent-btn")?.click(), true`); await wait(200);
+	await ev(`(window.__t13open = window.__mock.selection()?.name ?? null, true)`);
+	await ev(`(document.activeElement?.blur(), true)`); await key("w"); await wait(600);
+	const id = await t13entry(T13_TEXT);
+	const before = await ev(`({ sel: window.__mock.selection()?.name ?? null, dock: document.body.dataset.dockMode, ticks: [...document.querySelectorAll("#fleet-body tr.vrow[aria-selected=true]")].map((r) => r.dataset.vm).join(), open: document.querySelector("#fleet-body tr.vrow.is-open")?.dataset.vm ?? null, tab: document.body.dataset.tab })`);
+	const finds = await ev(`[...${t13body(id)}.querySelectorAll(".rt-find")].map((b) => b.textContent + "|" + b.getAttribute("aria-label")).join()`);
+	await ev(`${t13body(id)}.querySelector('.rt-find[data-name="db-01"]').click(), true`); await wait(1200);
+	const after = await ev(`({ sel: window.__mock.selection()?.name ?? null, dock: document.body.dataset.dockMode, ticks: [...document.querySelectorAll("#fleet-body tr.vrow[aria-selected=true]")].map((r) => r.dataset.vm).join(), open: document.querySelector("#fleet-body tr.vrow.is-open")?.dataset.vm ?? null, tab: document.body.dataset.tab, q: document.querySelector("#fleet-q")?.value ?? null, rows: [...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm).join() })`);
+	check("find: one labelled button per fleet name per entry ('find db-01', 'find web-03'), none for the second db-01",
+		finds === "find db-01|find db-01 in the fleet search,find web-03|find web-03 in the fleet search", finds);
+	// (ticks and the open row are read again once the search is cleared: the filtered table does not show web-01 or web-02)
+	await ev(`(() => { const q = document.querySelector("#fleet-q"); q.value = ""; q.dispatchEvent(new Event("input")); return true; })()`); await wait(300);
+	const cleared = await ev(`({ ticks: [...document.querySelectorAll("#fleet-body tr.vrow[aria-selected=true]")].map((r) => r.dataset.vm).join(), open: document.querySelector("#fleet-body tr.vrow.is-open")?.dataset.vm ?? null })`);
+	check("find: 'find db-01' types db-01 into the fleet search and selects nothing",
+		before.tab === "watch" && after.q === "db-01" && /^db-01(,|$)/.test(after.rows) && (after.tab === "fleet" || after.tab === "environment")
+		&& after.sel === before.sel && after.sel === "web-01" && after.dock === before.dock && cleared.ticks === before.ticks && before.ticks.includes("web-02") && cleared.open === before.open,
+		JSON.stringify({ before, after, cleared }));
+	// a VM name is never a selecting chip: no chip carries a VM name, the name's own text is no control, every name control says "find"
+	const v = await ev(`(() => { const b = ${t13body(id)}; const names = ["db-01", "web-03"];
+		const chipNames = [...b.querySelectorAll(".rt-chip")].filter((c) => names.includes(c.textContent)).length;
+		const ctl = [...b.querySelectorAll("button, a, [role=button], [tabindex]")].filter((c) => names.some((n) => c.textContent.includes(n)));
+		return { chipNames, odd: ctl.filter((c) => !c.classList.contains("rt-find") || !/^find /.test(c.textContent)).map((c) => c.outerHTML.slice(0, 80)) }; })()`);
+	check("find: a VM name never becomes a selecting chip", v.chipNames === 0 && v.odd.length === 0, JSON.stringify(v));
+	await ev(`(() => { const q = document.querySelector("#fleet-q"); q.value = ""; q.dispatchEvent(new Event("input")); return true; })()`); await wait(200);
+});
+await t3section("find: a name gone from the fleet", async () => {
+	const id = await ev(`Number([...document.querySelectorAll("#transcript .msg.agent")].at(-1)?.dataset.id ?? 0)`);
+	const had = await ev(`!!${t13body(id)}.querySelector('.rt-find[data-name="web-03"]')`);
+	await ev(`window.__mock.removeVm("web-03")`); await t5wake(2500);
+	const gone = await ev(`(() => { const b = ${t13body(id)}; return { btn: !!b.querySelector('.rt-find[data-name="web-03"]'), text: b.textContent.includes("web-03"), db: !!b.querySelector('.rt-find[data-name="db-01"]') }; })()`);
+	const id2 = await t13entry("A newer answer still names web-03 and db-01.");
+	const fresh = await ev(`[...${t13body(id2)}.querySelectorAll(".rt-find")].map((b) => b.dataset.name).join()`);
+	check("find: a name no longer in the fleet stays plain text after a refresh", had && !gone.btn && gone.text && gone.db && fresh === "db-01", JSON.stringify({ had, gone, fresh }));
+});
+await t3section("chips: the activity strip stays inert", async () => {
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Working on db-01 under p-7f31aa00bb, see m4" }])`); await wait(600);
+	const s = await ev(`(() => { const p = document.querySelector("#act-partial"); return { text: p?.textContent ?? "", controls: p ? p.querySelectorAll("button, a").length : -1 }; })()`);
+	check("chips: the activity strip's partial has no chips and no find buttons", s.text.includes("p-7f31aa00bb") && s.text.includes("db-01") && s.controls === 0, JSON.stringify(s));
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(400);
+});
+// ---- T13 END ----------------------------------------------------------------------------------------------------------------
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================

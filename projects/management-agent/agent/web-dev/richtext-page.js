@@ -7,7 +7,10 @@ import { RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE, 
 
 /** The fixed element set richtext.js may make, and the attributes each may carry (anything else fails the test). */
 const TAGS = new Set(["P", "H3", "H4", "UL", "OL", "LI", "INPUT", "TABLE", "THEAD", "TBODY", "TR", "TH", "TD", "BLOCKQUOTE", "PRE", "CODE", "SPAN", "DEL", "STRONG", "EM", "HR", "A", "BUTTON", "DIV"]);
-const ATTRS = new Set(["class", "href", "target", "rel", "type", "disabled", "checked", "start", "aria-label", "aria-pressed", "aria-hidden"]);
+// (Task 13: the id chips carry data-kind, data-ref and a title; a find button data-name, a title and its aria-label.)
+const ATTRS = new Set(["class", "href", "target", "rel", "type", "disabled", "checked", "start", "aria-label", "aria-pressed", "aria-hidden", "title", "data-kind", "data-ref", "data-name"]);
+/** A RichCtx with every Task 13 hook (they only count their calls), for the chip and find cases. */
+const HOOKS = { vmNames: new Set(["db-01", "web-01"]), calls: [], onPlan(id) { HOOKS.calls.push(`plan:${id}`); }, onMemory(id) { HOOKS.calls.push(`memory:${id}`); }, onFind(n) { HOOKS.calls.push(`find:${n}`); } };
 
 /** Render into a fresh holder; return the holder (kept in the page for the test's queries). */
 function show(src, ctx = {}) {
@@ -33,13 +36,13 @@ function stray(root) {
 }
 
 /** Median render time (ms) of src over n runs, after one warm-up; with `layout`, each run also forces style and layout. */
-function timeRender(src, n = 5, layout = false) {
-	show(src);
+function timeRender(src, n = 5, layout = false, ctx = {}) {
+	show(src, ctx);
 	if (layout) void document.body.offsetHeight;
 	const ts = [];
-	for (let i = 0; i < n; i++) { const t = performance.now(); const r = show(src); if (layout) { void r.getBoundingClientRect(); void document.body.offsetHeight; } ts.push(performance.now() - t); }
+	for (let i = 0; i < n; i++) { const t = performance.now(); const r = show(src, ctx); if (layout) { void r.getBoundingClientRect(); void document.body.offsetHeight; } ts.push(performance.now() - t); }
 	return ts.sort((a, b) => a - b)[Math.floor(n / 2)];
 }
 
-window.__rt = { renderRich, parseRich, linkTarget, show, stray, timeRender, INERT_CTX, RLO, RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE };
+window.__rt = { renderRich, parseRich, linkTarget, show, stray, timeRender, INERT_CTX, HOOKS, RLO, RICH_EVERY, RICH_HOSTILE, RICH_HOSTILE_KEEP, LINK_ACCEPT, LINK_REFUSE };
 document.documentElement.dataset.ready = "1";

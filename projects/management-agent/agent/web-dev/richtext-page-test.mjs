@@ -196,6 +196,23 @@ try {
 	check("time: each 200 KB message with a forced layout takes under 150 ms", timing.proseWithLayout < 150 && timing.fenceWithLayout < 150 && timing.oneWithLayout < 150 && timing.denseWithLayout < 150,
 		JSON.stringify({ prose: timing.proseWithLayout, fence: timing.fenceWithLayout, one: timing.oneWithLayout, dense: timing.denseWithLayout }));
 	check("time: a 200 KB message renders in under 50 ms (median of 5, DOM build and attach)", timing.prose < 50 && timing.fence < 50 && timing.one < 50 && timing.dense < 50 && timing.denseSpans <= 24000 && timing.notes === 2, JSON.stringify(timing));
+	// Task 13: 200 KB of ids and a fleet name with every hook set: at most CHIP_CAP (200) chip buttons, one find button, the rest
+	// text, inside the same 50 ms budget; the chips and the find button stay in the fixed element and attribute sets, and a click
+	// hands the hook the id or name. The activity strip's INERT_CTX makes no control from the same text.
+	const chips = await ev(`(() => { const src = "m1 p-abcdef1234 db-01 m12. ".repeat(8000).slice(0, 200 * 1024);
+		const ms = __rt.timeRender(src, 5, false, __rt.HOOKS), msL = __rt.timeRender(src, 3, true, __rt.HOOKS);
+		const holder = __rt.show(src, __rt.HOOKS);
+		const r = { kb: src.length >> 10, ms, msL, chips: holder.querySelectorAll("button.rt-chip").length, finds: holder.querySelectorAll("button.rt-find").length, stray: __rt.stray(holder) };
+		__rt.HOOKS.calls.length = 0;
+		holder.querySelector('.rt-chip[data-kind="plan"]').click(); holder.querySelector('.rt-chip[data-kind="memory"]').click(); holder.querySelector(".rt-find").click();
+		r.calls = __rt.HOOKS.calls.join();
+		r.find = holder.querySelector(".rt-find").textContent + "|" + holder.querySelector(".rt-find").getAttribute("aria-label");
+		r.inert = __rt.show(src, __rt.INERT_CTX).querySelectorAll("button, a").length;
+		return r; })()`);
+	check("chips (Task 13): 200 KB of ids renders at most 200 chips and one find button, under 50 ms (150 ms with layout), fixed sets only",
+		chips.chips === 200 && chips.finds === 1 && chips.ms < 50 && chips.msL < 150 && chips.stray.length === 0 && chips.inert === 0, JSON.stringify({ ...chips, stray: chips.stray.slice(0, 5) }));
+	check("chips (Task 13): a click hands the hook the id or the name; the find button says what it is",
+		chips.calls === "plan:p-abcdef1234,memory:m1,find:db-01" && chips.find === "find db-01|find db-01 in the fleet search", JSON.stringify({ calls: chips.calls, find: chips.find }));
 	const MB = 1 << 20;
 	const big = await ev(`(() => { const out = {}; const cases = { brackets: "[".repeat(${MB}), stars: "*a ".repeat(${MB / 3}), quotes: Array.from({ length: 3000 }, (_, i) => ">".repeat(i + 1) + " q").join("\\n"),
 		lists: Array.from({ length: 2000 }, (_, i) => " ".repeat(i * 2) + "- x").join("\\n"), hostile: __rt.RICH_HOSTILE.repeat(Math.ceil(${MB} / __rt.RICH_HOSTILE.length)), fence: "\`\`\`sh\\n" + "\\"".repeat(${MB}),

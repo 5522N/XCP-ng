@@ -178,5 +178,58 @@ check("agentWord: control characters in a reason become spaces", L.agentWord({ b
 		&& D.isOwnEntry({ id: 45, role: "user", text: "About: web-01\nwhy?" }, null) === false);
 }
 
+// ---- Task 13: immutable-id chips and "find <name>" in richtext.js parseRich (spec §12, review 001-01) -----------------------------
+// Inline nodes (the tree's existing key `t`): { t: "plan", id } for a whole word matching core.js PLAN_ID_RE, { t: "memory", id } for a
+// whole lower-case word matching /^m[1-9]\d{0,5}$/, and { t: "find", name } AFTER the first occurrence per entry of a whole word in
+// ctx.vmNames (the name itself stays text). Never inside code, links or URLs.
+{
+	const R = await import("../web/richtext.js");
+	/** Every inline node of a parse, depth first (paragraphs, headings, list items, table cells, emphasis). */
+	const inl = (blocks) => {
+		const out = [];
+		const walkI = (list) => { for (const n of list) { out.push(n); if (n.c) walkI(n.c); } };
+		const walkB = (bs) => { for (const b of bs) { if (b.inl) walkI(b.inl); if (b.blocks) walkB(b.blocks); if (b.items) for (const it of b.items) walkB(it.blocks); if (b.head) { for (const c of b.head) walkI(c); for (const r of b.rows) for (const c of r) walkI(c); } } };
+		walkB(blocks);
+		return out;
+	};
+	const kinds = (src, ctx) => inl(R.parseRich(src, ctx)).filter((n) => n.t === "plan" || n.t === "memory" || n.t === "find").map((n) => `${n.t}:${n.id ?? n.name}`);
+	const names = new Set(["db-01", "web-01"]);
+	check("chips: p-abcdef1234 and m12 become plan and memory nodes", kinds("See p-abcdef1234 and m12 for this.").join() === "plan:p-abcdef1234,memory:m12", kinds("See p-abcdef1234 and m12 for this.").join());
+	check("chips: P-ABCDEF1234, xp-abcdef1234, m0 and m1234567 are not chips", kinds("P-ABCDEF1234 xp-abcdef1234 m0 m1234567 M12").join() === "", kinds("P-ABCDEF1234 xp-abcdef1234 m0 m1234567 M12").join());
+	check("chips: ids inside backticks and fenced code are not chips", kinds("`p-abcdef1234` and `m12`\n\n```\np-abcdef1234 m12\n```").join() === "");
+	check("chips: sentence punctuation and brackets around an id still make a chip: m12. (p-abcdef1234) m3,",
+		kinds("Entry m12. Plan (p-abcdef1234) and m3, done.").join() === "memory:m12,plan:p-abcdef1234,memory:m3", kinds("Entry m12. Plan (p-abcdef1234) and m3, done.").join());
+	check("chips: m12.5, m12-x, /var/p-abcdef1234, p-abcdef1234_x and a 41-character id are not chips",
+		kinds(`m12.5 m12-x /var/p-abcdef1234 p-abcdef1234_x p-${"a".repeat(41)}`).join() === "", kinds(`m12.5 m12-x /var/p-abcdef1234 p-${"a".repeat(41)}`).join());
+	check("chips: an id inside a URL, an image or a refused labelled link is not a chip",
+		kinds("https://example.com/p-abcdef1234 ![m12](https://example.com/m12) [p-abcdef1234](http://localhost:8471/approve/p-abcdef1234) http://localhost:8471/approve/p-abcdef1234").join() === "",
+		kinds("https://example.com/p-abcdef1234 ![m12](https://example.com/m12) [p-abcdef1234](http://localhost:8471/approve/p-abcdef1234) http://localhost:8471/approve/p-abcdef1234").join());
+	check("chips: an id inside an accepted link's label stays the label's text (no chip)", kinds("[see m12](https://example.com/x)").join() === "");
+	check("chips: inside emphasis, lists, quotes and tables an id is still a chip",
+		kinds("**m4** text\n\n- item p-abcdef1234\n\n> quoted m5\n\n| a | b |\n|---|---|\n| m6 | x |").join() === "memory:m4,plan:p-abcdef1234,memory:m5,memory:m6");
+	check("find: no vmNames, no find node", kinds("db-01 is behind").join() === "");
+	check("find: the first occurrence of a fleet name is followed by one find node; the name stays text",
+		(() => { const b = R.parseRich("db-01 is behind; db-01 again", { vmNames: names }); const l = b[0].inl; return l.length === 3 && l[0].t === "text" && l[0].v === "db-01" && l[1].t === "find" && l[1].name === "db-01" && l[2].t === "text" && l[2].v.includes("db-01 again"); })(),
+		JSON.stringify(R.parseRich("db-01 is behind; db-01 again", { vmNames: names })[0].inl));
+	check("find: only the first occurrence per entry gets one, across paragraphs, cells and emphasis; each name its own",
+		kinds("**db-01** first\n\ndb-01 second, web-01 too\n\n| h |\n|---|\n| web-01 |", { vmNames: names }).join() === "find:db-01,find:web-01",
+		kinds("**db-01** first\n\ndb-01 second, web-01 too\n\n| h |\n|---|\n| web-01 |", { vmNames: names }).join());
+	check("find: a table's head comes before its rows (the first occurrence is in the head)",
+		(() => { const b = R.parseRich("| web-01 |\n|---|\n| web-01 |", { vmNames: names }); return b[0].head[0].some((n) => n.t === "find") && !b[0].rows[0][0].some((n) => n.t === "find"); })());
+	check("find: a fleet name inside a code span or a fence gets no find button", kinds("`db-01` and\n\n```\nweb-01\n```", { vmNames: names }).join() === "");
+	check("find: whole words only: db-01b, xdb-01, db-01.example.net and db-01-x are not the fleet name, 'db-01,' is",
+		kinds("db-01b xdb-01 db-01.example.net db-01-x then db-01, done", { vmNames: names }).join() === "find:db-01", kinds("db-01b xdb-01 db-01.example.net db-01-x then db-01, done", { vmNames: names }).join());
+	check("find: case-sensitive (DB-01 is not db-01)", kinds("DB-01 here", { vmNames: names }).join() === "");
+	check("find: never inside a link or a URL", kinds("https://db-01.example.com/x [db-01](https://example.com/db-01)", { vmNames: names }).join() === "");
+	check("find: an id chip and a name in the same text both appear, in order", kinds("Reboot db-01 under p-abcdef1234 (see m7).", { vmNames: names }).join() === "find:db-01,plan:p-abcdef1234,memory:m7");
+	{
+		const many = "m1 ".repeat(20_000);
+		const t0 = performance.now(); const b = R.parseRich(many); const ms = performance.now() - t0;
+		const n = inl(b).filter((x) => x.t === "memory").length;
+		check(`chips: at most CHIP_CAP (${R.CHIP_CAP}) id chips per entry; the rest stay text, parsed quickly (${ms.toFixed(0)} ms)`, n === R.CHIP_CAP && ms < 200, `${n} chips`);
+	}
+	check("chips: INERT_CTX (the activity strip's) carries no chip or find hook", !("onPlan" in R.INERT_CTX) && !("onMemory" in R.INERT_CTX) && !("onFind" in R.INERT_CTX) && !("vmNames" in R.INERT_CTX));
+}
+
 console.log(`${failures ? "FAIL" : "PASS"} units-test: ${failures} failure(s)`);
 process.exit(failures);

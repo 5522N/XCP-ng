@@ -20,8 +20,18 @@
 //     keeping the first visible entry at the same offset. It disappears when the route says there is nothing more.
 //   - One event's entries are appended as ONE DocumentFragment with at most one layout read (the pin to the bottom).
 //   - Home, End, PageUp and PageDown scroll it when it has focus (handled here, never reaching the page's fleet keys).
-// Every entry's text goes in as text (textContent) or through md(), which escapes first; renderEntry is the seam Task 12 uses
-// to replace the assistant and compaction bodies.
+// Every entry's text goes in as text (textContent); assistant and compaction bodies go through richtext.js renderRich (Atlas
+// Task 13 replaced md() there), which builds its fixed element set with createElement and text nodes only.
+//
+// Ids and names in those bodies (Atlas Task 13; spec §12, review 001-01 "find, not identity"): the RichCtx made here gives
+// richtext.js the CURRENT fleet's names (model.js fleet.byName) and three hooks. A plan id chip opens the reviews tray on the
+// current broker record (hooks.openReview, which says "no longer pending (<status>)" for a finished plan); a memory id chip
+// opens the Memory tab on that entry (hooks.openMemory, which shows a non-current entry's history). A VM name selects nothing:
+// its "find <name>" button types the name into the fleet search (fleet.js searchFleet) and shows the table (Fleet, or the
+// Environment view with its scene band no longer full); the selection, the ticks, the open row and the dock stay as they were.
+// When the fleet model is re-read (model.js "vmh:fleet"), find buttons whose name has left the fleet are removed (the name
+// stays text), in the transcript and in the views kept for other conversations; bodies drawn before the first fleet read are
+// drawn again once, so the start's backlog gets its find buttons too. Chart blocks are not wired here yet (Task 15).
 //
 // The switcher (#conv-switch over #conv-pop, Atlas Task 2) lists every conversation with its last activity, a "new activity" dot
 // (last_active later than when this page last showed it; a conversation this page has never shown counts from the page's start;
@@ -39,7 +49,10 @@
 // running dot from the live summary. Entries reach the transcript here only, once per id, and then the subscribers (activity.js's
 // "last saved" line).
 
-import { $, h, api, ApiError, md, openStream, hooks, ago } from "./core.js";
+import { $, h, api, ApiError, openStream, hooks, ago } from "./core.js";
+import { fleet } from "./model.js";
+import { renderRich } from "./richtext.js";
+import { searchFleet } from "./fleet.js";
 import { setDockMode } from "./dock.js";
 import { every } from "./poll.js";
 import { setStream, noteStreamEvent } from "./runtime.js";
@@ -165,24 +178,65 @@ function paintEarlier(err) {
 	if (on) EARLIER.textContent = v.loading ? "loading earlier entries…" : err ? `${earlierLabel(v.oldest)}: not loaded (${err})` : earlierLabel(v.oldest);
 }
 
+// ---- ids and names (Atlas Task 13) ---------------------------------------------------------------------------------------------
+/** "find <name>": type the name into the fleet search and show the table; never selects, ticks, opens or switches the dock. A
+ *  name that has left the fleet since the button was drawn only says so (and the stale buttons go). */
+function findName(name) {
+	if (!fleet.byName.has(name)) { hooks.notify(`${name} is no longer in the fleet`); pruneFinds(); return; }
+	searchFleet(name);
+	if (hooks.fleetOnShow()) return;
+	if (hooks.currentTab() === "environment") hooks.setSceneBand("shown"); else hooks.showTab("fleet");
+}
+/** The RichCtx for durable entries, made again only when the fleet model was re-read (its names are those of that read). */
+let richMemo = null;
+function richCtx() {
+	if (richMemo?.at !== fleet.loadedAt) {
+		richMemo = { at: fleet.loadedAt, ctx: { vmNames: new Set(fleet.byName.keys()), onPlan: (id) => hooks.openReview(id), onMemory: (id) => hooks.openMemory(id), onFind: findName } };
+	}
+	return richMemo.ctx;
+}
+/** A rich body: rendered with the current RichCtx. Drawn before the first fleet read, it keeps its source to be drawn again
+ *  once the names are known (data-rich-early; reconcileNames). */
+function richBody(text) {
+	const body = h("div", { class: "body rich" });
+	body.append(renderRich(text, richCtx()));
+	if (!fleet.loadedAt) { body.dataset.richEarly = "1"; body.__richSrc = text; }
+	return body;
+}
+/** Every place entry nodes live: the transcript and the detached nodes of the views kept for other conversations. */
+const entryRoots = () => [T, ...[...views.values()].filter((v) => v !== cur).flatMap((v) => v.nodes)].filter(Boolean);
+/** Remove the find buttons whose name is no longer in the fleet (the name's text stays). */
+function pruneFinds() {
+	for (const r of entryRoots()) for (const b of r.querySelectorAll(".rt-find")) if (!fleet.byName.has(b.dataset.name)) b.remove();
+}
+/** After a fleet read: draw the bodies made before the first read again, then prune the gone names. */
+function reconcileNames() {
+	if (!fleet.loadedAt) return;
+	for (const r of entryRoots()) for (const b of r.querySelectorAll(".body[data-rich-early]")) {
+		const src = b.__richSrc; delete b.dataset.richEarly; b.__richSrc = undefined;
+		if (typeof src === "string") b.replaceChildren(renderRich(src, richCtx()));
+	}
+	pruneFinds();
+}
+
 // ---- entries -------------------------------------------------------------------------------------------------------------------
 /**
  * Build one transcript entry's node, or null for bookkeeping entries (system sections, compaction markers) that are not shown.
- * Pure: no de-duplication, scroll or state. The node carries data-id = the entry id. Task 12 replaces the assistant and
- * compaction bodies (the md() calls) with richtext.js; everything else stays as it is.
+ * Pure apart from the RichCtx it reads: no de-duplication, scroll or state. The node carries data-id = the entry id. The
+ * assistant and compaction bodies are rich text (richtext.js, Atlas Task 13); everything else stays as it is.
  */
 export function renderEntry(e) {
 	let node = null;
 	// A compaction summary (pi-durable kind "pi.compaction") is stored as a USER message that wraps the model-written summary in
 	// a fixed sentence and <summary> tags. It is the agent's own text, not the owner's: shown as its own block, rendered as
-	// markdown like an agent reply (md() escapes first), without the wrapper.
+	// markdown like an agent reply (richtext.js: text nodes only), without the wrapper.
 	if (e.kind === "pi.compaction") {
 		const body = String(e.text ?? "").replace(/^[^\n]*compacted into the following summary:\s*/, "").replace(/^\s*<summary>\s*/, "").replace(/\s*<\/summary>\s*$/, "");
-		node = h("div", { class: "msg compaction" }, h("span", { class: "label", text: `earlier conversation compacted · summary · #${e.id}` }), h("div", { class: "body", html: md(body) }));
+		node = h("div", { class: "msg compaction" }, h("span", { class: "label", text: `earlier conversation compacted · summary · #${e.id}` }), richBody(body));
 	} else if (e.role === "user") node = h("div", { class: "msg user" }, h("span", { class: "label", text: `you · #${e.id}` }), h("div", { class: "body", text: e.text ?? "" }));
 	else if (e.role === "assistant") {
 		node = h("div", { class: "msg agent" }, h("span", { class: "label", text: `agent · #${e.id}` }));
-		if (e.text) node.append(h("div", { class: "body", html: md(e.text) }));
+		if (e.text) node.append(richBody(e.text));
 		if (e.tool_calls?.length) node.append(h("div", { class: "calls" }, e.tool_calls.map((c) => h("div", {}, "→ ", h("span", { class: "name", text: c.name }), ` ${JSON.stringify(c.arguments ?? {})}`))));
 	} else if (e.role === "toolResult") {
 		let pretty = e.text ?? "";
@@ -569,6 +623,7 @@ export async function initChat() {
 	hooks.openConversation = (name) => { setDockMode("agent"); openConversation(name); };
 	hooks.conversations = () => conv.rows; // (palette.js comes before chat.js in the bundle: no import back)
 	hooks.chatStats = () => ({ ...stats, lastBatch: stats.lastBatch ? { ...stats.lastBatch } : null }); // the mock-up's window.__mock.chatStats
+	document.addEventListener("vmh:fleet", reconcileNames); // Atlas Task 13: find buttons follow the fleet model's reads
 
 	await loadConversations().catch(() => {});
 	// The remembered conversation, if the agent still lists it, else ops. Own names only (rows.some): "constructor" fits the name
