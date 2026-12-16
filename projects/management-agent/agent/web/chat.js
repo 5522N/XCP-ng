@@ -3,8 +3,8 @@
 //
 // The transcript (#transcript) is ONE scroll container. Its rules (spec §6, plan Task 9):
 //   - It follows new entries only while the reader is at the bottom (within 48 px: chat-logic.js following()). "Following" is a
-//     flag kept per conversation and updated on scroll events, so a layout change (the live box appearing, the dock resized or
-//     hidden) never silently stops a reader at the bottom from following: a ResizeObserver re-pins a following transcript and
+//     flag kept per conversation and updated on scroll events, so a layout change (the dock resized or hidden) never silently
+//     stops a reader at the bottom from following: a ResizeObserver re-pins a following transcript and
 //     puts a reader who has scrolled up back on the same first visible entry.
 //   - Scrolled up, new entries leave the reader where they are and the "N new ↓" pill (#new-pill) counts them. The pill scrolls
 //     to the bottom and leaves a return point (#return-point, "↑ back to #<id>") that takes the reader back to the first entry
@@ -31,13 +31,18 @@
 // Exports beyond the brief's initChat/openConversation/currentConversation (the composer and askAbout stay in app.js until Task 11):
 // sendMessage(text), readOnlyLine(name), onEntries/onLive (from chat-logic.js: Tasks 10 and 11 import them from there, since they
 // come before this module in the bundle), renderEntry(e).
+//
+// Atlas Task 10: the run in progress is NOT drawn here. Each live summary goes to the subscribers (emitLive: activity.js paints the
+// activity strip and tells runtime.js the agent's state); a stream error tells activity.js the state is unknown
+// (renderActivity(conv, null)), and opening a conversation resets it (resetActivity). This module keeps only the switcher's
+// running dot from the live summary. Entries reach the transcript here only, once per id, and then the subscribers (activity.js's
+// "last saved" line).
 
 import { $, h, api, md, openStream, hooks, ago } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { every } from "./poll.js";
-import { approvals } from "./approvals.js";
-import { refreshReviews, pulseOnce } from "./reviews.js";
-import { setStream, noteStreamEvent, setAgent } from "./runtime.js";
+import { setStream, noteStreamEvent } from "./runtime.js";
+import { initActivity, renderActivity, resetActivity } from "./activity.js";
 import { following, pillLabel, returnLabel, earlierLabel, anchorScrollTop, newActivity, emitEntries, emitLive, onEntries as subEntries, onLive as subLive } from "./chat-logic.js";
 
 /** Subscribe to the open conversation's new (de-duplicated) entries: fn(conv, entries). (Defined in chat-logic.js.) */
@@ -59,9 +64,8 @@ const EARLIER_PAGE = 100;
 
 // st.conv: the open conversation's name. stream: its EventSource (null for a new name not yet created). newConv/newConvTries:
 // the name the "new-conv" job waits for and its reads (NEW_CONV_TRIES). retryMs: the delay before a CLOSED stream is reopened.
-// sleeping: a parked change tool was seen in the last live event (the reviews pulse fires on the change into it). live: the open
-// conversation's newest live summary (the switcher's running dot).
-const st = { conv: lsGet("vmh-conv") ?? "ops", stream: null, newConv: null, newConvTries: 0, retryMs: 3000, sleeping: false, live: null };
+// live: the open conversation's newest live summary (the switcher's running dot; the strip and the chips are activity.js's).
+const st = { conv: lsGet("vmh-conv") ?? "ops", stream: null, newConv: null, newConvTries: 0, retryMs: 3000, live: null };
 
 // Archiving (agent src/archive.ts, owner's request 2026-12-04): archived conversations are hidden from the main list and shown
 // under a collapsed "archived · N" list; nothing is deleted. The agent archives conversations unused for 3 days (not ops, watch,
@@ -270,30 +274,7 @@ async function loadEarlier() {
 }
 
 // ---- live state ----------------------------------------------------------------------------------------------------------------
-function renderLive(live) {
-	const box = $("#live"), tag = $("#run-state");
-	tag.className = live.busy ? "tag live" : live.failure ? "tag" : "tag muted";
-	tag.textContent = live.busy ? "working" : live.failure ? `stopped: ${live.failure}` : "idle";
-	paintRunDot();
-	if (!live.busy) { box.hidden = true; box.replaceChildren(); return; }
-	box.hidden = false;
-	const running = (live.tools ?? []).filter((x) => x.name);
-	// (replaceChildren(null) would insert the text "null": build the list without empty slots)
-	const kids = [];
-	if (live.compacting) kids.push(h("div", { class: "tools", text: `↻ compacting the conversation (${live.compacting})` }));
-	if (live.retry) kids.push(h("div", { class: "tools", text: `↻ model request failed, retrying: ${live.retry}` }));
-	// A parked change tool ("sleeping") is either waiting for the owner (a pending plan is shown above) or polling its job.
-	const what = (x) => x.status === "sleeping" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)") : x.status;
-	// A parked change tool: re-read the plans (its card may be new) and, on the change INTO sleeping only, pulse the header's
-	// reviews count once (Atlas Task 5: renderLive runs on every live event, so a pulse per event would loop).
-	const sleeping = running.some((x) => x.status === "sleeping");
-	if (sleeping) refreshReviews({ windows: false });
-	if (sleeping && !st.sleeping) pulseOnce();
-	st.sleeping = sleeping;
-	if (running.length) kids.push(h("div", { class: "tools", text: running.map((x) => `↻ ${x.name}${x.status ? ` · ${what(x)}` : ""}`).join("   ") }));
-	kids.push(h("div", { class: "partial" }, live.partial ?? "", h("span", { class: "cursor" })));
-	box.replaceChildren(...kids);
-}
+// (Atlas Task 10: the strip, the run-state tag, the agent chip and the reviews pulse are activity.js's; see the header.)
 /** The switcher's running dot: on the open conversation's row only, while its live state says busy (in place: no redraw). */
 function paintRunDot() {
 	for (const d of document.querySelectorAll("#conv-pop .conv-run")) d.remove();
@@ -315,8 +296,8 @@ function connect() {
 	es.addEventListener("live", (ev) => {
 		if (!mine()) return;
 		const live = JSON.parse(ev.data);
-		noteStreamEvent(); setAgent(live);
-		st.live = live; renderLive(live); emitLive(name, live);
+		noteStreamEvent();
+		st.live = live; paintRunDot(); emitLive(name, live); // (activity.js: the strip, #run-state and the agent chip)
 	});
 	es.addEventListener("gap", (ev) => { if (!mine()) return; noteStreamEvent(); onGap(v, Number(JSON.parse(ev.data)?.before)); });
 	es.onopen = () => { if (st.stream !== es) return; st.retryMs = 3000; setStream("live"); };
@@ -328,8 +309,10 @@ function connect() {
 	es.onerror = () => {
 		if (st.stream !== es) return;
 		// Any error: the stream is reconnecting (the browser reopens a CONNECTING one by itself; a CLOSED one is reopened below), and
-		// what the agent is doing is unknown until the reopened stream's first live event.
-		setStream("reconnecting"); setAgent(null);
+		// what the agent is doing is unknown until the reopened stream's first live event (the strip and the chips say so: the last
+		// state is not kept; the switcher's running dot goes too).
+		setStream("reconnecting"); renderActivity(name, null);
+		st.live = null; paintRunDot();
 		if (es.readyState !== EventSource.CLOSED) return;
 		api("/api/status").catch(() => { if (st.stream === es) setStream("offline"); });
 		const wait = st.retryMs; st.retryMs = Math.min(wait * 2, 60_000);
@@ -370,8 +353,9 @@ export function openConversation(name) {
 	attach(v); evict();
 	shownAt.set(name, Date.now());
 	st.stream?.close(); st.stream = null; st.retryMs = 3000;
-	setAgent(null); // the new stream's first live event says what the agent is doing in this conversation
-	st.sleeping = false; // (a parked tool in the new conversation pulses the reviews count again)
+	// The new stream's first live event says what the agent is doing in this conversation (a parked tool in it pulses the reviews
+	// count again); until then the strip and the chips say unknown.
+	resetActivity(name);
 	st.live = null;
 	connect();
 	loadConversations().catch(() => {});
@@ -389,6 +373,7 @@ function openNewConversation(name) {
 	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks st.stream, and must not open a
 	// stream for this name before the first message has created it (review finding 1, E080).
 	st.stream = null; st.retryMs = 3000; st.live = null;
+	resetActivity(name); // (no stream yet: nothing runs in it)
 	T.append(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
 	$("#conv-title").textContent = name; $("#prompt").focus();
 	// Wait until the first message has created the conversation, then attach its stream (fix round 1, review I2: a job of the one
@@ -508,6 +493,7 @@ const agentShown = () => { const b = document.body; return (b.dataset.dock === "
 export async function initChat() {
 	T = $("#transcript"); EARLIER = $("#load-earlier");
 	PROMPT_PLACEHOLDER = $("#prompt").placeholder;
+	initActivity(); // (subscribes to this module's live summaries and entries before the first conversation opens)
 	// Following is a flag per conversation, set by scroll events (read once per frame at most); a hidden box (0 px) is no place.
 	let frame = 0;
 	T.addEventListener("scroll", () => {
@@ -520,7 +506,8 @@ export async function initChat() {
 			if (cur.follow && cur.pill) { cur.pill = 0; paintFloats(); }
 		});
 	}, { passive: true });
-	// The box itself changed size (the live box came or went, the dock was resized, shown again or split): keep the reader's place.
+	// The box itself changed size (the dock was resized, shown again or split; the activity strip's row is fixed, so a run never
+	// resizes it): keep the reader's place.
 	new ResizeObserver(() => { if (cur && laidOut()) restorePlace(cur); }).observe(T);
 	// Content that grows or shrinks IN PLACE fires no scroll event and does not change the box (fix round 1, Important 1): a reader
 	// at the bottom who opens a tool result is no longer at the bottom, and the next entry must leave them there. A <details>

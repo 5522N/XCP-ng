@@ -273,8 +273,14 @@ check("compaction summary: headings, lists, bold and code rendered", (await ev(`
 check("compaction summary: task boxes shown as ticks, no raw markdown or wrapper left", (await ev(`(() => { const b = ${cmp}.querySelector(".body"), t = b.textContent; return b.querySelectorAll(".task.done").length === 1 && b.querySelectorAll(".task.open").length === 1 && !/[#][#] |\\[x\\]|<summary>|compacted into the following/.test(t); })()`)) === true);
 check("compaction summary: HTML inside it stays text (no element made)", (await ev(`!${cmp}.querySelector("img") && /<img src=x/.test(${cmp}.textContent)`)) === true);
 const msgs = await ev(`document.querySelectorAll("#transcript .msg").length`);
-await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "hello from the test"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(2600);
-check("send shows the message and the streamed reply", (await ev(`document.querySelectorAll("#transcript .msg").length`)) === msgs + 2 && /mock-up/.test(await ev(`[...document.querySelectorAll("#transcript .msg.agent")].at(-1).textContent`)));
+await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "hello from the test"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(800);
+// Atlas Task 10: while the reply streams, it is in the activity strip (labelled, not saved yet) and NOT in the transcript; once
+// saved it is in the transcript and the strip names it as the last saved entry.
+const sendMid = await ev(`(() => { const t = (s) => document.querySelector(s)?.textContent ?? null; return { label: t("#act-label"), partial: t("#act-partial"), tools: [...document.querySelectorAll("#act-tools .act-tool")].map((r) => r.textContent), msgs: document.querySelectorAll("#transcript .msg").length }; })()`);
+await wait(1800);
+const sendEnd = await ev(`(() => { const last = [...document.querySelectorAll("#transcript .msg.agent")].at(-1); return { msgs: document.querySelectorAll("#transcript .msg").length, text: last?.textContent ?? "", id: last?.dataset.id ?? null, saved: document.querySelector("#act-saved")?.textContent ?? null }; })()`);
+check("send shows the message and the streamed reply", sendMid.label === "agent working · not saved yet" && /Looking at the inventory/.test(sendMid.partial ?? "") && /^vm_inventory · running/.test(sendMid.tools[0] ?? "") && sendMid.msgs === msgs + 1
+	&& sendEnd.msgs === msgs + 2 && /mock-up/.test(sendEnd.text) && sendEnd.saved !== null && sendEnd.saved.startsWith(`last saved: agent · #${sendEnd.id} · `), JSON.stringify({ msgs, sendMid, sendEnd: { ...sendEnd, text: sendEnd.text.slice(0, 40) } }));
 const theme0 = await ev(`document.documentElement.dataset.theme`);
 await ev(`document.querySelector("#theme").click(), true`);
 check("theme toggles", (await ev(`document.documentElement.dataset.theme`)) !== theme0);
@@ -1924,7 +1930,8 @@ await t3section("chips", async () => {
 	const a1 = await txt("chip-agent");
 	await wait(4500);
 	const a2 = await txt("chip-agent");
-	check("chips: agent reads unknown until a live event arrives, then idle", a0 === "agent · idle" && a1 === "agent · unknown" && a2 === "agent · idle", JSON.stringify([a0, a1, a2]));
+	// (Atlas Task 10: a stream that errored says why the state is unknown.)
+	check("chips: agent reads unknown until a live event arrives, then idle", a0 === "agent · idle" && a1 === "agent · unknown (stream reconnecting)" && a2 === "agent · idle", JSON.stringify([a0, a1, a2]));
 });
 
 await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
@@ -2440,7 +2447,8 @@ await t3section("transcript: the dock hidden and the live box", async () => {
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "one\\ntwo\\nthree\\nfour\\nfive\\nsix" }, { at: 400, entries: [{ role: "assistant", text: "A reply while the live box shows." }] }])`); await wait(1000);
 	const m = await t9m(), bottom = await t9atBottom();
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(400);
-	check("transcript: at the bottom, the live box taking room and a new entry keep it at the bottom", m.ch < ch0 && bottom, JSON.stringify({ ch0, m, bottom }));
+	// (Atlas Task 10: the live box became the activity strip, whose row is reserved: the transcript keeps its height.)
+	check("transcript: at the bottom, a run in the activity strip leaves the transcript's height alone and a new entry keeps it at the bottom", m.ch === ch0 && bottom, JSON.stringify({ ch0, m, bottom }));
 });
 
 await t3section("transcript: a closed stream", async () => {
@@ -2573,6 +2581,100 @@ await t3section("transcript: fix round 1", async () => {
 	check("switcher: a failed list read at start keeps the remembered conversation (not ops)", title === "triage" && stored === "triage", JSON.stringify({ title, stored }));
 });
 // ---- T9 END -----------------------------------------------------------------------------------------------------------------
+// ---- T10 BEGIN: the activity strip (Atlas phase 2 Task 10) -------------------------------------------------------------------
+// The run in progress lives in a transient strip above the composer (#activity), never in the transcript: labelled "agent
+// working · not saved yet", the partial rendered as rich text (richtext.js, inert context) at most 4 times a second, the tools as
+// rows that go running → finished with an "observed" duration, and the last durable entry ("last saved: agent · #<id> ·
+// HH:MM:SS"). Its row is reserved, so the transcript's height never changes. The agent's state word (strip, #run-state and the
+// header's agent chip) comes from the live events only: compacting, retrying, "stopped: <reason>", and "unknown (stream
+// reconnecting)" after a drop. Read through window.__mock.activityStats() (activity.js's paint counter and times).
+const T10S = `document.querySelector("#activity")`;
+const t10text = (sel) => ev(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); return e && e.getClientRects().length ? e.textContent : null; })()`);
+const t10stats = () => ev(`window.__mock.activityStats?.() ?? null`);
+const t10chip = () => ev(`document.querySelector("#chip-agent")?.textContent ?? null`);
+const t10run = () => ev(`document.querySelector("#run-state")?.textContent ?? null`);
+const T10_SAVED_RE = /^last saved: agent · #(\d+) · \d\d:\d\d:\d\d$/;
+
+await t3section("activity: a run in the strip", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	// Every node added to the transcript while the run streams (an entry carries data-id; anything else is a provisional node).
+	await ev(`(() => { window.__t10adds = []; new MutationObserver((recs) => { for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1) window.__t10adds.push(n.dataset?.id ? Number(n.dataset.id) : "no id: " + n.className); }).observe(${T9}, { childList: true }); return true; })()`);
+	const msg0 = await ev(`document.querySelectorAll("#transcript .msg").length`), ch0 = (await t9m()).ch;
+	const strip0 = await ev(`(() => { const s = ${T10S}; return s ? Math.round(s.getBoundingClientRect().height) : null; })()`);
+	// 40 live events 50 ms apart (20 a second): a growing partial with **bold**; vm_inventory runs for the first second, then leaves
+	// the list; a durable assistant entry lands at 1050 ms; busy ends at 2400 ms.
+	const steps = Array.from({ length: 40 }, (_, i) => ({ at: i * 50, busy: true, partial: `**Patch levels** first: ${"checked ".repeat(i + 1)}`, tools: i < 20 ? [{ name: "vm_inventory", status: "running" }] : [] }));
+	steps.push({ at: 1050, entries: [{ role: "assistant", text: "A durable answer mid-run." }] });
+	steps.push({ at: 2400, busy: false });
+	const p0 = (await t10stats())?.paints ?? 0;
+	await ev(`window.__mock.streamRun("ops", ${JSON.stringify(steps)})`); await wait(600);
+	const label = await t10text("#act-label"), strong = await ev(`document.querySelector("#act-partial strong")?.textContent ?? null`);
+	const rowRun = await ev(`[...document.querySelectorAll("#act-tools .act-tool")].map((r) => r.textContent)`);
+	const ch1 = (await t9m()).ch;
+	await wait(800); // 1400 ms: the tool has left the list, the durable entry has landed
+	const rowFin = await ev(`[...document.querySelectorAll("#act-tools .act-tool")].map((r) => r.textContent)`);
+	const saved = await t10text("#act-saved");
+	const lastAgent = await ev(`Number([...document.querySelectorAll("#transcript .msg.agent")].at(-1)?.dataset.id ?? 0)`);
+	const once = await ev(`(() => { const id = Number([...document.querySelectorAll("#transcript .msg.agent")].at(-1)?.dataset.id ?? 0); return document.querySelectorAll('#transcript [data-id="' + id + '"]').length; })()`);
+	const midText = await ev(`${T10S}.textContent`);
+	await wait(1600); // 3000 ms: busy has ended
+	const st = await t10stats(), ch2 = (await t9m()).ch;
+	const paints = (st?.paints ?? 0) - p0, times = st?.times ?? [];
+	let maxPerSecond = 0;
+	for (const t of times) maxPerSecond = Math.max(maxPerSecond, times.filter((x) => x >= t && x < t + 1000).length);
+	const endText = await ev(`(${T10S}?.innerText ?? "").trim()`), savedEnd = await t10text("#act-saved");
+	const adds = await ev(`window.__t10adds`), msg1 = await ev(`document.querySelectorAll("#transcript .msg").length`);
+	check("activity: the strip is labelled 'agent working · not saved yet', shows the partial as rendered markdown (a <strong> from **bold**), at most 4 renders a second",
+		label === "agent working · not saved yet" && strong === "Patch levels" && paints >= 3 && maxPerSecond <= 4 && strip0 > 0 && ch1 === ch0 && ch2 === ch0,
+		JSON.stringify({ label, strong, paints, maxPerSecond, strip0, ch0, ch1, ch2 }));
+	check("activity: tool rows go running → finished with an observed duration",
+		rowRun.length === 1 && /^vm_inventory · running · since \d\d:\d\d:\d\d$/.test(rowRun[0]) && rowFin.length === 1 && /^vm_inventory · finished · observed \d+\.\d s$/.test(rowFin[0]),
+		JSON.stringify({ rowRun, rowFin }));
+	const m = T10_SAVED_RE.exec(saved ?? "");
+	check("activity: a durable assistant entry mid-run lands in the transcript once (by id) and the strip says 'last saved: agent · #<id> · HH:MM:SS'",
+		!!m && Number(m[1]) === lastAgent && once === 1 && !/A durable answer mid-run/.test(midText ?? ""), JSON.stringify({ saved, lastAgent, once }));
+	check("activity: the transcript never holds a provisional node: its .msg count changes only with durable entries",
+		adds.length === 1 && adds[0] === lastAgent && msg1 === msg0 + 1, JSON.stringify({ adds, msg0, msg1 }));
+	check("activity: when busy ends the strip shows only the last saved line",
+		!!savedEnd && endText === savedEnd && T10_SAVED_RE.test(savedEnd), JSON.stringify({ endText, savedEnd }));
+});
+
+await t3section("activity: compacting, retry and stopped", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, compacting: "threshold, blocking" }])`); await wait(700);
+	const c = { strip: await t10text("#act-state"), chip: await t10chip(), run: await t10run() };
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, retry: "model request timed out" }])`); await wait(700);
+	const r = { strip: await t10text("#act-state"), chip: await t10chip(), run: await t10run() };
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false, failure: "aborted: stopped by the owner" }])`); await wait(700);
+	const s = { strip: await t10text("#act-state"), chip: await t10chip(), run: await t10run(), saved: await t10text("#act-saved") };
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(700);
+	const idle = { chip: await t10chip(), run: await t10run(), state: await t10text("#act-state") };
+	check("activity: compacting, retry and 'stopped: <reason>' read as such; the agent chip says the same",
+		c.strip === "compacting the conversation (threshold, blocking)" && c.chip === "agent · compacting" && c.run === "compacting"
+		&& r.strip === "model request failed, retrying: model request timed out" && r.chip === "agent · retrying" && r.run === "retrying"
+		&& s.strip === "stopped: aborted: stopped by the owner" && s.chip === "agent · stopped: aborted: stopped by the owner" && s.run === "stopped: aborted: stopped by the owner"
+		&& idle.chip === "agent · idle" && idle.run === "idle" && idle.state === null,
+		JSON.stringify({ c, r, s, idle }));
+});
+
+await t3section("activity: a stream drop", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Reading the backups", tools: [{ name: "backup_status", status: "running" }] }])`); await wait(700);
+	const before = { chip: await t10chip(), run: await t10run() };
+	await ev(`window.__mock.dropStream("ops", "transient", 2500)`); await wait(300);
+	const during = { chip: await t10chip(), run: await t10run(), state: await t10text("#act-state"), partial: await t10text("#act-partial") };
+	await wait(3500);
+	const after = { chip: await t10chip(), run: await t10run() };
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600);
+	check("activity: after a stream drop the agent chip says 'unknown (stream reconnecting)', not the last state",
+		before.chip === "agent · working" && during.chip === "agent · unknown (stream reconnecting)" && during.run === "unknown (stream reconnecting)"
+		&& during.state === "unknown until the stream reconnects" && !during.partial && after.chip === "agent · working",
+		JSON.stringify({ before, during, after }));
+});
+// ---- T10 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 

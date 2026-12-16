@@ -53,5 +53,44 @@ check("activity: no last_active → no dot", L.newActivity(null, t0) === false &
 	check("registry: the returned function unsubscribes", !got.includes("ops:3"), got.join());
 }
 
+// ---- Task 10: toolRows(), the activity strip's tool lifecycle (pure: a new Map, prev untouched) --------------------------------
+// The live summary carries only { name, status } per tool still in flight (ui.ts drops "done" ones), so a tool that leaves the
+// list is "finished" (never "ok": the summary does not say how it ended), at the time it was first seen gone.
+{
+	const t = 1_000_000;
+	const r1 = L.toolRows(new Map(), { busy: true, tools: [{ name: "vm_inventory", status: "running" }, { name: "vm_clean_reboot", status: "sleeping" }] }, t);
+	const a = r1.get("vm_inventory"), b = r1.get("vm_clean_reboot");
+	check("toolRows: a new tool is running since now; a sleeping one is 'waiting'",
+		a?.name === "vm_inventory" && a.status === "running" && a.since === t && a.ended === undefined && b?.status === "waiting" && b.since === t, JSON.stringify([...r1]));
+	const r2 = L.toolRows(r1, { busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] }, t + 2400);
+	const a2 = r2.get("vm_inventory"), b2 = r2.get("vm_clean_reboot");
+	check("toolRows: a tool that leaves the live list is finished with its end time; a sleeping tool stays waiting (since kept)",
+		a2?.status === "finished" && a2.since === t && a2.ended === t + 2400 && b2?.status === "waiting" && b2.since === t && b2.ended === undefined, JSON.stringify([...r2]));
+	check("toolRows: pure (the previous map is not changed)", r1.get("vm_inventory").status === "running" && r1.get("vm_inventory").ended === undefined);
+	const r3 = L.toolRows(r2, { busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] }, t + 9000);
+	check("toolRows: a finished row keeps its first end time", r3.get("vm_inventory").ended === t + 2400);
+	const r4 = L.toolRows(r2, { busy: false }, t + 5000);
+	check("toolRows: busy false finishes every tool still listed", [...r4.values()].every((x) => x.status === "finished") && r4.get("vm_clean_reboot").ended === t + 5000);
+	const r5 = L.toolRows(r2, { busy: true, tools: [{ name: "vm_inventory", status: "running" }, { name: "vm_clean_reboot", status: "sleeping" }] }, t + 6000);
+	const again = [...r5.values()].filter((x) => x.name === "vm_inventory");
+	check("toolRows: a tool that comes back after it finished is a new row (the finished one kept)",
+		again.length === 2 && again.some((x) => x.status === "finished" && x.ended === t + 2400) && again.some((x) => x.status === "running" && x.since === t + 6000), JSON.stringify([...r5]));
+	const r6 = L.toolRows(new Map(), { busy: true, tools: [{ name: "vm_exec", status: "running" }, { name: "vm_exec", status: "running" }, { status: "running" }, null] }, t);
+	check("toolRows: two calls of the same tool are two rows; nameless entries are skipped", r6.size === 2 && [...r6.values()].every((x) => x.name === "vm_exec"), JSON.stringify([...r6]));
+	check("toolRows: a missing live or tools list gives an empty map from an empty one", L.toolRows(new Map(), null, t).size === 0 && L.toolRows(undefined, { busy: true }, t).size === 0);
+}
+// observed(): durations are what this console saw between two live events, labelled so.
+check("observed: 2.4 s", L.observed(2400) === "observed 2.4 s", L.observed(2400));
+check("observed: 75 s reads 1 min 15 s", L.observed(75_000) === "observed 1 min 15 s", L.observed(75_000));
+check("observed: never negative", L.observed(-5) === "observed 0.0 s", L.observed(-5));
+
+// ---- Task 10: agentWord(), the one wording of the agent's run state (the strip, #run-state and the header chip) ------------------
+check("agentWord: idle, working", L.agentWord({ busy: false }) === "idle" && L.agentWord({ busy: true, tools: [] }) === "working");
+check("agentWord: compacting and retrying read as such while busy", L.agentWord({ busy: true, compacting: "threshold" }) === "compacting" && L.agentWord({ busy: true, retry: "503" }) === "retrying");
+check("agentWord: a failed run reads 'stopped: <reason>'", L.agentWord({ busy: false, failure: "aborted: by the owner" }) === "stopped: aborted: by the owner", L.agentWord({ busy: false, failure: "aborted: by the owner" }));
+check("agentWord: no live summary is unknown; with the stream down it says so",
+	L.agentWord(null) === "unknown" && L.agentWord(null, "reconnecting") === "unknown (stream reconnecting)" && L.agentWord(null, "offline") === "unknown (stream offline)" && L.agentWord(null, "live") === "unknown");
+check("agentWord: control characters in a reason become spaces", L.agentWord({ busy: false, failure: "a\nb" }) === "stopped: a b");
+
 console.log(`${failures ? "FAIL" : "PASS"} units-test: ${failures} failure(s)`);
 process.exit(failures);

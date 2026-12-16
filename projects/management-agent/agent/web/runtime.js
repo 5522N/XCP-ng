@@ -5,8 +5,11 @@
 //   #chip-stream  the conversation stream: "stream · live", "stream · reconnecting since HH:MM" (from the first error until the
 //                 stream opens again), "stream · offline since HH:MM" (closed, and the agent did not answer). app.js reports
 //                 the stream's state (setStream) and every event on it (noteStreamEvent).
-//   #chip-agent   the agent as the stream's "live" events say: "agent · idle", "agent · working", "agent · stopped"; "agent ·
-//                 unknown" until a live event has arrived on the current stream (a stream that errored forgets it: setAgent(null)).
+//   #chip-agent   the agent as the stream's "live" events say, in chat-logic.js agentWord()'s words (Atlas Task 10: the activity
+//                 strip and the dock's #run-state use the same): "agent · idle", "agent · working", "agent · compacting", "agent ·
+//                 retrying", "agent · stopped: <reason>" (the reason shortened, whole in the title and the evidence); "agent ·
+//                 unknown" until a live event has arrived on the current stream, and "agent · unknown (stream reconnecting)" (or
+//                 offline) while the stream is down: a stream that errored forgets the last state (activity.js: setAgent(null)).
 // The status chips (#status-tags), each a fixed element of index.html:
 //   #reviews-btn (reviews.js: the pending count; it opens the reviews tray; Atlas Task 5, ruling T5-a: it replaced #approval-tag),
 //   #chip-window (the open delegated windows, read by approvals.js), #watch-tag (the duties not ok),
@@ -31,6 +34,7 @@ import { $, h, api, view, kv, bar, hooks, disclosure } from "./core.js";
 import { every } from "./poll.js";
 import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
+import { agentWord as wordOf } from "./chat-logic.js";
 
 const hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
@@ -54,8 +58,14 @@ function paintStream() {
 	setChip("chip-stream", word, rt.stream === "live" ? "" : rt.stream === "offline" ? "bad" : rt.stream === "reconnecting" ? "warn" : "muted",
 		rt.lastEvent ? `last event ${hhmmss(rt.lastEvent)}` : "no event yet");
 }
-const agentWord = () => (!rt.live ? "unknown" : rt.live.busy ? "working" : rt.live.failure ? "stopped" : "idle");
-function paintAgent() { setChip("chip-agent", `agent · ${agentWord()}`, rt.live?.busy ? "live" : rt.live?.failure ? "bad" : "muted", rt.live ? `from the stream's live events, ${hhmmss(rt.liveAt)}` : "no live event on the current stream yet"); }
+// The agent's word: from the live summary, or "unknown (stream reconnecting)" while the stream is down and no live event has come.
+const agentWord = () => wordOf(rt.live, rt.stream);
+// The chip never steps aside (header room, ruling T4-a), so a long "stopped: <reason>" is shortened there; the title has it whole.
+function paintAgent() {
+	const w = agentWord();
+	setChip("chip-agent", `agent · ${clip(w, 48)}`, rt.live?.busy ? "live" : rt.live?.failure ? "bad" : !rt.live && (rt.stream === "reconnecting" || rt.stream === "offline") ? "warn" : "muted",
+		rt.live ? `${w}: from the stream's live events, ${hhmmss(rt.liveAt)}` : "no live event on the current stream yet");
+}
 
 /**
  * The conversation stream's state: "live" (open), "reconnecting" (an error; the browser or app.js reopens it) or "offline"
@@ -66,7 +76,7 @@ export function setStream(state, at = Date.now()) {
 	if (state === "live") rt.since = at;
 	else if (rt.stream === "live" || rt.stream === "connecting" || !rt.since) rt.since = at;
 	rt.stream = state; rt.streamAt = at;
-	paintStream(); paintEvidence();
+	paintStream(); paintAgent(); paintEvidence(); // (the agent chip names the stream while no live event has come)
 }
 /** An event arrived on the stream (entries, live, gap): the evidence's "last event". */
 export function noteStreamEvent(at = Date.now()) { rt.lastEvent = at; if (!$("#evidence")?.hidden) paintEvidence(); }

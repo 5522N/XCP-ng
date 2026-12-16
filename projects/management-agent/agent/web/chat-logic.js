@@ -57,3 +57,68 @@ export function onLive(fn) { liveSubs.add(fn); return () => liveSubs.delete(fn);
 export function emitEntries(conv, entries) { if (entries?.length) call(entrySubs, conv, entries); }
 /** (chat.js) Tell the subscribers about a live summary. */
 export function emitLive(conv, live) { call(liveSubs, conv, live); }
+
+// ---- the activity strip's rules (Atlas phase 2 Task 10; activity.js and runtime.js use them) ---------------------------------------
+
+/**
+ * The tool rows of the activity strip, from the previous rows and a live summary. PURE: returns a new Map, `prev` is not
+ * changed. The summary carries only { name, status } for each tool still in flight (ui.ts drops "done" ones) and no call id, so:
+ *   - a listed tool keeps the row it had (matched by name and occurrence: the 2nd vm_exec in the list is the 2nd open vm_exec row);
+ *     a new one starts at `now`. Status "sleeping" (a parked change tool) is "waiting"; anything else is "running".
+ *   - a row whose tool is no longer listed (or busy is false) becomes "finished" with `ended` = now: the first time this console
+ *     saw it gone. Never "done" or "ok": the summary does not say how a tool ended. A finished row keeps its first end time.
+ *   - a tool that is listed again after its row finished is a NEW row (a second call), the finished one kept above it.
+ * Keys are the tool name, then "name·2", "name·3"… for later rows of the same name. Nameless entries are skipped.
+ * `now` is ms; durations shown from since/ended are what this console OBSERVED between live events (observed()).
+ * @returns {Map<string, {name: string, status: "running" | "waiting" | "finished", since: number, ended?: number}>}
+ */
+export function toolRows(prev, live, now) {
+	const out = new Map();
+	const old = prev instanceof Map ? [...prev.entries()] : [];
+	const listed = live?.busy && Array.isArray(live.tools) ? live.tools.filter((t) => t && typeof t.name === "string" && t.name) : [];
+	// Open rows per name, in order: the k-th listed call of a name takes the k-th open row of that name.
+	const open = new Map();
+	for (const [key, r] of old) if (r.status !== "finished") { if (!open.has(r.name)) open.set(r.name, []); open.get(r.name).push(key); }
+	const taken = new Map(); // key -> the listed tool that keeps it
+	const fresh = []; // listed tools with no open row
+	const seen = new Map();
+	for (const t of listed) {
+		const k = seen.get(t.name) ?? 0; seen.set(t.name, k + 1);
+		const key = open.get(t.name)?.[k];
+		if (key !== undefined) taken.set(key, t); else fresh.push(t);
+	}
+	const status = (t) => (t.status === "sleeping" ? "waiting" : "running");
+	for (const [key, r] of old) {
+		if (r.status === "finished") out.set(key, { ...r });
+		else if (taken.has(key)) out.set(key, { name: r.name, status: status(taken.get(key)), since: r.since });
+		else out.set(key, { name: r.name, status: "finished", since: r.since, ended: now });
+	}
+	for (const t of fresh) {
+		let key = t.name, n = 1;
+		while (out.has(key)) key = `${t.name}·${++n}`;
+		out.set(key, { name: t.name, status: status(t), since: now });
+	}
+	return out;
+}
+
+/** A duration this console observed (ms), labelled so: "observed 2.4 s", "observed 1 min 15 s". Never negative. */
+export function observed(ms) {
+	const v = Math.max(0, Number(ms) || 0);
+	if (v < 60_000) return `observed ${(v / 1000).toFixed(1)} s`;
+	const s = Math.round(v / 1000);
+	return `observed ${Math.floor(s / 60)} min ${s % 60} s`;
+}
+
+/**
+ * The ONE wording of what the agent is doing, from the newest live summary only (the strip, the dock's #run-state and the header's
+ * agent chip all use it, so they never disagree): "working", "compacting", "retrying" while busy; "stopped: <reason>" after a
+ * failed run; "idle". With no summary (none yet on this stream, or the stream errored) it is "unknown", and when the stream is
+ * down (`stream` "reconnecting" or "offline") it says so: the last state seen is NOT repeated, since the run may have moved on.
+ * Control characters in a reason become spaces (one line).
+ */
+export function agentWord(live, stream) {
+	if (!live || typeof live !== "object") return stream === "reconnecting" || stream === "offline" ? `unknown (stream ${stream})` : "unknown";
+	if (live.busy) return live.compacting ? "compacting" : live.retry ? "retrying" : "working";
+	if (live.failure) return `stopped: ${String(live.failure).replace(/[\u0000-\u001f\u007f]/g, " ")}`;
+	return "idle";
+}

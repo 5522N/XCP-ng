@@ -180,6 +180,34 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 .conv-dot.conv-new { background: var(--accent); }
 .conv-dot.conv-run { background: var(--live); }
 
+/* ---- the activity strip (Atlas Task 10, activity.js) ---------------------------------------------------------------------------- */
+/* The chat grid's fourth row (the old live box's): ALWAYS present at a fixed height, so the transcript's row never changes size
+   when a run starts or ends (chat.js's ResizeObserver sees nothing). 120 px holds the head line, about three lines of tools or
+   partial, and the last saved line; longer content scrolls inside .act-body (activity.js keeps it at its newest line). */
+.chat > .activity { grid-row: 4; }
+.activity { height: 120px; box-sizing: border-box; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 2px; min-width: 0; padding: var(--sp-2) var(--sp-5);
+  border-top: var(--rule); overflow: hidden; }
+.act-head { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; font-family: var(--font-mono); font-size: var(--label-size); white-space: nowrap; overflow: hidden; }
+.act-head:not(:has(> :not([hidden]))) { display: none; }
+/* The label: a live dot (the reference's cyan is for live dots only) and muted words, so it never reads as part of the answer. */
+.act-label { color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+.act-label::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--live); vertical-align: 1px; }
+.act-state { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+.act-state.bad { color: var(--error-text); }
+.act-body { min-height: 0; overflow: auto; display: grid; gap: 2px; align-content: start; }
+.act-tools { display: grid; gap: 0; font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--ink-2); }
+.act-tool { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color var(--motion-1) var(--motion-ease); }
+.act-tool::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--live); vertical-align: 1px; }
+.act-tool.waiting::before { background: var(--warning); }
+.act-tool.finished { color: var(--muted); }
+.act-tool.finished::before { background: transparent; border: 1px solid var(--muted); box-sizing: border-box; } /* (a hollow dot: ended, how unknown) */
+.act-partial { font-size: var(--body-sm-size); color: var(--ink-2); max-width: 78ch; }
+.act-partial > :first-child { margin-top: 0; }
+.act-saved { font-family: var(--font-mono); font-size: var(--label-size); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Reduced motion and the console's motion switch: no row transitions (the caret's blink stops by app.css's .cursor rules). */
+html[data-motion="off"] .act-tool { transition: none; }
+@media (prefers-reduced-motion: reduce) { .act-tool { transition: none; } }
+
 /* ---- the reviews tray and the dock strip (Atlas Task 5, reviews.js) ---------------------------------------------------------------- */
 /* The tray hangs from the header (position: relative in this file), out of the flex flow: it takes no room from the chips.
    reviews.js sets --tray-right on open so its right edge sits under #reviews-btn. Wide enough for a plan card (78ch at most). */

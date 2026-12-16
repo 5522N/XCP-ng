@@ -1,0 +1,193 @@
+// activity.js: the Agent dock's activity strip (#activity, above the composer) and the agent's run state (Atlas phase 2 Task 10;
+// spec §12, review 001-02: "no provisional entry in the transcript").
+//
+// The transcript holds DURABLE entries only, one node per id (chat.js). What the agent is doing right now lives here, in a strip
+// that is labelled as not saved and goes away with the run:
+//   - "agent working · not saved yet" while the live summary says busy, with the state line for a compaction or a retried model
+//     request (#act-state);
+//   - the tools as rows (#act-tools) from chat-logic.js toolRows(): "running · since HH:MM:SS", "waiting …" (a parked change tool),
+//     then "finished · observed 2.4 s" once the tool leaves the live list. Never "ok" or "done": the summary does not say how a
+//     tool ended, and the duration is what this console saw between live events (labelled "observed");
+//   - the partial answer (#act-partial) through richtext.js with the inert, streaming context (no chart hook, no chips, and no
+//     "code block was not closed" note: ruling T12-b), repainted at most 4 times a second (PAINT_MS);
+//   - the last durable entry (#act-saved): "last saved: agent · #<id> · HH:MM:SS". Entries carry no save time, so the time is when
+//     this console received it; an entry that came in the stream's opening backlog (before its first live event) is older than
+//     that, so it reads "before HH:MM:SS". When the run ends the strip shows only this line (and "stopped: <reason>" after a
+//     failed run, so a failure is not silently lost).
+// The strip's row is reserved in the chat grid with a fixed height (shell.css): the transcript's height never changes when a run
+// starts or ends; long content scrolls inside the strip, pinned to its newest line.
+//
+// Agent state from live only: this module is the ONE place that tells runtime.js what the agent is doing (setAgent). Its word
+// (chat-logic.js agentWord: idle, working, compacting, retrying, stopped: <reason>, unknown) is shown on the strip, the dock's
+// #run-state and the header's agent chip alike. chat.js calls renderActivity(conv, null) when the stream errors (the state is
+// then unknown: the last one is NOT kept) and resetActivity(conv) when it opens a conversation.
+//
+// A parked change tool ("sleeping") re-reads the plans (its card may be new) and pulses the header's reviews count ONCE, on the
+// change into sleeping only (moved here from chat.js; Atlas Task 5).
+//
+// Safety: model and tool text goes in as text (h()'s text) or through renderRich (createElement and text nodes only).
+// Exports: initActivity(), renderActivity(conv, live), noteDurable(conv, entry), resetActivity(conv).
+
+import { $, h, hooks } from "./core.js";
+import { onLive, onEntries, toolRows, observed, agentWord } from "./chat-logic.js";
+import { approvals } from "./approvals.js";
+import { refreshReviews, pulseOnce } from "./reviews.js";
+import { setAgent } from "./runtime.js";
+import { renderRich, INERT_CTX } from "./richtext.js";
+
+/** The strip repaints at most once per PAINT_MS (4 renders a second); the newest live summary is always painted in the end. */
+const PAINT_MS = 250;
+/** At most this many tool rows are shown (the newest); older finished rows are dropped from the model past KEEP_ROWS. */
+const SHOW_ROWS = 12, KEEP_ROWS = 40;
+/** How many conversations keep their last saved line while another is open (as chat.js keeps views). */
+const MAX_SAVED = 8;
+
+const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
+/** One line: control characters replaced by spaces. */
+const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
+
+// conv: the open conversation; live: its newest live summary (null = unknown); rows: the tool rows of the current run; watching:
+// a live event has arrived on this stream (entries after it are new, before it the opening backlog); down: the stream errored and
+// has not sent a live event since; partialGone: a durable assistant entry landed after the shown partial (it is saved now, and the
+// next live event carries the next partial); sleeping: a parked tool was in the last live event; lastPaint/timer: the throttle.
+const A = { conv: null, live: null, rows: new Map(), watching: false, down: false, partialGone: false, sleeping: false, lastPaint: -Infinity, timer: 0 };
+/** conv -> { id, role, kind, at, backlog }: the newest durable entry this console has seen in that conversation. */
+const saved = new Map();
+/** The strip's paint counter for the tests (window.__mock.activityStats): paints, and the newest paint times (performance.now()). */
+const stats = { paints: 0, times: [] };
+
+// ---- the model -----------------------------------------------------------------------------------------------------------------
+/**
+ * A live summary of conversation `conv` (or null: the stream errored, the state is unknown until its next live event). Updates
+ * the model at once (tool rows, the agent state everywhere, the reviews pulse) and paints the strip at most 4 times a second.
+ * A summary of a conversation that is not the open one is ignored.
+ */
+export function renderActivity(conv, live) {
+	if (conv !== A.conv) return;
+	if (!live || typeof live !== "object") {
+		A.live = null; A.down = true; A.rows = new Map(); A.sleeping = false;
+		setAgent(null); paintRunState(); schedule();
+		return;
+	}
+	const now = Date.now();
+	if (live.busy && !A.live?.busy) A.rows = new Map(); // a new run starts with no rows
+	A.rows = trim(toolRows(A.rows, live, now));
+	A.live = live; A.down = false; A.watching = true; A.partialGone = false;
+	setAgent(live); paintRunState();
+	// A parked change tool: re-read the plans and, on the change INTO sleeping only, pulse the reviews count once.
+	const sleeping = !!live.busy && (Array.isArray(live.tools) ? live.tools : []).some((t) => t?.status === "sleeping");
+	if (sleeping) refreshReviews({ windows: false });
+	if (sleeping && !A.sleeping) pulseOnce();
+	A.sleeping = sleeping;
+	schedule();
+}
+/** Keep at most KEEP_ROWS rows: the oldest finished ones go first (open rows are never dropped). */
+function trim(rows) {
+	if (rows.size <= KEEP_ROWS) return rows;
+	const out = new Map(rows);
+	for (const [k, r] of rows) { if (out.size <= KEEP_ROWS) break; if (r.status === "finished") out.delete(k); }
+	return out;
+}
+
+/**
+ * A durable entry of conversation `conv` reached the transcript (chat.js's de-duplicated entries, through onEntries). The newest
+ * becomes the strip's "last saved" line. An assistant entry is the partial now saved: the shown partial goes at once (not at the
+ * next throttled paint), so nothing under "not saved yet" is in fact saved. Entries without a role (bookkeeping) are skipped.
+ */
+export function noteDurable(conv, entry) {
+	if (conv !== A.conv || !Number.isSafeInteger(entry?.id) || !entry.role) return;
+	const prev = saved.get(conv);
+	if (prev && prev.id >= entry.id) return;
+	saved.delete(conv); // (re-inserted: the Map's order is the least recently used first)
+	saved.set(conv, { id: entry.id, role: entry.role, kind: entry.kind, at: Date.now(), backlog: !A.watching });
+	while (saved.size > MAX_SAVED) saved.delete(saved.keys().next().value);
+	if (entry.role === "assistant" && A.live?.busy) { A.partialGone = true; $("#act-partial")?.replaceChildren(); }
+	paintSaved();
+}
+
+/** A conversation was opened (or a new name is waited for): its run state is unknown until its stream's first live event. Its
+ *  last saved line is kept (durable); tool rows, partial and the throttle start again. */
+export function resetActivity(conv) {
+	clearTimeout(A.timer);
+	Object.assign(A, { conv, live: null, rows: new Map(), watching: false, down: false, partialGone: false, sleeping: false, timer: 0 });
+	setAgent(null); paintRunState(); paint();
+}
+
+// ---- painting ------------------------------------------------------------------------------------------------------------------
+/** Paint now if the last paint is PAINT_MS old, else once when it is (one timer; it paints the newest state then). */
+function schedule() {
+	if (A.timer) return;
+	const left = A.lastPaint + PAINT_MS - performance.now();
+	if (left <= 0) paint();
+	else A.timer = setTimeout(() => { A.timer = 0; paint(); }, left);
+}
+
+/** The dock head's run-state tag: the same word as the header's agent chip (unthrottled: one text node). */
+function paintRunState() {
+	const tag = $("#run-state");
+	if (!tag) return;
+	const live = A.live;
+	tag.textContent = agentWord(live, A.down ? "reconnecting" : undefined);
+	tag.className = live?.busy ? "tag live" : live?.failure ? "tag bad" : "tag muted";
+}
+
+const ROLE_WORD = { assistant: "agent", user: "you", toolResult: "tool result" };
+/** The "last saved" line of the open conversation. */
+function paintSaved() {
+	const el = $("#act-saved");
+	if (!el) return;
+	const s = saved.get(A.conv);
+	if (!s) { el.textContent = "nothing saved yet in this view"; el.title = ""; return; }
+	const who = s.kind === "pi.compaction" ? "summary" : ROLE_WORD[s.role] ?? oneLine(s.role);
+	el.textContent = `last saved: ${who} · #${s.id} · ${s.backlog ? "before " : ""}${hhmmss(s.at)}`;
+	el.title = s.backlog ? "loaded with the conversation's backlog: saved before this console received it at that time" : "when this console received it (entries carry no save time)";
+}
+
+/** One tool row's text: "<name> · running · since HH:MM:SS", "<name> · waiting … · since HH:MM:SS", "<name> · finished · observed 2.4 s". */
+function rowText(r) {
+	if (r.status === "finished") return `${r.name} · finished · ${observed(r.ended - r.since)}`;
+	const what = r.status === "waiting" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)") : "running";
+	return `${r.name} · ${what} · since ${hhmmss(r.since)}`;
+}
+
+/** Repaint the strip from the model (counted: stats). */
+function paint() {
+	A.lastPaint = performance.now();
+	stats.paints++; stats.times.push(A.lastPaint); if (stats.times.length > 60) stats.times.shift();
+	const strip = $("#activity");
+	if (!strip) return;
+	const live = A.live, busy = !!live?.busy;
+	const label = $("#act-label"), state = $("#act-state"), tools = $("#act-tools"), partial = $("#act-partial"), body = $("#act-body");
+	strip.classList.toggle("busy", busy);
+	label.hidden = !busy;
+	label.textContent = busy ? "agent working · not saved yet" : "";
+	const line = A.down ? "unknown until the stream reconnects"
+		: busy && live.compacting ? `compacting the conversation (${oneLine(live.compacting)})`
+		: busy && live.retry ? `model request failed, retrying: ${oneLine(live.retry)}`
+		: !busy && live?.failure ? `stopped: ${oneLine(live.failure)}` : "";
+	state.hidden = !line; state.textContent = line;
+	state.className = `act-state${!busy && live?.failure ? " bad" : ""}`;
+	const rows = busy ? [...A.rows.values()].slice(-SHOW_ROWS) : [];
+	tools.replaceChildren(...rows.map((r) => h("div", { class: `act-tool ${r.status}`, text: rowText(r) })));
+	tools.hidden = !rows.length;
+	const text = busy && !A.partialGone && typeof live.partial === "string" ? live.partial : "";
+	if (text) {
+		partial.replaceChildren(renderRich(text, INERT_CTX));
+		// The caret ends the last paragraph (a block of its own would sit on a line under it).
+		const last = partial.lastElementChild;
+		(last?.tagName === "P" ? last : partial).append(h("span", { class: "cursor", "aria-hidden": "true" }));
+	} else partial.replaceChildren();
+	partial.hidden = !text;
+	paintSaved();
+	// Keep the newest line in view inside the strip (its own scroll box; the transcript is never touched).
+	if (body && busy) body.scrollTop = body.scrollHeight;
+}
+
+// ---- start ---------------------------------------------------------------------------------------------------------------------
+/** Subscribe to the open conversation's stream (chat-logic.js's registry, fed by chat.js) and expose the paint counter. Once, at
+ *  start (chat.js initChat, before the first conversation opens). */
+export function initActivity() {
+	onLive((conv, live) => renderActivity(conv, live));
+	onEntries((conv, entries) => { for (const e of entries) noteDurable(conv, e); });
+	hooks.activityStats = () => ({ paints: stats.paints, times: [...stats.times] }); // the mock-up's window.__mock.activityStats
+}
