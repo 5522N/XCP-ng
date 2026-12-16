@@ -50,16 +50,16 @@
        evidence panel; then the status chips, laid out by runtime.js: when they do not all fit, the least urgent step aside into
        +N (#chip-more), which lists them; none is ever silently hidden. Fixed elements: approvals.js and runtime.js fill them. -->
   <div class="menu-wrap runtime-wrap">
-    <button type="button" class="chip-pair" id="runtime-btn" aria-expanded="false" aria-controls="evidence" title="Runtime evidence: the stream, the agent, the model and recent plans"><span class="tag muted chip" id="chip-stream">stream · connecting</span><span class="tag muted chip" id="chip-agent">agent · unknown</span></button>
+    <button type="button" class="chip-pair" id="runtime-btn" aria-expanded="false" aria-controls="evidence" title="Runtime evidence: the stream, the agent, the model and recent plans"><span class="tag muted chip" id="chip-stream">stream · connecting</span><span class="tag muted chip" id="chip-agent" data-rank="100">agent · unknown</span></button>
     <div class="menu evidence" id="evidence" role="group" aria-label="Runtime evidence" hidden></div>
   </div>
   <div class="status-chips" id="status-tags" aria-live="polite">
-    <button type="button" class="tag warn chip" id="approval-tag" data-rank="1" hidden></button>
-    <span class="tag chip" id="chip-window" data-rank="2" hidden></span>
-    <button type="button" class="tag bad chip" id="watch-tag" data-rank="3" hidden></button>
-    <span class="tag muted chip" id="chip-lock" data-rank="4">lock · …</span>
-    <span class="tag chip" id="chip-health" data-rank="5">health · …</span>
-    <span class="tag chip" id="chip-model" data-rank="6">model · …</span>
+    <button type="button" class="tag warn chip" id="approval-tag" data-rank="10" hidden></button>
+    <span class="tag chip" id="chip-window" data-rank="20" hidden></span>
+    <button type="button" class="tag bad chip" id="watch-tag" data-rank="40" hidden></button>
+    <span class="tag muted chip" id="chip-lock" data-rank="30">lock · …</span>
+    <span class="tag chip" id="chip-health" data-rank="50">health · …</span>
+    <span class="tag chip" id="chip-model" data-rank="90">model · …</span>
   </div>
   <div class="menu-wrap more-chips">
     <button type="button" class="tag muted chip-more" id="chip-more" aria-expanded="false" aria-controls="chip-overflow" title="Status chips that do not fit the header" hidden>+0</button>

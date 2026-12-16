@@ -570,21 +570,32 @@ await ev(`document.querySelector("#arc-copy").click(), true`); await wait(600);
 check("Arc gaps: Copy as CSV puts the CSV on the clipboard (the csv field of the route's answer)",
 	(await ev(`typeof window.__clip === "string" && window.__clip.startsWith("vm,uuid,from,to,minutes,cls,cause,source\\n") && window.__clip.split("\\n").length === 5`)) === true
 	&& (await ev(`window.__mock.availLog.some((q) => q.startsWith("arc-gaps?format=csv&from="))`)) === true && /Copied/.test(await ev(`document.querySelector("#arc-gaps-out").textContent`)));
-await ev(`(window.__mock.availVariant.v = "error", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+// Ruling T4-c: the 7-day figures are read at most once every 5 minutes, however often the view switches. Then, to see a new variant,
+// the page's clock is moved on 5 minutes before each switch (window.__mock.shiftClock; given back at the end of this block).
+{
+	const reads = () => ev(`window.__mock.availLog.filter((q) => q === "availability?days=7").length`);
+	await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(600);
+	const r0 = await reads();
+	for (const t of ["backups", "fleet", "host", "fleet", "network", "fleet"]) { await ev(`document.querySelector('.tabs [data-tab="${t}"]')?.click() ?? document.querySelector('#more-menu [data-tab="${t}"]')?.click(), true`); await wait(400); }
+	check("availability: switching views within 5 minutes reads the 7-day figures no more (ruling T4-c)", (await reads()) === r0, `${r0} → ${await reads()}`);
+}
+const T4C_SHIFT = 5 * 60_000 + 1000;
+await ev(`(window.__mock.availVariant.v = "error", window.__mock.shiftClock(${T4C_SHIFT}), document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
 check("availability route failing: the fleet table still has its rows and the column shows a dash, no badge",
 	(await rowNames()).length >= 20 && (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] td[data-col="avail"]')?.textContent`)) === "—" && (await ev(`document.querySelectorAll(".avbadge").length`)) === 0);
 await ev(`(window.__mock.availVariant.v = "ok", true)`);
 // Final review M3: the fleet cell is coloured by unplanned + unexplained time only: at the same 98.2 %, planned work keeps the
 // figure in ink and unplanned time turns it the error colour.
-await ev(`(window.__mock.availVariant.v = "low", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`(window.__mock.availVariant.v = "low", window.__mock.shiftClock(${T4C_SHIFT}), document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
 check("availability cell: planned downtime never paints the figure; unplanned does (same 98.2 %)",
 	(await ev(`document.querySelector('tr.vrow[data-vm="db-01"] td[data-col="avail"] .num')?.textContent`)) === "98.20 %"
 	&& (await ev(`document.querySelector('tr.vrow[data-vm="db-01"] td[data-col="avail"] .num')?.classList.contains("bad-text")`)) === false
 	&& (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] td[data-col="avail"] .num')?.classList.contains("bad-text")`)) === true);
-await ev(`(window.__mock.availVariant.v = "ok", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`(window.__mock.availVariant.v = "ok", window.__mock.shiftClock(${T4C_SHIFT}), document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
+await ev(`(window.__mock.shiftClock(${-3 * T4C_SHIFT}), true)`);
 
 // Roadmap 2.7 (restore proofs, Task 4): the Backups tab's | RESTORE PROOFS section (panels.js restoresBlock) from the fixture
 // (fixtures.js MOCK_MISC.restores): one proof card per long-lived VM, the RTO split, a 12-run sparkline, the failed step, the
@@ -1823,9 +1834,27 @@ await t3section("budget: Environment, band shown", async () => {
 	await ev(`(window.__mock.calls.length = 0, true)`);
 	await ev(`window.__mock.setHidden(false)`); await wait(6000);
 	const v = await t4counts();
-	const want = ["/api/approvals", "/api/delegations", "/api/status", "/api/view/lock", "/api/view/health", "/api/watch", "/api/view/host", "/api/view/srs", "/api/conversations/list", "/api/view/vms", "/api/view/inventory", "/api/view/networks", "/api/view/availability", "/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats"];
-	const off = want.filter((p) => v[p] !== 1).map((p) => `${p} ${v[p] ?? 0}`).concat(Object.keys(v).filter((p) => !want.includes(p)).map((p) => `${p} (extra) ${v[p]}`));
+	// (Availability is the exception, ruling T4-c: at most once in 5 minutes, so it is read on wake only when its last read is that old.)
+	const want = ["/api/approvals", "/api/delegations", "/api/status", "/api/view/lock", "/api/view/health", "/api/watch", "/api/view/host", "/api/view/srs", "/api/conversations/list", "/api/view/vms", "/api/view/inventory", "/api/view/networks", "/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats"];
+	const off = want.filter((p) => v[p] !== 1).map((p) => `${p} ${v[p] ?? 0}`).concat(Object.keys(v).filter((p) => !want.includes(p) && !(p === "/api/view/availability" && v[p] <= 1)).map((p) => `${p} (extra) ${v[p]}`));
 	check("budget: becoming visible re-reads each job exactly once", off.length === 0, off.length ? off.join(", ") : `${t4sum(v)} calls, one per path`);
+});
+await t3section("budget: hidden with running host plans and a new conversation", async () => {
+	// Ruling T4-b: a running host plan's job lines are outside the idle budget, but go through the scheduler: none while hidden,
+	// read again on becoming visible. Review I2: the wait for a new conversation is a scheduler job too (none while hidden).
+	await t4load("theme=atlas&tab=environment&dock=agent");
+	const running = await ev(`document.querySelectorAll("#approvals .plan.running").length`);
+	await ev(`(document.querySelector("#conv-switch").click(), document.querySelector("#new-conv-name").value = "t4-new-conv", document.querySelector("#new-conv").requestSubmit(), true)`); await wait(2500);
+	const waiting = await ev(`window.__mock.calls.slice(-8).some((c) => c.path === "/api/conversations")`);
+	await ev(`window.__mock.setHidden(true)`); await wait(3000);
+	const h = await t4window();
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	await ev(`window.__mock.setHidden(false)`); await wait(6000);
+	const v = await t4counts();
+	check("budget: with the fixture's running host plans and a new conversation waiting, 0 requests while hidden for 60 s; the job lines and the wait resume when visible",
+		running === 2 && waiting && t4sum(h) === 0 && (v["/api/plans/p-hm9run0001/job"] ?? 0) >= 1 && (v["/api/plans/p-hm9run0002/job"] ?? 0) >= 1 && (v["/api/conversations"] ?? 0) >= 1,
+		`running cards ${running} · waiting ${waiting} · hidden ${t4sum(h)}: ${t4show(h)} · visible: ${t4show(v)}`);
+	await ev(`document.querySelector('#conv-list button[data-conv="ops"]')?.click(), true`); await wait(300);
 });
 await t3section("budget: Environment, band full", async () => {
 	await t4load("theme=atlas&tab=environment&dock=agent&running=0&band=full");
@@ -1870,18 +1899,22 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 	// The longest realistic lock holder (a broker plan's holder text), a non-zero Watch count and the mock-up's own tag: every chip
 	// on show fits the header without overlap or clipping, and chips that cannot fit are SUMMARISED (+N, which lists them), never
 	// silently hidden. Checked at 2560 px (all fit: no +N), at 1440 px (either: the test window) and at 1180 px (summarised).
-	const LONG = "broker-plan:p-mxlqga0tf878a18d72 host_maintenance reboot (guests down, XO last, Arc checked)";
+	const LONG = "broker-plan:p-t4lockholder000a1x host_maintenance reboot (guests down, XO last, Arc checked)";
 	const room = (w) => ev(`(() => {
 		const t = document.querySelector("#status-tags"), r = t.getBoundingClientRect();
-		const on = [...t.querySelectorAll(".chip")].filter((c) => c.getClientRects().length && !c.classList.contains("chip-off"));
+		const all = [document.querySelector("#chip-agent"), ...t.querySelectorAll(".chip")].filter(Boolean);
+		const on = all.filter((c) => c.getClientRects().length && !c.classList.contains("chip-off"));
 		const boxes = on.map((c) => c.getBoundingClientRect());
-		const clipped = on.filter((c, i) => boxes[i].left < r.left - 0.5 || boxes[i].right > r.right + 0.5 || c.scrollWidth > c.clientWidth + 1).map((c) => c.id || c.textContent);
+		// (the agent chip sits in the runtime pair, left of the row: only the row's own chips are held to the row's edges)
+		const clipped = on.filter((c, i) => (c.id !== "chip-agent" && (boxes[i].left < r.left - 0.5 || boxes[i].right > r.right + 0.5)) || c.scrollWidth > c.clientWidth + 1).map((c) => c.id || c.textContent);
 		const overlap = boxes.some((b, i) => boxes.some((o, j) => j > i && b.left < o.right - 0.5 && o.left < b.right - 0.5));
-		const off = [...t.querySelectorAll(".chip.chip-off")].map((c) => c.textContent);
+		const off = all.filter((c) => c.classList.contains("chip-off")).map((c) => c.textContent);
+		const safe = ["approval-tag", "chip-window", "chip-lock"].filter((id) => { const c = document.querySelector("#" + id); return !c || c.classList.contains("chip-off") || !c.getClientRects().length; });
+		const detail = document.querySelector("#chip-overflow .ov-detail")?.textContent ?? null;
 		const more = document.querySelector("#chip-more"), moreOn = !!more && more.getClientRects().length > 0;
 		const listed = [...document.querySelectorAll("#chip-overflow .ov-item")].map((e) => e.textContent);
 		const hb = document.querySelector("header.top").getBoundingClientRect();
-		return { w: innerWidth, on: on.length, clipped, overlap, off, more: moreOn ? more.textContent : null, listed, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, sw: t.scrollWidth, cw: t.clientWidth };
+		return { w: innerWidth, on: on.length, clipped, overlap, off, safeHidden: safe, detail, more: moreOn ? more.textContent : null, listed, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, sw: t.scrollWidth, cw: t.clientWidth };
 	})()`);
 	const ok = (x) => x.clipped.length === 0 && !x.overlap && x.headerFits && x.sw <= x.cw + 1
 		&& (x.off.length === 0 ? x.more === null : x.more === `+${x.off.length}` && x.listed.join("|") === x.off.join("|"));
@@ -1890,13 +1923,22 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
 		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: ${JSON.stringify(LONG)} } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
 		const lockT = await ev(`document.querySelector("#chip-lock")?.title ?? ""`);
-		return { ...(await room(w)), lockTitle: lockT === `lock held by ${LONG}`, watch: await ev(`document.querySelector("#watch-tag")?.textContent ?? null`), mock: await ev(`!!document.querySelector("#mock-tag")`) };
+		await ev(`document.querySelector("#runtime-btn").click(), true`); await wait(200);
+		const evLock = await ev(`document.querySelector('#evidence [data-ev="lock"]')?.textContent ?? null`);
+		await ev(`document.querySelector("#runtime-btn").click(), true`); await wait(100);
+		return { ...(await room(w)), evLock, lockTitle: lockT === `lock held by ${LONG}`, watch: await ev(`document.querySelector("#watch-tag")?.textContent ?? null`), mock: await ev(`!!document.querySelector("#mock-tag")`) };
 	};
 	const wide = await at(2560), mid = await at(1440), narrow = await at(1180);
 	check("chips: at 2560 px every chip fits (no +N), with the long lock holder, a Watch count and the mock-up tag", ok(wide) && wide.off.length === 0 && wide.more === null && wide.lockTitle && wide.watch === "watch · 1" && wide.mock, JSON.stringify(wide));
 	check("chips: at 1440 px the chips on show fit without overlap or clipping, and any that cannot are summarised by +N", ok(mid) && mid.lockTitle && mid.mock, JSON.stringify(mid));
-	check("chips: at 1180 px the overflow is summarised (+N lists the chips that do not fit; the stream and agent chips stay)", ok(narrow) && narrow.off.length > 0 && narrow.more === `+${narrow.off.length}`
-		&& (await ev(`["chip-stream", "chip-agent"].every((id) => !document.querySelector("#" + id).classList.contains("chip-off"))`)) === true, JSON.stringify(narrow));
+	// Ruling T4-a: at 1440 px in this setup at most 2 chips go under +N (the agent chip first, then the model), never approvals, the
+	// window or the lock; the lock shows a shortened holder and its whole text is in the +N list and the evidence panel.
+	check("chips: at 1440 px at most 2 chips are under +N (agent, then model), and approvals, window and lock stay on show (ruling T4-a)",
+		mid.off.length <= 2 && mid.safeHidden.length === 0 && (mid.off.length < 1 || mid.off[0].startsWith("agent ·")) && (mid.off.length < 2 || mid.off[1].startsWith("model ·")), JSON.stringify({ off: mid.off, safeHidden: mid.safeHidden }));
+	check("chips: the shortened lock holder's whole text is in the +N list and the evidence panel (ruling T4-a)",
+		mid.detail === `lock held by ${LONG}` && mid.evLock?.includes(LONG) === true, JSON.stringify({ detail: mid.detail, evLock: mid.evLock }));
+	check("chips: at 1180 px the overflow is summarised (+N lists the chips that do not fit, the agent chip first; the stream chip stays)", ok(narrow) && narrow.off.length > 0 && narrow.more === `+${narrow.off.length}`
+		&& narrow.off[0]?.startsWith("agent ·") && (await ev(`!document.querySelector("#chip-stream").classList.contains("chip-off")`)) === true, JSON.stringify(narrow));
 	// +N opens the rest (a disclosure), Esc closes it.
 	await ev(`document.querySelector("#chip-more")?.click(), true`); await wait(150);
 	const opened = { exp: await ev(`document.querySelector("#chip-more")?.getAttribute("aria-expanded") ?? null`), shown: await ev(`!document.querySelector("#chip-overflow")?.hidden`) };

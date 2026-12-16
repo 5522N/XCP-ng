@@ -53,6 +53,9 @@ function tick() {
 	for (const j of jobs.values()) if (now - j.last >= j.ms && active(j)) fire(j, false);
 }
 
+/** One tick now (the unit test's deterministic clock: web-dev/poll-units-test.mjs). */
+export const pollTick = () => tick();
+
 /** Visible again (or asked to refresh): every active job once, at once. */
 function wake() {
 	if (pageHidden()) return;
@@ -66,8 +69,13 @@ function wake() {
  * function and condition.
  */
 export function every(name, ms, fn, opts = {}) {
+	// Fix round 1 (review I1): a name registered again keeps its ONE job object, updated in place. A run in flight clears `busy`
+	// on the object it started from; replacing the object would copy busy:true onto a new one that nothing ever clears (the
+	// running BIOS card re-registers from inside its own run).
+	const fields = { ms: Math.max(1000, Number(ms) || 1000), fn, when: opts.when ?? null };
 	const old = jobs.get(name);
-	jobs.set(name, { name, ms: Math.max(1000, Number(ms) || 1000), fn, when: opts.when ?? null, last: opts.defer ? mono() : old?.last ?? -Infinity, busy: old?.busy ?? false });
+	if (old) { Object.assign(old, fields); if (opts.defer) old.last = mono(); }
+	else jobs.set(name, { name, ...fields, last: opts.defer ? mono() : -Infinity, busy: false });
 	if (!clock && typeof setInterval === "function") {
 		clock = setInterval(tick, 1000);
 		document.addEventListener("visibilitychange", wake);

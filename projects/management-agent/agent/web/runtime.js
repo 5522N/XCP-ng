@@ -43,7 +43,10 @@ const rt = { stream: "connecting", streamAt: 0, since: 0, lastEvent: 0, live: nu
 // ---- the chips -------------------------------------------------------------------------------------------------------------------
 function setChip(id, text, cls, title = "") {
 	const c = $(`#${id}`); if (!c) return;
-	c.textContent = text; c.className = `tag ${cls} chip`.replace(/\s+/g, " "); c.title = title;
+	// The lock and window chips hold their words in an inner span that CSS shortens with an ellipsis (ruling T4-a: the whole text
+	// is in the title, the +N list and the evidence panel); the other chips hold plain text.
+	if (id === "chip-lock" || id === "chip-window") c.replaceChildren(h("span", { class: "chip-t", text })); else c.textContent = text;
+	c.className = `tag ${cls} chip`.replace(/\s+/g, " "); c.title = title;
 	relayout();
 }
 function paintStream() {
@@ -74,7 +77,7 @@ function paintLock() {
 	const l = panelCache.lock;
 	if (!l) return;
 	const holder = l.patch_run ? "patch run" : String(l.info?.holder ?? "held");
-	setChip("chip-lock", l.held ? `lock · ${clip(holder, 26)}` : "lock · free", l.held ? "live" : "muted", l.held ? `lock held by ${holder}` : "the operation lock is free");
+	setChip("chip-lock", l.held ? `lock · ${clip(holder, 120)}` : "lock · free", l.held ? "live" : "muted", l.held ? `lock held by ${holder}` : "the operation lock is free");
 }
 function paintHealth(failed) {
 	if (failed) { setChip("chip-health", "health · unknown", "bad", "the broker or Xen Orchestra did not answer"); return; }
@@ -98,7 +101,7 @@ function paintWindows(wins) {
 	const c = $("#chip-window"); if (!c) return;
 	const list = Array.isArray(wins) ? wins : [];
 	c.hidden = !list.length;
-	c.textContent = list.length === 1 ? `window · ${clip(list[0].conversation, 24)}` : list.length ? `windows · ${list.length}` : "";
+	c.replaceChildren(h("span", { class: "chip-t", text: list.length === 1 ? `window · ${clip(list[0].conversation, 48)}` : list.length ? `windows · ${list.length}` : "" }));
 	c.title = list.map((w) => `"${w.conversation}" may change ${(w.vms ?? []).map((v) => v.name).join(", ")} without asking until ${String(w.end ?? "").slice(11, 16)}`).join("; ");
 	relayout();
 }
@@ -111,22 +114,32 @@ function relayout() {
 	const box = $("#status-tags"), more = $("#chip-more"); if (!box || !more || laying) return;
 	laying = true;
 	try {
-		const chips = [...box.children].filter((c) => c.classList.contains("chip") || c.dataset.keep !== undefined);
+		// The candidates: the agent chip (in the runtime pair) and the row's chips (the mock-up's own tag included, data-keep).
+		const inRow = [...box.children].filter((c) => c.classList.contains("chip") || c.dataset.keep !== undefined);
+		const chips = [$("#chip-agent"), ...inRow].filter(Boolean);
 		for (const c of chips) { c.classList.add("chip"); c.classList.remove("chip-off"); }
 		more.hidden = true;
-		const rank = (c) => (c.dataset.rank ? Number(c.dataset.rank) : 99);
-		const order = chips.filter((c) => !c.hidden).sort((a, b) => rank(b) - rank(a));
+		// Ruling T4-a: the fold order is the agent chip, then the model, then the rest by data-rank (highest first; an unranked
+		// extra such as the mock-up's tag next); approvals, window and lock fold last of all.
+		const rank = (c) => (c.dataset.rank ? Number(c.dataset.rank) : 80);
+		const order = chips.filter((c) => !c.hidden).sort((x, y) => rank(y) - rank(x));
 		const off = [];
 		// Overflowing: the row scrolls, or a chip on show ends past the row's edge (sub-pixel widths: scrollWidth is rounded).
-		const over = () => { const edge = box.getBoundingClientRect().right + 0.5; return box.scrollWidth > box.clientWidth || chips.some((c) => !c.hidden && !c.classList.contains("chip-off") && c.getBoundingClientRect().right > edge); };
+		const over = () => { const edge = box.getBoundingClientRect().right + 0.5; return box.scrollWidth > box.clientWidth || inRow.some((c) => !c.hidden && !c.classList.contains("chip-off") && c.getBoundingClientRect().right > edge); };
 		while (order.length && over()) {
 			const c = order.shift(); c.classList.add("chip-off"); off.push(c);
 			more.hidden = false; more.textContent = `+${off.length}`;
 		}
-		// +N lists them in the header's order (each entry the chip's own words; a button chip's entry does what the chip does).
+		// +N lists them in the header's order, each with its full words (a chip's title carries the long form: the lock's whole
+		// holder); a button chip's entry does what the chip does, the agent's opens the evidence. A lock chip on show but
+		// shortened by its ellipsis adds one detail line with its whole holder.
 		const listed = chips.filter((c) => off.includes(c));
-		$("#chip-overflow").replaceChildren(...listed.map((c) => h("button", { type: "button", class: "nav-item ov-item", title: c.title || null, text: c.textContent,
-			onclick: () => { showOverflow(false); if (c.tagName === "BUTTON") c.click(); } })));
+		const full = (c) => (c.id === "chip-lock" && c.title ? `lock · ${c.title.replace(/^lock held by /, "")}` : c.textContent);
+		const lk = $("#chip-lock"), lkT = lk?.querySelector(".chip-t");
+		const lockCut = lk && !off.includes(lk) && lkT && lkT.scrollWidth > lkT.clientWidth + 1;
+		$("#chip-overflow").replaceChildren(...listed.map((c) => h("button", { type: "button", class: "nav-item ov-item", title: c.title || null, text: full(c),
+			onclick: () => { showOverflow(false); if (c.id === "chip-agent") $("#runtime-btn")?.click(); else if (c.tagName === "BUTTON") c.click(); } })),
+			...(lockCut ? [h("div", { class: "ov-detail", text: lk.title })] : []));
 		if (!off.length) showOverflow(false);
 	} finally { laying = false; }
 }

@@ -78,6 +78,11 @@ html[data-motion="off"] .env-handle::after { transition: none; }
    first of all (app.css: a muted label in the header gives way 100 times faster). */
 .top .tabs.views > .nav-item, .top .more-btn { padding: 6px 7px; }
 @media (max-width: 1800px) { .top .tabs.views > .nav-item .kbd, .top .more-btn .kbd, .top .focus-btn .focus-word, .top .menu-mark { display: none; } }
+/* Ruling T4-a (Task 4 fix round 1): the safety chips (approvals, window, lock) stay on show at 1440 px, so under 1800 px the header
+   gives a little more: 6 px gaps, narrower view buttons, and the host name (a placeholder until a later task fills it) steps aside
+   under 1600 px. */
+@media (max-width: 1800px) { .top { gap: 6px; } .top .tabs.views > .nav-item, .top .more-btn { padding: 6px 5px; } }
+@media (max-width: 1600px) { .top .host-name { display: none; } }
 
 /* ---- the runtime pair and the status chips (Atlas Task 4, runtime.js) ---------------------------------------------------
    The pair (stream, agent) is one button that opens the evidence panel; the chips after it are laid out by runtime.js: a chip
@@ -86,7 +91,12 @@ html[data-motion="off"] .env-handle::after { transition: none; }
 .top .status-chips { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--sp-1); min-width: 0; overflow: hidden; flex: 0 1 auto; }
 .top .chip, .top .chip-more { flex: none; }
 /* Header chips are a little tighter than the bundle's tags (2 px less padding each side, half the tracking): the row needs the room. */
-.top .chip, .top .chip-more { padding: 3px 6px; letter-spacing: .03em; gap: 5px; }
+.top .chip, .top .chip-more { padding: 2px 5px; letter-spacing: 0; gap: 4px; }
+/* Ruling T4-a: the lock holder and the window's conversation are shortened by an ellipsis (the whole text: title, +N list, evidence). */
+.top .chip .chip-t { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.top #chip-lock .chip-t { max-width: 12ch; }
+.top #chip-window .chip-t { max-width: 12ch; }
+.chip-overflow .ov-detail { padding: var(--sp-1) var(--sp-2); font-family: var(--font-mono); font-size: var(--label-size); color: var(--muted); overflow-wrap: anywhere; max-width: 420px; }
 .top .chip[hidden], .top .chip.chip-off, .top .chip-more[hidden] { display: none; }
 .chip-pair { display: flex; align-items: center; gap: var(--sp-1); padding: 0; border: 0; background: transparent; cursor: pointer; flex: none; font-family: var(--font-mono); color: inherit; }
 .chip-pair[aria-expanded="true"] .chip { border-color: var(--ink); }

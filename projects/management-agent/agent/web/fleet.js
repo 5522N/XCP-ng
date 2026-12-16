@@ -34,9 +34,13 @@ export const badgeClass = (text) => /\b(unplanned|unexplained|planned)\s*$/.exec
 export const classTone = (cls) => (cls === "unplanned" ? "bad" : cls === "unexplained" ? "warn" : "");
 const isoOf = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 const minOf = (ms) => `${Math.round((ms ?? 0) / 60_000)} min`;
-/** When the availability figures were last read (0 = never). Atlas Task 4: they are read with the first fleet paint, then by the
- *  scheduler's "availability" job (app.js) every 5 minutes, never with each fleet refresh (the figures move slowly). */
+/** When the availability figures were last read (0 = never). Atlas Task 4 and ruling T4-c: at most once every 5 minutes, by a fleet
+ *  paint or the scheduler's "availability" job (app.js), whichever comes first (the figures move slowly). */
 let availAt = 0;
+const AVAIL_MS = 300_000;
+/** Are the figures due (never read, or read 5 minutes ago or more)? A read that is a second early counts as due: the 5-minute job
+ *  runs on a 1 s clock. */
+const availDue = () => !availAt || Date.now() - availAt >= AVAIL_MS - 1000;
 async function loadAvailability() {
 	availAt = Date.now();
 	try {
@@ -431,17 +435,17 @@ export function focusCursorRow() { if (ui.cursor) ui.rowEls.get(`v:${ui.cursor}`
 /** The scheduler's availability job (app.js, every 5 minutes while the fleet model is wanted): re-read the figures and repaint the
  *  table in place if it is built. */
 export async function refreshAvailability() {
+	if (!availDue()) return; // read by a paint within the last 5 minutes (ruling T4-c)
 	await loadAvailability();
 	if (ui.built && fleet.loadedAt) paint();
 }
-export async function renderFleet(opts = {}) {
+export async function renderFleet() {
 	const body = $("#tab-fleet");
 	if (!ui.built) buildSkeleton(body);
 	const sc = $("#fleet-scroll"), top = sc.scrollTop;
-	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—"). Atlas Task 4:
-	// read with every explicit paint (the view shown), but not by the scheduler's 60 s fleet job (opts.poll), which leaves them to
-	// the 5-minute availability job (refreshAvailability).
-	await Promise.all([loadFleet(), opts.poll && availAt ? null : loadAvailability()]);
+	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—"). Ruling T4-c:
+	// read at most once every 5 minutes, however often the view switches (availDue); the scheduler's 5-minute job keeps them current.
+	await Promise.all([loadFleet(), availDue() ? loadAvailability() : null]);
 	// Forget ticks for VMs that no longer exist.
 	for (const n of [...ui.selected]) if (!fleet.byName.has(n)) ui.selected.delete(n);
 	paint();

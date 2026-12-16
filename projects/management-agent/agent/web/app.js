@@ -44,13 +44,14 @@ import { initRuntime, setStream, noteStreamEvent, setAgent } from "./runtime.js"
 import { initShell, showView, currentView, refreshView } from "./shell.js";
 
 // ---- conversations and the live stream -----------------------------------------------------------------------
-// newConvPoll: the interval that waits for a new conversation to exist (see the #new-conv handler); at most one runs.
+// newConv: the name of the new conversation the "new-conv" scheduler job waits for (see the #new-conv handler), or null; newConvTries
+// counts its reads (bounded, NEW_CONV_TRIES).
 // retryMs: the delay before the stream is reopened after the server closed it (see connect()).
 // Storage can throw (blocked site data, some private windows): every read goes through lsGet, so the console still
 // starts, without its remembered settings.
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-const state = { conv: lsGet("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0, retryMs: 3000 };
+const state = { conv: lsGet("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConv: null, newConvTries: 0, retryMs: 3000 };
 
 // Archiving (agent src/archive.ts, owner's request 2026-12-04): archived conversations are hidden from the main list
 // and shown under a collapsed "archived · N" list; nothing is deleted. The agent archives conversations unused for 3 days
@@ -170,7 +171,7 @@ function setComposerFor(name) {
 	$("#prompt").placeholder = line ?? PROMPT_PLACEHOLDER;
 }
 function openConversation(name) {
-	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
+	state.newConv = null; // opening any conversation ends the wait for a new one (E021)
 	showSwitcher(false);
 	state.conv = name; lsSet("vmh-conv", name); setComposerFor(name);
 	state.seen.clear(); state.lastId = 0; state.retryMs = 3000;
@@ -207,12 +208,27 @@ function connect() {
 	};
 }
 
+/** The new-conversation wait: one read of /api/conversations every 2 s (the scheduler's 1 s clock rounds 1.5 s up) while the owner
+ *  is on the new name and the page is visible, at most NEW_CONV_TRIES reads. */
+const NEW_CONV_TRIES = 600;
+function waitForNewConversation(name) {
+	state.newConv = name; state.newConvTries = 0;
+	every("new-conv", 1500, async () => {
+		const want = state.newConv;
+		if (!want || state.conv !== want) { state.newConv = null; return; }
+		if (++state.newConvTries > NEW_CONV_TRIES) { state.newConv = null; return; }
+		const map = await api("/api/conversations").catch(() => ({}));
+		if (Object.hasOwn(map, want) && state.conv === want && state.newConv === want) { state.newConv = null; openConversation(want); }
+	}, { when: () => state.newConv !== null, defer: true });
+}
 async function send(text) {
 	if (readOnlyLine(state.conv)) return; // read-only (I3, I4); the composer is disabled anyway
 	const btn = $("#send"); btn.disabled = true;
 	try { await api(`/api/conversations/${encodeURIComponent(state.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
 	catch (e) { $("#transcript").append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` }))); }
 	finally { btn.disabled = false; setComposerFor(state.conv); } // N7: the view may have changed to an incident meanwhile
+	// A conversation with no stream yet (a new name whose wait gave up) is waited for again after a send.
+	if (!state.stream && !state.newConv && !readOnlyLine(state.conv)) waitForNewConversation(state.conv);
 	// A message restores an archived conversation (agent side): reload the rail so it moves back to the main list.
 	if (conv.rows.some((r) => r.name === state.conv && r.archived)) loadConversations().catch(() => {});
 }
@@ -247,7 +263,7 @@ const fleetWanted = () => ["environment", "fleet", "network"].includes(currentVi
  *  scene hears "vmh:shared" and redraws from the new model without asking again. */
 async function refreshFleet() {
 	const v = currentView();
-	if (v === "environment" || v === "fleet" || v === "network") await refreshView({ scene: false, poll: true }); // (poll: availability is its own 5-minute job)
+	if (v === "environment" || v === "fleet" || v === "network") await refreshView({ scene: false });
 	else await loadFleet().catch(() => {});
 	if (inspectorOpen()) refreshInspector();
 	document.dispatchEvent(new Event("vmh:shared"));
@@ -319,17 +335,11 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	state.stream = null; state.retryMs = 3000;
 	$("#transcript").replaceChildren(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
 	$("#conv-title").textContent = name; $("#prompt").focus();
-	// Poll until the first message has created the conversation, then attach its stream. Only one poller runs, and it
-	// stops as soon as the owner is no longer on this new conversation (another new name, or any conversation
-	// opened), so abandoned names are not polled for the life of the tab (E021). No try limit: the owner may take
-	// a while to write the first message, and this poller is what attaches the stream when they send it.
-	clearInterval(state.newConvPoll);
-	const unsub = setInterval(async () => {
-		if (state.conv !== name) { clearInterval(unsub); return; }
-		const map = await api("/api/conversations").catch(() => ({}));
-		if (Object.hasOwn(map, name)) { clearInterval(unsub); if (state.conv === name) openConversation(name); }
-	}, 1500);
-	state.newConvPoll = unsub;
+	// Wait until the first message has created the conversation, then attach its stream (fix round 1, review I2: a job of the one
+	// scheduler, poll.js, so it never reads while the page is hidden). Only one name is waited for, and the wait ends as soon as the
+	// owner is no longer on it (another new name, or any conversation opened), so abandoned names are not polled (E021). It gives up
+	// after NEW_CONV_TRIES reads (about 20 minutes); a send to the conversation arms it again (send()).
+	waitForNewConversation(name);
 });
 $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidity(""));
 // (Views, theme, density, sign out and the keys: shell.js, Atlas phase 1 Task 3.)
