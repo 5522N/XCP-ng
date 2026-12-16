@@ -2420,6 +2420,29 @@ await t3section("transcript: keys", async () => {
 		JSON.stringify({ home, pd, end, pu, cur0, cur1 }));
 });
 
+await t3section("transcript: the dock hidden and the live box", async () => {
+	// The ResizeObserver's two jobs: a reader scrolled up whose dock is hidden (Inspector shown) while entries arrive finds the same
+	// first visible entry and the pill counting them when the Agent comes back; a reader at the bottom stays there when the live
+	// box (a multi-line partial answer) takes room from the transcript and an entry follows.
+	await ev(`(() => { const t = ${T9}; t.scrollTop = t.scrollHeight - t.clientHeight - 300; return true; })()`); await wait(250);
+	const f0 = await t9first();
+	await ev(`(document.activeElement?.blur(), true)`); await key("i"); await wait(300);
+	const hidden = (await t9m()).ch === 0;
+	await ev(`window.__mock.appendEntries("ops", 3)`); await wait(600);
+	await key("c"); await wait(500);
+	const f1 = await t9first(), p1 = await t9pill();
+	check("transcript: hidden behind the Inspector, new entries leave the reader's place and the pill counts them",
+		hidden && f1?.id === f0?.id && Math.abs(f1.off - f0.off) <= 2 && p1 === "3 new ↓", JSON.stringify({ hidden, f0, f1, p1 }));
+	await ev(`document.querySelector("#new-pill").click(), true`); await wait(300);
+	await ev(`document.querySelector("#return-point").hidden || document.querySelector("#return-point").click(), true`); await wait(200);
+	await ev(`(() => { const t = ${T9}; t.scrollTop = t.scrollHeight; return true; })()`); await wait(300);
+	const ch0 = (await t9m()).ch;
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "one\\ntwo\\nthree\\nfour\\nfive\\nsix" }, { at: 400, entries: [{ role: "assistant", text: "A reply while the live box shows." }] }])`); await wait(1000);
+	const m = await t9m(), bottom = await t9atBottom();
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(400);
+	check("transcript: at the bottom, the live box taking room and a new entry keep it at the bottom", m.ch < ch0 && bottom, JSON.stringify({ ch0, m, bottom }));
+});
+
 await t3section("transcript: a closed stream", async () => {
 	const last = Math.max(...(await t9ids()));
 	await ev(`window.__mock.dropStream("ops", "closed")`); await wait(1500);

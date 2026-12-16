@@ -163,7 +163,8 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 .chat > .transcript-wrap { grid-row: 3; position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; min-width: 0; }
 .transcript-wrap > .transcript { grid-row: 1; grid-column: 1; min-height: 0; position: relative; overflow-anchor: none; }
 .transcript:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.transcript > .load-earlier { justify-self: center; height: 26px; padding: 0 var(--sp-3); }
+/* (left-aligned: the return point floats at the top right, so the two never overlap) */
+.transcript > .load-earlier { justify-self: start; height: 26px; padding: 0 var(--sp-3); }
 .transcript > .load-earlier[disabled] { opacity: .6; cursor: default; }
 .chat-float { position: absolute; z-index: 5; height: 26px; padding: 0 var(--sp-3); background: var(--surface); border-color: var(--hairline); color: var(--ink); }
 .chat-float:hover, .chat-float:focus-visible { border-color: var(--focus); }

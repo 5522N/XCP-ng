@@ -74,6 +74,8 @@ const shownAt = new Map();
 /** The transcript's counters, for the tests (window.__mock.chatStats in the mock-up): batches appended, layout reads made while
  *  appending, duplicate entries dropped, and the last batch { size, reads }. */
 const stats = { batches: 0, reads: 0, dups: 0, lastBatch: null };
+/** Layout reads made by this module (each measurement helper counts one): addEntries reports its own share per batch. */
+let layoutReads = 0;
 
 // ---- per-conversation views ----------------------------------------------------------------------------------------------------
 /**
@@ -95,13 +97,14 @@ function evict() {
 	for (const v of old.slice(0, views.size - MAX_VIEWS)) views.delete(v.name);
 }
 /** Is the transcript laid out (the Agent pane on show)? A hidden box measures 0 and must not be read as a place. */
-const laidOut = () => T.clientHeight > 0;
+const laidOut = () => { layoutReads++; return T.clientHeight > 0; };
 
 /**
  * The first entry whose bottom is below the box's top edge, with its offset from that edge: { id, off } or null. Binary search
  * over the entry nodes' offsetTop (the transcript is their offsetParent: position: relative in shell.css).
  */
 function firstVisible() {
+	layoutReads++;
 	const list = T.querySelectorAll(":scope > [data-id]");
 	const top = T.scrollTop;
 	let lo = 0, hi = list.length;
@@ -117,7 +120,7 @@ function toAnchor(a) {
 	T.scrollTop = anchorScrollTop(T.scrollTop, n.offsetTop - T.scrollTop, a.off);
 	return true;
 }
-const toBottom = () => { T.scrollTop = T.scrollHeight; };
+const toBottom = () => { layoutReads++; T.scrollTop = T.scrollHeight; };
 /** Put the view's reader back: at the bottom when following, else on its anchor (at the bottom if the anchor is gone). */
 function restorePlace(v) {
 	if (!laidOut()) return;
@@ -205,8 +208,9 @@ function addEntries(v, list) {
 	const frag = document.createDocumentFragment();
 	frag.append(...nodes);
 	T.append(frag);
-	let reads = 0;
-	if (v.follow) { reads = 1; toBottom(); } else { v.pill += nodes.length; paintFloats(); }
+	const r0 = layoutReads;
+	if (v.follow) toBottom(); else { v.pill += nodes.length; paintFloats(); }
+	const reads = layoutReads - r0;
 	stats.batches++; stats.reads += reads; stats.lastBatch = { size: nodes.length, reads };
 }
 
