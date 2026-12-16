@@ -1775,6 +1775,22 @@ await t3section("parity: ⌘K / Ctrl-K", async () => {
 	check("parity: ⌘K and Ctrl-K open the command palette (Ctrl-K from the fleet search too), nothing else moves; Esc closes it",
 		cmd.shown === true && cmd.focus === "palette-q" && cmd.view === "environment" && ctrl.shown === true && ctrl.focus === "palette-q" && ctrl.q === ""
 		&& (await ev(`document.querySelector("#palette").hidden`)) === true && (await ev(`document.activeElement?.id ?? null`)) === "fleet-q", JSON.stringify({ cmd, ctrl }));
+	// Fix round 1 (review I1): the fleet table's own key handler (fleet.js tableKeys on #fleet-body) must let ⌘K / Ctrl-K through: with
+	// the focus on a row, "k" with a modifier opens the palette and the cursor stays where it was (no cursor-up, no stopped event).
+	await ev(`(document.querySelector("#fleet-q").blur(), true)`);
+	const fromRow = [];
+	for (const mod of [4, 2]) {
+		await ev(`(() => { const r = document.querySelectorAll("#fleet-body tr.vrow")[2]; r.click(); r.focus(); return true; })()`); await wait(200);
+		const before = await ev(`document.activeElement?.dataset?.vm ?? null`);
+		await keyMod("k", mod); await wait(150);
+		const st = { mod, before, shown: await ev(`!document.querySelector("#palette").hidden`), focus: await ev(`document.activeElement?.id ?? null`) };
+		await key("Escape"); await wait(150);
+		st.back = await ev(`document.activeElement?.dataset?.vm ?? null`);
+		st.cursor = await ev(`document.querySelector("#fleet-body tr.vrow.is-cursor")?.dataset.vm ?? null`);
+		fromRow.push(st);
+	}
+	check("parity: ⌘K and Ctrl-K open the palette from a focused fleet row (the cursor does not move); Esc returns the focus to the row",
+		fromRow.every((s) => !!s.before && s.shown === true && s.focus === "palette-q" && s.back === s.before && s.cursor === s.before), JSON.stringify(fromRow));
 });
 // The source check: every key shell.js's VIEWS and KEYMAP handle is in this test's literal.
 await t3section("parity: source check", async () => {

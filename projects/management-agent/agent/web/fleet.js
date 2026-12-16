@@ -404,8 +404,10 @@ function moveCursor(delta) {
 }
 function tableKeys(ev) { if (fleetKey(ev)) { ev.preventDefault(); ev.stopPropagation(); } }
 /** Keyboard handling for the fleet tab; returns true when the key was used. Called by app.js for page-level keys and
- *  by the table itself. */
+ *  by the table itself. A key with ⌘, Ctrl or Alt is never the fleet's: it passes through untouched (not used, not stopped), so
+ *  ⌘K / Ctrl-K on a focused row still reaches shell.js and opens the command palette (Atlas Task 6, fix round 1: "k" is cursor up). */
 export function fleetKey(ev) {
+	if (ev.metaKey || ev.ctrlKey || ev.altKey) return false;
 	const inTable = Boolean(ev.target.closest?.("#fleet-body"));
 	switch (ev.key) {
 		case "j": moveCursor(1); return true;
