@@ -492,11 +492,16 @@ export async function initChat() {
 	initActivity(); // (subscribes to this module's live summaries and entries before the first conversation opens)
 	// Following is a flag per conversation, set by scroll events (read once per frame at most); a hidden box (0 px) is no place.
 	let frame = 0;
+	// The box's height as the ResizeObserver last saw it (Task 11 fix round 1): a scroll event measured in a frame where the box has
+	// since changed size (the composer grew by several lines between two frames) would read the new gap at the bottom as the reader
+	// scrolling up. That frame's resize is the ResizeObserver's to handle (it runs after this callback and keeps the place), so the
+	// scroll measurement is skipped.
+	let boxH = -1;
 	T.addEventListener("scroll", () => {
 		if (frame) return;
 		frame = requestAnimationFrame(() => {
 			frame = 0;
-			if (!cur || !laidOut()) return;
+			if (!cur || !laidOut() || T.clientHeight !== boxH) return;
 			cur.follow = following(T.scrollTop, T.clientHeight, T.scrollHeight);
 			cur.anchor = cur.follow ? null : firstVisible();
 			if (cur.follow && cur.pill) { cur.pill = 0; paintFloats(); }
@@ -504,7 +509,7 @@ export async function initChat() {
 	}, { passive: true });
 	// The box itself changed size (the dock was resized, shown again or split; the activity strip's row is fixed, so a run never
 	// resizes it): keep the reader's place.
-	new ResizeObserver(() => { if (cur && laidOut()) restorePlace(cur); }).observe(T);
+	new ResizeObserver(() => { boxH = T.clientHeight; if (cur && laidOut()) restorePlace(cur); }).observe(T);
 	// Content that grows or shrinks IN PLACE fires no scroll event and does not change the box (fix round 1, Important 1): a reader
 	// at the bottom who opens a tool result is no longer at the bottom, and the next entry must leave them there. A <details>
 	// opening or closing (tool results, the only entries that change size after they are drawn today) fires "toggle", which does

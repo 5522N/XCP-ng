@@ -2886,6 +2886,48 @@ await t3section("send: switching conversation while unknown (Review Focus 4)", a
 	await t9open("ops");
 });
 
+// Fix round 1 (review Important 1): a send is matched only by an entry newer than the conversation's REAL newest entry when it was
+// sent (read from the agent before the POST), and one entry settles at most one send.
+await t3section("send: an earlier identical message never settles a send", async () => {
+	await t11page();
+	// (a) An older "continue" is already in lab-03-setup; the composer has seen nothing of that conversation yet when it sends (the
+	// open, the text and the submit happen in one go, before the stream's backlog arrives), and the POST is lost.
+	await ev(`window.__mock.post("lab-03-setup", "continue", "t11-older-continue")`); await wait(300);
+	await ev(`window.__mock.sendMode("network")`);
+	await ev(`(() => { document.querySelector('#conv-list button.conv[data-conv="lab-03-setup"], #conv-archived-list button.conv[data-conv="lab-03-setup"]').click(); const p = document.querySelector("#prompt"); p.value = "continue"; document.querySelector("#composer").requestSubmit(); return true; })()`);
+	await wait(1500); // the backlog (with the older "continue") has arrived
+	const a1 = await t11();
+	await ev(`(document.querySelector("#send-check")?.click(), true)`); await wait(900);
+	const a2 = await t11();
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(document.querySelector("#send-retry")?.click(), true)`); await wait(900);
+	const a3 = await t11();
+	check("send: an older identical message present before the send does not settle a lost send",
+		a1.conv === "lab-03-setup" && a1.send === "unknown" && a1.value === "continue" && a2.send === "unknown" && /not found/.test(a2.line ?? "") && a3.send === "accepted" && (await t11users("continue")) === 2,
+		JSON.stringify({ a1, a2, a3, users: await t11users("continue") }));
+	await t9open("ops"); await clearComposer();
+	// (b) The first "yes again" is accepted by its 2xx while the stream is down (its entry not yet seen here); the second, the same
+	// text, is lost. When the stream comes back with the first one's entry, that entry must not settle the second send.
+	await ev(`window.__mock.dropStream("ops", "transient", 3500)`); await wait(200);
+	await t11type("yes again"); await t11submit(); await wait(700);
+	const b1 = await t11();
+	await ev(`window.__mock.sendMode("network")`);
+	await t11type("yes again"); await t11submit(); await wait(700);
+	const b2 = await t11();
+	await wait(3500); // the stream is back and has delivered the first entry
+	const b3 = await t11();
+	await ev(`(document.querySelector("#send-check")?.click(), true)`); await wait(900);
+	const b4 = await t11();
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(document.querySelector("#send-retry")?.click(), true)`); await wait(1200);
+	const b5 = await t11(), sends = await t11sends("yes again");
+	check("send: two sends of the same text each need their own entry",
+		b1.send === "accepted" && b2.send === "unknown" && b3.send === "unknown" && b3.value === "yes again" && b4.send === "unknown" && /not found/.test(b4.line ?? "")
+		&& b5.send === "accepted" && sends.length === 3 && sends[0].request_id !== sends[1].request_id && sends[1].request_id === sends[2].request_id && (await t11users("yes again")) === 2,
+		JSON.stringify({ b1, b2, b3, b4, b5, sends, users: await t11users("yes again") }));
+	await clearComposer();
+});
+
 await t3section("composer: auto-grow", async () => {
 	await t11page();
 	const fill = (n) => ev(`(() => { const p = document.querySelector("#prompt"); p.value = Array.from({ length: ${n} }, (_, i) => "line " + i).join("\\n"); p.dispatchEvent(new Event("input")); return Math.round(p.getBoundingClientRect().height); })()`);

@@ -9,7 +9,9 @@
 // (clearDrafts, called by shell.js before the logout POST) and stops every later write.
 //
 // Sends. A send POSTs the chips' "About:" line and the text (drafts.js wireText) with a request id made ONCE (crypto.randomUUID())
-// and kept in the draft's pending send until it is accepted. The send's state belongs to the conversation it was sent to, never to
+// and kept in the draft's pending send until it is accepted. Before the POST the conversation's newest entry id is read from the
+// agent (floorOf; fix round 1): only a user entry NEWER than it, with the same text, can be the send's own, and one entry settles at
+// most one send, so an earlier "continue" or "yes" never settles a new one. The send's state belongs to the conversation it was sent to, never to
 // the view on show (spec Review Focus 4; fixes Task 9's deferred minor M4):
 //   sending   the POST is out: the text stays in the field (marked), the send button is off
 //   accepted  the agent answered 2xx, OR the conversation's stream delivered the user entry (chat-logic onEntries; whichever comes
@@ -69,8 +71,15 @@ const inflight = new Map();
 const checks = new Map();
 /** conversation → the last message sent in it (Up recalls it). */
 const lastSent = new Map();
-/** conversation → the newest entry id this console has seen in it (a send's `after`: Check reads from there). */
+/** conversation → the newest entry id this console has seen in it (a floor for a send's `after`, with the agent's own answer). */
 const newest = new Map();
+/** conversation → a send whose floor is being read (fix round 1: shown as sending; nothing is POSTed until the floor is known). */
+const preparing = new Set();
+/** conversation → the entry ids that have settled a send (fix round 1: one entry settles at most one send). The newest USED_MAX kept. */
+const used = new Map();
+const USED_MAX = 200;
+/** The newest an entry id can be (the agent's routes take at most 15 digits): ?before= this and limit 1 is the newest entry. */
+const NEWEST_BEFORE = "999999999999999";
 
 let conv = null; // the conversation the composer writes to
 let P = null, PLACEHOLDER = ""; // #prompt and its usual placeholder
@@ -116,6 +125,7 @@ function syncField() {
 /** The send state of a conversation: "idle" | "sending" | "accepted" | "unknown". */
 export function sendState(c) {
 	const d = draftOf(c);
+	if (preparing.has(c)) return "sending";
 	if (d.pending) return inflight.get(c) === d.pending.request_id ? "sending" : "unknown";
 	return outcome.get(c) === "accepted" ? "accepted" : "idle";
 }
@@ -207,17 +217,58 @@ export function setComposerFor(name) {
 /** The text the owner typed for a pending send (its wire text without the chips' "About:" line). */
 const typedOf = (p) => p.text.slice(wireText(p.ctx, "").length);
 
-/** Send the open conversation's draft (Enter, the send button). Nothing happens while a send of it is out or unknown. */
+/**
+ * The conversation's newest entry id NOW, as the floor of a send's `after` (fix round 1, review Important 1): only an entry newer
+ * than it can be the send's own, so an earlier message with the same text ("continue", "yes") never settles it, even when this
+ * page's stream has delivered nothing of the conversation yet, or has not yet delivered the entry of an earlier send of the same
+ * text that the agent already accepted. Read from the agent (the older-entries route, newest one); never below what this page has
+ * seen. A conversation the agent does not know (404, a new name) has no entries: its floor is what this page has seen, or 0.
+ * Any other failure throws: the send is then not made.
+ */
+async function floorOf(c) {
+	const seen = newest.get(c) ?? 0;
+	try {
+		const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?before=${NEWEST_BEFORE}&limit=1`);
+		const ids = (Array.isArray(j?.entries) ? j.entries : []).map((e) => e?.id).filter(Number.isSafeInteger);
+		return Math.max(seen, ...ids);
+	} catch (e) {
+		if (e instanceof ApiError && e.status === 404) return seen;
+		throw e;
+	}
+}
+/** Remember that entry `id` settled a send in conversation `c` (at most USED_MAX ids per conversation, the newest kept). */
+function markUsed(c, id) {
+	let set = used.get(c);
+	if (!set) used.set(c, (set = new Set()));
+	set.add(id);
+	if (set.size > USED_MAX) set.delete(Math.min(...set));
+}
+/** Is entry `e` the pending send `p` of conversation `c`: its own user entry (drafts.js isOwnEntry), and not one that has already
+ *  settled another send? */
+const claims = (c, e, p) => isOwnEntry(e, p) && !used.get(c)?.has(e.id);
+
+/** Send the open conversation's draft (Enter, the send button). Nothing happens while a send of it is out or unknown. The
+ *  conversation's newest entry is read first (floorOf): if that read fails, nothing is sent and the line says why. */
 async function send() {
 	const c = conv;
-	if (c === null || readOnlyLine(c)) return;
+	if (c === null || readOnlyLine(c) || preparing.has(c)) return;
 	syncField();
 	const d = draftOf(c);
 	if (d.pending) { paintState(); return; } // one at a time: Check or Retry the one already out
-	const text = d.text.trim();
+	const text = d.text.trim(), ctx = [...d.ctx];
 	if (!text) return;
-	d.pending = { request_id: crypto.randomUUID(), text: wireText(d.ctx, text), ctx: [...d.ctx], state: "sending", after: newest.get(c) ?? 0 };
-	outcome.delete(c); checks.delete(c);
+	preparing.add(c); outcome.delete(c); checks.delete(c);
+	paintState();
+	let after;
+	try { after = await floorOf(c); }
+	catch (e) {
+		preparing.delete(c);
+		outcome.set(c, { note: `not sent: the conversation could not be read (${String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " ")})` });
+		if (c === conv) paintState();
+		return;
+	}
+	preparing.delete(c);
+	d.pending = { request_id: crypto.randomUUID(), text: wireText(ctx, text), ctx, state: "sending", after };
 	lastSent.set(c, d.pending.text);
 	await post(c);
 }
@@ -271,7 +322,8 @@ async function check(c) {
 		for (let i = 0; i < CHECK_PAGES && !found; i++) {
 			const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?after=${from}&limit=${CHECK_PAGE}`);
 			const list = Array.isArray(j?.entries) ? j.entries : [];
-			found = list.some((e) => isOwnEntry(e, p));
+			const own = list.find((e) => claims(c, e, p));
+			if (own) { found = true; markUsed(c, own.id); }
 			const last = list.at(-1)?.id;
 			if (list.length < CHECK_PAGE || !Number.isSafeInteger(last) || last <= from) break;
 			from = last;
@@ -299,7 +351,7 @@ export function noteUserEntry(c, e) {
 	if (Number.isSafeInteger(e?.id)) newest.set(c, Math.max(newest.get(c) ?? 0, e.id));
 	if (e?.role === "user" && e.kind !== "pi.compaction" && typeof e.text === "string") lastSent.set(c, e.text);
 	const p = draftOf(c).pending;
-	if (p && isOwnEntry(e, p)) accept(c);
+	if (p && claims(c, e, p)) { markUsed(c, e.id); accept(c); }
 }
 
 // ---- askAbout (fleet selection bar, inspector, the 3D card, incident reports, explanations) ---------------------------------------
