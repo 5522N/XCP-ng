@@ -257,7 +257,7 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/conversations") return json(Object.fromEntries([...transcripts.keys()].map((k) => [k, MOCK_MISC.conversations[k] ?? transcripts.get(k).length])));
 		if (p === "/api/conversations/list") return json({ auto_days: 3, protected: PROTECTED, conversations: convRows() });
 		if (p === "/api/status") return json(MOCK_MISC.status);
-		if (p === "/api/approvals") return json(MOCK_MISC.approvals);
+		if (p === "/api/approvals") return approvalsFail.on ? json({ error: "mock: the broker did not answer" }, 502) : json(MOCK_MISC.approvals);
 		if (p === "/api/delegations") { if (delegationsDelay.ms) await delay(delegationsDelay.ms); return json(MOCK_MISC.delegations.filter((w) => !w.ended)); }
 		if (p === "/api/watch") return json(MOCK_MISC.watch);
 		// The passkeys page (served by serve-dev.mjs; ui-test audits its style): one placeholder credential, so the page
@@ -563,5 +563,18 @@ export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.v
 export const simFailing = new Set();
 /** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
 export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
+/** Test hook (Atlas Task 5): while `on`, GET /api/approvals answers 502, so the reviews tray's currency line can show a failed
+ *  read and the last good one (window.__mock.failApprovals(on)). */
+export const approvalsFail = { on: false };
+/** Test hook (Atlas Task 5): give a pending plan a new content digest (64 lower-case hex; a shorter hex string is repeated to 64
+ *  characters, so the card always has a usable digest), as the broker would after the plan's content changed. → true when found */
+export function setDigest(id, hex) {
+	const h = String(hex ?? "").toLowerCase();
+	if (!/^[0-9a-f]{1,64}$/.test(h)) throw new Error("setDigest: hex digits only");
+	const p = MOCK_MISC.approvals.pending.find((x) => x.id === id);
+	if (!p) return false;
+	p.digest = h.repeat(Math.ceil(64 / h.length)).slice(0, 64);
+	return true;
+}
 /** Test hook: change one VM's pending count, so a refresh has a real difference to apply. */
 export function setPending(vm, n) { const e = MOCK_INVENTORY.vms.find((x) => x.vm === vm); e.patch.pending = n; return true; }

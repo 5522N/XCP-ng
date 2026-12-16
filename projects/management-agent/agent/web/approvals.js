@@ -1,5 +1,5 @@
-// approvals.js: plans waiting for the owner (phase 5), shown above the transcript. Moved out of app.js in phase 9
-// with its logic unchanged.
+// approvals.js: the plan cards (phase 5): plans waiting for the owner, running host plans, open delegated windows and recent
+// decisions. Moved out of app.js in phase 9 with its logic unchanged.
 //
 // Roadmap 3.2 stage 2 (Task 5): the console approves NOTHING. Each card shows the plan as the broker lists it (the summary is
 // the broker's own text, every resolved argument a row, the first 8 hex of the content digest) and links to the broker's own
@@ -7,8 +7,17 @@
 // referrer), where the owner's Touch ID is checked by the broker against the plan it shows itself; the card names the 8 hex to
 // compare there. The only decision made here is deny (no passkey: a denial is always safe), and withdrawing an approved
 // plan that has not started under "recent decisions". No WebAuthn code is left in this file.
+//
+// Atlas phase 1 Task 5: this file keeps the card BUILDERS (planCard, runningCard, windowCard, recentBlock), STOP_VERBS and
+// STOP_WORDS (hostplans-ui-test reads them here) and the shared state; the container (the header's reviews tray, #approvals in
+// #reviews-tray), the header button and the dock strip are reviews.js's. reviews.js comes after this module in the bundle
+// order, so every refresh after an act here (deny, withdraw, revoke) goes through hooks.renderApprovals, which reviews.js
+// points at its refreshReviews. Recent plans and running cards show the decision, the execution and its verification on
+// three separate lines (spec §12, 001-05): "verification pending" until the fleet's inventory was collected after the plan
+// ended. Every server string is set as text.
 
 import { $, $$, h, api, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
+import { fleet } from "./model.js";
 import { every, pageHidden } from "./poll.js";
 
 // Atlas Task 4: the list and the open delegated windows are read separately (poll.js jobs in app.js: the list every 10 s, the
@@ -45,7 +54,7 @@ const STOP_WORDS = {
 		done: "The job lines show what the experiment does with it (a back-out, a stop at the next safe point, or a refusal during the back-out)." },
 };
 
-/** Deny one plan from its card (no passkey). The card is busy meanwhile (renderApprovals keeps it), and the answer is shown
+/** Deny one plan from its card (no passkey). The card is busy meanwhile (reviews.js keeps it across refreshes), and the answer is shown
  *  on it; a failure leaves a trace in the agent's log and gives the buttons back. */
 async function deny(p, card) {
 	const out = $(".outcome", card);
@@ -54,7 +63,7 @@ async function deny(p, card) {
 	try {
 		const r = await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "denied in the console" }) });
 		out.className = "outcome"; out.textContent = `Denied (${r.plan.status}). Nothing was changed.`;
-		setTimeout(renderApprovals, 1500);
+		setTimeout(() => hooks.renderApprovals(), 1500);
 	} catch (e) {
 		// Leave a trace in the agent's log (name and message only), so a failure can be diagnosed afterwards.
 		// (plain fetch, as before phase 9: api() would send the page to the login page on a 401 and hide the message below)
@@ -64,9 +73,20 @@ async function deny(p, card) {
 	} finally { approvals.busy.delete(p.id); }
 }
 
-function planCard(p) {
+/** W0.3 / roadmap 3.2: the first 8 hex of a plan's content digest (a 64-hex `digest`), or null when it has none usable. */
+export const digest8 = (p) => (/^[0-9a-f]{64}$/.test(String(p?.digest ?? "")) ? p.digest.slice(0, 8) : null);
+/** A pending card's key (Atlas Task 5, spec §12 001-05): plan id + the digest's first 8 hex ("none" without a digest). A card
+ *  is replaced, never patched, when its key changes. */
+export const planKey = (p) => `${p.id}:${digest8(p) ?? "none"}`;
+
+/**
+ * The card of a plan waiting for the owner. `opts.changedFrom` (8 hex, or "none") is the digest the owner first saw for this
+ * plan id: when it differs from the plan's own, the card says so at its top ("changed since you opened it"), so the owner
+ * compares the NEW digest on the broker page. The card can take the focus (tabindex -1: reviews.js openReview moves it there).
+ */
+export function planCard(p, opts = {}) {
 	// W0.3 / roadmap 3.2: the first 8 hex of the content digest, once (the digest row and the broker link both show it), or null.
-	const d8 = /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : null;
+	const d8 = digest8(p);
 	// Nested values (sandbox_create's quota_after object, over_quota array) are shown as JSON: String() would print
 	// "[object Object]" and hide the quota figures (E082). Plain values and null print as before.
 	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, v !== null && typeof v === "object" ? JSON.stringify(v) : String(v)]),
@@ -82,8 +102,10 @@ function planCard(p) {
 		h("a", { class: "broker-approve", href: `${BROKER_APPROVE}${p.id}`, target: "_blank", rel: "noopener noreferrer", text: "Approve in the broker window →" }),
 		h("span", { class: "muted", text: d8 ? `check it shows ${d8}` : "no digest to compare" }))
 		: h("div", { class: "broker-link" }, h("span", { class: "muted", text: `approve in the broker window: ${BROKER_APPROVE}` }));
-	const card = h("article", { class: "plan", "data-plan": p.id },
+	const changed = typeof opts.changedFrom === "string" && opts.changedFrom !== (d8 ?? "none");
+	const card = h("article", { class: `plan${changed ? " changed" : ""}`, "data-plan": p.id, "data-key": planKey(p), "data-digest": d8 ?? "none", tabindex: "-1" },
 		h("span", { class: "label", text: "| approval needed" }),
+		changed ? h("div", { class: "changed-note", role: "note", text: `changed since you opened it: the digest was ${opts.changedFrom}, it is now ${d8 ?? "none"}; compare the new one in the broker window` }) : null,
 		h("div", { class: "summary", text: p.summary }),
 		h("dl", {}, rows.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
 		brokerLink,
@@ -101,7 +123,7 @@ const JOB_LINES = 15, JOB_REFRESH_MS = 5000;
 
 /** The card of a running host plan: label, summary, status, the last job lines and, for host_maintenance and host_bios, Stop.
  *  Job lines may quote guest or iLO text: they are set with textContent only, never as markup. */
-function runningCard(p) {
+export function runningCard(p) {
 	const pre = h("pre", { class: "job-lines", text: "reading the job log…" });
 	// Not class "outcome": the approval cards' own outcome lines are found by that class (and by the tests), and this one is Stop's.
 	const out = h("div", { class: "stop-outcome", role: "status" });
@@ -115,14 +137,15 @@ function runningCard(p) {
 			out.className = "stop-outcome"; out.textContent = `Stop requested (${r.status ?? "ok"}). ${words.done}`;
 		} catch (e) { out.className = "stop-outcome error"; out.textContent = `Stop not done: ${e.message}`; ev.target.disabled = false; }
 	} }, "stop") : null;
-	const card = h("article", { class: "plan running", "data-plan": p.id },
+	const card = h("article", { class: "plan running", "data-plan": p.id, tabindex: "-1" },
 		h("span", { class: "label", text: "| running" }),
 		h("div", { class: "summary", text: p.summary }),
 		h("div", { class: "row" }, h("span", { class: "tag muted status", text: p.status }), h("span", { class: "hint mono", text: `${p.id} · since ${fmtDate(p.created)}` })),
+		planLines(p),
 		pre,
 		...(stopBtn ? [h("div", { class: "row" }, stopBtn, h("span", { class: "hint" }, words.hint))] : []),
 		out);
-	// `load(first)`: the very first read runs before the card is on the page (renderApprovals attaches it after one more
+	// `load(first)`: the very first read runs before the card is on the page (refreshReviews attaches it after one more
 	// await), so only later reads are skipped for a detached card; a hidden tab does not poll (as the list's own refresh).
 	const load = async (first) => {
 		if (!first && (!card.isConnected || pageHidden())) return;
@@ -154,46 +177,81 @@ export async function loadWindows() {
 	return approvals.windows;
 }
 
+// ---- decision, execution and verification (Atlas Task 5; spec §12, 001-05) ------------------------------------------------------
+const hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
+const timeOf = (iso) => { const t = Date.parse(iso ?? ""); return Number.isFinite(t) ? t : null; };
+/** When a plan ended: final_at, else decision.at (null when neither parses). The runtime evidence panel uses the same rule. */
+export const endOf = (p) => timeOf(p?.final_at ?? p?.decision?.at);
+/** The verification state of an executed plan against the fleet's last inventory collection: "verification pending" until the
+ *  inventory was collected after the plan ended, then "inventory read after it (HH:MM)"; "verification time unknown" when either
+ *  time is missing. (runtime.js's evidence panel shows the same words.) */
+export function verification(p) {
+	const end = endOf(p), inv = timeOf(fleet.inventory?.generated_at);
+	if (end === null || inv === null) return { word: "verification time unknown", cls: "" };
+	return inv > end ? { word: `inventory read after it (${hhmm(inv)})`, cls: "" } : { word: "verification pending", cls: "pending" };
+}
+const ENDED = new Set(["done", "failed", "interrupted"]);
+/** The three words of a plan: what was decided, what ran, and whether the fleet has been read since. Never inferred from the
+ *  model: from the broker's own record (status, decision.at, final_at or finished) and the inventory's collection time. */
+export function lineWords(p) {
+	const at = (t) => (t === null ? "" : ` ${hhmm(t)}`);
+	const decided = timeOf(p.decision?.at), ended = timeOf(p.final_at ?? p.finished) ?? endOf(p), started = timeOf(p.created);
+	const s = String(p.status ?? "");
+	const decision = s === "pending" ? "waiting for your decision" : s === "denied" ? `denied${at(decided)}` : s === "expired" ? "expired without a decision"
+		: ["approved", "executing", "running", "done", "failed", "interrupted"].includes(s) ? `approved${at(decided)}` : s || "unknown";
+	const exec = s === "done" ? `executed${at(ended)}` : s === "failed" ? `failed${at(ended)}` : s === "interrupted" ? `interrupted${at(ended)}`
+		: s === "executing" || s === "running" ? `running since${at(started) || " an unknown time"}` : s === "approved" ? (typeof p.held === "string" ? `not started: ${p.held}` : "not started yet")
+		: s === "pending" ? "not started" : "not run";
+	const v = ENDED.has(s) ? verification(p) : { word: s === "executing" || s === "running" ? "verification after it ends" : "nothing to verify", cls: "" };
+	return { decision, exec, verify: v.word, verifyCls: v.cls };
+}
+/** The three lines as elements (class rv-decision, rv-exec, rv-verify; each on its own line). */
+export function planLines(p) {
+	const w = lineWords(p);
+	const box = h("div", { class: "rv-lines" },
+		h("div", { class: "rv-line rv-decision", text: w.decision }),
+		h("div", { class: "rv-line rv-exec", text: w.exec }),
+		h("div", { class: `rv-line rv-verify ${w.verifyCls}`.trim(), text: w.verify }));
+	box.__plan = p;
+	return box;
+}
+/** Repaint the verification line of every plan on the page (after a fleet read: the inventory may now be newer). */
+export function repaintVerification(root = document) {
+	for (const box of $$(".rv-lines", root)) {
+		if (!box.__plan) continue;
+		const w = lineWords(box.__plan), el = $(".rv-verify", box);
+		if (el && el.textContent !== w.verify) { el.textContent = w.verify; el.className = `rv-line rv-verify ${w.verifyCls}`.trim(); }
+	}
+}
+
+// ---- the other builders -----------------------------------------------------------------------------------------------------------
+const statusTag = (s) => h("span", { class: `tag ${s === "done" ? "" : s === "failed" || s === "interrupted" ? "bad" : "muted"}`, text: s });
+
 /**
- * Draw the cards. `opts.list` (default true) re-reads the broker's list; `opts.windows` (default true) re-reads the open windows.
- * An explicit act (a deny, a revoke, the agent waiting) re-reads both; the scheduler's jobs re-read one each and draw from the
- * other's last answer. A failed list read leaves the cards as they are.
+ * "recent decisions · N": the broker's recent plans (newest first), each with its status, summary and time, its decision,
+ * execution and verification lines, and Withdraw for an approved plan that has not started yet. null when there are none.
  */
-export async function renderApprovals(opts = {}) {
-	const list = opts.list !== false, windows = opts.windows !== false;
-	let a = approvals.last;
-	if (list) { try { a = await api("/api/approvals"); } catch { if (windows) await loadWindows(); return; } }
-	if (windows) await loadWindows();
-	if (!a) return; // no list read yet: the windows alone are kept for the next draw
-	approvals.last = a; approvals.pending = a.pending ?? []; approvals.recent = a.recent ?? [];
-	hooks.approvalsChanged?.(a);
-	const box = $("#approvals");
-	// Keep cards with a deny in flight; rebuild the rest from the broker's list.
-	const keep = new Map($$(".plan", box).filter((c) => approvals.busy.has(c.dataset.plan)).map((c) => [c.dataset.plan, c]));
-	const cards = a.pending.map((p) => keep.get(p.id) ?? planCard(p));
-	// Running host plans come after the approval cards.
-	// A card already on the page is kept (its job lines, timer and any Stop answer stay); only its status tag is refreshed.
-	const keptRun = new Map($$(".plan.running", box).map((c) => [c.dataset.plan, c]));
-	const runCards = (a.running ?? []).map((p) => { const c = keptRun.get(p.id); if (!c) return runningCard(p); $(".status", c).textContent = p.status; return c; });
-	const statusTag = (s) => h("span", { class: `tag ${s === "done" ? "" : s === "failed" || s === "interrupted" ? "bad" : "muted"}`, text: s });
-	const recent = a.recent.length ? h("details", { class: "recent-plans" }, h("summary", { text: `recent decisions · ${a.recent.length}` }),
-		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: typeof p.held === "string" ? `${p.summary} · ${p.held}` : p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) }),
-			// An approved plan that has not started yet (waiting for the agent or the lock) can still be withdrawn.
-			h("td", {}, p.status === "approved" ? h("button", { class: "btn ghost", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "withdrawn in the console" }) }).catch(() => {}); renderApprovals(); } }, "withdraw") : null)))))) : null;
-	// Phase 10 stage 3: open delegated windows, each with its time left and a Revoke button (no Touch ID: closing a window
-	// is always safe, like a denial). A broker without windows answers an error: nothing is shown then.
-	const winCards = approvals.windows.map((w) => h("article", { class: "plan window", "data-window": w.id },
+export function recentBlock(recent) {
+	if (!recent?.length) return null;
+	return h("details", { class: "recent-plans" }, h("summary", { text: `recent decisions · ${recent.length}` }),
+		h("div", { class: "rv-list" }, recent.map((p) => h("div", { class: "rv-plan", "data-plan": String(p.id ?? "") },
+			h("div", { class: "rv-head" }, statusTag(p.status),
+				h("span", { class: "rv-summary", text: typeof p.held === "string" ? `${p.summary} · ${p.held}` : p.summary }),
+				h("span", { class: "mono hint", text: fmtDate(p.decision?.at ?? p.created) }),
+				// An approved plan that has not started yet (waiting for the agent or the lock) can still be withdrawn.
+				p.status === "approved" ? h("button", { class: "btn ghost", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "withdrawn in the console" }) }).catch(() => {}); hooks.renderApprovals(); } }, "withdraw") : null),
+			planLines(p)))));
+}
+
+/** Phase 10 stage 3: an open delegated window, with its time left and a Revoke button (no Touch ID: closing a window is always
+ *  safe, like a denial). */
+export function windowCard(w) {
+	return h("article", { class: "plan window", "data-window": w.id },
 		h("span", { class: "label", text: "| delegated window open" }),
 		h("div", { class: "summary", text: `Conversation "${w.conversation}" may set up and run commands on ${w.vms.map((v) => v.name).join(", ")} without asking.${w.note ? ` (${w.note})` : ""}` }),
 		h("div", { class: "row" },
-			h("button", { class: "btn", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/delegations/${w.id}/revoke`, { method: "POST", body: JSON.stringify({ reason: "revoked in the console" }) }).catch(() => {}); renderApprovals(); } }, "revoke now"),
-			h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`))));
-	const open = $(".recent-plans", box)?.open;
-	box.replaceChildren(...winCards, ...cards, ...runCards, ...(recent ? [recent] : []));
-	if (open && recent) recent.open = true;
-	box.hidden = !winCards.length && !cards.length && !runCards.length && !recent;
-	// The header's approvals chip (index.html, a fixed element since Atlas Task 4: runtime.js lays the chips out).
-	const tag = $("#approval-tag");
-	if (tag) { tag.hidden = !a.pending.length; tag.textContent = a.pending.length ? `approvals · ${a.pending.length}` : ""; }
+			h("button", { class: "btn", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/delegations/${w.id}/revoke`, { method: "POST", body: JSON.stringify({ reason: "revoked in the console" }) }).catch(() => {}); hooks.renderApprovals(); } }, "revoke now"),
+			h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`)));
 }
+// The countdowns: a plain 1 s timer that asks the server nothing (poll.js's rule: only reads go through every()).
 setInterval(() => $$("#approvals .countdown").forEach((el) => { el.textContent = left(el.dataset.expires); }), 1000);

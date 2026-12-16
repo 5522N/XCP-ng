@@ -12,7 +12,8 @@
 //   poll.js        the ONE poll scheduler: every periodic read is a named job (Atlas Task 4; the idle budget, spec §12)
 //   runtime.js     the header's runtime pair (stream, agent) and status chips, the evidence panel, the shared reads (Task 4)
 //   panels.js      host / backups / log / watch tabs (and panelCache, the shared reads' copies)
-//   approvals.js   plans waiting for the owner (approved with Touch ID in the broker window; deny here)
+//   approvals.js   plan cards: waiting for the owner (approved with Touch ID in the broker window; deny here), running, recent
+//   reviews.js     the reviews tray (header button, popover holding the cards, the Agent dock's strip; Atlas Task 5)
 //   digest.js      DIGEST tab: the live view since the owner last looked, and the stored daily and weekly digests
 //   audit.js       AUDIT tab (roadmap 3.2): the broker's signed audit trail, its verification and the last records (read only)
 //   memory.js      MEMORY tab (roadmap 3.3): the confirmed incident memory triage reads and cites, open drafts' count (read only)
@@ -37,7 +38,8 @@ import { $, h, api, md, openStream, hooks, ago, initMotion, selection } from "./
 import { initDock, setDockMode, notify } from "./dock.js";
 import { renderFleet, fleetReady, refreshAvailability } from "./fleet.js";
 import { initInspector, refreshInspector, inspectorOpen } from "./inspector.js";
-import { approvals, renderApprovals } from "./approvals.js";
+import { approvals } from "./approvals.js";
+import { initReviews, refreshReviews, pulseOnce } from "./reviews.js";
 import { fleet, loadFleet } from "./model.js";
 import { every } from "./poll.js";
 import { initRuntime, setStream, noteStreamEvent, setAgent } from "./runtime.js";
@@ -51,7 +53,7 @@ import { initShell, showView, currentView, refreshView } from "./shell.js";
 // starts, without its remembered settings.
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-const state = { conv: lsGet("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConv: null, newConvTries: 0, retryMs: 3000 };
+const state = { conv: lsGet("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConv: null, newConvTries: 0, retryMs: 3000, sleeping: false };
 
 // Archiving (agent src/archive.ts, owner's request 2026-12-04): archived conversations are hidden from the main list
 // and shown under a collapsed "archived · N" list; nothing is deleted. The agent archives conversations unused for 3 days
@@ -149,8 +151,13 @@ function renderLive(live) {
 	if (live.compacting) kids.push(h("div", { class: "tools", text: `↻ compacting the conversation (${live.compacting})` }));
 	if (live.retry) kids.push(h("div", { class: "tools", text: `↻ model request failed, retrying: ${live.retry}` }));
 	// A parked change tool ("sleeping") is either waiting for the owner (a pending plan is shown above) or polling its job.
-	const what = (x) => x.status === "sleeping" ? (approvals.pending.length ? "waiting for your approval (above)" : "waiting (job running or approval settling)") : x.status;
-	if (running.some((x) => x.status === "sleeping")) renderApprovals({ windows: false });
+	const what = (x) => x.status === "sleeping" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)") : x.status;
+	// A parked change tool: re-read the plans (its card may be new) and, on the change INTO sleeping only, pulse the header's
+	// reviews count once (Atlas Task 5: renderLive runs on every live event, so a pulse per event would loop).
+	const sleeping = running.some((x) => x.status === "sleeping");
+	if (sleeping) refreshReviews({ windows: false });
+	if (sleeping && !state.sleeping) pulseOnce();
+	state.sleeping = sleeping;
 	if (running.length) kids.push(h("div", { class: "tools", text: running.map((x) => `↻ ${x.name}${x.status ? ` · ${what(x)}` : ""}`).join("   ") }));
 	kids.push(h("div", { class: "partial" }, live.partial ?? "", h("span", { class: "cursor" })));
 	box.replaceChildren(...kids);
@@ -178,6 +185,7 @@ function openConversation(name) {
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
 	state.stream?.close();
 	setAgent(null); // the new stream's first live event says what the agent is doing in this conversation
+	state.sleeping = false; // (a parked tool in the new conversation pulses the reviews count again)
 	connect();
 	loadConversations().catch(() => {});
 }
@@ -269,15 +277,15 @@ async function refreshFleet() {
 	document.dispatchEvent(new Event("vmh:shared"));
 }
 function startJobs() {
-	every("approvals", 10_000, () => renderApprovals({ windows: false }), { defer: true }); // a local file read at the broker: cheap
-	every("delegations", 30_000, () => renderApprovals({ list: false }), { defer: true });
+	every("approvals", 10_000, () => refreshReviews({ windows: false }), { defer: true }); // a local file read at the broker: cheap
+	every("delegations", 30_000, () => refreshReviews({ list: false }), { defer: true });
 	every("conversations", 30_000, () => loadConversations(), { when: agentShown, defer: true });
 	every("fleet", 60_000, refreshFleet, { when: fleetWanted, defer: true });
 	every("availability", 300_000, refreshAvailability, { when: fleetWanted, defer: true });
 	every("view", 60_000, () => refreshView(), { when: () => !["environment", "fleet", "network", "log", "signals"].includes(currentView()), defer: true });
 }
 
-hooks.renderApprovals = renderApprovals;
+// (hooks.renderApprovals and hooks.openReview: reviews.js initReviews sets them.)
 hooks.askAbout = askAbout;
 // roadmap 3.6: an explanation panel's link to its explain-… conversation. An explicit open of a conversation, so the dock shows
 // the Agent (Atlas Task 2), or the link would seem to do nothing while the dock shows the Inspector.
@@ -347,10 +355,11 @@ $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidit
 initShell();
 initMotion();
 initDock(); initInspector();
+initReviews(); // the reviews button, tray and strip (Atlas Task 5)
 initRuntime(); // the chips and their reads (status, lock, health, Watch count, host: at the scheduler's next tick)
 await loadConversations().catch(() => {});
 openConversation(state.conv);
 showView(currentView());
-renderApprovals(); // the list and the windows, once at start; then the scheduler's jobs
+refreshReviews(); // the list and the windows, once at start; then the scheduler's jobs
 // Every periodic read from here on is a poll.js job: none while the page is hidden, each re-read once when it is visible again.
 startJobs();

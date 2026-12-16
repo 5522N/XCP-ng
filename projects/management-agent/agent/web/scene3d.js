@@ -45,7 +45,8 @@
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection } from "./core.js";
 import { fleet, loadFleet, ISSUES } from "./model.js";
 import { every, pageHidden } from "./poll.js";
-import { approvals, renderApprovals } from "./approvals.js";
+import { approvals } from "./approvals.js";
+import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
@@ -290,7 +291,7 @@ async function gather(mode = "due") {
 	}
 	get("backups", () => view("backups")); get("patch", () => view("patch-status"));
 	// vmh:refresh re-reads the shared sources too (the mock-up's simulation changes the lock and the plans), through their owners.
-	if (mode === "all") jobs.push(Promise.resolve(hooks.refreshShared?.()).catch(() => {}), renderApprovals({ windows: false }).catch(() => {}));
+	if (mode === "all") jobs.push(Promise.resolve(hooks.refreshShared?.()).catch(() => {}), refreshReviews({ windows: false }).catch(() => {}));
 	await Promise.all(jobs);
 	takeShared();
 	if (mode === "due" || mode === "own" || mode === "first" || mode === "all") pollStats(); // in the background: the scene is redrawn when stats arrive

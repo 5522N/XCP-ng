@@ -1,0 +1,203 @@
+// reviews.js: the reviews tray (Atlas phase 1 Task 5; spec §4.1 and §12, 001-05; ruling T5-a).
+//
+// What it owns:
+//   #reviews-btn   the header's reviews button: "reviews · N" (N = plans waiting for the owner). It REPLACED Task 4's
+//                  #approval-tag (one header item, not two): a chip of the status row (#status-tags, data-rank 10), so
+//                  runtime.js folds it last with the window and the lock. It stays on show with 0 pending ("reviews · 0",
+//                  muted), because the tray also holds Stop, Revoke and Withdraw. A click opens the tray; it never switches
+//                  the dock.
+//   #reviews-tray  a non-modal popover under the button (a disclosure: aria-expanded, Esc closes it and the focus returns to
+//                  the button, a pointerdown outside closes it). It holds the currency line ("current broker record, read
+//                  HH:MM:SS"; after a failed read, when that was and when the last good read was), a note line (openReview's
+//                  answer) and #approvals: the open delegated windows, the plans waiting (approvals.js planCard), the running
+//                  host plans (runningCard, with Stop) and "recent decisions" (recentBlock), as before Task 5.
+//   #review-strip  one line at the top of the Agent dock: "1 review waiting: <summary> → open" ("no reviews waiting" when
+//                  none). Its row is reserved (a fixed height in shell.css), so the transcript never moves when it changes.
+//
+// Cards are keyed by plan id + digest (approvals.js planKey). A card whose key and contents are unchanged is KEPT across
+// refreshes (the focus and a half-read card survive the 10 s read); a card whose digest changed is replaced by a new one that
+// says "changed since you opened it" with both digests' first 8 hex. "Opened" is the first digest this page saw for the plan
+// id; the note stays on the card while the plan is pending. A card with a deny in flight is always kept (approvals.busy).
+//
+// Reads: refreshReviews({ list, windows }) is what the scheduler's jobs call (app.js: "approvals" every 10 s with the list only,
+// "delegations" every 30 s with the windows only), and what an act calls through hooks.renderApprovals (both). The tray adds
+// no read of its own: opening it shows the last read; openReview(id) re-reads once, because a plan chip must open the CURRENT
+// broker record. Safety: every broker string is set as text; there is no approve button anywhere and the only link is
+// approvals.js's broker-window link, built only for a plan id matching PLAN_ID_RE.
+
+import { $, $$, h, api, hooks, PLAN_ID_RE, reducedMotion, disclosure } from "./core.js";
+import { approvals, planCard, planKey, runningCard, windowCard, recentBlock, loadWindows, repaintVerification } from "./approvals.js";
+
+const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
+/** One line of text: control characters replaced (the strip shows a broker summary on one line). */
+const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
+
+/** The tray's own state: when the list was last read well (ms) and when a read last failed (null after a good one); the first
+ *  digest seen per pending plan id (the "changed since you opened it" rule); the last recent list drawn (to keep its block). */
+const rv = { readAt: null, failedAt: null, first: new Map(), recentSig: null, seq: 0, taken: 0 };
+let showTray = () => {};
+
+// ---- the currency line, the note, the header button and the strip ----------------------------------------------------------------
+function paintCurrency() {
+	const el = $("#reviews-tray .reviews-currency"); if (!el) return;
+	const text = rv.failedAt !== null
+		? `the broker record could not be read at ${hhmmss(rv.failedAt)}; ${rv.readAt !== null ? `last good read ${hhmmss(rv.readAt)}` : "no good read yet"}`
+		: rv.readAt !== null ? `current broker record, read ${hhmmss(rv.readAt)}` : "broker record not read yet";
+	el.textContent = text;
+	el.classList.toggle("warn", rv.failedAt !== null);
+}
+function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.textContent = text; n.hidden = !text; } }
+/** "reviews · N": text changed only when it differs (runtime.js lays the row out again on every text change) and classes
+ *  toggled, never replaced (runtime.js marks a folded chip with chip-off). */
+function paintButton(n) {
+	const b = $("#reviews-btn"); if (!b) return;
+	const t = `reviews · ${n}`;
+	if (b.textContent !== t) b.textContent = t;
+	b.classList.toggle("warn", n > 0); b.classList.toggle("muted", n === 0);
+	b.title = n ? `${n} plan${n === 1 ? "" : "s"} waiting for your decision (approve in the broker window; deny here)` : "No plan waits for your decision: running plans, windows and recent decisions are in the tray";
+}
+function paintStrip(pending) {
+	const s = $("#review-strip"); if (!s) return;
+	const n = pending.length;
+	s.classList.toggle("empty", !n);
+	if (!n) { s.replaceChildren(h("span", { class: "hint", text: "no reviews waiting" })); return; }
+	s.replaceChildren(
+		h("span", { class: "rs-count", text: `${n} review${n === 1 ? "" : "s"} waiting: ` }),
+		h("span", { class: "rs-summary", title: oneLine(pending[0].summary), text: oneLine(pending[0].summary) }),
+		" ",
+		h("button", { type: "button", class: "btn ghost rs-open", "aria-controls": "reviews-tray", onclick: () => showTray(true) }, "→ open"));
+}
+
+// ---- drawing ------------------------------------------------------------------------------------------------------------------------
+/** A pending card's contents apart from its key: a kept card is rebuilt when any of these change (the quiet-hours start, the
+ *  expiry, the resolved arguments). */
+const sig = (p) => JSON.stringify([p.summary, p.verb, p.resolved ?? null, p.starts ?? null, p.expires ?? null, p.key ?? null, p.created ?? null]);
+/** Replace the box's children only when the list of nodes differs: moving a kept node out and back would drop its focus. */
+function setKids(box, kids) {
+	const now = [...box.children];
+	if (now.length === kids.length && now.every((n, i) => n === kids[i])) return;
+	box.replaceChildren(...kids);
+}
+function draw(a) {
+	approvals.last = a; approvals.pending = a.pending ?? []; approvals.recent = a.recent ?? [];
+	hooks.approvalsChanged?.(a);
+	const box = $("#approvals");
+	paintButton(approvals.pending.length);
+	paintStrip(approvals.pending);
+	if (!box) return;
+	// "changed since you opened it": the first digest seen per pending plan id; ids that left the list are forgotten.
+	const ids = new Set(approvals.pending.map((p) => p.id));
+	for (const id of [...rv.first.keys()]) if (!ids.has(id)) rv.first.delete(id);
+	const old = new Map($$(":scope > article.plan[data-key]", box).map((c) => [c.dataset.plan, c]));
+	const cards = approvals.pending.map((p) => {
+		const key = planKey(p), d8 = key.slice(key.lastIndexOf(":") + 1);
+		if (!rv.first.has(p.id)) rv.first.set(p.id, d8);
+		const c = old.get(p.id);
+		if (c && approvals.busy.has(p.id)) return c; // a deny in flight: keep the card and its outcome line
+		if (c && c.dataset.key === key && c.__sig === sig(p)) return c;
+		const card = planCard(p, { changedFrom: rv.first.get(p.id) });
+		card.__sig = sig(p);
+		return card;
+	});
+	// Running host plans come after the approval cards. A card already on the page is kept (its job lines, timer and any Stop
+	// answer stay); only its status tag is refreshed.
+	const keptRun = new Map($$(":scope > article.plan.running", box).map((c) => [c.dataset.plan, c]));
+	const runCards = (a.running ?? []).map((p) => { const c = keptRun.get(p.id); if (!c) return runningCard(p); const st = $(".status", c); if (st.textContent !== p.status) st.textContent = p.status; return c; });
+	// Open delegated windows first; a window card whose contents are unchanged is kept (its Revoke keeps the focus).
+	const keptWin = new Map($$(":scope > article.plan.window", box).map((c) => [c.dataset.window, c]));
+	const winCards = approvals.windows.map((w) => {
+		const ws = JSON.stringify([w.conversation, w.vms, w.note ?? null, w.end]), c = keptWin.get(w.id);
+		if (c && c.__sig === ws) return c;
+		const card = windowCard(w); card.__sig = ws; return card;
+	});
+	// Recent decisions: kept while the broker's list is unchanged (the details' open state and a Withdraw's focus stay).
+	const rs = JSON.stringify(approvals.recent);
+	let recent = $(":scope > .recent-plans", box);
+	if (!recent || rs !== rv.recentSig) {
+		const open = recent?.open;
+		recent = recentBlock(approvals.recent);
+		if (recent && open) recent.open = true;
+		rv.recentSig = rs;
+	}
+	const empty = !winCards.length && !cards.length && !runCards.length && !recent;
+	setKids(box, empty ? [$(":scope > .reviews-empty", box) ?? h("div", { class: "hint reviews-empty", text: "Nothing waits for you: no plan pending or running, and no delegated window open." })]
+		: [...winCards, ...cards, ...runCards, ...(recent ? [recent] : [])]);
+	repaintVerification(box);
+}
+
+/**
+ * Re-read and redraw. `opts.list` (default true) re-reads the broker's list; `opts.windows` (default true) re-reads the open
+ * windows. The scheduler's jobs re-read one each and draw from the other's last answer; an explicit act re-reads both. A failed
+ * list read keeps the cards as they are and says so on the currency line (with the last good read's time).
+ */
+export async function refreshReviews(opts = {}) {
+	const list = opts.list !== false, windows = opts.windows !== false;
+	if (list) {
+		// Reads may overlap (the 10 s job, the 30 s windows job, an act, a parked tool, the scene's refresh) and answer out of
+		// order: only an answer newer than the last one taken is kept, so an older answer never draws over a newer one.
+		const my = ++rv.seq;
+		try {
+			const got = await api("/api/approvals");
+			if (my > rv.taken) { rv.taken = my; approvals.last = got; rv.readAt = Date.now(); rv.failedAt = null; }
+		} catch { if (my > rv.taken) { rv.failedAt = Date.now(); paintCurrency(); } if (windows) await loadWindows(); return; }
+	}
+	if (windows) await loadWindows();
+	paintCurrency();
+	// The list as it stands NOW (after the awaits): a windows-only refresh must not draw a list it took before a newer read
+	// landed (it would put a stale count back on the button).
+	const a = approvals.last;
+	if (!a) return; // no list read yet: the windows alone are kept for the next draw
+	draw(a);
+}
+
+/**
+ * Open the tray on one plan: re-read the broker's list, then move the focus to its card (pending or running), or say
+ * "p-… is no longer pending (<status>)" when the broker lists it under recent decisions, or "p-… is not in the current list".
+ * The id is checked against PLAN_ID_RE first (it may come from model text): anything else only says "not a plan id", and no
+ * selector is ever built from it.
+ */
+export async function openReview(planId) {
+	const id = String(planId ?? "");
+	showTray(true);
+	if (!PLAN_ID_RE.test(id)) { setNote("not a plan id"); return; }
+	setNote("");
+	await refreshReviews();
+	const card = $$("#approvals > article.plan").find((c) => c.dataset.plan === id);
+	if (card) { card.scrollIntoView({ block: "nearest" }); card.focus({ preventScroll: true }); return; }
+	const r = approvals.recent.find((p) => p?.id === id);
+	setNote(r ? `${id} is no longer pending (${String(r.status ?? "unknown")})` : `${id} is not in the current list`);
+}
+
+/** Pulse the header button once (a parked change tool is waiting; app.js calls it on the change INTO sleeping only). One CSS
+ *  animation; none at all while motion is off or reduced. A pulse already running is not restarted. */
+export function pulseOnce() {
+	const b = $("#reviews-btn");
+	if (!b || reducedMotion() || b.classList.contains("pulse")) return;
+	b.classList.add("pulse");
+	const end = () => b.classList.remove("pulse");
+	b.addEventListener("animationend", end, { once: true });
+	setTimeout(end, 2000); // (in case the animation never ran: a folded chip is not displayed)
+}
+
+/** The tray's state for other modules and tests. */
+export const reviewState = () => ({ pending: approvals.pending.length, readAt: rv.readAt, failedAt: rv.failedAt });
+
+/** Anchor the tray under the button: its right edge under the button's (the folded button: under +N). */
+function place() {
+	const tray = $("#reviews-tray"), top = tray?.offsetParent;
+	if (!tray || !top) return;
+	const b = $("#reviews-btn"), anchor = b && b.getClientRects().length ? b : $("#chip-more") ?? b;
+	const right = Math.max(8, top.getBoundingClientRect().right - (anchor?.getBoundingClientRect().right ?? 0));
+	tray.style.setProperty("--tray-right", `${Math.round(right)}px`);
+}
+
+/** Wire the button, the tray and the strip (once, at start; app.js then reads the list once). */
+export function initReviews() {
+	hooks.renderApprovals = refreshReviews;
+	hooks.openReview = openReview;
+	showTray = disclosure($("#reviews-btn"), $("#reviews-tray"), place, () => setNote(""));
+	// A fleet read may bring an inventory newer than an executed plan: the verification lines follow without a read of their own.
+	document.addEventListener("vmh:shared", () => repaintVerification($("#approvals") ?? document));
+	window.addEventListener("resize", () => { if (!$("#reviews-tray")?.hidden) place(); });
+	paintButton(0); paintStrip([]); paintCurrency();
+}

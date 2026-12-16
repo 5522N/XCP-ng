@@ -1410,6 +1410,7 @@ if (process.env.UI_SHOT_DIR) {
 		const r = await send("Page.captureScreenshot", { format: "png" });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `audit-${theme}.png`), Buffer.from(r.result.data, "base64"));
 		await go(`file://${MOCK}#theme=${theme}&tab=fleet`, 2600);
+		await ev(`(document.querySelector("#reviews-tray").hidden && document.querySelector("#reviews-btn").click(), true)`); await wait(200); // Atlas Task 5: the card lives in the tray
 		const bx = await ev(`(() => { const e = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); e.scrollIntoView({ block: "start" }); const r = e.getBoundingClientRect(); return { x: r.x, y: Math.max(0, r.y), w: r.width, h: Math.min(r.height, innerHeight - Math.max(0, r.y)) }; })()`);
 		const c = await send("Page.captureScreenshot", { format: "png", clip: { x: bx.x, y: bx.y, width: bx.w, height: bx.h, scale: 1 } });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `approval-card-${theme}.png`), Buffer.from(c.result.data, "base64"));
@@ -1909,7 +1910,7 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 		const clipped = on.filter((c, i) => (c.id !== "chip-agent" && (boxes[i].left < r.left - 0.5 || boxes[i].right > r.right + 0.5)) || c.scrollWidth > c.clientWidth + 1).map((c) => c.id || c.textContent);
 		const overlap = boxes.some((b, i) => boxes.some((o, j) => j > i && b.left < o.right - 0.5 && o.left < b.right - 0.5));
 		const off = all.filter((c) => c.classList.contains("chip-off")).map((c) => c.textContent);
-		const safe = ["approval-tag", "chip-window", "chip-lock"].filter((id) => { const c = document.querySelector("#" + id); return !c || c.classList.contains("chip-off") || !c.getClientRects().length; });
+		const safe = ["reviews-btn", "chip-window", "chip-lock"] /* ruling T5-a: #reviews-btn replaced #approval-tag */.filter((id) => { const c = document.querySelector("#" + id); return !c || c.classList.contains("chip-off") || !c.getClientRects().length; });
 		const detail = document.querySelector("#chip-overflow .ov-detail")?.textContent ?? null;
 		const more = document.querySelector("#chip-more"), moreOn = !!more && more.getClientRects().length > 0;
 		const listed = [...document.querySelectorAll("#chip-overflow .ov-item")].map((e) => e.textContent);
@@ -1985,6 +1986,135 @@ await t3section("evidence", async () => {
 	check("evidence: once the inventory is newer than the plan's end, the plan reads 'inventory read after it'", /inventory read after it/.test(just2 ?? ""), just2 ?? "no row");
 	await key("Escape"); await wait(150);
 	check("evidence: Esc closes the panel and focus returns to its button", (await ev(`document.querySelector("#evidence").hidden`)) === true && (await ev(`document.activeElement?.id ?? null`)) === "runtime-btn");
+});
+
+// ---- Atlas phase 1 Task 5: the reviews tray (spec §4.1 and §12, 001-05; ruling T5-a) ---------------------------------------------
+// The header's #reviews-btn (it replaced Task 4's #approval-tag: one item, in the safety set that folds last) opens a non-modal
+// popover #reviews-tray holding #approvals (the existing cards: deny, withdraw, revoke and Stop unchanged). The tray says how current
+// it is; cards are keyed by plan id + digest; recent plans show decision, execution and verification on separate lines; the Agent
+// dock has a one-line strip #review-strip (a reserved row: the transcript never moves) and a sleeping tool pulses the count once.
+const T5_TRAY = `document.querySelector("#reviews-tray")`;
+const t5open = async () => { if (await ev(`${T5_TRAY}?.hidden !== false`)) { await ev(`document.querySelector("#reviews-btn").click(), true`); await wait(200); } };
+const t5wake = async (ms = 2000) => { await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(ms); };
+await t3section("reviews: header and tray", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	const b0 = await ev(`(() => { const b = document.querySelector("#reviews-btn"); if (!b) return null; return { text: b.textContent, inRow: b.parentElement?.id === "status-tags", shown: b.getClientRects().length > 0 && !b.classList.contains("chip-off"), rank: b.dataset.rank, exp: b.getAttribute("aria-expanded"), ctl: b.getAttribute("aria-controls"), old: !!document.querySelector("#approval-tag") }; })()`);
+	// With nothing pending the button stays (the tray still holds Stop, revoke and withdraw), and says 0.
+	await ev(`(window.__t5pending = window.__mock.misc.approvals.pending, window.__mock.misc.approvals.pending = [], true)`); await t5wake();
+	const b1 = await ev(`(() => { const b = document.querySelector("#reviews-btn"); return { text: b.textContent, shown: b.getClientRects().length > 0 && !b.classList.contains("chip-off") }; })()`);
+	await ev(`(window.__mock.misc.approvals.pending = window.__t5pending, true)`); await t5wake();
+	check("reviews: the header button shows the pending count and stays in the header",
+		!!b0 && b0.text === "reviews · 1" && b0.inRow && b0.shown && b0.rank === "10" && b0.exp === "false" && b0.ctl === "reviews-tray" && !b0.old && b1.text === "reviews · 0" && b1.shown
+		&& (await ev(`document.querySelector("#reviews-btn").textContent`)) === "reviews · 1", JSON.stringify({ b0, b1 }));
+	// The tray: a non-modal popover (aria-expanded), opened by the button; Esc closes it and the focus returns to the button.
+	await ev(`(document.querySelector("#reviews-btn").focus(), document.querySelector("#reviews-btn").click(), true)`); await wait(200);
+	const o = await ev(`(() => { const t = ${T5_TRAY}; return { exp: document.querySelector("#reviews-btn").getAttribute("aria-expanded"), shown: !!t && !t.hidden && t.getClientRects().length > 0, holds: !!t?.querySelector("#approvals"), modal: t?.getAttribute("aria-modal") ?? null,
+		card: (() => { const c = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); return !!c && c.getClientRects().length > 0 && [...c.querySelectorAll("button")].some((x) => x.textContent === "deny"); })() }; })()`);
+	await key("Escape"); await wait(150);
+	const s = { exp: await ev(`document.querySelector("#reviews-btn").getAttribute("aria-expanded")`), hidden: await ev(`${T5_TRAY}.hidden`), focus: await ev(`document.activeElement?.id ?? null`) };
+	check("reviews: the button opens the tray (a non-modal popover holding #approvals with the cards on show); Esc closes it and focus returns to the button",
+		o.exp === "true" && o.shown && o.holds && o.modal !== "true" && o.card && s.exp === "false" && s.hidden === true && s.focus === "reviews-btn", JSON.stringify({ o, s }));
+});
+await t3section("reviews: currency line", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await t5open();
+	const c0 = await ev(`document.querySelector("#reviews-tray .reviews-currency")?.textContent ?? null`);
+	await ev(`window.__mock.failApprovals(true)`); await t5wake(2500);
+	const c1 = await ev(`document.querySelector("#reviews-tray .reviews-currency")?.textContent ?? null`);
+	await ev(`window.__mock.failApprovals(false)`); await t5wake(2500);
+	const c2 = await ev(`document.querySelector("#reviews-tray .reviews-currency")?.textContent ?? null`);
+	const good = /^current broker record, read (\d\d:\d\d:\d\d)$/.exec(c0 ?? "");
+	check("reviews: the tray says 'current broker record, read HH:MM:SS'; after a failed read it says when the last good read was",
+		!!good && /^the broker record could not be read at \d\d:\d\d:\d\d; last good read \d\d:\d\d:\d\d$/.test(c1 ?? "") && (c1 ?? "").endsWith(`last good read ${good[1]}`) && /^current broker record, read \d\d:\d\d:\d\d$/.test(c2 ?? ""), JSON.stringify([c0, c1, c2]));
+});
+await t3section("reviews: cards keyed by plan id + digest", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await t5open();
+	const card = `document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]')`;
+	await ev(`(${card}.__t5 = 1, true)`); await t5wake();
+	const same = await ev(`${card}?.__t5 === 1 && !${card}.querySelector(".changed-note")`);
+	const NEW = "abcdef01" + "23".repeat(28);
+	await ev(`window.__mock.setDigest("p-7f31aa00bb", ${JSON.stringify(NEW)})`); await t5wake();
+	const after = await ev(`(() => { const c = ${card}; if (!c) return null; const d = [...c.querySelectorAll(".meta-row")].find((r) => r.querySelector("dt")?.textContent === "digest")?.querySelector("dd")?.textContent;
+		return { fresh: c.__t5 !== 1, key: c.dataset.key, digest: d, note: c.querySelector(".changed-note")?.textContent ?? null, link: /abcdef01/.test(c.querySelector(".broker-link")?.textContent ?? ""), count: document.querySelectorAll('#approvals .plan[data-plan="p-7f31aa00bb"]').length }; })()`);
+	await t5wake();
+	const sticky = await ev(`/changed since you opened it/.test(${card}?.querySelector(".changed-note")?.textContent ?? "")`);
+	check("reviews: a card is keyed by plan id + digest: a changed digest replaces the card with 'changed since you opened it'",
+		same === true && !!after && after.fresh && after.key === `p-7f31aa00bb:abcdef01` && after.digest === "abcdef01" && /changed since you opened it/.test(after.note ?? "") && /5e0d2c7a/.test(after.note ?? "") && after.link && after.count === 1 && sticky,
+		JSON.stringify({ same, after, sticky }));
+});
+await t3section("reviews: decision, execution and verification", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	const nowIso = await ev(`new Date().toISOString()`);
+	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t5justdone01", verb: "vm_clean_reboot", status: "done", summary: "T5 reboot web-03", created: ${JSON.stringify(nowIso)}, decision: { at: ${JSON.stringify(nowIso)} }, final_at: ${JSON.stringify(nowIso)} }), true)`);
+	await t5wake(); await t5open();
+	await ev(`(document.querySelector("#approvals .recent-plans").open = true, true)`); await wait(150);
+	const lines = (id) => ev(`(() => { const r = document.querySelector('#approvals .recent-plans [data-plan="${id}"]'); if (!r) return null; const g = (c) => r.querySelector(c);
+		const els = [g(".rv-decision"), g(".rv-exec"), g(".rv-verify")]; if (els.some((e) => !e)) return { missing: true };
+		const tops = els.map((e) => Math.round(e.getBoundingClientRect().top));
+		return { decision: els[0].textContent, exec: els[1].textContent, verify: els[2].textContent, separate: tops[0] < tops[1] && tops[1] < tops[2] }; })()`);
+	const l0 = await lines("p-t5justdone01");
+	await ev(`(window.__mock.inventory.generated_at = new Date(Date.now() + 1000).toISOString(), true)`); await t5wake(2500);
+	const l1 = await lines("p-t5justdone01");
+	check("reviews: decision, execution and verification are separate lines; an executed plan reads 'executed · verification pending' until the inventory is newer",
+		!!l0 && l0.separate && /^approved \d\d:\d\d$/.test(l0.decision) && /^executed \d\d:\d\d$/.test(l0.exec) && l0.verify === "verification pending" && `${l0.exec.split(" ")[0]} · ${l0.verify}` === "executed · verification pending"
+		&& !!l1 && /^inventory read after it \(\d\d:\d\d\)$/.test(l1.verify), JSON.stringify({ l0, l1 }));
+});
+await t3section("reviews: dock strip", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await ev(`(window.__t5pending = window.__mock.misc.approvals.pending, window.__mock.misc.approvals.pending = [], true)`); await t5wake();
+	const top0 = await ev(`document.querySelector("#transcript").getBoundingClientRect().top`);
+	const s0 = await ev(`document.querySelector("#review-strip")?.textContent ?? null`);
+	await ev(`(window.__mock.misc.approvals.pending = window.__t5pending, true)`); await t5wake();
+	const top1 = await ev(`document.querySelector("#transcript").getBoundingClientRect().top`);
+	const s1 = await ev(`document.querySelector("#review-strip")?.textContent ?? null`);
+	const above = await ev(`document.querySelector("#review-strip").getBoundingClientRect().bottom <= document.querySelector("#transcript").getBoundingClientRect().top + 0.5`);
+	await ev(`document.querySelector("#review-strip button")?.click(), true`); await wait(200);
+	const opened = await ev(`${T5_TRAY}.hidden === false && document.querySelector("#reviews-btn").getAttribute("aria-expanded") === "true"`);
+	check("reviews: the dock strip reads '1 review waiting: <summary> → open' and the transcript's top does not move when it appears",
+		s0 === "no reviews waiting" && /^1 review waiting: Reboot db-01 to finish the kernel update.* → open$/.test(s1 ?? "") && Math.abs(top1 - top0) < 0.5 && above && opened, JSON.stringify({ s0, s1, top0, top1, above, opened }));
+});
+await t3section("reviews: the count pulses once", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await ev(`(window.__t5anims = 0, document.querySelector("#reviews-btn").addEventListener("animationstart", () => { window.__t5anims++; }), true)`);
+	const conv = await ev(`document.querySelector("#conv-title")?.textContent ?? "ops"`);
+	const sleeping = { busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] };
+	await ev(`window.__mock.streamRun(${JSON.stringify(conv)}, ${JSON.stringify([0, 2500, 5000, 7500].map((at) => ({ at, ...sleeping })))})`);
+	await wait(10_500);
+	const n = await ev(`window.__t5anims`), running = await ev(`document.querySelector("#reviews-btn").getAnimations().length`);
+	await ev(`window.__mock.streamRun(${JSON.stringify(conv)}, [{ at: 0, busy: false }])`); await wait(500);
+	check("reviews: a sleeping tool pulses the count once (one animation, none after 10 s)", n === 1 && running === 0, JSON.stringify({ animations: n, running }));
+});
+await t3section("reviews: links", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await ev(`(window.__mock.misc.approvals.pending.push({ ...window.__mock.misc.approvals.pending[0], id: "p-T5 bad/shape", summary: "T5 plan id of another shape" }), true)`);
+	await t5wake(); await t5open();
+	const l = await ev(`(() => { const zones = [document.querySelector("#reviews-tray"), document.querySelector("#review-strip"), document.querySelector("#reviews-btn")];
+		const links = zones.flatMap((z) => [...z.querySelectorAll("a")]);
+		const bad = links.filter((a) => { const m = /^http:\\/\\/localhost:8471\\/approve\\/(p-[a-z0-9]{10,40})$/.exec(a.getAttribute("href") ?? ""); return !m || a.closest("[data-plan]")?.dataset.plan !== m[1]; }).map((a) => a.getAttribute("href"));
+		const approveBtn = zones.flatMap((z) => [...z.querySelectorAll("button")]).concat(zones[2]).filter((b) => /approve|touch id/i.test(b.textContent)).map((b) => b.textContent);
+		const odd = document.querySelector('#approvals .plan[data-plan="p-T5 bad/shape"]');
+		return { links: links.length, bad, approveBtn, odd: !!odd, oddLink: odd ? odd.querySelectorAll("a").length : -1 }; })()`);
+	check("reviews: no approve button, the only link is the broker window for a PLAN_ID_RE id",
+		l.links >= 1 && l.bad.length === 0 && l.approveBtn.length === 0 && l.odd && l.oddLink === 0, JSON.stringify(l));
+});
+await t3section("reviews: openReview", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await ev(`window.__mock.openReview("p-7f31aa00bb")`); await wait(1500);
+	const a = await ev(`(() => { const c = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); const t = ${T5_TRAY}; return { open: !t.hidden, focused: document.activeElement === c, note: t.querySelector(".reviews-note")?.textContent ?? "" }; })()`);
+	await ev(`(document.querySelector("#reviews-btn").click(), true)`); await wait(150);
+	// (the fixture's own recent ids are short placeholders, not of the broker's shape: an invented one of the right shape)
+	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t5denied0001", verb: "vm_clean_shutdown", status: "denied", summary: "T5 shut down web-04", created: new Date().toISOString(), decision: { at: new Date().toISOString() } }), true)`);
+	const denied = "p-t5denied0001";
+	await ev(`window.__mock.openReview(${JSON.stringify(denied)})`); await wait(1500);
+	const b = await ev(`${T5_TRAY}.querySelector(".reviews-note")?.textContent ?? ""`);
+	await ev(`window.__mock.openReview("p-t5unknown0001")`); await wait(1500);
+	const c = await ev(`${T5_TRAY}.querySelector(".reviews-note")?.textContent ?? ""`);
+	await ev(`window.__mock.openReview("not a plan")`); await wait(800);
+	const d = await ev(`${T5_TRAY}.querySelector(".reviews-note")?.textContent ?? ""`);
+	check("reviews: openReview opens the tray at the card, or says the plan is no longer pending (with its status), or not in the current list",
+		a.open && a.focused && a.note === "" && !!denied && new RegExp(`^${denied} is no longer pending \\(\\w+\\)$`).test(b) && c === "p-t5unknown0001 is not in the current list" && d === "not a plan id",
+		JSON.stringify({ a, denied, b, c, d }));
 });
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

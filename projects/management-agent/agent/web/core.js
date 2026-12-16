@@ -163,6 +163,31 @@ export function initMotion() {
 	setMotion(old !== "false");
 }
 
+// ---- disclosures (Atlas phase 1 Task 4, shared since Task 5) ---------------------------------------------------------
+/**
+ * Wire a disclosure: a button (aria-expanded) that shows and hides a non-modal panel. A click on the button toggles it; a
+ * pointerdown outside both closes it; Esc (anywhere, the panel's own fields included) closes it and returns the focus to the
+ * button, and never reaches the page's keys. `onOpen` runs after the panel is shown, `onClose` after it is hidden.
+ * Returns set(on, refocus = false), which opens or closes it from code (an Esc-like close passes refocus = true).
+ * Import-clean: nothing runs until it is called (with the DOM).
+ */
+export function disclosure(btn, panel, onOpen, onClose) {
+	const set = (on, refocus = false) => {
+		if (!btn || !panel) return;
+		if (panel.hidden === !on) { if (!on && refocus) btn.focus(); return; }
+		panel.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
+		if (on) onOpen?.();
+		else { onClose?.(); if (refocus) btn.focus({ preventScroll: true }); }
+	};
+	btn?.addEventListener("click", () => set(panel.hidden));
+	const esc = (ev) => { if (ev.key !== "Escape" || panel.hidden) return; ev.stopPropagation(); ev.preventDefault(); set(false, true); };
+	btn?.addEventListener("keydown", esc); panel?.addEventListener("keydown", esc);
+	document.addEventListener("pointerdown", (ev) => { if (panel && !panel.hidden && !ev.target.closest?.(`#${btn.id}, #${panel.id}`)) set(false); });
+	// Esc anywhere closes an open panel (the button may have lost the focus to the page); it then never reaches the page's keys.
+	document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && panel && !panel.hidden) { ev.stopPropagation(); ev.preventDefault(); set(false, true); } }, true);
+	return set;
+}
+
 // ---- the workspace selection (Atlas phase 1 Task 2; spec §12, 001-03) ------------------------------------------------
 // One of the console's four independent identities (the others: the open conversation, the fleet's ticked rows, the open
 // review). It names the guest the workspace is about, keyed by VM uuid with its current name: a row click, a 3D pick or
@@ -195,7 +220,9 @@ export const selection = {
 //                          the 3D card's "open in inspector", a network chip); a plain selection is selection.set()
 //   setDockMode(mode)      show the dock's "agent" or "inspector" (dock.js sets it; it also leaves focus mode)
 //   askAbout(names, text?) pre-fill the composer with a question about these VMs and focus it
-//   renderApprovals()      re-read the approvals list (after a stop/release request)
+//   renderApprovals(opts?) re-read the approvals list and redraw the reviews tray (reviews.js refreshReviews since Atlas Task 5;
+//                          the name is kept: approvals.js's deny, withdraw and revoke and inspector.js's STOP call it)
+//   openReview(planId)     open the reviews tray on one plan (reviews.js; richtext's plan chips, later tasks)
 //   currentTab()           the view on show (shell.js currentView): environment, fleet, signals, host, watch, network, …
 //   fleetOnShow()          is the fleet table on show (Fleet, or Environment unless its scene band is full; shell.js)? Ask
 //                          this, never currentTab() === "fleet", wherever the question is "can the owner see the table"
@@ -215,4 +242,4 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
  *  the same pattern), safe to put in the broker page's URL path. Anything else gets no link. */
 export const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
-export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}) };
+export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, renderApprovals() {}, openReview() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}) };

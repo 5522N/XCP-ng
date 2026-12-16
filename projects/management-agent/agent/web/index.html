@@ -4,7 +4,7 @@
      the 3D scene above the fleet), fleet, signals, host, watch, and network, backups, log, digest, audit and memory under
      More) and the resizable right-hand dock holding the VM inspector or the agent (conversation switcher, approvals,
      transcript, composer). Behaviour is in app.js and the ES modules it imports (core, model, dock, fleet, inspector, netmap,
-     panels, approvals, digest, audit, memory, shell); styling in app.css, shell.css (the header, the grid and the dock), the
+     panels, approvals, reviews, digest, audit, memory, shell); styling in app.css, shell.css (the header, the grid and the dock), the
      Atlas theme (atlas.css, the default) and the Intersect tokens (no inline styles or scripts:
      the Content-Security-Policy forbids them). -->
 <html lang="en-GB" data-theme="atlas" data-density="compact">
@@ -48,19 +48,28 @@
   <span class="panel-notice" id="panel-notice" role="status"></span>
   <!-- Atlas Task 4 (runtime.js): the runtime pair (the conversation stream and the agent, from the stream itself) opens the
        evidence panel; then the status chips, laid out by runtime.js: when they do not all fit, the least urgent step aside into
-       +N (#chip-more), which lists them; none is ever silently hidden. Fixed elements: approvals.js and runtime.js fill them. -->
+       +N (#chip-more), which lists them; none is ever silently hidden. Fixed elements: reviews.js and runtime.js fill them.
+       Atlas Task 5 (ruling T5-a): #reviews-btn replaced #approval-tag; it opens the reviews tray (#reviews-tray, below). -->
   <div class="menu-wrap runtime-wrap">
     <button type="button" class="chip-pair" id="runtime-btn" aria-expanded="false" aria-controls="evidence" title="Runtime evidence: the stream, the agent, the model and recent plans"><span class="tag muted chip" id="chip-stream">stream · connecting</span><span class="tag muted chip" id="chip-agent" data-rank="100">agent · unknown</span></button>
     <div class="menu evidence" id="evidence" role="group" aria-label="Runtime evidence" hidden></div>
   </div>
   <div class="status-chips" id="status-tags" aria-live="polite">
-    <button type="button" class="tag warn chip" id="approval-tag" data-rank="10" hidden></button>
+    <button type="button" class="tag muted chip" id="reviews-btn" data-rank="10" aria-expanded="false" aria-controls="reviews-tray">reviews · 0</button>
     <span class="tag chip" id="chip-window" data-rank="20" hidden></span>
     <button type="button" class="tag bad chip" id="watch-tag" data-rank="40" hidden></button>
     <span class="tag muted chip" id="chip-lock" data-rank="30">lock · …</span>
     <span class="tag chip" id="chip-health" data-rank="50">health · …</span>
     <span class="tag chip" id="chip-model" data-rank="90">model · …</span>
   </div>
+  <!-- Atlas Task 5 (reviews.js): the reviews tray, a non-modal popover under #reviews-btn. It sits outside #status-tags (that row
+       clips and is watched for changes) and out of the header's flow (absolute: it takes no room from the chips). It holds the
+       currency line, openReview's note and #approvals (the plan cards of approvals.js: windows, pending, running, recent). -->
+  <section class="menu reviews-tray" id="reviews-tray" aria-label="Reviews" hidden>
+    <div class="reviews-head"><span class="label">| reviews</span><span class="hint reviews-currency" role="status">broker record not read yet</span></div>
+    <div class="reviews-note" role="status" hidden></div>
+    <section class="approvals" id="approvals" aria-label="Approvals"></section>
+  </section>
   <div class="menu-wrap more-chips">
     <button type="button" class="tag muted chip-more" id="chip-more" aria-expanded="false" aria-controls="chip-overflow" title="Status chips that do not fit the header" hidden>+0</button>
     <div class="menu chip-overflow" id="chip-overflow" role="group" aria-label="More status" hidden></div>
@@ -143,8 +152,9 @@
           <div class="stack mini" id="host-mini"><span class="hint">loading…</span></div>
         </div>
       </div>
-      <!-- phase 5: plans waiting for the owner (approvals.js renderApprovals); hidden when there are none -->
-      <section class="approvals" id="approvals" aria-live="polite" aria-label="Approvals" hidden></section>
+      <!-- Atlas Task 5: one line on the plans waiting ("1 review waiting: … → open", reviews.js); its row is reserved, so the
+           transcript never moves when it changes. The cards themselves are in the header's reviews tray. -->
+      <div class="review-strip empty" id="review-strip" role="status"><span class="hint">no reviews waiting</span></div>
       <div class="transcript" id="transcript" aria-live="polite"></div>
       <div class="live" id="live" hidden></div>
       <form class="composer" id="composer">

@@ -8,7 +8,8 @@
 //   #chip-agent   the agent as the stream's "live" events say: "agent · idle", "agent · working", "agent · stopped"; "agent ·
 //                 unknown" until a live event has arrived on the current stream (a stream that errored forgets it: setAgent(null)).
 // The status chips (#status-tags), each a fixed element of index.html:
-//   #approval-tag (approvals.js), #chip-window (the open delegated windows, read by approvals.js), #watch-tag (the duties not ok),
+//   #reviews-btn (reviews.js: the pending count; it opens the reviews tray; Atlas Task 5, ruling T5-a: it replaced #approval-tag),
+//   #chip-window (the open delegated windows, read by approvals.js), #watch-tag (the duties not ok),
 //   #chip-lock (the ops lock and its holder), #chip-health (the host checks), #chip-model (the agent's model).
 // Room (ruling T3-a): when the chips do not all fit the header, the least urgent (highest data-rank; the mock-up's own tag first)
 // step aside, one at a time, into +N (#chip-more), a disclosure that lists them; a chip is never clipped or silently hidden.
@@ -26,10 +27,9 @@
 // "verification time unknown" when either time is missing.
 // Safety: every server string is set as text (h()'s text, textContent); the panel is built with h() only.
 
-import { $, h, api, view, kv, bar, hooks } from "./core.js";
-import { fleet } from "./model.js";
+import { $, h, api, view, kv, bar, hooks, disclosure } from "./core.js";
 import { every } from "./poll.js";
-import { approvals } from "./approvals.js";
+import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
 
 const hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
@@ -145,33 +145,11 @@ function relayout() {
 }
 
 // ---- disclosures: the evidence panel and +N -------------------------------------------------------------------------------------
-function disclosure(btn, panel, onOpen) {
-	const set = (on, refocus = false) => {
-		if (!btn || !panel) return;
-		if (panel.hidden === !on) { if (!on && refocus) btn.focus(); return; }
-		panel.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
-		if (on) onOpen?.();
-		else if (refocus) btn.focus({ preventScroll: true });
-	};
-	btn?.addEventListener("click", () => set(panel.hidden));
-	const esc = (ev) => { if (ev.key !== "Escape" || panel.hidden) return; ev.stopPropagation(); ev.preventDefault(); set(false, true); };
-	btn?.addEventListener("keydown", esc); panel?.addEventListener("keydown", esc);
-	document.addEventListener("pointerdown", (ev) => { if (panel && !panel.hidden && !ev.target.closest?.(`#${btn.id}, #${panel.id}`)) set(false); });
-	// Esc anywhere closes an open panel (the button may have lost the focus to the page); it then never reaches the page's keys.
-	document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && panel && !panel.hidden) { ev.stopPropagation(); ev.preventDefault(); set(false, true); } }, true);
-	return set;
-}
+// (disclosure() moved to core.js in Atlas Task 5: the reviews tray uses it too.)
 let showOverflow = () => {};
 
 // ---- the evidence panel -------------------------------------------------------------------------------------------------------------
-/** When a plan ended: final_at, else decision.at (null when neither parses). */
-const endOf = (p) => { const t = Date.parse(p?.final_at ?? p?.decision?.at ?? ""); return Number.isFinite(t) ? t : null; };
-/** The verification state of an executed plan against the fleet's last inventory collection. */
-function verification(p) {
-	const end = endOf(p), inv = Date.parse(fleet.inventory?.generated_at ?? "");
-	if (end === null || !Number.isFinite(inv)) return { word: "verification time unknown", cls: "" };
-	return inv > end ? { word: `inventory read after it (${hhmm(inv)})`, cls: "" } : { word: "verification pending", cls: "pending" };
-}
+// (endOf() and verification() live in approvals.js since Atlas Task 5: the reviews tray shows the same words.)
 function paintEvidence() {
 	const box = $("#evidence"); if (!box || box.hidden) return;
 	const at = (k) => panelCache.at?.[k];
@@ -228,7 +206,6 @@ export function initRuntime() {
 	hooks.windowsChanged = paintWindows;
 	hooks.approvalsChanged = () => paintEvidence();
 	$("#watch-tag")?.addEventListener("click", () => hooks.showTab("watch"));
-	$("#approval-tag")?.addEventListener("click", () => { hooks.setDockMode("agent"); $("#approvals")?.scrollIntoView(); });
 	disclosure($("#runtime-btn"), $("#evidence"), paintEvidence);
 	showOverflow = disclosure($("#chip-more"), $("#chip-overflow"));
 	// The mock-up adds its own tag to the row (data-keep); a chip shown or hidden by another module (hidden attribute) or changed
