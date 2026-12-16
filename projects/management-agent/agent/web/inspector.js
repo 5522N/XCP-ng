@@ -100,7 +100,7 @@ function tabOverview(r) {
 		]),
 		memPct !== null ? h("div", { class: "barline" }, h("span", { class: "label muted", text: "memory in use" }), h("span", { class: "num", text: `${Math.round(memPct)} % of ${(mem.total_mib / 1024).toFixed(1)} GiB` }), bar(memPct)) : null,
 		fullest ? h("div", { class: "barline" }, h("span", { class: "label muted", text: `fullest disk ${fullest.mount}` }), h("span", { class: "num", text: `${fullest.used_pct} % of ${fullest.size_gib} GiB` }), bar(fullest.used_pct)) : null,
-		hint("To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval in the broker window (linked from approvals)."),
+		hint("To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval in the broker window (linked from its card in the reviews tray: the header's reviews button)."),
 	];
 }
 
@@ -258,7 +258,7 @@ function stopPanel(v) {
 		out.className = "outcome"; out.textContent = "…";
 		try {
 			const r = await api(`/api/vms/${encodeURIComponent(v.name)}/${what}`, { method: "POST", body: JSON.stringify({ reason: reason.value.trim() }) });
-			out.textContent = r.plan.status === "pending" ? "Waiting for your Touch ID: approve it in the broker window (its card under approvals links there)." : `${what === "contain" ? "Stopping" : "Releasing"}: plan ${r.plan.id} ${r.plan.status}.`;
+			out.textContent = r.plan.status === "pending" ? "Waiting for your Touch ID: approve it in the broker window (its card in the reviews tray, the header's reviews button, links there)." : `${what === "contain" ? "Stopping" : "Releasing"}: plan ${r.plan.id} ${r.plan.status}.`;
 			setTimeout(hooks.renderApprovals, 800);
 		} catch (e) { out.className = "outcome error"; out.textContent = `Not done: ${e.message}`; }
 	};

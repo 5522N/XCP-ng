@@ -224,6 +224,25 @@ export function repaintVerification(root = document) {
 	}
 }
 
+/**
+ * Withdraw or Revoke (no passkey: both are always safe). The button is disabled while the request runs. On success the tray is
+ * re-read (the plan or window leaves the list). On failure the button is given back and the row's .act-outcome line says why,
+ * as deny and Stop do (Task 5 fix round 1, review I1: reviews.js keeps an unchanged card or block across refreshes, so a
+ * refresh would never re-enable it). The message is set as text.
+ */
+async function act(btn, path, body) {
+	const out = btn.closest(".rv-plan, article.plan")?.querySelector(".act-outcome");
+	btn.disabled = true;
+	if (out) { out.className = "act-outcome"; out.textContent = ""; }
+	try {
+		await api(path, { method: "POST", body: JSON.stringify(body) });
+		hooks.renderApprovals();
+	} catch (e) {
+		btn.disabled = false;
+		if (out) { out.className = "act-outcome error"; out.textContent = `Not done: ${e.message}`; }
+	}
+}
+
 // ---- the other builders -----------------------------------------------------------------------------------------------------------
 const statusTag = (s) => h("span", { class: `tag ${s === "done" ? "" : s === "failed" || s === "interrupted" ? "bad" : "muted"}`, text: s });
 
@@ -239,8 +258,9 @@ export function recentBlock(recent) {
 				h("span", { class: "rv-summary", text: typeof p.held === "string" ? `${p.summary} · ${p.held}` : p.summary }),
 				h("span", { class: "mono hint", text: fmtDate(p.decision?.at ?? p.created) }),
 				// An approved plan that has not started yet (waiting for the agent or the lock) can still be withdrawn.
-				p.status === "approved" ? h("button", { class: "btn ghost", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "withdrawn in the console" }) }).catch(() => {}); hooks.renderApprovals(); } }, "withdraw") : null),
-			planLines(p)))));
+				p.status === "approved" ? h("button", { class: "btn ghost", onclick: (ev) => act(ev.target, `/api/approvals/${p.id}/deny`, { reason: "withdrawn in the console" }) }, "withdraw") : null),
+			planLines(p),
+			h("div", { class: "act-outcome", role: "status" })))));
 }
 
 /** Phase 10 stage 3: an open delegated window, with its time left and a Revoke button (no Touch ID: closing a window is always
@@ -250,8 +270,9 @@ export function windowCard(w) {
 		h("span", { class: "label", text: "| delegated window open" }),
 		h("div", { class: "summary", text: `Conversation "${w.conversation}" may set up and run commands on ${w.vms.map((v) => v.name).join(", ")} without asking.${w.note ? ` (${w.note})` : ""}` }),
 		h("div", { class: "row" },
-			h("button", { class: "btn", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/delegations/${w.id}/revoke`, { method: "POST", body: JSON.stringify({ reason: "revoked in the console" }) }).catch(() => {}); hooks.renderApprovals(); } }, "revoke now"),
-			h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`)));
+			h("button", { class: "btn", onclick: (ev) => act(ev.target, `/api/delegations/${w.id}/revoke`, { reason: "revoked in the console" }) }, "revoke now"),
+			h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`)),
+		h("div", { class: "act-outcome", role: "status" }));
 }
 // The countdowns: a plain 1 s timer that asks the server nothing (poll.js's rule: only reads go through every()).
 setInterval(() => $$("#approvals .countdown").forEach((el) => { el.textContent = left(el.dataset.expires); }), 1000);

@@ -329,6 +329,10 @@ export async function mockApi(path, opts = {}) {
 		refresh.last.set(scope, Date.now()); refresh.runningUntil = Date.now() + 20_000;
 		return json({ started: true, vms: scope === "*" ? MOCK_INVENTORY.vms.filter((e) => e.status !== "skipped").map((e) => e.vm) : [scope] });
 	}
+	// Atlas Task 5 fix round 1: a POST whose path starts with a prefix in postSeam.fail answers 502 (a failed revoke or withdraw);
+	// postSeam.delayMs holds every POST that long first (a deny still in flight while the tray refreshes).
+	if (method === "POST" && postSeam.delayMs) await delay(postSeam.delayMs);
+	if (method === "POST" && [...postSeam.fail].some((x) => p.startsWith(x))) return json({ error: "mock: the broker did not answer" }, 502);
 	const vmAct = p.match(/^\/api\/vms\/([^/]+)\/(contain|release)$/);
 	if (vmAct) return json({ plan: { id: "p-mock", status: decodeURIComponent(vmAct[1]).startsWith("sbx-") && vmAct[2] === "contain" ? "running" : "pending" } });
 	// Phase 10 stage 3: revoking a window ends it (it leaves the open list).
@@ -566,6 +570,9 @@ export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.running
 /** Test hook (Atlas Task 5): while `on`, GET /api/approvals answers 502, so the reviews tray's currency line can show a failed
  *  read and the last good one (window.__mock.failApprovals(on)). */
 export const approvalsFail = { on: false };
+/** Test hooks (Atlas Task 5 fix round 1): POST paths starting with a prefix in `fail` answer 502; every POST waits `delayMs`
+ *  first (window.__mock.failPost(prefix, on), window.__mock.postDelay(ms)). */
+export const postSeam = { fail: new Set(), delayMs: 0 };
 /** Test hook (Atlas Task 5): give a pending plan a new content digest (64 lower-case hex; a shorter hex string is repeated to 64
  *  characters, so the card always has a usable digest), as the broker would after the plan's content changed. → true when found */
 export function setDigest(id, hex) {

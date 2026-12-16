@@ -262,7 +262,9 @@ check("a sandbox stop runs at once", /Stopping: plan/.test(await ev(`document.qu
 await ev(`document.querySelector('tr.vrow[data-vm="web-01"]').click(), true`); await wait(400);
 await ev(`(() => { const i = document.querySelector("#insp-body .stop-panel input"); i.value = "sending spam"; return true; })()`);
 await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].click(), true`); await wait(600);
-check("any other VM's stop waits for Touch ID", /Waiting for your Touch ID/.test(await ev(`document.querySelector("#insp-body .stop-panel .outcome").textContent`)));
+// (Ruling T5-b: the text points at the reviews tray, where the card now lives, never "under approvals".)
+{ const t = await ev(`document.querySelector("#insp-body .stop-panel .outcome").textContent`);
+check("any other VM's stop waits for Touch ID, and points at the reviews tray", /Waiting for your Touch ID/.test(t) && /reviews tray/.test(t) && !/under approvals/.test(t), t); }
 await key("Escape");
 // A compaction summary renders as markdown in its own block (not as a message from the owner), from escaped text only.
 const cmp = `document.querySelector("#transcript .msg.compaction")`;
@@ -2115,6 +2117,53 @@ await t3section("reviews: openReview", async () => {
 	check("reviews: openReview opens the tray at the card, or says the plan is no longer pending (with its status), or not in the current list",
 		a.open && a.focused && a.note === "" && !!denied && new RegExp(`^${denied} is no longer pending \\(\\w+\\)$`).test(b) && c === "p-t5unknown0001 is not in the current list" && d === "not a plan id",
 		JSON.stringify({ a, denied, b, c, d }));
+});
+
+// Task 5 fix round 1 (review I2): the existing deny flow, run again with the tray OPEN: the card kept (the same node, buttons
+// disabled) across a refresh while the deny is in flight, the outcome on show in the open tray, then the plan under recent
+// decisions with its decision line.
+await t3section("reviews: deny with the tray open", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await t5open();
+	const card = `document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]')`;
+	await ev(`(${card}.__t5 = 1, window.__mock.postDelay(1500), true)`);
+	await ev(`[...${card}.querySelectorAll("button")].find((b) => b.textContent === "deny").click(), true`); await wait(300);
+	await t5wake(600); // a refresh while the deny is in flight
+	const busy = await ev(`(() => { const c = ${card}; return !!c && c.__t5 === 1 && [...c.querySelectorAll("button")].every((b) => b.disabled) && c.getClientRects().length > 0; })()`);
+	let outcome = "";
+	for (let t0 = Date.now(); Date.now() - t0 < 5000 && !/Denied/.test(outcome); await wait(100)) outcome = await ev(`${card}?.querySelector(".outcome")?.textContent ?? ""`);
+	const trayOpen = await ev(`${T5_TRAY}.hidden === false`);
+	await ev(`window.__mock.postDelay(0)`); await wait(2500); // the card's own refresh 1.5 s after the answer
+	await ev(`(document.querySelector("#approvals .recent-plans").open = true, true)`); await wait(150);
+	const rec = await ev(`(() => { const r = [...document.querySelectorAll('#approvals .recent-plans .rv-plan')].find((x) => x.dataset.plan === "p-7f31aa00bb"); return r ? { text: r.querySelector(".rv-summary")?.textContent ?? "", decision: r.querySelector(".rv-decision")?.textContent ?? "", shown: r.getClientRects().length > 0 } : null; })()`);
+	check("reviews: with the tray open, deny keeps its busy card across a refresh, reports the outcome, and the plan moves to recent decisions",
+		busy && /Denied \(denied\)\. Nothing was changed\./.test(outcome) && trayOpen && !!rec && /Reboot db-01/.test(rec.text) && /^denied \d\d:\d\d$/.test(rec.decision) && rec.shown
+		&& (await ev(`!${card}`)) === true, JSON.stringify({ busy, outcome, trayOpen, rec }));
+});
+// Task 5 fix round 1 (review I1): a failed Revoke or Withdraw gives its button back and says why, as deny and Stop do, even
+// though reviews.js keeps the window card and the recent block while their contents are unchanged.
+await t3section("reviews: a failed revoke or withdraw", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t5approved01", verb: "vm_clean_reboot", status: "approved", summary: "T5 approved, not started", created: new Date().toISOString(), decision: { at: new Date().toISOString() } }), true)`);
+	await t5wake(); await t5open();
+	await ev(`window.__mock.failPost("/api/delegations/", true)`);
+	const rv = `[...document.querySelectorAll("#approvals article.plan.window button")].find((b) => b.textContent === "revoke now")`;
+	await ev(`${rv}.click(), true`); await wait(1200);
+	const r1 = await ev(`(() => { const b = ${rv}; return { enabled: !!b && !b.disabled, error: b?.closest("article")?.querySelector(".act-outcome")?.textContent ?? "" }; })()`);
+	await t5wake();
+	const r2 = await ev(`(() => { const b = ${rv}; return !!b && !b.disabled; })()`);
+	await ev(`window.__mock.failPost("/api/delegations/", false)`);
+	check("reviews: a failed revoke gives the button back and shows the error (also after a refresh that keeps the card)",
+		r1.enabled && /^Not done: /.test(r1.error) && r2, JSON.stringify({ r1, r2 }));
+	await ev(`(document.querySelector("#approvals .recent-plans").open = true, window.__mock.failPost("/api/approvals/", true), true)`); await wait(150);
+	const wd = `[...document.querySelectorAll('#approvals .recent-plans .rv-plan')].find((x) => x.dataset.plan === "p-t5approved01")`;
+	await ev(`[...${wd}.querySelectorAll("button")].find((b) => b.textContent === "withdraw").click(), true`); await wait(1200);
+	const w1 = await ev(`(() => { const r = ${wd}; const b = r && [...r.querySelectorAll("button")].find((x) => x.textContent === "withdraw"); return { enabled: !!b && !b.disabled, error: r?.querySelector(".act-outcome")?.textContent ?? "" }; })()`);
+	await t5wake();
+	const w2 = await ev(`(() => { const r = ${wd}; const b = r && [...r.querySelectorAll("button")].find((x) => x.textContent === "withdraw"); return !!b && !b.disabled; })()`);
+	await ev(`window.__mock.failPost("/api/approvals/", false)`);
+	check("reviews: a failed withdraw gives the button back and shows the error (also after a refresh that keeps the block)",
+		w1.enabled && /^Not done: /.test(w1.error) && w2, JSON.stringify({ w1, w2 }));
 });
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

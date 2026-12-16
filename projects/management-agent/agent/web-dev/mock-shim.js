@@ -19,7 +19,7 @@
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC, MOCK_INVENTORY } from "./fixtures.js";
-import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
+import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -70,8 +70,8 @@ let clockShift = 0;
 Date.now = () => realNow() + clockShift;
 const callCounts = () => { const out = {}; for (const c of callLog) { const k = c.path.split("?")[0]; out[k] = (out[k] ?? 0) + 1; } return out; };
 // Atlas Task 5: setDigest(id, hex) (a pending plan's new digest), failApprovals(on) (/api/approvals answers 502 while on) and
-// openReview(id) (hooks.openReview: the reviews tray on one plan).
-window.__mock = { calls: callLog, callCounts, misc: MOCK_MISC, inventory: MOCK_INVENTORY, streamStates, pollRuns: () => hooks.pollRuns(), shiftClock: (ms) => { clockShift += Number(ms) || 0; return clockShift; }, apiCount: (prefix) => apiLog.filter((p) => p.startsWith(prefix)).length, reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, setDigest, failApprovals: (on) => { approvalsFail.on = Boolean(on); return true; }, openReview: (id) => hooks.openReview(id), removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
+// openReview(id) (hooks.openReview: the reviews tray on one plan); fix round 1: failPost(prefix, on), postDelay(ms).
+window.__mock = { calls: callLog, callCounts, misc: MOCK_MISC, inventory: MOCK_INVENTORY, streamStates, pollRuns: () => hooks.pollRuns(), shiftClock: (ms) => { clockShift += Number(ms) || 0; return clockShift; }, apiCount: (prefix) => apiLog.filter((p) => p.startsWith(prefix)).length, reducedMotion, renameVm, selection: () => selection.get(), explainLog, explainReady, watchItems: MOCK_MISC.watch.items, memoryVariant, memoryLog, openMemory: (id) => hooks.openMemory(id), auditVariant, auditLog, biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, setDigest, failApprovals: (on) => { approvalsFail.on = Boolean(on); return true; }, openReview: (id) => hooks.openReview(id), failPost: (prefix, on) => { if (on) postSeam.fail.add(String(prefix)); else postSeam.fail.delete(String(prefix)); return true; }, postDelay: (ms) => { postSeam.delayMs = Math.max(0, Number(ms) || 0); return true; }, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob };
 
 // A visible marker among the header's status chips (data-keep: panels.js's chip refresh keeps it), and the scripted view once the
 // console has started.
