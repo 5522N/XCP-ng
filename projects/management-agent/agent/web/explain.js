@@ -18,7 +18,7 @@
 //     answer is gone) stops it (Task 6 M2).
 //   * No inline style anywhere (the production CSP): every look comes from app.css classes.
 
-import { h, api, hooks, fmtDate } from "./core.js";
+import { h, api, hooks, fmtDate, READ_TIMEOUT_MS } from "./core.js";
 
 // ---- keys and rows --------------------------------------------------------------------------------------------------
 
@@ -49,7 +49,7 @@ export function trendOfLabel(label) {
 /** The kept explanations (one GET of the list, keys and verdicts only), or null when the list could not be read (the rows
  *  then show [?] everywhere: a click still finds a kept answer). */
 export async function keptAnswers() {
-	try { const r = await api("/api/explain"); return Array.isArray(r?.explanations) ? r.explanations : null; } catch { return null; }
+	try { const r = await api("/api/explain", { timeoutMs: READ_TIMEOUT_MS }); return Array.isArray(r?.explanations) ? r.explanations : null; } catch { return null; }
 }
 /** The list row answering a feed row: its own key, or for a fast-rise line the rise: key of the same trend whose marker is
  *  nearest, from 5 min before the line to 30 s after it. */

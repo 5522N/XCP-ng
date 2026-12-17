@@ -34,7 +34,9 @@
 // The numbers come from the digest itself (digest-view.ts `unusual`, `trends`), checked there; series names are checked again
 // here against the metrics view's shape before a request is made.
 
-import { $, h, view } from "./core.js";
+import { $, h, view, READ_TIMEOUT_MS } from "./core.js";
+// Task 16 carry (ST-5, ruling FR-C1): the digest's GET reads carry the opt-in read time limit (the "view" job awaits them).
+const R = { timeoutMs: READ_TIMEOUT_MS };
 import { sparkline } from "./metrics.js";
 
 /** kind: the view on show; id: a stored digest (null = the latest); anchor: the live view's start (ISO) for this opening;
@@ -95,7 +97,7 @@ async function unusualBlock(d) {
 			h("td", { class: "dg-spark", "data-series": u.series })))));
 	const slot = h("div", { class: "dg-cap" }, table);
 	try {
-		const m = await view("metrics", `?series=${encodeURIComponent(list.map((u) => u.series).join(","))}&from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(d.window.to)}&points=96`);
+		const m = await view("metrics", `?series=${encodeURIComponent(list.map((u) => u.series).join(","))}&from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(d.window.to)}&points=96`, R);
 		if (m && !m.error && Array.isArray(m.series)) {
 			const by = new Map(m.series.map((s) => [s.name, s]));
 			for (const td of slot.querySelectorAll(".dg-spark[data-series]")) td.replaceChildren(sparkline(by.get(td.dataset.series)?.points ?? [], { from, to, label: `${td.dataset.series} before and during the departure` }));
@@ -141,7 +143,7 @@ async function capacityBlock(d) {
 	let cap = null, why = "";
 	if (d.kind === "since") {
 		if (d?.window?.from && d?.window?.to) {
-			try { cap = await view("capacity", `?from=${encodeURIComponent(d.window.from)}&to=${encodeURIComponent(d.window.to)}`); } catch (e) { why = e?.message ?? "no answer"; }
+			try { cap = await view("capacity", `?from=${encodeURIComponent(d.window.from)}&to=${encodeURIComponent(d.window.to)}`, R); } catch (e) { why = e?.message ?? "no answer"; }
 		}
 		if (!cap || typeof cap !== "object" || cap.error || !cap.temperature) { slot.append(h("div", { class: "hint", text: `capacity tables unavailable: ${String(cap?.error ?? (why || "no answer")).slice(0, 120)}` })); return slot; }
 	} else {
@@ -168,7 +170,7 @@ async function capacityBlock(d) {
 	// Sparklines: one metrics request for the four sensors over the digest's window; fail-quiet (the table stands on its own).
 	try {
 		const from = Date.parse(d.window.from), to = Date.parse(d.window.to);
-		const m = await view("metrics", `?series=${encodeURIComponent(SENSORS.map((x) => x[2]).join(","))}&from=${encodeURIComponent(d.window.from)}&to=${encodeURIComponent(d.window.to)}&points=96`);
+		const m = await view("metrics", `?series=${encodeURIComponent(SENSORS.map((x) => x[2]).join(","))}&from=${encodeURIComponent(d.window.from)}&to=${encodeURIComponent(d.window.to)}&points=96`, R);
 		if (m && !m.error && Array.isArray(m.series)) {
 			const by = new Map(m.series.map((s) => [s.name, s]));
 			for (const td of slot.querySelectorAll(".dg-spark[data-series]")) td.replaceChildren(sparkline(by.get(td.dataset.series)?.points ?? [], { from, to, label: `${td.dataset.series} in this window` }));
@@ -197,7 +199,7 @@ function digestBlock(d, extras) {
 
 /** Below the live view: the latest daily and weekly digest, one row each with its spoken line and an "open" button. */
 async function latestRows() {
-	const [day, week] = await Promise.all(["daily", "weekly"].map((k) => view("digest", `?kind=${k}`).catch((e) => ({ error: e?.message ?? "no answer" }))));
+	const [day, week] = await Promise.all(["daily", "weekly"].map((k) => view("digest", `?kind=${k}`, R).catch((e) => ({ error: e?.message ?? "no answer" }))));
 	const row = (k, d) => h("div", { class: "dg-latest-row", "data-kind": k },
 		h("div", { class: "row tight" }, h("span", { class: "label", text: k }), h("span", { class: "hint", text: d?.label ?? (d?.error ? String(d.error).slice(0, 80) : "none yet") }), h("div", { class: "grow" }),
 			d?.label ? h("button", { type: "button", class: "btn ghost", text: "open", onclick: () => { dstate.kind = k; dstate.id = d.id ?? null; renderDigest(); } }) : null),
@@ -214,7 +216,7 @@ export async function renderDigest() {
 	const token = ++dstate.token;
 	const q = kind === "since" ? `?kind=since${dstate.anchor ? `&since=${encodeURIComponent(dstate.anchor)}` : ""}` : `?kind=${kind}${dstate.id ? `&id=${encodeURIComponent(dstate.id)}` : ""}`;
 	let d = null, why = "";
-	try { d = await view("digest", q); } catch (e) { why = e?.message ?? "no answer"; }
+	try { d = await view("digest", q, R); } catch (e) { why = e?.message ?? "no answer"; }
 	if (token !== dstate.token) return;
 	const body = $("#tab-digest");
 	if (d?.mode === "off") {
@@ -229,7 +231,7 @@ export async function renderDigest() {
 		h("button", { type: "button", class: `seg-opt${k === kind ? " active" : ""}`, "data-kind": k, "aria-pressed": k === kind ? "true" : "false", text: label, onclick: () => { dstate.kind = k; dstate.id = null; renderDigest(); } })));
 	const ok = d && !d.error;
 	const [list, cap, unusual, latest] = await Promise.all([
-		kind !== "since" ? view("digests", `?kind=${kind}`).catch(() => null) : null,
+		kind !== "since" ? view("digests", `?kind=${kind}`, R).catch(() => null) : null,
 		ok ? capacityBlock(d) : null,
 		ok ? unusualBlock(d) : null,
 		kind === "since" ? latestRows() : null,

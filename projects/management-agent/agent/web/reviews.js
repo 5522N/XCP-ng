@@ -169,7 +169,10 @@ export async function refreshReviews(opts = {}) {
 			// "current". The button and the strip say the read failed (A1); the cards stay as the last good read drew them.
 			if (my > rv.taken) { rv.taken = my; rv.failedAt = Date.now(); paintCurrency(); paintButton(approvals.pending.length); paintStrip(approvals.pending); }
 			if (windows) await loadWindows();
-			return false;
+			// Task 16 carry (final re-review): this failure counts only while it is the CURRENT state. An OLDER read that fails after
+			// a newer one answered well (my <= rv.taken) changed nothing: the list on show is that newer read's, current, so the
+			// caller (openReview) must not report a failure stamped with no time (rv.failedAt null) and must focus the card.
+			return rv.failedAt === null;
 		}
 	}
 	if (windows) await loadWindows();

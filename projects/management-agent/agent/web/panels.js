@@ -3,7 +3,10 @@
 // panelCache: the last answers of the shared sources (runtime.js fills host, srs, health, lock, status and watch, with the time
 // of each read in panelCache.at), read by the scene (scene3d.js) instead of asking again.
 
-import { $, $$, h, api, view, fmtDate, fmtMonth, bar, md, hooks, media } from "./core.js";
+import { $, $$, h, api, view, fmtDate, fmtMonth, bar, md, hooks, media, READ_TIMEOUT_MS } from "./core.js";
+// Task 16 carry (ST-5, ruling FR-C1): every GET these views make carries the opt-in read time limit. The scheduler's "view" job
+// (app.js, the tabs' 60 s refresh) awaits them, so a hung read ends after READ_TIMEOUT_MS and the job is free for its next tick.
+const R = { timeoutMs: READ_TIMEOUT_MS };
 import { sparkline, chart, seriesClass, fmtTime } from "./metrics.js";
 import { timelineSvg } from "./timeline.js";
 import { biosBlock } from "./bios.js";
@@ -17,7 +20,7 @@ export const panelCache = { at: {} };
 export async function renderHost() {
 	// The hardware monitor is optional (an older broker has no /v1/hardware): its section is left out when the read fails.
 	// Roadmap 2.2: the BIOS cooling section is optional too (an older agent has no "bios" view): it says so when the read fails.
-	const [host, srs, health, patch, hw, fw, bios] = await Promise.all([view("host"), view("srs"), panelCache.health ? Promise.resolve(panelCache.health) : view("health"), view("patch-status"), view("hardware").catch(() => null), view("firmware").catch(() => null), view("bios").catch(() => null)]);
+	const [host, srs, health, patch, hw, fw, bios] = await Promise.all([view("host", "", R), view("srs", "", R), panelCache.health ? Promise.resolve(panelCache.health) : view("health", "", R), view("patch-status", "", R), view("hardware", "", R).catch(() => null), view("firmware", "", R).catch(() => null), view("bios", "", R).catch(() => null)]);
 	const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
 	const stat = (label, value, delta, accent) => h("div", { class: `stat${accent ? " accent-rule" : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: value }), h("div", { class: "delta", text: delta }));
 	const checks = health.checks;
@@ -154,7 +157,7 @@ export async function fillSparklines(root) {
 	const to = Date.now(), from = to - 6 * 3600_000;
 	let ans = null;
 	// Roadmap 3.6: &unusual=1 brings the judged temperature series' unusual stretches, drawn as faint bands in their sparkline.
-	try { ans = goodAnswer(await view("metrics", `${metricsQuery([...new Set(slots.map((e) => e.dataset.series))], from, to, 120)}&unusual=1`)); } catch { ans = null; }
+	try { ans = goodAnswer(await view("metrics", `${metricsQuery([...new Set(slots.map((e) => e.dataset.series))], from, to, 120)}&unusual=1`, R)); } catch { ans = null; }
 	if (!ans) return;
 	const by = new Map(ans.series.map((sr) => [sr.name, sr]));
 	const runs = Array.isArray(ans.unusual?.runs) ? ans.unusual.runs : [];
@@ -237,7 +240,7 @@ function trendsSection(fanSeriesNames) {
 		const names = trendState.target === "hw" ? [...HW_TREND_SERIES, ...fanSeriesNames] : vmSeries(trendState.target);
 		let ans = null;
 		// Roadmap 3.6: the Hardware view asks for the unusual stretches too (only judged temperature series have them).
-		try { ans = goodAnswer(await view("metrics", `${metricsQuery(names, from, to, 300)}${trendState.target === "hw" ? "&unusual=1" : ""}`)); } catch { ans = null; }
+		try { ans = goodAnswer(await view("metrics", `${metricsQuery(names, from, to, 300)}${trendState.target === "hw" ? "&unusual=1" : ""}`, R)); } catch { ans = null; }
 		if (token !== trendState.token) return; // a newer choice is on its way
 		legend.replaceChildren(); note.textContent = ""; steps.textContent = ""; unusualNote.textContent = ""; xhint.textContent = "";
 		setChartContext(null); marksByKey = new Map();
@@ -279,11 +282,11 @@ function trendsSection(fanSeriesNames) {
 	// The VM entries: the series list, grouped by uuid; labelled from the answer's `labels` (one small query for the CPU series).
 	(async () => {
 		try {
-			const list = await view("metrics", "?list=1");
+			const list = await view("metrics", "?list=1", R);
 			const uuids = [...new Set((Array.isArray(list?.names) ? list.names : []).map((n) => /^vm\.([^.]+)\./.exec(n)?.[1]).filter(Boolean))].slice(0, 60);
 			if (!uuids.length) return;
 			const to = Date.now();
-			try { Object.assign(trendState.labels, goodAnswer(await view("metrics", metricsQuery(uuids.map((u) => `vm.${u}.cpu`), to - 3600_000, to, 10)))?.labels ?? {}); } catch {}
+			try { Object.assign(trendState.labels, goodAnswer(await view("metrics", metricsQuery(uuids.map((u) => `vm.${u}.cpu`), to - 3600_000, to, 10), R))?.labels ?? {}); } catch {}
 			picker.append(...uuids.map((u) => h("option", { value: u, text: clip(trendState.labels[`vm.${u}`] ?? u.slice(0, 8), 40) })));
 			if (uuids.includes(trendState.target)) picker.value = trendState.target; else trendState.target = "hw";
 		} catch {}
@@ -354,7 +357,7 @@ export function renderArcGaps() {
 		if (fromEl.value) arcRange.from = fromEl.value; if (toEl.value) arcRange.to = toEl.value;
 		out.className = "hint"; out.textContent = "loading…";
 		try {
-			const r = await view("arc-gaps", arcQuery("format=json&"));
+			const r = await view("arc-gaps", arcQuery("format=json&"), R);
 			if (r?.error) { list.replaceChildren(); out.className = "hint err"; out.textContent = `Arc gaps are not available: ${clip(r.error, 120)}`; return; }
 			const rows = Array.isArray(r?.rows) ? r.rows : [];
 			paintRows(rows);
@@ -364,7 +367,7 @@ export function renderArcGaps() {
 	const copy = async () => {
 		if (fromEl.value) arcRange.from = fromEl.value; if (toEl.value) arcRange.to = toEl.value;
 		try {
-			const r = await view("arc-gaps", arcQuery("format=csv&"));
+			const r = await view("arc-gaps", arcQuery("format=csv&"), R);
 			if (r?.error || typeof r?.csv !== "string") throw new Error(r?.error ?? "no CSV in the answer");
 			await navigator.clipboard.writeText(r.csv);
 			out.className = "hint"; out.textContent = "Copied the CSV to the clipboard.";
@@ -474,7 +477,7 @@ function rpCard(v, i) {
 
 export async function renderBackups() {
 	// The restore proofs are optional (an older broker has no /v1/restores): their section says so when the read fails.
-	const [b, rs] = await Promise.all([view("backups"), view("restores").catch(() => null)]);
+	const [b, rs] = await Promise.all([view("backups", "", R), view("restores", "", R).catch(() => null)]);
 	$("#tab-backups").replaceChildren(
 		h("div", { class: "section-label", text: "jobs" }),
 		h("dl", {}, b.jobs.map((j) => h("div", { class: "meta-row" }, h("dt", { text: j.kind }), h("dd", { text: `${j.name}${j.mode ? ` · ${j.mode}` : ""}` })))),
@@ -485,7 +488,7 @@ export async function renderBackups() {
 }
 
 export async function renderLog() {
-	const l = await view("log", "?entries=15");
+	const l = await view("log", "?entries=15", R);
 	$("#tab-log").replaceChildren(h("div", { class: "section-label", text: `operations log · ${l.file}` }),
 		...l.entries.slice().reverse().map((e) => h("div", { class: "log-entry" }, h("span", { class: "label", text: e.day ? e.day.replace(/-/g, ".") : "" }), h("div", { html: md(e.text) }))));
 }
@@ -643,14 +646,14 @@ function reportView(d) {
 // Standing duties (phase 4b): each duty's latest status, then the incidents, the incident reports and the feed of alerts and
 // recoveries, newest first. With a report open (reportState.open) the tab shows that report's view instead.
 export async function renderWatch() {
-	const w = await api("/api/watch?items=60");
+	const w = await api("/api/watch?items=60", R);
 	const names = Object.keys(w.status).sort();
 	const bad = names.filter((n) => !w.status[n].ok).length;
 	hooks.setWatchCount?.(bad, w); // the header's Watch chip (runtime.js) from this read too
 	if (reportState.open) {
 		const id = reportState.open;
 		let d = null, why = "";
-		try { d = await view(`report/${encodeURIComponent(id)}`); } catch (e) { why = e?.message ?? "no answer"; }
+		try { d = await view(`report/${encodeURIComponent(id)}`, "", R); } catch (e) { why = e?.message ?? "no answer"; }
 		if (reportState.open !== id) return; // "back" was pressed meanwhile
 		if (d && !d.error) { $("#tab-watch").replaceChildren(reportView(d)); return; }
 		$("#tab-watch").replaceChildren(h("div", { id: "report-view", class: "rep-view", "data-id": id },
@@ -659,7 +662,7 @@ export async function renderWatch() {
 		return;
 	}
 	// An older agent (or a failed read) has no reports view: the section is left out, the rest of the tab still draws.
-	const rl = await view("reports").catch(() => null);
+	const rl = await view("reports", "", R).catch(() => null);
 	// Roadmap 3.6: each explainable row's key (computed here, as the agent does) and the kept answers (one list read): a row
 	// with a kept answer shows its verdict tag, the others [?]. A failed list read leaves [?] everywhere.
 	const [keys, kept] = await Promise.all([Promise.all(w.items.map((i) => (explainableRow(i) ? feedKey(i).catch(() => null) : null))), keptAnswers()]);

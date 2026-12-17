@@ -2965,6 +2965,57 @@ await t3section("final review B1: a uuid that no longer resolves is never looked
 	check("final review B1: an explicit open of a gone uuid opens nothing and says 'removed / not found'",
 		open.title === null && /web-03: removed \/ not found/.test(open.notice) && open.sel === "null", JSON.stringify(open));
 });
+// ---- T16 BEGIN: guest identity by uuid and the carried fixes (Atlas Task 16) -----------------------------------------------------
+// ---- Task 16 carry (lead's ruling FR-RR): ST-5's remainder and the reviews tray's stale failure --------------------------------------
+// The scheduler jobs view (the tabs' 60 s refresh), bios-run and inspector-stats read with the opt-in time limit (READ_TIMEOUT_MS):
+// mock-api.js logs `limited` for a call that came with core.js api()'s abort signal, which exists only when a limit was given. The
+// 90 s limit itself is api()'s (final review C1's checks); here: that each of these jobs' GET reads asks for it.
+const t16unlimited = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.calls.filter((c) => c.method === "GET" && !c.limited).map((c) => c.path.split("?")[0]))`));
+await t3section("Task 16 carry: the view, BIOS and inspector-stats jobs read with a time limit", async () => {
+	const views = {};
+	for (const v of ["host", "watch", "backups", "digest", "audit", "memory"]) {
+		await go(`file://${MOCK}#theme=atlas&tab=${v}&dock=agent`, 2500);
+		await ev(`(window.__mock.calls.length = 0, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500); // the view job runs once
+		views[v] = { runs: (await t4counts()), unlimited: await t16unlimited() };
+	}
+	const viewOk = Object.values(views).every((x) => x.unlimited.length === 0 && Object.keys(x.runs).some((p) => p.startsWith("/api/view/") || p === "/api/watch"));
+	check("Task 16 carry (ST-5): every GET of the tabs' 60 s refresh (host, watch, backups, digest, audit, memory) carries the read time limit",
+		viewOk, JSON.stringify(Object.fromEntries(Object.entries(views).map(([k, x]) => [k, x.unlimited]))));
+	// bios-run: the running card's job re-reads the BIOS block once REFRESH_MS (30 s) has passed since its last read (the clock shifted).
+	await ev(`(window.__mock.biosVariant.v = "cycle", true)`);
+	await go(`file://${MOCK}#theme=atlas&tab=host&dock=agent`, 3000);
+	const card = await ev(`!!document.querySelector("#bx-run")`);
+	// (a bare visibilitychange runs every active job once: the view job's renderHost reads the BIOS block, and bios-run reads it
+	// again; so at least 2 reads, the job's own included)
+	await ev(`(window.__mock.calls.length = 0, window.__mock.shiftClock(31_000), document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500);
+	const biosCalls = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.filter((c) => c.path.startsWith("/api/view/bios")).map((c) => c.limited))`));
+	await ev(`(window.__mock.biosVariant.v = "ok", true)`);
+	check("Task 16 carry (ST-5): the running BIOS card's job reads the BIOS block with the time limit", card && biosCalls.length >= 2 && biosCalls.every(Boolean), JSON.stringify({ card, biosCalls }));
+	// inspector-stats: the performance section's 10 s job (the inspector on show).
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=inspector`, 2500);
+	await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(500); await blur(); await key("4"); await wait(800);
+	await ev(`(window.__mock.calls.length = 0, true)`); await wait(11_000);
+	const stats = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.filter((c) => c.path.startsWith("/api/view/vm-stats")).map((c) => c.limited))`));
+	check("Task 16 carry (ST-5): the inspector's performance job reads vm-stats with the time limit", stats.length >= 1 && stats.every(Boolean), JSON.stringify(stats));
+});
+await t3section("Task 16 carry: an older failed reviews read is not reported once a newer read is good", async () => {
+	// openReview's own re-read (A) is slow and FAILS after a newer read (B) answered well: the list on show is B's, current; the tray
+	// must not say "could not be read" (with a 01:00:00 epoch stamp) and must focus the card.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await ev(`window.__mock.setHidden(true)`); await wait(300); // (no scheduler read in between: only A and B run)
+	const pid = await ev(`window.__mock.misc.approvals.pending[0].id`);
+	await ev(`(window.__mock.delayGet("/api/approvals", 1500), window.__d16open = window.__mock.openReview(${JSON.stringify(pid)}), true)`); await wait(300);
+	await ev(`(window.__mock.delayGet("/api/approvals", 0), true)`);
+	await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`);
+	await ev(`(window.__mock.failGet("/api/approvals", 502), true)`);
+	await ev(`window.__d16open.then(() => true)`); await wait(200);
+	const r = { note: await ev(`document.querySelector("#reviews-tray .reviews-note")?.textContent ?? null`), focus: await ev(`document.activeElement?.dataset?.plan ?? null`) };
+	await ev(`(window.__mock.failGet("/api/approvals", 0), true)`);
+	await ev(`window.__mock.setHidden(false)`); await wait(300); await key("Escape");
+	check("Task 16 carry: an older reviews read failing after a newer good one is not reported; the card is focused as current",
+		!/could not be read/.test(r.note ?? "") && r.focus === pid, JSON.stringify({ ...r, pid }));
+});
+// ---- T16 END ----------------------------------------------------------------------------------------------------------------
 await t3section("activity: a saved partial does not come back (review F1)", async () => {
 	// pi-durable may keep the committed message in the live summary after the durable entry lands: the SAME text then keeps arriving
 	// and must stay hidden (it is saved, not "not saved yet"); a NEW partial (the next model message) shows.

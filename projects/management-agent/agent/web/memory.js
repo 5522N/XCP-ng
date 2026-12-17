@@ -21,7 +21,7 @@
 //     SUSPENDED are listed in their own group below the current ones (triage does not see them; the owner confirms the retract
 //     or reinstate draft on the broker page).
 
-import { $, h, view, fmtDate, hooks } from "./core.js";
+import { $, h, view, fmtDate, hooks, READ_TIMEOUT_MS } from "./core.js";
 
 /** The broker page where drafts are confirmed (memory-view.ts MEMORY_APPROVE; a fixed address, never built from data). */
 export const MEMORY_APPROVE = "http://localhost:8471/approve/memory";
@@ -96,7 +96,7 @@ function historyList(x) {
 /** Read one entry's chain from the agent (an id of the m<n> shape only); null when it could not be read. */
 async function loadHistory(id) {
 	if (!ID_RE.test(id)) return null;
-	try { return await view("memory", `?history=${id}`); } catch { return null; }
+	try { return await view("memory", `?history=${id}`, { timeoutMs: READ_TIMEOUT_MS }); } catch { return null; }
 }
 /** The "history" disclosure on an entry's card: read when first opened, drawn as text. */
 function historyDisclosure(id) {
@@ -177,7 +177,8 @@ export function memoryBlock(m) {
 
 export async function renderMemory() {
 	let m = null;
-	try { m = await view("memory"); } catch (e) { m = e?.status === 404 ? null : { error: true }; }
+	// (Task 16 carry, ST-5: the "view" job awaits this read, so it carries the opt-in time limit)
+	try { m = await view("memory", "", { timeoutMs: READ_TIMEOUT_MS }); } catch (e) { m = e?.status === 404 ? null : { error: true }; }
 	const body = $("#tab-memory");
 	body.replaceChildren(memoryBlock(m));
 	// Final review I4: a citation of an entry that is no longer current (superseded or retracted) has no card: its history is

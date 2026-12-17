@@ -14,7 +14,7 @@
 //   * Served without sign-in like every root .js: no site values and no secrets here (placeholders only in web-dev/).
 //   * No inline style attributes (CSP): every colour comes from app.css classes on the console's own tokens.
 
-import { $, h, view, fmtDate, BROKER_APPROVE } from "./core.js";
+import { $, h, view, fmtDate, BROKER_APPROVE, READ_TIMEOUT_MS } from "./core.js";
 
 /** The words for how a record was approved: a COPY of src/audit-view.ts howText (this module is plain browser JS and cannot
  *  import src/). Change both together; ui-test.mjs checks that this tab's words equal howText over the mock-up's records. */
@@ -120,6 +120,7 @@ export function auditBlock(a) {
 
 export async function renderAudit() {
 	let a = null;
-	try { a = await view("audit", "?verify=1"); } catch (e) { a = e?.status === 404 ? null : { error: true }; }
+	// (Task 16 carry, ST-5: the "view" job awaits this read, so it carries the opt-in time limit)
+	try { a = await view("audit", "?verify=1", { timeoutMs: READ_TIMEOUT_MS }); } catch (e) { a = e?.status === 404 ? null : { error: true }; }
 	$("#tab-audit").replaceChildren(auditBlock(a));
 }

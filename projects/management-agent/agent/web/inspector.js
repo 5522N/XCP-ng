@@ -18,7 +18,10 @@
 // The 60 s console refresh calls refreshInspector(): the model-based tabs repaint in place (scroll kept); the safety tab
 // is never repainted while its reason field holds text, so a refresh cannot wipe what the owner is typing.
 
-import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks, selection } from "./core.js";
+import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks, selection, READ_TIMEOUT_MS } from "./core.js";
+// Task 16 carry (ST-5, ruling FR-C1): the sections' GET reads carry the opt-in read time limit; the "inspector-stats" job awaits
+// the performance read every 10 s, so a hung read ends and the job is free for its next tick. (The STOP / RELEASE POSTs have none.)
+const R = { timeoutMs: READ_TIMEOUT_MS };
 import { fleet } from "./model.js";
 import { every } from "./poll.js";
 import { setDockLabel } from "./dock.js";
@@ -169,7 +172,7 @@ function tabProcesses(r) {
  *  that makes sense per metric (CPU: 100 % per vCPU; memory: the VM's size; rates: the larger of peak and a floor). */
 async function tabPerformance(r) {
 	if (!r.running) return [hint("Not running: no performance figures.")];
-	const s = await view("vm-stats", nameQ(r.name));
+	const s = await view("vm-stats", nameQ(r.name), R);
 	if (s.note) return [hint(s.note)];
 	const vmMiB = (r.memGib ?? 0) * 1024;
 	const rows = [
@@ -190,7 +193,7 @@ async function tabPerformance(r) {
 }
 
 async function tabSnapshots(r) {
-	const v = await view("vm", nameQ(r.name));
+	const v = await view("vm", nameQ(r.name), R);
 	const snaps = (v.snapshots ?? []).slice().sort((a, b) => String(b.taken).localeCompare(String(a.taken)));
 	return [section(`snapshots · ${snaps.length}`),
 		snaps.length ? table([{ label: "name", get: (s) => s.name, mono: true, title: true }, { label: "taken", get: (s) => fmtDate(s.taken), mono: true }, { label: "age", get: (s) => ago(s.taken), mono: true }], snaps) : hint("none"),
@@ -217,7 +220,7 @@ function actionBody(a) {
 		a.output ? h("details", { class: "act-out" }, h("summary", { text: `output (last lines, scrubbed) · ${a.output.length} chars` }), h("pre", { class: "code", text: a.output })) : null);
 }
 async function tabActivity(r) {
-	const a = await view("vm-activity", nameQ(r.name));
+	const a = await view("vm-activity", nameQ(r.name), R);
 	const acted = new Set((a.actions ?? []).map((x) => x.plan));
 	// One timeline: actions (finished changes), windows, plans not yet finished (created), Watch-feed items (at), LOG.md entries.
 	const items = [
@@ -283,7 +286,7 @@ const msIso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 /** The class an outage counts under: the owner's re-class when there is one, else the automatic one. */
 const outageClass = (o) => o.mark?.cls ?? o.cause?.cls ?? "unexplained";
 async function tabHistory(r) {
-	const res = await view("outages", `?vm=${encodeURIComponent(r.uuid)}`);
+	const res = await view("outages", `?vm=${encodeURIComponent(r.uuid)}`, R);
 	if (res?.error) return [hint(`History is not available: ${clipText(res.error, 120)}`)];
 	const outs = Array.isArray(res?.outages) ? res.outages.slice().sort((a, b) => (b.start ?? 0) - (a.start ?? 0)) : [];
 	const fig = availOf(r.uuid)?.figures;

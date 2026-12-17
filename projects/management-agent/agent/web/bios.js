@@ -15,7 +15,10 @@
 //   * The before-window and the 7-day band come from the metrics store (the "metrics" view), the same series and windows the
 //     broker's report used, so the picture agrees with the verdict; with no history the card says so in words.
 
-import { $$, h, view, fmtDate } from "./core.js";
+import { $$, h, view, fmtDate, READ_TIMEOUT_MS } from "./core.js";
+// Task 16 carry (ST-5, ruling FR-C1): the running card's "bios-run" job and the history reads carry the opt-in read time limit,
+// so a hung read ends and the job is free for its next tick.
+const R = { timeoutMs: READ_TIMEOUT_MS };
 import { experimentChart } from "./metrics.js";
 import { every } from "./poll.js";
 
@@ -131,11 +134,11 @@ function expCard(r, rule, i) {
 				const kept = historyCache.get(r.plan);
 				if (kept) ({ before, bandPts } = kept);
 				else {
-					try { before = goodPoints(await view("metrics", metricsQ("hw.ctrl", rep.before.from, rep.before.to, 96)), "hw.ctrl"); } catch { before = null; }
+					try { before = goodPoints(await view("metrics", metricsQ("hw.ctrl", rep.before.from, rep.before.to, 96), R), "hw.ctrl"); } catch { before = null; }
 					// The band: one small read per day (the same clock window on each of the 7 days before), so every day is read
 					// at the store's own resolution; one read over the whole week would come back about every half hour.
 					try {
-						const days = await Promise.all(Array.from({ length: 7 }, (_, k) => view("metrics", metricsQ("hw.ctrl", rep.watch.from - (k + 1) * DAY, rep.watch.from - (k + 1) * DAY + lenMs, 60))));
+						const days = await Promise.all(Array.from({ length: 7 }, (_, k) => view("metrics", metricsQ("hw.ctrl", rep.watch.from - (k + 1) * DAY, rep.watch.from - (k + 1) * DAY + lenMs, 60), R)));
 						const got = days.map((a) => goodPoints(a, "hw.ctrl"));
 						bandPts = got.every((g) => g === null) ? null : got.flatMap((g) => g ?? []);
 					} catch { bandPts = null; }
@@ -214,7 +217,7 @@ function runningCard(rn, rule) {
 		setCd();
 		if ((Date.now() - (card.__last ?? 0)) < REFRESH_MS) return;
 		card.__last = Date.now();
-		try { const sec = $$("#bios")[0]; if (sec) sec.replaceWith(biosBlock(await view("bios"))); } catch { /* the next tick tries again */ }
+		try { const sec = $$("#bios")[0]; if (sec) sec.replaceWith(biosBlock(await view("bios", "", R))); } catch { /* the next tick tries again */ }
 	}, { when: () => card.isConnected, defer: true });
 	card.__last = Date.now();
 	return card;

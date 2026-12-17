@@ -260,8 +260,10 @@ function mockDigest(p, url) {
 	return Object.hasOwn(MOCK_DIGEST[kind], id) ? json(MOCK_DIGEST[kind][id]) : json({ error: `no ${kind} digest ${id}` }, 404);
 }
 
-/** Atlas Task 4 (the idle budget): every call mockApi answers, in order, as { path, method, at } (at = Date.now() when it was
- *  asked). The ui-test clears it (calls.length = 0) at the start of a window and counts the paths in it. */
+/** Atlas Task 4 (the idle budget): every call mockApi answers, in order, as { path, method, at, limited } (at = Date.now() when it
+ *  was asked). The ui-test clears it (calls.length = 0) at the start of a window and counts the paths in it. `limited` (Task 16
+ *  carry, ST-5): the call came with an abort signal, which core.js api() passes only when the caller gave a time limit
+ *  (timeoutMs), so a test can see which reads are bounded without waiting out the 90 s limit itself. */
 export const callLog = [];
 /** Atlas Task 9 fix round 1: list reads to fail (n), and the delay (ms) of a ?before= entries read. */
 export const convReadFail = { n: 0 };
@@ -270,7 +272,7 @@ export const entriesDelay = { ms: 0 };
  *  block's data is on its way and check where the reader is once it grows in place (ruling T9-e). */
 export const metricsDelay = { ms: 0 };
 export async function mockApi(path, opts = {}) {
-	callLog.push({ path: String(path), method: opts.method ?? "GET", at: Date.now() });
+	callLog.push({ path: String(path), method: opts.method ?? "GET", at: Date.now(), limited: Boolean(opts.signal) });
 	const url = new URL(path, "http://mock.invalid");
 	if (url.pathname === "/api/ui/client-error" || url.pathname === "/api/ui/logout") return json({ ok: true });
 	const p = url.pathname, method = opts.method ?? "GET", body = opts.body ? JSON.parse(opts.body) : {};
