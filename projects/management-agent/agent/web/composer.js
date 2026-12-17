@@ -345,15 +345,17 @@ function withdraw(c) {
 /**
  * Settle pending send `p` of conversation `c` from the agent's record of its OWN request id (`view`: the POST's reply, Check's or a
  * lookup's answer; drafts.js sendOutcome). → the outcome. "accepted" settles it; "queued" marks it queued; "withdrawn" refuses it;
- * "unknown" leaves it as it is (a send already queued stays queued: the agent had it). Nothing happens when `p` is no longer the
- * conversation's pending send (settled meanwhile).
+ * "unknown" makes it unknown, except that a stream lookup's "unknown" leaves a queued send queued (its answer may be older than
+ * the admission). Check's answer is `firm` (no POST is out while Check runs): there "unknown" also demotes a queued send, so a send
+ * whose record the agent no longer has (a reset or restored agent volume) gets Retry back instead of staying queued with no way
+ * out. Nothing happens when `p` is no longer the conversation's pending send (settled meanwhile).
  */
-function settleFrom(c, p, view) {
+function settleFrom(c, p, view, firm = false) {
 	const out = sendOutcome(view);
 	if (draftOf(c).pending?.request_id !== p.request_id) return out;
 	if (out === "accepted") accept(c);
 	else if (out === "withdrawn") withdraw(c);
-	else if (out === "queued" || p.state === "queued") { p.state = "queued"; persist(c); }
+	else if (out === "queued" || (p.state === "queued" && !firm)) { p.state = "queued"; persist(c); }
 	else { p.state = "unknown"; persist(c); }
 	return out;
 }
@@ -375,7 +377,7 @@ async function check(c) {
 	catch (e) { err = String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " "); }
 	if (draftOf(c).pending?.request_id !== p.request_id) { checks.delete(c); if (c === conv) paintState(); return; } // settled meanwhile
 	if (err) { checks.set(c, `check failed: ${err}`); if (c === conv) paintState(); return; }
-	const out = settleFrom(c, p, view);
+	const out = settleFrom(c, p, view, true);
 	if (out === "accepted" || out === "withdrawn") return; // (accept and withdraw repaint through persist)
 	checks.set(c, out === "queued" ? LINES.stillQueued : LINES.notFound);
 	if (c === conv) paintState();

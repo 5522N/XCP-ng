@@ -3386,7 +3386,15 @@ await t3section("Task 18: a queued send stays 'sending · queued' until its own 
 	const r = await t11(), rid2 = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
 	check("Task 18: a reload keeps a queued send queued, with the same request id and Check, Send off",
 		r.send === "queued" && r.value === "queued across a reload" && r.check && !r.retry && rid !== null && rid2 === rid && (await ev(`document.querySelector("#send").disabled`)) === true, JSON.stringify({ r, rid, rid2 }));
-	await ev(`(localStorage.removeItem("vmh-drafts"), true)`);
+	// The mock-up's agent restarted with the page, so it no longer has this send (as after a reset agent volume): Check's "unknown"
+	// makes the queued send unknown with Retry, and Retry (the same request id) settles it. Never a queued send with no way out.
+	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
+	const k = await t11();
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	const k2 = await t11(), ksends = await t11sends("queued across a reload");
+	check("Task 18 follow-up: Check finding no record of a queued send makes it unknown with Retry; Retry with the same id settles it",
+		k.send === "unknown" && /not found/.test(k.line ?? "") && k.check && k.retry && k2.send === "accepted" && k2.value === ""
+		&& ksends.length === 1 && ksends[0].request_id === rid, JSON.stringify({ k, k2, ksends })); // (the send log restarted with the page: only the Retry)
 });
 
 await t3section("composer: auto-grow", async () => {

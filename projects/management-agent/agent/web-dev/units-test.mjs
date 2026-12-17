@@ -174,7 +174,7 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		d.clearAll();
 		check("drafts: clearAll removes the key", s.getItem(D.DRAFT_KEY) === null && !s.m.has(D.DRAFT_KEY));
 	}
-	// The ONE wire text (send, Retry, Check and the stream's match all use it): the chips as an "About:" line, then the question.
+	// The ONE wire text (send and Retry POST it; since Task 18 nothing matches on it): the chips as an "About:" line, then the question.
 	check("wireText: chips become the first line 'About: web-01, web-03'", D.wireText(["web-01", "web-03"], "why are they behind?") === "About: web-01, web-03\nwhy are they behind?");
 	check("wireText: no chips, the text alone", D.wireText([], "hello") === "hello");
 	// What stays in the field once a send is accepted: nothing if it was not edited; only the edits typed after the sent text.

@@ -96,8 +96,8 @@ export function createDrafts(store, now) {
 	};
 }
 
-/** The text a send POSTs: the context chips as a first line "About: a, b", then the owner's text. Send, Retry, Check and the
- *  stream's match all use this one form. */
+/** The text a send POSTs: the context chips as a first line "About: a, b", then the owner's text. Send, Retry and the
+ *  stored pending send use this one form (Task 18: nothing matches on it any more; a send settles by its request id). */
 export const wireText = (ctx, text) => (ctx?.length ? `About: ${ctx.join(", ")}\n${text}` : text);
 
 /**
