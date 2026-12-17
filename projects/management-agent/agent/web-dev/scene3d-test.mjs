@@ -259,7 +259,7 @@ const active = await ev(`document.querySelector("#s3-summary")?.textContent.matc
 const FLOWS_AT_43 = 15;
 check("activity flows run (the simulated backup run is going; the lock window has closed by now: final review E5)", st && st.flows > FLOWS_AT_43 && /backup run/.test(active), `${active} · ${JSON.stringify(st)}`);
 { const fl = await sceneFlows() ?? [], bk = fl.filter((f) => f.kind === "backup");
-	check("Task 17: the backup run is ONE job-level flow (storage to backups) naming no guest, and nothing is drawn as egress",
+	check("Task 17: the backup run is ONE job-level flow (host to backups) naming no guest, and nothing is drawn as egress",
 		bk.length === 1 && bk[0].vm === null && !bk[0].route.some((x) => /^(vm|bus|spine|sbxbus):/.test(x)) && !fl.some((f) => f.kind === "egress" || f.route.includes("out")), JSON.stringify(bk)); }
 await shot("after-change");
 await wait(60_000);
@@ -291,8 +291,9 @@ check("the sandbox is destroyed later", (await ev(`!![...document.querySelectorA
 	check("Task 17: receive only: only receive flows", sampled(fl) && fl.every((f) => f.dir === "receive"), JSON.stringify(fl));
 	await ev(`(window.__mock.statsVariant.v = "zero", true)`);
 	fl = await both((x) => x.length === 0);
-	await wait(1500);
-	check("Task 17: zero rates: no traffic flow and no particles on the guests' links", fl.length === 0 && (await ev(`document.querySelector("#s3-stage").dataset.netFlows`)) === "0", JSON.stringify(fl));
+	// (no particles at all: nothing else moves here, the lock is free and no run is going; bounded wait for any in flight to land)
+	let parts = null; for (const t0 = Date.now(); Date.now() - t0 < 6000; await wait(500)) { parts = (await stats())?.particles ?? null; if (parts === 0) break; }
+	check("Task 17: zero rates: no traffic flow, data-net-flows 0 and no particles", fl.length === 0 && (await ev(`document.querySelector("#s3-stage").dataset.netFlows`)) === "0" && parts === 0, JSON.stringify({ fl, parts }));
 	await ev(`(window.__mock.statsVariant.v = "ok", true)`);
 }
 

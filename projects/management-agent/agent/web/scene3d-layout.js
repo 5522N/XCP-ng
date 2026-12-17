@@ -74,14 +74,14 @@ export function netFlows(st) {
 /**
  * The job-level flows: the data says THAT a backup or patch run is going (the backups read, patch-status or the ops lock's
  * patch-run flag), never which guests it touches, so each is ONE aggregate flow between components and names no guest.
- *   backup: storage → backups (VM disks copied from the storage repository to the backup target)
+ *   backup: host → backups (VM disks copied from the host's storage to the backup target; Codex 003-03 "host → vault")
  *   patch:  broker → host (the monthly run is driven from the Mac; the route stops at the host, guests unnamed)
  * @param run { backup: boolean, patch: boolean }
  * @returns [{ key, kind, route }]
  */
 export function jobFlows(run) {
 	const out = [];
-	if (run?.backup) out.push({ key: "flow:backup", kind: "backup", route: ["sr", "vault"] });
+	if (run?.backup) out.push({ key: "flow:backup", kind: "backup", route: ["hostfront", "vault"] });
 	if (run?.patch) out.push({ key: "flow:patch", kind: "patch", route: ["broker", "host"] });
 	return out;
 }

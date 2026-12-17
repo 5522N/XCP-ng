@@ -109,7 +109,7 @@ const WORD = Object.fromEntries(MARKS.map(([k, , w]) => [k, w]));
 const FLOWS = {
 	control: { role: "flow-control", title: "plans and jobs", what: "the agent asks the broker, the broker drives Xen Orchestra, Xen Orchestra drives the host" },
 	inventory: { role: "flow-inventory", title: "inventory collection", what: "the broker reads each guest over SSH (read-only), every 6 h" },
-	backup: { role: "flow-backup", title: "backup run", what: "a backup run is going (the backups read): VM disks copied from storage to the backup target; one flow for the whole job, the data does not say which guests" },
+	backup: { role: "flow-backup", title: "backup run", what: "a backup run is going (the backups read): VM disks copied from the host to the backup target; one flow for the whole job, the data does not say which guests" },
 	patch: { role: "flow-patch", title: "patch run", what: "a monthly patch run is going (patch-status or the ops lock): driven from the broker; one flow for the whole job, the data does not say which guest it is on" },
 	net: { role: "net", title: "guest send / receive", what: "a guest's measured send and receive (vm-stats: all its network interfaces, to anywhere, not only to the outside), each direction on its own figure" },
 };
@@ -442,7 +442,7 @@ function flowDefs() {
 	out.push({ key: "flow:control", kind: "control", role: FLOWS.control.role, route: ["agent", "broker", "xo", "host"], rate: busy ? 5 : 0, active: busy, speed: 5.5 });
 	if (fleet.inventory?.running) for (const r of running) if (!r.sandbox) out.push({ key: `flow:inventory:${sceneId(r)}`, kind: "inventory", vm: r.name, role: FLOWS.inventory.role, route: ["broker", `vmtop:${sceneId(r)}`], rate: 0.7, active: true, reverse: true, speed: 7 });
 	// Backups and patching: the data says THAT a run is going, never which guests it touches, so each is ONE job-level flow
-	// between components (storage → backups; broker → host) that names no guest (Task 17). The card says where the data is from.
+	// between components (host → backups; broker → host) that names no guest (Task 17). The card says where the data is from.
 	const job = { backup: { rate: 4 }, patch: { rate: 3 } };
 	for (const f of jobFlows({ backup: backupRunning(), patch: patchRunning() })) out.push({ ...f, role: FLOWS[f.kind].role, rate: job[f.kind].rate, active: true });
 	// A guest's measured traffic: its own send and receive on its link (all its interfaces, so never "egress"), each direction
