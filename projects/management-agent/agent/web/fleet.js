@@ -18,7 +18,7 @@
 // - Keys (when no text field has focus and the tab is on show): j/k or ↓/↑ move the cursor, Enter opens the
 //   inspector, x or Space ticks the row, / focuses the search, Esc in the search clears it.
 
-import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks, selection } from "./core.js";
+import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE } from "./model.js";
 
 // ---- availability (7 days) ---------------------------------------------------------------------------------------------
@@ -44,7 +44,7 @@ const availDue = () => !availAt || Date.now() - availAt >= AVAIL_MS - 1000;
 async function loadAvailability() {
 	availAt = Date.now();
 	try {
-		const r = await view("availability", "?days=7");
+		const r = await view("availability", "?days=7", { timeoutMs: READ_TIMEOUT_MS }); // (C1/ST-5)
 		if (r?.error) { avail.clear(); availError = String(r.error); return; }
 		avail.clear(); availError = null;
 		for (const e of r?.vms ?? []) if (e && typeof e.uuid === "string") avail.set(e.uuid, e);

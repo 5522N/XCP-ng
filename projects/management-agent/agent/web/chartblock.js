@@ -29,7 +29,7 @@
 //     h()'s text), never parsed as markup; no style attribute (CSS classes only; the chart's own SVG uses attributes, as metrics.js does).
 //   * Import-clean: no DOM, observer or timer at import (web-dev/chartblock-units-test.mjs imports it in Node).
 
-import { h, view } from "./core.js";
+import { h, view, READ_TIMEOUT_MS } from "./core.js";
 import { chart, unitOf, seriesClass } from "./metrics.js";
 
 /** Charts fetched per view (scope) without the owner's click. */
@@ -144,7 +144,7 @@ export function releaseBlocks(root, scope) {
 /** The broker's series names as a Set, read once per scope; null when the read failed (the next block tries again). */
 async function seriesList(scope) {
 	if (!scope.list) {
-		const p = view("metrics", "?list=1").then((a) => (a && !a.error && !a.off && Array.isArray(a.names) ? new Set(a.names.filter((n) => typeof n === "string")) : null), () => null);
+		const p = view("metrics", "?list=1", { timeoutMs: READ_TIMEOUT_MS }).then((a) => (a && !a.error && !a.off && Array.isArray(a.names) ? new Set(a.names.filter((n) => typeof n === "string")) : null), () => null);
 		scope.list = p;
 		p.then((set) => { if (!set && scope.list === p) scope.list = null; });
 	}
@@ -167,7 +167,7 @@ export async function loadChart(spec, scope, now) {
 	if (unknown.length) return { state: "unknown", from, to, unknown };
 	let a;
 	try {
-		a = await view("metrics", `?series=${encodeURIComponent(spec.series.join(","))}&from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(new Date(to).toISOString())}&points=${POINTS}`);
+		a = await view("metrics", `?series=${encodeURIComponent(spec.series.join(","))}&from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(new Date(to).toISOString())}&points=${POINTS}`, { timeoutMs: READ_TIMEOUT_MS }); // (C1/ST-5: a hung read ends as "unavailable", with "try again")
 	} catch { return { state: "unavailable", from, to }; }
 	if (!a || typeof a !== "object" || a.error || a.off || !Array.isArray(a.series)) return { state: "unavailable", from, to };
 	// Only the series the spec asked for are drawn, each once, whatever else the answer carries.

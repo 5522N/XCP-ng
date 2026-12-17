@@ -4,9 +4,11 @@
 // Drafts. Each conversation has its own draft { text, context chips, a pending send }, held in memory for this page (the truth) and
 // written to localStorage through drafts.js (the persistence: 30 days, at most 50, one key "vmh-drafts"). The text is saved 300 ms
 // after input, at once when the owner switches conversation (whatever the field holds then, so a value set by code is kept too) and
-// when the page is hidden with a save still due. Storage that throws (blocked, full) changes nothing but the line "draft not saved":
+// when the page goes away (pagehide) with a save still due. Storage that throws (blocked, full) changes nothing but the line "draft not saved":
 // the memory copy still serves this page, and sending still works (spec Review Focus 3). Sign-out empties everything first
-// (clearDrafts, called by shell.js before the logout POST) and stops every later write.
+// (clearDrafts, called by shell.js before the logout POST) and stops every later write, in this tab and, through a sign-out marker
+// and the storage event, in every other open tab (final review C3). Another tab's change to the stored drafts drops this tab's
+// copies of conversations with no send of its own out, so a stale pending send is never written back over an accepted one.
 //
 // Sends. A send POSTs the chips' "About:" line and the text (drafts.js wireText) with a request id made ONCE (crypto.randomUUID())
 // and kept in the draft's pending send until it is accepted. Before the POST the conversation's newest entry id is read from the
@@ -17,15 +19,16 @@
 //   accepted  the agent answered 2xx, OR the conversation's stream delivered the user entry (chat-logic onEntries; whichever comes
 //             first: a later failure of the same POST changes nothing). The field clears, except for text typed while the send
 //             was out, which stays as the next draft (drafts.js nextDraftText); the chips clear unless they changed meanwhile.
-//   unknown   the POST failed without an answer (network, or a 5xx after which the agent may have recorded it), or the page went
-//             away while it was out. "unknown: not known whether it arrived", with Check (reads the conversation's entries after
+//   unknown   the POST failed without an answer (network, a time-out, or a 5xx after which the agent may have recorded it), or the
+//             page went away while it was out. "unknown: not known whether it arrived", with Check (reads the conversation's entries after
 //             the send for the user entry) and Retry (the SAME request id and text: pi-durable treats a repeated request id as the
 //             same submission, so a send that did arrive is not recorded twice).
 // A 4xx is a definite refusal: not sent, the text stays, the line says why ("not sent: …"). While a send is out or unknown the
 // conversation takes no new send: Check or Retry the one already out (there is no "give up": the owner may Retry until the agent
 // answers, which settles it either way).
 //
-// The field grows from 3 to 12 lines with its text (the rows attribute, no inline style); Up in an empty field recalls the last
+// The field grows from 3 to 12 lines with its text (the rows attribute, no inline style), and never past a quarter of the window's
+// height (C5); Up in an empty field recalls the last
 // message sent in this conversation (this page's sends and the user entries the stream brought). Enter sends; Shift+Enter is a
 // new line. Every string from the agent or the fleet (chip names, error texts) is inserted as text.
 //
@@ -37,7 +40,7 @@ import { $, h, api, ApiError, hooks } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { onEntries } from "./chat-logic.js";
 import { sendMessage, readOnlyLine, openConversation, currentConversation } from "./chat.js";
-import { createDrafts, wireText, nextDraftText, isOwnEntry } from "./drafts.js";
+import { createDrafts, wireText, nextDraftText, isOwnEntry, DRAFT_KEY } from "./drafts.js";
 
 /** The draft is written this long after the last input. */
 const SAVE_MS = 300;
@@ -47,6 +50,12 @@ const MIN_ROWS = 3, MAX_ROWS = 12;
 const CHECK_PAGE = 200, CHECK_PAGES = 10;
 /** At most this many context chips per draft. */
 const CTX_MAX = 20;
+/** The send path's time limits (final review C1: TRI-1, ST-2; ruling FR-C1, opt-in per call). A floor read that does not answer in
+ *  FLOOR_TIMEOUT_MS is "not sent" (nothing was POSTed; the text stays); a POST that does not answer in POST_TIMEOUT_MS is "unknown"
+ *  (Check, and Retry with the same request id, are offered: pi-durable records a request id once); a Check page that does not answer
+ *  in CHECK_TIMEOUT_MS ends as "check failed: timed out…" with Check offered again. So no send stays "sending" or "checking" for
+ *  good. The POST asks wait_s 0 (the agent answers when it has the submission), so 30 s is long for a working agent. */
+const FLOOR_TIMEOUT_MS = 15_000, POST_TIMEOUT_MS = 30_000, CHECK_TIMEOUT_MS = 15_000;
 
 const LINES = {
 	sending: "sending…",
@@ -57,6 +66,11 @@ const LINES = {
 	draftFailed: "draft not saved",
 };
 
+/** The sign-out marker (final review C3: TRI-6, SEC-1): clearDrafts writes the time here before it removes the drafts, so OTHER
+ *  open tabs (a storage event) stop writing drafts too, and a tab that missed the event still refuses to write when the marker is
+ *  newer than its own start. An ordinary removal of the drafts key (the last draft emptied) is not mistaken for a sign-out. */
+const SIGNED_OUT_KEY = "vmh-signed-out";
+const PAGE_START = Date.now();
 // localStorage is reached only inside these calls (its getter itself throws when site data is blocked); drafts.js catches.
 const store = { getItem: (k) => localStorage.getItem(k), setItem: (k, v) => localStorage.setItem(k, v), removeItem: (k) => localStorage.removeItem(k) };
 const drafts = createDrafts(store, () => Date.now());
@@ -97,9 +111,14 @@ function draftOf(c) {
 	}
 	return d;
 }
-/** Write a conversation's draft now (and repaint the "draft not saved" line). */
+/** Was the console signed out (in any tab) since this page started? (The marker; storage that throws: no.) */
+function signedOutSince() {
+	try { const t = Number(localStorage.getItem(SIGNED_OUT_KEY)); return Number.isFinite(t) && t >= PAGE_START; } catch { return false; }
+}
+/** Write a conversation's draft now (and repaint the "draft not saved" line). Never after a sign-out, in this tab or another. */
 function persist(c) {
 	if (closed || c === null) return;
+	if (signedOutSince()) { stopWriting(); return; }
 	const d = draftOf(c);
 	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, at: Date.now(), ...(d.pending ? { pending: d.pending } : {}) });
 	paintState();
@@ -191,7 +210,10 @@ function grow() {
 	const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5;
 	const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
 	const need = Math.ceil((M.scrollHeight - pad) / lh - 0.05);
-	P.rows = Math.max(MIN_ROWS, Math.min(MAX_ROWS, need));
+	// Final review C5 (A11Y-12, Codex 003-05): the field never takes more than a quarter of the window's height (at least MIN_ROWS),
+	// so on a short window or at 200 % zoom a long draft leaves the transcript usable room; past that the field scrolls.
+	const cap = Math.max(MIN_ROWS, Math.min(MAX_ROWS, Math.floor((innerHeight * 0.25 - pad) / lh)));
+	P.rows = Math.max(MIN_ROWS, Math.min(cap, need));
 }
 
 // ---- the open conversation -----------------------------------------------------------------------------------------------------
@@ -228,7 +250,7 @@ const typedOf = (p) => p.text.slice(wireText(p.ctx, "").length);
 async function floorOf(c) {
 	const seen = newest.get(c) ?? 0;
 	try {
-		const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?before=${NEWEST_BEFORE}&limit=1`);
+		const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?before=${NEWEST_BEFORE}&limit=1`, { timeoutMs: FLOOR_TIMEOUT_MS });
 		const ids = (Array.isArray(j?.entries) ? j.entries : []).map((e) => e?.id).filter(Number.isSafeInteger);
 		return Math.max(seen, ...ids);
 	} catch (e) {
@@ -280,7 +302,7 @@ async function post(c) {
 	p.state = "sending"; inflight.set(c, p.request_id);
 	persist(c); // stored with its request id BEFORE the POST: a reload while it is out shows it as unknown
 	let failure = null;
-	try { await sendMessage(p.text, { conv: c, requestId: p.request_id }); }
+	try { await sendMessage(p.text, { conv: c, requestId: p.request_id, timeoutMs: POST_TIMEOUT_MS }); }
 	catch (e) { failure = e ?? new Error("failed"); }
 	if (inflight.get(c) === p.request_id) inflight.delete(c);
 	if (draftOf(c).pending?.request_id !== p.request_id) return; // settled meanwhile (the stream's user entry)
@@ -320,7 +342,7 @@ async function check(c) {
 	try {
 		let from = p.after;
 		for (let i = 0; i < CHECK_PAGES && !found; i++) {
-			const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?after=${from}&limit=${CHECK_PAGE}`);
+			const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?after=${from}&limit=${CHECK_PAGE}`, { timeoutMs: CHECK_TIMEOUT_MS });
 			const list = Array.isArray(j?.entries) ? j.entries : [];
 			const own = list.find((e) => claims(c, e, p));
 			if (own) { found = true; markUsed(c, own.id); }
@@ -376,12 +398,38 @@ export function askAbout(names, text) {
 	P.focus(); P.setSelectionRange(P.value.length, P.value.length);
 }
 
-/** Sign-out (shell.js, before the logout POST): forget every draft, here and in storage, and write nothing more. */
-export function clearDrafts() {
+/** Stop writing drafts on this page and forget its copies (a sign-out here or in another tab). */
+function stopWriting() {
 	closed = true;
 	clearTimeout(saveTimer); saveTimer = 0; saveConv = null;
 	mem.clear();
+}
+/** Sign-out (shell.js, before the logout POST): forget every draft, here and in storage, tell the other tabs (the marker), and
+ *  write nothing more. */
+export function clearDrafts() {
+	stopWriting();
+	try { localStorage.setItem(SIGNED_OUT_KEY, String(Date.now())); } catch { /* blocked storage: no drafts were stored either */ }
 	drafts.clearAll();
+}
+/**
+ * Another tab changed the stored drafts (a storage event; final review C3, ST-9). A sign-out there stops this page's writes. Any
+ * other change: this page's copies of conversations with no send of ITS OWN out now are dropped (read from storage again when next
+ * used), so a stale pending send held here is never written back over the other tab's accepted state. The open conversation keeps
+ * the field's text (unsaved typing is never replaced) but takes its pending send from storage: gone there, it is gone here.
+ */
+function onStorage(ev) {
+	if (ev.key === SIGNED_OUT_KEY) { if (ev.newValue) stopWriting(); return; }
+	if (closed || (ev.key !== DRAFT_KEY && ev.key !== null)) return; // (key null: the whole store was cleared)
+	for (const c of [...mem.keys()]) {
+		if (inflight.has(c) || preparing.has(c)) continue; // this page's own send is out: its state is this page's
+		if (c !== conv) { mem.delete(c); continue; }
+		const d = mem.get(c), stored = drafts.get(c);
+		const want = stored?.pending ? { ...stored.pending, state: "unknown" } : null;
+		if ((d.pending?.request_id ?? null) === (want?.request_id ?? null)) continue;
+		if (want) d.pending = want; else delete d.pending;
+		checks.delete(c);
+		paintState();
+	}
 }
 
 // ---- start ---------------------------------------------------------------------------------------------------------------------
@@ -415,4 +463,5 @@ export function initComposer() {
 	$("#send-retry").addEventListener("click", () => { if (conv !== null) retry(conv); });
 	// A save still due when the page goes away (a reload within 300 ms of typing) is written now.
 	addEventListener("pagehide", () => { if (saveTimer) flushSave(); });
+	addEventListener("storage", onStorage); // another tab: a sign-out, or drafts it wrote (C3)
 }

@@ -25,7 +25,7 @@
 // broker record. Safety: every broker string is set as text; there is no approve button anywhere and the only link is
 // approvals.js's broker-window link, built only for a plan id matching PLAN_ID_RE.
 
-import { $, $$, h, api, hooks, PLAN_ID_RE, reducedMotion, disclosure } from "./core.js";
+import { $, $$, h, api, hooks, PLAN_ID_RE, reducedMotion, disclosure, READ_TIMEOUT_MS } from "./core.js";
 import { approvals, planCard, planKey, runningCard, windowCard, recentBlock, loadWindows, repaintVerification } from "./approvals.js";
 
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
@@ -160,7 +160,7 @@ export async function refreshReviews(opts = {}) {
 		// order: only an answer newer than the last one taken is kept, so an older answer never draws over a newer one.
 		const my = ++rv.seq;
 		try {
-			const got = await api("/api/approvals");
+			const got = await api("/api/approvals", { timeoutMs: READ_TIMEOUT_MS }); // (C1/ST-5: a hung read ends, the job reads again)
 			if (my > rv.taken) { rv.taken = my; approvals.last = got; rv.readAt = Date.now(); rv.failedAt = null; }
 		} catch {
 			// A newer failure also takes the sequence (TRI-7): an OLDER read answering after it can no longer clear it and say

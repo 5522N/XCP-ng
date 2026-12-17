@@ -10,7 +10,7 @@
 // The inventory can be missing entirely (broker not upgraded yet, first collection not run): every reader copes with
 // row.inv === null and shows "not collected" rather than failing.
 
-import { view, ageS } from "./core.js";
+import { view, ageS, READ_TIMEOUT_MS } from "./core.js";
 
 // byUuid (Atlas Task 2 fix round 1): the workspace selection is keyed by uuid, so a guest renamed in Xen Orchestra is still
 // found (and followed) by its uuid; byName serves names typed or shown (search, chips, the mock-up's &vm=).
@@ -97,7 +97,8 @@ export function loadFleet() {
 	return inflight;
 }
 async function readFleet() {
-	const [vms, inventory, networks] = await Promise.all([view("vms"), view("inventory").catch((e) => ({ error: e.message })), view("networks").catch(() => fleet.networks)]);
+	const R = { timeoutMs: READ_TIMEOUT_MS }; // (C1/ST-5: the fleet job's reads end if the agent hangs)
+	const [vms, inventory, networks] = await Promise.all([view("vms", "", R), view("inventory", "", R).catch((e) => ({ error: e.message })), view("networks", "", R).catch(() => fleet.networks)]);
 	const invByUuid = new Map(), invByName = new Map();
 	for (const e of inventory?.vms ?? []) { if (e.uuid) invByUuid.set(e.uuid, e); invByName.set(e.vm, e); }
 	fleet.inventory = inventory?.error ? null : inventory;

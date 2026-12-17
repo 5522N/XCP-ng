@@ -40,7 +40,7 @@
 // "verification time unknown" when either time is missing.
 // Safety: every server string is set as text (h()'s text, textContent); the panel is built with h() only.
 
-import { $, h, api, view, kv, bar, hooks, disclosure } from "./core.js";
+import { $, h, api, view, kv, bar, hooks, disclosure, READ_TIMEOUT_MS } from "./core.js";
 import { every } from "./poll.js";
 import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
@@ -319,17 +319,19 @@ function paintEvidence() {
 // ---- the shared reads ----------------------------------------------------------------------------------------------------------------
 const shared = () => document.dispatchEvent(new Event("vmh:shared"));
 const keep = (k, v) => { panelCache[k] = v; panelCache.at[k] = Date.now(); };
-async function readStatus() { try { keep("status", await api("/api/status")); paintModel(false); } catch { paintModel(true); } paintEvidence(); shared(); }
+// (C1/ST-5: every read below has the opt-in READ_TIMEOUT_MS: a hung request ends in its failure path and the job reads again.)
+const R = { timeoutMs: READ_TIMEOUT_MS };
+async function readStatus() { try { keep("status", await api("/api/status", R)); paintModel(false); } catch { paintModel(true); } paintEvidence(); shared(); }
 // (A failed lock read keeps the last answer in panelCache for the evidence's "last good read", but the chip says unknown: A1.)
-async function readLock() { try { keep("lock", await view("lock")); rt.lockFailedAt = null; } catch { rt.lockFailedAt = Date.now(); } paintLock(); paintEvidence(); shared(); }
-async function readHealth() { try { keep("health", await view("health")); paintHealth(false); } catch { paintHealth(true); } shared(); }
+async function readLock() { try { keep("lock", await view("lock", "", R)); rt.lockFailedAt = null; } catch { rt.lockFailedAt = Date.now(); } paintLock(); paintEvidence(); shared(); }
+async function readHealth() { try { keep("health", await view("health", "", R)); paintHealth(false); } catch { paintHealth(true); } shared(); }
 async function readWatch() {
-	try { const w = await api("/api/watch?items=1"); keep("watch", w); setWatchCount(Object.values(w?.status ?? {}).filter((s) => s && !s.ok).length); } catch { /* the last count stays */ }
+	try { const w = await api("/api/watch?items=1", R); keep("watch", w); setWatchCount(Object.values(w?.status ?? {}).filter((s) => s && !s.ok).length); } catch { /* the last count stays */ }
 	shared();
 }
 async function readHost() {
 	try {
-		const [host, srs] = await Promise.all([view("host"), view("srs")]);
+		const [host, srs] = await Promise.all([view("host", "", R), view("srs", "", R)]);
 		keep("host", host); keep("srs", srs);
 		const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
 		const memPct = (host.memory_gib.used / host.memory_gib.total) * 100;

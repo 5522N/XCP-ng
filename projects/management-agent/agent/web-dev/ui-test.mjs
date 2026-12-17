@@ -3114,6 +3114,10 @@ await t3section("send: an earlier identical message never settles a send", async
 });
 
 await t3section("composer: auto-grow", async () => {
+	// (final review C5: the field never takes more than a quarter of the window's height, so the 3-to-12 lines are checked on a
+	// window tall enough for 12; the cap itself is checked in "final review C5".)
+	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1300, deviceScaleFactor: 1, mobile: false });
+	try {
 	await t11page();
 	const fill = (n) => ev(`(() => { const p = document.querySelector("#prompt"); p.value = Array.from({ length: ${n} }, (_, i) => "line " + i).join("\\n"); p.dispatchEvent(new Event("input")); return Math.round(p.getBoundingClientRect().height); })()`);
 	await ev(`window.__mock.appendEntries("ops", 30)`); await wait(700);
@@ -3123,6 +3127,113 @@ await t3section("composer: auto-grow", async () => {
 	check("composer: the field grows from 3 to 12 lines and no further; the activity strip stays 96 px and a following transcript stays at the bottom",
 		h6 > h0 && h12 > h6 && h30 === h12 && Math.abs((h12 - h0) - 9 * lh) <= 4 && strip === 96 && bottom, JSON.stringify({ h0, h6, h12, h30, lh, strip, bottom }));
 	await fill(0); await clearComposer();
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
+// ---- Atlas final review, group C: sends and drafts (C1, C3, C5) -------------------------------------------------------------------
+await t3section("final review C1: no send stays 'sending' or 'checking' for good (client time limits on the send path)", async () => {
+	// The agent accepts the connection but never answers (the mock's delay seams). A floor read past its 15 s limit: "not sent" (the
+	// text stays, nothing POSTed). A POST past its 30 s limit: "unknown" with Check and Retry (Retry then settles it with the same
+	// request id). A Check past its 15 s limit: "check failed: timed out…" and Check offered again.
+	await t11page();
+	await t11type("floor read that hangs");
+	await ev(`window.__mock.entriesDelay(25000)`);
+	const n0 = await ev(`window.__mock.sendLog.length`);
+	await t11submit(); await wait(1000);
+	const f1 = await t11();
+	await wait(15500);
+	const f2 = await t11();
+	await ev(`window.__mock.entriesDelay(0)`);
+	check("final review C1: a floor read that never answers ends after its limit as 'not sent' (text kept, nothing POSTed), never a permanent 'sending'",
+		f1.send === "sending" && f2.send === "idle" && /^not sent: the conversation could not be read \(timed out after 15 s\)$/.test(f2.line ?? "") && f2.value === "floor read that hangs" && (await ev(`window.__mock.sendLog.length`)) === n0
+		&& (await ev(`document.querySelector("#send").disabled`)) === false, JSON.stringify({ f1, f2 }));
+	await clearComposer();
+	// Check: the send is unknown (a network failure); its entries read hangs past 15 s.
+	await ev(`window.__mock.sendMode("network")`);
+	await t11type("check that hangs"); await t11submit(); await wait(1200);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`window.__mock.delayGet("/api/conversations/ops/entries", 25000)`);
+	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(800);
+	const c1 = await t11();
+	await wait(15500);
+	const c2 = await t11(), c2dis = await ev(`document.querySelector("#send-check").disabled`);
+	await ev(`window.__mock.delayGet("/api/conversations/ops/entries", 0)`);
+	check("final review C1: a Check that never answers ends after its limit as 'check failed: timed out…' with Check offered again",
+		/checking whether it arrived/.test(c1.line ?? "") && /check failed: timed out after 15 s/.test(c2.line ?? "") && c2.check && c2dis === false, JSON.stringify({ c1, c2, c2dis }));
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(2500);
+	await clearComposer();
+	// POST: the agent never answers the POST (it lands in the mock only after 60 s, past this section).
+	await t11type("post that hangs");
+	await ev(`window.__mock.postDelay(60000)`);
+	await t11submit(); await wait(1500);
+	const p1 = await t11();
+	await wait(30000);
+	const p2 = await t11();
+	const rid = await ev(`(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}"); return all.ops?.pending?.request_id ?? null; })()`);
+	await ev(`window.__mock.postDelay(0)`);
+	check("final review C1: a POST that never answers ends after its limit as 'unknown' with Check and Retry, never a permanent 'sending'",
+		p1.send === "sending" && p2.send === "unknown" && /^unknown: not known whether it arrived/.test(p2.line ?? "") && p2.check && p2.retry, JSON.stringify({ p1, p2 }));
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(2500);
+	const r = await t11(), ids = (await t11sends("post that hangs")).map((x) => x.request_id);
+	check("final review C1: after a timed-out POST, Retry sends the SAME request id and the send settles as accepted",
+		r.send === "accepted" && rid !== null && ids.length >= 1 && ids.every((x) => x === rid), JSON.stringify({ r, ids, rid }));
+	await clearComposer();
+});
+await t3section("final review C3: another tab's sign-out and accepted send reach this tab (storage events, synthetic)", async () => {
+	// Storage events fire only in OTHER tabs, so this test dispatches the StorageEvent another tab's write would cause (synthetic).
+	await t11page();
+	// (1) ST-9: this tab holds ops' send as unknown; the other tab's send was accepted and it stored ops without the pending send.
+	await ev(`window.__mock.sendMode("network")`);
+	await t11type("two tabs, one send"); await t11submit(); await wait(1200);
+	const u = await t11();
+	await ev(`window.__mock.sendMode("ok")`);
+	const wrote = await ev(`(() => { const raw = localStorage.getItem("vmh-drafts"); const all = JSON.parse(raw); const map = all.drafts ?? all; const d = map.ops; delete d.pending; d.text = ""; const nv = JSON.stringify(all); localStorage.setItem("vmh-drafts", nv); dispatchEvent(new StorageEvent("storage", { key: "vmh-drafts", oldValue: raw, newValue: nv, storageArea: localStorage })); return true; })()`);
+	await wait(300);
+	const after = await t11();
+	await t9open("triage"); await t9open("ops");
+	const stored = await ev(`(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "null"); const map = all?.drafts ?? all ?? {}; return map.ops ? { pending: !!map.ops.pending } : null; })()`);
+	check("final review C3 (ST-9): another tab's accepted send clears this tab's stale pending send, and this tab never writes it back",
+		u.send === "unknown" && wrote && after.send === "idle" && !after.check && after.value === "two tabs, one send" && (stored === null || stored.pending === false), JSON.stringify({ u, after, stored }));
+	await clearComposer();
+	// (2) TRI-6/SEC-1: the other tab signs out (its marker); this tab then writes no draft at all.
+	await ev(`(localStorage.setItem("vmh-signed-out", String(Date.now())), dispatchEvent(new StorageEvent("storage", { key: "vmh-signed-out", newValue: String(Date.now()), storageArea: localStorage })), localStorage.removeItem("vmh-drafts"), dispatchEvent(new StorageEvent("storage", { key: "vmh-drafts", newValue: null, storageArea: localStorage })), true)`);
+	await t11type("typed after the other tab signed out"); await wait(600);
+	await t9open("triage"); await wait(200);
+	const after2 = await ev(`localStorage.getItem("vmh-drafts")`);
+	await ev(`(localStorage.removeItem("vmh-signed-out"), true)`);
+	check("final review C3 (TRI-6, SEC-1): after a sign-out in another tab this tab writes no draft (typing, a switch)", after2 === null, String(after2).slice(0, 200));
+});
+await t3section("final review C5: one composer height across its lines; the field's growth is capped by the window", async () => {
+	// A11Y-4 (T11-c): the composer's height is the same with the hint, "sending…", "unknown" with Check and Retry, and "draft not
+	// saved", at the default dock (480 px at 1440) and at its narrowest (360 px). A11Y-12: on a short window a long draft leaves
+	// the transcript room (the field takes at most a quarter of the window's height).
+	const h = () => ev(`Math.round(document.querySelector("#composer").getBoundingClientRect().height)`);
+	const heights = {};
+	for (const w of [480, 360]) {
+		await ev(`(localStorage.removeItem("vmh-drafts"), true)`); await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&dw=${w}`, 2500); await t9ops(); await clearComposer();
+		const dock = await ev(`Math.round(document.querySelector("#dock")?.getBoundingClientRect().width ?? 0)`);
+		const hint = await h();
+		await ev(`window.__mock.postDelay(3000)`); await t11type("height check"); await t11submit(); await wait(600);
+		const sending = await h();
+		await wait(3000); await ev(`window.__mock.postDelay(0)`);
+		await clearComposer(); await ev(`window.__mock.sendMode("network")`); await t11type("height check two"); await t11submit(); await wait(1000);
+		const unknown = await h(); await ev(`window.__mock.sendMode("ok")`);
+		await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1500); await clearComposer();
+		await ev(`window.__mock.storageFail(true)`); await t11type("x"); await wait(600);
+		const notSaved = await h(), dl = (await t11()).draft;
+		await ev(`window.__mock.storageFail(false)`); await clearComposer();
+		heights[w] = { dock, hint, sending, unknown, notSaved, dl };
+	}
+	const same = (x) => x.hint > 0 && [x.sending, x.unknown, x.notSaved].every((v) => Math.abs(v - x.hint) <= 1) && x.dl === "draft not saved";
+	check("final review C5 (A11Y-4): the composer keeps one height across the hint, sending, unknown and 'draft not saved', at 480 px and 360 px", same(heights[480]) && same(heights[360]), JSON.stringify(heights));
+	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 560, deviceScaleFactor: 1, mobile: false });
+	try {
+		await t11page();
+		await ev(`(() => { const p = document.querySelector("#prompt"); p.focus(); p.value = Array.from({ length: 30 }, (_, i) => "line " + (i + 1)).join("\\n"); p.dispatchEvent(new Event("input")); return true; })()`); await wait(300);
+		const g = await ev(`({ rows: document.querySelector("#prompt").rows, field: Math.round(document.querySelector("#prompt").getBoundingClientRect().height), box: document.querySelector("#transcript").clientHeight, inner: innerHeight })`);
+		// (Measured: 3641bb7 grew the field to 12 rows, 278 px, and left the transcript 32 px; capped, 5 rows, 131 px, 84 px.)
+		check("final review C5 (A11Y-12): on a 560 px window a 30-line draft takes at most a quarter of the window, and the transcript keeps room", g.field <= g.inner * 0.25 + 2 && g.rows >= 3 && g.box >= 80, JSON.stringify(g));
+		await clearComposer();
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
 });
 // ---- T11 END ----------------------------------------------------------------------------------------------------------------
 

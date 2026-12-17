@@ -417,6 +417,10 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .draft-line { color: var(--warning-text); flex: none; }
 .send-line[hidden], .draft-line[hidden], .send-act[hidden] { display: none; }
 .send-act { flex: none; }
+/* Final review C5 (A11Y-4, ruling T11-c): the hint is one line too (cut with an ellipsis; its whole text in the title), so the bar
+   keeps ONE height across the hint, the send states and "draft not saved", and the transcript above it never jumps on a send. */
+.composer-bar > #composer-hint { min-width: 0; flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.composer-bar > #composer-hint[hidden] { display: none; }
 
 /* ---- tool cards, the folded compaction card and the chat's motion (Atlas Task 15; spec §5.3 and §5.4, chat.js) -------------------- */
 /* A tool call: a collapsed card, the tool's name and its arguments cut to 120 characters on one line; opened, the full arguments as

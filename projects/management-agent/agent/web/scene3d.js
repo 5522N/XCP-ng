@@ -42,7 +42,7 @@
 //
 // Safety: every string from the server is inserted as text (h()'s "text"), as everywhere in the console.
 
-import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection } from "./core.js";
+import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES } from "./model.js";
 import { every, pageHidden } from "./poll.js";
 import { approvals } from "./approvals.js";
@@ -289,7 +289,7 @@ async function gather(mode = "due") {
 		S.fleetTriedAt = Date.now();
 		jobs.push(loadFleet().then(() => { S.fleetFails = 0; S.fleetError = null; }, (e) => { S.fleetFails = Math.min(8, (S.fleetFails ?? 0) + 1); S.fleetError = String(e?.message ?? e); }));
 	}
-	get("backups", () => view("backups")); get("patch", () => view("patch-status"));
+	get("backups", () => view("backups", "", { timeoutMs: READ_TIMEOUT_MS })); get("patch", () => view("patch-status", "", { timeoutMs: READ_TIMEOUT_MS })); // (C1/ST-5)
 	// vmh:refresh re-reads the shared sources too (the mock-up's simulation changes the lock and the plans), through their owners.
 	if (mode === "all") jobs.push(Promise.resolve(hooks.refreshShared?.()).catch(() => {}), refreshReviews({ windows: false }).catch(() => {}));
 	await Promise.all(jobs);
@@ -317,7 +317,7 @@ async function pollStats() {
 	S.statsCursor = (S.statsCursor + batch.length) % running.length;
 	try {
 		{
-			const got = await Promise.all(batch.map((n) => view("vm-stats", nameQ(n)).then((s) => [n, s], (e) => [n, e])));
+			const got = await Promise.all(batch.map((n) => view("vm-stats", nameQ(n), { timeoutMs: READ_TIMEOUT_MS }).then((s) => [n, s], (e) => [n, e])));
 			for (const [n, s] of got) {
 				if (s instanceof Error) {
 					if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; }

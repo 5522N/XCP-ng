@@ -70,7 +70,7 @@
 // running dot from the live summary. Entries reach the transcript here only, once per id, and then the subscribers (activity.js's
 // "last saved" line).
 
-import { $, h, api, ApiError, openStream, hooks, ago } from "./core.js";
+import { $, h, api, ApiError, openStream, hooks, ago, READ_TIMEOUT_MS } from "./core.js";
 import { fleet } from "./model.js";
 import { renderRich, HL_LIMIT } from "./richtext.js";
 import { tokenise } from "./highlight.js";
@@ -581,7 +581,7 @@ function waitForNewConversation(name) {
 		const want = st.newConv;
 		if (!want || st.conv !== want) { st.newConv = null; return; }
 		if (++st.newConvTries > NEW_CONV_TRIES) { st.newConv = null; return; }
-		const map = await api("/api/conversations").catch(() => ({}));
+		const map = await api("/api/conversations", { timeoutMs: READ_TIMEOUT_MS }).catch(() => ({}));
 		if (Object.hasOwn(map, want) && st.conv === want && st.newConv === want) { st.newConv = null; openConversation(want); }
 	}, { when: () => st.newConv !== null, defer: true });
 }
@@ -593,10 +593,11 @@ function waitForNewConversation(name) {
  * show (Atlas Task 11, deferred minor M4). Afterwards, either way: a conversation with no stream yet (a new name whose wait gave
  * up) is waited for again if it is still open, and an archived one is reloaded into the main list (a message restores it).
  */
-export async function sendMessage(text, { conv: name = st.conv, requestId = crypto.randomUUID() } = {}) {
+export async function sendMessage(text, { conv: name = st.conv, requestId = crypto.randomUUID(), timeoutMs } = {}) {
 	const line = readOnlyLine(name);
 	if (line) throw new ApiError(line, 403); // read-only (I3, I4): the agent refuses it too; the composer is disabled anyway
-	try { return await api(`/api/conversations/${encodeURIComponent(name)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: requestId }) }); }
+	// (`timeoutMs`: the composer's opt-in POST limit, final review C1; none by default)
+	try { return await api(`/api/conversations/${encodeURIComponent(name)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: requestId }), timeoutMs }); }
 	finally {
 		if (name === st.conv && !st.stream && !st.newConv) waitForNewConversation(name);
 		if (conv.rows.some((r) => r.name === name && r.archived)) loadConversations().catch(() => {});
@@ -647,8 +648,9 @@ async function archiveConversations(action, names) {
 /** Re-read the conversation list (with last_active and archiving; an older agent without archiving answers the plain map). */
 async function loadConversations(note) {
 	let rows;
-	try { rows = (await api("/api/conversations/list")).conversations; }
-	catch { rows = Object.entries(await api("/api/conversations")).map(([name, id]) => ({ name, id, archived: false })); } // an agent without archiving
+	const R = { timeoutMs: READ_TIMEOUT_MS }; // (C1/ST-5: the switcher's job never stays busy on a hung read)
+	try { rows = (await api("/api/conversations/list", R)).conversations; }
+	catch { rows = Object.entries(await api("/api/conversations", R)).map(([name, id]) => ({ name, id, archived: false })); } // an agent without archiving
 	conv.rows = rows;
 	for (const n of [...conv.picked]) if (!rows.some((r) => r.name === n)) conv.picked.delete(n);
 	renderRail(note);

@@ -16,7 +16,7 @@
 // three separate lines (spec §12, 001-05): "verification pending" until the fleet's inventory was collected after the plan
 // ended. Every server string is set as text.
 
-import { $, $$, h, api, ApiError, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
+import { $, $$, h, api, ApiError, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE, READ_TIMEOUT_MS } from "./core.js";
 import { fleet } from "./model.js";
 import { every, pageHidden } from "./poll.js";
 
@@ -153,7 +153,7 @@ export function runningCard(p) {
 	const load = async (first) => {
 		if (!first && (!card.isConnected || pageHidden())) return;
 		try {
-			const j = await api(`/api/plans/${p.id}/job?lines=${JOB_LINES}`);
+			const j = await api(`/api/plans/${p.id}/job?lines=${JOB_LINES}`, { timeoutMs: READ_TIMEOUT_MS });
 			// The broker's jobView answers { output: "<last lines>" } (already scrubbed and cut there); show the tail as text.
 			pre.textContent = String(j.output ?? "").trimEnd().split("\n").slice(-JOB_LINES).join("\n") || "(no output yet)";
 		} catch (e) { pre.textContent = `(job log not available: ${e.message})`; }
@@ -179,7 +179,7 @@ every("job-lines", JOB_REFRESH_MS, () => Promise.all($$("#approvals .plan.runnin
  */
 export async function loadWindows() {
 	try {
-		const wins = await api("/api/delegations");
+		const wins = await api("/api/delegations", { timeoutMs: READ_TIMEOUT_MS }); // (C1/ST-5)
 		approvals.windows = Array.isArray(wins) ? wins : [];
 		approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null;
 	} catch (e) {

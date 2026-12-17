@@ -41,5 +41,21 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 	cond = false; listeners.forEach((f) => f()); await settle();
 	check("poll: a job whose condition is false does not run on wake", n === 1, String(n));
 }
+// Final review C1/ST-5 (ruling FR-C1): a job whose read hangs (the agent never answers) is busy only until that read's opt-in time
+// limit ends it, and the next run starts as usual; without a limit the busy flag holds the job for as long as the request hangs.
+{
+	const C = await import("../web/core.js");
+	C.setTransport({ api: () => new Promise(() => {}), stream: () => null }); // a transport that never answers
+	let n = 0, m = 0, err = null;
+	every("t-hung", 1000, () => { n++; return C.api("/api/view/lock", { timeoutMs: 30 }).catch((e) => { err = e; }); }, { defer: true });
+	every("t-hung-nolimit", 1000, () => { m++; return C.api("/api/view/lock").catch(() => {}); }, { defer: true });
+	listeners.forEach((f) => f()); // run 1 of each starts and hangs
+	await new Promise((r) => setTimeout(r, 80)); // the limited one has timed out by now
+	listeners.forEach((f) => f()); // a second wake: only a job that is not busy runs again
+	check("poll + api: a hung read with an opt-in time limit ends (ApiError status 0, timeout) and its job runs again",
+		n === 2 && err?.status === 0 && err?.timeout === true, `${n} runs · ${err?.message}`);
+	check("poll + api: with no time limit (the default) a hung read keeps its job busy", m === 1, `${m} runs`);
+	C.setTransport(null);
+}
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

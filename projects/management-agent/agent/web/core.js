@@ -100,7 +100,33 @@ export function setTransport(t) { transport = t; }
 /** An error that keeps the HTTP status, so callers can tell 409/429 (refresh) or 404 apart from other failures. */
 export class ApiError extends Error { constructor(message, status) { super(message); this.status = status; } }
 
+/**
+ * A request to the agent: resolves with its JSON answer, rejects with an ApiError (the HTTP status) or the network failure; a 401
+ * sends the page to the sign-in page.
+ *
+ * `opts.timeoutMs` (final review C1, ruling FR-C1): OPT-IN per call, never a default. When given (> 0), a request that has not
+ * answered within it rejects with an ApiError of status 0 and `timeout: true` ("timed out after N s"), and the fetch is aborted.
+ * The send path (floor read, POST, Check) and the scheduler's reads pass one, so a hung request ends in their existing failure
+ * paths instead of holding "sending", "checking" or a job's busy flag for good; slow legitimate POSTs (collect inventory, an
+ * explain ask, approvals' actions) pass none and keep no limit. The limit covers both the fetch and the mock-up's transport (whose
+ * test seams delay answers): it races the request, so a transport that ignores the abort signal is still cut off.
+ */
 export async function api(path, opts = {}) {
+	const { timeoutMs, ...rest } = opts;
+	if (!(Number(timeoutMs) > 0)) return request(path, rest);
+	const ctl = typeof AbortController === "function" ? new AbortController() : null;
+	let timer = 0;
+	const deadline = new Promise((_, reject) => {
+		timer = setTimeout(() => {
+			ctl?.abort();
+			const e = new ApiError(`timed out after ${Math.round(timeoutMs / 1000)} s`, 0); e.timeout = true; reject(e);
+		}, timeoutMs);
+	});
+	try { return await Promise.race([request(path, ctl ? { ...rest, signal: ctl.signal } : rest), deadline]); }
+	finally { clearTimeout(timer); }
+}
+/** One request, with no time limit of its own (api() adds the opt-in one). */
+async function request(path, opts) {
 	if (transport) {
 		const r = await transport.api(path, opts);
 		if (r.status >= 400) throw new ApiError(r.body?.error ?? `HTTP ${r.status}`, r.status);
@@ -114,8 +140,13 @@ export async function api(path, opts = {}) {
 }
 /** Open the Server-Sent Events stream of a conversation (the mock-up replaces it with a fixture stream). */
 export const openStream = (url) => (transport ? transport.stream(url) : new EventSource(url));
-/** A broker read verb through the agent: /api/view/<verb>[?query]. */
-export const view = (v, q = "") => api(`/api/view/${v}${q}`);
+/** A broker read verb through the agent: /api/view/<verb>[?query]; `opts` passes on to api() (a scheduler read's timeoutMs). */
+export const view = (v, q = "", opts = {}) => api(`/api/view/${v}${q}`, opts);
+/** The time limit of a scheduler job's read (final review C1/ST-5, opt-in per call): long enough that a slow but working broker
+ *  (its own reads are bounded at 240 s by the agent) is not called "unknown" on a safety chip after a few seconds, short enough
+ *  that a hung request ends and the job reads again at its next period instead of staying busy. Not measured against the live
+ *  agent: set, not tested live. */
+export const READ_TIMEOUT_MS = 90_000;
 export const nameQ = (name) => `?name=${encodeURIComponent(name)}`;
 
 // ---- preferences (localStorage) ---------------------------------------------------------------------------------
