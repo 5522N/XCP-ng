@@ -2064,6 +2064,29 @@ await t3section("scene: stale vm-stats", async () => {
 		before.flows > 0 && !/flow data stale/.test(before.cap) && after.ages.split("|").includes("4 min old") && after.flows === 0 && /flow data stale/.test(after.cap), JSON.stringify({ before, after }));
 });
 
+await t3section("final review A2: scene ages past 3 minutes whatever the round, and missing readings (ruling T-fresh)", async () => {
+	// With vm-stats reads WORKING, one guest per 10 s tick makes a 29-guest round several minutes long. A sample older than 3
+	// minutes must say its age in words on its label and its card, whatever the round (the flow keeps moving within twice the
+	// round, disclosed); the caption states the round. A reading the answer does not carry is "no sample", never 0.
+	await go(`file://${MOCK}#theme=dark&tab=environment&dock=agent`, 6000);
+	for (let t0 = Date.now(); Date.now() - t0 < 15_000 && Number(await ev(`document.querySelector("#s3-stage")?.dataset.netFlows ?? 0`)) === 0; ) await wait(500);
+	const cap = await ev(`document.querySelector("#s3-caption")?.textContent ?? ""`);
+	// A sampled guest: the first label whose card carries a cpu row.
+	const cardOf = (name) => ev(`(() => { const b = [...document.querySelectorAll(".s3-lbl.vm")].find((x) => x.querySelector(".n")?.textContent === ${JSON.stringify(name)}); b?.click(); const t = document.querySelector("#s3-card:not([hidden])")?.textContent ?? ""; return t; })()`);
+	const sampled = await ev(`(() => { for (const b of document.querySelectorAll(".s3-lbl.vm")) { b.click(); const t = document.querySelector("#s3-card:not([hidden])")?.textContent ?? ""; if (t.includes("cpu (1 min)")) return b.querySelector(".n")?.textContent ?? null; } return null; })()`);
+	await key("Escape"); await wait(200);
+	await ev(`window.__mock.shiftClock(200_000)`); await wait(2500);
+	const aged = { ages: await ev(`[...document.querySelectorAll(".s3-lbl.vm .age")].map((e) => e.textContent).filter(Boolean)`), flows: Number(await ev(`document.querySelector("#s3-stage")?.dataset.netFlows ?? -1`)), card: sampled ? await cardOf(sampled) : "" };
+	await key("Escape"); await wait(200);
+	check("final review A2: the caption states the vm-stats round", /vm-stats: one guest every 10 s, \d+ s a round/.test(cap), cap);
+	check("final review A2: with reads working, a sample older than 3 minutes says its age on its label and card, and its flow still moves within twice the round",
+		sampled !== null && aged.ages.includes("3 min old") && aged.flows > 0 && /cpu \(1 min\).*sample 3 min old/.test(aged.card), JSON.stringify({ sampled, ...aged, card: aged.card.slice(0, 400) }));
+	// Missing net readings: the next samples carry none.
+	await ev(`(window.__mock.statsVariant.v = "nonet", true)`); await wait(12_500);
+	const nonet = await ev(`(() => { for (const b of document.querySelectorAll(".s3-lbl.vm")) { b.click(); const t = document.querySelector("#s3-card:not([hidden])")?.textContent ?? ""; if (/net ↑no sample/.test(t)) return t; } return null; })()`);
+	await key("Escape"); await ev(`(window.__mock.statsVariant.v = "ok", true)`);
+	check("final review A2: a reading the answer did not carry is 'no sample' on the card, never 0.00", typeof nonet === "string" && /net ↑no sample ↓no sample MiB\/s/.test(nonet) && !/↑0\.00 ↓0\.00/.test(nonet), String(nonet).slice(0, 300));
+});
 await t3section("evidence", async () => {
 	// The runtime evidence: a disclosure under the stream and agent chips. Plans: one just executed (no inventory after it yet),
 	// one with no end time at all, and the fixture's older ones (the inventory was collected after them).

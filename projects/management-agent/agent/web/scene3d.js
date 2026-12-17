@@ -19,10 +19,12 @@
 //   show (another view, the band collapsed) or the page is not visible. The fleet model is the scheduler's "fleet" job's
 //   (app.js, 60 s); the scene reads it itself only when it is older than 150 s, at its first draw when it has none, and on
 //   "vmh:refresh". It redraws from the shared copies when they change ("vmh:shared", no request).
-//   Stats age: one guest per tick means a healthy guest's figures are up to (on-screen running guests x 10 s) old. A guest's
-//   figures count as stale past max(3 min, 2 x that cycle), or past 3 min while vm-stats reads are failing; a stale guest's
-//   label says "N min old" and its traffic flow stops; while reads fail and the newest figures are past 3 min the caption
-//   says "flow data stale".
+//   Stats age (ruling T-fresh, final review A2): one guest per tick means a healthy guest's figures are up to (on-screen running
+//   guests x 10 s) old, and the caption states that round. Any label, card or flow driven by a sample older than 3 minutes says
+//   its age in words ("N min old"), whatever the round; the flow keeps moving only while the sample is within max(3 min, 2 x the
+//   round) (3 min while vm-stats reads are failing), and stops past it; while reads fail and the newest figures are past 3 min the
+//   caption says "flow data stale". A reading the answer does not carry (net send or receive, CPU) is "no sample", never 0, and
+//   drives no motion.
 //   Honesty rule: a flow is drawn moving only when data says it is happening (lock held, a run in progress, measured
 //   traffic). There is no invented "idle" motion: without data the path is a faint line and nothing moves.
 //
@@ -325,7 +327,10 @@ async function pollStats() {
 					continue;
 				}
 				S.statsFailSince = null; S.statsOkAt = Date.now();
-				if (s?.cpu_pct_all_vcpus) S.stats.set(n, { at: Date.now(), cpu: s.cpu_pct_all_vcpus.last_min_avg, tx: s.net_tx_mib_s?.last_min_avg ?? 0, rx: s.net_rx_mib_s?.last_min_avg ?? 0, free: s.memory_free_mib?.last_min_avg ?? null });
+				// A missing reading stays null ("no sample", A2): never 0, and it drives no motion (flowDefs checks each figure).
+				const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+				const fig = { at: Date.now(), cpu: num(s?.cpu_pct_all_vcpus?.last_min_avg), tx: num(s?.net_tx_mib_s?.last_min_avg), rx: num(s?.net_rx_mib_s?.last_min_avg), free: num(s?.memory_free_mib?.last_min_avg) };
+				if (fig.cpu !== null || fig.tx !== null || fig.rx !== null) S.stats.set(n, fig);
 			}
 		}
 	} finally { S.statsBusy = false; }
@@ -337,6 +342,10 @@ async function pollStats() {
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
 const freshStats = (name) => { const st = S.stats.get(name); return st && Date.now() - st.at <= statsLimit() ? st : null; };
+/** A sample's age in words once it is older than 3 minutes (ruling T-fresh), else "" (A2). */
+const ageWords = (st) => (st && Date.now() - st.at > STATS_STALE_MIN ? `${Math.floor((Date.now() - st.at) / 60_000)} min old` : "");
+/** The vm-stats round: one guest per tick over the running guests on screen (s), for the caption. */
+const statsRound = () => Math.max(1, S.statsOn) * POLL_MS / 1000;
 /** The running guests whose figures are stale (their labels say how old; their flows stop). */
 const staleNames = () => fleet.rows.filter((r) => r.running && S.stats.has(r.name) && !freshStats(r.name)).map((r) => r.name);
 const staleSig = () => staleNames().join("|");
@@ -347,7 +356,7 @@ function paintAges() {
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
 		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(r.name) : null;
-		const word = r?.running && st && !freshStats(r.name) ? `${Math.floor((Date.now() - st.at) / 60_000)} min old` : "";
+		const word = r?.running && st ? ageWords(st) : ""; // (A2: past 3 min, whatever the round; the flow may still move: see freshStats)
 		let a = b.querySelector(":scope > .age");
 		if (!a && word) { a = h("span", { class: "age" }); b.append(a); }
 		if (a && a.textContent !== word) a.textContent = word;
@@ -381,7 +390,7 @@ function vmIssues(r) { // every issue word for the card and the label's accessib
 }
 function vmState(r) {
 	const fresh = freshStats(r.name);
-	const cpuFrac = fresh && r.vcpus ? Math.min(1, fresh.cpu / (100 * r.vcpus)) : null; // cpu_pct_all_vcpus: the sum over vCPUs (fixtures; set, not tested against the broker)
+	const cpuFrac = fresh && typeof fresh.cpu === "number" && r.vcpus ? Math.min(1, fresh.cpu / (100 * r.vcpus)) : null; // (A2: no CPU sample, no CPU level) // cpu_pct_all_vcpus: the sum over vCPUs (fixtures; set, not tested against the broker)
 	const mem = r.eff?.memory;
 	const memFrac = fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
 	const issue = primaryIssue(r);
@@ -425,10 +434,12 @@ function flowDefs() {
 		const st = freshStats(r.name), fresh = Boolean(st);
 		const rate = (mib) => Math.min(9, 0.6 + 2.2 * Math.log2(1 + mib * 4));
 		// Sandbox egress: the path through the gateway is drawn; particles only for MEASURED traffic (vm-stats send rate).
-		if (r.sandbox && S.layout?.gateways.length) out.push({ key: `flow:egress:${sceneId(r)}`, kind: "egress", vm: r.name, role: FLOWS.egress.role, route: [`vm:${sceneId(r)}`, `sbxbus:${sceneId(r)}`, "gate", "uplink", "out"], rate: fresh && st.tx > 0.02 ? rate(st.tx) : 0, active: Boolean(fresh && st.tx > 0.02), mib: fresh ? st.tx : null });
-		if (fresh && st.tx + st.rx > 0.02) {
-			out.push({ key: `flow:net-tx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(st.tx), active: true, showLine: false, speed: 2.4, mib: st.tx, dir: "send" });
-			out.push({ key: `flow:net-rx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(st.rx), active: true, showLine: false, speed: 2.4, reverse: true, mib: st.rx, dir: "receive" });
+		// (A2: a figure the answer did not carry is null, "no sample": it moves nothing; the flow's card says the sample's age.)
+		const tx = fresh && typeof st.tx === "number" ? st.tx : null, rx = fresh && typeof st.rx === "number" ? st.rx : null, age = fresh ? ageWords(st) : "";
+		if (r.sandbox && S.layout?.gateways.length) out.push({ key: `flow:egress:${sceneId(r)}`, kind: "egress", vm: r.name, role: FLOWS.egress.role, route: [`vm:${sceneId(r)}`, `sbxbus:${sceneId(r)}`, "gate", "uplink", "out"], rate: tx !== null && tx > 0.02 ? rate(tx) : 0, active: tx !== null && tx > 0.02, mib: tx, age });
+		if ((tx ?? 0) + (rx ?? 0) > 0.02) {
+			if (tx !== null) out.push({ key: `flow:net-tx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(tx), active: true, showLine: false, speed: 2.4, mib: tx, dir: "send", age });
+			if (rx !== null) out.push({ key: `flow:net-rx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(rx), active: true, showLine: false, speed: 2.4, reverse: true, mib: rx, dir: "receive", age });
 		} // no measured traffic: nothing moves on the VM's link
 	}
 	return out;
@@ -455,7 +466,8 @@ function draw(initial) {
 	// data on show (warning colour, and the reason in its tooltip).
 	const cap = $("#s3-caption"), hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
 	const stale = Boolean(S.fleetError); // the latest attempt to re-read the VM list failed: say how old the picture is
-	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB")}`;
+	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB")}`
+		+ ` · vm-stats: one guest every ${POLL_MS / 1000} s, ${statsRound()} s a round`; // (A2: the sampling round, ruling T-fresh)
 	cap.classList.toggle("stale", Boolean(stale)); cap.title = stale ? `The VM list could not be re-read: ${S.fleetError}` : "";
 	paintAges(); // the labels' ages and the caption's "flow data stale"
 	if (S.card) fillCard(S.card); // the open card shows the new figures
@@ -655,7 +667,7 @@ function flowRows(f) {
 	if (f.kind === "control") rows.push(["ops lock", S.data.lock?.held ? `held${S.data.lock.info?.holder ? ` · ${S.data.lock.info.holder}` : ""}` : "free"], ["plans waiting", String(S.data.approvals?.pending?.length ?? "—")]);
 	if (f.kind === "backup" || f.kind === "patch") rows.push(["note", `the data says a run is going, not which VM it is on: the flow moves to the next few candidate VMs every ${FLOW_SLOT_MS / 1000} s`]);
 	if (f.kind === "inventory") rows.push(["next run", fmtDate(fleet.inventory?.next_run)]);
-	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (vm-stats, last minute)`]);
+	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (vm-stats, last minute${f.age ? `; sample ${f.age}` : ""})`]);
 	if (f.kind === "egress" && typeof f.mib !== "number") rows.push(["rate", "no stats yet for this VM: nothing is drawn moving"]);
 	return rows;
 }
@@ -673,7 +685,8 @@ function vmCard(r, head, acts, go) {
 			["reboot", r.rebootNeeded ? "needed" : r.inv ? "no" : null, r.rebootNeeded ? "warn" : null], ["kernel", r.kernelBehind ? "behind the installed one" : e?.os?.kernel_running ?? null],
 			["watched units", watched, r.watchedDown.length ? "bad" : null], ["uptime", r.running ? fmtDur(r.upS) : "—"],
 			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)}`],
-			st ? ["cpu (1 min)", `${st.cpu.toFixed(1)} % over ${r.vcpus} vCPU · net ↑${st.tx.toFixed(2)} ↓${st.rx.toFixed(2)} MiB/s`] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (no stats yet)` : null],
+			// (A2: each figure "no sample" when the answer did not carry it, never 0; the sample's age always, in words past 3 min)
+			st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${st.tx === null ? "no sample" : st.tx.toFixed(2)} ↓${st.rx === null ? "no sample" : st.rx.toFixed(2)} MiB/s · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (no stats yet)` : null],
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
 		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([r.name]))),

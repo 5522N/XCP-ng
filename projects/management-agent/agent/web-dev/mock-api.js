@@ -352,7 +352,12 @@ export async function mockApi(path, opts = {}) {
 				return json(mockBios(biosVariant.v));
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-inventory": { const e = MOCK_INVENTORY.vms.find((x) => x.vm === name); return e ? json(e) : json({ error: `no VM called ${name}` }, 404); }
-			case "vm-stats": { const s = mockStats(name); return s ? json(s) : json({ error: `no VM called ${name}` }, 404); }
+			case "vm-stats": {
+				const s = mockStats(name);
+				// Final review A2: statsVariant "nonet" answers without the net figures (a reading the broker did not carry).
+				if (s && statsVariant.v === "nonet") { delete s.net_tx_mib_s; delete s.net_rx_mib_s; }
+				return s ? json(s) : json({ error: `no VM called ${name}` }, 404);
+			}
 			case "vm-activity": return mockVm(name) ? json(mockActivity(name)) : json({ error: `no VM called ${name}` }, 404);
 			case undefined: break;
 			default: if (Object.hasOwn(MOCK_MISC, verb)) return json(MOCK_MISC[verb]);
@@ -605,6 +610,8 @@ export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.v
 export const simFailing = new Set();
 /** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
 export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
+/** Test hook (final review A2): "ok", or "nonet" (vm-stats answers carry no net_tx/net_rx figures). window.__mock.statsVariant.v */
+export const statsVariant = { v: "ok" };
 /** Test hooks (final review A1, C1): GET path prefix → status to answer (window.__mock.failGet(prefix, status), 0 or false clears
  *  it), and GET path prefix → a delay in ms before the answer (window.__mock.delayGet(prefix, ms), 0 clears it). */
 export const getSeam = { fail: new Map(), delay: new Map() };
