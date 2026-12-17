@@ -149,11 +149,12 @@ function paintSaved() {
 }
 
 /** One tool row's text: "<name> · running · since HH:MM:SS", "<name> · waiting … · since HH:MM:SS", "<name> · waiting on its
- *  sub-tasks · since HH:MM:SS", "<name> · finished · observed 2.4 s". */
+ *  sub-tasks · since HH:MM:SS", "<name> · waiting to start · since HH:MM:SS", "<name> · finished · observed 2.4 s". */
 function rowText(r) {
 	if (r.status === "finished") return `${r.name} · finished · ${observed(r.ended - r.since)}`;
 	const what = r.status === "waiting" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)")
-		: r.status === "children" ? "waiting on its sub-tasks" : "running"; // (final review A3: a call parked on child tasks)
+		: r.status === "children" ? "waiting on its sub-tasks" // (final review A3: a call parked on child tasks)
+		: r.status === "pending" ? "waiting to start" : "running"; // (pre-004 R7: queued in its slot, not running yet)
 	return `${r.name} · ${what} · since ${hhmmss(r.since)}`;
 }
 

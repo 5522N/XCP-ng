@@ -121,6 +121,12 @@ export function notify(text) {
 	n.textContent = text; n.title = text;
 	clearTimeout(noticeTimer); noticeTimer = setTimeout(() => { n.textContent = ""; n.title = ""; }, 20_000);
 }
+/** Clear the notice line now, but only while it still shows `text` (a newer note is left alone). Pre-004 R5: a removal notice is
+ *  stale once the operator has selected another guest. */
+export function clearNotice(text) {
+	const n = $("#panel-notice"); if (!n || n.textContent !== text) return;
+	clearTimeout(noticeTimer); n.textContent = ""; n.title = "";
+}
 
 export function initDock() {
 	st.mode = loadPref("vmh-dock-mode", "agent", (v) => MODES.includes(v));

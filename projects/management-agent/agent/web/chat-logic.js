@@ -65,13 +65,15 @@ export function emitLive(conv, live) { call(liveSubs, conv, live); }
  * changed. The summary carries only { name, status } for each tool still in flight (ui.ts drops "done" ones) and no call id, so:
  *   - a listed tool keeps the row it had (matched by name and occurrence: the 2nd vm_exec in the list is the 2nd open vm_exec row);
  *     a new one starts at `now`. Status "sleeping" (a parked change tool) is "waiting"; "waiting" (a call parked on its child
- *     tasks) is "children"; anything else is "running".
+ *     tasks) is "children"; "pending" (queued in its slot, not started yet) is "pending" (pre-004 R7: it was shown as "running");
+ *     anything else is "running". A row that goes from "pending" to running starts its "since" again at `now` (it is the time it
+ *     was first seen RUNNING, not queued).
  *   - a row whose tool is no longer listed (or busy is false) becomes "finished" with `ended` = now: the first time this console
  *     saw it gone. Never "done" or "ok": the summary does not say how a tool ended. A finished row keeps its first end time.
  *   - a tool that is listed again after its row finished is a NEW row (a second call), the finished one kept above it.
  * Keys are the tool name, then "name·2", "name·3"… for later rows of the same name. Nameless entries are skipped.
  * `now` is ms; durations shown from since/ended are what this console OBSERVED between live events (observed()).
- * @returns {Map<string, {name: string, status: "running" | "waiting" | "children" | "finished", since: number, ended?: number}>}
+ * @returns {Map<string, {name: string, status: "pending" | "running" | "waiting" | "children" | "finished", since: number, ended?: number}>}
  */
 export function toolRows(prev, live, now) {
 	const out = new Map();
@@ -90,11 +92,12 @@ export function toolRows(prev, live, now) {
 	}
 	// pi-durable's slot status: pending | running | sleeping | waiting | done. "sleeping" is a parked change tool (it waits for the
 	// owner's decision: "waiting"); "waiting" is a call parked on its child tasks (final review A3, TST-6: "children", never
-	// "running" and never the approval wording); anything else is running.
-	const status = (t) => (t.status === "sleeping" ? "waiting" : t.status === "waiting" ? "children" : "running");
+	// "running" and never the approval wording); "pending" has not started (pre-004 R7: its own status, never "running"); anything
+	// else is running.
+	const status = (t) => (t.status === "sleeping" ? "waiting" : t.status === "waiting" ? "children" : t.status === "pending" ? "pending" : "running");
 	for (const [key, r] of old) {
 		if (r.status === "finished") out.set(key, { ...r });
-		else if (taken.has(key)) out.set(key, { name: r.name, status: status(taken.get(key)), since: r.since });
+		else if (taken.has(key)) { const st = status(taken.get(key)); out.set(key, { name: r.name, status: st, since: r.status === "pending" && st !== "pending" ? now : r.since }); }
 		else out.set(key, { name: r.name, status: "finished", since: r.since, ended: now });
 	}
 	for (const t of fresh) {

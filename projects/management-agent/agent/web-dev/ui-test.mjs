@@ -4291,6 +4291,182 @@ await t3section("chart: growth while the pane is hidden", async () => {
 });
 // ---- T15 END --------------------------------------------------------------------------------------------------------------------
 
+// ---- PRE-004 BEGIN: the fix wave before Codex review 004 (brief fix-pre004-brief.md, 2026-12-17) ------------------------------
+// Faults seen while capturing the review's evidence that no check caught: the composer wider than the dock at 1440 x 920, a
+// 32 px transcript at 200 % (a 720 x 460 CSS viewport), the page overflowing sideways at 720 px, focus falling to <body> on a
+// refresh or a removal, a removal notice that names only the name, no skip link, and a pending tool shown as running.
+// The 200 % stand-in here is a device-metrics override of 720 x 460 CSS px (the evidence used real page zoom, which gives the
+// same CSS viewport: innerWidth 720, innerHeight 460); deviceScaleFactor 2 as the zoomed page reports.
+/** The composer's and the agent pane's geometry, rounded to whole CSS px (the dock's states are measured by p4dockStates). */
+const p4geo = () => ev(`(() => { const q = (s) => document.querySelector(s), box = (s) => { const e = q(s); if (!e || !e.getClientRects().length) return null; const b = e.getBoundingClientRect(); return { l: Math.round(b.left), r: Math.round(b.right), t: Math.round(b.top), b: Math.round(b.bottom) }; };
+	const se = document.scrollingElement;
+	// every element on show in the composer's bar (hint or send line, Check, Retry, draft line, Send)
+	const bar = [...q("#composer .composer-bar").children].filter((c) => c.getClientRects().length && !c.classList.contains("grow")).map((c) => ({ id: c.id || c.className, ...box("#" + (c.id || "nope")) }));
+	return { iw: innerWidth, ih: innerHeight, sw: se.scrollWidth, sl: se.scrollLeft, bsl: document.body.scrollLeft, top: Math.round(q("header.top").getBoundingClientRect().left),
+		dock: box("#dock"), pane: box("#agent-dock"), prompt: box("#prompt"), send: box("#send"), bar, strip: box("#review-strip") ?? box(".review-strip"), tr: box("#transcript"),
+		trH: q("#transcript").clientHeight, act: box("#activity"), comp: box("#composer"), state: q("#composer").dataset.send ?? null }; })()`);
+/** The composer lies wholly inside the dock and the viewport, nothing on the page is wider than the viewport, and the page
+ *  has not moved sideways. */
+const p4fits = (g) => !!g.dock && !!g.prompt && !!g.send && g.sw <= g.iw && g.sl === 0 && g.bsl === 0 && g.top === 0
+	&& g.prompt.l >= g.dock.l && g.prompt.r <= g.dock.r && g.send.l >= g.dock.l && g.send.r <= g.dock.r && g.dock.r <= g.iw
+	&& g.bar.every((c) => c.l >= g.dock.l && c.r <= g.dock.r);
+/** The transcript keeps at least 120 px and the strips and the composer are stacked around it, never layered over it. */
+const p4stacked = (g) => !!g.tr && g.trH >= 120 && (!g.strip || g.strip.b <= g.tr.t) && !!g.act && g.tr.b <= g.act.t && g.act.b <= g.comp.t && g.comp.b <= g.pane.b
+	&& g.sw <= g.iw && (g.dock.b - g.dock.t) <= g.ih;
+const P4_LONG = ["Reboot db-01 once the backup has finished, then check that the replication on web-02 has caught up before anything else.",
+	"If the backup is still running at 21:00, leave it and tell me in the morning instead of rebooting.",
+	"Also list every guest whose running kernel is older than the installed one, with how long each has been up.",
+	"Nothing else should change tonight."].join("\n\n");
+/** Walk the dock's states on a fresh page (stored drafts cleared, conversation ops): idle, streaming (a running and a pending
+ *  tool), a send of unknown fate (Check and Retry), a queued send with a long edited next draft (focus in the field), and the
+ *  queued send placed (the next draft kept). `measure(name)` runs in each. */
+async function p4dockStates(hash, measure) {
+	// (the page first: storage is not readable on about:blank; then a fresh load with no stored drafts)
+	await go(`file://${MOCK}#${hash}`, 600); await ev(`(localStorage.removeItem("vmh-drafts"), true)`); await go(`file://${MOCK}#${hash}`, 2500); await t9ops(); await clearComposer();
+	await measure("idle");
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Reading the backups…", tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "pending" }] }])`); await wait(900);
+	await measure("streaming");
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600);
+	await ev(`window.__mock.sendMode("network")`); await t11type("Which guests need a reboot after patching?"); await t11submit(); await wait(1000);
+	await measure("unknown");
+	await ev(`window.__mock.sendMode("ok")`); await ev(`(document.querySelector("#send-retry")?.click(), true)`); await wait(1500); await clearComposer();
+	await ev(`window.__mock.sendMode("queued")`); await t11type("Reboot db-01 after the backup finishes."); await t11submit(); await wait(800);
+	await t11type(P4_LONG); await wait(400);
+	await measure("queued");
+	await ev(`window.__mock.placeQueued("ops")`); await wait(2500);
+	await measure("placed");
+	await ev(`window.__mock.sendMode("ok")`); await clearComposer();
+}
+await t3section("pre-004 R1: the composer fits the dock at 1440 x 920 in every dock state (and 1920 split)", async () => {
+	const res = {};
+	try {
+		await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 920, deviceScaleFactor: 1, mobile: false });
+		for (const [k, hash] of [["fleet", "theme=atlas&tab=fleet&dock=agent"], ["env", "theme=atlas&tab=environment&dock=agent"], ["narrow", "theme=atlas&tab=fleet&dock=agent&dw=360"]])
+			await p4dockStates(hash, async (s) => { res[`${k}:${s}`] = await p4geo(); });
+		await send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 920, deviceScaleFactor: 1, mobile: false });
+		await p4dockStates("theme=atlas&tab=fleet&dock=agent&split=1", async (s) => { res[`split:${s}`] = await p4geo(); });
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	const bad = Object.entries(res).filter(([, g]) => !p4fits(g));
+	check("pre-004 R1: #prompt, Send and the bar's line lie wholly inside the dock and the viewport, nothing is wider than the viewport and the page never moves sideways (idle, streaming, unknown, queued with a long draft in focus, placed; 480 px and 360 px docks, Environment, 1920 split)",
+		Object.keys(res).length === 20 && bad.length === 0, JSON.stringify(bad.slice(0, 3)));
+	check("pre-004 R1: the states were really reached (streaming shows the tools, unknown shows Check and Retry, queued keeps the long draft)",
+		res["fleet:unknown"]?.bar.some((c) => c.id === "send-retry") && res["fleet:queued"]?.state === "queued", JSON.stringify({ unknown: res["fleet:unknown"]?.bar.map((c) => c.id), queued: res["fleet:queued"]?.state }));
+});
+await t3section("pre-004 R2: the transcript stays readable at 200 % (720 x 460 CSS) in every dock state", async () => {
+	const res = {};
+	try {
+		await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 460, deviceScaleFactor: 2, mobile: false });
+		await p4dockStates("theme=atlas&tab=fleet&dock=agent", async (s) => { await ev(`(document.querySelector("#composer").scrollIntoView({ block: "end" }), true)`); await wait(200); res[s] = await p4geo(); });
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	const bad = Object.entries(res).filter(([, g]) => !p4stacked(g));
+	check("pre-004 R2: at 720 x 460 the transcript is at least 120 px tall, the reviews strip, the activity strip and the composer are stacked around it (never over it), and the dock fits the window",
+		Object.keys(res).length === 5 && bad.length === 0, JSON.stringify(bad.length ? bad.map(([k, g]) => ({ k, trH: g.trH, strip: g.strip, tr: g.tr, act: g.act, comp: g.comp, pane: g.pane, dockH: g.dock.b - g.dock.t })).slice(0, 3) : Object.fromEntries(Object.entries(res).map(([k, g]) => [k, g.trH]))));
+	check("pre-004 R2: at 720 x 460 the composer still fits the dock (Send on show) in every state", Object.values(res).every((g) => p4fits({ ...g, top: 0 })), JSON.stringify(Object.entries(res).filter(([, g]) => !p4fits({ ...g, top: 0 })).slice(0, 2)));
+});
+await t3section("pre-004 R3: no sideways page overflow at 720 CSS px", async () => {
+	const res = {};
+	try {
+		await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 460, deviceScaleFactor: 2, mobile: false });
+		for (const tab of ["fleet", "environment", "signals"]) {
+			await go(`file://${MOCK}#theme=atlas&tab=${tab}&dock=agent`, 3000);
+			res[tab] = await ev(`(() => { const se = document.scrollingElement, hb = document.querySelector("header.top"), more = document.querySelector("#chip-more");
+				const fs = document.querySelector(".fleet-scroll"); const fr = fs?.getClientRects().length ? Math.round(fs.getBoundingClientRect().right) : null;
+				const out = [...hb.querySelectorAll("*")].filter((e) => e.getClientRects().length && !e.closest(".menu") && e.getBoundingClientRect().right > innerWidth + 0.5).map((e) => e.id || e.className).slice(0, 5);
+				return { iw: innerWidth, sw: se.scrollWidth, hw: hb.scrollWidth, fleetRight: fr, out, more: more && more.getClientRects().length ? more.textContent : null }; })()`);
+		}
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	check("pre-004 R3: at 720 px no page scrolls sideways: the fleet table scrolls in its own box and the header's controls stay inside the window (+N names the folded chips)",
+		Object.values(res).every((x) => x.sw <= x.iw && x.out.length === 0 && (x.fleetRight === null || x.fleetRight <= x.iw)) && !!res.fleet.more, JSON.stringify(res));
+});
+await t3section("pre-004 R4a: a refresh that re-folds the header chips keeps the keyboard focus", async () => {
+	const focusId = () => ev(`document.activeElement?.id || document.activeElement?.tagName || null`);
+	let r = {};
+	try {
+		await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 920, deviceScaleFactor: 1, mobile: false });
+		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4000);
+		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: "broker-plan:p-c004demo vm_clean_reboot web-02" } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
+		r.moreBefore = await ev(`document.querySelector("#chip-more")?.textContent ?? null`);
+		await ev(`(document.querySelector("#chip-more").focus(), true)`);
+		r.before = await focusId();
+		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: "broker-plan:p-c004demo2 host_maintenance reboot (guests down, XO last; reboot; guests up, XO first; health, addresses, Arc)" } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500);
+		r.after = await focusId(); r.moreAfter = await ev(`document.querySelector("#chip-more")?.textContent ?? null`);
+		// A focused chip that folds into +N on a narrower window: the focus goes to +N.
+		await ev(`(document.querySelector("#watch-tag").focus(), true)`); r.chipBefore = await focusId();
+		await send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 920, deviceScaleFactor: 1, mobile: false }); await wait(800);
+		r.chipFolded = await ev(`document.querySelector("#watch-tag").classList.contains("chip-off")`); r.chipAfter = await focusId();
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	check("pre-004 R4a: +N keeps the focus when a refresh re-folds the chips (it still exists)", r.before === "chip-more" && r.after === "chip-more" && !!r.moreAfter, JSON.stringify(r));
+	check("pre-004 R4a: a focused chip that moves into +N hands the focus to +N, never to <body>", r.chipBefore === "watch-tag" && (r.chipFolded ? r.chipAfter === "chip-more" : r.chipAfter === "watch-tag"), JSON.stringify(r));
+});
+await t3section("pre-004 R4b and R5: removal keeps the focus and the notice names the selected guest", async () => {
+	const act = () => ev(`(() => { const a = document.activeElement; return { tag: a?.tagName ?? null, id: a?.id || null, cls: a?.className || null, text: (a?.textContent ?? "").slice(0, 80), tabindex: a?.getAttribute?.("tabindex") ?? null }; })()`);
+	const notice = () => ev(`document.querySelector("#panel-notice")?.textContent ?? ""`);
+	const wake = async () => { await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500); };
+	const r = {};
+	try {
+		await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 920, deviceScaleFactor: 1, mobile: false });
+		// (a) The Inspector on show, the second web-01 open (focus on its title), then replaced by a new guest of the same name.
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=inspector&dup=web-01`, 3000);
+		await ev(`(() => { const rows = [...document.querySelectorAll('tr.vrow[data-vm="web-01"]')]; rows.at(-1).click(); return true; })()`); await wait(400);
+		const u1 = await ev(`window.__mock.selection()?.uuid ?? null`);
+		await key("Enter"); await wait(400);
+		r.aBefore = await act();
+		await ev(`window.__mock.replaceVm(${JSON.stringify(u1)})`); await wake();
+		r.aAfter = await act(); r.aNotice = await notice();
+		// The operator selects another guest: the stale notice goes.
+		await ev(`(() => { const rows = [...document.querySelectorAll('tr.vrow[data-vm="db-01"]')]; rows[0].click(); return true; })()`); await wait(400);
+		r.aNoticeAfterSelect = await notice();
+		// (b) The Agent on show: a selected row with the focus, then its guest removed → the fleet search.
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 3000);
+		await ev(`(() => { const row = document.querySelector('tr.vrow[data-vm="cache-01"]'); row.click(); row.focus(); return true; })()`); await wait(400);
+		r.bBefore = await act();
+		await ev(`window.__mock.removeVm("cache-01")`); await wake();
+		r.bAfter = await act(); r.bNotice = await notice();
+		// (c) Focus in the composer: a removal never takes it away.
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 3000);
+		await ev(`document.querySelector('tr.vrow[data-vm="web-02"]').click(), true`); await wait(300);
+		await ev(`(document.querySelector("#prompt").focus(), true)`);
+		await ev(`window.__mock.removeVm("web-02")`); await wake();
+		r.cAfter = await act();
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	check("pre-004 R4b: the selected guest replaced while the Inspector shows: focus goes to the Inspector's 'no longer in Xen Orchestra' line (tabindex -1), never <body>",
+		r.aBefore.id === "insp-title" && r.aAfter.tabindex === "-1" && /web-01/.test(r.aAfter.text) && /no longer in Xen Orchestra|removed/.test(r.aAfter.text) && r.aAfter.tag !== "BODY", JSON.stringify({ before: r.aBefore, after: r.aAfter }));
+	check("pre-004 R4b: the selected guest removed while the Agent shows: focus goes to the fleet search", r.bAfter.id === "fleet-q", JSON.stringify({ before: r.bBefore, after: r.bAfter, notice: r.bNotice }));
+	check("pre-004 R4b: a removal leaves the focus in the composer when it was there", r.cAfter.id === "prompt", JSON.stringify(r.cAfter));
+	check("pre-004 R5: the notice says the selected web-01 is gone and that another guest named web-01 is still listed",
+		/web-01 \(the one you had selected\) is no longer in Xen Orchestra/.test(r.aNotice) && /another guest named web-01 is still listed/.test(r.aNotice), r.aNotice);
+	check("pre-004 R5: the removal notice clears when the operator selects a different guest", !/no longer in Xen Orchestra/.test(r.aNoticeAfterSelect), r.aNoticeAfterSelect);
+	check("pre-004 R5: with no other guest of that name the notice keeps its words", /cache-01 is no longer in Xen Orchestra/.test(r.bNotice) && !/still listed/.test(r.bNotice), r.bNotice);
+});
+await t3section("pre-004 R6: a skip link is the first Tab stop", async () => {
+	const act = () => ev(`(() => { const a = document.activeElement, b = a?.getBoundingClientRect(); return { tag: a?.tagName ?? null, id: a?.id || null, text: (a?.textContent ?? "").trim().slice(0, 40), w: b ? Math.round(b.width) : 0, h: b ? Math.round(b.height) : 0, inView: b ? b.left >= 0 && b.top >= 0 && b.right <= innerWidth && b.bottom <= innerHeight : false }; })()`);
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=inspector`, 3000);
+	const hiddenBefore = await ev(`(() => { const a = document.querySelector(".skip-link"); if (!a) return null; const b = a.getBoundingClientRect(); return b.width <= 1 && b.height <= 1; })()`);
+	await ev(`(document.activeElement?.blur(), window.focus(), true)`);
+	await key("Tab"); const first = await act();
+	await key("Tab"); const second = await act();
+	// Enter on the first: the dock shows the Agent and the focus is in it.
+	await ev(`(document.querySelector(".skip-link").focus(), true)`); await key("Enter"); await wait(300);
+	const afterAgent = { mode: await dockMode(), inAgent: await ev(`!!document.activeElement?.closest("#agent-dock")`), id: await ev(`document.activeElement?.id || null`) };
+	await ev(`(document.querySelectorAll(".skip-link")[1]?.focus(), true)`); await key("Enter"); await wait(300);
+	const afterSearch = await ev(`document.activeElement?.id || null`);
+	check("pre-004 R6: the first Tab stop is a 'Skip to agent' link, hidden until it has the focus and then on show; the second is 'Skip to fleet search'",
+		hiddenBefore === true && first.tag === "A" && /^skip to agent$/i.test(first.text) && first.inView && first.w > 20 && /^skip to fleet search$/i.test(second.text), JSON.stringify({ hiddenBefore, first, second }));
+	check("pre-004 R6: 'Skip to agent' shows the Agent and puts the focus in it; 'Skip to fleet search' focuses the search", afterAgent.mode === "agent" && afterAgent.inAgent && afterSearch === "fleet-q", JSON.stringify({ afterAgent, afterSearch }));
+});
+await t3section("pre-004 R7: a pending tool is not shown as running", async () => {
+	await t11page();
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "", tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "pending" }] }])`); await wait(900);
+	const rows = await ev(`[...document.querySelectorAll("#act-tools .act-tool")].map((e) => e.textContent)`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "", tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "running" }] }])`); await wait(900);
+	const later = await ev(`[...document.querySelectorAll("#act-tools .act-tool")].map((e) => e.textContent)`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(400);
+	const inv = rows.find((t) => t.startsWith("vm_inventory")) ?? "", inv2 = later.find((t) => t.startsWith("vm_inventory")) ?? "";
+	check("pre-004 R7: a tool with status 'pending' reads 'waiting to start', never 'running'; once it runs it reads 'running'",
+		/waiting to start/.test(inv) && !/running/.test(inv) && rows.some((t) => /^backup_status · running/.test(t)) && /running/.test(inv2), JSON.stringify({ rows, later }));
+});
+// ---- PRE-004 END ----------------------------------------------------------------------------------------------------------------
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================

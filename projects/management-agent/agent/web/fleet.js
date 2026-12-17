@@ -75,7 +75,7 @@ const validView = (v) => v && typeof v === "object" && typeof v.q === "string" &
 	&& oneOf(POWER, v.power) && oneOf(OSK, v.os) && oneOf(ROLE, v.role) && oneOf(POLICY, v.policy) && oneOf(GROUP, v.group) && oneOf(SORT, v.sort) && (v.dir === 1 || v.dir === -1);
 export const fv = { ...DEFAULT_VIEW, ...loadPref("vmh-fleet", DEFAULT_VIEW, validView) };
 // selected (the ticks), cursor and open hold guest identities (model.js guestId: the uuid), never names (Atlas Task 16).
-const ui = { selected: new Set(), cursor: null, open: null, collapsed: new Set(), rowEls: new Map(), built: false, order: [] };
+const ui = { selected: new Set(), cursor: null, open: null, collapsed: new Set(), rowEls: new Map(), built: false, order: [], lostRowFocusAt: null };
 /** The names of the ticked guests, in tick order, for the composer's context chips (the agent knows guests by name). Two ticked
  *  guests sharing a name give that name once there (composer.js keeps one chip per name). */
 const tickedNames = () => [...ui.selected].map((id) => fleet.byId.get(id)?.name).filter((n) => typeof n === "string" && n);
@@ -373,8 +373,16 @@ export function paint() {
 		want.push(h("tr", { class: "empty" }, h("td", { colspan: String(nCols) }, any ? h("span", {}, "No VM matches the search and filters. ", h("button", { type: "button", class: "btn ghost", text: "reset filters", onclick: resetView })) : h("span", { class: "hint", text: "No VMs: Xen Orchestra returned an empty list." }))));
 	}
 	// Reconcile: move or insert only what differs, so unchanged rows keep their DOM node (and focus).
+	const rowFocus = tbody.contains(document.activeElement) ? document.activeElement : null;
 	want.forEach((el, i) => { if (tbody.children[i] !== el) tbody.insertBefore(el, tbody.children[i] ?? null); });
 	while (tbody.children.length > want.length) tbody.lastElementChild.remove();
+	// Pre-004 R4b: a focused row whose guest left the model (removed or replaced) is gone with its node, and the browser drops the
+	// focus to <body>. Hand it to the search instead and note when (lostRowFocusAt): if that row was the selected guest, the
+	// inspector's removal handling (vmGone, which runs after this repaint) may move it on to its "no longer in Xen Orchestra" line.
+	// (A rebuilt row of the same guest takes the focus itself, by the microtask above; this is only for a row with no successor.)
+	if (rowFocus && !rowFocus.isConnected && !want.some((el) => el.dataset.id && el.dataset.id === rowFocus.dataset.id)) {
+		if (!document.activeElement || document.activeElement === document.body) { $("#fleet-q")?.focus({ preventScroll: true }); ui.lostRowFocusAt = performance.now(); }
+	}
 	ui.order = order;
 	// Per-row state that is not part of the signature.
 	for (const el of tbody.querySelectorAll("tr.vrow")) {
@@ -463,6 +471,8 @@ export function setOpen(id) {
 }
 /** Has the fleet table been built (skeleton and at least one paint)? */
 export const fleetReady = () => ui.built && fleet.loadedAt > 0;
+/** Pre-004 R4b: did a repaint just hand a vanished row's focus to the search (within the last 2 s)? Read once: it resets. */
+export function tookRowFocus() { const t = ui.lostRowFocusAt ?? -Infinity; ui.lostRowFocusAt = null; return performance.now() - t < 2000; }
 export function focusCursorRow() { if (ui.cursor) ui.rowEls.get(`v:${ui.cursor}`)?.focus({ preventScroll: true }); }
 
 /** Load the data and paint. Keeps the scroll position of the table (the reconcile keeps nodes; this is a guard for

@@ -79,6 +79,13 @@ check("activity: no last_active → no dot", L.newActivity(null, t0) === false &
 	const r6 = L.toolRows(new Map(), { busy: true, tools: [{ name: "vm_exec", status: "running" }, { name: "vm_exec", status: "running" }, { status: "running" }, null] }, t);
 	check("toolRows: two calls of the same tool are two rows; nameless entries are skipped", r6.size === 2 && [...r6.values()].every((x) => x.name === "vm_exec"), JSON.stringify([...r6]));
 	check("toolRows: a missing live or tools list gives an empty map from an empty one", L.toolRows(new Map(), null, t).size === 0 && L.toolRows(undefined, { busy: true }, t).size === 0);
+	// Pre-004 R7: pi-durable's "pending" (queued in its slot, not started) is its own status, never "running"; when the tool starts,
+	// its "since" is the time it was first seen running.
+	const p1 = L.toolRows(new Map(), { busy: true, tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "pending" }] }, t);
+	const p2 = L.toolRows(p1, { busy: true, tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "running" }] }, t + 3000);
+	check("toolRows: a pending tool is 'pending' (not running); once it runs it is 'running' since it started",
+		p1.get("vm_inventory")?.status === "pending" && p1.get("backup_status")?.status === "running" && p2.get("vm_inventory")?.status === "running" && p2.get("vm_inventory")?.since === t + 3000 && p2.get("backup_status")?.since === t,
+		JSON.stringify([[...p1], [...p2]]));
 }
 // observed(): durations are what this console saw between two live events, labelled so.
 check("observed: 2.4 s", L.observed(2400) === "observed 2.4 s", L.observed(2400));

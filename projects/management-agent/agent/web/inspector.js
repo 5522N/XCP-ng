@@ -24,8 +24,8 @@ import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural
 const R = { timeoutMs: READ_TIMEOUT_MS };
 import { fleet, guestId, resolveName } from "./model.js";
 import { every } from "./poll.js";
-import { setDockLabel } from "./dock.js";
-import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone } from "./fleet.js";
+import { setDockLabel, clearNotice } from "./dock.js";
+import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone, tookRowFocus } from "./fleet.js";
 
 const TABS = { overview: "overview", patch: "patch", processes: "processes", performance: "performance", snapshots: "snapshots", activity: "activity", safety: "safety", history: "history" };
 const insp = { name: null, uuid: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), seq: 0 };
@@ -403,11 +403,14 @@ function openRow(r) {
 	setOpen(guestId(r)); setDockLabel(name);
 	paintTab(false); armStats();
 }
-/** The empty state: no guest selected. */
-function paintEmpty() {
+/** The empty state: no guest selected. `gone` (pre-004 R4b): the line that says the guest that WAS selected has left Xen
+ *  Orchestra; focusable (tabindex -1) so the keyboard focus has somewhere to land when the pane's content goes with the guest. */
+function paintEmpty(gone = null) {
 	const box = $("#inspector");
 	if (box) delete box.dataset.uuid;
-	box?.replaceChildren(h("div", { class: "insp-empty" }, h("span", { class: "label muted", text: "inspector" }), h("p", { class: "hint", text: "Select a guest" }),
+	box?.replaceChildren(h("div", { class: "insp-empty" }, h("span", { class: "label muted", text: "inspector" }),
+		gone ? h("p", { class: "insp-gone-title", id: "insp-gone", tabindex: "-1", text: gone }) : null,
+		h("p", { class: "hint", text: "Select a guest" }),
 		h("p", { class: "hint", text: "Click a row in the fleet or a guest in the 3D view; Enter or \"open in inspector\" also brings this pane forward." })));
 	box?.setAttribute("aria-label", "VM inspector");
 }
@@ -425,10 +428,29 @@ function paintNotFound(vm, why = null) {
 	box?.setAttribute("aria-label", why ? "VM inspector: no guest selected" : "VM inspector: selected guest not found");
 	setOpen(null); setDockLabel("");
 }
-/** The selected VM no longer exists: clear the selection and say so in the header's notice line (#panel-notice). */
+/** The selected VM no longer exists: clear the selection and say so in the header's notice line (#panel-notice) and in the pane.
+ *  Pre-004 R5: the name alone does not identify the guest when another guest of that name is still listed (a destroyed guest
+ *  rebuilt under its name, or a second guest sharing it), so the notice then says it was the selected one that went and that
+ *  another of that name remains. The notice is cleared when the operator selects a guest (follow(); goneNotice).
+ *  Pre-004 R4b: the focus never falls to <body>: when it was in the pane (now emptied) or on the guest's fleet row (gone with
+ *  it; fleet.js handed it to the search), it moves to the pane's "no longer in Xen Orchestra" line while the Inspector is on show,
+ *  else to the fleet search. Focus anywhere else (the composer, a menu) is left where it is. */
+let goneNotice = null;
 function vmGone(name, why) {
+	const pane = $("#inspector"), had = document.activeElement;
+	const fromPane = !!pane && !!had && pane.contains(had), fromRow = tookRowFocus();
+	const twin = fleet.rows.some((r) => r.name === name && r.uuid !== insp.uuid);
 	closeInspector(false);
-	hooks.notify(`${name} is no longer in Xen Orchestra${why ? ` (${why})` : ""}; the inspector was cleared.`);
+	const line = twin ? `${name} (the one you had selected) is no longer in Xen Orchestra; another guest named ${name} is still listed` : `${name} is no longer in Xen Orchestra`;
+	paintEmpty(line);
+	goneNotice = twin ? `${line}.` : `${name} is no longer in Xen Orchestra${why ? ` (${why})` : ""}; the inspector was cleared.`;
+	hooks.notify(goneNotice);
+	if (fromPane || fromRow) {
+		const lost = () => !document.activeElement || document.activeElement === document.body || document.activeElement === $("#fleet-q");
+		// (the Inspector is on show when its pane has a box: the dock shows it, alone or in the split, and focus mode is off)
+		const onShow = !!$("#insp-dock")?.getClientRects().length;
+		if (lost()) (onShow ? $("#insp-gone") : $("#fleet-q"))?.focus({ preventScroll: true });
+	}
 }
 /** Clear the selection (the inspector shows "Select a guest"). `refocus`: give the keyboard focus back to the fleet row. */
 export function closeInspector(refocus = true) {
@@ -438,6 +460,8 @@ export function closeInspector(refocus = true) {
 }
 /** The selection's listener: follow it (draw the VM, or the empty state). */
 function follow(vm, source) {
+	// Pre-004 R5: a removal notice is stale once another guest is selected.
+	if (vm && goneNotice) { clearNotice(goneNotice); goneNotice = null; }
 	if (vm) {
 		// The same guest under a new name: followRename() already relabelled it and rebuilt the header; the body is kept.
 		if (source === "rename" && vm.uuid && vm.uuid === insp.uuid) return;

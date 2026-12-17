@@ -49,6 +49,14 @@ html[data-motion="off"] .env-handle::after { transition: none; }
 .env-strip[hidden] { display: none; }
 #s3-full[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
 
+/* ---- skip links (pre-004 R6, shell.js initSkipLinks) ----------------------------------------------------------------------
+   Out of the page grid (absolute: no grid cell) and clipped to nothing until one has the keyboard focus; then it shows over the
+   header's top left corner, above its menus. */
+.skip-link { position: absolute; left: var(--sp-2); top: var(--sp-2); z-index: 100; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip-link:focus { width: auto; height: auto; overflow: visible; clip-path: none; padding: var(--sp-2) var(--sp-3); background: var(--surface); color: var(--ink);
+  border: var(--rule); border-radius: var(--r-sm); font-family: var(--font-mono); font-size: var(--label-size); text-transform: uppercase; letter-spacing: .06em; text-decoration: none;
+  outline: 2px solid var(--focus); outline-offset: 2px; }
+
 /* ---- the header (Atlas Task 3, shell.js): views, More, the notice line, chips, focus mode, ⌘K, theme, account ---------------
    Above the workspace and the dock in the stacking order, so its menus hang over them. */
 .top { position: relative; z-index: 40; gap: var(--sp-2); } /* (app.css's 12 px gap is 8 px here: the chips need the room) */
@@ -215,6 +223,7 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 .act-tool::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--live); vertical-align: 1px; }
 .act-tool.waiting::before { background: var(--warning); }
 .act-tool.children::before { background: transparent; border: 1px solid var(--live); box-sizing: border-box; } /* (parked on child tasks: a ring, the agent still owns it) */
+.act-tool.pending::before { background: var(--muted); } /* (pre-004 R7: queued, not started: a muted dot, never the live one) */
 .act-tool.finished { color: var(--muted); }
 .act-tool.finished::before { background: transparent; border: 1px solid var(--muted); box-sizing: border-box; } /* (a hollow dot: ended, how unknown) */
 .act-partial { font-size: var(--body-sm-size); color: var(--ink-2); max-width: 78ch; }
@@ -277,10 +286,36 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 /* One column: header, the view (at least 60 % of the height), then the dock at a fixed, scrollable height; the handle,
    focus mode and the split step aside. */
 @media (max-width: 900px) {
-  body.console, body.console.focus-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--nav-h) minmax(60vh, 1fr) auto; overflow: auto; height: auto; }
-  .dock { border-left: 0; border-top: var(--rule); height: 85vh; }
+  body.console, body.console.focus-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(60vh, 1fr) auto; overflow: auto; height: auto; }
+  /* Pre-004 R3: the header's fixed controls (the views, the runtime pair, +N, ⌘K, theme, account) need about 880 px on one line,
+     so at 200 % (720 CSS px) they pushed the page 160 px sideways. Here the header takes two lines: the wordmark and the views,
+     then (a zero-height break, ::after, ordered between them) the notice, the runtime pair, the chips, +N and the buttons. The
+     chips' row starts from no width and takes what is left (flex-basis 0), so runtime.js folds into +N whatever does not fit
+     instead of the row pushing the line wider. */
+  .top { flex-wrap: wrap; min-height: var(--nav-h); row-gap: var(--sp-1); padding-top: var(--sp-1); padding-bottom: var(--sp-1); }
+  .top::after { content: ""; order: 1; flex-basis: 100%; height: 0; }
+  .top > :not(.wordmark, .host-name, .tabs) { order: 2; }
+  .top #status-tags { flex: 1 1 0; } /* (by id: app.css sets it by id too) */
+  .top > .grow { display: none; } /* (the second line starts at the left; the chips' row takes the free room) */
+  /* (100vh, pre-004 R2: was 85vh. Scrolled to, the dock fills the window; at 200 % (a 720 x 460 CSS window) 85vh left the
+     transcript a 12 px row under its head, the reviews strip, the activity strip and the composer.) */
+  .dock { border-left: 0; border-top: var(--rule); height: 100vh; }
   body.console.focus-workspace .dock { display: grid; }
   .dock-handle, .focus-btn, .dock-split { display: none; }
+}
+
+/* ---- short windows (pre-004 R2) ------------------------------------------------------------------------------------------
+   Under 540 px of height (a 1440 x 920 window at 200 % zoom is 720 x 460 CSS px) the transcript would be squeezed to a sliver
+   between the fixed rows, so the strips yield first: the activity strip collapses to ONE line of a fixed height (still a fixed
+   height, so the transcript never jumps when a run starts or ends): the head ("agent working · not saved yet", or the state line)
+   while there is one, else the last saved line; the tool rows and the partial answer step aside (the header's agent chip and
+   #run-state still say what the agent is doing). The composer's padding tightens; its field's growth cap already follows the
+   window's height (composer.js). The breakpoint sits below 560 px, so final review C5's 1440 x 560 check is unchanged. */
+@media (max-height: 540px) {
+  .activity { height: 28px; grid-template-rows: auto; padding-top: var(--sp-1); padding-bottom: var(--sp-1); }
+  .activity > .act-body { display: none; }
+  .activity:has(> .act-head > :not([hidden])) > .act-saved { display: none; }
+  .composer { padding-top: var(--sp-2); padding-bottom: var(--sp-2); gap: var(--sp-1); }
 }
 
 /* (Atlas Task 3: the section below moved here from app.css verbatim, still last in the cascade.) */

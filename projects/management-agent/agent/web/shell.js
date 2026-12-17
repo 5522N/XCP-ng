@@ -33,7 +33,7 @@
 // is open, its own capture-phase handler takes every key first, so none reaches this handler.
 
 import { $, $$, hooks, loadPref, savePref, setMotion, motionOn } from "./core.js";
-import { setDockMode, toggleFocusMode } from "./dock.js";
+import { setDockMode, toggleFocusMode, setFocusMode } from "./dock.js";
 import { renderFleet, fleetKey } from "./fleet.js";
 import { inspectorKey } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
@@ -347,4 +347,21 @@ export function initShell() {
 	hooks.currentTab = currentView;
 	hooks.fleetOnShow = fleetOnShow;
 	hooks.setSceneBand = setSceneBand;
+	initSkipLinks();
+}
+/** Pre-004 R6: the two skip links (index.html, the first Tab stops; shell.css shows each only while it has the focus). They are
+ *  handled here rather than followed: the page's state lives in its #fragment, so following href="#…" would change it. "Skip to
+ *  agent" leaves focus mode, shows the Agent in the dock and puts the focus on its conversation switcher (the pane's first
+ *  control, then the transcript and the composer); "Skip to fleet search" shows the Fleet unless the table is on show already (as
+ *  the / key does) and focuses its search. */
+function initSkipLinks() {
+	$("#skip-agent")?.addEventListener("click", (ev) => {
+		ev.preventDefault(); setFocusMode(false); setDockMode("agent");
+		($("#conv-switch") ?? $("#prompt"))?.focus();
+	});
+	$("#skip-search")?.addEventListener("click", (ev) => {
+		ev.preventDefault();
+		if (fleetOnShow()) $("#fleet-q")?.focus();
+		else { showView("fleet"); setTimeout(() => $("#fleet-q")?.focus(), 0); }
+	});
 }

@@ -226,6 +226,12 @@ const fullOf = (c) => c.__long ?? c.textContent;
 function relayout() {
 	const box = $("#status-tags"), more = $("#chip-more"); if (!box || !more || laying) return;
 	laying = true;
+	// Pre-004 R4a: the pass below first takes every chip back out of +N and hides +N (paintMore with nothing folded), then folds
+	// again; a focused +N or chip is display: none for that moment and the browser drops its focus to <body>, even when the pass
+	// ends with it on show again. So the control that had the focus is remembered and given it back after the pass: the same
+	// control if it is on show, else +N (a chip that moved into the overflow is reached through +N).
+	const had = document.activeElement;
+	const hadHere = !!had && had !== document.body && (had === more || box.contains(had) || had === $("#chip-agent"));
 	try {
 		// The candidates: the agent chip (in the runtime pair) and the row's chips (the mock-up's own tag included, data-keep).
 		const inRow = [...box.children].filter((c) => c.classList.contains("chip") || c.dataset.keep !== undefined);
@@ -253,6 +259,14 @@ function relayout() {
 		for (const step of steps) { if (!over()) break; step(); }
 		paintOverflow(chips.filter((c) => off.includes(c)));
 		if (!off.length) showOverflow(false);
+		const shown = (e) => !!e && e.isConnected && e.getClientRects().length > 0;
+		// (a control that is display: none may still be document.activeElement here: the browser drops it at its next focus
+		// fix-up, so a folded chip counts as lost too)
+		if (hadHere && (document.activeElement !== had || !shown(had))) {
+			// (the agent chip is a span inside the runtime pair: its focusable control is the pair's button)
+			const back = shown(had) ? had : shown(more) ? more : $("#runtime-btn");
+			back?.focus({ preventScroll: true });
+		}
 	} finally { laying = false; }
 }
 /** +N: hidden with nothing folded; else "+N", and the most severe folded state as a glyph and a word ("+3 · ▲ 1 warning"), its

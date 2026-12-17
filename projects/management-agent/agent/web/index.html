@@ -20,6 +20,8 @@
 <script type="module" src="/app.js"></script>
 </head>
 <body class="console">
+<!-- Pre-004 R6: skip links, the first Tab stops (shown only while focused; shell.js handles them, so the #fragment is untouched). -->
+<a class="skip-link" id="skip-agent" href="#agent-dock">Skip to agent</a><a class="skip-link" id="skip-search" href="#fleet-q">Skip to fleet search</a>
 <!-- Atlas phase 1 Task 3 (shell.js): the header holds the views (Environment, Fleet, Signals, Host, Watch, and More for Network,
      Backups, Log, Digest, Audit, Memory: each still opens by its key), the notice line, the runtime pair and status chips (Task 4),
      focus mode, the command palette's button (palette.js, Task 6), the theme button and the account menu (Passkeys, density,

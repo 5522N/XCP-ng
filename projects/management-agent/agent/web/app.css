@@ -147,7 +147,10 @@ details.result.err summary { color: var(--error-text); }
 details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
 /* (Atlas Task 10: the old live box's rules are gone with it. Their bare .live selector also matched every "tag live" chip and
    gave it the box's padding and rule, so a busy #run-state or agent chip grew taller than an idle one.) */
-.composer { border-top: var(--rule); padding: var(--sp-3) var(--sp-4); display: grid; gap: var(--sp-2); }
+/* (minmax(0, 1fr) column, pre-004 R1: the composer's own grid had only an implicit auto column, whose minimum is its widest
+   child's min-content. Since final review C5 the bar's hint is one nowrap line, so its whole text set that minimum and the field,
+   the bar and Send ran 200 px past a 480 px dock. Now the dock's width sets the track and the hint is cut by its ellipsis.) */
+.composer { border-top: var(--rule); padding: var(--sp-3) var(--sp-4); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
 .composer textarea { resize: none; font-family: var(--font-sans); font-size: var(--body-sm-size); }
 .composer-bar { flex-wrap: nowrap; }
 .btn.accent .kbd { color: inherit; opacity: .8; } /* .6 left the hint at 3.9:1 on lime */
