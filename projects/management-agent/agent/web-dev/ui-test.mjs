@@ -4396,7 +4396,7 @@ await t3section("pre-004 R4a: a refresh that re-folds the header chips keeps the
 		r.chipFolded = await ev(`document.querySelector("#watch-tag").classList.contains("chip-off")`); r.chipAfter = await focusId();
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
 	check("pre-004 R4a: +N keeps the focus when a refresh re-folds the chips (it still exists)", r.before === "chip-more" && r.after === "chip-more" && !!r.moreAfter, JSON.stringify(r));
-	check("pre-004 R4a: a focused chip that moves into +N hands the focus to +N, never to <body>", r.chipBefore === "watch-tag" && (r.chipFolded ? r.chipAfter === "chip-more" : r.chipAfter === "watch-tag"), JSON.stringify(r));
+	check("pre-004 R4a: a focused chip that moves into +N hands the focus to +N, never to <body>", r.chipBefore === "watch-tag" && r.chipFolded === true && r.chipAfter === "chip-more", JSON.stringify(r));
 });
 await t3section("pre-004 R4b and R5: removal keeps the focus and the notice names the selected guest", async () => {
 	const act = () => ev(`(() => { const a = document.activeElement; return { tag: a?.tagName ?? null, id: a?.id || null, cls: a?.className || null, text: (a?.textContent ?? "").slice(0, 80), tabindex: a?.getAttribute?.("tabindex") ?? null }; })()`);
@@ -4475,6 +4475,50 @@ await t3section("pre-004 follow-up: a vanished focused row that is not the selec
 	const after = await ev(`(() => { const a = document.activeElement, rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; return { id: a?.id || null, vm: a?.dataset?.vm ?? null, at: rows.indexOf(a), cursor: a?.classList?.contains("is-cursor") ?? false, tabindex: a?.tabIndex ?? null }; })()`);
 	check("pre-004 follow-up: a focused, unselected row removed by a refresh hands the focus to the row now at its position (not the fleet search), and the cursor follows",
 		before.focus === "cache-01" && before.sel === null && after.vm === before.next && after.at === before.i && after.cursor && after.tabindex === 0 && after.id !== "fleet-q", JSON.stringify({ before, after }));
+	// Fix round 1 (review Minor 2): the last row removed → the new last row; the only row left removed → the search.
+	const lastBefore = await ev(`(() => { const rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; const r = rows.at(-1); r.focus(); return { vm: r.dataset.vm, prev: rows.at(-2)?.dataset.vm ?? null, n: rows.length }; })()`);
+	await ev(`window.__mock.removeVm(${JSON.stringify(lastBefore.vm)})`); await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500);
+	const lastAfter = await ev(`(() => { const a = document.activeElement, rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; return { vm: a?.dataset?.vm ?? null, id: a?.id || null, last: rows.at(-1)?.dataset.vm ?? null, n: rows.length }; })()`);
+	check("pre-004 follow-up: the focused last row removed hands the focus to the new last row",
+		lastAfter.vm === lastBefore.prev && lastAfter.last === lastBefore.prev && lastAfter.n === lastBefore.n - 1, JSON.stringify({ lastBefore, lastAfter }));
+	await ev(`(() => { const q = document.querySelector("#fleet-q"); q.value = "dns-01"; q.dispatchEvent(new Event("input")); return true; })()`); await wait(300);
+	const oneBefore = await ev(`(() => { const rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; rows[0]?.focus(); return { n: rows.length, vm: rows[0]?.dataset.vm ?? null, focus: document.activeElement?.dataset?.vm ?? null }; })()`);
+	await ev(`window.__mock.removeVm("dns-01")`); await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500);
+	const oneAfter = await ev(`({ id: document.activeElement?.id || null, n: document.querySelectorAll("#fleet-body tr.vrow").length })`);
+	await ev(`(() => { const q = document.querySelector("#fleet-q"); q.value = ""; q.dispatchEvent(new Event("input")); q.blur(); return true; })()`);
+	check("pre-004 follow-up: the only row on show removed (the list now empty) hands the focus to the fleet search",
+		oneBefore.n === 1 && oneBefore.focus === "dns-01" && oneAfter.n === 0 && oneAfter.id === "fleet-q", JSON.stringify({ oneBefore, oneAfter }));
+});
+await t3section("pre-004 fix round 1: the focus rules apply only to guest rows (group buttons and row checkboxes keep their focus)", async () => {
+	// Review Important 1: a focused group button or row checkbox in the table body is not a guest row.
+	const cur = () => ev(`document.querySelector("#fleet-body tr.vrow.is-cursor")?.dataset.vm ?? null`);
+	const act = () => ev(`(() => { const a = document.activeElement; return { tag: a?.tagName ?? null, id: a?.id || null, cls: a?.className || null, group: a?.closest?.("tr.grp")?.dataset.group ?? null, vm: a?.closest?.("tr.vrow")?.dataset.vm ?? null }; })()`);
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&group=network`, 3000);
+	await ev(`(document.querySelectorAll("#fleet-body tr.vrow")[1].focus(), true)`); await key("ArrowDown"); await wait(150);
+	const cursor0 = await cur();
+	const groups = await ev(`[...document.querySelectorAll("#fleet-body tr.grp")].map((r) => r.dataset.group ?? r.textContent)`);
+	const steps = [];
+	for (let i = 0; i < groups.length; i++) {
+		await ev(`(document.querySelectorAll("#fleet-body tr.grp .grp-btn")[${i}].focus(), true)`); const before = await act();
+		await key("Enter"); await wait(200);
+		steps.push({ before, after: await act(), expanded: await ev(`document.activeElement?.getAttribute?.("aria-expanded") ?? null`), cursor: await cur() });
+	}
+	const allCollapsed = await ev(`[...document.querySelectorAll("#fleet-body tr.grp .grp-btn")].every((b) => b.getAttribute("aria-expanded") === "false")`);
+	check("pre-004 fix round 1: collapsing a group by keyboard keeps the focus on that group's rebuilt button (never <body> or the search), the last open group included, and the cursor is not moved",
+		groups.length >= 2 && allCollapsed && steps.every((x) => x.before.group !== null && x.after.cls === "grp-btn" && x.after.group === x.before.group && x.expanded === "false")
+		&& steps.slice(0, -1).every((x) => x.cursor === cursor0 || x.cursor === null), JSON.stringify({ groups, cursor0, steps: steps.map((x) => ({ b: x.before.group, a: x.after, c: x.cursor })) }));
+	// A refresh that rebuilds a row (its guest renamed) while its checkbox has the focus: the focus stays on that row's checkbox and
+	// the cursor stays where it was.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 3000);
+	await ev(`(document.querySelectorAll("#fleet-body tr.vrow")[0].focus(), true)`); await key("ArrowDown"); await wait(150);
+	const c1 = await cur();
+	await ev(`(document.querySelector('#fleet-body tr.vrow[data-vm="web-02"] input').focus(), true)`); const boxBefore = await act();
+	await ev(`window.__mock.renameVm("web-02", "web-02b")`); await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`);
+	for (let t0 = Date.now(); Date.now() - t0 < 5000 && !(await ev(`!!document.querySelector('#fleet-body tr.vrow[data-vm="web-02b"]')`)); ) await wait(100);
+	await wait(300);
+	const boxAfter = await act(), c2 = await cur();
+	check("pre-004 fix round 1: a row rebuilt by a refresh while its checkbox has the focus keeps the focus on that row's checkbox, and the cursor does not move",
+		boxBefore.tag === "INPUT" && boxBefore.vm === "web-02" && boxAfter.tag === "INPUT" && boxAfter.vm === "web-02b" && c1 !== null && c2 === c1, JSON.stringify({ c1, c2, boxBefore, boxAfter }));
 });
 // ---- PRE-004 END ----------------------------------------------------------------------------------------------------------------
 

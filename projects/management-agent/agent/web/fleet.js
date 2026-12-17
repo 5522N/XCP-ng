@@ -352,7 +352,8 @@ export function paint() {
 			const sig = JSON.stringify([g.rows.length, attn, collapsed]);
 			let el = ui.rowEls.get(key);
 			if (!el || el.dataset.sig !== sig) {
-				el = h("tr", { class: "grp", "data-sig": sig }, h("th", { colspan: String(nCols), scope: "colgroup" },
+				el = h("tr", { class: "grp", "data-sig": sig, "data-group": g.group }, // (data-group: the rebuilt row is found again to give its button back the focus)
+					 h("th", { colspan: String(nCols), scope: "colgroup" },
 					h("button", { type: "button", class: "grp-btn", "aria-expanded": collapsed ? "false" : "true", onclick: () => { if (ui.collapsed.has(g.group)) ui.collapsed.delete(g.group); else ui.collapsed.add(g.group); paint(); } },
 						h("span", { class: "caret", "aria-hidden": "true", text: collapsed ? "▸" : "▾" }), h("span", { text: g.group }), h("span", { class: "muted", text: ` · ${plural(g.rows.length, "vm")}` }),
 						attn ? h("span", { class: "bad-text", text: ` · ${attn} need${attn === 1 ? "s" : ""} attention` }) : null)));
@@ -364,7 +365,13 @@ export function paint() {
 		for (const r of g.rows) {
 			const d = rowData(r), id = guestId(r), key = `v:${id}`;
 			let el = ui.rowEls.get(key);
-			if (!el || el.dataset.sig !== d.sig) { const fresh = buildRow(d); if (el && el.contains(document.activeElement)) queueMicrotask(() => fresh.focus()); el = fresh; ui.rowEls.set(key, el); }
+			if (!el || el.dataset.sig !== d.sig) {
+				const fresh = buildRow(d);
+				// The rebuilt row takes the focus its old node had: on its checkbox when that had it (fix round 1: the cursor is not moved
+				// by a focused checkbox), else on the row.
+				if (el && el.contains(document.activeElement)) { const box = document.activeElement !== el && document.activeElement.matches?.("input"); queueMicrotask(() => (box ? fresh.querySelector("input") ?? fresh : fresh).focus({ preventScroll: true })); }
+				el = fresh; ui.rowEls.set(key, el);
+			}
 			want.push(el); order.push(id);
 		}
 	}
@@ -373,8 +380,11 @@ export function paint() {
 		want.push(h("tr", { class: "empty" }, h("td", { colspan: String(nCols) }, any ? h("span", {}, "No VM matches the search and filters. ", h("button", { type: "button", class: "btn ghost", text: "reset filters", onclick: resetView })) : h("span", { class: "hint", text: "No VMs: Xen Orchestra returned an empty list." }))));
 	}
 	// Reconcile: move or insert only what differs, so unchanged rows keep their DOM node (and focus).
-	const rowFocus = tbody.contains(document.activeElement) ? document.activeElement : null;
-	// (its place among the guest rows, and whether it was the selected guest's open row: read before the reconcile moves anything)
+	// The row that holds the focus (the row itself, its checkbox, or a group row's button: fix round 1, the rules below are for
+	// guest rows only), its place among the guest rows, and whether it was the selected guest's open row: read before the
+	// reconcile moves anything.
+	const focusTr = tbody.contains(document.activeElement) ? document.activeElement.closest("tr") : null;
+	const rowFocus = focusTr?.classList.contains("vrow") ? focusTr : null, grpFocus = focusTr?.classList.contains("grp") ? focusTr : null;
 	const focusAt = rowFocus ? [...tbody.querySelectorAll("tr.vrow")].indexOf(rowFocus) : -1, focusWasOpen = !!rowFocus?.classList.contains("is-open");
 	want.forEach((el, i) => { if (tbody.children[i] !== el) tbody.insertBefore(el, tbody.children[i] ?? null); });
 	while (tbody.children.length > want.length) tbody.lastElementChild.remove();
@@ -390,8 +400,14 @@ export function paint() {
 		&& (!document.activeElement || document.activeElement === document.body)) {
 		const rows = want.filter((el) => el.classList.contains("vrow"));
 		const next = !focusWasOpen && rows.length ? rows[Math.min(Math.max(focusAt, 0), rows.length - 1)] : null;
-		if (next) { ui.cursor = next.dataset.id; next.focus({ preventScroll: true }); } // (the per-row pass below gives it tabindex 0)
+		// (the per-row pass below gives it tabindex 0; review Minor 6: scrolled into view, the table may have moved under it)
+		if (next) { ui.cursor = next.dataset.id; next.focus({ preventScroll: true }); next.scrollIntoView({ block: "nearest" }); }
 		else { $("#fleet-q")?.focus({ preventScroll: true }); if (focusWasOpen) ui.lostRowFocusAt = performance.now(); }
+	}
+	// A group row rebuilt (collapsed or expanded, its counts changed) while its button had the focus: the rebuilt row's button takes
+	// it back. Never the search, never a guest row, and the cursor is not moved (fix round 1, review Important 1).
+	if (grpFocus && !grpFocus.isConnected && (!document.activeElement || document.activeElement === document.body)) {
+		want.find((el) => el.classList.contains("grp") && el.dataset.group === grpFocus.dataset.group)?.querySelector(".grp-btn")?.focus({ preventScroll: true });
 	}
 	ui.order = order;
 	// Per-row state that is not part of the signature.
@@ -445,6 +461,9 @@ function tableKeys(ev) { if (fleetKey(ev)) { ev.preventDefault(); ev.stopPropaga
 export function fleetKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return false;
 	const inTable = Boolean(ev.target.closest?.("#fleet-body"));
+	// Fix round 1: Enter and Space on a control inside the table (a group's collapse button, a row's checkbox) belong to that
+	// control, not to the cursor row (Enter opened the cursor's guest and Space ticked it instead of collapsing the group).
+	if ((ev.key === "Enter" || ev.key === " ") && inTable && ev.target.closest?.("button, input, select, a")) return false;
 	switch (ev.key) {
 		case "j": moveCursor(1); return true;
 		case "k": moveCursor(-1); return true;
