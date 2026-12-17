@@ -19,7 +19,7 @@ let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
 const rowsOf = (vms, inv) => vms.map((v) => buildRow(v, inv.find((e) => e.uuid === v.uuid)));
 
-function invariants(label, L, rows) {
+function invariants(label, L, rows, nets = MOCK_NETWORKS) {
 	check(`${label}: one position per VM`, L.vms.length === rows.length && new Set(L.vms.map((p) => p.key)).size === rows.length, `${L.vms.length}/${rows.length}`);
 	let overlap = null;
 	for (let i = 0; i < L.vms.length && !overlap; i++) for (let j = i + 1; j < L.vms.length; j++) {
@@ -29,11 +29,11 @@ function invariants(label, L, rows) {
 	check(`${label}: no two blocks overlap`, !overlap, overlap ?? "");
 	check(`${label}: every VM inside the lanes' width`, L.vms.every((p) => Math.abs(p.x) + DIM.VM.w / 2 <= L.halfW), "");
 	const laneZ = new Map(L.lanes.map((l) => [l.key, l]));
-	check(`${label}: every VM on its own lane's rows (gateways in the gate row)`, L.vms.every((p) => p.gateway || (p.z > laneZ.get(p.lane).z && p.z < laneZ.get(p.lane).z + DIM.LANE_PAD + laneZ.get(p.lane).rows * DIM.ROW)));
+	check(`${label}: every VM on its own lane's rows (gateways in the gate row)`, L.vms.every((p) => p.gate || (p.z > laneZ.get(p.lane).z && p.z < laneZ.get(p.lane).z + DIM.LANE_PAD + laneZ.get(p.lane).rows * DIM.ROW)));
 	const kinds = L.lanes.map((l) => l.kind);
 	check(`${label}: sandbox lanes last, management first`, kinds.lastIndexOf("management") <= 0 && kinds.findIndex((k) => k === "sandbox") === -1 || kinds.slice(kinds.indexOf("sandbox")).every((k) => k === "sandbox"), kinds.join(","));
 	check(`${label}: no VM on the host's footprint or the spine`, L.vms.every((p) => Math.abs(p.x) > 0.6 || p.z < L.spine.z0));
-	check(`${label}: deterministic`, JSON.stringify(layoutScene({ rows, networks: MOCK_NETWORKS })) === JSON.stringify(L));
+	check(`${label}: deterministic`, JSON.stringify(layoutScene({ rows, networks: nets })) === JSON.stringify(L));
 }
 
 // ---- the fixture fleet (29 VMs, 5 networks + the host's internal one) ----
@@ -104,6 +104,19 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 		check("Task 17: a sandbox never takes a role (its address is guest-written)", !Lz.xo.derived && Lz.gateways.length === 0);
 		check("Task 17: model.js carries only the two role words", buildRow(vm("r", "u-5", ["lan"], { role: "admin" }), undefined).role === null && buildRow(vm("r", "u-6", ["lan"], { role: "gateway" }), undefined).role === "gateway");
 	}
+}
+
+// ---- Task 17 fix round 1: a gateway when NO sandbox network exists (agent-gw idle) stays on its primary lane ----
+{
+	const nets = MOCK_NETWORKS.filter((n) => !/^agents-/.test(n.name));
+	const ref = (k, d) => { const x = nets.find((y) => y.name === k); return { device: d, network: x.name, network_uuid: x.uuid }; };
+	const rs = [{ name: "gw-01", uuid: "u-g", power_state: "Running", tags: [], role: "gateway", networks: [ref("lan", 0)] }, { name: "web-01", uuid: "u-w", power_state: "Running", tags: [], networks: [ref("lan", 0)] }].map((v) => buildRow(v, undefined));
+	const Lg = layoutScene({ rows: rs, networks: nets });
+	const g = Lg.vms.find((p) => p.name === "gw-01"), lan = Lg.lanes.find((l) => l.name === "lan");
+	check("Task 17 fix: a gateway with no sandbox network stays on its primary lane (still the gateway), with no gate and inside bounds",
+		Boolean(g) && Lg.gatewayNames.join() === "gw-01" && !Lg.fence && g.lane === lan.key && g.z > lan.z && g.z < lan.z + DIM.LANE_PAD + lan.rows * DIM.ROW && g.z <= Lg.bounds.z1 && g.z >= Lg.bounds.z0,
+		JSON.stringify({ g, lane: lan && [lan.key, lan.z, lan.rows], bounds: Lg.bounds, fence: Lg.fence }));
+	invariants("gateway without sandbox network", Lg, rs, nets);
 }
 
 // ---- Atlas Task 17: the flow rules (pure) ----

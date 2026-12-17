@@ -384,7 +384,7 @@ export function createScene(THREE, mount, hooks) {
 			const z = laneZ(ln.lane); if (z === undefined) continue;
 			const dz = z - p.z;
 			const a = new V3(0, 0.05, Math.sign(dz) * r.d / 2 * (Math.abs(dz) > 0.01 ? 1 : 0)), b = new V3(0, 0.05, dz);
-			const own = ln.lane === p.lane && !p.gateway;
+			const own = ln.lane === p.lane && !p.gate; // (a guest in the gate row arcs to its lanes; Task 17 fix: gate, not the role)
 			r.links.add(polyline(own ? [a, b] : arc(new V3(0, 0.3, Math.sign(dz) * r.d / 2), b, 0.6 + 0.12 * Math.abs(dz), 28), M.link));
 		}
 	}
