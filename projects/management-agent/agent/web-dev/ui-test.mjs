@@ -3226,8 +3226,8 @@ await t3section("send: sending, accepted, unknown, Check and Retry", async () =>
 	const c1 = await t11();
 	await ev(`window.__mock.sendMode("ok")`);
 	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
-	const c2 = await t11(), read = await ev(`window.__mock.calls.some((c) => /^\\/api\\/conversations\\/ops\\/entries\\?after=\\d+/.test(c.path))`);
-	check("send: Check finds the entry after a lost reply and marks it accepted", c1.send === "unknown" && c1.check && read && c2.send === "accepted" && c2.value === "" && !c2.check && !c2.retry, JSON.stringify({ c1, c2, read }));
+	const c2 = await t11(), read = await ev(`window.__mock.calls.some((c) => /^\\/api\\/conversations\\/ops\\/requests\\/[0-9a-f-]{36}$/.test(c.path))`);
+	check("send: Check asks the agent for the send's own request id (GET …/requests/<id>) after a lost reply and marks it accepted", c1.send === "unknown" && c1.check && read && c2.send === "accepted" && c2.value === "" && !c2.check && !c2.retry, JSON.stringify({ c1, c2, read }));
 	await wait(5500); // the stream comes back (and replays)
 	// Retry: a lost reply again, then Retry with the SAME request id; the agent records one entry.
 	await ev(`window.__mock.dropStream("ops", "transient", 4000)`); await wait(200);
@@ -3275,8 +3275,8 @@ await t3section("send: switching conversation while unknown (Review Focus 4)", a
 	await t9open("ops");
 });
 
-// Fix round 1 (review Important 1): a send is matched only by an entry newer than the conversation's REAL newest entry when it was
-// sent (read from the agent before the POST), and one entry settles at most one send.
+// Fix round 1 (review Important 1), and since Task 18 by request id alone: an earlier message with the same text never settles a
+// send, and two sends of the same text each need their own entry.
 await t3section("send: an earlier identical message never settles a send", async () => {
 	await t11page();
 	// (a) An older "continue" is already in lab-03-setup; the composer has seen nothing of that conversation yet when it sends (the
@@ -3317,6 +3317,78 @@ await t3section("send: an earlier identical message never settles a send", async
 	await clearComposer();
 });
 
+// ---- Task 18 (Codex H1, ST-7): a send settles ONLY on the entry its own request id maps to ------------------------------------
+// The agent answers GET /api/conversations/<name>/requests/<id> from pi-durable's submission record ({ state, entry? }); the POST's
+// reply carries the same. Another client's identical text has another request id and settles nothing; a queued send (admitted, not
+// yet placed) shows "sending · queued" with Check until its OWN entry arrives.
+const t18uuid = () => ev(`crypto.randomUUID()`);
+await t3section("Task 18: another client's identical message never settles this send (by request id, not text)", async () => {
+	await t11page();
+	// Client A's send of "check again" is lost before the agent has it (nothing recorded): unknown.
+	await ev(`window.__mock.sendMode("network")`);
+	await t11type("check again"); await t11submit(); await wait(700);
+	const a1 = await t11();
+	await ev(`window.__mock.sendMode("ok")`);
+	// Client B (another tab, the CLI, MCP agent_ask) sends the same words with its own request id; its entry reaches A's stream.
+	const bId = await t18uuid();
+	await ev(`window.__mock.post("ops", "check again", ${JSON.stringify(bId)})`); await wait(1200);
+	const a2 = await t11();
+	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
+	const a3 = await t11();
+	// A's Retry (the SAME request id) is A's own send: it settles A.
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	const a4 = await t11(), sends = await t11sends("check again");
+	check("Task 18: client A's lost send is NOT settled by client B's identical text (different request id); Check says not found; A's Retry with the same id settles A",
+		a1.send === "unknown" && a2.send === "unknown" && a2.value === "check again" && a2.check && a2.retry
+		&& a3.send === "unknown" && /not found/.test(a3.line ?? "") && a4.send === "accepted" && a4.value === ""
+		&& sends.length === 3 && sends[0].request_id === sends[2].request_id && sends[1].request_id === bId && sends[0].request_id !== bId && (await t11users("check again")) === 2,
+		JSON.stringify({ a1, a2, a3, a4, sends }));
+	await clearComposer();
+});
+await t3section("Task 18: a queued send stays 'sending · queued' until its own entry arrives", async () => {
+	await t11page();
+	// The agent admits the send but the conversation is busy: queued, no entry yet.
+	await ev(`window.__mock.sendMode("queued")`);
+	await t11type("queued words"); await t11submit(); await wait(800);
+	const q1 = await t11(), q1dis = await ev(`document.querySelector("#send").disabled`);
+	await ev(`window.__mock.sendMode("ok")`);
+	// Another client's identical text is placed at once; it must not settle the queued send.
+	await ev(`window.__mock.post("ops", "queued words", ${JSON.stringify(await t18uuid())})`); await wait(1200);
+	const q2 = await t11();
+	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
+	const q3 = await t11();
+	// The busy run ends and the queued send is placed: its OWN entry arrives on the stream and settles it.
+	await ev(`window.__mock.placeQueued("ops")`); await wait(1200);
+	const q5 = await t11();
+	check("Task 18: a queued send shows 'sending · queued' with Check (no Retry, Send off); another client's identical entry leaves it queued; Check says queued; its own later entry settles it",
+		q1.send === "queued" && /^sending · queued/.test(q1.line ?? "") && q1.check && !q1.retry && q1dis === true && q1.value === "queued words"
+		&& q2.send === "queued" && q2.value === "queued words" && q3.send === "queued" && /^sending · queued/.test(q3.line ?? "")
+		&& q5.send === "accepted" && q5.value === "" && (await t11users("queued words")) === 2,
+		JSON.stringify({ q1, q1dis, q2, q3, q5 }));
+	await clearComposer();
+	// Withdrawn: a queued send that ended before it was placed is "not sent"; the text stays and Send is on again.
+	await ev(`window.__mock.sendMode("queued")`);
+	await t11type("withdrawn words"); await t11submit(); await wait(800);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`window.__mock.withdrawQueued("ops")`);
+	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
+	const w = await t11(), wdis = await ev(`document.querySelector("#send").disabled`);
+	check("Task 18: a withdrawn send (ended before it was placed) reads 'not sent', keeps its text, and Send is on again",
+		w.send === "idle" && /^not sent: /.test(w.line ?? "") && /withdrew it/.test(w.line ?? "") && w.value === "withdrawn words" && !w.check && !w.retry && wdis === false, JSON.stringify({ w, wdis }));
+	await clearComposer();
+	// A reload keeps a queued send as queued (its request id and Check; never a new Send). (The mock-up's agent restarts with the
+	// page, so this send is never placed: the next section's t11page clears the stored drafts.)
+	await ev(`window.__mock.sendMode("queued")`);
+	await t11type("queued across a reload"); await t11submit(); await wait(800);
+	await ev(`window.__mock.sendMode("ok")`);
+	const rid = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops();
+	const r = await t11(), rid2 = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
+	check("Task 18: a reload keeps a queued send queued, with the same request id and Check, Send off",
+		r.send === "queued" && r.value === "queued across a reload" && r.check && !r.retry && rid !== null && rid2 === rid && (await ev(`document.querySelector("#send").disabled`)) === true, JSON.stringify({ r, rid, rid2 }));
+	await ev(`(localStorage.removeItem("vmh-drafts"), true)`);
+});
+
 await t3section("composer: auto-grow", async () => {
 	// (final review C5: the field never takes more than a quarter of the window's height, so the 3-to-12 lines are checked on a
 	// window tall enough for 12; the cap itself is checked in "final review C5".)
@@ -3335,32 +3407,26 @@ await t3section("composer: auto-grow", async () => {
 });
 // ---- Atlas final review, group C: sends and drafts (C1, C3, C5) -------------------------------------------------------------------
 await t3section("final review C1: no send stays 'sending' or 'checking' for good (client time limits on the send path)", async () => {
-	// The agent accepts the connection but never answers (the mock's delay seams). A floor read past its 15 s limit: "not sent" (the
-	// text stays, nothing POSTed). A POST past its 30 s limit: "unknown" with Check and Retry (Retry then settles it with the same
+	// The agent accepts the connection but never answers (the mock's delay seams). A POST past its 30 s limit: "unknown" with Check and Retry (Retry then settles it with the same
 	// request id). A Check past its 15 s limit: "check failed: timed out…" and Check offered again.
 	await t11page();
-	await t11type("floor read that hangs");
-	await ev(`window.__mock.entriesDelay(25000)`);
-	const n0 = await ev(`window.__mock.sendLog.length`);
-	await t11submit(); await wait(1000);
-	const f1 = await t11();
-	await wait(15500);
-	const f2 = await t11();
-	await ev(`window.__mock.entriesDelay(0)`);
-	check("final review C1: a floor read that never answers ends after its limit as 'not sent' (text kept, nothing POSTed), never a permanent 'sending'",
-		f1.send === "sending" && f2.send === "idle" && /^not sent: the conversation could not be read \(timed out after 15 s\)$/.test(f2.line ?? "") && f2.value === "floor read that hangs" && (await ev(`window.__mock.sendLog.length`)) === n0
-		&& (await ev(`document.querySelector("#send").disabled`)) === false, JSON.stringify({ f1, f2 }));
+	// (Task 18: the floor read is gone: a send no longer reads the conversation before its POST, so there is nothing to hang there.)
+	await t11type("no floor read");
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	await t11submit(); await wait(900);
+	const f2 = await t11(), floorReads = await ev(`window.__mock.calls.filter((c) => /\\/entries\\?before=/.test(c.path)).length`);
+	check("Task 18: a send makes no floor read before its POST (it settles by its own request id)", f2.send === "accepted" && floorReads === 0, JSON.stringify({ f2, floorReads }));
 	await clearComposer();
-	// Check: the send is unknown (a network failure); its entries read hangs past 15 s.
+	// Check: the send is unknown (a network failure); its request read hangs past 15 s.
 	await ev(`window.__mock.sendMode("network")`);
 	await t11type("check that hangs"); await t11submit(); await wait(1200);
 	await ev(`window.__mock.sendMode("ok")`);
-	await ev(`window.__mock.delayGet("/api/conversations/ops/entries", 25000)`);
+	await ev(`window.__mock.delayGet("/api/conversations/ops/requests", 25000)`);
 	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(800);
 	const c1 = await t11();
 	await wait(15500);
 	const c2 = await t11(), c2dis = await ev(`document.querySelector("#send-check").disabled`);
-	await ev(`window.__mock.delayGet("/api/conversations/ops/entries", 0)`);
+	await ev(`window.__mock.delayGet("/api/conversations/ops/requests", 0)`);
 	check("final review C1: a Check that never answers ends after its limit as 'check failed: timed out…' with Check offered again",
 		/checking whether it arrived/.test(c1.line ?? "") && /check failed: timed out after 15 s/.test(c2.line ?? "") && c2.check && c2dis === false, JSON.stringify({ c1, c2, c2dis }));
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(2500);

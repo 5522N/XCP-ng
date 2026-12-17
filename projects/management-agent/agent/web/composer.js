@@ -11,24 +11,27 @@
 // copies of conversations with no send of its own out, so a stale pending send is never written back over an accepted one.
 //
 // Sends. A send POSTs the chips' "About:" line and the text (drafts.js wireText) with a request id made ONCE (crypto.randomUUID())
-// and kept in the draft's pending send until it is accepted. Before the POST the conversation's newest entry id is read from the
-// agent (floorOf; fix round 1): only a user entry NEWER than it, with the same text, can be the send's own, and one entry settles at
-// most one send, so an earlier "continue" or "yes" never settles a new one. The send's state belongs to the conversation it was sent to, never to
-// the view on show (spec Review Focus 4; fixes Task 9's deferred minor M4):
+// and kept in the draft's pending send until it settles. Task 18 (Codex H1, ST-7): a send settles ONLY on the transcript entry its
+// OWN request id maps to, as the agent reads it from pi-durable's submission record (the POST's reply { state, entry? }, or
+// GET /api/conversations/<name>/requests/<id>; drafts.js sendOutcome). No text is ever compared: another tab's, the CLI's or MCP's
+// message with the same words has another request id and settles nothing here, and an earlier accepted send of the same text
+// cannot settle a later one. (The floor read before each POST and the one-entry-one-send ledger, which the text match needed, are
+// gone with it.) The send's state belongs to the conversation it was sent to, never to the view on show (spec Review Focus 4):
 //   sending   the POST is out: the text stays in the field (marked), the send button is off
-//   accepted  the agent answered 2xx, OR the conversation's stream delivered the user entry (chat-logic onEntries; whichever comes
-//             first: a later failure of the same POST changes nothing). The field clears, except for text typed while the send
-//             was out, which stays as the next draft (drafts.js nextDraftText); the chips clear unless they changed meanwhile.
+//   queued    shown "sending · queued": the agent has the send but has not placed it in the transcript yet (the conversation was
+//             busy). The text stays marked, Check is offered (it asks the agent again), Retry is not (the agent has it already).
+//   accepted  the request id maps to an entry: in the POST's reply, in Check's answer, or in the lookup a new user entry on the
+//             conversation's stream starts (one lookup at a time per conversation; whichever comes first: a later failure of the
+//             same POST changes nothing). The field clears, except for text typed while the send was out, which stays as the next
+//             draft (drafts.js nextDraftText); the chips clear unless they changed meanwhile.
 //   unknown   the POST failed without an answer (network, a time-out, or a 5xx after which the agent may have recorded it), or the
-//             page went away while it was out. "unknown: not known whether it arrived", with Check (reads the conversation's entries after
-//             the send for the user entry) and Retry (the SAME request id and text: pi-durable treats a repeated request id as the
-//             same submission, so a send that did arrive is not recorded twice).
-// A 4xx is a definite refusal: not sent, the text stays, the line says why ("not sent: …"). While a send is out or unknown the
-// conversation takes no new send: Check or Retry the one already out (there is no "give up": the owner may Retry until the agent
-// answers, which settles it either way).
-// Limit (final review E5, TRI-13): a send is matched to its user entry by exact text. A message the agent's scrub rewrites (a
-// secret-looking block, such as a PEM key, is replaced before it is stored) never matches, so after a lost reply it stays
-// "unknown": Check cannot find it, and only Retry settles it (the agent answers the repeated request id as the same submission).
+//             page went away while it was out. "unknown: not known whether it arrived", with Check (asks the agent for the request
+//             id) and Retry (the SAME request id and text: pi-durable treats a repeated request id as the same submission, so a send
+//             that did arrive is not recorded twice).
+// A 4xx is a definite refusal: not sent, the text stays, the line says why ("not sent: …"). So is a send the agent reports withdrawn
+// (it ended before it was ever placed; a Retry with the same id could not deliver it, so Send makes a new one). While a send is out,
+// queued or unknown the conversation takes no new send: Check or Retry the one already out (there is no "give up": the owner may
+// Retry until the agent answers, which settles it either way).
 //
 // The field grows from 3 to 12 lines with its text (the rows attribute, no inline style), and never past a quarter of the window's
 // height (C5); Up in an empty field recalls the last
@@ -43,29 +46,30 @@ import { $, h, api, ApiError, hooks } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { onEntries } from "./chat-logic.js";
 import { sendMessage, readOnlyLine, openConversation, currentConversation } from "./chat.js";
-import { createDrafts, wireText, nextDraftText, isOwnEntry, DRAFT_KEY } from "./drafts.js";
+import { createDrafts, wireText, nextDraftText, sendOutcome, DRAFT_KEY } from "./drafts.js";
 
 /** The draft is written this long after the last input. */
 const SAVE_MS = 300;
 /** The field's height in lines: from MIN_ROWS (empty) to MAX_ROWS, then it scrolls. */
 const MIN_ROWS = 3, MAX_ROWS = 12;
-/** Check reads the entries after the send in pages of CHECK_PAGE, at most CHECK_PAGES pages (the agent's route caps a page at 200). */
-const CHECK_PAGE = 200, CHECK_PAGES = 10;
 /** At most this many context chips per draft. */
 const CTX_MAX = 20;
-/** The send path's time limits (final review C1: TRI-1, ST-2; ruling FR-C1, opt-in per call). A floor read that does not answer in
- *  FLOOR_TIMEOUT_MS is "not sent" (nothing was POSTed; the text stays); a POST that does not answer in POST_TIMEOUT_MS is "unknown"
- *  (Check, and Retry with the same request id, are offered: pi-durable records a request id once); a Check page that does not answer
- *  in CHECK_TIMEOUT_MS ends as "check failed: timed out…" with Check offered again. So no send stays "sending" or "checking" for
- *  good. The POST asks wait_s 0 (the agent answers when it has the submission), so 30 s is long for a working agent. */
-const FLOOR_TIMEOUT_MS = 15_000, POST_TIMEOUT_MS = 30_000, CHECK_TIMEOUT_MS = 15_000;
+/** The send path's time limits (final review C1: TRI-1, ST-2; ruling FR-C1, opt-in per call). A POST that does not answer in
+ *  POST_TIMEOUT_MS is "unknown" (Check, and Retry with the same request id, are offered: pi-durable records a request id once); a
+ *  Check (or a stream-started lookup) that does not answer in CHECK_TIMEOUT_MS ends as "check failed: timed out…" with Check offered
+ *  again (a lookup's failure only stays silent). So no send stays "sending" or "checking" for good. The POST asks wait_s 0 (the agent
+ *  answers when it has the submission), so 30 s is long for a working agent. */
+const POST_TIMEOUT_MS = 30_000, CHECK_TIMEOUT_MS = 15_000;
 
 const LINES = {
 	sending: "sending…",
+	queued: "sending · queued: the agent has it and will take it in turn",
+	stillQueued: "still queued",
 	accepted: "accepted: the agent has it",
 	unknown: "unknown: not known whether it arrived",
 	checking: "checking whether it arrived…",
 	notFound: "not found: it has not arrived; Retry sends it again with the same request id",
+	withdrawn: "not sent: the agent withdrew it before it reached the conversation; send it again",
 	draftFailed: "draft not saved",
 };
 
@@ -88,15 +92,9 @@ const inflight = new Map();
 const checks = new Map();
 /** conversation → the last message sent in it (Up recalls it). */
 const lastSent = new Map();
-/** conversation → the newest entry id this console has seen in it (a floor for a send's `after`, with the agent's own answer). */
-const newest = new Map();
-/** conversation → a send whose floor is being read (fix round 1: shown as sending; nothing is POSTed until the floor is known). */
-const preparing = new Set();
-/** conversation → the entry ids that have settled a send (fix round 1: one entry settles at most one send). The newest USED_MAX kept. */
-const used = new Map();
-const USED_MAX = 200;
-/** The newest an entry id can be (the agent's routes take at most 15 digits): ?before= this and limit 1 is the newest entry. */
-const NEWEST_BEFORE = "999999999999999";
+/** conversation → a lookup of the pending send's request id started by the stream (Task 18): { again } while it runs (`again`: a
+ *  newer user entry arrived meanwhile, so it asks once more when it ends). One at a time per conversation. */
+const lookups = new Map();
 
 let conv = null; // the conversation the composer writes to
 let P = null, PLACEHOLDER = ""; // #prompt and its usual placeholder
@@ -104,12 +102,15 @@ let saveTimer = 0, saveConv = null; // the save due SAVE_MS after input, and its
 let saveFailed = false; // the last write was refused: "draft not saved"
 let closed = false; // signed out: nothing is written any more
 
-/** A conversation's draft (this page's copy). A send that was still "sending" when its page went away is unknown now. */
+/** A stored pending send as this page takes it: one that was still "sending" when its page went away is unknown now; a queued one
+ *  stays queued (the agent had it, and that is durable). */
+const loaded = (p) => ({ ...p, state: p.state === "queued" ? "queued" : "unknown" });
+/** A conversation's draft (this page's copy). */
 function draftOf(c) {
 	let d = mem.get(c);
 	if (!d) {
 		const s = drafts.get(c);
-		d = s ? { text: s.text, ctx: s.ctx, ...(s.pending ? { pending: { ...s.pending, state: "unknown" } } : {}) } : { text: "", ctx: [] };
+		d = s ? { text: s.text, ctx: s.ctx, ...(s.pending ? { pending: loaded(s.pending) } : {}) } : { text: "", ctx: [] };
 		mem.set(c, d);
 	}
 	return d;
@@ -144,11 +145,10 @@ function syncField() {
 }
 
 // ---- state ---------------------------------------------------------------------------------------------------------------------
-/** The send state of a conversation: "idle" | "sending" | "accepted" | "unknown". */
+/** The send state of a conversation: "idle" | "sending" | "queued" | "accepted" | "unknown". */
 export function sendState(c) {
 	const d = draftOf(c);
-	if (preparing.has(c)) return "sending";
-	if (d.pending) return inflight.get(c) === d.pending.request_id ? "sending" : "unknown";
+	if (d.pending) return inflight.get(c) === d.pending.request_id ? "sending" : d.pending.state === "queued" ? "queued" : "unknown";
 	return outcome.get(c) === "accepted" ? "accepted" : "idle";
 }
 
@@ -161,6 +161,7 @@ function paintState() {
 	const ck = checks.get(conv), note = outcome.get(conv)?.note;
 	let text = "";
 	if (state === "sending") text = LINES.sending;
+	else if (state === "queued") text = ck === true ? `${LINES.queued} · ${LINES.checking}` : typeof ck === "string" ? `${LINES.queued} · ${ck}` : LINES.queued;
 	else if (state === "unknown") text = ck === true ? LINES.checking : typeof ck === "string" ? `${LINES.unknown} · ${ck}` : LINES.unknown;
 	else if (state === "accepted") text = LINES.accepted;
 	else if (note) text = note;
@@ -170,7 +171,8 @@ function paintState() {
 	if (line.hidden !== !text) line.hidden = !text;
 	line.classList.toggle("bad", state === "unknown" || Boolean(note && state === "idle"));
 	const had = document.activeElement === chk || document.activeElement === rty;
-	chk.hidden = rty.hidden = state !== "unknown";
+	chk.hidden = state !== "unknown" && state !== "queued";
+	rty.hidden = state !== "unknown"; // (queued: the agent has it; a Retry would only name the same submission)
 	// (final review D5, A11Y-5: Check and Retry hide when the send settles; a keyboard focus on one goes to the field, never to
 	// the page's body.)
 	if (had && chk.hidden) $("#prompt")?.focus({ preventScroll: true });
@@ -178,7 +180,7 @@ function paintState() {
 	dl.hidden = !saveFailed || ro;
 	if (dl.textContent !== LINES.draftFailed) dl.textContent = LINES.draftFailed;
 	if (hint) hint.hidden = !line.hidden || !dl.hidden;
-	$("#send").disabled = ro || state === "sending" || state === "unknown";
+	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown";
 }
 
 /** The context chips of the open conversation, each with its remove button. */
@@ -249,58 +251,17 @@ export function setComposerFor(name) {
 /** The text the owner typed for a pending send (its wire text without the chips' "About:" line). */
 const typedOf = (p) => p.text.slice(wireText(p.ctx, "").length);
 
-/**
- * The conversation's newest entry id NOW, as the floor of a send's `after` (fix round 1, review Important 1): only an entry newer
- * than it can be the send's own, so an earlier message with the same text ("continue", "yes") never settles it, even when this
- * page's stream has delivered nothing of the conversation yet, or has not yet delivered the entry of an earlier send of the same
- * text that the agent already accepted. Read from the agent (the older-entries route, newest one); never below what this page has
- * seen. A conversation the agent does not know (404, a new name) has no entries: its floor is what this page has seen, or 0.
- * Any other failure throws: the send is then not made.
- */
-async function floorOf(c) {
-	const seen = newest.get(c) ?? 0;
-	try {
-		const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?before=${NEWEST_BEFORE}&limit=1`, { timeoutMs: FLOOR_TIMEOUT_MS });
-		const ids = (Array.isArray(j?.entries) ? j.entries : []).map((e) => e?.id).filter(Number.isSafeInteger);
-		return Math.max(seen, ...ids);
-	} catch (e) {
-		if (e instanceof ApiError && e.status === 404) return seen;
-		throw e;
-	}
-}
-/** Remember that entry `id` settled a send in conversation `c` (at most USED_MAX ids per conversation, the newest kept). */
-function markUsed(c, id) {
-	let set = used.get(c);
-	if (!set) used.set(c, (set = new Set()));
-	set.add(id);
-	if (set.size > USED_MAX) set.delete(Math.min(...set));
-}
-/** Is entry `e` the pending send `p` of conversation `c`: its own user entry (drafts.js isOwnEntry), and not one that has already
- *  settled another send? */
-const claims = (c, e, p) => isOwnEntry(e, p) && !used.get(c)?.has(e.id);
-
-/** Send the open conversation's draft (Enter, the send button). Nothing happens while a send of it is out or unknown. The
- *  conversation's newest entry is read first (floorOf): if that read fails, nothing is sent and the line says why. */
+/** Send the open conversation's draft (Enter, the send button). Nothing happens while a send of it is out, queued or unknown. */
 async function send() {
 	const c = conv;
-	if (c === null || readOnlyLine(c) || preparing.has(c)) return;
+	if (c === null || readOnlyLine(c)) return;
 	syncField();
 	const d = draftOf(c);
 	if (d.pending) { paintState(); return; } // one at a time: Check or Retry the one already out
 	const text = d.text.trim(), ctx = [...d.ctx];
 	if (!text) return;
-	preparing.add(c); outcome.delete(c); checks.delete(c);
-	paintState();
-	let after;
-	try { after = await floorOf(c); }
-	catch (e) {
-		preparing.delete(c);
-		outcome.set(c, { note: `not sent: the conversation could not be read (${String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " ")})` });
-		if (c === conv) paintState();
-		return;
-	}
-	preparing.delete(c);
-	d.pending = { request_id: crypto.randomUUID(), text: wireText(ctx, text), ctx, state: "sending", after };
+	outcome.delete(c); checks.delete(c);
+	d.pending = { request_id: crypto.randomUUID(), text: wireText(ctx, text), ctx, state: "sending" };
 	lastSent.set(c, d.pending.text);
 	await post(c);
 }
@@ -311,12 +272,13 @@ async function post(c) {
 	if (!p || inflight.has(c)) return;
 	p.state = "sending"; inflight.set(c, p.request_id);
 	persist(c); // stored with its request id BEFORE the POST: a reload while it is out shows it as unknown
-	let failure = null;
-	try { await sendMessage(p.text, { conv: c, requestId: p.request_id, timeoutMs: POST_TIMEOUT_MS }); }
+	let failure = null, reply = null;
+	try { reply = await sendMessage(p.text, { conv: c, requestId: p.request_id, timeoutMs: POST_TIMEOUT_MS }); }
 	catch (e) { failure = e ?? new Error("failed"); }
 	if (inflight.get(c) === p.request_id) inflight.delete(c);
-	if (draftOf(c).pending?.request_id !== p.request_id) return; // settled meanwhile (the stream's user entry)
-	if (!failure) { accept(c); return; }
+	if (draftOf(c).pending?.request_id !== p.request_id) return; // settled meanwhile (a lookup found its entry)
+	// Task 18: the agent answered; its reply says what became of THIS request id (accepted only with its entry).
+	if (!failure) { settleFrom(c, p, reply); return; }
 	if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
 		// The agent answered and refused it: definitely not recorded. The text stays; the line says why.
 		delete d.pending;
@@ -342,29 +304,76 @@ function accept(c) {
 	persist(c);
 }
 
-/** Check: read the conversation's entries after the send (pages of CHECK_PAGE) for its user entry. Found → accepted; not found
- *  → the line says so and Retry stays offered. A conversation the agent does not know (404) has not got it either. */
+/** A send the agent reports withdrawn (ended before it was ever placed): not delivered, and its request id cannot deliver it, so
+ *  it is a refusal: the pending send goes, the text and chips stay, the line says so and Send makes a new one. */
+function withdraw(c) {
+	const d = draftOf(c);
+	if (!d.pending) return;
+	if (inflight.get(c) === d.pending.request_id) inflight.delete(c);
+	delete d.pending;
+	checks.delete(c);
+	outcome.set(c, { note: LINES.withdrawn });
+	persist(c);
+}
+/**
+ * Settle pending send `p` of conversation `c` from the agent's record of its OWN request id (`view`: the POST's reply, Check's or a
+ * lookup's answer; drafts.js sendOutcome). → the outcome. "accepted" settles it; "queued" marks it queued; "withdrawn" refuses it;
+ * "unknown" leaves it as it is (a send already queued stays queued: the agent had it). Nothing happens when `p` is no longer the
+ * conversation's pending send (settled meanwhile).
+ */
+function settleFrom(c, p, view) {
+	const out = sendOutcome(view);
+	if (draftOf(c).pending?.request_id !== p.request_id) return out;
+	if (out === "accepted") accept(c);
+	else if (out === "withdrawn") withdraw(c);
+	else if (out === "queued" || p.state === "queued") { p.state = "queued"; persist(c); }
+	else { p.state = "unknown"; persist(c); }
+	return out;
+}
+/** Ask the agent what became of a pending send's request id (GET …/requests/<id>; CHECK_TIMEOUT_MS). A conversation the agent
+ *  does not know (404) has not got it: unknown. Other failures reject. */
+async function lookup(c, p) {
+	try { return await api(`/api/conversations/${encodeURIComponent(c)}/requests/${encodeURIComponent(p.request_id)}`, { timeoutMs: CHECK_TIMEOUT_MS }); }
+	catch (e) { if (e instanceof ApiError && e.status === 404) return { state: "unknown" }; throw e; }
+}
+
+/** Check: ask the agent for the send's own request id. Its entry → accepted; queued → "still queued"; withdrawn → not sent; not
+ *  known → the line says so and Retry stays offered. */
 async function check(c) {
 	const p = draftOf(c).pending;
 	if (!p || inflight.has(c) || checks.get(c) === true) return;
 	checks.set(c, true); paintState();
-	let found = false, err = null;
-	try {
-		let from = p.after;
-		for (let i = 0; i < CHECK_PAGES && !found; i++) {
-			const j = await api(`/api/conversations/${encodeURIComponent(c)}/entries?after=${from}&limit=${CHECK_PAGE}`, { timeoutMs: CHECK_TIMEOUT_MS });
-			const list = Array.isArray(j?.entries) ? j.entries : [];
-			const own = list.find((e) => claims(c, e, p));
-			if (own) { found = true; markUsed(c, own.id); }
-			const last = list.at(-1)?.id;
-			if (list.length < CHECK_PAGE || !Number.isSafeInteger(last) || last <= from) break;
-			from = last;
-		}
-	} catch (e) { if (!(e instanceof ApiError && e.status === 404)) err = String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " "); }
+	let view = null, err = null;
+	try { view = await lookup(c, p); }
+	catch (e) { err = String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " "); }
 	if (draftOf(c).pending?.request_id !== p.request_id) { checks.delete(c); if (c === conv) paintState(); return; } // settled meanwhile
-	if (found) { accept(c); return; }
-	checks.set(c, err ? `check failed: ${err}` : LINES.notFound);
+	if (err) { checks.set(c, `check failed: ${err}`); if (c === conv) paintState(); return; }
+	const out = settleFrom(c, p, view);
+	if (out === "accepted" || out === "withdrawn") return; // (accept and withdraw repaint through persist)
+	checks.set(c, out === "queued" ? LINES.stillQueued : LINES.notFound);
 	if (c === conv) paintState();
+}
+
+/** A new user entry reached conversation `c`'s stream while a send is pending: ask the agent once whether the send's request id
+ *  now maps to an entry (one lookup at a time; a newer entry during one asks again when it ends). Never settles by the entry's
+ *  text; a failed lookup changes nothing (Check stays offered). */
+async function lookupFromStream(c) {
+	const run = lookups.get(c);
+	if (run) { run.again = true; return; }
+	const me = { again: false };
+	lookups.set(c, me);
+	try {
+		do {
+			me.again = false;
+			const p = draftOf(c).pending;
+			if (!p) break;
+			let view = null;
+			try { view = await lookup(c, p); } catch { break; }
+			if (draftOf(c).pending?.request_id !== p.request_id) continue; // settled or replaced meanwhile: done, unless a newer entry asked again
+			const out = settleFrom(c, p, view);
+			if (out === "accepted" || out === "withdrawn") break;
+		} while (me.again);
+	} finally { if (lookups.get(c) === me) lookups.delete(c); }
 }
 
 /** Retry: the same request id and text again. */
@@ -375,15 +384,20 @@ function retry(c) {
 }
 
 /**
- * A transcript entry of conversation `c` that chat.js has just shown (or kept for its view): remember the newest id (a send's
- * `after`) and the last user message (Up), and settle a pending send whose user entry this is. chat.js tells the subscribers
- * (chat-logic onEntries) only once per id, so a reconnect's replay does nothing here either.
+ * A transcript entry of conversation `c` that chat.js has just shown (or kept for its view): remember the last user message (Up).
+ * chat.js tells the subscribers (chat-logic onEntries) only once per id, so a reconnect's replay does nothing here either. Whether a
+ * user entry settles a pending send is asked of the agent by the send's request id (lookupFromStream, once per batch), never judged
+ * from the entry's text.
  */
 export function noteUserEntry(c, e) {
-	if (Number.isSafeInteger(e?.id)) newest.set(c, Math.max(newest.get(c) ?? 0, e.id));
 	if (e?.role === "user" && e.kind !== "pi.compaction" && typeof e.text === "string") lastSent.set(c, e.text);
-	const p = draftOf(c).pending;
-	if (p && claims(c, e, p)) { markUsed(c, e.id); accept(c); }
+}
+/** A batch of new entries of conversation `c` (chat-logic onEntries): note each, and when the batch holds a user entry while a send
+ *  of `c` is pending, start one lookup of that send's request id. */
+function onNewEntries(c, list) {
+	let user = false;
+	for (const e of list) { noteUserEntry(c, e); if (e?.role === "user" && e.kind !== "pi.compaction") user = true; }
+	if (user && draftOf(c).pending) lookupFromStream(c);
 }
 
 // ---- askAbout (fleet selection bar, inspector, the 3D card, incident reports, explanations) ---------------------------------------
@@ -431,10 +445,10 @@ function onStorage(ev) {
 	if (ev.key === SIGNED_OUT_KEY) { if (ev.newValue) stopWriting(); return; }
 	if (closed || (ev.key !== DRAFT_KEY && ev.key !== null)) return; // (key null: the whole store was cleared)
 	for (const c of [...mem.keys()]) {
-		if (inflight.has(c) || preparing.has(c)) continue; // this page's own send is out: its state is this page's
+		if (inflight.has(c)) continue; // this page's own send is out: its state is this page's
 		if (c !== conv) { mem.delete(c); continue; }
 		const d = mem.get(c), stored = drafts.get(c);
-		const want = stored?.pending ? { ...stored.pending, state: "unknown" } : null;
+		const want = stored?.pending ? loaded(stored.pending) : null;
 		if ((d.pending?.request_id ?? null) === (want?.request_id ?? null)) continue;
 		if (want) d.pending = want; else delete d.pending;
 		checks.delete(c);
@@ -449,7 +463,7 @@ export function initComposer() {
 	PLACEHOLDER = P.placeholder;
 	hooks.setComposerFor = setComposerFor;
 	hooks.askAbout = askAbout;
-	onEntries((c, list) => { for (const e of list) noteUserEntry(c, e); });
+	onEntries(onNewEntries);
 	$("#composer").addEventListener("submit", (ev) => { ev.preventDefault(); send(); });
 	P.addEventListener("keydown", (ev) => {
 		if (ev.isComposing) return;

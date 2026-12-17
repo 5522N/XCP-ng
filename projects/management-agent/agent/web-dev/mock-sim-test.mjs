@@ -33,7 +33,7 @@ async function settle(fn, maxMs = 5000) {
 }
 
 const api = await import("./mock-api.js");
-const { mockApi, mockStream, transcriptOf, streamBacklog, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail } = api;
+const { mockApi, mockStream, transcriptOf, streamBacklog, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail, placeQueued, withdrawQueued } = api;
 
 /** A recording sink around the EventSource look-alike: every event in order, as the console's listeners would see it. */
 function openSink(url) {
@@ -147,6 +147,40 @@ const get = async (p) => (await settle(() => mockApi(p))).v.body;
 	await advance(2000);
 	check("sendMode: an unknown mode is refused", (() => { try { sendMode("sometimes"); return false; } catch { return true; } })());
 	s.es.close();
+}
+
+// ---- Atlas Task 18: a send's own record by request id (POST reply fields and GET …/requests/<id>, as send-request.ts) -----------
+{
+	const U = (n) => `0000000${n}-aaaa-4bbb-8ccc-${String(n).padStart(12, "0")}`;
+	const req = async (conv, rid) => { const r = await settle(() => mockApi(`/api/conversations/${conv}/requests/${rid}`)); return r.ok ? r.v : { status: "rejected" }; };
+	let a = await post("ops", "Placed at once", U(1));
+	const placedEntry = transcriptOf("ops").at(-1).id;
+	check("Task 18 mock: an ok POST answers { state: placed, entry } with the user entry's id",
+		a.ok && a.v.body.state === "placed" && a.v.body.entry === placedEntry && a.v.body.submission_id && transcriptOf("ops").at(-1).text === "Placed at once", JSON.stringify(a.v?.body));
+	let r = await req("ops", U(1));
+	check("Task 18 mock: GET …/requests/<id> maps the id to the same entry", r.status === 200 && JSON.stringify(r.body) === JSON.stringify({ state: "placed", entry: placedEntry }), JSON.stringify(r));
+	await advance(2000);
+	sendMode("queued");
+	const n0 = transcriptOf("ops").length;
+	a = await post("ops", "Wait your turn", U(2));
+	r = await req("ops", U(2));
+	check("Task 18 mock: a queued POST answers { state: queued } with no entry and places nothing",
+		a.ok && a.v.body.state === "queued" && !("entry" in a.v.body) && transcriptOf("ops").length === n0 && JSON.stringify(r.body) === JSON.stringify({ state: "queued" }), JSON.stringify({ a: a.v?.body, r: r.body }));
+	a = await post("ops", "Wait your turn", U(3)); // another client's identical text: its own id
+	sendMode("ok");
+	check("Task 18 mock: placeQueued places the queued sends in order, each under its own id",
+		placeQueued("ops") === 2 && transcriptOf("ops").filter((e) => e.text === "Wait your turn").length === 2);
+	const [e2, e3] = transcriptOf("ops").filter((e) => e.text === "Wait your turn").map((e) => e.id);
+	const r2 = await req("ops", U(2)), r3 = await req("ops", U(3));
+	check("Task 18 mock: identical texts map to different entries by request id", r2.body.entry === e2 && r3.body.entry === e3 && e2 !== e3, JSON.stringify({ r2: r2.body, r3: r3.body }));
+	a = await post("ops", "Wait your turn", U(2));
+	check("Task 18 mock: a repeated id after placing answers the current state and entry (no new entry)", a.ok && a.v.body.state === "placed" && a.v.body.entry === e2 && transcriptOf("ops").filter((e) => e.text === "Wait your turn").length === 2);
+	await advance(2000);
+	sendMode("queued"); await post("ops", "Never placed", U(4)); sendMode("ok");
+	check("Task 18 mock: withdrawQueued ends a queued send unplaced (state withdrawn)", withdrawQueued("ops") === 1 && JSON.stringify((await req("ops", U(4))).body) === JSON.stringify({ state: "withdrawn" }));
+	check("Task 18 mock: an id with no send is unknown", JSON.stringify((await req("ops", U(9))).body) === JSON.stringify({ state: "unknown" }));
+	const bad = await req("ops", "rid-1"), upper = await req("ops", U(1).toUpperCase()), nope = await req("no-such-conv", U(1));
+	check("Task 18 mock: a non-UUID id is 400; an unknown conversation 404", bad.status === 400 && upper.status === 400 && nope.status === 404, JSON.stringify({ bad: bad.status, upper: upper.status, nope: nope.status }));
 }
 
 // ---- scripted runs ---------------------------------------------------------------------------------------------------------

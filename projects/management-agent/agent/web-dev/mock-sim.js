@@ -22,17 +22,18 @@
 // Name clash test: #extra=host,broker adds VMs named like the scene's components; #dup=web-01 a second VM of that name.
 // Test hooks: window.__mock.failView(verb, on), .flicker(name), .remove(name) (scene3d-test.mjs).
 // Conversation simulations (Atlas phase 2 Task 8), also on window.__mock, acting through mock-api.js's seams (the stream
-// look-alike, the send route): sendMode(mode) ("ok" | "network" | "lost-reply" | "slow"), sendLog (every send's
+// look-alike, the send route): sendMode(mode) ("ok" | "network" | "lost-reply" | "slow" | "queued"), sendLog (every send's
 // { conv, request_id, text, mode, at }), streamRun(conv, script) (live events and durable entries over time),
 // dropStream(conv, "transient" | "closed", ms?) (a transient drop reconnects with the ORIGINAL ?after= and replays),
 // appendEntries(conv, n), storageFail(on) (localStorage.setItem throws while on), post(conv, text, requestId) and (Atlas Task 4)
-// setHidden(on) (document.hidden overridden, visibilitychange dispatched). They never start the activity cycle.
+// setHidden(on) (document.hidden overridden, visibilitychange dispatched), and (Atlas Task 18) placeQueued(conv) / withdrawQueued(conv)
+// (a "queued" send is placed in the transcript, or ended unplaced). They never start the activity cycle.
 // The long conversation is the fixture "long-run" (450 entries; mock-api.js).
 // Scale test: a hash such as #vms=60 adds placeholder VMs (app-01 …) until the fleet has that many, before the console
 // loads, to check the 3D layout and frame time with a large fleet.
 
 import { MOCK_VMS, MOCK_INVENTORY, MOCK_MISC, MOCK_NETWORKS } from "./fixtures.js";
-import { mockApi, simCollect, simFailing, removeVm, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail } from "./mock-api.js";
+import { mockApi, simCollect, simFailing, removeVm, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail, placeQueued, withdrawQueued } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const byName = (n) => MOCK_VMS.find((v) => v.name === n);
@@ -91,6 +92,8 @@ const hooksChat = {
 	dropStream: (conv, mode = "transient", ms = 3000) => dropStream(conv, mode, ms),
 	appendEntries: (conv, n) => appendEntries(conv, n),
 	storageFail: (on) => storageFail(!!on),
+	placeQueued: (conv) => placeQueued(conv),
+	withdrawQueued: (conv) => withdrawQueued(conv),
 	/** Atlas Task 4: pretend the tab is hidden (on) or visible again (off): document.hidden and visibilityState are overridden on
 	 *  the document itself (shadowing Document.prototype's getters) and a visibilitychange event is dispatched, as a browser does
 	 *  when the owner switches tabs. → the new document.hidden */

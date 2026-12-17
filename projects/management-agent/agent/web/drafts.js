@@ -9,7 +9,8 @@
 // fails is dropped, never trusted.
 //
 // Also here, because the composer, the stream and Check must agree on them exactly: wireText (the text a send POSTs), nextDraftText
-// (what stays in the field once a send is accepted) and isOwnEntry (is this transcript entry the send?).
+// (what stays in the field once a send is accepted) and sendOutcome (what the agent's record of the send's OWN request id says;
+// Task 18: a send settles only on the entry its request id maps to, never by matching text).
 
 export const DRAFT_KEY = "vmh-drafts";
 export const DRAFT_DAYS = 30;
@@ -19,7 +20,9 @@ const DAY_MS = 86_400_000;
 const CTX_MAX = 20;
 
 /**
- * @typedef {{ request_id: string, text: string, ctx: string[], state: "sending" | "unknown", after: number }} Pending
+ * @typedef {{ request_id: string, text: string, ctx: string[], state: "sending" | "queued" | "unknown" }} Pending
+ *   (`queued`: the agent has the send but has not placed it in the transcript yet; Task 18. Before Task 18 a pending also carried
+ *   `after`, the floor read's entry id: such a stored pending still loads, without it.)
  * @typedef {{ text: string, ctx: string[], at: number, pending?: Pending }} Draft
  */
 
@@ -29,9 +32,8 @@ const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === "string"
 function cleanPending(p) {
 	if (!p || typeof p !== "object") return undefined;
 	if (typeof p.request_id !== "string" || !p.request_id || typeof p.text !== "string") return undefined;
-	if (p.state !== "sending" && p.state !== "unknown") return undefined;
-	if (!Number.isSafeInteger(p.after) || p.after < 0) return undefined;
-	return { request_id: p.request_id, text: p.text, ctx: strings(p.ctx), state: p.state, after: p.after };
+	if (p.state !== "sending" && p.state !== "queued" && p.state !== "unknown") return undefined;
+	return { request_id: p.request_id, text: p.text, ctx: strings(p.ctx), state: p.state };
 }
 /** A draft as stored, or null when its text or time is not usable. Chips that are not strings are skipped. */
 function cleanDraft(d) {
@@ -111,10 +113,18 @@ export function nextDraftText(field, sent) {
 	return f;
 }
 
-/** Is transcript entry `e` the pending send `p`: a user entry (not a compaction summary, which is stored as a user message) with
- *  the same wire text, newer than the newest entry this console had seen when it sent? Entries carry no request id, so the text
- *  is the match (compared trimmed). */
-export function isOwnEntry(e, p) {
-	if (!e || !p || e.role !== "user" || e.kind === "pi.compaction" || typeof e.text !== "string") return false;
-	return Number.isSafeInteger(e.id) && e.id > p.after && e.text.trim() === String(p.text).trim();
+/**
+ * What the agent's record of a send's OWN request id says (Task 18; Codex H1, ST-7): `view` is the POST's reply or the answer of
+ * GET /api/conversations/<name>/requests/<request_id> ({ state: queued | placed | done | withdrawn | unknown, entry? }).
+ *   "accepted"   the request maps to a transcript entry (a positive integer `entry`): the send is in the conversation
+ *   "queued"     the agent has it but it is not in the transcript yet (queued; or placed/done without a usable entry id)
+ *   "withdrawn"  it ended before it was ever placed: not delivered, and a Retry with the same id cannot deliver it
+ *   "unknown"    the agent has no send with this id (never received), or the answer is not one of these shapes
+ * No text is compared anywhere: another client's message with the same words has another request id and settles nothing here.
+ */
+export function sendOutcome(view) {
+	if (!view || typeof view !== "object") return "unknown";
+	const st = view.state;
+	if (st !== "queued" && st !== "placed" && st !== "done") return st === "withdrawn" ? "withdrawn" : "unknown";
+	return Number.isSafeInteger(view.entry) && view.entry > 0 ? "accepted" : "queued";
 }

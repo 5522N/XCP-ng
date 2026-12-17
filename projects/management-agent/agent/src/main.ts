@@ -20,7 +20,8 @@
 //   request that is not a GET must also carry the console's CSRF header (ui.ts csrfOk):
 //     GET  /api/status                                  model, phase, conversations
 //     GET  /api/conversations                           names → ids
-//     POST /api/conversations/<name>/messages           {"text", "request_id"?, "wait_s"?} → submission
+//     POST /api/conversations/<name>/messages           {"text", "request_id"?, "wait_s"?} → submission (+ state, entry once placed)
+//     GET  /api/conversations/<name>/requests/<request_id>   one send by its request id: {state, entry?} (ui.ts, send-request.ts)
 //     GET  /api/submissions/<id>?wait_s=N               status, and the answer once done
 //     GET  /api/conversations/<name>/entries?after=ID&limit=N   simplified transcript (oldest first)
 //     POST /api/explain {"key", "again"?}  GET /api/explain?since=  GET /api/explain/<key>  POST /api/explain/<key>/rate|ask|lesson
@@ -58,6 +59,8 @@ import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson, scrubShapes } from "./scrub.ts";
 import { createUi, runsAfterApproval, startApprovedHarnessPlans, startHarnessPlan } from "./ui.ts";
 import { speedView } from "./speed.ts";
+// Atlas Task 18: the POST's reply carries the send's own state and entry (pi-durable's submission record).
+import { submittedView } from "./send-request.ts";
 import { pruneWorld, startWorldRecord, WORLD_DIR, worldFailureCount, type WorldAlertInput } from "./world.ts";
 import { createConversationClassifier, createScheduler, runBackground, setSharedScheduler } from "./scheduler.ts";
 import { createDigests, digestLine, digestMode, ollamaDigestModel } from "./digest-wire.ts";
@@ -1409,7 +1412,10 @@ createServer(guarded(async (req, res) => {
 			const sub = await conv!.submit(draft, context);
 			trackOwnerSubmission(sub);
 			log(`submit ${m[1]} submission ${sub.id}`);
-			return send(res, 200, await settle(conv, sub, Math.min(Number(body.wait_s ?? 0) || 0, 600)));
+			// Atlas Task 18: the reply also carries the send's own state and, once pi-durable has placed it, its transcript entry
+			// (send-request.ts; read after settle, so a wait_s answer has the newest). The console settles a send only on that entry.
+			const out = await settle(conv, sub, Math.min(Number(body.wait_s ?? 0) || 0, 600));
+			return send(res, 200, { ...out, ...(await submittedView(sub, context)) });
 		}
 		if (req.method === "GET" && (m = url.pathname.match(/^\/api\/submissions\/(\d+)$/))) {
 			const sub: any = await harness.submission(posInt(m[1], "submission id") as any, context);

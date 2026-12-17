@@ -428,7 +428,7 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
    measuring copy is out of the flow and unseen: one line high, so its scrollHeight is the text's own height at the field's width. */
 .composer-measure { position: absolute; left: -10000px; top: 0; visibility: hidden; pointer-events: none; height: auto; overflow: hidden; }
 /* A send that is out keeps its text in the field, marked: a dashed rule and muted ink until the agent has it. */
-.composer[data-send="sending"] textarea { border-style: dashed; color: var(--ink-2); }
+.composer[data-send="sending"] textarea, .composer[data-send="queued"] textarea { border-style: dashed; color: var(--ink-2); } /* queued: Task 18 */
 /* The bar's one line: the hint, or the send's state with Check and Retry, or "draft not saved". It never wraps, so the composer's
    height never changes with the state; a long reason is cut with an ellipsis (its full text is the line's textContent). */
 .send-line, .draft-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--label-size); color: var(--ink-2); }

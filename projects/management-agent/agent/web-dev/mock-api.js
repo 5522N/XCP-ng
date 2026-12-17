@@ -291,6 +291,15 @@ export async function mockApi(path, opts = {}) {
 			if (url.searchParams.has("before") && entriesDelay.ms) await delay(entriesDelay.ms);
 			return entriesRoute(decodeURIComponent(ent[1]), url.searchParams);
 		}
+		// Atlas Task 18: one send by its own request id, as ui.ts (send-request.ts): the id must be the console's UUID form (400),
+		// the conversation must exist (404); then { state, entry? } from the recorded submission, or { state: "unknown" }.
+		const req = p.match(/^\/api\/conversations\/([^/]+)\/requests\/([^/]*)$/);
+		if (req) {
+			const conv = decodeURIComponent(req[1]), rid = req[2];
+			if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(rid)) return json({ error: "bad request id" }, 400);
+			if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(conv) || !transcripts.has(conv)) return json({ error: `no conversation called ${conv}` }, 404);
+			return json(requestViewOf(conv, rid));
+		}
 		// Atlas Task 9 fix round 1: convReadFail.n > 0 fails that many list reads (both routes) with 503, as an agent not answering.
 		if ((p === "/api/conversations" || p === "/api/conversations/list") && convReadFail.n > 0) { convReadFail.n--; return json({ error: "mock: the agent is not answering" }, 503); }
 		if (p === "/api/conversations") return json(Object.fromEntries([...transcripts.keys()].map((k) => [k, MOCK_MISC.conversations[k] ?? transcripts.get(k).length])));
@@ -431,25 +440,22 @@ export async function mockApi(path, opts = {}) {
 		sendLog.push({ conv, request_id: rid, text: body.text, mode, at: Date.now() });
 		if (mode === "network") throw new TypeError("Failed to fetch"); // never reached the agent: nothing recorded
 		if (mode === "slow") await delay(3000); // the whole request takes 3 s; the entry is recorded when it lands
-		// A repeated request id is the same submission (pi-durable's requestId): accepted again, no second entry, no reply run.
+		// A repeated request id is the same submission (pi-durable's requestId): answered again with its CURRENT state, no second
+		// entry, no reply run.
 		const key = rid ? `${conv}\n${rid}` : null;
 		// (final review E3, TST-6: the reply has the agent's shape, src/main.ts settle(): { submission_id, conversation_id, status };
-		// a repeated request id names the SAME submission, as pi-durable's requestId does)
-		if (key && seenRequests.has(key)) return json(seenRequests.get(key));
-		const reply = { submission_id: `sub-mock-${++submissionSeq}`, conversation_id: `conv-mock-${conv}`, status: "working" };
-		if (key) seenRequests.set(key, reply);
+		// Task 18: plus the send's own { state, entry? } from send-request.ts submittedView)
+		if (key && seenRequests.has(key)) { const rec = seenRequests.get(key); return json({ ...rec.reply, ...viewOf(rec) }); }
+		const rec = { reply: { submission_id: `sub-mock-${++submissionSeq}`, conversation_id: `conv-mock-${conv}`, status: "working" }, conv, text: body.text, state: "queued", entry: null };
+		if (key) seenRequests.set(key, rec);
 		archived.delete(conv); // a message to an archived conversation restores it (as the agent does)
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
-		const t = transcripts.get(conv);
-		const user = { id: newId(), role: "user", text: body.text };
-		t.push(user); touched.set(conv, Date.now()); emit("entries", [user], conv);
-		// (final review E3, TST-6: pi-durable's slot states are pending | running | sleeping | waiting | done: the canned run's tool
-		// is "pending" first, then "running", as a real call goes; streamRun sends any of the five for the tests)
-		emit("live", { busy: true, partial: "", tools: [{ name: "vm_inventory", status: "pending" }] }, conv);
-		setTimeout(() => emit("live", { busy: true, partial: "Looking at the inventory", tools: [{ name: "vm_inventory", status: "running" }] }, conv), 300);
-		setTimeout(() => { const a = { id: newId(), role: "assistant", text: "This is the **mock-up**: no agent is behind it. In the console the agent would answer here, using `vm_inventory` for patch levels and watched units." }; t.push(a); emit("entries", [a], conv); emit("live", { busy: false }, conv); }, 1800);
+		// Task 18: "queued" admits the send but places nothing yet (a busy conversation); placeQueued(conv) places it later,
+		// withdrawQueued(conv) ends it unplaced. Every other mode places the user entry at once.
+		if (mode === "queued") { queuedSends.push(rec); touched.set(conv, Date.now()); return json({ ...rec.reply, ...viewOf(rec) }); }
+		place(rec);
 		if (mode === "lost-reply") throw new TypeError("Failed to fetch"); // recorded, but the answer never came back
-		return json(reply);
+		return json({ ...rec.reply, ...viewOf(rec) });
 	}
 	return json({ error: `mock: no fixture for ${method} ${p}` }, 404);
 }
@@ -463,14 +469,37 @@ function emit(type, data, conv) { if (type === "live") liveNow.set(conv, data); 
 // works under Node (web-dev/mock-sim-test.mjs drives it on a fake clock); nothing touches the DOM at import.
 
 const liveNow = new Map(); // conv -> the newest live summary emitted
-const seenRequests = new Map(); // `${conv}\n${request_id}` of every recorded send → its reply (the same submission on a repeat)
+const seenRequests = new Map(); // `${conv}\n${request_id}` of every recorded send → its record (the same submission on a repeat)
 let submissionSeq = 0;
+/** Task 18: sends admitted in "queued" mode and not yet placed or withdrawn, oldest first (their records, also in seenRequests). */
+const queuedSends = [];
+/** A recorded send's { state, entry? } as src/send-request.ts gives it (placed sends read "placed", as an agent whose run is on). */
+const viewOf = (rec) => (rec.entry !== null ? { state: rec.state, entry: rec.entry } : { state: rec.state });
+/** GET …/requests/<id>: the recorded send of this conversation and id, or unknown. */
+const requestViewOf = (conv, rid) => { const rec = seenRequests.get(`${conv}\n${rid}`); return rec ? viewOf(rec) : { state: "unknown" }; };
+/** Place a recorded send: its user entry goes into the transcript (and the stream), then the canned agent run answers it. */
+function place(rec) {
+	const conv = rec.conv, t = transcripts.get(conv) ?? (transcripts.set(conv, []), transcripts.get(conv));
+	const user = { id: newId(), role: "user", text: rec.text };
+	rec.state = "placed"; rec.entry = user.id;
+	t.push(user); touched.set(conv, Date.now()); emit("entries", [user], conv);
+	// (final review E3, TST-6: pi-durable's slot states are pending | running | sleeping | waiting | done: the canned run's tool
+	// is "pending" first, then "running", as a real call goes; streamRun sends any of the five for the tests)
+	emit("live", { busy: true, partial: "", tools: [{ name: "vm_inventory", status: "pending" }] }, conv);
+	setTimeout(() => emit("live", { busy: true, partial: "Looking at the inventory", tools: [{ name: "vm_inventory", status: "running" }] }, conv), 300);
+	setTimeout(() => { const a = { id: newId(), role: "assistant", text: "This is the **mock-up**: no agent is behind it. In the console the agent would answer here, using `vm_inventory` for patch levels and watched units." }; t.push(a); emit("entries", [a], conv); emit("live", { busy: false }, conv); }, 1800);
+}
+/** Task 18 seam: place every queued send of a conversation, oldest first (the busy run ended and took its inbox). → how many */
+export function placeQueued(conv) { const mine = queuedSends.filter((r) => r.conv === conv); for (const r of mine) { queuedSends.splice(queuedSends.indexOf(r), 1); place(r); } return mine.length; }
+/** Task 18 seam: withdraw every queued send of a conversation (pi-durable's "unanswered" with no entry). → how many */
+export function withdrawQueued(conv) { const mine = queuedSends.filter((r) => r.conv === conv); for (const r of mine) { queuedSends.splice(queuedSends.indexOf(r), 1); r.state = "withdrawn"; } return mine.length; }
 /** Every POST …/messages the console made, in order (also the failed ones): { conv, request_id, text, mode, at }. */
 export const sendLog = [];
 const send = { mode: "ok" };
-const SEND_MODES = ["ok", "network", "lost-reply", "slow"];
+const SEND_MODES = ["ok", "network", "lost-reply", "slow", "queued"];
 /** How the next sends behave until changed: "ok"; "network" (rejects with a TypeError, nothing recorded); "lost-reply"
- *  (records the user entry and runs the reply, then rejects with a TypeError); "slow" (the request takes 3 s). */
+ *  (records the user entry and runs the reply, then rejects with a TypeError); "slow" (the request takes 3 s); "queued" (Task 18:
+ *  admitted and answered { state: "queued" } with no entry, as a busy conversation does; placeQueued places it later). */
 export function sendMode(mode) { if (!SEND_MODES.includes(mode)) throw new Error(`sendMode: one of ${SEND_MODES.join(", ")}`); send.mode = mode; return true; }
 
 const BACKLOG = 200;

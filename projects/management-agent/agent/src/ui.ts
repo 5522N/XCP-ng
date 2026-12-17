@@ -56,6 +56,8 @@ import { byNewest, memoryFacts, memoryHistoryFacts, MEMORY_APPROVE, MEMORY_ID_RE
 import { fixHoldWords, type EntryInsight } from "./memory-insight.ts";
 // Roadmap 3.2: the audit trail's view (pure; it imports nothing from broker/, which the container does not hold).
 import { auditConsoleView, auditFacts } from "./audit-view.ts";
+// Atlas Task 18: a console send's own record by its request id (pure apart from one read; no text from the record).
+import { readRequest, REQUEST_ID_RE } from "./send-request.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -763,6 +765,20 @@ export function createUi(d: Deps) {
 				const more = items.length > limit;
 				json(res, 200, { conversation: m[1], entries: (more ? items.slice(1) : items).map(d.simplify), more });
 			} catch (e: any) { d.log(`ui: older entries of ${m[1]} failed: ${String(e?.message ?? e).slice(0, 200)}`); json(res, 502, { error: "entries could not be read" }); }
+			return true;
+		}
+		// ---- one console send, by its own request id (Atlas Task 18; Codex H1, ST-7): GET /api/conversations/<name>/requests/<id>
+		// → { state: queued | placed | done | withdrawn | unknown, entry? } from pi-durable's submission record (send-request.ts).
+		// The composer's Check and its stream settle a send ONLY on the entry its request id maps to, never on matching text.
+		// main.ts's guard has already checked the bearer token or the session cookie; the route only reads (so the read-only
+		// rules of incident-* and explain-* do not apply: reading changes nothing). The id must be the console's UUID form (400
+		// before any read); the conversation must exist (404). Nothing of the record but the state and the entry id is returned.
+		if (req.method === "GET" && (m = p.match(/^\/api\/conversations\/([a-z0-9][a-z0-9-]{0,40})\/requests\/([^/]*)$/))) {
+			if (!REQUEST_ID_RE.test(m[2])) { json(res, 400, { error: "bad request id" }); return true; }
+			const conv = await d.conversationByName(m[1], false);
+			if (!conv) { json(res, 404, { error: `no conversation called ${m[1]}` }); return true; }
+			try { json(res, 200, await readRequest(conv, m[2], context)); }
+			catch (e: any) { d.log(`ui: request read in ${m[1]} failed: ${String(e?.message ?? e).slice(0, 200)}`); json(res, 502, { error: "the request could not be read" }); }
 			return true;
 		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/conversations\/([a-z0-9][a-z0-9-]{0,40})\/stream$/))) {

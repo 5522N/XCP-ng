@@ -116,11 +116,11 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	{
 		const s = fakeStore(); let t = 1_700_000_000_000;
 		const d = D.createDrafts(s, () => t);
-		const pending = { request_id: "r-1", text: "About: web-01\nwhy?", ctx: ["web-01"], state: "unknown", after: 41 };
+		const pending = { request_id: "r-1", text: "About: web-01\nwhy?", ctx: ["web-01"], state: "unknown" };
 		const ok = d.put("ops", { text: "half a question", ctx: ["web-01", "web-03"], at: t, pending });
 		const got = d.get("ops");
 		check("drafts: put/get round trip (text, chips, time and the pending send with its request id)",
-			ok === true && got?.text === "half a question" && got.ctx.join() === "web-01,web-03" && got.at === t && got.pending?.request_id === "r-1" && got.pending.state === "unknown" && got.pending.after === 41 && got.pending.text === pending.text && d.get("lab") === null,
+			ok === true && got?.text === "half a question" && got.ctx.join() === "web-01,web-03" && got.at === t && got.pending?.request_id === "r-1" && got.pending.state === "unknown" && got.pending.text === pending.text && d.get("lab") === null,
 			JSON.stringify(got));
 		got.ctx.push("mutated");
 		check("drafts: get returns a copy (changing it changes nothing stored)", d.get("ops").ctx.length === 2);
@@ -181,15 +181,28 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	check("nextDraftText: an unedited field clears", D.nextDraftText("hello", "hello") === "" && D.nextDraftText("  hello \n", "hello") === "");
 	check("nextDraftText: text typed after the sent text is kept as the next draft", D.nextDraftText("hello\nand another thing", "hello") === "and another thing");
 	check("nextDraftText: a rewritten field is kept whole", D.nextDraftText("something else", "hello") === "something else");
-	// The stream's (or Check's) proof that the send arrived: the user entry with the same wire text, newer than the send's `after`.
-	const pend = { request_id: "r", text: "About: web-01\nwhy?", ctx: ["web-01"], state: "unknown", after: 40 };
-	check("isOwnEntry: a user entry with the sent text after `after` is the send",
-		D.isOwnEntry({ id: 41, role: "user", text: "About: web-01\nwhy?" }, pend) === true
-		&& D.isOwnEntry({ id: 40, role: "user", text: "About: web-01\nwhy?" }, pend) === false
-		&& D.isOwnEntry({ id: 42, role: "assistant", text: "About: web-01\nwhy?" }, pend) === false
-		&& D.isOwnEntry({ id: 43, role: "user", kind: "pi.compaction", text: "About: web-01\nwhy?" }, pend) === false
-		&& D.isOwnEntry({ id: 44, role: "user", text: "why?" }, pend) === false
-		&& D.isOwnEntry({ id: 45, role: "user", text: "About: web-01\nwhy?" }, null) === false);
+	// Task 18 (Codex H1, ST-7): a send settles ONLY on the entry its own request id maps to (the agent's POST reply or its
+	// GET …/requests/<id>), never by text; isOwnEntry (the text match) is gone.
+	check("Task 18: isOwnEntry (settling by text) is gone", !("isOwnEntry" in D));
+	check("sendOutcome: an entry id from the request's own record is accepted (any state that carries one)",
+		D.sendOutcome({ state: "placed", entry: 41 }) === "accepted" && D.sendOutcome({ state: "done", entry: 7 }) === "accepted");
+	check("sendOutcome: queued (no entry yet) is queued; placed or done without an entry is queued too (the agent has it)",
+		D.sendOutcome({ state: "queued" }) === "queued" && D.sendOutcome({ state: "placed" }) === "queued" && D.sendOutcome({ state: "done" }) === "queued");
+	check("sendOutcome: withdrawn (ended before it was placed) is withdrawn", D.sendOutcome({ state: "withdrawn" }) === "withdrawn");
+	check("sendOutcome: unknown, a missing or odd reply, or a bad entry id is unknown",
+		D.sendOutcome({ state: "unknown" }) === "unknown" && D.sendOutcome(undefined) === "unknown" && D.sendOutcome({}) === "unknown" && D.sendOutcome("placed") === "unknown"
+		&& D.sendOutcome({ state: "unknown", entry: 5 }) === "unknown" && D.sendOutcome({ state: "placed", entry: "41" }) === "queued" && D.sendOutcome({ state: "placed", entry: 0 }) === "queued");
+	{
+		// The pending send's stored shape: sending, queued and unknown are kept; an older shape with `after` (the floor read, gone
+		// in Task 18) still loads, without it; any other state drops the pending (the text stays).
+		const t = 1_700_000_000_000;
+		const load = (pending) => { const s = fakeStore(); s.setItem(D.DRAFT_KEY, JSON.stringify({ ops: { text: "x", ctx: [], at: t, pending } })); return D.createDrafts(s, () => t).get("ops")?.pending; };
+		const q = load({ request_id: "r-2", text: "hi", ctx: [], state: "queued" });
+		const old = load({ request_id: "r-3", text: "hi", ctx: [], state: "unknown", after: 40 });
+		check("drafts: a queued pending send is kept (a reload keeps the send, never re-enables Send with a new id)", q?.state === "queued" && q.request_id === "r-2", JSON.stringify(q));
+		check("drafts: an older stored pending with `after` still loads (without `after`)", old?.state === "unknown" && old.request_id === "r-3" && !("after" in old), JSON.stringify(old));
+		check("drafts: a pending of another state is dropped", load({ request_id: "r-4", text: "hi", ctx: [], state: "accepted" }) === undefined);
+	}
 }
 
 // ---- Task 13: immutable-id chips and "find <name>" in richtext.js parseRich (spec §12, review 001-01) -----------------------------
