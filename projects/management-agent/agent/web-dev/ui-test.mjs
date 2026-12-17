@@ -1396,6 +1396,9 @@ const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm
 	["tray-open", "tab=fleet&dock=agent", `(document.querySelector("#reviews-btn").click(), true)`],
 	["agent-rich", "tab=fleet&dock=agent&conv=rich", T15_RICH_OPEN],
 	["palette-open", "tab=fleet&dock=agent", `(document.querySelector("#palette-btn").click(), true)`],
+	// Fix round 1 (ruling T15-c a): the tool card and its result CLOSED (their summary lines), and the compaction card closed.
+	["agent-rich-closed", "tab=fleet&dock=agent&conv=rich", `(document.querySelector('#transcript [data-id="4"] details.call')?.scrollIntoView({ block: "center" }), true)`],
+	["agent-ops-closed", "tab=fleet&dock=agent&conv=ops", `(document.querySelector("#transcript .msg.compaction")?.scrollIntoView({ block: "center" }), true)`],
 	["agent-charts", "tab=fleet&dock=agent&conv=charts", `(async () => { for (const id of [2, 3, 4]) { document.querySelector('#transcript [data-id="' + id + '"]')?.scrollIntoView({ block: "center" }); await new Promise((r) => setTimeout(r, 600)); } return true; })()`],
 	["more-open", "tab=fleet&dock=agent&conv=ops", `(document.querySelector("#more-btn").click(), true)`]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
@@ -3289,6 +3292,59 @@ await t3section("chart: detached while loading", async () => {
 	const s1 = await t15states();
 	await ev(`window.__mock.metricsDelay(0)`);
 	check("chart: a block whose data lands while its conversation is switched away draws once it is on show again", s0.includes("loading") && s1.slice(0, 2).every((x) => x === "drawn"), `${s0.join()} → ${s1.join()}`);
+});
+// ---- Task 15 fix round 1 (ruling T15-b): a tool row changes status IN PLACE, so its transition runs -----------------------------
+await t3section("activity: tool rows in place", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	/** One run: a tool runs, then leaves the list while the run goes on. → the row before and after, read in the page. */
+	const run = async (tool) => {
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, tools: [{ name: ${JSON.stringify(tool)}, status: "running" }] }, { at: 700, busy: true, tools: [] }])`); await wait(350);
+		await ev(`(() => { const r = document.querySelector("#act-tools .act-tool"); window.__t15row = r; window.__t15runs = 0; r?.addEventListener("transitionrun", () => window.__t15runs++); return true; })()`);
+		const before = await ev(`window.__t15row ? window.__t15row.className + "|" + window.__t15row.textContent.split(" · ")[1] : null`);
+		await wait(900);
+		const after = await ev(`(() => { const r = document.querySelector("#act-tools .act-tool"); return { same: r === window.__t15row, cls: r?.className ?? null, td: r ? getComputedStyle(r).transitionDuration : null, runs: window.__t15runs }; })()`);
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(500);
+		return { before, ...after };
+	};
+	const on = await run("vm_inventory");
+	await blur(); await key("."); const off = await run("vm_status"); await key(".");
+	await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(200);
+	const reduced = await run("vm_list");
+	await send("Emulation.setEmulatedMedia", { features: [] }); await wait(200);
+	const zero = (x) => /^0s(, 0s)*$/.test(x.td ?? "");
+	check("activity: a running → finished change keeps the SAME row element and its transition runs (non-zero with motion on; 0s with the switch off or under prefers-reduced-motion)",
+		/act-tool running\|running/.test(on.before ?? "") && on.same && /\bfinished\b/.test(on.cls) && !zero(on) && on.runs > 0
+		&& off.same && /\bfinished\b/.test(off.cls) && zero(off) && reduced.same && /\bfinished\b/.test(reduced.cls) && zero(reduced), JSON.stringify({ on, off, reduced }));
+});
+
+// ---- fix round 1 (ruling T15-c b): a chart's data lands while the Agent pane is hidden: no double correction on re-show -------------
+await t3section("chart: growth while the pane is hidden", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=charts`, 2500);
+	await ev(`(${T9}.scrollTop = ${T9}.scrollHeight, true)`); await wait(600);
+	const fence = (s) => `The ${s} now:\n\n\`\`\`chart\n{"series": ["${s}"], "range": "1h"}\n\`\`\``;
+	const hide = async () => { await blur(); await key("z"); await wait(300); };
+	// A reader at the bottom: the block loads, the pane is hidden, the data lands, the pane comes back.
+	await ev(`window.__mock.metricsDelay(1500)`);
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, entries: [{ role: "assistant", text: ${JSON.stringify(fence("hw.cpu1"))} }] }])`); await wait(600);
+	const b0 = await ev(`[...document.querySelectorAll("#transcript figure.chartblock")].at(-1)?.dataset.chart ?? null`);
+	await hide(); const hidden = await paneShown("dock"); await wait(1800); await hide(); await wait(600);
+	const b1 = { bottom: await t9atBottom(), state: await ev(`[...document.querySelectorAll("#transcript figure.chartblock")].at(-1)?.dataset.chart ?? null`) };
+	check("chart: data landing while the pane is hidden leaves a reader at the bottom at the bottom once it is shown", b0 === "loading" && hidden === false && b1.state === "drawn" && b1.bottom, JSON.stringify({ b0, hidden, b1 }));
+	// A reader scrolled up above whom the block grows while the pane is hidden.
+	await ev(`window.__mock.metricsDelay(2500)`);
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, entries: [{ role: "assistant", text: ${JSON.stringify(fence("hw.cpu2"))} }] }])`); await wait(600);
+	const long = Array.from({ length: 70 }, (_, i) => `Line ${i + 1} of a long answer about the CPUs.`).join("\n\n");
+	await ev(`window.__mock.streamRun("charts", [{ at: 0, entries: [{ role: "assistant", text: ${JSON.stringify(long)} }] }])`); await wait(600);
+	await ev(`(${T9}.scrollTop = ${T9}.scrollTop - 160, true)`); await wait(400);
+	const ref = () => ev(`(() => { const t = ${T9}, top = t.getBoundingClientRect().top; const ps = [...([...t.querySelectorAll(".msg.agent")].at(-1)?.querySelectorAll(".body p") ?? [])];
+		const p = ps.find((x) => x.getBoundingClientRect().top >= top); const fig = [...t.querySelectorAll("figure.chartblock")].at(-1);
+		return { text: p?.textContent ?? null, off: p ? Math.round(p.getBoundingClientRect().top - top) : null, figAbove: fig ? fig.getBoundingClientRect().bottom < top : null, state: fig?.dataset.chart ?? null }; })()`);
+	const r0 = await ref();
+	await hide(); await wait(3000); await hide(); await wait(700);
+	const r1 = await ref();
+	await ev(`window.__mock.metricsDelay(0)`);
+	check("chart: data landing above a scrolled-up reader while the pane is hidden leaves the line they read where it was once it is shown",
+		r0.state === "loading" && r0.figAbove === true && r1.state === "drawn" && r0.text !== null && r1.text === r0.text && Math.abs(r1.off - r0.off) <= 2 && !(await t9atBottom()), JSON.stringify({ r0, r1 }));
 });
 // ---- T15 END --------------------------------------------------------------------------------------------------------------------
 

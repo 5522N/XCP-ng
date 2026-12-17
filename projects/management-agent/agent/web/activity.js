@@ -152,6 +152,30 @@ function rowText(r) {
 	return `${r.name} · ${what} · since ${hhmmss(r.since)}`;
 }
 
+/**
+ * The tool rows, updated IN PLACE (Atlas Task 15, ruling T15-b): a row keeps its element for as long as it is the same row (its
+ * key from chat-logic.js toolRows, which matches tools by name and order of appearance, and its start time, so a later run's row
+ * with the same key gets a new element), and a status change only changes that element's class and text. A row that was rebuilt on
+ * every paint could never show shell.css's status transition. Rows that are gone are removed; new ones are inserted in order, and
+ * an element already in its place is never moved (moving it would detach it and drop its transition). Text only (textContent).
+ */
+const rowEls = new Map(); // row key -> its element (dataset.since: the row's start time)
+function paintRows(tools, rows) {
+	const want = rows.map(([key, r]) => {
+		let el = rowEls.get(key);
+		if (!el || el.dataset.since !== String(r.since)) { el = h("div", {}); el.dataset.since = String(r.since); rowEls.set(key, el); }
+		const cls = `act-tool ${r.status}`, text = rowText(r);
+		if (el.className !== cls) el.className = cls;
+		if (el.textContent !== text) el.textContent = text;
+		return el;
+	});
+	const keep = new Set(want);
+	for (const [key, el] of rowEls) if (!keep.has(el)) { el.remove(); rowEls.delete(key); }
+	for (const n of [...tools.children]) if (!keep.has(n)) n.remove();
+	let ref = tools.firstChild;
+	for (const el of want) { if (el === ref) ref = ref.nextSibling; else tools.insertBefore(el, ref); }
+}
+
 /** Repaint the strip from the model (counted: stats). */
 function paint() {
 	A.lastPaint = performance.now();
@@ -169,8 +193,8 @@ function paint() {
 		: !busy && live?.failure ? `stopped: ${oneLine(live.failure)}` : "";
 	state.hidden = !line; state.textContent = line;
 	state.className = `act-state${!busy && live?.failure ? " bad" : ""}`;
-	const rows = busy ? [...A.rows.values()].slice(-SHOW_ROWS) : [];
-	tools.replaceChildren(...rows.map((r) => h("div", { class: `act-tool ${r.status}`, text: rowText(r) })));
+	const rows = busy ? [...A.rows.entries()].slice(-SHOW_ROWS) : [];
+	paintRows(tools, rows);
 	tools.hidden = !rows.length;
 	const text = busy && !A.partialGone && typeof live.partial === "string" ? live.partial : "";
 	if (text) {

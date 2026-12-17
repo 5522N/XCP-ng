@@ -275,6 +275,11 @@ function swapChart(old, node) {
 	if (chartH.has(old)) chartH.set(node, chartH.get(old));
 	growRO.observe(node);
 }
+/** Take every chart frame's size on show as its baseline (no growth is acted on for what changed while the box was hidden). */
+function resyncCharts() {
+	layoutReads++;
+	for (const n of T.querySelectorAll("figure.chartblock, .chartblock-fallback")) if (chartH.has(n)) chartH.set(n, n.getBoundingClientRect().height);
+}
 /**
  * Chart frames changed size. Only frames on show count (a detached view's or a hidden pane's report 0 and are skipped without
  * being recorded, so re-attaching them is no growth). Following: back to the bottom. Scrolled up: a frame whose top is above the
@@ -695,7 +700,11 @@ export async function initChat() {
 	}, { passive: true });
 	// The box itself changed size (the dock was resized, shown again or split; the activity strip's row is fixed, so a run never
 	// resizes it): keep the reader's place.
-	new ResizeObserver(() => { boxH = T.clientHeight; if (cur && laidOut()) restorePlace(cur); }).observe(T);
+	// Fix round 1 (ruling T15-c b): when the box comes back from hidden (Z, or the dock on the Inspector), a chart that grew while it
+	// was hidden must not be corrected twice: this restorePlace puts the reader back on their anchor, which already accounts for the
+	// growth, so the frames' sizes are taken as they are now before onChartResize sees them (this observer was made first, so its
+	// callback runs first in the same frame).
+	new ResizeObserver(() => { const was = boxH; boxH = T.clientHeight; if (was <= 0 && boxH > 0) resyncCharts(); if (cur && laidOut()) restorePlace(cur); }).observe(T);
 	growRO = new ResizeObserver(onChartResize); // chart blocks growing in place (Task 15, ruling T9-e)
 	// Content that grows or shrinks IN PLACE fires no scroll event and does not change the box (fix round 1, Important 1): a reader
 	// at the bottom who opens a tool result is no longer at the bottom, and the next entry must leave them there. A <details>
