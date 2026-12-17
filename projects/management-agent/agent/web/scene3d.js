@@ -15,9 +15,9 @@
 //   nothing at zero), never as egress to the outside; a backup or patch run is one job-level flow that names no guest.
 //
 // Data (all through core.js's api layer, every source optional: a missing route degrades to "no data", never an error):
-//   the fleet model (model.js: /api/view/vms, inventory, networks), and the shared reads' copies: host, srs, health, lock,
-//   the agent's status and the Watch feed's duty states (panels.js's panelCache, filled by runtime.js), the plans waiting
-//   (approvals.js); its OWN reads are only backups and patch-status (60 s) and /api/view/vm-stats?name= for ONE running VM
+//   the fleet model (model.js: /api/view/vms, inventory, networks), and the shared reads' copies: host, srs, health,
+//   the agent's status and the Watch feed's duty states (panels.js's panelCache, filled by runtime.js); the ops lock and the
+//   plans waiting from authority.js's one model (held / free / unknown with the last good answer; Atlas Task 19); its OWN reads are only backups and patch-status (60 s) and /api/view/vm-stats?name= for ONE running VM
 //   ON SCREEN per 10 s tick (switched off for 10 min when the route is missing). Atlas Task 4: the tick is a job of the
 //   console's one scheduler (poll.js, "scene"): 2 + 6 calls a minute with any fleet size, and NONE while the scene is not on
 //   show (another view, the band collapsed) or the page is not visible. The fleet model is the scheduler's "fleet" job's
@@ -51,7 +51,7 @@
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
 import { every, pageHidden } from "./poll.js";
-import { approvals } from "./approvals.js";
+import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, netFlows, jobFlows } from "./scene3d-layout.js";
@@ -303,11 +303,15 @@ async function gather(mode = "due") {
 	takeShared();
 	if (mode === "due" || mode === "own" || mode === "first" || mode === "all") pollStats(); // in the background: the scene is redrawn when stats arrive
 }
-/** The shared reads' copies (runtime.js keeps them in panelCache; approvals.js the plans waiting). */
+/** The shared reads' copies (runtime.js keeps them in panelCache). The ops lock and the plans waiting are NOT copied (Atlas Task
+ *  19, Codex 004-01): every reader here asks authority.js's model (lockView, plansView), which says unknown after a failed or a
+ *  first-load-failed read instead of keeping the last answer as if current. */
 function takeShared() {
-	for (const k of ["host", "srs", "health", "lock", "status", "watch"]) if (panelCache[k] !== undefined) S.data[k] = panelCache[k];
-	S.data.approvals = { pending: approvals.pending };
+	for (const k of ["host", "srs", "health", "status", "watch"]) if (panelCache[k] !== undefined) S.data[k] = panelCache[k];
 }
+/** The ops lock's card text: "held · <holder>[ · patch run]", "free", or lockWords' unknown forms ("unknown (last good: …, HH:MM)",
+ *  "unknown (never read)"). */
+const lockRow = (lv) => (lv.state === "held" ? `held${lv.rawHolder ? ` · ${lv.rawHolder}` : ""}${lv.patchRun ? " · patch run" : ""}` : lockWords(lv));
 /** vm-stats for at most STATS_PER_TICK running VMs per tick, round robin over the VMs ON SCREEN (inside the stage at the
  *  current camera); switched off for 10 min when the route is missing. Never while the tab is hidden (the tick stops). */
 async function pollStats() {
@@ -354,7 +358,7 @@ function statsCandidates(onScreen = () => true) {
 // Read only: it changes nothing and asks nothing.
 // Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for scene3d-test.mjs.
 hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
-	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route })) });
+	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f) })) }); // (rows: Task 19)
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
@@ -423,22 +427,25 @@ function compState() {
 		memFrac: host?.memory_gib ? host.memory_gib.used / host.memory_gib.total : null,
 		srPct: sr?.physical_used_pct ?? null,
 		backup: backupRunning() ? "running" : !runs.length ? null : runs[0].status === "success" ? "ok" : "fail",
-		lock: Boolean(d.lock?.held), plans: d.approvals?.pending?.length ?? 0, agent: d.lock?.held ? "busy" : "idle",
+		// (Task 19: from authority.js. lock: held now; lockState: held / free / unknown; plans: the count, null while unknown. The
+		// agent box's light shows the OPS LOCK, so its state says so: lock-held / lock-free / lock-unknown, never "busy".)
+		...(() => { const lv = lockView(), pv = plansView(); return { lock: lv.state === "held", lockState: lv.state, plans: pv.state === "known" ? pv.count : null, agent: `lock-${lv.state}` }; })(),
 	};
 }
 const srOf = () => { const s = S.data.srs; return Array.isArray(s) ? s.find((x) => x.name === "Local storage") ?? s[0] ?? null : null; };
 // A backup run counts as running when its status says so (XO's run states; "pending"/"started" taken as running: set, not
 // tested against a live run) and it has no duration yet.
 const backupRunning = () => (S.data.backups?.recent_runs ?? []).some((r) => /^(running|started|pending)$/i.test(r.status ?? "") && !r.minutes);
-const patchRunning = () => Boolean(S.data.patch?.patch_run_in_progress || S.data.lock?.patch_run);
+const patchRunning = () => { const lv = lockView(); return Boolean(S.data.patch?.patch_run_in_progress || (lv.state === "held" && lv.patchRun)); };
 
 /** The flows to draw now. Particles only where data says something is happening (Task 17: the rules are scene3d-layout.js's
  *  netFlows and jobFlows, checked in Node); a path with no evidence of activity is a faint line or nothing. */
 function flowDefs() {
 	const out = [], d = S.data;
 	const running = fleet.rows.filter((r) => r.running);
-	const busy = Boolean(d.lock?.held);
-	// The control path is always drawn (a faint line: it exists), but particles run only while the ops lock is held.
+	// The control path is always drawn (a faint line: it exists), but particles run only while the ops lock is KNOWN to be held:
+	// an unknown lock (a failed read, or none yet) moves nothing (Task 19, Codex 004-01).
+	const busy = lockView().state === "held";
 	out.push({ key: "flow:control", kind: "control", role: FLOWS.control.role, route: ["agent", "broker", "xo", "host"], rate: busy ? 5 : 0, active: busy, speed: 5.5 });
 	if (fleet.inventory?.running) for (const r of running) if (!r.sandbox) out.push({ key: `flow:inventory:${sceneId(r)}`, kind: "inventory", vm: r.name, role: FLOWS.inventory.role, route: ["broker", `vmtop:${sceneId(r)}`], rate: 0.7, active: true, reverse: true, speed: 7 });
 	// Backups and patching: the data says THAT a run is going, never which guests it touches, so each is ONE job-level flow
@@ -554,7 +561,8 @@ function syncLabels(L, states) {
 	const host = S.data.host, sr = srOf(), cs = compState();
 	want.push(labelFor("c:host", host?.name ?? "host", "comp", `Host ${host?.name ?? ""}: health ${cs.health}${cs.memFrac !== null ? `, memory ${Math.round(cs.memFrac * 100)} % used` : ""}`));
 	want.push(labelFor("c:agent", "agent", "comp small", "Agent container on this Mac"));
-	want.push(labelFor("c:broker", `broker${cs.lock ? " · lock" : ""}`, "comp small", `Broker on this Mac: ops lock ${cs.lock ? "held" : "free"}, ${plural(cs.plans, "plan")} waiting for your approval`));
+	{ const lv = lockView(), pv = plansView(); // (Task 19: the label says unknown as the cards and the header do)
+		want.push(labelFor("c:broker", `broker${lv.state === "held" ? " · lock" : lv.state === "unknown" ? " · lock ?" : ""}`, "comp small", `Broker on this Mac: ops lock ${lockWords(lv)}; plans waiting for your approval: ${plansWords(pv)}`)); }
 	want.push(labelFor("c:llm", "local model", "comp small", "Local language model on this Mac"));
 	if (!L.xo.derived) want.push(labelFor("c:xo", "xen orchestra", "comp small", "Xen Orchestra (not identified among the VMs)"));
 	want.push(labelFor("c:sr", `storage${sr ? ` · ${Math.round(sr.physical_used_pct)} %` : ""}`, "comp small", `Storage repository ${sr?.name ?? ""}${sr ? `: ${sr.physical_used_pct} % physically used` : ""}`));
@@ -676,7 +684,11 @@ function fillCard(card) {
 }
 function flowRows(f) {
 	const rows = [["state", f.active ? "running now" : "idle: nothing measured, so nothing moves"]];
-	if (f.kind === "control") rows.push(["ops lock", S.data.lock?.held ? `held${S.data.lock.info?.holder ? ` · ${S.data.lock.info.holder}` : ""}` : "free"], ["plans waiting", String(S.data.approvals?.pending?.length ?? "—")]);
+	if (f.kind === "control") {
+		const lv = lockView();
+		if (lv.state === "unknown") rows[0] = ["state", `${lv.last ? "unknown: the ops lock could not be read" : "unknown: the ops lock has not been read"}, so nothing moves`];
+		rows.push(["ops lock", lockRow(lv)], ["plans waiting", plansWords(plansView())]);
+	}
 	if (f.kind === "backup") rows.push(["from", "the backups read: a run with a running status and no duration yet"], ["note", "one flow for the whole job: the data does not say which guests it copies"]);
 	if (f.kind === "patch") rows.push(["from", S.data.patch?.patch_run_in_progress ? "patch-status: a run in progress" : "the ops lock: held for the patch run"], ["note", "one flow for the whole job: the data does not say which guest it is on"]);
 	if (f.kind === "net") rows.push(["measures", "vm-stats: all of this guest's network interfaces (other guests, the jump host, anywhere), not only traffic to the outside"]);
@@ -746,9 +758,10 @@ function compCard(k, head, acts, go) {
 			dl([...(b?.jobs ?? []).map((j) => [j.kind, `${j.name}${j.mode ? ` · ${j.mode}` : ""}`]), ...(b?.recent_runs ?? []).slice(0, 4).map((r) => [fmtDate(r.started), `${r.job} · ${r.status}${r.minutes ? ` · ${r.minutes} min` : ""}`, r.status === "success" ? null : /fail/i.test(r.status) ? "bad" : null])]),
 			acts(go("backups tab", () => hooks.showTab("backups")))];
 	}
-	if (k === "c:agent") return [head("this mac", "agent container"), h("p", { class: "s3-p", text: "Conversations, standing duties (guard, autopilot, inventory, log sweep) and this console. It asks the broker for everything; it holds no credentials." }), dl([["model", d.status?.model], ["ops lock", cs.lock ? "held" : "free"]])];
+	// (Task 19, Codex 004-01: the agent box's light is the OPS LOCK, not the agent's own work, and the card says so.)
+	if (k === "c:agent") return [head("this mac", "agent container"), h("p", { class: "s3-p", text: "Conversations, standing duties (guard, autopilot, inventory, log sweep) and this console. It asks the broker for everything; it holds no credentials." }), dl([["model", d.status?.model], ["ops lock", lockRow(lockView())], ["light", "on while the ops lock is held (not the agent's own work: the header's agent chip says that)"]])];
 	if (k === "c:broker") return [head("this mac", "broker"), h("p", { class: "s3-p", text: "Holds the credentials, runs plans only after your Touch ID, and runs the guard, autopilot and inventory collection." }),
-		dl([["ops lock", d.lock?.held ? `held${d.lock.info?.holder ? ` · ${d.lock.info.holder}` : ""}${d.lock.patch_run ? " · patch run" : ""}` : "free"], ["plans waiting", String(cs.plans)], ["inventory", fleet.inventory ? `${fleet.inventory.running ? "collecting now" : `collected ${ago(fleet.inventory.generated_at)}`}` : "not read"]])];
+		dl([["ops lock", lockRow(lockView())], ["plans waiting", plansWords(plansView())], ["inventory", fleet.inventory ? `${fleet.inventory.running ? "collecting now" : `collected ${ago(fleet.inventory.generated_at)}`}` : "not read"]])];
 	if (k === "c:llm") return [head("this mac", "local model"), dl([["model", d.status?.model], ["where", d.status?.llm]])];
 	if (k === "c:xo") return [head("component", "xen orchestra"), h("p", { class: "s3-p", text: "Not identified among the VMs: no single guest has the Xen Orchestra address from the agent's site settings. Drawn here as its own component on the path from the broker to the host." })];
 	if (k === "c:mac") return [head("this mac", "the management Mac"), h("p", { class: "s3-p", text: "The agent container, the broker and the local model run here, outside the host." })];
@@ -812,7 +825,10 @@ async function refresh(initial = false, mode = initial ? "first" : "due") {
 	await gather(mode);
 	// Redraw only when something was actually re-read (a quiet tick costs no frame at all: true idle).
 	// (The shared copies enter by content, not by read time: a re-read that brings the same answer costs no frame.)
-	const d = S.data, shared = [d.host, d.srs, d.health, d.lock, d.watch?.status?.guard, d.approvals?.pending?.length];
+	// (Task 19: the lock and the plans from authority.js, by state and the last good answer's time while unknown, so a failed read
+	// redraws the scene: a content-only signature would not change.)
+	const lv = lockView(), pv = plansView();
+	const d = S.data, shared = [d.host, d.srs, d.health, [lv.state, lv.rawHolder, lv.patchRun, lv.state === "unknown" ? lv.last?.at ?? null : null], d.watch?.status?.guard, [pv.state, pv.count, pv.state === "unknown" ? pv.last?.at ?? null : null]];
 	const sig = JSON.stringify([fleet.loadedAt, S.fleetError, S.fleetFails, fetchedAt, shared, [...S.stats.values()].map((x) => x.at)]);
 	if (!initial && sig === S.dataSig) return;
 	S.dataSig = sig;

@@ -46,6 +46,9 @@ if (hash.size) {
 	// Final review D4 (TRI-3): fleetdelay=MS holds the fleet's first reads (the vms view) that long, so the remembered
 	// conversation's backlog is drawn before any name is known (the early bodies the first fleet read draws again).
 	if (/^[0-9]{3,5}$/.test(hash.get("fleetdelay") ?? "")) getSeam.delay.set("/api/view/vms", Number(hash.get("fleetdelay")));
+	// Atlas Task 19 (Codex 004-01): lockfail=1 makes the lock view answer 502 from the very first read, so the first-load failure
+	// (no good read yet) can be seen: every reader must say "unknown (never read)", never "free".
+	if (hash.get("lockfail") === "1") getSeam.fail.set("/api/view/lock", 502);
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 
@@ -86,6 +89,7 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	renameVmUuid, replaceVm, // (Task 16: a guest addressed by uuid; replaceVm builds a new guest under the old name, → the new uuid)
 	sceneStats: () => hooks.sceneStats?.() ?? null, // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)
+	readShared: () => Promise.resolve(hooks.refreshShared?.()), // (Atlas Task 19: runtime.js refreshChips: the lock and the other shared reads, awaited; each read has its time limit)
 	failGet: (prefix, status) => { if (status) getSeam.fail.set(String(prefix), Number(status)); else getSeam.fail.delete(String(prefix)); return true; },
 	delayGet: (prefix, ms) => { if (Number(ms) > 0) getSeam.delay.set(String(prefix), Number(ms)); else getSeam.delay.delete(String(prefix)); return true; } };
 

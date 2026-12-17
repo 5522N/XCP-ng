@@ -31,7 +31,7 @@
 
 import { $, h, hooks } from "./core.js";
 import { onLive, onEntries, toolRows, observed } from "./chat-logic.js";
-import { approvals } from "./approvals.js";
+import { plansView } from "./authority.js";
 import { pulseOnce } from "./reviews.js";
 import { runNow } from "./poll.js";
 import { setAgent } from "./runtime.js";
@@ -152,7 +152,9 @@ function paintSaved() {
  *  sub-tasks · since HH:MM:SS", "<name> · waiting to start · since HH:MM:SS", "<name> · finished · observed 2.4 s". */
 function rowText(r) {
 	if (r.status === "finished") return `${r.name} · finished · ${observed(r.ended - r.since)}`;
-	const what = r.status === "waiting" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)")
+	// (Atlas Task 19: the plans waiting from authority.js's model; while the list read is failed nothing is claimed either way)
+	const pv = plansView();
+	const what = r.status === "waiting" ? (pv.state === "unknown" ? (pv.failedAt !== null ? "waiting (the reviews list could not be read)" : "waiting (the reviews list not read yet)") : pv.count ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)")
 		: r.status === "children" ? "waiting on its sub-tasks" // (final review A3: a call parked on child tasks)
 		: r.status === "pending" ? "waiting to start" : "running"; // (pre-004 R7: queued in its slot, not running yet)
 	return `${r.name} · ${what} · since ${hhmmss(r.since)}`;

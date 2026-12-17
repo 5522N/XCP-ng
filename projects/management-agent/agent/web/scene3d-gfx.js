@@ -236,12 +236,14 @@ export function createScene(THREE, mount, hooks) {
 		const a = new THREE.Group(); a.position.set(m.agent.x, 0.18, m.agent.z);
 		const ab = box(1.5, 1.0, 1.4, M.node); a.add(ab, edges(1.5, 1.0, 1.4, M.chassisLine));
 		for (let i = 1; i < 4; i++) a.add(edges(1.5, 0.001, 1.4, M.plateLine, 0, i * 0.25, 0)); // container ribs
-		a.add(box(0.12, 0.12, 0.03, st.agent === "busy" ? M.ledInfo : M.ledOk, -0.5, 0.8, 0.71));
+		// (Atlas Task 19: the agent box's light is the OPS LOCK: lit while held, the warning colour while the lock is unknown, never
+		// the "free" colour on a failed or missing read.)
+		a.add(box(0.12, 0.12, 0.03, st.agent === "lock-held" ? M.ledInfo : st.agent === "lock-free" ? M.ledOk : M.ledWarn, -0.5, 0.8, 0.71));
 		comp("c:agent", "agent", a, 1.6, [ab]);
 		const b = new THREE.Group(); b.position.set(m.broker.x, 0.18, m.broker.z);
 		const bb = box(1.5, 0.8, 1.4, M.chassis); b.add(bb, edges(1.5, 0.8, 1.4, M.chassisLine));
 		const lock = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.045, 8, 24, Math.PI), st.lock ? M.ledWarn : M.bezel); lock.position.set(0, 0.95, 0); b.add(lock, box(0.4, 0.26, 0.2, st.lock ? M.ledWarn : M.bezel, 0, 0.82, 0));
-		b.add(box(0.12, 0.12, 0.03, st.plans ? M.ledWarn : M.ledOk, -0.5, 0.6, 0.71));
+		b.add(box(0.12, 0.12, 0.03, st.plans === 0 ? M.ledOk : M.ledWarn, -0.5, 0.6, 0.71)); // (null: the plans are unknown, never "none")
 		comp("c:broker", "broker", b, 1.6, [bb]);
 		const llm = new THREE.Group(); llm.position.set(m.llm.x, 0.18, m.llm.z);
 		const lb = box(0.8, 0.5, 0.8, M.node); llm.add(lb, edges(0.8, 0.5, 0.8, M.chassisLine));
@@ -623,7 +625,8 @@ export function createScene(THREE, mount, hooks) {
 	/**
 	 * @param layout  layoutScene() output
 	 * @param state   { vms: Map name → { power, sandbox, xo, gateway, issue, cpuFrac, memFrac, vcpus, sig },
-	 *                  comps: { health, memFrac, srPct, backup, lock, plans, agent } }
+	 *                  comps: { health, memFrac, srPct, backup, lock, lockState, plans, agent } } (Task 19: lock true only while
+	 *                  known held; lockState held|free|unknown; plans a count or null while unknown; agent lock-held|lock-free|lock-unknown)
 	 * @param flowDefs [{ key, role, route: [stops], rate, active, reverse?, speed?, showLine? }]
 	 * @param opts    { initial: boolean } the first call snaps everything into place (no grow-in) and frames the view
 	 */

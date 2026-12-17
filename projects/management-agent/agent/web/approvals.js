@@ -27,7 +27,10 @@ import { every, pageHidden } from "./poll.js";
 // windows: the open delegated windows as the last GOOD read listed them; windowsReadAt: when that read was (ms, null before the
 // first); windowsFailedAt: when the newest read failed (null after a good one). Final review A1 (Codex 003-01): a failed read
 // keeps the last confirmed list and marks it stale, so an open window never vanishes from the header because a read failed.
-export const approvals = { pending: [], recent: [], last: null, windows: [], windowsReadAt: null, windowsFailedAt: null, busy: new Set() };
+// windowsWhy: the reason the newest failure is known by, when one is ("windows: route not found" for a 404; Atlas Task 19), else
+// null. winSeq / winTaken: the delegations reads started and the newest one whose answer was kept (Task 19, hypothesis 1).
+export const approvals = { pending: [], recent: [], last: null, windows: [], windowsReadAt: null, windowsFailedAt: null, windowsWhy: null, busy: new Set() };
+const win = { seq: 0, taken: 0 };
 const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
@@ -173,20 +176,24 @@ every("job-lines", JOB_REFRESH_MS, () => Promise.all($$("#approvals .plan.runnin
 
 /**
  * Read the open delegated windows (phase 10 stage 3) and tell runtime.js (the window chip) through hooks.windowsChanged.
- * Final review A1 (Codex 003-01, ST-1): a good answer replaces the list (an empty one means none open); a 404 is a broker
- * without delegated windows, a good answer of none; any other failure (the broker or the agent not answering, a timeout)
- * KEEPS the last confirmed list and stamps windowsFailedAt, so the chip says "window · unknown" and the windows the last good
- * read listed stay on show, marked stale, instead of vanishing as if they had closed.
+ * Final review A1 (Codex 003-01, ST-1): a good answer replaces the list (an empty one means none open); any failure (the
+ * broker or the agent not answering, a timeout) KEEPS the last confirmed list and stamps windowsFailedAt, so the chip says
+ * "window · unknown" and the windows the last good read listed stay on show, marked stale, instead of vanishing as if closed.
+ * Atlas Task 19 (Codex 004, hypothesis 2): a 404 is a failed read too ("windows: route not found"), never "none open": the
+ * broker answers 404 for ANY path it does not know, so it says only that some hop has no such route (a version mismatch).
+ * Task 19 (hypothesis 1): reads may overlap (the 30 s job, the start read, an act, openReview) and answer out of order; as the
+ * plans list's read does, only an answer newer than the last one taken is kept (success or failure), so an older success can
+ * never clear a newer failure. A dropped answer changes nothing and tells nobody.
  */
 export async function loadWindows() {
-	try {
-		const wins = await api("/api/delegations", { timeoutMs: READ_TIMEOUT_MS }); // (C1/ST-5)
-		approvals.windows = Array.isArray(wins) ? wins : [];
-		approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null;
-	} catch (e) {
-		if (e instanceof ApiError && e.status === 404) { approvals.windows = []; approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null; }
-		else approvals.windowsFailedAt = Date.now();
-	}
+	const my = ++win.seq;
+	let ok = false, wins = null, why = null;
+	try { wins = await api("/api/delegations", { timeoutMs: READ_TIMEOUT_MS }); ok = true; } // (C1/ST-5)
+	catch (e) { why = e instanceof ApiError && e.status === 404 ? "windows: route not found" : null; }
+	if (my <= win.taken) return approvals.windows; // an older read answering after a newer one: dropped
+	win.taken = my;
+	if (ok) { approvals.windows = Array.isArray(wins) ? wins : []; approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null; approvals.windowsWhy = null; }
+	else { approvals.windowsFailedAt = Date.now(); approvals.windowsWhy = why; }
 	hooks.windowsChanged?.(approvals.windows);
 	return approvals.windows;
 }
@@ -278,10 +285,12 @@ export function recentBlock(recent) {
 }
 
 /** Phase 10 stage 3: an open delegated window, with its time left and a Revoke button (no Touch ID: closing a window is always
- *  safe, like a denial). */
-export function windowCard(w) {
+ *  safe, like a denial). opts.cachedAt (Atlas Task 19, Codex 004-02): when the newest windows read failed, the time of the last
+ *  good read this card comes from; the label then says "open at the last good read HH:MM", never plain "open". */
+export function windowCard(w, opts = {}) {
+	const cachedAt = Number.isFinite(opts.cachedAt) ? opts.cachedAt : null;
 	return h("article", { class: "plan window", "data-window": w.id },
-		h("span", { class: "label", text: "| delegated window open" }),
+		h("span", { class: "label", text: cachedAt !== null ? `| delegated window open at the last good read ${hhmm(cachedAt)}` : "| delegated window open" }),
 		h("div", { class: "summary", text: `Conversation "${w.conversation}" may set up and run commands on ${w.vms.map((v) => v.name).join(", ")} without asking.${w.note ? ` (${w.note})` : ""}` }),
 		h("div", { class: "row" },
 			h("button", { class: "btn", onclick: (ev) => act(ev.target, `/api/delegations/${w.id}/revoke`, { reason: "revoked in the console" }) }, "revoke now"),

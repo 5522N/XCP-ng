@@ -28,29 +28,39 @@
 import { $, $$, h, api, hooks, PLAN_ID_RE, reducedMotion, disclosure, READ_TIMEOUT_MS } from "./core.js";
 import { plainLine } from "./richtext.js";
 import { approvals, planCard, planKey, runningCard, windowCard, recentBlock, loadWindows, repaintVerification } from "./approvals.js";
+import { authority, notePlans, plansView, sourceLine, allGood } from "./authority.js";
 
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
 /** One line of text: control characters replaced and bidi controls shown as visible escapes (final review D6, SEC-3; the strip
  *  shows a broker summary, which can carry model-chosen text, on one line). */
 const oneLine = plainLine;
 
-/** The tray's own state: when the list was last read well (ms) and when a read last failed (null after a good one); the first
- *  digest seen per pending plan id (the "changed since this page first read it" rule); the last recent list drawn (to keep its block). */
-const rv = { readAt: null, failedAt: null, first: new Map(), recentSig: null, seq: 0, taken: 0 };
+/** The tray's own state: the first digest seen per pending plan id (the "changed since this page first read it" rule); the last
+ *  recent list drawn (to keep its block); the read sequence (seq: reads started, taken: the newest read whose answer was kept).
+ *  When the list was last read well and when a read last failed live in authority.js's plans record (P.readAt, P.failedAt), the
+ *  one model every reader of the plans waiting uses (Atlas Task 19, Codex 004-01). */
+const rv = { first: new Map(), recentSig: null, seq: 0, taken: 0 };
+const P = authority.plans;
+/** Tell the other readers (the scene, the evidence) when the plans' state or count changed (no request is made by any listener). */
+let plansSig = null;
+function plansChanged() {
+	const v = plansView(), sig = JSON.stringify([v.state, v.count, v.last?.count ?? null]);
+	if (sig !== plansSig) { plansSig = sig; document.dispatchEvent(new Event("vmh:shared")); }
+}
 let showTray = () => {};
 
 // ---- the currency line, the note, the header button and the strip ----------------------------------------------------------------
 /** "the broker record could not be read at HH:MM:SS; last good read HH:MM:SS" (or "no good read yet"): the words a failed read
  *  puts on the currency line, the header button's title, the strip and openReview's note (final review A1, TRI-7). */
-const failedWords = () => `the broker record could not be read at ${hhmmss(rv.failedAt)}; ${rv.readAt !== null ? `last good read ${hhmmss(rv.readAt)}` : "no good read yet"}`;
+const failedWords = () => `the broker record could not be read at ${hhmmss(P.failedAt)}; ${P.readAt !== null ? `last good read ${hhmmss(P.readAt)}` : "no good read yet"}`;
 function paintCurrency() {
 	const el = $("#reviews-tray .reviews-currency"); if (!el) return;
 	// (A1: the delegated windows' own failed read is named too: their cards stay as the last good read listed them)
-	const win = approvals.windowsFailedAt !== null ? `; delegated windows not read since ${approvals.windowsReadAt !== null ? hhmmss(approvals.windowsReadAt) : "the page opened"}` : "";
-	const text = (rv.failedAt !== null ? failedWords()
-		: rv.readAt !== null ? `current broker record, read ${hhmmss(rv.readAt)}` : "broker record not read yet") + win;
+	const win = approvals.windowsFailedAt !== null ? `; delegated windows not read since ${approvals.windowsReadAt !== null ? hhmmss(approvals.windowsReadAt) : "the page opened"}${approvals.windowsWhy ? ` (${approvals.windowsWhy})` : ""}` : "";
+	const text = (P.failedAt !== null ? failedWords()
+		: P.readAt !== null ? `current broker record, read ${hhmmss(P.readAt)}` : "broker record not read yet") + win;
 	if (el.textContent !== text) el.textContent = text;
-	el.classList.toggle("warn", rv.failedAt !== null || Boolean(win));
+	el.classList.toggle("warn", P.failedAt !== null || Boolean(win));
 }
 function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.textContent = oneLine(text); n.hidden = !text; } }
 /** "reviews · N": text changed only when it differs (runtime.js lays the row out again on every text change) and classes
@@ -59,11 +69,11 @@ function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.
  *  read failed and what the last good read listed: the last count is never shown as if current. */
 function paintButton(n) {
 	const b = $("#reviews-btn"); if (!b) return;
-	const failed = rv.failedAt !== null;
+	const failed = P.failedAt !== null;
 	const t = failed ? "reviews · ?" : `reviews · ${n}`;
 	if (b.textContent !== t) b.textContent = t;
 	b.classList.toggle("warn", failed || n > 0); b.classList.toggle("muted", !failed && n === 0);
-	const title = failed ? `${failedWords()}${rv.readAt !== null ? ` (${n} waiting then)` : ""}`
+	const title = failed ? `${failedWords()}${P.readAt !== null ? ` (${n} waiting then)` : ""}`
 		: n ? `${n} plan${n === 1 ? "" : "s"} waiting for your decision (approve in the broker window; deny here)` : "No plan waits for your decision: running plans, windows and recent decisions are in the tray";
 	if (b.title !== title) b.title = title;
 }
@@ -74,15 +84,15 @@ function paintButton(n) {
  */
 function paintStrip(pending) {
 	const s = $("#review-strip"); if (!s) return;
-	const n = pending.length, failed = rv.failedAt !== null;
-	const sig = JSON.stringify([failed ? rv.readAt : null, failed, n, n ? oneLine(pending[0].summary) : null]);
+	const n = pending.length, failed = P.failedAt !== null;
+	const sig = JSON.stringify([failed ? P.readAt : null, failed, n, n ? oneLine(pending[0].summary) : null]);
 	if (s.__sig === sig) return;
 	s.__sig = sig;
 	s.classList.toggle("empty", !n && !failed);
 	s.classList.toggle("failed", failed);
 	const open = () => h("button", { type: "button", class: "btn ghost rs-open", "aria-controls": "reviews-tray", onclick: () => showTray(true) }, "→ open");
 	if (failed) {
-		s.replaceChildren(h("span", { class: "rs-count", text: rv.readAt !== null ? `reviews not read since ${hhmmss(rv.readAt)} (${n} waiting then) ` : "reviews not read yet: the broker record could not be read " }), open());
+		s.replaceChildren(h("span", { class: "rs-count", text: P.readAt !== null ? `reviews not read since ${hhmmss(P.readAt)} (${n} waiting then) ` : "reviews not read yet: the broker record could not be read " }), open());
 		return;
 	}
 	if (!n) { s.replaceChildren(h("span", { class: "hint", text: "no reviews waiting" })); return; }
@@ -102,8 +112,14 @@ function setKids(box, kids) {
 	if (now.length === kids.length && now.every((n, i) => n === kids[i])) return;
 	box.replaceChildren(...kids);
 }
+/** The tray's sources (Atlas Task 19, Codex 004-02): the plans list and the delegated windows, each with its last good read, its
+ *  newest failure and (windows) the reason a failure is known by. */
+const sources = () => [{ label: "approvals", readAt: P.readAt, failedAt: P.failedAt },
+	{ label: "delegations", readAt: approvals.windowsReadAt, failedAt: approvals.windowsFailedAt, reason: approvals.windowsWhy ?? null }];
+/** Draw the tray's body from list `a` (null: no good list read yet, drawn as an empty list that is NOT assured). */
 function draw(a) {
-	approvals.last = a; approvals.pending = a.pending ?? []; approvals.recent = a.recent ?? [];
+	if (a) { approvals.last = a; approvals.pending = a.pending ?? []; approvals.recent = a.recent ?? []; }
+	a ??= { pending: [], recent: [], running: [] };
 	hooks.approvalsChanged?.(a);
 	const box = $("#approvals");
 	paintButton(approvals.pending.length);
@@ -129,10 +145,13 @@ function draw(a) {
 	const runCards = (a.running ?? []).map((p) => { const c = keptRun.get(p.id); if (!c) return runningCard(p); const st = $(".status", c); if (st.textContent !== p.status) st.textContent = p.status; return c; });
 	// Open delegated windows first; a window card whose contents are unchanged is kept (its Revoke keeps the focus).
 	const keptWin = new Map($$(":scope > article.plan.window", box).map((c) => [c.dataset.window, c]));
+	// (Task 19: while the newest windows read failed, each card is from the last good read and says so: "open at the last good
+	// read HH:MM", never plain "open"; the time is part of the card's signature, so the label changes both ways.)
+	const cachedAt = approvals.windowsFailedAt !== null ? approvals.windowsReadAt : null;
 	const winCards = approvals.windows.map((w) => {
-		const ws = JSON.stringify([w.conversation, w.vms, w.note ?? null, w.end]), c = keptWin.get(w.id);
+		const ws = JSON.stringify([w.conversation, w.vms, w.note ?? null, w.end, cachedAt]), c = keptWin.get(w.id);
 		if (c && c.__sig === ws) return c;
-		const card = windowCard(w); card.__sig = ws; return card;
+		const card = windowCard(w, { cachedAt }); card.__sig = ws; return card;
 	});
 	// Recent decisions: kept while the broker's list is unchanged (the details' open state and a Withdraw's focus stay).
 	const rs = JSON.stringify(approvals.recent);
@@ -143,9 +162,21 @@ function draw(a) {
 		if (recent && open) recent.open = true;
 		rv.recentSig = rs;
 	}
+	// Task 19 (Codex 004-02): the assurance "Nothing waits for you" only when EVERY source the tray summarises answered well at
+	// its latest read. A failed source puts "Could not read <source> · last good HH:MM" at the top instead (kept as one node while
+	// its words are unchanged), and an empty tray that is not assured says only what is known.
+	const src = sources(), lines = src.map((x) => sourceLine(x)).filter(Boolean), good = allGood(src);
+	const unreadText = lines.join("\n");
+	let unread = null;
+	if (lines.length) {
+		unread = $(":scope > .reviews-unread", box);
+		if (!unread || unread.__text !== unreadText) { unread = h("div", { class: "callout warn reviews-unread", role: "status" }, lines.map((l) => h("div", { text: l }))); unread.__text = unreadText; }
+	}
 	const empty = !winCards.length && !cards.length && !runCards.length && !recent;
-	setKids(box, empty ? [$(":scope > .reviews-empty", box) ?? h("div", { class: "hint reviews-empty", text: "Nothing waits for you: no plan pending or running, and no delegated window open." })]
-		: [...winCards, ...cards, ...runCards, ...(recent ? [recent] : [])]);
+	const emptyText = good ? "Nothing waits for you: no plan pending or running, and no delegated window open." : lines.length ? "" : "Not read yet: the tray says nothing waits only after the broker has answered.";
+	let none = null;
+	if (empty && emptyText) { none = $(":scope > .reviews-empty", box); if (!none || none.textContent !== emptyText) none = h("div", { class: "hint reviews-empty", text: emptyText }); }
+	setKids(box, [...(unread ? [unread] : []), ...(empty ? (none ? [none] : []) : [...winCards, ...cards, ...runCards, ...(recent ? [recent] : [])])]);
 	repaintVerification(box);
 }
 
@@ -163,26 +194,29 @@ export async function refreshReviews(opts = {}) {
 		const my = ++rv.seq;
 		try {
 			const got = await api("/api/approvals", { timeoutMs: READ_TIMEOUT_MS }); // (C1/ST-5: a hung read ends, the job reads again)
-			if (my > rv.taken) { rv.taken = my; approvals.last = got; rv.readAt = Date.now(); rv.failedAt = null; }
+			if (my > rv.taken) { rv.taken = my; approvals.last = got; notePlans(true, Array.isArray(got?.pending) ? got.pending.length : 0); }
 		} catch {
 			// A newer failure also takes the sequence (TRI-7): an OLDER read answering after it can no longer clear it and say
 			// "current". The button and the strip say the read failed (A1); the cards stay as the last good read drew them.
-			if (my > rv.taken) { rv.taken = my; rv.failedAt = Date.now(); paintCurrency(); paintButton(approvals.pending.length); paintStrip(approvals.pending); }
+			if (my > rv.taken) { rv.taken = my; notePlans(false); paintCurrency(); paintButton(approvals.pending.length); paintStrip(approvals.pending); plansChanged(); }
 			if (windows) await loadWindows();
+			// Task 19 (Codex 004-02): redraw the body too, so an assurance drawn by an earlier good read does not stay on show (and a
+			// first-load failure, with no list at all, says what could not be read).
+			paintCurrency(); draw(approvals.last);
 			// Task 16 carry (final re-review): this failure counts only while it is the CURRENT state. An OLDER read that fails after
 			// a newer one answered well (my <= rv.taken) changed nothing: the list on show is that newer read's, current, so the
-			// caller (openReview) must not report a failure stamped with no time (rv.failedAt null) and must focus the card.
-			return rv.failedAt === null;
+			// caller (openReview) must not report a failure stamped with no time (P.failedAt null) and must focus the card.
+			return P.failedAt === null;
 		}
 	}
 	if (windows) await loadWindows();
 	paintCurrency();
 	// The list as it stands NOW (after the awaits): a windows-only refresh must not draw a list it took before a newer read
 	// landed (it would put a stale count back on the button).
-	const a = approvals.last;
-	if (!a) return list ? rv.failedAt === null : true; // no list read yet: the windows alone are kept for the next draw
-	draw(a);
-	return rv.failedAt === null; // (true: the list on show is the newest read's)
+	// (Task 19: drawn even before the first list read, so a windows failure or a not-yet-read list never leaves an assurance up.)
+	draw(approvals.last);
+	plansChanged();
+	return P.failedAt === null; // (true: the list on show is the newest read's)
 }
 
 /**
@@ -223,7 +257,7 @@ export function pulseOnce() {
 }
 
 /** The tray's state for other modules and tests. */
-export const reviewState = () => ({ pending: approvals.pending.length, readAt: rv.readAt, failedAt: rv.failedAt });
+export const reviewState = () => ({ pending: approvals.pending.length, readAt: P.readAt, failedAt: P.failedAt });
 
 /** Anchor the tray under the button: its right edge under the button's (the folded button: under +N). */
 function place() {

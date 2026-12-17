@@ -1,7 +1,8 @@
 // panels.js: the smaller panels of the console, moved out of app.js in phase 9 with their behaviour unchanged: the host,
 // backups, log and watch tabs. (The header's status chips and the host summary moved to runtime.js in Atlas Task 4.)
-// panelCache: the last answers of the shared sources (runtime.js fills host, srs, health, lock, status and watch, with the time
-// of each read in panelCache.at), read by the scene (scene3d.js) instead of asking again.
+// panelCache: the last answers of the shared sources (runtime.js fills host, srs, health, status and watch, with the time of each
+// read in panelCache.at), read by the scene (scene3d.js) instead of asking again. (The ops lock is NOT here since Atlas Task 19:
+// authority.js keeps the one model of it, with its evidence quality.)
 
 import { $, $$, h, api, view, fmtDate, fmtMonth, bar, md, hooks, media, READ_TIMEOUT_MS } from "./core.js";
 // Task 16 carry (ST-5, ruling FR-C1): every GET these views make carries the opt-in read time limit. The scheduler's "view" job

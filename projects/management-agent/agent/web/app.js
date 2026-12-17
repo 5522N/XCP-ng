@@ -22,6 +22,8 @@
 //   chat.js        the dock's Agent pane: the conversation switcher, the live stream and the transcript (Atlas Task 9;
 //                  its pure rules in chat-logic.js): rich agent entries, tool cards, chart blocks, entry motion (Tasks 13, 15)
 //   chat-logic.js  the transcript's pure rules (following, labels, anchoring) and the entries/live subscriber registry
+//   authority.js   the one model of the ops lock and the plans waiting (held / free / unknown with the last good answer and
+//                  its time), read by the header, the reviews tray, the activity strip and the 3D scene (Atlas Task 19)
 //   activity.js    the Agent dock's activity strip: the run in progress, its tools and partial answer (Atlas Task 10)
 //   drafts.js      the composer's drafts store and the send's pure rules (Atlas Task 11)
 //   richtext.js    safe rich text for agent entries: a fixed element set built with createElement, link rules, id chips

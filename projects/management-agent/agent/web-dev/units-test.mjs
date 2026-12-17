@@ -295,6 +295,52 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	check("guestId: a row's identity is its uuid, else name:<name> (the scene's sceneId)", M.guestId(a) === a.uuid && M.guestId(b) !== M.guestId(a) && M.guestId(d) === "name:old-01" && M.guestId({ name: "x", uuid: "" }) === "name:x");
 }
 
+// ---- Atlas Task 19: authority.js, the one model of the ops lock and the plans waiting (Codex 004-01, 004-02) ---------------------
+// (a missing module is a counted failure, not a crash: the check below fails first on f26e92b, where the module did not exist)
+{
+	let A = null;
+	try { A = await import("../web/authority.js"); } catch (e) { check("authority: web/authority.js loads", false, String(e?.message ?? e).slice(0, 120)); }
+	if (A) {
+		const t = (hh, mm) => new Date(2026, 11, 16, hh, mm).getTime(), at = A.hhmmOf;
+		// The lock: nothing read → unknown (never read), never free.
+		const L0 = { answer: null, readAt: null, failedAt: null };
+		const v0 = A.lockView(L0);
+		check("authority: before any read the lock is unknown (never read), not free", v0.state === "unknown" && v0.last === null && A.lockWords(v0) === "unknown (never read)", JSON.stringify(v0));
+		// A first-load failure: still unknown (never read).
+		A.noteLock(false, null, t(9, 0), L0);
+		check("authority: a first-load failure is unknown (never read)", A.lockView(L0).state === "unknown" && A.lockWords(A.lockView(L0)) === "unknown (never read)");
+		// A good read: free; then a failure: unknown with the last good free and its time.
+		A.noteLock(true, { held: false }, t(9, 5), L0);
+		check("authority: a good free read is free", A.lockView(L0).state === "free" && A.lockWords(A.lockView(L0)) === "free");
+		A.noteLock(false, null, t(9, 6), L0);
+		const vf = A.lockView(L0);
+		check("authority: a failed read after free is unknown (last good: free, HH:MM)", vf.state === "unknown" && A.lockWords(vf) === `unknown (last good: free, ${at(t(9, 5))})` && vf.failedAt === t(9, 6), A.lockWords(vf));
+		// Recovery to held: held by the holder; then a failure: unknown (last good: held by …).
+		A.noteLock(true, { held: true, info: { holder: "patch web-01" } }, t(9, 10), L0);
+		const vh = A.lockView(L0);
+		check("authority: a good held read is held by its holder", vh.state === "held" && vh.holder === "patch web-01" && A.lockWords(vh) === "held by patch web-01" && vh.failedAt === null, JSON.stringify(vh));
+		A.noteLock(false, null, t(9, 11), L0);
+		const vhu = A.lockView(L0);
+		check("authority: a failed read after held is unknown (last good: held by …, HH:MM) and names no current holder", vhu.state === "unknown" && vhu.holder === null && A.lockWords(vhu) === `unknown (last good: held by patch web-01, ${at(t(9, 10))})`, A.lockWords(vhu));
+		A.noteLock(true, { held: true, patch_run: true }, t(9, 20), L0);
+		check("authority: the patch run's lock is held by 'patch run' with patchRun set", A.lockView(L0).holder === "patch run" && A.lockView(L0).patchRun === true);
+		// The plans waiting.
+		const P0 = { count: null, readAt: null, failedAt: null };
+		check("authority: plans before any read are unknown (never read), not 0", A.plansView(P0).state === "unknown" && A.plansView(P0).count === null && A.plansWords(A.plansView(P0)) === "unknown (never read)");
+		A.notePlans(true, 3, t(10, 0), P0);
+		check("authority: a good plans read is known with its count", A.plansView(P0).state === "known" && A.plansView(P0).count === 3 && A.plansWords(A.plansView(P0)) === "3");
+		A.notePlans(false, 0, t(10, 1), P0);
+		check("authority: a failed plans read is unknown, last good N at HH:MM (count null)", A.plansView(P0).count === null && A.plansWords(A.plansView(P0)) === `unknown, last good 3 at ${at(t(10, 0))}`, A.plansWords(A.plansView(P0)));
+		// The tray's sources.
+		const good = { label: "approvals", readAt: t(11, 0), failedAt: null }, bad = { label: "delegations", readAt: t(10, 30), failedAt: t(11, 0) };
+		check("authority: a source read well has no line and counts as good", A.sourceLine(good) === null && A.allGood([good]) === true);
+		check("authority: a failed source says 'Could not read <source> · last good HH:MM'", A.sourceLine(bad) === `Could not read delegations · last good ${at(t(10, 30))}` && A.allGood([good, bad]) === false, A.sourceLine(bad));
+		check("authority: a failed source with no good read says 'never read', with its reason", A.sourceLine({ label: "delegations", readAt: null, failedAt: t(11, 0), reason: "windows: route not found" }) === "Could not read delegations (windows: route not found) · never read");
+		check("authority: a source not read yet is not good (no assurance) but has no failure line", A.allGood([{ label: "approvals", readAt: null, failedAt: null }]) === false && A.sourceLine({ label: "approvals", readAt: null, failedAt: null }) === null);
+		check("authority: the shared records start unknown", A.lockView().state === "unknown" && A.plansView().state === "unknown");
+	}
+}
+
 // ---- Atlas Task 15: the two wave A unit suites run as part of this one (one command for the "pure web modules" row) ----------------
 // richtext-units-test.mjs (Task 12: parseRich, linkTarget, langOf, tokenise) and chartblock-units-test.mjs (Task 14: the chart
 // spec, caption, window, budget, coverage and load with a fake fetch) keep their own files and can still run alone; here each runs

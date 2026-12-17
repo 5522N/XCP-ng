@@ -44,6 +44,7 @@ import { $, h, api, view, kv, bar, hooks, disclosure, READ_TIMEOUT_MS } from "./
 import { every } from "./poll.js";
 import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
+import { lockView, noteLock } from "./authority.js";
 import { agentWord as wordOf, agentConsequential } from "./chat-logic.js";
 import { plainLine } from "./richtext.js";
 
@@ -52,9 +53,9 @@ const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
 /** One line of chip text: control characters replaced, at most `n` characters (… when cut). */
 const clip = (s, n) => { const t = String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " "); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 
-/** The runtime state the chips and the evidence show. lockFailedAt: when the newest lock read failed (null after a good one;
- *  final review A1: the chip then says "lock · unknown", never the last answer as if current). */
-const rt = { stream: "connecting", streamAt: 0, since: 0, lastEvent: 0, live: null, liveAt: 0, lockFailedAt: null };
+/** The runtime state the chips and the evidence show. (The lock is NOT kept here since Atlas Task 19: authority.js holds the one
+ *  model of it, with its evidence quality, so the header and the scene can never disagree; Codex 004-01.) */
+const rt = { stream: "connecting", streamAt: 0, since: 0, lastEvent: 0, live: null, liveAt: 0 };
 
 // ---- the chips -------------------------------------------------------------------------------------------------------------------
 /**
@@ -140,20 +141,20 @@ export function noteStreamEvent(at = Date.now()) { rt.lastEvent = at; if (!$("#e
 /** The agent's live summary from the stream ({ busy, failure, … }), or null when it is not known (no live event yet). */
 export function setAgent(live) { rt.live = live && typeof live === "object" ? live : null; rt.liveAt = Date.now(); scheduleAgent(); }
 
-const holderOf = (l) => (l.patch_run ? "patch run" : String(l.info?.holder ?? "held"));
-/** The lock chip. A failed read never keeps the last answer as current (final review A1, Codex 003-01): "lock · unknown", with
- *  when the read failed and what the last good read said in the title. */
+/** The lock chip, from authority.js's model. A failed read never keeps the last answer as current (final review A1, Codex
+ *  003-01): "lock · unknown", with when the read failed and what the last good read said in the title. Before the first read
+ *  has answered or failed the chip keeps index.html's placeholder. */
 function paintLock() {
-	const l = panelCache.lock;
-	if (rt.lockFailedAt !== null) {
-		const last = l ? `last good read ${hhmm(panelCache.at.lock)}: ${l.held ? `held by ${holderOf(l)}` : "free"}` : "no good read yet";
-		const title = `the operation lock could not be read at ${hhmm(rt.lockFailedAt)}; ${last}`;
+	const v = lockView();
+	if (v.state === "unknown") {
+		if (v.failedAt === null) return; // not read yet (nothing has failed either): the placeholder stays
+		const last = v.last ? `last good read ${hhmm(v.last.at)}: ${v.last.state === "held" ? `held by ${v.last.holder}` : "free"}` : "no good read yet";
+		const title = `the operation lock could not be read at ${hhmm(v.failedAt)}; ${last}`;
 		setChip("chip-lock", "lock · unknown", "warn", title, `lock · unknown (${title})`);
 		return;
 	}
-	if (!l) return;
-	const holder = holderOf(l);
-	setChip("chip-lock", l.held ? `lock · ${clip(holder, 120)}` : "lock · free", l.held ? "live" : "muted", l.held ? `lock held by ${holder}` : "the operation lock is free", l.held ? `lock · ${holder}` : "lock · free");
+	const held = v.state === "held", holder = v.holder;
+	setChip("chip-lock", held ? `lock · ${clip(holder, 120)}` : "lock · free", held ? "live" : "muted", held ? `lock held by ${holder}` : "the operation lock is free", held ? `lock · ${holder}` : "lock · free");
 }
 function paintHealth(failed) {
 	if (failed) { setChip("chip-health", "health · unknown", "bad", "the broker or Xen Orchestra did not answer"); return; }
@@ -191,7 +192,8 @@ const windowWords = (w) => {
 function paintWindows() {
 	const c = $("#chip-window"); if (!c) return;
 	const list = Array.isArray(approvals.windows) ? approvals.windows : [], failed = approvals.windowsFailedAt !== null, good = approvals.windowsReadAt;
-	const stale = failed ? `the delegated windows could not be read at ${hhmm(approvals.windowsFailedAt)}; ${good !== null ? `last good read ${hhmm(good)}: ${list.length ? `${list.length} open then` : "none open then"}` : "no good read yet"}` : "";
+	// (Task 19: a reason the failure is known by, "windows: route not found" for a 404, is named in brackets.)
+	const stale = failed ? `the delegated windows could not be read at ${hhmm(approvals.windowsFailedAt)}${approvals.windowsWhy ? ` (${approvals.windowsWhy})` : ""}; ${good !== null ? `last good read ${hhmm(good)}: ${list.length ? `${list.length} open then` : "none open then"}` : "no good read yet"}` : "";
 	const hide = !list.length && !failed;
 	if (c.hidden !== hide) c.hidden = hide;
 	setChip("chip-window", failed ? "window · unknown" : `window · ${list.length}`, failed ? "warn" : "", failed ? stale : list.map(windowWords).join("; "));
@@ -313,7 +315,7 @@ function paintEvidence() {
 	const box = $("#evidence"); if (!box || box.hidden) return;
 	const at = (k) => panelCache.at?.[k];
 	const row = (k, label, value) => h("div", { class: "ev-row", "data-ev": k }, h("span", { class: "label", text: label }), h("span", { class: "ev-val", text: value }));
-	const s = panelCache.status, l = panelCache.lock;
+	const s = panelCache.status, lv = lockView();
 	const streamWord = rt.stream === "live" ? `live since ${hhmmss(rt.since)}` : rt.stream === "connecting" ? "connecting" : `${rt.stream} since ${hhmmss(rt.since)}`;
 	const executed = (approvals.recent ?? []).filter((p) => p && ["done", "failed"].includes(p.status)).slice(0, 5);
 	box.replaceChildren(
@@ -322,8 +324,9 @@ function paintEvidence() {
 		row("agent", "agent", `${agentWord()} (the stream's live events${rt.live ? `, ${hhmmss(rt.liveAt)}` : ""})`),
 		row("busy", "busy", s && typeof s.busy === "boolean" ? `${s.busy ? "yes" : "no"} (/api/status, read ${hhmmss(at("status"))})` : s ? `not reported (/api/status, read ${hhmmss(at("status"))})` : "unknown (/api/status not read yet)"),
 		row("model", "model", s ? `${String(s.model ?? "unknown")} (read ${hhmmss(at("status"))})` : "unknown"),
-		row("lock", "lock", rt.lockFailedAt !== null ? `unknown: the read failed at ${hhmmss(rt.lockFailedAt)}${l ? ` (last good read ${hhmmss(at("lock"))}: ${l.held ? "held" : "free"})` : ""}`
-			: l ? (l.held ? `held by ${l.patch_run ? "the patch run" : String(l.info?.holder ?? "unknown")} (read ${hhmmss(at("lock"))})` : `free (read ${hhmmss(at("lock"))})`) : "not read yet"),
+		row("lock", "lock", lv.failedAt !== null ? `unknown: the read failed at ${hhmmss(lv.failedAt)}${lv.last ? ` (last good read ${hhmmss(lv.last.at)}: ${lv.last.state})` : ""}`
+			: lv.state === "held" ? `held by ${lv.patchRun ? "the patch run" : String(lv.rawHolder ?? "unknown")} (read ${hhmmss(lv.readAt)})`
+			: lv.state === "free" ? `free (read ${hhmmss(lv.readAt)})` : "not read yet"),
 		h("div", { class: "section-label", text: "recent executed plans" }),
 		executed.length ? h("div", { class: "ev-plans" }, executed.map((p) => {
 			const v = verification(p), end = endOf(p);
@@ -337,8 +340,9 @@ const keep = (k, v) => { panelCache[k] = v; panelCache.at[k] = Date.now(); };
 // (C1/ST-5: every read below has the opt-in READ_TIMEOUT_MS: a hung request ends in its failure path and the job reads again.)
 const R = { timeoutMs: READ_TIMEOUT_MS };
 async function readStatus() { try { keep("status", await api("/api/status", R)); paintModel(false); } catch { paintModel(true); } paintEvidence(); shared(); }
-// (A failed lock read keeps the last answer in panelCache for the evidence's "last good read", but the chip says unknown: A1.)
-async function readLock() { try { keep("lock", await view("lock", "", R)); rt.lockFailedAt = null; } catch { rt.lockFailedAt = Date.now(); } paintLock(); paintEvidence(); shared(); }
+// (Atlas Task 19: the answer goes into authority.js's model, never panelCache: a failed read keeps the last answer there for "last
+// good …" while every reader says unknown (A1, Codex 004-01). shared() then tells the scene, which redraws from the model.)
+async function readLock() { try { noteLock(true, await view("lock", "", R)); } catch { noteLock(false); } paintLock(); paintEvidence(); shared(); }
 async function readHealth() { try { keep("health", await view("health", "", R)); paintHealth(false); } catch { paintHealth(true); } shared(); }
 async function readWatch() {
 	try { const w = await api("/api/watch?items=1", R); keep("watch", w); setWatchCount(Object.values(w?.status ?? {}).filter((s) => s && !s.ok).length); } catch { /* the last count stays */ }
