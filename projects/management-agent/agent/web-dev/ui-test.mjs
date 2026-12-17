@@ -1388,13 +1388,16 @@ const STYLE_AUDIT = String.raw`(() => {
 })()`;
 // Atlas Task 15: four more views, each opened by an action after the navigation (a click; the third element is evaluated in the
 // page): the reviews tray open, the Agent dock on the "rich" fixture conversation (every construct, the hostile entry, a long code
-// block, a tool card and its result opened, so the highlighted spans are on show), the command palette open, the More menu open.
+// block, a tool card and its result opened, so the highlighted spans are on show), the command palette open, the Agent dock on the
+// "charts" conversation (its chart frames drawn, the fallback shown), the More menu open (back on ops, so later sections do not
+// inherit another conversation from storage).
 const T15_RICH_OPEN = `(() => { for (const d of document.querySelectorAll("#transcript details")) d.open = true; document.querySelector('#transcript [data-id="4"]')?.scrollIntoView({ block: "start" }); return true; })()`;
 const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"], ["audit", "tab=audit"], ["memory", "tab=memory"],
 	["tray-open", "tab=fleet&dock=agent", `(document.querySelector("#reviews-btn").click(), true)`],
 	["agent-rich", "tab=fleet&dock=agent&conv=rich", T15_RICH_OPEN],
 	["palette-open", "tab=fleet&dock=agent", `(document.querySelector("#palette-btn").click(), true)`],
-	["more-open", "tab=fleet&dock=agent", `(document.querySelector("#more-btn").click(), true)`]];
+	["agent-charts", "tab=fleet&dock=agent&conv=charts", `(async () => { for (const id of [2, 3, 4]) { document.querySelector('#transcript [data-id="' + id + '"]')?.scrollIntoView({ block: "center" }); await new Promise((r) => setTimeout(r, 600)); } return true; })()`],
+	["more-open", "tab=fleet&dock=agent&conv=ops", `(document.querySelector("#more-btn").click(), true)`]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 let atlasInk2 = ""; // atlas: "success = ink-2, info = ink-2, warning differs, error differs" as four booleans
@@ -3274,6 +3277,18 @@ await t3section("parity table", async () => {
 	// Environment: E opens the view with the 3D map.
 	await blur(); await key("e"); await wait(2500);
 	check("parity table: E opens Environment with the 3D map", (await viewNow()) === "environment" && (await ev(`!!document.querySelector("#s3-stage canvas")`)) === true);
+});
+await t3section("chart: detached while loading", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	await ev(`window.__mock.metricsDelay(1500)`);
+	await t15open("charts", 600);
+	const s0 = await t15states();
+	await t15open("ops", 400); await wait(2000); await t15open("charts", 1200);
+	for (const id of [2, 3]) { await ev(`(${t15entry(id)}?.scrollIntoView({ block: "center" }), true)`); await wait(300); }
+	await wait(2200);
+	const s1 = await t15states();
+	await ev(`window.__mock.metricsDelay(0)`);
+	check("chart: a block whose data lands while its conversation is switched away draws once it is on show again", s0.includes("loading") && s1.slice(0, 2).every((x) => x === "drawn"), `${s0.join()} → ${s1.join()}`);
 });
 // ---- T15 END --------------------------------------------------------------------------------------------------------------------
 

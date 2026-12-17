@@ -343,8 +343,10 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
  *    host tab's trends-chart rules above. -- */
 .chartblock { margin: 12px 0; padding: 0; border: 1px solid var(--hairline); border-radius: 4px; background: var(--inset); overflow: hidden; }
 .chartblock-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 8px 12px; border-bottom: 1px solid var(--hairline);
-	font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+	font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); }
 .chartblock-src { color: var(--ink); }
+/* (Task 15's style audit: --muted on the frame's inset is 4.3:1 in light, so the head, the meta line and the caption use --ink-2.) */
+.chartblock .chartblock-meta, .chartblock .chartblock-status { color: var(--ink-2); }
 .chartblock-status:empty, .chartblock-meta:empty, .chartblock-legend:empty, .chartblock-foot:empty { display: none; }
 .chartblock-status { padding: 12px; }
 .chartblock[data-chart="waiting"] .chartblock-plot, .chartblock[data-chart="loading"] .chartblock-plot { min-height: 120px; }
@@ -353,8 +355,8 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .chartblock-legend, .chartblock-meta { padding: 0 12px; }
 .chartblock-meta { padding-bottom: 8px; overflow-wrap: anywhere; }
 .chartblock-foot { padding: 8px 12px; border-top: 1px solid var(--hairline); display: flex; gap: 12px; align-items: center; }
-.chartblock-caption { font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-.chartblock[data-chart="unavailable"] .chartblock-status { color: var(--warning); }
+.chartblock-caption { font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
+.chartblock[data-chart="unavailable"] .chartblock-status { color: var(--warning-text, var(--warning)); }
 .chartblock-fallback .chartblock-why { margin: 8px 0 4px; }
 
 /* ---- the command palette (Atlas Task 6, palette.js) ------------------------------------------------------------------------------

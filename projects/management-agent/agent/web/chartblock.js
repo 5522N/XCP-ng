@@ -268,7 +268,10 @@ export function chartBlock(spec, raw, scope) {
 		foot.replaceChildren();
 		const now = Date.now();
 		const r = await loadChart(sp, scope, now);
-		if (stale() || !fig.isConnected) return;
+		if (stale()) return;
+		// Taken off the page while its data was on the way (Atlas Task 15: chat.js keeps a switched-away conversation's nodes and
+		// re-attaches them): wait again, keeping the slot, and load once it is in view again (nothing is drawn into a detached node).
+		if (!fig.isConnected) { set("waiting", "drawn when it comes into view"); arm(); return; }
 		if (r.state === "unknown") {
 			const fb = codeFallback(raw, `not drawn: unknown series ${r.unknown.join(", ")}`);
 			fig.replaceWith(fb);
@@ -305,14 +308,20 @@ export function chartBlock(spec, raw, scope) {
 	fig.__chartSlot = true; // (releaseBlocks gives it back)
 	set("waiting", "drawn when it comes into view");
 	if (typeof IntersectionObserver !== "function") { queueMicrotask(load); return fig; }
-	if (!scope.io) {
-		scope.io = new IntersectionObserver((items, io) => {
-			for (const it of items) if (it.isIntersecting) { io.unobserve(it.target); it.target.__chartLoad?.(); }
-		}, { rootMargin: "0px" });
-	}
-	fig.__chartLoad = () => { delete fig.__chartLoad; load(); };
-	scope.io.observe(fig);
+	arm();
 	return fig;
+
+	/** Load when the frame first comes into view (the scope's one observer, made lazily). */
+	function arm() {
+		if (typeof IntersectionObserver !== "function" || stale()) return;
+		if (!scope.io) {
+			scope.io = new IntersectionObserver((items, io) => {
+				for (const it of items) if (it.isIntersecting) { io.unobserve(it.target); it.target.__chartLoad?.(); }
+			}, { rootMargin: "0px" });
+		}
+		fig.__chartLoad = () => { delete fig.__chartLoad; load(); };
+		scope.io.observe(fig);
+	}
 }
 
 /**
