@@ -3465,12 +3465,78 @@ await t3section("final review C3: another tab's sign-out and accepted send reach
 		u.send === "unknown" && wrote && after.send === "idle" && !after.check && after.value === "two tabs, one send" && (stored === null || stored.pending === false), JSON.stringify({ u, after, stored }));
 	await clearComposer();
 	// (2) TRI-6/SEC-1: the other tab signs out (its marker); this tab then writes no draft at all.
-	await ev(`(localStorage.setItem("vmh-signed-out", String(Date.now())), dispatchEvent(new StorageEvent("storage", { key: "vmh-signed-out", newValue: String(Date.now()), storageArea: localStorage })), localStorage.removeItem("vmh-drafts"), dispatchEvent(new StorageEvent("storage", { key: "vmh-drafts", newValue: null, storageArea: localStorage })), true)`);
+	// (Task 18 carry: the marker is a JSON stamp { at, id } as composer.js clearDrafts writes it; a junk value is ignored.)
+	await ev(`(() => { const m = JSON.stringify({ at: Date.now(), id: crypto.randomUUID() }); localStorage.setItem("vmh-signed-out", m); dispatchEvent(new StorageEvent("storage", { key: "vmh-signed-out", newValue: m, storageArea: localStorage })); localStorage.removeItem("vmh-drafts"); dispatchEvent(new StorageEvent("storage", { key: "vmh-drafts", newValue: null, storageArea: localStorage })); return true; })()`);
 	await t11type("typed after the other tab signed out"); await wait(600);
 	await t9open("triage"); await wait(200);
 	const after2 = await ev(`localStorage.getItem("vmh-drafts")`);
 	await ev(`(localStorage.removeItem("vmh-signed-out"), true)`);
 	check("final review C3 (TRI-6, SEC-1): after a sign-out in another tab this tab writes no draft (typing, a switch)", after2 === null, String(after2).slice(0, 200));
+});
+// ---- Task 18 carry (final re-review, ruling FR-RR) --------------------------------------------------------------------------------
+const t18storage = (raw) => ev(`(() => { const nv = ${raw === undefined ? `localStorage.getItem("vmh-drafts")` : JSON.stringify(raw)}; dispatchEvent(new StorageEvent("storage", { key: "vmh-drafts", newValue: nv, storageArea: localStorage })); return true; })()`);
+const t18stored = (text) => ev(`(localStorage.getItem("vmh-drafts") ?? "").includes(${JSON.stringify(text)})`);
+await t3section("Task 18 carry: a pending send that lives only in memory survives other tabs' storage writes", async () => {
+	await t11page();
+	await ev(`window.__mock.storageFail(true)`);
+	try {
+		// Open conversation: the send is lost (unknown) and could not be stored ("draft not saved"); another tab then writes drafts.
+		await ev(`window.__mock.sendMode("network")`);
+		await t11type("memory only, open"); await t11submit(); await wait(800);
+		const u1 = await t11();
+		await t18storage(JSON.stringify({ "other-tab": { text: "theirs", ctx: [], at: Date.now() } })); await wait(300);
+		const u2 = await t11(), u2dis = await ev(`document.querySelector("#send").disabled`);
+		// Not the open conversation: the same, after switching away (the switch's save fails too).
+		await t9open("triage");
+		await t11type("memory only, away"); await t11submit(); await wait(800);
+		await t9open("ops"); await t18storage(JSON.stringify({ "other-tab": { text: "theirs again", ctx: [], at: Date.now() } })); await wait(300);
+		await t9open("triage");
+		const a2 = await t11();
+		check("Task 18 carry: while storage refuses writes, an unknown send held only in memory keeps Check, Retry and its request id after another tab's storage write (open and other conversation); Send stays off",
+			u1.send === "unknown" && u1.draft === "draft not saved" && u2.send === "unknown" && u2.check && u2.retry && u2.value === "memory only, open" && u2dis === true
+			&& a2.conv === "triage" && a2.send === "unknown" && a2.check && a2.retry && a2.value === "memory only, away", JSON.stringify({ u1, u2, u2dis, a2 }));
+	} finally { await ev(`window.__mock.storageFail(false)`); await ev(`window.__mock.sendMode("ok")`); }
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	const t = await t11(), tsends = await t11sends("memory only, away");
+	await t9open("ops"); await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	const o = await t11(), osends = await t11sends("memory only, open");
+	check("Task 18 carry: once storage works again, each Retry uses the send's ORIGINAL request id and settles it",
+		t.send === "accepted" && o.send === "accepted" && tsends.length === 2 && tsends[0].request_id === tsends[1].request_id && osends.length === 2 && osends[0].request_id === osends[1].request_id,
+		JSON.stringify({ t, o, tsends, osends }));
+	await clearComposer();
+});
+await t3section("Task 18 carry: a junk or stale sign-out marker never stops drafts or wipes a pending send", async () => {
+	await t11page();
+	// A junk marker from another tab (not the stamp clearDrafts writes): an unknown send keeps Check and Retry, and drafts are written.
+	await ev(`window.__mock.sendMode("network")`);
+	await t11type("junk marker send"); await t11submit(); await wait(800);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(localStorage.setItem("vmh-signed-out", "junk"), dispatchEvent(new StorageEvent("storage", { key: "vmh-signed-out", newValue: "junk", storageArea: localStorage })), true)`); await wait(200);
+	const j = await t11();
+	await t9open("triage"); await t11type("written after junk"); await wait(600);
+	const jStored = await t18stored("written after junk");
+	await t9open("ops");
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	const j2 = await t11();
+	check("Task 18 carry: a junk sign-out marker leaves the unknown send's Check and Retry, and drafts are still written",
+		j.send === "unknown" && j.check && j.retry && j.value === "junk marker send" && jStored === true && j2.send === "accepted", JSON.stringify({ j, jStored, j2 }));
+	await t9open("triage"); await clearComposer(); await t9open("ops");
+	// A stale marker from an earlier session, stamped by a clock that later stepped back (an hour ahead of now), present when a new
+	// page starts: the new session writes drafts, and its first authenticated read (sign-in) clears the marker.
+	await ev(`(localStorage.setItem("vmh-signed-out", String(Date.now() + 3_600_000)), localStorage.removeItem("vmh-drafts"), true)`);
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops();
+	await t11type("a new session's draft"); await wait(600);
+	const sStored = await t18stored("a new session's draft"), marker = await ev(`localStorage.getItem("vmh-signed-out")`);
+	check("Task 18 carry: a stale sign-out marker (a backwards clock step) does not stop a new session's drafts, and sign-in clears it",
+		sStored === true && marker === null, JSON.stringify({ sStored, marker }));
+	await clearComposer();
+	// A real sign-out after this page started still stops it (the stamp clearDrafts writes, from another tab).
+	await ev(`(() => { const m = JSON.stringify({ at: Date.now() - 3_600_000, id: crypto.randomUUID() }); localStorage.setItem("vmh-signed-out", m); return true; })()`);
+	await t11type("after a real sign-out"); await wait(600);
+	const rStored = await t18stored("after a real sign-out");
+	await ev(`(localStorage.removeItem("vmh-signed-out"), localStorage.removeItem("vmh-drafts"), true)`);
+	check("Task 18 carry: a real sign-out stamp written after this page started stops its draft writes, whatever its clock says (no storage event needed)",
+		rStored === false, JSON.stringify({ rStored }));
 });
 await t3section("final review C5: one composer height across its lines; the field's growth is capped by the window", async () => {
 	// A11Y-4 (T11-c): the composer's height is the same with the hint, "sending…", "unknown" with Check and Retry, and "draft not

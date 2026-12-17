@@ -7,8 +7,9 @@
 // when the page goes away (pagehide) with a save still due. Storage that throws (blocked, full) changes nothing but the line "draft not saved":
 // the memory copy still serves this page, and sending still works (spec Review Focus 3). Sign-out empties everything first
 // (clearDrafts, called by shell.js before the logout POST) and stops every later write, in this tab and, through a sign-out marker
-// and the storage event, in every other open tab (final review C3). Another tab's change to the stored drafts drops this tab's
-// copies of conversations with no send of its own out, so a stale pending send is never written back over an accepted one.
+// and the storage event, in every other open tab (final review C3; the marker is a stamp cleared at sign-in, Task 18 carry). Another
+// tab's change to the stored drafts drops this tab's copies of conversations with no send of its own out, so a stale pending send is
+// never written back over an accepted one; a pending send that storage refused to hold lives only here and is never dropped.
 //
 // Sends. A send POSTs the chips' "About:" line and the text (drafts.js wireText) with a request id made ONCE (crypto.randomUUID())
 // and kept in the draft's pending send until it settles. Task 18 (Codex H1, ST-7): a send settles ONLY on the transcript entry its
@@ -73,11 +74,23 @@ const LINES = {
 	draftFailed: "draft not saved",
 };
 
-/** The sign-out marker (final review C3: TRI-6, SEC-1): clearDrafts writes the time here before it removes the drafts, so OTHER
- *  open tabs (a storage event) stop writing drafts too, and a tab that missed the event still refuses to write when the marker is
- *  newer than its own start. An ordinary removal of the drafts key (the last draft emptied) is not mistaken for a sign-out. */
+/** The sign-out marker (final review C3: TRI-6, SEC-1): clearDrafts writes a stamp here ({ at, id }: its time and a fresh random
+ *  id) before it removes the drafts, so OTHER open tabs (a storage event) stop writing drafts too, and a tab that missed the event
+ *  still refuses to write. An ordinary removal of the drafts key (the last draft emptied) is not mistaken for a sign-out.
+ *  Task 18 carry (final re-review, ruling FR-RR): the wall clock no longer decides. A page counts as signed out only when the marker
+ *  holds a well-formed stamp that is NOT the value it held when this page started (START_MARKER): a stamp written since, whatever
+ *  its time says, so a backwards clock step cannot make a fresh page think it is signed out, and a junk or stale value never stops
+ *  a session's drafts or wipes a pending send's Check and Retry. Once seen, it holds for the page (stopWriting latches `closed`).
+ *  The marker is cleared at sign-in: the page's first answered authenticated request (core.js hooks.signedIn) removes it while it
+ *  still holds the start value, so the next sign-out's stamp is new to every page. */
 const SIGNED_OUT_KEY = "vmh-signed-out";
-const PAGE_START = Date.now();
+/** A well-formed sign-out stamp (raw JSON text) → true. */
+function isStamp(raw) {
+	if (typeof raw !== "string") return false;
+	try { const m = JSON.parse(raw); return !!m && typeof m === "object" && Number.isFinite(m.at) && typeof m.id === "string" && m.id.length >= 8; } catch { return false; }
+}
+/** The marker's value when this page started (null: none, or storage blocked); null again once sign-in has cleared it. */
+let START_MARKER = (() => { try { return localStorage.getItem(SIGNED_OUT_KEY); } catch { return null; } })();
 // localStorage is reached only inside these calls (its getter itself throws when site data is blocked); drafts.js catches.
 const store = { getItem: (k) => localStorage.getItem(k), setItem: (k, v) => localStorage.setItem(k, v), removeItem: (k) => localStorage.removeItem(k) };
 const drafts = createDrafts(store, () => Date.now());
@@ -92,6 +105,9 @@ const inflight = new Map();
 const checks = new Map();
 /** conversation → the last message sent in it (Up recalls it). */
 const lastSent = new Map();
+/** Conversations whose pending send storage refused to hold (Task 18 carry, final re-review FR-RR): it lives only in this page's
+ *  memory, so another tab's storage write must never drop it (that would lose Check and Retry and re-enable Send with a new id). */
+const unsaved = new Set();
 /** conversation → a lookup of the pending send's request id started by the stream (Task 18): { again } while it runs (`again`: a
  *  newer user entry arrived meanwhile, so it asks once more when it ends). One at a time per conversation. */
 const lookups = new Map();
@@ -115,9 +131,18 @@ function draftOf(c) {
 	}
 	return d;
 }
-/** Was the console signed out (in any tab) since this page started? (The marker; storage that throws: no.) */
+/** Was the console signed out (in any tab) since this page started? A well-formed stamp other than the start value (above); storage
+ *  that throws: no. */
+const signedOutBy = (raw) => raw !== null && raw !== START_MARKER && isStamp(raw);
 function signedOutSince() {
-	try { const t = Number(localStorage.getItem(SIGNED_OUT_KEY)); return Number.isFinite(t) && t >= PAGE_START; } catch { return false; }
+	try { return signedOutBy(localStorage.getItem(SIGNED_OUT_KEY)); } catch { return false; }
+}
+/** Sign-in (core.js hooks.signedIn, the page's first answered authenticated request; runs once): a marker still holding the value
+ *  it had at this page's start is stale (an earlier session's sign-out) and is removed. A marker written since is left alone. */
+function onSignedIn() {
+	hooks.signedIn = () => {};
+	try { if (START_MARKER !== null && localStorage.getItem(SIGNED_OUT_KEY) === START_MARKER) localStorage.removeItem(SIGNED_OUT_KEY); } catch { /* blocked storage: nothing to clear */ }
+	START_MARKER = null;
 }
 /** Write a conversation's draft now (and repaint the "draft not saved" line). Never after a sign-out, in this tab or another. */
 function persist(c) {
@@ -125,6 +150,8 @@ function persist(c) {
 	if (signedOutSince()) { stopWriting(); return; }
 	const d = draftOf(c);
 	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, at: Date.now(), ...(d.pending ? { pending: d.pending } : {}) });
+	// (Task 18 carry: a pending send storage refused lives only in this page's memory: onStorage never drops it)
+	if (saveFailed && d.pending) unsaved.add(c); else unsaved.delete(c);
 	paintState();
 }
 /** Write the save that is due, if any. */
@@ -432,20 +459,22 @@ function stopWriting() {
  *  write nothing more. */
 export function clearDrafts() {
 	stopWriting();
-	try { localStorage.setItem(SIGNED_OUT_KEY, String(Date.now())); } catch { /* blocked storage: no drafts were stored either */ }
+	try { localStorage.setItem(SIGNED_OUT_KEY, JSON.stringify({ at: Date.now(), id: crypto.randomUUID() })); } catch { /* blocked storage: no drafts were stored either */ }
 	drafts.clearAll();
 }
 /**
  * Another tab changed the stored drafts (a storage event; final review C3, ST-9). A sign-out there stops this page's writes. Any
- * other change: this page's copies of conversations with no send of ITS OWN out now are dropped (read from storage again when next
+ * other change: this page's copies of conversations with no send of ITS OWN out now (and no pending send that storage refused, which
+ * only this page holds: Task 18 carry) are dropped (read from storage again when next
  * used), so a stale pending send held here is never written back over the other tab's accepted state. The open conversation keeps
  * the field's text (unsaved typing is never replaced) but takes its pending send from storage: gone there, it is gone here.
  */
 function onStorage(ev) {
-	if (ev.key === SIGNED_OUT_KEY) { if (ev.newValue) stopWriting(); return; }
+	if (ev.key === SIGNED_OUT_KEY) { if (signedOutBy(ev.newValue)) stopWriting(); return; } // (junk or the stale start value: ignored)
 	if (closed || (ev.key !== DRAFT_KEY && ev.key !== null)) return; // (key null: the whole store was cleared)
 	for (const c of [...mem.keys()]) {
 		if (inflight.has(c)) continue; // this page's own send is out: its state is this page's
+		if (unsaved.has(c)) continue; // (Task 18 carry) a pending send storage never held: only this page knows it
 		if (c !== conv) { mem.delete(c); continue; }
 		const d = mem.get(c), stored = drafts.get(c);
 		const want = stored?.pending ? loaded(stored.pending) : null;
@@ -463,6 +492,7 @@ export function initComposer() {
 	PLACEHOLDER = P.placeholder;
 	hooks.setComposerFor = setComposerFor;
 	hooks.askAbout = askAbout;
+	hooks.signedIn = onSignedIn; // (Task 18 carry: the sign-out marker is cleared at sign-in)
 	onEntries(onNewEntries);
 	$("#composer").addEventListener("submit", (ev) => { ev.preventDefault(); send(); });
 	P.addEventListener("keydown", (ev) => {

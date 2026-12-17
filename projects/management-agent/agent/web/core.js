@@ -130,12 +130,14 @@ async function request(path, opts) {
 	if (transport) {
 		const r = await transport.api(path, opts);
 		if (r.status >= 400) throw new ApiError(r.body?.error ?? `HTTP ${r.status}`, r.status);
+		hooks.signedIn(); // (an answered authenticated request: the composer clears a stale sign-out marker, once)
 		return r.body;
 	}
 	const r = await fetch(path, { credentials: "same-origin", ...opts, headers: { "x-requested-with": "vmh000-ui", ...(opts.body ? { "content-type": "application/json" } : {}), ...(opts.headers ?? {}) } });
 	if (r.status === 401) { location.href = "/"; throw new ApiError("signed out", 401); }
 	const j = await r.json().catch(() => ({}));
 	if (!r.ok) throw new ApiError(j.error ?? `HTTP ${r.status}`, r.status);
+	hooks.signedIn(); // (Task 18 carry: the first answered authenticated request is the sign-in; composer.js clears a stale marker)
 	return j;
 }
 /** Open the Server-Sent Events stream of a conversation (the mock-up replaces it with a fixture stream). */
@@ -287,4 +289,4 @@ export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
  *  the same pattern), safe to put in the broker page's URL path. Anything else gets no link. */
 export const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
-export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, setComposerFor() {}, renderApprovals() {}, openReview() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}), views: () => [], conversations: () => [] };
+export const hooks = { showTab() {}, openInspector() {}, setDockMode() {}, askAbout() {}, setComposerFor() {}, signedIn() {}, renderApprovals() {}, openReview() {}, currentTab: () => "environment", fleetOnShow: () => false, setSceneBand() {}, notify() {}, openReport() {}, openMemory() {}, openConversation() {}, pollRuns: () => ({}), views: () => [], conversations: () => [] };
