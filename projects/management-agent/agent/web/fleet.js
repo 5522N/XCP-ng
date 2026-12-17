@@ -7,9 +7,13 @@
 // Behaviour that matters:
 // - A VM is ONE row, however many networks it is on (grouping by network files it under its first NIC's network and
 //   marks the others).
-// - Refresh (every 60 s, and on demand) updates rows IN PLACE: rows are keyed by VM name and only a row whose shown
-//   data changed is rebuilt, so the filter, sort, selection, the keyboard cursor, the open inspector and the scroll
-//   position all survive. View state (filters, sort, group-by, search) is kept in localStorage and validated on load.
+// - Refresh (every 60 s, and on demand) updates rows IN PLACE: rows are keyed by the guest's identity (its uuid, model.js
+//   guestId; Atlas Task 16, Codex 003-02) and only a row whose shown data changed is rebuilt, so the filter, sort, selection,
+//   the keyboard cursor, the open inspector and the scroll position all survive.
+// - Identity (Atlas Task 16): the row keys (v:<uuid>), the ticks, the keyboard cursor, Enter and the open row are all keyed by
+//   uuid; the name is a label only (data-vm on the row, for reading). Two guests sharing a name are two rows, each ticked, selected
+//   and opened as itself; a renamed guest keeps its tick and cursor; a guest destroyed and rebuilt under the same name is a new
+//   uuid and inherits none of them. Ticks, cursor and open row are kept in memory only (no stored preference holds a guest). View state (filters, sort, group-by, search) is kept in localStorage and validated on load.
 // - Columns drop progressively as the panel narrows (CSS container queries on .fleet, app.css), never the name.
 // - Availability (VM history, roadmap 2.5): the "7 d" column shows each VM's up percentage over the last 7 days and, beside
 //   the name, a badge while it is down or just came back ("down 12 min, unplanned"), both from GET /api/view/availability.
@@ -19,7 +23,7 @@
 //   inspector, x or Space ticks the row, / focuses the search, Esc in the search clears it.
 
 import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks, selection, READ_TIMEOUT_MS } from "./core.js";
-import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE } from "./model.js";
+import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE, guestId } from "./model.js";
 
 // ---- availability (7 days) ---------------------------------------------------------------------------------------------
 /** uuid → the broker's entry { figures: { upPct, downMs, notWatchedMs, haltedSince }, open, last, badge } for the 7-day window. */
@@ -70,7 +74,11 @@ const DEFAULT_VIEW = { q: "", issue: null, power: "all", os: "all", role: "all",
 const validView = (v) => v && typeof v === "object" && typeof v.q === "string" && v.q.length < 200 && (v.issue === null || oneOf(ISSUES, v.issue))
 	&& oneOf(POWER, v.power) && oneOf(OSK, v.os) && oneOf(ROLE, v.role) && oneOf(POLICY, v.policy) && oneOf(GROUP, v.group) && oneOf(SORT, v.sort) && (v.dir === 1 || v.dir === -1);
 export const fv = { ...DEFAULT_VIEW, ...loadPref("vmh-fleet", DEFAULT_VIEW, validView) };
+// selected (the ticks), cursor and open hold guest identities (model.js guestId: the uuid), never names (Atlas Task 16).
 const ui = { selected: new Set(), cursor: null, open: null, collapsed: new Set(), rowEls: new Map(), built: false, order: [] };
+/** The names of the ticked guests, in tick order, for the composer's context chips (the agent knows guests by name). Two ticked
+ *  guests sharing a name give that name once there (composer.js keeps one chip per name). */
+const tickedNames = () => [...ui.selected].map((id) => fleet.byId.get(id)?.name).filter((n) => typeof n === "string" && n);
 const saveView = () => savePref("vmh-fleet", fv);
 
 // ---- columns -----------------------------------------------------------------------------------------------------
@@ -118,7 +126,8 @@ function groupOf(r) {
 function compareRows(a, b) {
 	const f = SORT[fv.sort]; const x = f(a), y = f(b);
 	const c = typeof x === "string" || typeof y === "string" ? String(x ?? "").localeCompare(String(y ?? "")) : x === y ? 0 : x < y ? -1 : 1;
-	return c * fv.dir || a.name.localeCompare(b.name);
+	// (then by identity, so two guests sharing a name keep one order across reads: Task 16)
+	return c * fv.dir || a.name.localeCompare(b.name) || guestId(a).localeCompare(guestId(b));
 }
 /** The visible rows in display order, as [{group, rows}]; group "" when not grouping. */
 function arrange() {
@@ -128,7 +137,7 @@ function arrange() {
 	for (const r of rows) { const g = groupOf(r); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(r); }
 	return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([group, rows]) => ({ group, rows }));
 }
-/** VM names in display order, skipping collapsed groups: the inspector's prev/next walks this list. */
+/** Guest identities (model.js guestId) in display order, skipping collapsed groups: the inspector's prev/next walks this list. */
 export function visibleOrder() { return ui.order; }
 
 // ---- cells -------------------------------------------------------------------------------------------------------
@@ -203,20 +212,26 @@ function availBadge(r) {
 	const e = avail.get(r.uuid);
 	return mk(String(b), `avbadge ${classTone(badgeClass(b))}`.trim(), e.open ? "Down now: open outage in the history" : "Came back recently: see the History tab of the inspector");
 }
+/** How many guests carry each name (counted by paint() before it builds rows). A row whose name is shared says its uuid's start in
+ *  its checkbox's name and the name's tooltip, so the two can be told apart by ear and by pointer (Task 16). */
+let nameCount = new Map();
+const shared = (r) => (nameCount.get(r.name) ?? 0) > 1 && typeof r.uuid === "string" && r.uuid;
 function rowData(r) {
 	const others = r.networks.length > 1 ? r.networks.map((n) => n.network) : null;
-	return { r, sig: JSON.stringify([r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null,
+	return { r, sig: JSON.stringify([Boolean(shared(r)), r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null,
 		// M3: the minutes by class too, so an owner re-class (same upPct, other class) repaints the cell's colour.
 		avail.get(r.uuid)?.figures?.downMs?.planned ?? null, avail.get(r.uuid)?.figures?.downMs?.unplanned ?? null, avail.get(r.uuid)?.figures?.downMs?.unexplained ?? null, avail.get(r.uuid)?.badge ?? null, availError]), others };
 }
 function buildRow({ r, sig, others }) {
 	const td = (col, ...kids) => h("td", { "data-col": col }, ...kids);
-	const box = h("input", { type: "checkbox", "aria-label": `Select ${r.name}`, tabindex: "-1", onclick: (ev) => { ev.stopPropagation(); toggleSelect(r.name, ev.target.checked); } });
-	box.checked = ui.selected.has(r.name);
-	const tr = h("tr", { class: `vrow${r.running ? "" : " off"}`, "data-vm": r.name, "data-sig": sig, tabindex: "-1", "aria-selected": ui.selected.has(r.name) ? "true" : "false" },
+	const id = guestId(r);
+	const box = h("input", { type: "checkbox", "aria-label": `Select ${r.name}${shared(r) ? ` (uuid ${r.uuid.slice(0, 8)})` : ""}`, tabindex: "-1", onclick: (ev) => { ev.stopPropagation(); toggleSelect(id, ev.target.checked); } });
+	box.checked = ui.selected.has(id);
+	// data-id: the row's identity (paint() reads it); data-uuid: the uuid, or empty for a row without one; data-vm: the name (a label).
+	const tr = h("tr", { class: `vrow${r.running ? "" : " off"}`, "data-vm": r.name, "data-id": id, "data-uuid": typeof r.uuid === "string" ? r.uuid : "", "data-sig": sig, tabindex: "-1", "aria-selected": ui.selected.has(id) ? "true" : "false" },
 		td("sel", box),
 		td("state", h("span", { class: `pstate ${String(r.power).toLowerCase()}`, title: r.power }, h("span", { class: "sr-only", text: r.power }))),
-		td("name", h("span", { class: "vname", text: r.name }), others ? h("span", { class: "mh", title: `On ${others.length} networks: ${others.join(", ")}`, text: `+${others.length - 1}` }) : null, availBadge(r)),
+		td("name", h("span", { class: "vname", title: shared(r) ? `${r.name}: one of ${nameCount.get(r.name)} guests with this name; uuid ${r.uuid}` : null, text: r.name }), others ? h("span", { class: "mh", title: `On ${others.length} networks: ${others.join(", ")}`, text: `+${others.length - 1}` }) : null, availBadge(r)),
 		td("os", h("span", { title: r.os ?? "", text: r.osShort })),
 		td("ip", r.ip ?? "—"),
 		td("res", h("span", { title: `${r.vcpus ?? "?"} vCPU · ${r.memGib ?? "?"} GiB`, text: `${r.vcpus ?? "?"}·${r.memGib ?? "?"}` })),
@@ -227,7 +242,7 @@ function buildRow({ r, sig, others }) {
 		td("flags", ...flagsCell(r)));
 	// Atlas Task 2: a click SELECTS (the Inspector follows in the dock's background; the dock never switches); a double-click
 	// is an explicit open (as Enter): it also brings the Inspector forward.
-	tr.addEventListener("click", (ev) => { if (ev.target.closest("input")) return; setCursor(r.name, true); selection.set({ uuid: r.uuid, name: r.name }, "fleet"); });
+	tr.addEventListener("click", (ev) => { if (ev.target.closest("input")) return; setCursor(id, true); selection.set({ uuid: r.uuid, name: r.name }, "fleet"); });
 	tr.addEventListener("dblclick", (ev) => { if (ev.target.closest("input")) return; hooks.openInspector({ uuid: r.uuid, name: r.name }); });
 	return tr;
 }
@@ -266,7 +281,7 @@ function buildSkeleton(body) {
 			h("button", { type: "button", class: "btn ghost reset", id: "fleet-reset", text: "reset", title: "Clear the search and every filter", onclick: resetView })),
 		h("div", { class: "selbar", id: "fleet-selbar", hidden: true, role: "region", "aria-label": "Selection" },
 			h("span", { class: "label", id: "fleet-selcount" }),
-			h("button", { type: "button", class: "btn", text: "ask the agent about these", onclick: () => hooks.askAbout([...ui.selected]) }),
+			h("button", { type: "button", class: "btn", text: "ask the agent about these", onclick: () => hooks.askAbout(tickedNames()) }),
 			h("button", { type: "button", class: "btn ghost", text: "clear", onclick: () => { ui.selected.clear(); paint(); } })),
 		h("div", { class: "callout note inv-note", id: "fleet-note", hidden: true }),
 		h("div", { class: "fleet-scroll", id: "fleet-scroll" },
@@ -324,6 +339,7 @@ function paintStrip() {
 export function paint() {
 	if (!ui.built) return;
 	paintStrip();
+	nameCount = new Map(); for (const r of fleet.rows) nameCount.set(r.name, (nameCount.get(r.name) ?? 0) + 1);
 	const groups = arrange();
 	const tbody = $("#fleet-body");
 	const want = [];
@@ -346,10 +362,10 @@ export function paint() {
 			if (collapsed) continue;
 		}
 		for (const r of g.rows) {
-			const d = rowData(r); const key = `v:${r.name}`;
+			const d = rowData(r), id = guestId(r), key = `v:${id}`;
 			let el = ui.rowEls.get(key);
 			if (!el || el.dataset.sig !== d.sig) { const fresh = buildRow(d); if (el && el.contains(document.activeElement)) queueMicrotask(() => fresh.focus()); el = fresh; ui.rowEls.set(key, el); }
-			want.push(el); order.push(r.name);
+			want.push(el); order.push(id);
 		}
 	}
 	if (!groups.some((g) => g.rows.length)) {
@@ -362,7 +378,7 @@ export function paint() {
 	ui.order = order;
 	// Per-row state that is not part of the signature.
 	for (const el of tbody.querySelectorAll("tr.vrow")) {
-		const n = el.dataset.vm, sel = ui.selected.has(n);
+		const n = el.dataset.id, sel = ui.selected.has(n);
 		// (is-cursor / is-open, not "cursor": Intersect already has a .cursor class, the blinking caret of the chat)
 		el.classList.toggle("is-cursor", ui.cursor === n); el.classList.toggle("is-open", ui.open === n);
 		el.setAttribute("aria-selected", sel ? "true" : "false"); el.tabIndex = ui.cursor === n ? 0 : -1;
@@ -388,11 +404,13 @@ export function paint() {
 }
 
 // ---- selection and cursor ----------------------------------------------------------------------------------------
-function toggleSelect(name, on) { if (on ?? !ui.selected.has(name)) ui.selected.add(name); else ui.selected.delete(name); paint(); }
+/** Tick or untick one guest (by identity). */
+function toggleSelect(id, on) { if (on ?? !ui.selected.has(id)) ui.selected.add(id); else ui.selected.delete(id); paint(); }
 function selectAllShown(on) { for (const n of ui.order) { if (on) ui.selected.add(n); else ui.selected.delete(n); } paint(); }
-function setCursor(name, focus) {
-	ui.cursor = name; paint();
-	const el = ui.rowEls.get(`v:${name}`);
+/** Put the keyboard cursor on a guest (by identity), and the focus on its row when `focus`. */
+function setCursor(id, focus) {
+	ui.cursor = id; paint();
+	const el = ui.rowEls.get(`v:${id}`);
 	if (el && focus) { el.focus({ preventScroll: true }); el.scrollIntoView({ block: "nearest" }); }
 }
 /** Move the keyboard cursor by `delta` rows (0: onto the current or first row). */
@@ -417,7 +435,13 @@ export function fleetKey(ev) {
 		case "Home": if (!inTable) return false; setCursor(ui.order[0], true); return true;
 		case "End": if (!inTable) return false; setCursor(ui.order.at(-1), true); return true;
 		// Enter only from the table or the bare page: elsewhere it belongs to the focused element (a <summary>, a link).
-		case "Enter": if (!ui.cursor || !(inTable || ev.target === document.body)) return false; hooks.openInspector(ui.cursor); return true;
+		// Task 16: Enter opens the cursor row's OWN guest, by uuid ({ uuid, name }), never by its name (another guest may share it).
+		case "Enter": {
+			if (!ui.cursor || !(inTable || ev.target === document.body)) return false;
+			const r = fleet.byId.get(ui.cursor);
+			if (r) hooks.openInspector({ uuid: typeof r.uuid === "string" ? r.uuid : null, name: r.name });
+			return true;
+		}
 		case "x": case " ": if (!ui.cursor || (ev.key === " " && !inTable)) return false; toggleSelect(ui.cursor); return true;
 		case "/": $("#fleet-q")?.focus(); $("#fleet-q")?.select(); return true;
 		default: return false;
@@ -431,11 +455,11 @@ export function searchFleet(q) {
 	const f = $("#fleet-q"); if (f) f.value = fv.q;
 	if (ui.built) paint();
 }
-/** The inspector tells the table which VM is open (highlighted row; the cursor follows it). (final review E5, TRI-13: this
- *  comment had drifted above searchFleet.) */
-export function setOpen(name) {
-	ui.open = name; if (name) ui.cursor = name; paint();
-	if (name) ui.rowEls.get(`v:${name}`)?.scrollIntoView({ block: "nearest" });
+/** The inspector tells the table which guest is open, by identity (model.js guestId; null: none): the row is highlighted and the
+ *  cursor follows it. (final review E5, TRI-13: this comment had drifted above searchFleet.) */
+export function setOpen(id) {
+	ui.open = id; if (id) ui.cursor = id; paint();
+	if (id) ui.rowEls.get(`v:${id}`)?.scrollIntoView({ block: "nearest" });
 }
 /** Has the fleet table been built (skeleton and at least one paint)? */
 export const fleetReady = () => ui.built && fleet.loadedAt > 0;
@@ -457,8 +481,12 @@ export async function renderFleet() {
 	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—"). Ruling T4-c:
 	// read at most once every 5 minutes, however often the view switches (availDue); the scheduler's 5-minute job keeps them current.
 	await Promise.all([loadFleet(), availDue() ? loadAvailability() : null]);
-	// Forget ticks for VMs that no longer exist.
-	for (const n of [...ui.selected]) if (!fleet.byName.has(n)) ui.selected.delete(n);
+	// Forget ticks, the cursor and the open row of guests that no longer exist (by identity: a guest rebuilt under the same name is
+	// a new uuid and inherits none of them; Task 16), and the row elements kept for them.
+	for (const id of [...ui.selected]) if (!fleet.byId.has(id)) ui.selected.delete(id);
+	if (ui.cursor && !fleet.byId.has(ui.cursor)) ui.cursor = null;
+	if (ui.open && !fleet.byId.has(ui.open)) ui.open = null;
+	for (const k of [...ui.rowEls.keys()]) if (k.startsWith("v:") && !fleet.byId.has(k.slice(2))) ui.rowEls.delete(k);
 	paint();
 	sc.scrollTop = top;
 }

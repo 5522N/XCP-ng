@@ -22,7 +22,7 @@ import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural
 // Task 16 carry (ST-5, ruling FR-C1): the sections' GET reads carry the opt-in read time limit; the "inspector-stats" job awaits
 // the performance read every 10 s, so a hung read ends and the job is free for its next tick. (The STOP / RELEASE POSTs have none.)
 const R = { timeoutMs: READ_TIMEOUT_MS };
-import { fleet } from "./model.js";
+import { fleet, guestId, resolveName } from "./model.js";
 import { every } from "./poll.js";
 import { setDockLabel } from "./dock.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone } from "./fleet.js";
@@ -31,9 +31,14 @@ const TABS = { overview: "overview", patch: "patch", processes: "processes", per
 const insp = { name: null, uuid: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), seq: 0 };
 
 export const inspectorOpen = () => insp.name;
-/** The fleet row of the guest on show: by uuid first (a rename keeps it), by name only when no uuid is known. Null when the
- *  guest is gone. */
-const shownRow = () => (insp.uuid ? fleet.byUuid.get(insp.uuid) ?? null : fleet.byName.get(insp.name) ?? null);
+/** The fleet row of the guest on show: by uuid (a rename keeps it); by name only when no uuid is known, and then only while exactly
+ *  one guest carries that name (model.js resolveName, Task 16). Null when the guest is gone (or its name became shared). */
+const shownRow = () => (insp.uuid ? fleet.byUuid.get(insp.uuid) ?? null : resolveName(insp.name).row);
+/** Task 16: the broker reads the snapshots, activity and performance sections and the inventory refresh BY NAME (?name=) and answers
+ *  409 for a name two guests share. For such a guest those sections ask nothing and say why (the words, e.g. "2 guests named
+ *  web-01"), rather than show what may be the other guest's figures; null when the name is the guest's alone. */
+const sharedName = (r) => { const n = resolveName(r.name); return n.count > 1 ? n.why : null; };
+const sharedHint = (why) => h("div", { class: "hint insp-shared", text: `${why}: the broker reads this section by name, so it cannot tell them apart and nothing is asked. Rename one in Xen Orchestra to see it here.` });
 /** The guest on show was renamed in Xen Orchestra (same uuid, new name): carry the new name everywhere (inspector state, the
  *  selection, the dock's label, the table's open row) instead of treating it as gone. Returns the row, or null when gone. */
 function followRename() {
@@ -41,7 +46,7 @@ function followRename() {
 	if (r && r.name !== insp.name) {
 		insp.name = r.name;
 		selection.set({ uuid: r.uuid, name: r.name }, "rename"); // follow() sees the same uuid and only relabels
-		setOpen(r.name); setDockLabel(r.name);
+		setOpen(guestId(r)); setDockLabel(r.name);
 		$("#inspector")?.setAttribute("aria-label", `VM inspector: ${r.name}`);
 		rebuildHeader(r);
 	}
@@ -172,6 +177,7 @@ function tabProcesses(r) {
  *  that makes sense per metric (CPU: 100 % per vCPU; memory: the VM's size; rates: the larger of peak and a floor). */
 async function tabPerformance(r) {
 	if (!r.running) return [hint("Not running: no performance figures.")];
+	const why = sharedName(r); if (why) return [sharedHint(why)];
 	const s = await view("vm-stats", nameQ(r.name), R);
 	if (s.note) return [hint(s.note)];
 	const vmMiB = (r.memGib ?? 0) * 1024;
@@ -193,6 +199,7 @@ async function tabPerformance(r) {
 }
 
 async function tabSnapshots(r) {
+	const why = sharedName(r); if (why) return [sharedHint(why)];
 	const v = await view("vm", nameQ(r.name), R);
 	const snaps = (v.snapshots ?? []).slice().sort((a, b) => String(b.taken).localeCompare(String(a.taken)));
 	return [section(`snapshots · ${snaps.length}`),
@@ -220,6 +227,7 @@ function actionBody(a) {
 		a.output ? h("details", { class: "act-out" }, h("summary", { text: `output (last lines, scrubbed) · ${a.output.length} chars` }), h("pre", { class: "code", text: a.output })) : null);
 }
 async function tabActivity(r) {
+	const why = sharedName(r); if (why) return [sharedHint(why)];
 	const a = await view("vm-activity", nameQ(r.name), R);
 	const acted = new Set((a.actions ?? []).map((x) => x.plan));
 	// One timeline: actions (finished changes), windows, plans not yet finished (created), Watch-feed items (at), LOG.md entries.
@@ -315,7 +323,7 @@ const RENDER_TAB = { overview: tabOverview, patch: tabPatch, processes: tabProce
 
 // ---- the pane ----------------------------------------------------------------------------------------------------
 function header(r) {
-	const order = visibleOrder(), i = order.indexOf(r.name);
+	const order = visibleOrder(), i = order.indexOf(guestId(r)), why = sharedName(r);
 	const out = h("span", { class: "hint", id: "insp-out", role: "status" });
 	const facts = [r.ip ?? "no address", r.osShort, `${r.vcpus ?? "?"} vcpu`, gib(r.memGib), r.running ? `up ${fmtDur(r.upS)}` : r.power.toLowerCase(), r.policy];
 	return h("div", { class: "insp-head" },
@@ -329,8 +337,8 @@ function header(r) {
 		h("div", { class: "insp-facts mono", text: facts.join(" · ") }),
 		h("div", { class: "row tight insp-actions" },
 			h("button", { type: "button", class: "btn", text: "ask the agent", title: "Write a question about this VM in the chat", onclick: () => hooks.askAbout([r.name]) }),
-			h("button", { type: "button", class: "btn ghost", text: "refresh inventory", disabled: r.sandbox || !r.running ? true : null,
-				title: r.sandbox ? "Sandboxes are not inventoried (they trust only the sandbox key)" : !r.running ? "Not running: the inventory skips it" : "Collect this VM's inventory now (read-only)",
+			h("button", { type: "button", class: "btn ghost", text: "refresh inventory", disabled: r.sandbox || !r.running || why ? true : null,
+				title: r.sandbox ? "Sandboxes are not inventoried (they trust only the sandbox key)" : !r.running ? "Not running: the inventory skips it" : why ? `${why}: the broker collects by name, so it cannot tell them apart` : "Collect this VM's inventory now (read-only)",
 				onclick: (ev) => refreshInventory(r.name, ev.target, out) }),
 			out));
 }
@@ -382,37 +390,39 @@ function armStats() {
 	every("inspector-stats", 10_000, () => paintTab(true), { when: () => Boolean(insp.name) && insp.tab === "performance" && paneShown(), defer: true });
 }
 
-/** Draw the inspector on a VM (the selection's listener calls this; it never moves the keyboard focus: an explicit open
- *  focuses the title itself). Unknown names are ignored. */
-export function openInspector(name) {
-	openRow(fleet.byName.get(name));
-}
-/** Draw the inspector on a fleet row (a uuid or name look-up already done). */
+/** Draw the inspector on a fleet row (a uuid look-up, or a unique-name one, already done). It never moves the keyboard focus: an
+ *  explicit open focuses the title itself. (Task 16: the old exported openInspector(name), which looked a guest up by name, is gone:
+ *  nothing called it, and no path may open a guest by a name another guest may share.) */
 function openRow(r) {
 	if (!r) return;
 	const name = r.name, box = $("#inspector");
 	insp.name = name; insp.uuid = r.uuid ?? null;
 	box.replaceChildren(header(r), tabBar(), h("div", { class: "insp-body", id: "insp-body", role: "tabpanel", "aria-labelledby": `itab-${insp.tab}`, tabindex: "0" }));
 	box.setAttribute("aria-label", `VM inspector: ${name}`);
-	setOpen(name); setDockLabel(name);
+	box.dataset.uuid = insp.uuid ?? ""; // (the guest on show, by uuid: the UI test reads it; empty for a guest without one)
+	setOpen(guestId(r)); setDockLabel(name);
 	paintTab(false); armStats();
 }
 /** The empty state: no guest selected. */
 function paintEmpty() {
 	const box = $("#inspector");
+	if (box) delete box.dataset.uuid;
 	box?.replaceChildren(h("div", { class: "insp-empty" }, h("span", { class: "label muted", text: "inspector" }), h("p", { class: "hint", text: "Select a guest" }),
 		h("p", { class: "hint", text: "Click a row in the fleet or a guest in the 3D view; Enter or \"open in inspector\" also brings this pane forward." })));
 	box?.setAttribute("aria-label", "VM inspector");
 }
 /** The selected guest's uuid is not in the fleet model (final review B1): the pane says "removed / not found" with the name it had,
- *  and shows nothing of any other guest that may carry that name now. The selection is left as it is (the owner clears it). */
-function paintNotFound(vm) {
+ *  and shows nothing of any other guest that may carry that name now. The selection is left as it is (the owner clears it).
+ *  Task 16: `why` (a selection that carries only a name, which resolveName could not resolve): the pane says that instead, e.g.
+ *  "2 guests named web-01: nothing selected", and again shows no guest. */
+function paintNotFound(vm, why = null) {
 	insp.name = null; insp.uuid = null; insp.seq++; // (the stats job's condition ends with insp.name)
 	const box = $("#inspector");
+	if (box) delete box.dataset.uuid;
 	box?.replaceChildren(h("div", { class: "insp-empty insp-gone" }, h("span", { class: "label muted", text: "inspector" }),
-		h("p", { class: "insp-gone-title", text: `${String(vm.name ?? "this guest")}: removed / not found` }),
-		h("p", { class: "hint", text: "The guest selected here is no longer in the fleet model (its uuid is gone). A guest now carrying the same name is a different guest: select it in the fleet or the scene." })));
-	box?.setAttribute("aria-label", "VM inspector: selected guest not found");
+		h("p", { class: "insp-gone-title", text: why ? `${why}: nothing selected` : `${String(vm.name ?? "this guest")}: removed / not found` }),
+		h("p", { class: "hint", text: why ? "A name selects a guest only when exactly one guest carries it: select the one you mean in the fleet or the scene." : "The guest selected here is no longer in the fleet model (its uuid is gone). A guest now carrying the same name is a different guest: select it in the fleet or the scene." })));
+	box?.setAttribute("aria-label", why ? "VM inspector: no guest selected" : "VM inspector: selected guest not found");
 	setOpen(null); setDockLabel("");
 }
 /** The selected VM no longer exists: clear the selection and say so in the header's notice line (#panel-notice). */
@@ -434,21 +444,24 @@ function follow(vm, source) {
 		// Final review B1 (Codex 003-02, the new part): a uuid that no longer resolves is NEVER looked up by name: another guest may
 		// carry the name now (a destroyed guest rebuilt under the same name). Once the fleet model has been read, it says "removed /
 		// not found" instead; before the first read nothing is known yet, and the next selection event decides.
-		const r = vm.uuid ? fleet.byUuid.get(vm.uuid) ?? null : fleet.byName.get(vm.name);
-		if (!r && vm.uuid) { if (fleet.loadedAt) paintNotFound(vm); return; }
+		// Task 16: a selection without a uuid resolves by name only when exactly one guest carries it; otherwise the pane says why.
+		const res = vm.uuid ? { row: fleet.byUuid.get(vm.uuid) ?? null, why: null } : resolveName(vm.name);
+		const r = res.row;
+		if (!r) { if (fleet.loadedAt) paintNotFound(vm, vm.uuid ? null : res.why); return; }
 		if (r && (r.uuid !== insp.uuid || r.name !== insp.name || !$("#insp-title"))) openRow(r);
 		return;
 	}
-	if (!insp.name) return;
+	if (!insp.name) { if ($("#inspector .insp-gone")) paintEmpty(); return; } // (a cleared "not found" pane goes back to "Select a guest")
 	insp.name = null; insp.uuid = null; insp.seq++; // (the stats job's condition ends with insp.name)
 	paintEmpty(); setOpen(null); setDockLabel("");
 }
 /** Start following the workspace selection (app.js calls this once at start). */
 export function initInspector() { selection.on(follow); if (!insp.name) paintEmpty(); }
 function step(delta) {
-	followRename();
-	const order = visibleOrder(), i = order.indexOf(insp.name);
-	const r = fleet.byName.get(order[i + delta]);
+	const cur = followRename();
+	// Task 16: the table's order holds identities (uuids), so a guest sharing its name with another steps from ITS row.
+	const order = visibleOrder(), i = cur ? order.indexOf(guestId(cur)) : -1;
+	const r = i < 0 ? null : fleet.byId.get(order[i + delta]);
 	if (r) selection.set({ uuid: r.uuid, name: r.name }, "step");
 }
 /** Keys while a guest is selected (app.js calls this first): Esc clears the selection, [ and ] step, 1-8 pick a section (history

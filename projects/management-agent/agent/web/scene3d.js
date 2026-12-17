@@ -45,7 +45,7 @@
 // Safety: every string from the server is inserted as text (h()'s "text"), as everywhere in the console.
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
-import { fleet, loadFleet, ISSUES } from "./model.js";
+import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
 import { every, pageHidden } from "./poll.js";
 import { approvals } from "./approvals.js";
 import { refreshReviews } from "./reviews.js";
@@ -70,6 +70,8 @@ const STATS_PER_TICK = 1; // Atlas Task 4 (the idle budget): one guest's vm-stat
 const STATS_STALE_MIN = 180_000;
 const S = {
 	mounted: false, gfx: null, THREE: null, failed: null, loading: null,
+	// stats: the per-guest vm-stats figures, keyed by the guest's identity (sceneId: its uuid; Atlas Task 16), never by name, so a
+	// guest rebuilt under an old name shows no sample until its own read.
 	data: {}, stats: new Map(), statsOff: 0, statsCursor: 0, statsBusy: false,
 	// statsFailSince: when vm-stats reads started failing (null while they work); statsOkAt: the last successful read;
 	// statsOn: how many running guests were on screen at the last stats tick (the round robin's length).
@@ -237,7 +239,9 @@ function bandChanged() {
 /** The scene key (vm:<uuid>) of the selected guest when it is in the scene, else null. */
 function selKey() {
 	const s = selection.get(); if (!s || !S.rowBySid) return null;
-	for (const [sid, r] of S.rowBySid) if ((s.uuid && r.uuid === s.uuid) || (!s.uuid && r.name === s.name)) return `vm:${sid}`;
+	// (Task 16: a selection without a uuid marks a guest only when exactly one guest carries its name)
+	const byName = s.uuid ? null : resolveName(s.name).row;
+	for (const [sid, r] of S.rowBySid) if ((s.uuid && r.uuid === s.uuid) || (byName && sceneId(r) === sceneId(byName))) return `vm:${sid}`;
 	return null;
 }
 /** Mark the selected guest: its label pressed (every other VM label not), its block in the accent unless a card is open. */
@@ -309,8 +313,8 @@ async function pollStats() {
 	if (S.statsBusy || Date.now() < S.statsOff || !S.gfx) return;
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
-	// (vm-stats is asked by NAME, the broker's key: two VMs sharing a name would share these figures)
-	const running = [...new Set(fleet.rows.filter((r) => r.running && onScreen(r)).map((r) => r.name))];
+	const running = statsCandidates(onScreen);
+	for (const k of [...S.stats.keys()]) if (!fleet.byId.has(k)) S.stats.delete(k); // (figures of guests that left the fleet: Task 16)
 	S.statsOn = running.length;
 	if (!running.length) return;
 	S.statsBusy = true;
@@ -319,7 +323,8 @@ async function pollStats() {
 	S.statsCursor = (S.statsCursor + batch.length) % running.length;
 	try {
 		{
-			const got = await Promise.all(batch.map((n) => view("vm-stats", nameQ(n), { timeoutMs: READ_TIMEOUT_MS }).then((s) => [n, s], (e) => [n, e])));
+			// Asked by the row's name (the broker's key), kept under the row's identity (Task 16).
+			const got = await Promise.all(batch.map((r) => view("vm-stats", nameQ(r.name), { timeoutMs: READ_TIMEOUT_MS }).then((s) => [sceneId(r), s], (e) => [sceneId(r), e])));
 			for (const [n, s] of got) {
 				if (s instanceof Error) {
 					if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; }
@@ -338,16 +343,25 @@ async function pollStats() {
 }
 
 // ---- stats ages (Atlas Task 4) ---------------------------------------------------------------------------------------------------
+/** The running guests the vm-stats round robin asks for (Task 16): those `onScreen` (all, when not given), each once, and never one
+ *  whose name another guest shares: vm-stats is asked BY NAME (the broker's key; it answers 409 for a shared name), so such a guest
+ *  shows "no sample" rather than figures that may be the other guest's. */
+function statsCandidates(onScreen = () => true) {
+	return fleet.rows.filter((r) => r.running && resolveName(r.name).count === 1 && onScreen(r));
+}
+// Test view (Task 16): the candidates and the cache keys, read by web-dev/ui-test.mjs through the mock-up's window.__mock.sceneStats.
+// Read only: it changes nothing and asks nothing.
+hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])] });
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
-const freshStats = (name) => { const st = S.stats.get(name); return st && Date.now() - st.at <= statsLimit() ? st : null; };
+const freshStats = (r) => { const st = S.stats.get(sceneId(r)); return st && Date.now() - st.at <= statsLimit() ? st : null; };
 /** A sample's age in words once it is older than 3 minutes (ruling T-fresh), else "" (A2). */
 const ageWords = (st) => (st && Date.now() - st.at > STATS_STALE_MIN ? `${Math.floor((Date.now() - st.at) / 60_000)} min old` : "");
 /** The vm-stats round: one guest per tick over the running guests on screen (s), for the caption. */
 const statsRound = () => Math.max(1, S.statsOn) * POLL_MS / 1000;
 /** The running guests whose figures are stale (their labels say how old; their flows stop). */
-const staleNames = () => fleet.rows.filter((r) => r.running && S.stats.has(r.name) && !freshStats(r.name)).map((r) => r.name);
+const staleNames = () => fleet.rows.filter((r) => r.running && S.stats.has(sceneId(r)) && !freshStats(r)).map((r) => sceneId(r));
 const staleSig = () => staleNames().join("|");
 /** Reads failing, and the newest figures past the limit: the caption's "flow data stale". */
 const flowDataStale = () => S.statsFailSince !== null && Date.now() - (S.statsOkAt || S.statsFailSince) > STATS_STALE_MIN;
@@ -355,7 +369,7 @@ const flowDataStale = () => S.statsFailSince !== null && Date.now() - (S.statsOk
 function paintAges() {
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
-		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(r.name) : null;
+		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(sceneId(r)) : null;
 		const word = r?.running && st ? ageWords(st) : ""; // (A2: past 3 min, whatever the round; the flow may still move: see freshStats)
 		let a = b.querySelector(":scope > .age");
 		if (!a && word) { a = h("span", { class: "age" }); b.append(a); }
@@ -389,7 +403,7 @@ function vmIssues(r) { // every issue word for the card and the label's accessib
 	return out;
 }
 function vmState(r) {
-	const fresh = freshStats(r.name);
+	const fresh = freshStats(r);
 	const cpuFrac = fresh && typeof fresh.cpu === "number" && r.vcpus ? Math.min(1, fresh.cpu / (100 * r.vcpus)) : null; // (A2: no CPU sample, no CPU level) // cpu_pct_all_vcpus: the sum over vCPUs (fixtures; set, not tested against the broker)
 	const mem = r.eff?.memory;
 	const memFrac = fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
@@ -431,7 +445,7 @@ function flowDefs() {
 	if (backupRunning()) for (const r of cycle(running.filter((x) => !x.sandbox), 4)) out.push({ key: `flow:backup:${sceneId(r)}`, kind: "backup", vm: r.name, role: FLOWS.backup.role, route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`, `spine:${sceneId(r)}`, "hostfront", "vault"], rate: 4, active: true });
 	if (patchRunning()) for (const r of cycle(running.filter((x) => !x.sandbox && x.policy === "auto"), 3)) out.push({ key: `flow:patch:${sceneId(r)}`, kind: "patch", vm: r.name, role: FLOWS.patch.role, route: ["hostfront", `spine:${sceneId(r)}`, `bus:${sceneId(r)}`, `vm:${sceneId(r)}`], rate: 3, active: true });
 	for (const r of running) {
-		const st = freshStats(r.name), fresh = Boolean(st);
+		const st = freshStats(r), fresh = Boolean(st);
 		const rate = (mib) => Math.min(9, 0.6 + 2.2 * Math.log2(1 + mib * 4));
 		// Sandbox egress: the path through the gateway is drawn; particles only for MEASURED traffic (vm-stats send rate).
 		// (A2: a figure the answer did not carry is null, "no sample": it moves nothing; the flow's card says the sample's age.)
@@ -672,7 +686,7 @@ function flowRows(f) {
 	return rows;
 }
 function vmCard(r, head, acts, go) {
-	const p = S.layout?.vms.find((v) => v.key === sceneId(r)), st = S.stats.get(r.name), e = r.eff;
+	const p = S.layout?.vms.find((v) => v.key === sceneId(r)), st = S.stats.get(sceneId(r)), e = r.eff;
 	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === sceneId(r) ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
 	const iss = vmIssues(r);
 	const watched = r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";

@@ -13,8 +13,30 @@
 import { view, ageS, READ_TIMEOUT_MS } from "./core.js";
 
 // byUuid (Atlas Task 2 fix round 1): the workspace selection is keyed by uuid, so a guest renamed in Xen Orchestra is still
-// found (and followed) by its uuid; byName serves names typed or shown (search, chips, the mock-up's &vm=).
-export const fleet = { rows: [], byName: new Map(), byUuid: new Map(), networks: [], inventory: null, loadedAt: 0, error: null };
+// found (and followed) by its uuid. byId (Atlas Task 16): every row by its identity, guestId() below (the fleet's row keys, ticks,
+// cursor and open row, the inspector's prev/next). byName maps a name to ONE row (the last read with it, so a shared name hides a
+// guest): it serves only names typed or shown (search, richtext's "find <name>", which select nothing: ruling 001-01). Anything
+// that selects or opens from a bare name goes through resolveName(), which answers only for a name exactly one guest carries.
+export const fleet = { rows: [], byName: new Map(), byUuid: new Map(), byId: new Map(), networks: [], inventory: null, loadedAt: 0, error: null };
+
+/** A guest's identity in the console (Atlas Task 16, Codex 003-02): its uuid. A row the model has no uuid for (Xen Orchestra gives
+ *  every VM one; this is a guard, not a known case) is "name:<name>", as the scene's sceneId: two such rows sharing a name would
+ *  share an identity, which is the accepted limit of that guard. Pure. */
+export const guestId = (r) => (typeof r?.uuid === "string" && r.uuid ? r.uuid : `name:${r?.name}`);
+
+/**
+ * Resolve a bare name to ONE guest (Atlas Task 16; spec §12 001-01 "find, not identity"). Used only where nothing but a name is
+ * known (the mock-up's &vm=, a selection without a uuid); never where a uuid is known (a uuid that no longer resolves fails closed:
+ * "removed / not found", final review B1). → { row, count, why }: the row when exactly one guest of `rows` carries the name (why
+ * null); otherwise row null, count the number of guests carrying it, and why in words: "2 guests named web-01" or "no guest named
+ * web-09", for the notice line or the inspector. Pure over its inputs (defaults to the fleet model's rows).
+ */
+export function resolveName(name, rows = fleet.rows) {
+	const n = typeof name === "string" ? name : "";
+	const hits = n ? rows.filter((r) => r?.name === n) : [];
+	if (hits.length === 1) return { row: hits[0], count: 1, why: null };
+	return { row: null, count: hits.length, why: hits.length ? `${hits.length} guests named ${n}` : `no guest named ${n || "(none)"}` };
+}
 
 /** Issue keys, in the order of the compliance strip. `label` is the strip's text, `hint` its tooltip. A VM counts
  *  once per issue, so the strip's figures are VM counts, worked out here so that they match the filter exactly. The
@@ -100,13 +122,17 @@ async function readFleet() {
 	const R = { timeoutMs: READ_TIMEOUT_MS }; // (C1/ST-5: the fleet job's reads end if the agent hangs)
 	const [vms, inventory, networks] = await Promise.all([view("vms", "", R), view("inventory", "", R).catch((e) => ({ error: e.message })), view("networks", "", R).catch(() => fleet.networks)]);
 	const invByUuid = new Map(), invByName = new Map();
-	for (const e of inventory?.vms ?? []) { if (e.uuid) invByUuid.set(e.uuid, e); invByName.set(e.vm, e); }
+	// Task 16: an inventory entry WITH a uuid joins only its own guest: a guest destroyed and rebuilt under the same name must not
+	// inherit the old guest's entry by name. Only an entry without a uuid joins by name, and then only a name one guest carries.
+	for (const e of inventory?.vms ?? []) { if (e.uuid) invByUuid.set(e.uuid, e); else invByName.set(e.vm, e); }
+	const xoNames = new Map(); for (const v of vms) xoNames.set(v.name, (xoNames.get(v.name) ?? 0) + 1);
 	fleet.inventory = inventory?.error ? null : inventory;
 	fleet.error = inventory?.error ?? null;
 	fleet.networks = networks;
-	fleet.rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? invByName.get(v.name)));
+	fleet.rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? (xoNames.get(v.name) === 1 ? invByName.get(v.name) : undefined)));
 	fleet.byName = new Map(fleet.rows.map((r) => [r.name, r]));
 	fleet.byUuid = new Map(fleet.rows.filter((r) => r.uuid).map((r) => [r.uuid, r]));
+	fleet.byId = new Map(fleet.rows.map((r) => [guestId(r), r]));
 	fleet.loadedAt = Date.now();
 	// Atlas Task 13: say that the names changed (chat.js removes "find <name>" buttons whose name has gone). Only here, when a
 	// read lands: nothing at import (units tests import the console's pure modules in Node).

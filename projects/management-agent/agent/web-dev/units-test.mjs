@@ -256,6 +256,25 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	check("chart scope: releaseBlocks with no DOM root gives nothing back and does not throw", sc.used === 4);
 }
 
+// ---- Atlas Task 16: guest identity (model.js resolveName and guestId; Codex 003-02, ruling 001-01 "find, not identity") ---------
+// A bare name selects or opens a guest only when EXACTLY one guest carries it; otherwise nothing, with the reason in words. A row's
+// identity is its uuid (a row the model has no uuid for: "name:<name>", as the scene's sceneId).
+{
+	const M = await import("../web/model.js");
+	const a = { name: "web-01", uuid: "00000001-0000-4000-8000-000000000001" }, b = { name: "web-01", uuid: "00000002-0000-4000-8000-000000000002" };
+	const c = { name: "db-01", uuid: "00000003-0000-4000-8000-000000000003" }, d = { name: "old-01", uuid: null };
+	const rows = [a, b, c, d];
+	const one = M.resolveName("db-01", rows), two = M.resolveName("web-01", rows), none = M.resolveName("web-09", rows);
+	check("resolveName: a unique name resolves to its one guest", one.row === c && one.count === 1 && one.why === null, JSON.stringify(one));
+	check("resolveName: a shared name resolves to NOTHING and says '2 guests named web-01'", two.row === null && two.count === 2 && two.why === "2 guests named web-01", JSON.stringify(two));
+	check("resolveName: an unknown name resolves to nothing and says so", none.row === null && none.count === 0 && none.why === "no guest named web-09", JSON.stringify(none));
+	const odd = [null, undefined, "", 42, {}, "constructor", "__proto__"].map((n) => M.resolveName(n, rows));
+	check("resolveName: a non-string, empty or inherited-looking name resolves to nothing and never throws", odd.every((x) => x.row === null && typeof x.why === "string"), JSON.stringify(odd));
+	check("resolveName: three guests sharing a name are counted", M.resolveName("web-01", [a, b, { ...a, uuid: "x" }]).why === "3 guests named web-01");
+	check("resolveName: with no rows given it reads the fleet model (empty before the first read)", M.resolveName("web-01").row === null && M.resolveName("web-01").count === 0);
+	check("guestId: a row's identity is its uuid, else name:<name> (the scene's sceneId)", M.guestId(a) === a.uuid && M.guestId(b) !== M.guestId(a) && M.guestId(d) === "name:old-01" && M.guestId({ name: "x", uuid: "" }) === "name:x");
+}
+
 // ---- Atlas Task 15: the two wave A unit suites run as part of this one (one command for the "pure web modules" row) ----------------
 // richtext-units-test.mjs (Task 12: parseRich, linkTarget, langOf, tokenise) and chartblock-units-test.mjs (Task 14: the chart
 // spec, caption, window, budget, coverage and load with a fake fetch) keep their own files and can still run alone; here each runs

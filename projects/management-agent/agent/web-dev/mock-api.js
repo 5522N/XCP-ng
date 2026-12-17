@@ -312,6 +312,8 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/view/digest" || p === "/api/view/digests") return mockDigest(p, url);
 		const verb = p.match(/^\/api\/view\/([a-z-]+)$/)?.[1];
 		if (simFailing.has(verb)) return json({ error: `mock: /api/view/${verb} failing on purpose (test)` }, 502);
+		// Task 16: the broker's vmByName answers 409 "more than one VM is called <name>" for a name two VMs share; the mock does too.
+		if (["vm", "vm-inventory", "vm-stats", "vm-activity"].includes(verb) && name && MOCK_VMS.filter((x) => x.name === name).length > 1) return json({ error: `more than one VM is called ${name}` }, 409);
 		switch (verb) {
 			case "vms": return json(MOCK_VMS);
 			case "inventory": return json({ ...MOCK_INVENTORY, running: Date.now() < refresh.runningUntil });
@@ -612,6 +614,18 @@ export function storageFail(on, proto = globalThis.Storage?.prototype) {
 }
 /** Test hook: delete a VM from the fixtures (as if destroyed while the console is open). */
 export function removeVm(vm) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const i = a.findIndex((x) => (x.name ?? x.vm) === vm); if (i >= 0) a.splice(i, 1); } return true; }
+/** Test hooks (Atlas Task 16): rename one guest, addressed by uuid (two guests may share a name), and replace one with a NEW guest
+ *  (a fresh uuid) under the same name: the old one is destroyed and another is built in its place. → the new uuid, or null. */
+export function renameVmUuid(uuid, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) for (const x of a) if (x.uuid === uuid) { if ("name" in x) x.name = to; else x.vm = to; } return true; }
+export function replaceVm(uuid) {
+	const i = MOCK_VMS.findIndex((v) => v.uuid === uuid);
+	if (i < 0) return null;
+	const nu = crypto.randomUUID();
+	MOCK_VMS.splice(i, 1, { ...structuredClone(MOCK_VMS[i]), uuid: nu });
+	const j = MOCK_INVENTORY.vms.findIndex((e) => e.uuid === uuid);
+	if (j >= 0) MOCK_INVENTORY.vms.splice(j, 1, { ...structuredClone(MOCK_INVENTORY.vms[j]), uuid: nu });
+	return nu;
+}
 /** Test hook (Atlas Task 2 fix round 1): rename a VM in the fixtures (XO list and inventory), keeping its uuid, so the next
  *  refresh shows the same guest under a new name. */
 export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const x = a.find((v) => (v.name ?? v.vm) === from); if (x) { if ("name" in x) x.name = to; else x.vm = to; } } return true; }

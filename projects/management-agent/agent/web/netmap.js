@@ -20,7 +20,7 @@ export async function renderNetwork() {
 	const nets = (fleet.networks ?? []).filter((n) => n.bridge !== "xenapi");
 	const chip = (r, n) => {
 		const others = r.networks.filter((x) => x.network_uuid !== n.uuid).map((x) => x.network);
-		return h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}${r.issues.includes("attention") ? " attn" : ""}`, onclick: () => hooks.openInspector(r.name),
+		return h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}${r.issues.includes("attention") ? " attn" : ""}`, onclick: () => hooks.openInspector({ uuid: typeof r.uuid === "string" ? r.uuid : null, name: r.name }), // (Task 16: by uuid, never by name)
 			title: `${r.name} · ${r.power}${r.ip ? ` · ${r.ip}` : ""}${others.length ? ` · also on ${others.join(", ")}` : ""}${r.issues.includes("attention") ? " · needs attention" : ""}` },
 		h("span", { class: `pstate ${String(r.power).toLowerCase()}`, "aria-hidden": "true" }), r.name, others.length ? h("span", { class: "mh", "aria-label": `also on ${others.length} other networks`, text: "⇄" }) : null);
 	};
