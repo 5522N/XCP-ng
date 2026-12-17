@@ -92,6 +92,19 @@ check("agentWord: a failed run reads 'stopped: <reason>'", L.agentWord({ busy: f
 check("agentWord: no live summary is unknown; with the stream down it says so",
 	L.agentWord(null) === "unknown" && L.agentWord(null, "reconnecting") === "unknown (stream reconnecting)" && L.agentWord(null, "offline") === "unknown (stream offline)" && L.agentWord(null, "live") === "unknown");
 check("agentWord: control characters in a reason become spaces", L.agentWord({ busy: false, failure: "a\nb" }) === "stopped: a b");
+// Final review A3 (PAR-1, TST-6): a parked change tool ("sleeping") reads "waiting for approval"; a call parked on its child tasks
+// (pi-durable's "waiting") reads "waiting", and its strip row is "children", never "running" or the approval wording.
+check("agentWord: a sleeping tool reads 'waiting for approval'; a tool waiting on child tasks reads 'waiting'",
+	L.agentWord({ busy: true, tools: [{ name: "vm_exec", status: "running" }, { name: "x", status: "sleeping" }] }) === "waiting for approval"
+	&& L.agentWord({ busy: true, tools: [{ name: "x", status: "waiting" }] }) === "waiting" && L.agentWord({ busy: true, tools: [{ name: "x", status: "pending" }] }) === "working"
+	&& L.agentWord({ busy: true, compacting: "threshold", tools: [{ name: "x", status: "sleeping" }] }) === "compacting",
+	L.agentWord({ busy: true, tools: [{ name: "x", status: "sleeping" }] }));
+{
+	const r = L.toolRows(new Map(), { busy: true, tools: [{ name: "spawn", status: "waiting" }, { name: "vm_clean_reboot", status: "sleeping" }] }, 5);
+	check("toolRows: a tool waiting on child tasks is 'children', a sleeping one 'waiting'", r.get("spawn")?.status === "children" && r.get("vm_clean_reboot")?.status === "waiting", JSON.stringify([...r]));
+}
+check("agentConsequential: only idle is not consequential (busy, stopped, unknown are)",
+	!L.agentConsequential({ busy: false }) && L.agentConsequential({ busy: true }) && L.agentConsequential({ busy: false, failure: "x" }) && L.agentConsequential(null));
 
 // ---- Task 11: drafts.js, the per-conversation drafts (storage injected, clock injected) and the send's pure rules -------------
 // A fake store (a Map behind getItem/setItem/removeItem) and a clock the checks move by hand.

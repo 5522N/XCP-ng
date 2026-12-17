@@ -58,7 +58,7 @@
   </div>
   <div class="status-chips" id="status-tags" aria-live="polite">
     <button type="button" class="tag muted chip" id="reviews-btn" data-rank="10" aria-expanded="false" aria-controls="reviews-tray">reviews · 0</button>
-    <span class="tag chip" id="chip-window" data-rank="20" hidden></span>
+    <button type="button" class="tag chip" id="chip-window" data-rank="20" aria-expanded="false" aria-controls="window-detail" hidden></button>
     <button type="button" class="tag bad chip" id="watch-tag" data-rank="40" hidden></button>
     <span class="tag muted chip" id="chip-lock" data-rank="30">lock · …</span>
     <span class="tag chip" id="chip-health" data-rank="50">health · …</span>
@@ -72,6 +72,10 @@
     <div class="reviews-note" role="status" hidden></div>
     <section class="approvals" id="approvals" aria-label="Approvals"></section>
   </section>
+  <!-- Final review A5 (Codex 003-06): the window chip is a disclosure button; this panel names each open delegated window's
+       conversation, the guests it may change and when it ends (local time), and says when the list is stale (A1). Out of the
+       row's flow like the tray (the row clips). runtime.js fills it with text only. -->
+  <section class="menu window-detail" id="window-detail" aria-label="Delegated windows" hidden></section>
   <div class="menu-wrap more-chips">
     <button type="button" class="tag muted chip-more" id="chip-more" aria-expanded="false" aria-controls="chip-overflow" title="Status chips that do not fit the header" hidden>+0</button>
     <div class="menu chip-overflow" id="chip-overflow" role="group" aria-label="More status" hidden></div>

@@ -540,6 +540,7 @@ export function openConversation(name) {
 	attach(v); evict();
 	shownAt.set(name, Date.now());
 	st.stream?.close(); st.stream = null; st.retryMs = 3000;
+	setStream("connecting"); // (final review A7, ST-8: the previous stream's "live" is never kept for this one)
 	// The new stream's first live event says what the agent is doing in this conversation (a parked tool in it pulses the reviews
 	// count again); until then the strip and the chips say unknown.
 	resetActivity(name);
@@ -560,6 +561,7 @@ function openNewConversation(name) {
 	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks st.stream, and must not open a
 	// stream for this name before the first message has created it (review finding 1, E080).
 	st.stream = null; st.retryMs = 3000; st.live = null;
+	setStream("none"); // (A7: a new name has no stream until its first message creates the conversation)
 	resetActivity(name); // (no stream yet: nothing runs in it)
 	T.append(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
 	$("#conv-title").textContent = name; $("#prompt").focus();

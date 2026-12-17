@@ -2,21 +2,31 @@
 // phase 1 Task 4; spec §12, review 001-07).
 //
 // The runtime pair (one button, #runtime-btn, which opens the evidence panel #evidence):
-//   #chip-stream  the conversation stream: "stream · live", "stream · reconnecting since HH:MM" (from the first error until the
-//                 stream opens again), "stream · offline since HH:MM" (closed, and the agent did not answer). app.js reports
-//                 the stream's state (setStream) and every event on it (noteStreamEvent).
+//   #chip-stream  the conversation stream: "stream · live", "stream · reconnecting" (from the first error until the stream opens
+//                 again), "stream · offline" (closed, and the agent did not answer), "stream · connecting" (a conversation was just
+//                 opened: the previous stream's "live" is never kept, final review A7) and "stream · none" (a new name: no stream
+//                 until its first message). "since HH:MM" is in the chip's title and the evidence, not in the chip (final review
+//                 A6, TRI-2: the short word keeps ruling FR-A3's cap of two folded chips at 1440 px while it reconnects). chat.js
+//                 reports the stream's state (setStream) and every event on it (noteStreamEvent).
 //   #chip-agent   the agent as the stream's "live" events say, in chat-logic.js agentWord()'s words (Atlas Task 10: the activity
 //                 strip and the dock's #run-state use the same): "agent · idle", "agent · working", "agent · compacting", "agent ·
-//                 retrying", "agent · stopped: <reason>" (the reason shortened, whole in the title and the evidence); "agent ·
-//                 unknown" until a live event has arrived on the current stream, and "agent · unknown (stream reconnecting)" (or
-//                 offline) while the stream is down: a stream that errored forgets the last state (activity.js: setAgent(null)).
+//                 retrying", "agent · waiting for approval" (a parked change tool), "agent · waiting" (a call parked on child
+//                 tasks), "agent · stopped: <reason>" (the reason shortened, whole in the title and the evidence); "agent ·
+//                 unknown" until a live event has arrived on the current stream, and while the stream is down (the stream chip
+//                 beside it says why; the dock's #run-state says "unknown (stream reconnecting)"): a stream that errored forgets
+//                 the last state (activity.js: setAgent(null)). Painted at most 4 times a second (the strip's throttle, ST-3).
 // The status chips (#status-tags), each a fixed element of index.html:
 //   #reviews-btn (reviews.js: the pending count; it opens the reviews tray; Atlas Task 5, ruling T5-a: it replaced #approval-tag),
 //   #chip-window (the open delegated windows, read by approvals.js), #watch-tag (the duties not ok),
 //   #chip-lock (the ops lock and its holder), #chip-health (the host checks), #chip-model (the agent's model).
-// Room (ruling T3-a): when the chips do not all fit the header, the least urgent (highest data-rank; the mock-up's own tag first)
-// step aside, one at a time, into +N (#chip-more), a disclosure that lists them; a chip is never clipped or silently hidden.
-// The stream chip never steps aside; the agent chip is the first to (ruling T4-a's fold order: agent, model, then the rest).
+// Room (ruling T3-a; fold order ruling FR-A3, which supersedes T4-a's ranks): when the chips do not all fit the header, they step
+// aside one at a time into +N (#chip-more), a disclosure that lists them; a chip is never clipped or silently hidden. First the
+// model, then the agent chip ONLY while idle, then health, then the stream chip's word is shortened (it never folds), then the
+// consequential agent chip's word is compacted ("agent · approval" for "waiting for approval", "agent · stopped" for "stopped:
+// <reason>"; the whole word stays in its title, +N, the dock's #run-state and the evidence), then any extra (the mock-up's tag). Reviews, window, lock, the Watch problems and the agent chip while consequential (busy, waiting,
+// retrying, stopped, unknown) are never folded at the widths the header is laid out for (1440 px and up); only a narrower window
+// folds them, as a last resort (agent, Watch, lock, window, reviews). +N shows the most severe state it hides, glyph and word
+// ("+3 · ▲ 1 warning"; final review A4), and its list is rebuilt only when what it lists changed, keeping the keyboard focus.
 //
 // Shared reads (poll.js jobs; their answers kept in panels.js's panelCache with the read time in panelCache.at, so the scene and
 // the evidence use the same copy): /api/status 60 s (model, busy), lock 30 s, health 120 s, the Watch count 120 s (/api/watch with
@@ -34,51 +44,92 @@ import { $, h, api, view, kv, bar, hooks, disclosure } from "./core.js";
 import { every } from "./poll.js";
 import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
-import { agentWord as wordOf } from "./chat-logic.js";
+import { agentWord as wordOf, agentConsequential } from "./chat-logic.js";
 
 const hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
 /** One line of chip text: control characters replaced, at most `n` characters (… when cut). */
 const clip = (s, n) => { const t = String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " "); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 
-/** The runtime state the chips and the evidence show. */
-const rt = { stream: "connecting", streamAt: 0, since: 0, lastEvent: 0, live: null, liveAt: 0 };
+/** The runtime state the chips and the evidence show. lockFailedAt: when the newest lock read failed (null after a good one;
+ *  final review A1: the chip then says "lock · unknown", never the last answer as if current). */
+const rt = { stream: "connecting", streamAt: 0, since: 0, lastEvent: 0, live: null, liveAt: 0, lockFailedAt: null };
 
 // ---- the chips -------------------------------------------------------------------------------------------------------------------
-function setChip(id, text, cls, title = "") {
-	const c = $(`#${id}`); if (!c) return;
-	// The lock and window chips hold their words in an inner span that CSS shortens with an ellipsis (ruling T4-a: the whole text
-	// is in the title, the +N list and the evidence panel); the other chips hold plain text.
-	if (id === "chip-lock" || id === "chip-window") c.replaceChildren(h("span", { class: "chip-t", text })); else c.textContent = text;
-	c.className = `tag ${cls} chip`.replace(/\s+/g, " "); c.title = title;
+/**
+ * Show a chip's words, colour and title (and `long`, its whole form for the +N list), writing ONLY when one of them changed (final
+ * review D2/ST-3: a polite live region and the header's layout are touched only by a real change, not by every poll or live
+ * event); then lay the row out again. A chip folded under +N stays folded until relayout decides again. → true when it changed.
+ */
+function setChip(id, text, cls, title = "", long = null) {
+	const c = $(`#${id}`); if (!c) return false;
+	const want = [text, cls, title, long].join("\u0001");
+	if (c.__want === want) return false;
+	c.__want = want; c.__text = text; c.__long = long;
+	// The lock chip holds its words in an inner span that CSS shortens with an ellipsis (ruling T4-a: the whole text is in the
+	// title, the +N list and the evidence panel); the other chips hold plain text.
+	if (id === "chip-lock") c.replaceChildren(h("span", { class: "chip-t", text })); else c.textContent = text;
+	const off = c.classList.contains("chip-off");
+	c.className = `tag ${cls} chip${off ? " chip-off" : ""}`.replace(/\s+/g, " "); c.title = title;
 	relayout();
+	return true;
 }
+/** The stream chip's word per state, and the shortened word relayout puts in its place when the header has no room (FR-A3). */
+const STREAM_WORD = { live: "stream · live", reconnecting: "stream · reconnecting", offline: "stream · offline", connecting: "stream · connecting", none: "stream · none" };
+const STREAM_SHORT = { live: "stream · live", reconnecting: "stream · ↻", offline: "stream · off", connecting: "stream · …", none: "stream · none" };
 function paintStream() {
-	const word = rt.stream === "live" ? "stream · live" : rt.stream === "reconnecting" ? `stream · reconnecting since ${hhmm(rt.since)}` : rt.stream === "offline" ? `stream · offline since ${hhmm(rt.since)}` : "stream · connecting";
-	setChip("chip-stream", word, rt.stream === "live" ? "" : rt.stream === "offline" ? "bad" : rt.stream === "reconnecting" ? "warn" : "muted",
-		rt.lastEvent ? `last event ${hhmmss(rt.lastEvent)}` : "no event yet");
+	const since = rt.stream === "reconnecting" || rt.stream === "offline" ? `${rt.stream} since ${hhmm(rt.since)}` : rt.stream === "live" ? `live since ${hhmm(rt.since)}`
+		: rt.stream === "none" ? "a new conversation has no stream until its first message creates it" : "the stream of the conversation just opened is connecting";
+	setChip("chip-stream", STREAM_WORD[rt.stream] ?? STREAM_WORD.connecting, rt.stream === "live" ? "" : rt.stream === "offline" ? "bad" : rt.stream === "reconnecting" ? "warn" : "muted",
+		`${since} · ${rt.lastEvent ? `last event ${hhmmss(rt.lastEvent)}` : "no event yet"}`);
 }
 // The agent's word: from the live summary, or "unknown (stream reconnecting)" while the stream is down and no live event has come.
 const agentWord = () => wordOf(rt.live, rt.stream);
-// The chip is the first to step aside into +N when the header is short (ruling T4-a), so a long "stopped: <reason>" is shortened
-// there (48 characters) to keep it on show more often; its title, +N entry and the evidence have it whole. The Agent dock's
-// #run-state tag (Atlas Task 10) shows the same word, painted here from the same state so the two never disagree.
+// The chip folds under +N only while idle (ruling FR-A3); a long "stopped: <reason>" is cut at 48 characters, and relayout shows its
+// compact form when the header has no room; its title, +N entry and the evidence have it whole. The Agent dock's #run-state tag
+// (Atlas Task 10) shows the same word, painted here from the same state so the two never disagree.
 function paintAgent() {
 	const w = agentWord();
-	setChip("chip-agent", `agent · ${clip(w, 48)}`, rt.live?.busy ? "live" : rt.live?.failure ? "bad" : !rt.live && (rt.stream === "reconnecting" || rt.stream === "offline") ? "warn" : "muted",
-		rt.live ? `${w}: from the stream's live events, ${hhmmss(rt.liveAt)}` : "no live event on the current stream yet");
+	// While the stream is down the chip says only "unknown" (the stream chip beside it says why; the dock's #run-state and the
+	// title keep the whole word). A parked change tool ("waiting for approval") is an attention state, as the reviews count is.
+	const down = !rt.live && (rt.stream === "reconnecting" || rt.stream === "offline");
+	const cls = w === "waiting for approval" ? "warn" : rt.live?.busy ? "live" : rt.live?.failure ? "bad" : down ? "warn" : "muted";
+	// (no clock time in the title: it would change on every live event and re-lay the header; the evidence panel has the time)
+	// The compact form relayout shows when the header has no room for the whole word (FR-A3: a consequential agent chip is never
+	// folded, so it is shortened instead): at most 16 characters, the whole word in the title, +N, #run-state and the evidence.
+	// (Set before setChip: its relayout uses it.)
+	const chip = $("#chip-agent");
+	if (chip) chip.__short = down ? "agent · unknown" : w === "waiting for approval" ? "agent · approval" : w.startsWith("stopped:") ? "agent · stopped" : w.startsWith("unknown") ? "agent · unknown" : `agent · ${clip(w, 8)}`;
+	setChip("chip-agent", down ? "agent · unknown" : `agent · ${clip(w, 48)}`, cls,
+		rt.live ? `${w}: from the stream's live events` : down ? `${w}: the last state is not kept while the stream is down` : "no live event on the current stream yet", `agent · ${w}`);
 	const tag = $("#run-state");
 	// (cut as the chip is: the dock head has one line for the title, the switcher and this tag; the title has it whole)
-	if (tag) { tag.textContent = clip(w, 48); tag.className = rt.live?.busy ? "tag live" : rt.live?.failure ? "tag bad" : "tag muted"; tag.title = rt.live ? w : ""; }
+	if (tag) {
+		const t = clip(w, 48), c = `tag ${cls}`, ti = rt.live ? w : "";
+		if (tag.textContent !== t) tag.textContent = t;
+		if (tag.className !== c) tag.className = c;
+		if (tag.title !== ti) tag.title = ti;
+	}
+}
+// ST-3 (final review D7): the agent chip and the header's layout follow the live events at most every AGENT_PAINT_MS (the
+// activity strip's own throttle, activity.js PAINT_MS), one timer, painting the newest state when it fires.
+const AGENT_PAINT_MS = 250;
+const agentPaint = { at: -Infinity, timer: 0 };
+function scheduleAgent() {
+	if (agentPaint.timer) return;
+	const run = () => { agentPaint.timer = 0; agentPaint.at = performance.now(); paintAgent(); if (!$("#evidence")?.hidden) paintEvidence(); };
+	const left = agentPaint.at + AGENT_PAINT_MS - performance.now();
+	if (left <= 0) run(); else agentPaint.timer = setTimeout(run, left);
 }
 
 /**
- * The conversation stream's state: "live" (open), "reconnecting" (an error; the browser or app.js reopens it) or "offline"
- * (closed and the agent did not answer). `at` is when it changed; "since" stays at the first error until the stream is live again.
+ * The conversation stream's state: "live" (open), "reconnecting" (an error; the browser or chat.js reopens it), "offline" (closed
+ * and the agent did not answer), "connecting" (a conversation was just opened: its stream is not open yet) or "none" (a new name
+ * with no stream yet). `at` is when it changed; "since" stays at the first error until the stream is live again.
  */
 export function setStream(state, at = Date.now()) {
-	if (!["live", "reconnecting", "offline"].includes(state)) return;
-	if (state === "live") rt.since = at;
+	if (!["live", "reconnecting", "offline", "connecting", "none"].includes(state)) return;
+	if (state === "live" || state === "connecting" || state === "none") rt.since = at;
 	else if (rt.stream === "live" || rt.stream === "connecting" || !rt.since) rt.since = at;
 	rt.stream = state; rt.streamAt = at;
 	paintStream(); paintAgent(); paintEvidence(); // (the agent chip names the stream while no live event has come)
@@ -86,19 +137,30 @@ export function setStream(state, at = Date.now()) {
 /** An event arrived on the stream (entries, live, gap): the evidence's "last event". */
 export function noteStreamEvent(at = Date.now()) { rt.lastEvent = at; if (!$("#evidence")?.hidden) paintEvidence(); }
 /** The agent's live summary from the stream ({ busy, failure, … }), or null when it is not known (no live event yet). */
-export function setAgent(live) { rt.live = live && typeof live === "object" ? live : null; rt.liveAt = Date.now(); paintAgent(); if (!$("#evidence")?.hidden) paintEvidence(); }
+export function setAgent(live) { rt.live = live && typeof live === "object" ? live : null; rt.liveAt = Date.now(); scheduleAgent(); }
 
+const holderOf = (l) => (l.patch_run ? "patch run" : String(l.info?.holder ?? "held"));
+/** The lock chip. A failed read never keeps the last answer as current (final review A1, Codex 003-01): "lock · unknown", with
+ *  when the read failed and what the last good read said in the title. */
 function paintLock() {
 	const l = panelCache.lock;
+	if (rt.lockFailedAt !== null) {
+		const last = l ? `last good read ${hhmm(panelCache.at.lock)}: ${l.held ? `held by ${holderOf(l)}` : "free"}` : "no good read yet";
+		const title = `the operation lock could not be read at ${hhmm(rt.lockFailedAt)}; ${last}`;
+		setChip("chip-lock", "lock · unknown", "warn", title, `lock · unknown (${title})`);
+		return;
+	}
 	if (!l) return;
-	const holder = l.patch_run ? "patch run" : String(l.info?.holder ?? "held");
-	setChip("chip-lock", l.held ? `lock · ${clip(holder, 120)}` : "lock · free", l.held ? "live" : "muted", l.held ? `lock held by ${holder}` : "the operation lock is free");
+	const holder = holderOf(l);
+	setChip("chip-lock", l.held ? `lock · ${clip(holder, 120)}` : "lock · free", l.held ? "live" : "muted", l.held ? `lock held by ${holder}` : "the operation lock is free", l.held ? `lock · ${holder}` : "lock · free");
 }
 function paintHealth(failed) {
 	if (failed) { setChip("chip-health", "health · unknown", "bad", "the broker or Xen Orchestra did not answer"); return; }
 	const hl = panelCache.health; if (!hl) return;
 	const checks = (hl.checks ?? []).filter((c) => c.result !== "INFO"), pass = checks.filter((c) => c.result === "PASS").length;
-	setChip("chip-health", `health · ${pass}/${checks.length}`, pass === checks.length ? "" : "bad", `checked ${String(hl.checked_at ?? "").slice(0, 16).replace("T", " ")}`);
+	// (TRI-5: the check time in local time, as the rest of the console)
+	const at = Date.parse(hl.checked_at ?? "");
+	setChip("chip-health", `health · ${pass}/${checks.length}`, pass === checks.length ? "" : "bad", Number.isFinite(at) ? `checked ${new Date(at).toLocaleDateString("en-GB")} ${hhmm(at)}` : "check time unknown");
 }
 function paintModel(failed) {
 	if (failed) { setChip("chip-model", "model · unknown", "bad", "the agent did not answer /api/status"); return; }
@@ -108,55 +170,122 @@ function paintModel(failed) {
 /** The Watch chip: the duties that are not ok (from this module's read, or the Watch tab's own: hooks.setWatchCount). */
 function setWatchCount(bad) {
 	const t = $("#watch-tag"); if (!t) return;
-	t.hidden = !bad; t.textContent = bad ? `watch · ${bad}` : "";
+	// (written only on change: the row is a live region's neighbour and every write re-lays the header; D2)
+	const text = bad ? `watch · ${bad}` : "";
+	if (t.hidden === !bad && t.textContent === text) return;
+	t.hidden = !bad; t.textContent = text; t.__text = text;
 	relayout();
 }
-/** The delegated-window chip from approvals.js's read of the open windows. */
-function paintWindows(wins) {
+/** One delegated window in words: its conversation, the guests it may change and when it ends (local time; TRI-5). */
+const windowWords = (w) => {
+	const end = Date.parse(w?.end ?? "");
+	return `"${clip(w?.conversation, 80)}" may change ${(Array.isArray(w?.vms) ? w.vms : []).map((v) => clip(v?.name, 64)).join(", ") || "no guest named"} without asking until ${Number.isFinite(end) ? hhmm(end) : "an unknown time"}`;
+};
+/**
+ * The delegated-window chip, from approvals.js's read of the open windows (final review A1 and A5). "window · <count>" in full
+ * while the last read was good and listed any (hidden when it listed none: a good empty answer); "window · unknown" (warn) when
+ * the newest read failed, whatever the last good read said, with that read's time and count in the title. The chip is a
+ * disclosure: #window-detail names each window (conversation, guests, end), marked stale after a failed read.
+ */
+function paintWindows() {
 	const c = $("#chip-window"); if (!c) return;
-	const list = Array.isArray(wins) ? wins : [];
-	c.hidden = !list.length;
-	c.replaceChildren(h("span", { class: "chip-t", text: list.length === 1 ? `window · ${clip(list[0].conversation, 48)}` : list.length ? `windows · ${list.length}` : "" }));
-	c.title = list.map((w) => `"${w.conversation}" may change ${(w.vms ?? []).map((v) => v.name).join(", ")} without asking until ${String(w.end ?? "").slice(11, 16)}`).join("; ");
-	relayout();
+	const list = Array.isArray(approvals.windows) ? approvals.windows : [], failed = approvals.windowsFailedAt !== null, good = approvals.windowsReadAt;
+	const stale = failed ? `the delegated windows could not be read at ${hhmm(approvals.windowsFailedAt)}; ${good !== null ? `last good read ${hhmm(good)}: ${list.length ? `${list.length} open then` : "none open then"}` : "no good read yet"}` : "";
+	const hide = !list.length && !failed;
+	if (c.hidden !== hide) c.hidden = hide;
+	setChip("chip-window", failed ? "window · unknown" : `window · ${list.length}`, failed ? "warn" : "", failed ? stale : list.map(windowWords).join("; "));
+	const box = $("#window-detail");
+	if (box) {
+		const sig = JSON.stringify([stale, list.map(windowWords)]);
+		if (box.__sig !== sig) {
+			box.__sig = sig;
+			box.replaceChildren(h("span", { class: "label", text: "| delegated windows" }),
+				...(stale ? [h("div", { class: "wd-stale", text: list.length ? `${stale}. The windows below are from that read and may have changed.` : stale })] : []),
+				...list.map((w) => h("div", { class: "wd-line", text: windowWords(w) })),
+				...(!list.length && !stale ? [h("div", { class: "hint", text: "no delegated window open" })] : []));
+		}
+	}
 }
 
 // ---- room: the chips that do not fit step aside into +N ------------------------------------------------------------------------
 let laying = false;
-/** Lay the chips out: all back on, then while the row overflows the least urgent chip on show steps aside (the mock-up's tag and
- *  unknown extras first, then by data-rank, highest first). +N then lists them. */
+/** The severity of a chip for +N: 3 a fault (bad), 2 attention (warn), 1 active (live, or an open delegated window), 0 quiet. */
+const severity = (c) => (c.classList.contains("bad") ? 3 : c.classList.contains("warn") ? 2 : c.classList.contains("live") || c.id === "chip-window" ? 1 : 0);
+const SEV_GLYPH = ["", "●", "▲", "✕"], SEV_WORD = ["", "active", "warning", "alert"], SEV_CLS = ["muted", "live", "warn", "bad"];
+/** A chip's whole words for the +N list (the lock's whole holder: setChip's `long`). */
+const fullOf = (c) => c.__long ?? c.textContent;
+/**
+ * Lay the chips out: all back on (and the stream and agent chips' whole words back), then while the row overflows take the next
+ * step of ruling FR-A3's order (see the header): fold the model; the agent chip if idle; health; shorten the stream chip's word;
+ * compact the agent chip's word; fold extras;
+ * then, only when that is still not enough (a window narrower than the header is laid out for), the consequential agent chip,
+ * the Watch problems, the lock, the window and the reviews. +N then names how many are folded and the most severe state among
+ * them, and lists them.
+ */
 function relayout() {
 	const box = $("#status-tags"), more = $("#chip-more"); if (!box || !more || laying) return;
 	laying = true;
 	try {
 		// The candidates: the agent chip (in the runtime pair) and the row's chips (the mock-up's own tag included, data-keep).
 		const inRow = [...box.children].filter((c) => c.classList.contains("chip") || c.dataset.keep !== undefined);
-		const chips = [$("#chip-agent"), ...inRow].filter(Boolean);
+		const agent = $("#chip-agent"), stream = $("#chip-stream");
+		const chips = [agent, ...inRow].filter(Boolean);
 		for (const c of chips) { c.classList.add("chip"); c.classList.remove("chip-off"); }
-		more.hidden = true;
-		// Ruling T4-a: the fold order is the agent chip, then the model, then the rest by data-rank (highest first; an unranked
-		// extra such as the mock-up's tag next); approvals, window and lock fold last of all.
-		const rank = (c) => (c.dataset.rank ? Number(c.dataset.rank) : 80);
-		const order = chips.filter((c) => !c.hidden).sort((x, y) => rank(y) - rank(x));
+		for (const c of [stream, agent]) if (c?.__text !== undefined && c.textContent !== c.__text) c.textContent = c.__text;
+		const byId = (id) => chips.find((c) => c.id === id && !c.hidden) ?? null;
+		const extras = inRow.filter((c) => !c.dataset.rank && !c.hidden);
 		const off = [];
+		const fold = (c) => { if (!c || c.hidden || off.includes(c)) return; c.classList.add("chip-off"); off.push(c); paintMore(more, off); };
+		const steps = [
+			() => fold(byId("chip-model")),
+			() => { if (!agentConsequential(rt.live)) fold(agent); },
+			() => fold(byId("chip-health")),
+			() => { const short = STREAM_SHORT[rt.stream]; if (stream && short && stream.textContent !== short) stream.textContent = short; },
+			() => { if (agent && !agent.classList.contains("chip-off") && agent.__short && agent.textContent !== agent.__short) agent.textContent = agent.__short; },
+			...extras.map((c) => () => fold(c)),
+			// Last resort (narrower than the header is laid out for): the never-folded set, least urgent first.
+			() => fold(agent), () => fold(byId("watch-tag")), () => fold(byId("chip-lock")), () => fold(byId("chip-window")), () => fold(byId("reviews-btn")),
+		];
 		// Overflowing: the row scrolls, or a chip on show ends past the row's edge (sub-pixel widths: scrollWidth is rounded).
 		const over = () => { const edge = box.getBoundingClientRect().right + 0.5; return box.scrollWidth > box.clientWidth || inRow.some((c) => !c.hidden && !c.classList.contains("chip-off") && c.getBoundingClientRect().right > edge); };
-		while (order.length && over()) {
-			const c = order.shift(); c.classList.add("chip-off"); off.push(c);
-			more.hidden = false; more.textContent = `+${off.length}`;
-		}
-		// +N lists them in the header's order, each with its full words (a chip's title carries the long form: the lock's whole
-		// holder); a button chip's entry does what the chip does, the agent's opens the evidence. A lock chip on show but
-		// shortened by its ellipsis adds one detail line with its whole holder.
-		const listed = chips.filter((c) => off.includes(c));
-		const full = (c) => (c.id === "chip-lock" && c.title ? `lock · ${c.title.replace(/^lock held by /, "")}` : c.textContent);
-		const lk = $("#chip-lock"), lkT = lk?.querySelector(".chip-t");
-		const lockCut = lk && !off.includes(lk) && lkT && lkT.scrollWidth > lkT.clientWidth + 1;
-		$("#chip-overflow").replaceChildren(...listed.map((c) => h("button", { type: "button", class: "nav-item ov-item", title: c.title || null, text: full(c),
-			onclick: () => { showOverflow(false); if (c.id === "chip-agent") $("#runtime-btn")?.click(); else if (c.tagName === "BUTTON") c.click(); } })),
-			...(lockCut ? [h("div", { class: "ov-detail", text: lk.title })] : []));
+		paintMore(more, off);
+		for (const step of steps) { if (!over()) break; step(); }
+		paintOverflow(chips.filter((c) => off.includes(c)));
 		if (!off.length) showOverflow(false);
 	} finally { laying = false; }
+}
+/** +N: hidden with nothing folded; else "+N", and the most severe folded state as a glyph and a word ("+3 · ▲ 1 warning"), its
+ *  colour class, and a spoken name (A11Y-9). Text written only on change. */
+function paintMore(more, off) {
+	const hide = !off.length;
+	if (more.hidden !== hide) more.hidden = hide;
+	const worst = off.reduce((m, c) => Math.max(m, severity(c)), 0), k = off.filter((c) => severity(c) === worst).length;
+	const what = worst ? `${k} ${SEV_WORD[worst]}${k > 1 && worst > 1 ? "s" : ""}` : "";
+	const text = worst ? `+${off.length} · ${SEV_GLYPH[worst]} ${what}` : `+${off.length}`;
+	if (more.textContent !== text) more.textContent = text;
+	const cls = `tag ${SEV_CLS[worst]} chip-more`;
+	if (more.className !== cls) more.className = cls;
+	const label = `${off.length} more status chip${off.length === 1 ? "" : "s"}${worst ? `, ${what}` : ""}`;
+	if (more.getAttribute("aria-label") !== label) more.setAttribute("aria-label", label);
+}
+/**
+ * The +N list: the folded chips in the header's order, each with its whole words (a button chip's entry does what the chip
+ * does; the agent's opens the evidence), and one detail line with the lock's whole holder when the lock is on show but cut by its
+ * ellipsis. Rebuilt ONLY when its contents changed (final review A4, Codex H4): a focused entry is never destroyed by a refresh,
+ * and when it must be rebuilt the focus goes back to the entry of the same chip.
+ */
+function paintOverflow(listed) {
+	const list = $("#chip-overflow"); if (!list) return;
+	const lk = $("#chip-lock"), lkT = lk?.querySelector(".chip-t");
+	const lockCut = lk && !listed.includes(lk) && lkT && lkT.scrollWidth > lkT.clientWidth + 1;
+	const sig = JSON.stringify([listed.map((c) => [c.id, fullOf(c), c.title]), lockCut ? lk.title : null]);
+	if (list.__sig === sig) return;
+	list.__sig = sig;
+	const had = list.contains(document.activeElement) ? document.activeElement.dataset.for ?? null : null;
+	list.replaceChildren(...listed.map((c) => h("button", { type: "button", class: "nav-item ov-item", "data-for": c.id || null, title: c.title || null, text: fullOf(c),
+		onclick: () => { showOverflow(false); if (c.id === "chip-agent") $("#runtime-btn")?.click(); else if (c.tagName === "BUTTON") c.click(); } })),
+		...(lockCut ? [h("div", { class: "ov-detail", text: lk.title })] : []));
+	if (had) (list.querySelector(`[data-for="${CSS.escape(had)}"]`) ?? $("#chip-more"))?.focus({ preventScroll: true });
 }
 
 // ---- disclosures: the evidence panel and +N -------------------------------------------------------------------------------------
@@ -178,7 +307,8 @@ function paintEvidence() {
 		row("agent", "agent", `${agentWord()} (the stream's live events${rt.live ? `, ${hhmmss(rt.liveAt)}` : ""})`),
 		row("busy", "busy", s && typeof s.busy === "boolean" ? `${s.busy ? "yes" : "no"} (/api/status, read ${hhmmss(at("status"))})` : s ? `not reported (/api/status, read ${hhmmss(at("status"))})` : "unknown (/api/status not read yet)"),
 		row("model", "model", s ? `${String(s.model ?? "unknown")} (read ${hhmmss(at("status"))})` : "unknown"),
-		row("lock", "lock", l ? (l.held ? `held by ${l.patch_run ? "the patch run" : String(l.info?.holder ?? "unknown")} (read ${hhmmss(at("lock"))})` : `free (read ${hhmmss(at("lock"))})`) : "not read yet"),
+		row("lock", "lock", rt.lockFailedAt !== null ? `unknown: the read failed at ${hhmmss(rt.lockFailedAt)}${l ? ` (last good read ${hhmmss(at("lock"))}: ${l.held ? "held" : "free"})` : ""}`
+			: l ? (l.held ? `held by ${l.patch_run ? "the patch run" : String(l.info?.holder ?? "unknown")} (read ${hhmmss(at("lock"))})` : `free (read ${hhmmss(at("lock"))})`) : "not read yet"),
 		h("div", { class: "section-label", text: "recent executed plans" }),
 		executed.length ? h("div", { class: "ev-plans" }, executed.map((p) => {
 			const v = verification(p), end = endOf(p);
@@ -190,7 +320,8 @@ function paintEvidence() {
 const shared = () => document.dispatchEvent(new Event("vmh:shared"));
 const keep = (k, v) => { panelCache[k] = v; panelCache.at[k] = Date.now(); };
 async function readStatus() { try { keep("status", await api("/api/status")); paintModel(false); } catch { paintModel(true); } paintEvidence(); shared(); }
-async function readLock() { try { keep("lock", await view("lock")); paintLock(); } catch { /* the last answer stays */ } paintEvidence(); shared(); }
+// (A failed lock read keeps the last answer in panelCache for the evidence's "last good read", but the chip says unknown: A1.)
+async function readLock() { try { keep("lock", await view("lock")); rt.lockFailedAt = null; } catch { rt.lockFailedAt = Date.now(); } paintLock(); paintEvidence(); shared(); }
 async function readHealth() { try { keep("health", await view("health")); paintHealth(false); } catch { paintHealth(true); } shared(); }
 async function readWatch() {
 	try { const w = await api("/api/watch?items=1"); keep("watch", w); setWatchCount(Object.values(w?.status ?? {}).filter((s) => s && !s.ok).length); } catch { /* the last count stays */ }
@@ -211,6 +342,12 @@ async function readHost() {
 	} catch { /* the last summary stays */ }
 	shared();
 }
+/** Hang a header panel (absolute, under .top) with its right edge under the anchor's (the folded anchor: under +N). */
+function placeUnder(panel, anchor) {
+	const top = panel?.offsetParent; if (!panel || !top) return;
+	const a = anchor && anchor.getClientRects().length ? anchor : $("#chip-more") ?? anchor;
+	panel.style.setProperty("--tray-right", `${Math.round(Math.max(8, top.getBoundingClientRect().right - (a?.getBoundingClientRect().right ?? 0)))}px`);
+}
 /** Re-read every runtime source now (status, lock, health, the Watch count, host). */
 export async function refreshChips() { await Promise.all([readStatus(), readLock(), readHealth(), readWatch(), readHost()]); }
 
@@ -223,6 +360,8 @@ export function initRuntime() {
 	$("#watch-tag")?.addEventListener("click", () => hooks.showTab("watch"));
 	disclosure($("#runtime-btn"), $("#evidence"), paintEvidence);
 	showOverflow = disclosure($("#chip-more"), $("#chip-overflow"));
+	// The window chip's detail (A5): under the chip, or under +N while the chip is folded.
+	disclosure($("#chip-window"), $("#window-detail"), () => placeUnder($("#window-detail"), $("#chip-window")));
 	// The mock-up adds its own tag to the row (data-keep); a chip shown or hidden by another module (hidden attribute) or changed
 	// in text lays the row out again; so does a window resize.
 	const box = $("#status-tags");

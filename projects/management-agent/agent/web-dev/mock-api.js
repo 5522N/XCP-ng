@@ -278,6 +278,10 @@ export async function mockApi(path, opts = {}) {
 	await delay(60 + Math.random() * 120);
 	if (p === "/api/explain" || p.startsWith("/api/explain/")) return mockExplain(p, method, body, url);
 	if (method === "GET") {
+		// Final review A1/C1 test seams: a GET whose path starts with a prefix in getSeam.delay is held that long first (a hung read:
+		// the console's opt-in timeouts end it); one in getSeam.fail answers with its status (502: the broker not answering; 404).
+		for (const [pre, ms] of getSeam.delay) if (p.startsWith(pre)) { await delay(ms); break; }
+		for (const [pre, st] of getSeam.fail) if (p.startsWith(pre)) return json({ error: `mock: ${p} failing on purpose (test)` }, st);
 		// Atlas phase 2 Task 8: a conversation's entries, ?before= as Task 7's ui.ts route and ?after= as main.ts's.
 		const ent = p.match(/^\/api\/conversations\/([^/]+)\/entries$/);
 		if (ent) {
@@ -601,6 +605,9 @@ export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.v
 export const simFailing = new Set();
 /** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
 export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
+/** Test hooks (final review A1, C1): GET path prefix → status to answer (window.__mock.failGet(prefix, status), 0 or false clears
+ *  it), and GET path prefix → a delay in ms before the answer (window.__mock.delayGet(prefix, ms), 0 clears it). */
+export const getSeam = { fail: new Map(), delay: new Map() };
 /** Test hook (Atlas Task 5): while `on`, GET /api/approvals answers 502, so the reviews tray's currency line can show a failed
  *  read and the last good one (window.__mock.failApprovals(on)). */
 export const approvalsFail = { on: false };

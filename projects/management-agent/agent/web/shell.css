@@ -94,7 +94,9 @@ html[data-motion="off"] .env-handle::after { transition: none; }
 /* Ruling T4-a: the lock holder and the window's conversation are shortened by an ellipsis (the whole text: title, +N list, evidence). */
 .top .chip .chip-t { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top #chip-lock .chip-t { max-width: 12ch; }
-.top #chip-window .chip-t { max-width: 12ch; }
+/* (The window chip reads "window · <count>" in full since the final review, A5: no ellipsis rule; its detail is #window-detail.) */
+.top #chip-window { cursor: pointer; }
+.top #chip-window[aria-expanded="true"] { border-color: var(--ink); }
 .chip-overflow .ov-detail { padding: var(--sp-1) var(--sp-2); font-family: var(--font-mono); font-size: var(--label-size); color: var(--muted); overflow-wrap: anywhere; max-width: 420px; }
 .top .chip[hidden], .top .chip.chip-off, .top .chip-more[hidden] { display: none; }
 .chip-pair { display: flex; align-items: center; gap: var(--sp-1); padding: 0; border: 0; background: transparent; cursor: pointer; flex: none; font-family: var(--font-mono); color: inherit; }
@@ -199,6 +201,7 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 .act-tool { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color var(--motion-1) var(--motion-ease); }
 .act-tool::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--live); vertical-align: 1px; }
 .act-tool.waiting::before { background: var(--warning); }
+.act-tool.children::before { background: transparent; border: 1px solid var(--live); box-sizing: border-box; } /* (parked on child tasks: a ring, the agent still owns it) */
 .act-tool.finished { color: var(--muted); }
 .act-tool.finished::before { background: transparent; border: 1px solid var(--muted); box-sizing: border-box; } /* (a hollow dot: ended, how unknown) */
 .act-partial { font-size: var(--body-sm-size); color: var(--ink-2); max-width: 78ch; }
@@ -213,6 +216,10 @@ html[data-motion="off"] .act-tool { transition: none; }
    reviews.js sets --tray-right on open so its right edge sits under #reviews-btn. Wide enough for a plan card (78ch at most). */
 .top > .reviews-tray { left: auto; right: var(--tray-right, var(--sp-4)); top: calc(100% + 4px); width: min(620px, calc(100vw - 32px));
   max-height: calc(100vh - var(--nav-h, 48px) - 24px); overflow: auto; padding: var(--sp-3); gap: var(--sp-2); z-index: 60; }
+/* The delegated windows' detail (final review A5): hangs from the header like the tray, under the window chip (--tray-right). */
+.top > .window-detail { left: auto; right: var(--tray-right, var(--sp-4)); top: calc(100% + 4px); width: min(480px, calc(100vw - 32px)); padding: var(--sp-3); gap: var(--sp-2); z-index: 60; }
+.window-detail .wd-line { font-size: var(--body-sm-size); overflow-wrap: anywhere; }
+.window-detail .wd-stale { font-family: var(--font-mono); font-size: var(--label-size); color: var(--warning-text); }
 .reviews-tray .reviews-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
 .reviews-tray .reviews-currency { font-family: var(--font-mono); font-size: var(--label-size); }
 .reviews-tray .reviews-currency.warn { color: var(--warning-text); }
@@ -248,6 +255,7 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .review-strip { display: flex; align-items: center; gap: var(--sp-1); height: 32px; min-width: 0; padding: 0 var(--sp-5); border-bottom: var(--rule); overflow: hidden; white-space: nowrap;
   font-family: var(--font-mono); font-size: var(--label-size); color: var(--warning-text); }
 .review-strip.empty { color: var(--muted); }
+.review-strip.failed .rs-count { color: var(--warning-text); } /* (final review A1: the list could not be read) */
 .review-strip .rs-count { flex: none; }
 .review-strip .rs-summary { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
 .review-strip .rs-open { flex: none; padding: 0 var(--sp-2); }

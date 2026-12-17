@@ -145,10 +145,12 @@ function paintSaved() {
 	el.title = s.backlog ? "loaded with the conversation's backlog: saved before this console received it at that time" : "when this console received it (entries carry no save time)";
 }
 
-/** One tool row's text: "<name> · running · since HH:MM:SS", "<name> · waiting … · since HH:MM:SS", "<name> · finished · observed 2.4 s". */
+/** One tool row's text: "<name> · running · since HH:MM:SS", "<name> · waiting … · since HH:MM:SS", "<name> · waiting on its
+ *  sub-tasks · since HH:MM:SS", "<name> · finished · observed 2.4 s". */
 function rowText(r) {
 	if (r.status === "finished") return `${r.name} · finished · ${observed(r.ended - r.since)}`;
-	const what = r.status === "waiting" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)") : "running";
+	const what = r.status === "waiting" ? (approvals.pending.length ? "waiting for your approval (reviews)" : "waiting (job running or approval settling)")
+		: r.status === "children" ? "waiting on its sub-tasks" : "running"; // (final review A3: a call parked on child tasks)
 	return `${r.name} · ${what} · since ${hhmmss(r.since)}`;
 }
 

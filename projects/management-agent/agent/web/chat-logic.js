@@ -64,13 +64,14 @@ export function emitLive(conv, live) { call(liveSubs, conv, live); }
  * The tool rows of the activity strip, from the previous rows and a live summary. PURE: returns a new Map, `prev` is not
  * changed. The summary carries only { name, status } for each tool still in flight (ui.ts drops "done" ones) and no call id, so:
  *   - a listed tool keeps the row it had (matched by name and occurrence: the 2nd vm_exec in the list is the 2nd open vm_exec row);
- *     a new one starts at `now`. Status "sleeping" (a parked change tool) is "waiting"; anything else is "running".
+ *     a new one starts at `now`. Status "sleeping" (a parked change tool) is "waiting"; "waiting" (a call parked on its child
+ *     tasks) is "children"; anything else is "running".
  *   - a row whose tool is no longer listed (or busy is false) becomes "finished" with `ended` = now: the first time this console
  *     saw it gone. Never "done" or "ok": the summary does not say how a tool ended. A finished row keeps its first end time.
  *   - a tool that is listed again after its row finished is a NEW row (a second call), the finished one kept above it.
  * Keys are the tool name, then "name·2", "name·3"… for later rows of the same name. Nameless entries are skipped.
  * `now` is ms; durations shown from since/ended are what this console OBSERVED between live events (observed()).
- * @returns {Map<string, {name: string, status: "running" | "waiting" | "finished", since: number, ended?: number}>}
+ * @returns {Map<string, {name: string, status: "running" | "waiting" | "children" | "finished", since: number, ended?: number}>}
  */
 export function toolRows(prev, live, now) {
 	const out = new Map();
@@ -87,7 +88,10 @@ export function toolRows(prev, live, now) {
 		const key = open.get(t.name)?.[k];
 		if (key !== undefined) taken.set(key, t); else fresh.push(t);
 	}
-	const status = (t) => (t.status === "sleeping" ? "waiting" : "running");
+	// pi-durable's slot status: pending | running | sleeping | waiting | done. "sleeping" is a parked change tool (it waits for the
+	// owner's decision: "waiting"); "waiting" is a call parked on its child tasks (final review A3, TST-6: "children", never
+	// "running" and never the approval wording); anything else is running.
+	const status = (t) => (t.status === "sleeping" ? "waiting" : t.status === "waiting" ? "children" : "running");
 	for (const [key, r] of old) {
 		if (r.status === "finished") out.set(key, { ...r });
 		else if (taken.has(key)) out.set(key, { name: r.name, status: status(taken.get(key)), since: r.since });
@@ -111,14 +115,31 @@ export function observed(ms) {
 
 /**
  * The ONE wording of what the agent is doing, from the newest live summary only (the strip, the dock's #run-state and the header's
- * agent chip all use it, so they never disagree): "working", "compacting", "retrying" while busy; "stopped: <reason>" after a
+ * agent chip all use it, so they never disagree): "working", "compacting", "retrying", "waiting for approval" (a parked change
+ * tool) or "waiting" (a call parked on child tasks) while busy; "stopped: <reason>" after a
  * failed run; "idle". With no summary (none yet on this stream, or the stream errored) it is "unknown", and when the stream is
  * down (`stream` "reconnecting" or "offline") it says so: the last state seen is NOT repeated, since the run may have moved on.
  * Control characters in a reason become spaces (one line).
  */
 export function agentWord(live, stream) {
 	if (!live || typeof live !== "object") return stream === "reconnecting" || stream === "offline" ? `unknown (stream ${stream})` : "unknown";
-	if (live.busy) return live.compacting ? "compacting" : live.retry ? "retrying" : "working";
+	if (live.busy) {
+		if (live.compacting) return "compacting";
+		if (live.retry) return "retrying";
+		// Final review A3 (PAR-1, spec §4.1): a parked change tool ("sleeping") means the agent waits for the owner; a call parked
+		// on its child tasks ("waiting") is a wait of the agent's own.
+		const tools = Array.isArray(live.tools) ? live.tools : [];
+		if (tools.some((t) => t?.status === "sleeping")) return "waiting for approval";
+		if (tools.some((t) => t?.status === "waiting")) return "waiting";
+		return "working";
+	}
 	if (live.failure) return `stopped: ${String(live.failure).replace(/[\u0000-\u001f\u007f]/g, " ")}`;
 	return "idle";
 }
+
+/**
+ * Is the agent's state consequential for the header (final review A3, ruling FR-A3)? Everything but "idle": busy (working,
+ * compacting, retrying, waiting), stopped by a failure, or unknown. A consequential agent chip is never folded under +N at the
+ * widths the header is laid out for; an idle one folds second, after the model.
+ */
+export const agentConsequential = (live) => !(live && typeof live === "object" && !live.busy && !live.failure);

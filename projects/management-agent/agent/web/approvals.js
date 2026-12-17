@@ -16,7 +16,7 @@
 // three separate lines (spec §12, 001-05): "verification pending" until the fleet's inventory was collected after the plan
 // ended. Every server string is set as text.
 
-import { $, $$, h, api, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
+import { $, $$, h, api, ApiError, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
 import { fleet } from "./model.js";
 import { every, pageHidden } from "./poll.js";
 
@@ -24,7 +24,10 @@ import { every, pageHidden } from "./poll.js";
 // windows every 30 s); both are kept here so either read can redraw the cards from the other's last answer. `last` is the
 // broker's last list ({ pending, recent, running }) or null before the first read; `windows` the open windows. Other modules
 // read them (runtime.js: the window chip and the evidence's recent plans; scene3d.js: the plans waiting).
-export const approvals = { pending: [], recent: [], last: null, windows: [], busy: new Set() };
+// windows: the open delegated windows as the last GOOD read listed them; windowsReadAt: when that read was (ms, null before the
+// first); windowsFailedAt: when the newest read failed (null after a good one). Final review A1 (Codex 003-01): a failed read
+// keeps the last confirmed list and marks it stale, so an open window never vanishes from the header because a read failed.
+export const approvals = { pending: [], recent: [], last: null, windows: [], windowsReadAt: null, windowsFailedAt: null, busy: new Set() };
 const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
@@ -167,12 +170,22 @@ export function runningCard(p) {
  *  costs one read every JOB_REFRESH_MS). */
 every("job-lines", JOB_REFRESH_MS, () => Promise.all($$("#approvals .plan.running").map((c) => c.__load?.(false))), { when: () => !!$("#approvals .plan.running"), defer: true });
 
-/** Read the open delegated windows (phase 10 stage 3). A broker without windows answers an error: none then. Tells runtime.js
- *  (the window chip) through hooks.windowsChanged. */
+/**
+ * Read the open delegated windows (phase 10 stage 3) and tell runtime.js (the window chip) through hooks.windowsChanged.
+ * Final review A1 (Codex 003-01, ST-1): a good answer replaces the list (an empty one means none open); a 404 is a broker
+ * without delegated windows, a good answer of none; any other failure (the broker or the agent not answering, a timeout)
+ * KEEPS the last confirmed list and stamps windowsFailedAt, so the chip says "window · unknown" and the windows the last good
+ * read listed stay on show, marked stale, instead of vanishing as if they had closed.
+ */
 export async function loadWindows() {
-	let wins = [];
-	try { wins = await api("/api/delegations"); } catch { wins = []; }
-	approvals.windows = Array.isArray(wins) ? wins : [];
+	try {
+		const wins = await api("/api/delegations");
+		approvals.windows = Array.isArray(wins) ? wins : [];
+		approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null;
+	} catch (e) {
+		if (e instanceof ApiError && e.status === 404) { approvals.windows = []; approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null; }
+		else approvals.windowsFailedAt = Date.now();
+	}
 	hooks.windowsChanged?.(approvals.windows);
 	return approvals.windows;
 }

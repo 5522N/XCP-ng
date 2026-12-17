@@ -38,34 +38,56 @@ const rv = { readAt: null, failedAt: null, first: new Map(), recentSig: null, se
 let showTray = () => {};
 
 // ---- the currency line, the note, the header button and the strip ----------------------------------------------------------------
+/** "the broker record could not be read at HH:MM:SS; last good read HH:MM:SS" (or "no good read yet"): the words a failed read
+ *  puts on the currency line, the header button's title, the strip and openReview's note (final review A1, TRI-7). */
+const failedWords = () => `the broker record could not be read at ${hhmmss(rv.failedAt)}; ${rv.readAt !== null ? `last good read ${hhmmss(rv.readAt)}` : "no good read yet"}`;
 function paintCurrency() {
 	const el = $("#reviews-tray .reviews-currency"); if (!el) return;
-	const text = rv.failedAt !== null
-		? `the broker record could not be read at ${hhmmss(rv.failedAt)}; ${rv.readAt !== null ? `last good read ${hhmmss(rv.readAt)}` : "no good read yet"}`
-		: rv.readAt !== null ? `current broker record, read ${hhmmss(rv.readAt)}` : "broker record not read yet";
-	el.textContent = text;
-	el.classList.toggle("warn", rv.failedAt !== null);
+	// (A1: the delegated windows' own failed read is named too: their cards stay as the last good read listed them)
+	const win = approvals.windowsFailedAt !== null ? `; delegated windows not read since ${approvals.windowsReadAt !== null ? hhmmss(approvals.windowsReadAt) : "the page opened"}` : "";
+	const text = (rv.failedAt !== null ? failedWords()
+		: rv.readAt !== null ? `current broker record, read ${hhmmss(rv.readAt)}` : "broker record not read yet") + win;
+	if (el.textContent !== text) el.textContent = text;
+	el.classList.toggle("warn", rv.failedAt !== null || Boolean(win));
 }
 function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.textContent = text; n.hidden = !text; } }
 /** "reviews · N": text changed only when it differs (runtime.js lays the row out again on every text change) and classes
  *  toggled, never replaced (runtime.js marks a folded chip with chip-off). */
+/** The header button. After a failed list read (final review A1, ST-1) it says "reviews · ?" (warn) and its title says when the
+ *  read failed and what the last good read listed: the last count is never shown as if current. */
 function paintButton(n) {
 	const b = $("#reviews-btn"); if (!b) return;
-	const t = `reviews · ${n}`;
+	const failed = rv.failedAt !== null;
+	const t = failed ? "reviews · ?" : `reviews · ${n}`;
 	if (b.textContent !== t) b.textContent = t;
-	b.classList.toggle("warn", n > 0); b.classList.toggle("muted", n === 0);
-	b.title = n ? `${n} plan${n === 1 ? "" : "s"} waiting for your decision (approve in the broker window; deny here)` : "No plan waits for your decision: running plans, windows and recent decisions are in the tray";
+	b.classList.toggle("warn", failed || n > 0); b.classList.toggle("muted", !failed && n === 0);
+	const title = failed ? `${failedWords()}${rv.readAt !== null ? ` (${n} waiting then)` : ""}`
+		: n ? `${n} plan${n === 1 ? "" : "s"} waiting for your decision (approve in the broker window; deny here)` : "No plan waits for your decision: running plans, windows and recent decisions are in the tray";
+	if (b.title !== title) b.title = title;
 }
+/**
+ * The dock's strip. Rebuilt only when what it says changed (final review D2, TRI-8: it is a status region, and its "→ open" keeps
+ * the keyboard focus across the 10 s reads). After a failed list read it says "reviews not read since HH:MM:SS" with the last good
+ * read's count, never "no reviews waiting" as if current (A1).
+ */
 function paintStrip(pending) {
 	const s = $("#review-strip"); if (!s) return;
-	const n = pending.length;
-	s.classList.toggle("empty", !n);
+	const n = pending.length, failed = rv.failedAt !== null;
+	const sig = JSON.stringify([failed ? rv.readAt : null, failed, n, n ? oneLine(pending[0].summary) : null]);
+	if (s.__sig === sig) return;
+	s.__sig = sig;
+	s.classList.toggle("empty", !n && !failed);
+	s.classList.toggle("failed", failed);
+	const open = () => h("button", { type: "button", class: "btn ghost rs-open", "aria-controls": "reviews-tray", onclick: () => showTray(true) }, "→ open");
+	if (failed) {
+		s.replaceChildren(h("span", { class: "rs-count", text: rv.readAt !== null ? `reviews not read since ${hhmmss(rv.readAt)} (${n} waiting then) ` : "reviews not read yet: the broker record could not be read " }), open());
+		return;
+	}
 	if (!n) { s.replaceChildren(h("span", { class: "hint", text: "no reviews waiting" })); return; }
 	s.replaceChildren(
 		h("span", { class: "rs-count", text: `${n} review${n === 1 ? "" : "s"} waiting: ` }),
 		h("span", { class: "rs-summary", title: oneLine(pending[0].summary), text: oneLine(pending[0].summary) }),
-		" ",
-		h("button", { type: "button", class: "btn ghost rs-open", "aria-controls": "reviews-tray", onclick: () => showTray(true) }, "→ open"));
+		" ", open());
 }
 
 // ---- drawing ------------------------------------------------------------------------------------------------------------------------
@@ -128,7 +150,8 @@ function draw(a) {
 /**
  * Re-read and redraw. `opts.list` (default true) re-reads the broker's list; `opts.windows` (default true) re-reads the open
  * windows. The scheduler's jobs re-read one each and draw from the other's last answer; an explicit act re-reads both. A failed
- * list read keeps the cards as they are and says so on the currency line (with the last good read's time).
+ * list read keeps the cards as they are and says so on the currency line, the header button and the strip (with the last good
+ * read's time). → true when the list on show is current (no failed read newer than the last good one).
  */
 export async function refreshReviews(opts = {}) {
 	const list = opts.list !== false, windows = opts.windows !== false;
@@ -139,20 +162,28 @@ export async function refreshReviews(opts = {}) {
 		try {
 			const got = await api("/api/approvals");
 			if (my > rv.taken) { rv.taken = my; approvals.last = got; rv.readAt = Date.now(); rv.failedAt = null; }
-		} catch { if (my > rv.taken) { rv.failedAt = Date.now(); paintCurrency(); } if (windows) await loadWindows(); return; }
+		} catch {
+			// A newer failure also takes the sequence (TRI-7): an OLDER read answering after it can no longer clear it and say
+			// "current". The button and the strip say the read failed (A1); the cards stay as the last good read drew them.
+			if (my > rv.taken) { rv.taken = my; rv.failedAt = Date.now(); paintCurrency(); paintButton(approvals.pending.length); paintStrip(approvals.pending); }
+			if (windows) await loadWindows();
+			return false;
+		}
 	}
 	if (windows) await loadWindows();
 	paintCurrency();
 	// The list as it stands NOW (after the awaits): a windows-only refresh must not draw a list it took before a newer read
 	// landed (it would put a stale count back on the button).
 	const a = approvals.last;
-	if (!a) return; // no list read yet: the windows alone are kept for the next draw
+	if (!a) return list ? rv.failedAt === null : true; // no list read yet: the windows alone are kept for the next draw
 	draw(a);
+	return rv.failedAt === null; // (true: the list on show is the newest read's)
 }
 
 /**
  * Open the tray on one plan: re-read the broker's list, then move the focus to its card (pending or running), or say
  * "p-… is no longer pending (<status>)" when the broker lists it under recent decisions, or "p-… is not in the current list".
+ * When the re-read fails, it says so instead (and that the card on show, if any, is from the last good read).
  * The id is checked against PLAN_ID_RE first (it may come from model text): anything else only says "not a plan id", and no
  * selector is ever built from it.
  */
@@ -161,8 +192,15 @@ export async function openReview(planId) {
 	showTray(true);
 	if (!PLAN_ID_RE.test(id)) { setNote("not a plan id"); return; }
 	setNote("");
-	await refreshReviews();
+	const current = await refreshReviews();
 	const card = $$("#approvals > article.plan").find((c) => c.dataset.plan === id);
+	// Final review A1 / TRI-7 (Codex H3): when the re-read failed, nothing here is the CURRENT broker record. A card from the last
+	// good read is shown (scrolled to) but not focused as if current, and the note says what is known; no "no longer pending".
+	if (!current) {
+		if (card) card.scrollIntoView({ block: "nearest" });
+		setNote(`${failedWords()}: ${card ? `this card of ${id} is from that read and may have changed` : `not known whether ${id} is pending`}`);
+		return;
+	}
 	if (card) { card.scrollIntoView({ block: "nearest" }); card.focus({ preventScroll: true }); return; }
 	const r = approvals.recent.find((p) => p?.id === id);
 	setNote(r ? `${id} is no longer pending (${String(r.status ?? "unknown")})` : `${id} is not in the current list`);

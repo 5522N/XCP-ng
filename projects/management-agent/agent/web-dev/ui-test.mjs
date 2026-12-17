@@ -1955,24 +1955,26 @@ await t3section("chips", async () => {
 	const focusWin = { focus: await ev(`document.body.classList.contains("focus-workspace")`), shown: await shownEl("chip-window") };
 	await key("z"); await wait(300);
 	check("chips: lock, delegated window (visible with the dock hidden), health, model and Watch count show their fixture values",
-		got.lock === "lock · free" && got.window === "window · lab-03-setup" && got.health === "health · 5/5" && got.model === "model · local-llm" && got.watch === "watch · 1" && focusWin.focus === true && focusWin.shown === true,
+		got.lock === "lock · free" && got.window === "window · 1" /* final review A5: the count in full */ && got.health === "health · 5/5" && got.model === "model · local-llm" && got.watch === "watch · 1" && focusWin.focus === true && focusWin.shown === true,
 		JSON.stringify({ ...got, focusWin }));
 	// The stream chip: live; a transient drop says since when it reconnects; live again once the stream reopens.
 	const conv = await ev(`document.querySelector("#conv-title")?.textContent ?? "ops"`);
 	const s0 = await txt("chip-stream");
 	await ev(`window.__mock.dropStream(${JSON.stringify(conv)}, "transient", 2500)`); await wait(200);
-	const s1 = await txt("chip-stream");
+	const s1 = await txt("chip-stream"), s1t = await ev(`document.querySelector("#chip-stream").title`);
 	await wait(3500);
 	const s2 = await txt("chip-stream");
-	check("chips: stream reads live, then 'reconnecting since HH:MM' after a drop, then live", s0 === "stream · live" && /^stream · reconnecting since \d\d:\d\d$/.test(s1 ?? "") && s2 === "stream · live", JSON.stringify([s0, s1, s2]));
+	// (final review A6: the chip's word is short, "since HH:MM" is in its title and the evidence panel)
+	check("chips: stream reads live, then 'reconnecting' (since HH:MM in its title) after a drop, then live", s0 === "stream · live" && ["stream · reconnecting", "stream · ↻"].includes(s1) /* (↻: the shortened word, FR-A3) */ && /^reconnecting since \d\d:\d\d · /.test(s1t ?? "") && s2 === "stream · live", JSON.stringify([s0, s1, s1t, s2]));
 	// The agent chip: unknown while no live event has arrived on the current stream (a closed stream forgets it), then idle.
 	const a0 = await txt("chip-agent");
 	await ev(`window.__mock.dropStream(${JSON.stringify(conv)}, "closed")`); await wait(200);
-	const a1 = await txt("chip-agent");
+	const a1 = await txt("chip-agent"), r1 = await txt("run-state");
 	await wait(4500);
 	const a2 = await txt("chip-agent");
-	// (Atlas Task 10: a stream that errored says why the state is unknown.)
-	check("chips: agent reads unknown until a live event arrives, then idle", a0 === "agent · idle" && a1 === "agent · unknown (stream reconnecting)" && a2 === "agent · idle", JSON.stringify([a0, a1, a2]));
+	// (Atlas Task 10: a stream that errored says why the state is unknown: the dock's #run-state in full; the header's agent chip
+	// says "unknown" beside the stream chip, which names the reconnect (final review A6: room).)
+	check("chips: agent reads unknown until a live event arrives, then idle", a0 === "agent · idle" && a1 === "agent · unknown" && r1 === "unknown (stream reconnecting)" && a2 === "agent · idle", JSON.stringify([a0, a1, r1, a2]));
 });
 
 await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
@@ -1989,15 +1991,24 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 		const clipped = on.filter((c, i) => (c.id !== "chip-agent" && (boxes[i].left < r.left - 0.5 || boxes[i].right > r.right + 0.5)) || c.scrollWidth > c.clientWidth + 1).map((c) => c.id || c.textContent);
 		const overlap = boxes.some((b, i) => boxes.some((o, j) => j > i && b.left < o.right - 0.5 && o.left < b.right - 0.5));
 		const off = all.filter((c) => c.classList.contains("chip-off")).map((c) => c.textContent);
+		const offIds = all.filter((c) => c.classList.contains("chip-off")).map((c) => c.id || "extra");
 		const safe = ["reviews-btn", "chip-window", "chip-lock"] /* ruling T5-a: #reviews-btn replaced #approval-tag */.filter((id) => { const c = document.querySelector("#" + id); return !c || c.classList.contains("chip-off") || !c.getClientRects().length; });
 		const detail = document.querySelector("#chip-overflow .ov-detail")?.textContent ?? null;
 		const more = document.querySelector("#chip-more"), moreOn = !!more && more.getClientRects().length > 0;
 		const listed = [...document.querySelectorAll("#chip-overflow .ov-item")].map((e) => e.textContent);
 		const hb = document.querySelector("header.top").getBoundingClientRect();
-		return { w: innerWidth, on: on.length, clipped, overlap, off, safeHidden: safe, detail, more: moreOn ? more.textContent : null, listed, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, sw: t.scrollWidth, cw: t.clientWidth };
+		const listedFor = [...document.querySelectorAll("#chip-overflow .ov-item")].map((e) => e.dataset.for || "extra");
+		return { w: innerWidth, on: on.length, clipped, overlap, off, offIds, safeHidden: safe, detail, more: moreOn ? more.textContent : null, listed, listedFor, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, sw: t.scrollWidth, cw: t.clientWidth };
 	})()`);
+	// (+N names how many are folded and, final review A4, the most severe state among them: "+2" or "+2 · ▲ 1 warning"; its list
+	// holds the folded chips by id, each with its whole words.)
 	const ok = (x) => x.clipped.length === 0 && !x.overlap && x.headerFits && x.sw <= x.cw + 1
-		&& (x.off.length === 0 ? x.more === null : x.more === `+${x.off.length}` && x.listed.join("|") === x.off.join("|"));
+		&& (x.off.length === 0 ? x.more === null : (x.more === `+${x.off.length}` || (x.more ?? "").startsWith(`+${x.off.length} · `)) && x.listedFor.join("|") === x.offIds.join("|"));
+	// Ruling FR-A3 (supersedes T4-a's order): at 1440 px at most 2 chips fold, only from the model, the agent chip while idle, health
+	// and the mock-up's tag, in that order of preference; never reviews, window, lock or the Watch problems.
+	const fr3 = (x, idle = true) => x.off.length <= 2 && x.safeHidden.length === 0 && !x.offIds.includes("watch-tag")
+		&& x.offIds.every((id) => ["chip-model", "chip-health", "extra", ...(idle ? ["chip-agent"] : [])].includes(id))
+		&& (x.offIds.length === 0 || x.offIds.includes("chip-model"));
 	// `zero` (Atlas Task 6): nothing pending, so #reviews-btn reads "reviews · 0" (it is always on show) beside the now-enabled ⌘K button.
 	const at = async (w, zero = false) => {
 		await send("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -2016,19 +2027,19 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 	const wide = await at(2560), mid = await at(1440), zero = await at(1440, true), narrow = await at(1180); // (zero: Atlas Task 6)
 	check("chips: at 2560 px every chip fits (no +N), with the long lock holder, a Watch count and the mock-up tag", ok(wide) && wide.off.length === 0 && wide.more === null && wide.lockTitle && wide.watch === "watch · 1" && wide.mock, JSON.stringify(wide));
 	check("chips: at 1440 px the chips on show fit without overlap or clipping, and any that cannot are summarised by +N", ok(mid) && mid.lockTitle && mid.mock, JSON.stringify(mid));
-	// Ruling T4-a: at 1440 px in this setup at most 2 chips go under +N (the agent chip first, then the model), never approvals, the
-	// window or the lock; the lock shows a shortened holder and its whole text is in the +N list and the evidence panel.
-	check("chips: at 1440 px at most 2 chips are under +N (agent, then model), and approvals, window and lock stay on show (ruling T4-a)",
-		mid.off.length <= 2 && mid.safeHidden.length === 0 && (mid.off.length < 1 || mid.off[0].startsWith("agent ·")) && (mid.off.length < 2 || mid.off[1].startsWith("model ·")), JSON.stringify({ off: mid.off, safeHidden: mid.safeHidden }));
+	// Ruling FR-A3 (was T4-a): at 1440 px in this setup at most 2 chips go under +N (the model first, then the idle agent chip), never
+	// approvals, the window or the lock; the lock shows a shortened holder and its whole text is in the +N list and the evidence panel.
+	check("chips: at 1440 px at most 2 chips are under +N (model, then the idle agent), and approvals, window, lock and Watch stay on show (ruling FR-A3)",
+		fr3(mid), JSON.stringify({ off: mid.offIds, safeHidden: mid.safeHidden, more: mid.more }));
 	// Atlas Task 6 (the lead's ruling T4-a, carried): the enabled ⌘K button pushes no safety chip under +N, with 1 review pending and
 	// with 0 (#reviews-btn is always on show, reading "reviews · 0").
-	const t4a = (x) => ok(x) && x.off.length <= 2 && x.safeHidden.length === 0 && (x.off.length < 1 || x.off[0].startsWith("agent ·")) && (x.off.length < 2 || x.off[1].startsWith("model ·")) && x.palette === true;
+	const t4a = (x) => ok(x) && fr3(x) && x.palette === true;
 	check("chips: at 1440 px with the ⌘K button enabled, at most 2 chips are under +N and approvals, window and lock stay on show, with 1 review pending and with 0 (ruling T4-a)",
 		t4a(mid) && mid.reviews === "reviews · 1" && t4a(zero) && zero.reviews === "reviews · 0", JSON.stringify({ mid: { off: mid.off, safe: mid.safeHidden, reviews: mid.reviews, palette: mid.palette }, zero: { off: zero.off, safe: zero.safeHidden, reviews: zero.reviews, palette: zero.palette, fits: zero.headerFits } }));
 	check("chips: the shortened lock holder's whole text is in the +N list and the evidence panel (ruling T4-a)",
 		mid.detail === `lock held by ${LONG}` && mid.evLock?.includes(LONG) === true, JSON.stringify({ detail: mid.detail, evLock: mid.evLock }));
-	check("chips: at 1180 px the overflow is summarised (+N lists the chips that do not fit, the agent chip first; the stream chip stays)", ok(narrow) && narrow.off.length > 0 && narrow.more === `+${narrow.off.length}`
-		&& narrow.off[0]?.startsWith("agent ·") && (await ev(`!document.querySelector("#chip-stream").classList.contains("chip-off")`)) === true, JSON.stringify(narrow));
+	check("chips: at 1180 px the overflow is summarised (+N lists the chips that do not fit, the model first; the stream chip stays)", ok(narrow) && narrow.off.length > 0
+		&& narrow.offIds.includes("chip-model") && (await ev(`!document.querySelector("#chip-stream").classList.contains("chip-off")`)) === true, JSON.stringify(narrow));
 	// +N opens the rest (a disclosure), Esc closes it.
 	await ev(`document.querySelector("#chip-more")?.click(), true`); await wait(150);
 	const opened = { exp: await ev(`document.querySelector("#chip-more")?.getAttribute("aria-expanded") ?? null`), shown: await ev(`!document.querySelector("#chip-overflow")?.hidden`) };
@@ -2695,7 +2706,8 @@ await t3section("activity: compacting, retry and stopped", async () => {
 	check("activity: compacting, retry and 'stopped: <reason>' read as such; the agent chip says the same",
 		c.strip === "compacting the conversation (threshold, blocking)" && c.chip === "agent · compacting" && c.run === "compacting"
 		&& r.strip === "model request failed, retrying: model request timed out" && r.chip === "agent · retrying" && r.run === "retrying"
-		&& s.strip === "stopped: aborted: stopped by the owner" && s.chip === "agent · stopped: aborted: stopped by the owner" && s.run === "stopped: aborted: stopped by the owner"
+		// (the header chip may show its compact form, "agent · stopped", when the header has no room: ruling FR-A3; its title has the whole word)
+		&& s.strip === "stopped: aborted: stopped by the owner" && ["agent · stopped: aborted: stopped by the owner", "agent · stopped"].includes(s.chip) && s.run === "stopped: aborted: stopped by the owner"
 		&& idle.chip === "agent · idle" && idle.run === "idle" && idle.state === null,
 		JSON.stringify({ c, r, s, idle }));
 });
@@ -2710,15 +2722,18 @@ await t3section("activity: a stream drop", async () => {
 	await wait(3500);
 	const after = { chip: await t10chip(), run: await t10run() };
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600);
-	check("activity: after a stream drop the agent chip says 'unknown (stream reconnecting)', not the last state",
-		before.chip === "agent · working" && during.chip === "agent · unknown (stream reconnecting)" && during.run === "unknown (stream reconnecting)"
+	// (final review A6: the header chip says "unknown" beside the stream chip, which names the reconnect; #run-state says why)
+	check("activity: after a stream drop the agent chip says unknown and #run-state 'unknown (stream reconnecting)', not the last state",
+		before.chip === "agent · working" && during.chip === "agent · unknown" && during.run === "unknown (stream reconnecting)"
 		&& during.state === "unknown until the stream reconnects" && !during.partial && after.chip === "agent · working",
 		JSON.stringify({ before, during, after }));
 });
-await t3section("activity: header room with the long agent words (ruling T4-a)", async () => {
-	// The agent chip now reads "agent · stopped: <reason>" (cut at 48 characters) or "agent · unknown (stream reconnecting)": in the
-	// T4-a setup at 1440 px (the longest lock holder, a Watch count, the mock-up tag) at most 2 chips go under +N, the agent chip
-	// first, and approvals, window and lock stay on show; nothing on show is clipped or overlaps. The dock's #run-state says the same.
+await t3section("activity: header room in every agent state (ruling FR-A3; final review A3, A6)", async () => {
+	// Ruling FR-A3 (supersedes T4-a's order): in the T4-a setup at 1440 px (the longest lock holder, a Watch count, the mock-up tag) at
+	// most 2 chips go under +N, chosen from the model, the agent chip ONLY while idle, health and the mock-up's tag; reviews, window,
+	// lock, the Watch problems and the agent chip while consequential (busy, waiting, stopped, unknown) stay on show; nothing on show
+	// is clipped or overlaps. One check per state: idle, busy, waiting (a parked change tool), stopped, and stream reconnecting (A6:
+	// the stream chip's word is short, so the cap holds here too; the exemption that let this state fold four chips is gone).
 	const LONG = "broker-plan:p-t4lockholder000a1x host_maintenance reboot (guests down, XO last, Arc checked)";
 	const room = () => ev(`(() => {
 		const t = document.querySelector("#status-tags"), r = t.getBoundingClientRect();
@@ -2726,31 +2741,161 @@ await t3section("activity: header room with the long agent words (ruling T4-a)",
 		const on = all.filter((c) => c.getClientRects().length && !c.classList.contains("chip-off")), boxes = on.map((c) => c.getBoundingClientRect());
 		const clipped = on.filter((c, i) => (c.id !== "chip-agent" && (boxes[i].left < r.left - 0.5 || boxes[i].right > r.right + 0.5)) || c.scrollWidth > c.clientWidth + 1).map((c) => c.id);
 		const overlap = boxes.some((b, i) => boxes.some((o, j) => j > i && b.left < o.right - 0.5 && o.left < b.right - 0.5));
-		const off = all.filter((c) => c.classList.contains("chip-off")).map((c) => c.textContent);
-		const safeHidden = ["reviews-btn", "chip-window", "chip-lock"].filter((id) => { const c = document.querySelector("#" + id); return !c || c.classList.contains("chip-off") || !c.getClientRects().length; });
+		const off = all.filter((c) => c.classList.contains("chip-off")).map((c) => c.id || "extra");
+		const safeHidden = ["reviews-btn", "chip-window", "chip-lock", "watch-tag"].filter((id) => { const c = document.querySelector("#" + id); return !c || c.classList.contains("chip-off") || !c.getClientRects().length; });
 		const hb = document.querySelector("header.top").getBoundingClientRect();
-		return { off, safeHidden, clipped, overlap, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, agent: document.querySelector("#chip-agent").textContent, run: document.querySelector("#run-state").textContent };
+		return { off, safeHidden, clipped, overlap, headerFits: document.querySelector("header.top").scrollWidth <= hb.width + 1, agent: document.querySelector("#chip-agent").textContent, agentTitle: document.querySelector("#chip-agent").title, run: document.querySelector("#run-state").textContent, stream: document.querySelector("#chip-stream").textContent, more: document.querySelector("#chip-more").hidden ? null : document.querySelector("#chip-more").textContent };
 	})()`);
-	// (While the stream reconnects, the STREAM chip, which never folds, reads "stream · reconnecting since HH:MM" and takes more room:
-	// more chips then fold (seen: 4). That predates Task 10 and does not depend on the agent chip, which has already folded; the
-	// safety chips must still be on show. So the 2-chip cap is checked for the stopped case only.)
-	const fine = (x, cap = 2) => x.off.length <= cap && x.safeHidden.length === 0 && x.clipped.length === 0 && !x.overlap && x.headerFits && (x.off.length < 1 || x.off[0].startsWith("agent ·"));
+	// (A consequential agent chip is never folded: when the header has no room for its whole word it shows the compact form,
+	// "agent · approval" or "agent · stopped", with the whole word in its title and the dock's #run-state. The whole words at a
+	// width with room are checked in "final review A3" at 2560 px.)
+	const fine = (x, idle) => x.off.length <= 2 && x.safeHidden.length === 0 && x.clipped.length === 0 && !x.overlap && x.headerFits
+		&& x.off.every((id) => ["chip-model", "chip-health", "extra", ...(idle ? ["chip-agent"] : [])].includes(id)) && (x.off.length === 0 || x.off.includes("chip-model"));
 	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 	try {
 		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
 		await t9ops();
 		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: ${JSON.stringify(LONG)} } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(700);
+		const idle = await room();
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Working" }])`); await wait(700);
+		const busy = await room();
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] }])`); await wait(700);
+		const waiting = await room();
 		const reason = "max_turns: the run reached its limit of turns before the answer was finished";
 		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false, failure: ${JSON.stringify(reason)} }])`); await wait(700);
 		const stopped = await room();
 		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Working" }])`); await wait(500);
-		await ev(`window.__mock.dropStream("ops", "transient", 2500)`); await wait(300);
+		await ev(`window.__mock.dropStream("ops", "transient", 2500)`); await wait(400);
 		const down = await room();
 		await wait(3500);
 		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(500);
-		check("activity: at 1440 px a long 'stopped: <reason>' keeps at most 2 chips under +N (agent first) and, like 'unknown (stream reconnecting)', approvals, window and lock on show; #run-state says the same",
-			fine(stopped) && fine(down, Infinity) && stopped.agent === `agent · ${("stopped: " + reason).slice(0, 47)}…` && stopped.run === `${("stopped: " + reason).slice(0, 47)}…`
-			&& down.agent === "agent · unknown (stream reconnecting)" && down.run === "unknown (stream reconnecting)", JSON.stringify({ stopped, down }));
+		check("activity: at 1440 px with the agent idle at most 2 chips fold (model, then the idle agent) and reviews, window, lock and Watch stay on show", fine(idle, true) && idle.agent === "agent · idle", JSON.stringify(idle));
+		check("activity: at 1440 px with the agent busy the agent chip stays on show and at most 2 chips fold", fine(busy, false) && busy.agent === "agent · working", JSON.stringify(busy));
+		check("activity: at 1440 px with the agent waiting for approval the agent chip stays on show (whole or compact, the whole word in its title and #run-state) and at most 2 chips fold",
+			fine(waiting, false) && ["agent · waiting for approval", "agent · approval"].includes(waiting.agent) && waiting.agentTitle.startsWith("waiting for approval") && waiting.run === "waiting for approval", JSON.stringify(waiting));
+		check("activity: at 1440 px a long 'stopped: <reason>' stays on show (cut at 48 characters, or compact) with at most 2 chips folded; #run-state has it cut at 48 and the title whole",
+			fine(stopped, false) && [`agent · ${("stopped: " + reason).slice(0, 47)}…`, "agent · stopped"].includes(stopped.agent) && stopped.agentTitle.startsWith(`stopped: ${reason}`) && stopped.run === `${("stopped: " + reason).slice(0, 47)}…`, JSON.stringify(stopped));
+		check("activity: at 1440 px while the stream reconnects at most 2 chips fold too (final review A6: no exemption), the agent chip says unknown and #run-state why",
+			fine(down, false) && down.agent === "agent · unknown" && down.run === "unknown (stream reconnecting)" && /^stream · (reconnecting|↻)$/.test(down.stream), JSON.stringify(down));
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
+// ---- Atlas final review, group A: authority and freshness (A1, A3-A7) -----------------------------------------------------------
+await t3section("final review A1: a failed lock, windows or reviews read is never shown as current", async () => {
+	// The broker stops answering the lock, the delegated windows and the plans list. No chip may keep its last answer in normal
+	// colours: "lock · unknown", "window · unknown" (the window the last good read listed stays named, marked stale, and the chip does
+	// not vanish), "reviews · ?" and the strip "reviews not read since …"; a good EMPTY windows answer then hides the chip (distinct
+	// from a failure). Then the out-of-order case (TRI-7): a newer failed read is not cleared by an older read answering after it.
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+	const read = () => ev(`(() => { const t = (id) => { const c = document.querySelector("#" + id); return c ? { text: c.textContent, title: c.title, hidden: c.hidden, warn: c.classList.contains("warn") } : null; };
+		return { lock: t("chip-lock"), window: t("chip-window"), reviews: t("reviews-btn"), strip: document.querySelector("#review-strip")?.textContent ?? null, currency: document.querySelector("#reviews-tray .reviews-currency")?.textContent ?? null }; })()`);
+	const before = await read();
+	await ev(`(window.__mock.failGet("/api/view/lock", 502), window.__mock.failGet("/api/delegations", 502), window.__mock.failApprovals(true), document.dispatchEvent(new Event("visibilitychange")), true)`);
+	await wait(2000);
+	const failed = await read();
+	await ev(`document.querySelector("#chip-window").click(), true`); await wait(200);
+	const detail = { exp: await ev(`document.querySelector("#chip-window").getAttribute("aria-expanded")`), text: await ev(`document.querySelector("#window-detail")?.hidden !== false ? null : document.querySelector("#window-detail").textContent`) };
+	await key("Escape"); await wait(150);
+	check("final review A1: failed lock, windows and reviews reads say so (unknown / ?), never the last answer as current",
+		before.lock?.text === "lock · free" && before.window?.text === "window · 1" && before.reviews?.text === "reviews · 1"
+		&& failed.lock?.text === "lock · unknown" && failed.lock.warn && /could not be read/.test(failed.lock.title) && /last good read \d\d:\d\d: free/.test(failed.lock.title)
+		&& failed.window?.text === "window · unknown" && !failed.window.hidden && failed.window.warn && /1 open then/.test(failed.window.title)
+		&& failed.reviews?.text === "reviews · ?" && failed.reviews.warn && /could not be read/.test(failed.reviews.title)
+		&& /reviews not read since \d\d:\d\d:\d\d \(1 waiting then\)/.test(failed.strip ?? "") && !/no reviews waiting/.test(failed.strip ?? "")
+		&& /delegated windows not read since/.test(failed.currency ?? ""), JSON.stringify({ before, failed }));
+	check("final review A1: an open window never vanishes because a read failed: the window chip's detail names the last confirmed window, marked stale",
+		detail.exp === "true" && /could not be read/.test(detail.text ?? "") && /"lab-03-setup" may change web-01 without asking until \d\d:\d\d/.test(detail.text ?? ""), JSON.stringify(detail));
+	await ev(`(window.__mock.failGet("/api/view/lock", 0), window.__mock.failGet("/api/delegations", 0), window.__mock.failApprovals(false), window.__mock.misc.delegations.forEach((w) => { w.ended = true; }), document.dispatchEvent(new Event("visibilitychange")), true)`);
+	await wait(2000);
+	const empty = await read();
+	await ev(`(window.__mock.misc.delegations.forEach((w) => { delete w.ended; }), true)`);
+	check("final review A1: good answers again clear the marks, and a good EMPTY windows answer hides the chip (not a failure)",
+		empty.lock?.text === "lock · free" && !empty.lock.warn && empty.window?.hidden === true && empty.reviews?.text === "reviews · 1" && !/not read since/.test(empty.strip ?? ""), JSON.stringify(empty));
+	// TRI-7 (out of order): read 1 is slow and succeeds; read 2 starts later and fails first. Read 1's late answer must not say current.
+	// (with the page hidden, so no scheduler job lands a good read of its own in between: only these two reads run)
+	await ev(`window.__mock.setHidden(true)`); await wait(300);
+	await ev(`(window.__mock.delayGet("/api/approvals", 1500), window.__mock.reviewsRead({ windows: false }), true)`); await wait(350);
+	await ev(`(window.__mock.delayGet("/api/approvals", 0), window.__mock.failApprovals(true), true)`);
+	await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`);
+	await ev(`(window.__mock.failApprovals(false), true)`); await wait(1800);
+	const order = await read();
+	await ev(`window.__mock.setHidden(false)`); await wait(500);
+	check("final review A1 (TRI-7): an older read answering after a newer failed one does not clear the failure",
+		/could not be read/.test(order.currency ?? "") && order.reviews?.text === "reviews · ?", JSON.stringify(order));
+	// openReview during a failed re-read: the note says the record could not be read; a cached card is not focused as current.
+	const pid = await ev(`window.__mock.misc.approvals.pending[0].id`);
+	await ev(`(window.__mock.failApprovals(true), true)`);
+	await ev(`window.__mock.openReview(${JSON.stringify(pid)}).then(() => true)`); await wait(200);
+	const opened = { note: await ev(`document.querySelector("#reviews-tray .reviews-note")?.textContent ?? null`), focus: await ev(`document.activeElement?.dataset?.plan ?? document.activeElement?.id ?? null`) };
+	await ev(`window.__mock.openReview("p-zzzzzzzzzzzzzz").then(() => true)`); await wait(200);
+	const unknown = await ev(`document.querySelector("#reviews-tray .reviews-note")?.textContent ?? null`);
+	await ev(`(window.__mock.failApprovals(false), true)`); await key("Escape");
+	check("final review A1 (TRI-7, Codex H3): a plan chip opened during a failed re-read says the broker record could not be read, never 'no longer pending' or 'not in the current list'",
+		/could not be read/.test(opened.note ?? "") && /may have changed/.test(opened.note ?? "") && opened.focus !== pid
+		&& /could not be read/.test(unknown ?? "") && /not known whether p-zzzzzzzzzzzzzz is pending/.test(unknown ?? "") && !/no longer pending|not in the current list/.test(`${opened.note} ${unknown}`), JSON.stringify({ opened, unknown }));
+});
+await t3section("final review A3/A5/A7: the agent's waits, the window chip and a new stream's state", async () => {
+	// (At 2560 px the header has room for the agent chip's whole words; at 1440 px it may show the compact form: see "activity:
+	// header room in every agent state".)
+	await send("Emulation.setDeviceMetricsOverride", { width: 2560, height: 900, deviceScaleFactor: 1, mobile: false });
+	try {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	await t9ops();
+	const agent = () => ev(`({ chip: document.querySelector("#chip-agent").textContent, run: document.querySelector("#run-state").textContent, rows: [...document.querySelectorAll("#act-tools .act-tool")].map((r) => r.className + " | " + r.textContent) })`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] }])`); await wait(700);
+	const sleeping = await agent();
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, tools: [{ name: "spawn_tasks", status: "waiting" }] }])`); await wait(700);
+	const children = await agent();
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(500);
+	check("final review A3 (PAR-1): a parked change tool makes the agent chip and #run-state say 'waiting for approval'",
+		sleeping.chip === "agent · waiting for approval" && sleeping.run === "waiting for approval", JSON.stringify(sleeping));
+	check("final review A3 (TST-6): a tool waiting on its child tasks reads 'waiting' (chip) and 'waiting on its sub-tasks' (strip), never running",
+		children.chip === "agent · waiting" && children.rows.some((r) => /act-tool children/.test(r) && /spawn_tasks · waiting on its sub-tasks · since/.test(r)) && !children.rows.some((r) => /spawn_tasks · running/.test(r)), JSON.stringify(children));
+	// A5: the window chip reads "window · 1", is a button the keyboard reaches, and its disclosure names conversation, guests and
+	// the end in local time.
+	const end = await ev(`new Date(window.__mock.misc.delegations[0].end).toLocaleTimeString("en-GB").slice(0, 5)`);
+	await ev(`document.querySelector("#chip-window").focus(), true`);
+	const focused = await ev(`document.activeElement?.id ?? null`);
+	await key("Enter"); await wait(200);
+	const win = { text: await ev(`document.querySelector("#chip-window").textContent`), tag: await ev(`document.querySelector("#chip-window").tagName`), exp: await ev(`document.querySelector("#chip-window").getAttribute("aria-expanded")`), detail: await ev(`document.querySelector("#window-detail")?.textContent ?? ""`), title: await ev(`document.querySelector("#chip-window").title`) };
+	await key("Escape"); await wait(150);
+	check("final review A5: the window chip reads 'window · 1' in full, is a keyboard control, and its disclosure names conversation, guests and the local end time (TRI-5)",
+		win.text === "window · 1" && win.tag === "BUTTON" && focused === "chip-window" && win.exp === "true" && win.detail.includes(`"lab-03-setup" may change web-01 without asking until ${end}`) && win.title.includes(`until ${end}`)
+		&& (await ev(`document.activeElement?.id ?? null`)) === "chip-window", JSON.stringify({ win, focused, end }));
+	// A7: a conversation just opened never keeps the previous stream's "live"; a new name has no stream.
+	const opened = await ev(`(() => { const b = document.querySelector('#conv-list button[data-conv="watch"]') ?? document.querySelector('#conv-list button:not(.active)'); b.click(); return document.querySelector("#chip-stream").textContent; })()`);
+	await wait(800);
+	const later = await ev(`document.querySelector("#chip-stream").textContent`);
+	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(100);
+	await ev(`(document.querySelector("#new-conv-name").value = "fresh-a7", document.querySelector("#new-conv").requestSubmit(), true)`); await wait(200);
+	const fresh = await ev(`document.querySelector("#chip-stream").textContent`);
+	check("final review A7 (ST-8): a newly opened conversation's stream chip says connecting, not the old stream's live; a new name says none",
+		opened === "stream · connecting" && later === "stream · live" && fresh === "stream · none", JSON.stringify({ opened, later, fresh }));
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
+await t3section("final review A4: +N shows the most severe state it hides, and keeps the keyboard focus across a relayout", async () => {
+	await send("Emulation.setDeviceMetricsOverride", { width: 1180, height: 900, deviceScaleFactor: 1, mobile: false });
+	try {
+		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
+		const more = () => ev(`({ text: document.querySelector("#chip-more").textContent, cls: document.querySelector("#chip-more").className, label: document.querySelector("#chip-more").getAttribute("aria-label"), off: [...document.querySelectorAll(".chip-off")].map((c) => c.id || "extra") })`);
+		const m0 = await more();
+		// Open +N and put the focus on its first entry; an unchanged refresh must not rebuild it (the same element keeps the focus).
+		await ev(`document.querySelector("#chip-more").click(), true`); await wait(150);
+		const first = await ev(`(() => { const b = document.querySelector("#chip-overflow .ov-item"); b.__mark = 1; b.focus(); return b.dataset.for; })()`);
+		await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1800);
+		const kept = await ev(`document.activeElement?.__mark === 1`);
+		// A folded chip turns bad (health unknown): +N says so; the list is rebuilt and the focus goes back to the same chip's entry.
+		await ev(`(window.__mock.failGet("/api/view/health", 502), document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1800);
+		const m1 = await more();
+		const refocus = await ev(`({ for: document.activeElement?.dataset?.for ?? null, inList: !!document.activeElement?.closest?.("#chip-overflow") })`);
+		await ev(`(window.__mock.failGet("/api/view/health", 0), true)`); await key("Escape");
+		// (At 1180 px the Watch chip, bad with one duty not ok, is folded too: +N already names one alert.)
+		check("final review A4: +N names how many are folded and the most severe state among them (the folded Watch problem: one alert)",
+			m0.off.includes("watch-tag") && m0.text === `+${m0.off.length} · ✕ 1 alert` && /\bbad\b/.test(m0.cls) && m0.label === `${m0.off.length} more status chips, 1 alert`, JSON.stringify(m0));
+		check("final review A4: another folded chip in fault (health unknown) is counted: glyph and word, bad colour, spoken name",
+			m1.off.includes("chip-health") && m1.text === `+${m1.off.length} · ✕ 2 alerts` && /\bbad\b/.test(m1.cls) && /2 alerts$/.test(m1.label ?? ""), JSON.stringify(m1));
+		check("final review A4 (Codex H4): keyboard focus inside the +N list survives a relayout (unchanged: the same element; changed: the same chip's entry)",
+			kept === true && refocus.inList && refocus.for === first, JSON.stringify({ first, kept, refocus }));
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
 });
 await t3section("activity: a saved partial does not come back (review F1)", async () => {
