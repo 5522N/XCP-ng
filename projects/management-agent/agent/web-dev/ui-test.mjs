@@ -4465,6 +4465,17 @@ await t3section("pre-004 R7: a pending tool is not shown as running", async () =
 	check("pre-004 R7: a tool with status 'pending' reads 'waiting to start', never 'running'; once it runs it reads 'running'",
 		/waiting to start/.test(inv) && !/running/.test(inv) && rows.some((t) => /^backup_status · running/.test(t)) && /running/.test(inv2), JSON.stringify({ rows, later }));
 });
+await t3section("pre-004 follow-up: a vanished focused row that is not the selected guest hands the focus to its neighbour", async () => {
+	// Lead's ruling (2026-12-17): a keyboard user must never land in the search box by accident. Nothing selected, the focus on
+	// cache-01's row (third in the default order), its guest removed and the fleet refreshed: the focus goes to the row now at
+	// that position, never to the search.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 3000);
+	const before = await ev(`(() => { const rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; const i = rows.findIndex((r) => r.dataset.vm === "cache-01"); rows[i].focus(); return { i, next: rows[i + 1]?.dataset.vm ?? null, sel: window.__mock.selection(), focus: document.activeElement.dataset.vm ?? null }; })()`);
+	await ev(`window.__mock.removeVm("cache-01")`); await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500);
+	const after = await ev(`(() => { const a = document.activeElement, rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; return { id: a?.id || null, vm: a?.dataset?.vm ?? null, at: rows.indexOf(a), cursor: a?.classList?.contains("is-cursor") ?? false, tabindex: a?.tabIndex ?? null }; })()`);
+	check("pre-004 follow-up: a focused, unselected row removed by a refresh hands the focus to the row now at its position (not the fleet search), and the cursor follows",
+		before.focus === "cache-01" && before.sel === null && after.vm === before.next && after.at === before.i && after.cursor && after.tabindex === 0 && after.id !== "fleet-q", JSON.stringify({ before, after }));
+});
 // ---- PRE-004 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

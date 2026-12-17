@@ -374,14 +374,24 @@ export function paint() {
 	}
 	// Reconcile: move or insert only what differs, so unchanged rows keep their DOM node (and focus).
 	const rowFocus = tbody.contains(document.activeElement) ? document.activeElement : null;
+	// (its place among the guest rows, and whether it was the selected guest's open row: read before the reconcile moves anything)
+	const focusAt = rowFocus ? [...tbody.querySelectorAll("tr.vrow")].indexOf(rowFocus) : -1, focusWasOpen = !!rowFocus?.classList.contains("is-open");
 	want.forEach((el, i) => { if (tbody.children[i] !== el) tbody.insertBefore(el, tbody.children[i] ?? null); });
 	while (tbody.children.length > want.length) tbody.lastElementChild.remove();
-	// Pre-004 R4b: a focused row whose guest left the model (removed or replaced) is gone with its node, and the browser drops the
-	// focus to <body>. Hand it to the search instead and note when (lostRowFocusAt): if that row was the selected guest, the
-	// inspector's removal handling (vmGone, which runs after this repaint) may move it on to its "no longer in Xen Orchestra" line.
-	// (A rebuilt row of the same guest takes the focus itself, by the microtask above; this is only for a row with no successor.)
-	if (rowFocus && !rowFocus.isConnected && !want.some((el) => el.dataset.id && el.dataset.id === rowFocus.dataset.id)) {
-		if (!document.activeElement || document.activeElement === document.body) { $("#fleet-q")?.focus({ preventScroll: true }); ui.lostRowFocusAt = performance.now(); }
+	// Pre-004 R4b and its follow-up (lead's ruling: a keyboard user never lands in the search box by accident): a focused row that
+	// left the table (its guest removed or replaced, or filtered out by a refresh) is gone with its node, and the browser drops
+	// the focus to <body>. A rebuilt row of the same guest takes the focus itself (the microtask above); for a row with no
+	// successor:
+	//   - the SELECTED guest's row: the focus goes to the search, noted (lostRowFocusAt) so the inspector's removal handling
+	//     (vmGone, which runs after this repaint) moves it on to its "no longer in Xen Orchestra" line while the Inspector shows;
+	//   - any other row: the row now at the same position (the last row if the list got shorter) takes the focus and the cursor;
+	//     the search only when no guest row is left.
+	if (rowFocus && !rowFocus.isConnected && !want.some((el) => el.dataset.id && el.dataset.id === rowFocus.dataset.id)
+		&& (!document.activeElement || document.activeElement === document.body)) {
+		const rows = want.filter((el) => el.classList.contains("vrow"));
+		const next = !focusWasOpen && rows.length ? rows[Math.min(Math.max(focusAt, 0), rows.length - 1)] : null;
+		if (next) { ui.cursor = next.dataset.id; next.focus({ preventScroll: true }); } // (the per-row pass below gives it tabindex 0)
+		else { $("#fleet-q")?.focus({ preventScroll: true }); if (focusWasOpen) ui.lostRowFocusAt = performance.now(); }
 	}
 	ui.order = order;
 	// Per-row state that is not part of the signature.
