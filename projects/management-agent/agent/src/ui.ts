@@ -37,6 +37,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineDoc } from "@earendil-works/pi-durable";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
+import { SITE } from "./site.ts";
 // scrubJson, not scrubAll, for every JSON reply and event below: its PEM pass stays inside one JSON string, so two guest
 // journal lines in different Watch-feed items (or two sandbox outputs in different transcript entries) cannot cut away
 // everything between them (F21).
@@ -208,6 +209,25 @@ export function viewPath(verb: string, params: URLSearchParams): { path: string 
 		return { path: VM_VIEWS[verb](encodeURIComponent(name)) };
 	}
 	return { path: verb };
+}
+
+/**
+ * Atlas Task 17 (Codex 003-03): the console's vms view, the broker's list with each guest's ROLE as evidence establishes it:
+ * "xo" when its address equals the site's Xen Orchestra address, "gateway" when it equals the sandbox gateway's (agent-gw on
+ * the LAN), as the broker identifies the XO VM (inventory.ts policyOf: by address). Only the role WORD is added; the site
+ * values are compared here and never sent (web/ is served without sign-in and holds no site value). Any role the broker or a
+ * guest sent is replaced. A sandbox never takes a role: its address is written by the guest (the broker's policyOf checks the
+ * sandbox tag first too). Works on a copy (the view cache keeps the broker's own body). A body that is not a list passes
+ * through untouched. Exported for tests. `site` defaults to the agent's SITE (its xo and agw addresses).
+ */
+export function consoleVms(body: unknown, site: { xo: string; agw: string } = SITE): unknown {
+	if (!Array.isArray(body)) return body;
+	return body.map((v: any) => {
+		if (!v || typeof v !== "object") return v;
+		const ip = typeof v.ip === "string" ? v.ip : null, sandbox = Array.isArray(v.tags) && v.tags.includes("sandbox");
+		const role = sandbox || ip === null ? null : ip === site.xo ? "xo" : ip === site.agw ? "gateway" : null;
+		return { ...v, role };
+	});
 }
 
 /** Roadmap 2.7, review M8: the console's restores view, built here by restores-view.ts from the broker's answer (facts only:
@@ -680,6 +700,7 @@ export function createUi(d: Deps) {
 			const verb = target.path;
 			// vm-activity: only the broker's part is cached; the Watch-feed items are read fresh from the agent's own store.
 			const finish = async (body: unknown) => {
+				if (m![1] === "vms") return consoleVms(body); // (Atlas Task 17: the role word from the site's addresses)
 				if (m![1] === "restores") return consoleRestores(body);
 				if (m![1] === "bios") return consoleBios(body);
 				// Final review I4: ?history=<id> is the chain of one entry (memory-view.ts memoryHistoryFacts), text only.

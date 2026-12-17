@@ -4,12 +4,15 @@
 //   node projects/management-agent/agent/web-dev/scene3d-layout-test.mjs
 //
 // Checks: one position per VM; no two blocks overlap; every VM sits inside the lanes' width and on its own lane's rows;
-// lanes are ordered (management first, sandbox last) and sandbox lanes are fenced; the gateway and Xen Orchestra are
-// found by structure (never by name); multi-homed VMs link to each of their lanes; a VM on no network gets the
-// "no network" lane; the layout is deterministic. Exit code = number of failures.
+// lanes are ordered (management first, sandbox last) and sandbox lanes are fenced; the gateway and Xen Orchestra come ONLY
+// from the agent's role field (Atlas Task 17: never from a name, an inventory policy or network membership); multi-homed VMs
+// link to each of their lanes; a VM on no network gets the "no network" lane; the layout is deterministic. Also the scene's
+// pure flow rules (Task 17: send and receive apart, nothing at zero, one aggregate flow per job) and its one identity rule
+// (sceneId is model.js's guestId; the stats cache is pruned by it). Exit code = number of failures.
 
 import { layoutScene, DIM } from "../web/scene3d-layout.js";
-import { buildRow } from "../web/model.js";
+import * as LAY from "../web/scene3d-layout.js";
+import { buildRow, guestId } from "../web/model.js";
 import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS } from "./fixtures.js";
 
 let failures = 0;
@@ -38,8 +41,8 @@ const rows = rowsOf(MOCK_VMS, MOCK_INVENTORY.vms);
 const L = layoutScene({ rows, networks: MOCK_NETWORKS });
 invariants("fixtures", L, rows);
 check("fixtures: the internal network (xenapi) is not drawn", !L.lanes.some((l) => l.bridge === "xenapi") && L.lanes.length === 5);
-check("fixtures: gateway found by structure", JSON.stringify(L.gatewayNames) === '["gw-01"]', L.gatewayNames.join(","));
-check("fixtures: Xen Orchestra = the VM with policy manual", L.xo.derived && L.xo.name === "orch-01" && L.xo.vm === L.vms.find((p) => p.name === "orch-01").key, JSON.stringify(L.xo));
+check("fixtures: the gateway is the guest the agent marks role \"gateway\" (gw-01)", JSON.stringify(L.gatewayNames) === '["gw-01"]', L.gatewayNames.join(","));
+check("fixtures: Xen Orchestra is the guest the agent marks role \"xo\" (orch-01)", L.xo.derived && L.xo.name === "orch-01" && L.xo.vm === L.vms.find((p) => p.name === "orch-01").key, JSON.stringify(L.xo));
 check("fixtures: sandbox lane fenced, with a gate at the gateway", Boolean(L.fence) && L.fence.gates?.length === 1 && Math.abs(L.fence.gates[0] - L.vms.find((p) => p.name === "gw-01").x) < 0.01);
 const gw = L.vms.find((p) => p.name === "gw-01");
 check("fixtures: the gateway links to all three of its lanes", gw.links.length === 3 && gw.gateway);
@@ -52,7 +55,7 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 	const ref = (k, d) => { const x = nets2.find((y) => y.name === k); return { device: d, network: x.name, network_uuid: x.uuid }; };
 	const vms = [
 		{ name: "host", uuid: "u-h", power_state: "Running", tags: [], networks: [ref("lan", 0)] },
-		{ name: "gw-02", uuid: "u-g", power_state: "Running", tags: [], networks: [ref("lan", 0), ref("agents-alpha", 1), ref("agents-beta", 2)] },
+		{ name: "gw-02", uuid: "u-g", power_state: "Running", tags: [], role: "gateway", networks: [ref("lan", 0), ref("agents-alpha", 1), ref("agents-beta", 2)] }, // (Task 17: the role the agent sets)
 		...["alpha", "beta"].flatMap((o) => [1, 2, 3].map((i) => ({ name: `sbx-${o}-0${i}`, uuid: `u-${o}${i}`, power_state: "Running", tags: ["sandbox"], networks: [ref(`agents-${o}`, 0)] }))),
 	];
 	const r2 = vms.map((v) => buildRow(v, undefined));
@@ -72,6 +75,64 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 	const twins = Ld.vms.filter((p) => p.name === "web-01");
 	check("duplicate names: two blocks, two keys (uuids), two positions", twins.length === 2 && twins[0].key !== twins[1].key && (twins[0].x !== twins[1].x || twins[0].z !== twins[1].z), JSON.stringify(twins.map((t) => [t.key, t.x, t.z])));
 	invariants("duplicate names", Ld, rd);
+}
+
+// ---- Atlas Task 17 (Codex 003-03): roles from evidence only ----
+{
+	const ref = (k, d) => { const x = MOCK_NETWORKS.find((y) => y.name === k); return { device: d, network: x.name, network_uuid: x.uuid }; };
+	const vm = (name, uuid, nets, extra = {}) => ({ name, uuid, power_state: "Running", ip: null, tags: [], networks: nets.map((k, d) => ref(k, d)), ...extra });
+	// A dual-homed guest on a sandbox network AND another network, with no role: an ordinary guest, never the gateway.
+	{
+		const rs = [vm("aa-dual-01", "u-d", ["lan", "agents-alpha"]), vm("sbx-a-01", "u-s", ["agents-alpha"], { tags: ["sandbox"] })].map((v) => buildRow(v, undefined));
+		const Lx = layoutScene({ rows: rs, networks: MOCK_NETWORKS });
+		const p = Lx.vms.find((x) => x.name === "aa-dual-01");
+		check("Task 17: a dual-homed guest on a sandbox network with no role is not the gateway (no gate, stays on its lane)", Lx.gateways.length === 0 && p && !p.gateway && !Lx.fence?.gates, JSON.stringify({ gw: Lx.gateways, p }));
+	}
+	// An ordinary guest whose inventory policy is "manual" (every Debian or Ubuntu guest has it) is not Xen Orchestra.
+	{
+		const inv = { vm: "aa-debian-01", uuid: "u-m", status: "ok", policy: "manual" };
+		const rs = [buildRow(vm("aa-debian-01", "u-m", ["lan"]), inv)];
+		const Lx = layoutScene({ rows: rs, networks: MOCK_NETWORKS });
+		check("Task 17: a guest with policy \"manual\" and no role is not crowned Xen Orchestra", rs[0].policy === "manual" && !Lx.xo.derived && !Lx.vms.some((p) => p.xo), JSON.stringify(Lx.xo));
+		const rs2 = [...rs, buildRow(vm("zz-orch-01", "u-x", ["lan"], { role: "xo" }), undefined)];
+		const Ly = layoutScene({ rows: rs2, networks: MOCK_NETWORKS });
+		check("Task 17: with a manual guest sorting first, Xen Orchestra is still the role \"xo\" guest", Ly.xo.derived && Ly.xo.name === "zz-orch-01" && Ly.vms.filter((p) => p.xo).map((p) => p.name).join() === "zz-orch-01", JSON.stringify(Ly.xo));
+		const rs3 = [buildRow(vm("x1", "u-1", ["lan"], { role: "xo" }), undefined), buildRow(vm("x2", "u-2", ["lan"], { role: "xo" }), undefined)];
+		check("Task 17: two guests marked \"xo\" prove nothing: Xen Orchestra is drawn as its own component", !layoutScene({ rows: rs3, networks: MOCK_NETWORKS }).xo.derived);
+		const rs4 = [buildRow(vm("sbx-x", "u-3", ["agents-alpha"], { role: "xo", tags: ["sandbox"] }), undefined), buildRow(vm("sbx-g", "u-4", ["agents-alpha", "lan"], { role: "gateway", tags: ["sandbox"] }), undefined)];
+		const Lz = layoutScene({ rows: rs4, networks: MOCK_NETWORKS });
+		check("Task 17: a sandbox never takes a role (its address is guest-written)", !Lz.xo.derived && Lz.gateways.length === 0);
+		check("Task 17: model.js carries only the two role words", buildRow(vm("r", "u-5", ["lan"], { role: "admin" }), undefined).role === null && buildRow(vm("r", "u-6", ["lan"], { role: "gateway" }), undefined).role === "gateway");
+	}
+}
+
+// ---- Atlas Task 17: the flow rules (pure) ----
+{
+	const nf = typeof LAY.netFlows === "function" ? LAY.netFlows : () => null;
+	const dirs = (x) => JSON.stringify((x ?? null) && x.map((f) => f.dir));
+	check("Task 17: send only (receive measured 0): one send flow, no receive", dirs(nf({ tx: 0.8, rx: 0 })) === '["send"]', dirs(nf({ tx: 0.8, rx: 0 })));
+	check("Task 17: receive only: one receive flow, no send", dirs(nf({ tx: 0, rx: 1.2 })) === '["receive"]', dirs(nf({ tx: 0, rx: 1.2 })));
+	check("Task 17: both: a send and a receive flow, each with its own rate", (() => { const f = nf({ tx: 0.1, rx: 4 }); return dirs(f) === '["send","receive"]' && f[0].mib === 0.1 && f[1].mib === 4 && f[1].rate > f[0].rate; })(), dirs(nf({ tx: 0.1, rx: 4 })));
+	check("Task 17: zero rates draw nothing", dirs(nf({ tx: 0, rx: 0 })) === "[]", dirs(nf({ tx: 0, rx: 0 })));
+	check("Task 17: missing readings (no sample) draw nothing", dirs(nf({ tx: null, rx: null })) === "[]" && dirs(nf(null)) === "[]", dirs(nf({ tx: null, rx: null })));
+	check("Task 17: below the 0.02 MiB/s threshold nothing moves", dirs(nf({ tx: 0.01, rx: 0.015 })) === "[]");
+	check("Task 17: no floor: a small rate gives a small particle rate (under 0.6)", (() => { const f = nf({ tx: 0.03, rx: null }); return f?.length === 1 && f[0].rate > 0 && f[0].rate < 0.6; })(), JSON.stringify(nf({ tx: 0.03, rx: null })));
+	const jf = typeof LAY.jobFlows === "function" ? LAY.jobFlows : () => null;
+	const both = jf({ backup: true, patch: true });
+	const guestStop = (f) => f.route.some((s) => /^(vm|vmtop|bus|spine|sbxbus):/.test(s));
+	check("Task 17: a backup run is ONE aggregate flow at the job level, naming no guest", (() => { const b = jf({ backup: true, patch: false }); return b?.length === 1 && b[0].key === "flow:backup" && !guestStop(b[0]); })(), JSON.stringify(jf({ backup: true, patch: false })));
+	check("Task 17: a patch run is ONE aggregate flow, naming no guest", both?.length === 2 && both.filter((f) => f.kind === "patch").length === 1 && both.every((f) => !guestStop(f)), JSON.stringify(both));
+	check("Task 17: no run, no job flow", JSON.stringify(jf({ backup: false, patch: false })) === "[]");
+}
+
+// ---- Atlas Task 17 (Task 16 review, minor 5): one identity rule for the scene and the model ----
+{
+	const odd = { uuid: 42, name: "odd-01" }, plain = { uuid: "u-plain", name: "plain-01" }, none = { name: "bare-01" };
+	check("Task 17: sceneId is model.js's guestId (a non-string uuid included)", [odd, plain, none].every((r) => LAY.sceneId(r) === guestId(r)), JSON.stringify([odd, plain, none].map((r) => [LAY.sceneId(r), guestId(r)])));
+	const prune = typeof LAY.pruneStats === "function" ? LAY.pruneStats : null;
+	const cache = new Map([[LAY.sceneId(odd), { at: 1 }], [LAY.sceneId(plain), { at: 2 }], ["u-gone", { at: 3 }]]);
+	prune?.(cache, [odd, plain]);
+	check("Task 17: the stats prune keeps every current guest (a non-string uuid too) and drops only guests that left", Boolean(prune) && cache.size === 2 && cache.has(LAY.sceneId(odd)) && cache.has(LAY.sceneId(plain)) && !cache.has("u-gone"), JSON.stringify([...cache.keys()]));
 }
 
 // ---- generated fleets: 5 to 60 VMs, one VM with no network ----

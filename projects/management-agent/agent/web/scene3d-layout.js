@@ -1,6 +1,7 @@
 // scene3d-layout.js: the 3D tab's LAYOUT (phase 9), a pure function from the console's model to positions. No DOM, no
 // three.js: the graphics module (scene3d-gfx.js) draws what this returns, and web-dev/scene3d-layout-test.mjs checks it
-// in Node (5 to 60 VMs, no overlaps, gateway and Xen Orchestra found by structure, stable order).
+// in Node (5 to 60 VMs, no overlaps, gateway and Xen Orchestra only from the agent's role field, stable order). Since Atlas
+// Task 17 it also holds the scene's pure flow rules (netFlows, jobFlows) and the stats cache prune, so Node can check them.
 //
 // The picture, seen from above (x to the right, z towards the viewer):
 //
@@ -15,23 +16,75 @@
 //     │ lane 4  sandbox (agents-…)  ====================  sbx  sbx │
 //     └──────────────────────────────────────────────┘
 //
-// Rules (all derived from data, never from a VM's name):
+// Rules (all derived from data, never from a VM's name; Atlas Task 17, Codex 003-03: a role only from evidence):
 // - A network is a lane. Lanes are ordered: management first, then networks on a physical interface, private networks,
 //   and sandbox networks (agents-<owner>, the rule netmap.js uses) last, behind a fence. The host's internal network
 //   (bridge "xenapi") is not drawn, as in the network tab.
 // - A VM sits on its PRIMARY lane (its lowest device number among drawn lanes) and links to every other lane it is on
 //   (multi-homed VMs bridge lanes). VMs on no drawn network go to a "no network" lane.
-// - The sandbox GATEWAY is a non-sandbox VM that is on a sandbox network AND on another network: it is taken out of its
-//   lane and stands in the "gate row" just before the fence, at the fence's gate.
-// - Xen Orchestra is the VM whose inventory policy is "manual" (P9-CONTRACT.md: "xo = manual"); if none is, the layout
+// - Roles come ONLY from the row's `role` (model.js), which the agent's vms view sets when a guest's address equals the
+//   site's Xen Orchestra address ("xo") or the sandbox gateway's ("gateway"), as the broker identifies XO. Never from an
+//   inventory policy ("manual" also covers every Debian or Ubuntu guest), an OS, a name or network membership (a guest on a
+//   sandbox network and another one is not thereby a gateway). A sandbox never takes a role (its address is guest-written).
+// - The sandbox GATEWAY (role "gateway") is taken out of its lane and stands in the "gate row" just before the fence, at
+//   the fence's gate.
+// - Xen Orchestra is the ONE guest with role "xo"; if none is (or more than one claims it, which proves nothing), the layout
 //   says so (xo.derived = false) and the scene draws Xen Orchestra as its own component next to the host.
 // - Lanes grow to as many rows as they need: at most MAX_PER_ROW VMs per row, split half to the left of the spine and
 //   half to the right, alphabetical left to right. All lanes share one width so they stack neatly.
 //
 // Units are scene units (about a metre); y is up. Every position is the centre of the object's footprint on the floor.
 
-/** The scene key of a VM: its XO uuid (two VMs may share a NAME, never a uuid), or its name when no uuid is known. */
-export const sceneId = (r) => (r.uuid ? String(r.uuid) : `name:${r.name}`);
+import { guestId } from "./model.js";
+
+/** The scene key of a VM: model.js's guestId, the ONE identity rule (Atlas Task 17, Task 16 review minor 5): its uuid (two VMs
+ *  may share a NAME, never a uuid), or "name:<name>" when no string uuid is known. Being the same function, the stats cache
+ *  (keyed by sceneId) and the fleet (keyed by guestId) can never disagree. */
+export const sceneId = guestId;
+
+/** Drop the cached figures of guests that left the fleet (Task 17): keep a key only when one of `rows` has it as its sceneId,
+ *  so a current guest's figures are never deleted whatever its uuid looks like. Changes `cache` in place; returns it. */
+export function pruneStats(cache, rows) {
+	const keep = new Set(rows.map((r) => sceneId(r)));
+	for (const k of [...cache.keys()]) if (!keep.has(k)) cache.delete(k);
+	return cache;
+}
+
+// ---- flows (Atlas Task 17, Codex 003-03): only what the data establishes --------------------------------------------------
+/** Below this rate (MiB/s) a direction counts as no traffic: nothing moves. */
+export const NET_MIN_MIB = 0.02;
+/** Particles per second for a measured rate: grows with the logarithm of the rate, capped at 9, with NO floor (a rate just over
+ *  the threshold gives a sparse trickle, never a fixed minimum that would make a near-idle guest look busy). */
+export const netRate = (mib) => Math.min(9, 2.2 * Math.log2(1 + mib * 4));
+/**
+ * A guest's measured traffic as flows: vm-stats net_tx / net_rx are ALL its virtual interfaces' traffic (to other guests, the
+ * jump host, anywhere), so they are drawn as the guest's own send and receive on its link, never as "egress" to the outside.
+ * Each direction stands on its OWN figure: a direction whose figure is missing (null: "no sample", the A2 rule), zero or under
+ * NET_MIN_MIB gives no flow, so a receive-only guest shows receive alone.
+ * @param st { tx, rx } in MiB/s (null = no sample), or null (no fresh figures)
+ * @returns [{ dir: "send" | "receive", mib, rate }] (send first)
+ */
+export function netFlows(st) {
+	const out = [];
+	for (const [dir, mib] of [["send", st?.tx], ["receive", st?.rx]]) {
+		if (typeof mib === "number" && Number.isFinite(mib) && mib > NET_MIN_MIB) out.push({ dir, mib, rate: netRate(mib) });
+	}
+	return out;
+}
+/**
+ * The job-level flows: the data says THAT a backup or patch run is going (the backups read, patch-status or the ops lock's
+ * patch-run flag), never which guests it touches, so each is ONE aggregate flow between components and names no guest.
+ *   backup: storage → backups (VM disks copied from the storage repository to the backup target)
+ *   patch:  broker → host (the monthly run is driven from the Mac; the route stops at the host, guests unnamed)
+ * @param run { backup: boolean, patch: boolean }
+ * @returns [{ key, kind, route }]
+ */
+export function jobFlows(run) {
+	const out = [];
+	if (run?.backup) out.push({ key: "flow:backup", kind: "backup", route: ["sr", "vault"] });
+	if (run?.patch) out.push({ key: "flow:patch", kind: "patch", route: ["broker", "host"] });
+	return out;
+}
 
 export const DIM = {
 	SP: 1.75,            // VM pitch along a lane (block width is 1.1)
@@ -57,7 +110,7 @@ const KIND_ORDER = { management: 0, external: 1, private: 2, internal: 3, none: 
 /**
  * Lay out the environment.
  * @param {object} input
- *   rows      fleet rows (model.js buildRow): name, uuid, networks [{device, network, network_uuid}], sandbox, policy …
+ *   rows      fleet rows (model.js buildRow): name, uuid, networks [{device, network, network_uuid}], sandbox, role …
  *   networks  /api/view/networks entries: name, uuid, bridge, pifs, private
  * @returns {object} { lanes, vms, host, sr, vault, mac, xo, gateways, fence, spine, halfW, bounds }
  *   lanes[]   { key, uuid, name, kind, bridge, pifs, z, rows, x0, x1, uplink: boolean, sandbox: boolean }
@@ -76,12 +129,11 @@ export function layoutScene({ rows = [], networks = [] }) {
 	const vmInfo = rows.map((r) => {
 		const on = (r.networks ?? []).filter((x) => laneByUuid.has(x.network_uuid)).sort((a, b) => (a.device ?? 0) - (b.device ?? 0));
 		const laneList = [...new Set(on.map((x) => x.network_uuid))].map((u) => laneByUuid.get(u));
-		const onSandbox = laneList.some((l) => l.kind === "sandbox");
-		const onOther = laneList.some((l) => l.kind !== "sandbox");
-		const gateway = !r.sandbox && onSandbox && onOther;
+		// Roles from the agent's evidence only (Task 17); a sandbox never takes one.
+		const gateway = !r.sandbox && r.role === "gateway";
 		// A gateway's primary lane is its first NON-sandbox lane (it belongs to the owner's side of the fence).
 		const primary = gateway ? laneList.find((l) => l.kind !== "sandbox") : laneList[0] ?? null;
-		return { r, laneList, primary, gateway, xo: r.policy === "manual" };
+		return { r, laneList, primary, gateway, xo: !r.sandbox && r.role === "xo" };
 	});
 	let none = null;
 	for (const v of vmInfo) {
@@ -140,7 +192,10 @@ export function layoutScene({ rows = [], networks = [] }) {
 	}
 
 	const hostZ = DIM.HOST_Z;
-	const xoVm = out.vms.find((p) => p.xo) ?? null;
+	// Exactly one guest marked "xo"; two claimants prove nothing (and neither is crowned).
+	const xoMarked = out.vms.filter((p) => p.xo);
+	if (xoMarked.length > 1) for (const p of xoMarked) p.xo = false;
+	const xoVm = xoMarked.length === 1 ? xoMarked[0] : null;
 	const sandboxLanes = out.lanes.filter((l) => l.sandbox);
 	const result = {
 		...out, halfW, fence: fence && sandboxLanes.length ? fence : null, gateways: gateways.map((v) => sceneId(v.r)), gatewayNames: gateways.map((v) => v.r.name),
@@ -150,7 +205,7 @@ export function layoutScene({ rows = [], networks = [] }) {
 		// The Mac's slab spans x = mac.x ± 3.1: local model, agent container and broker from left to right (the broker,
 		// nearest the host, is where the control path leaves the Mac).
 		mac: { x: -(DIM.HOST.w / 2 + 6.2), z: hostZ, llm: { x: -(DIM.HOST.w / 2 + 8.4), z: hostZ }, agent: { x: -(DIM.HOST.w / 2 + 6.4), z: hostZ }, broker: { x: -(DIM.HOST.w / 2 + 4.2), z: hostZ } },
-		// Xen Orchestra: the VM found by policy, or a component of its own between the Mac and the host.
+		// Xen Orchestra: the guest the agent marks "xo", or a component of its own between the Mac and the host.
 		xo: xoVm ? { derived: true, vm: xoVm.key, name: xoVm.name, x: xoVm.x, z: xoVm.z } : { derived: false, vm: null, x: -(DIM.HOST.w / 2 + 1.6), z: hostZ + 2.0 },
 		// The spine (the host's virtual switch) runs from the host's front to the last lane on the owner's side.
 		spine: { x: 0, z0: hostFront, z1: lastOwnerLaneZ ?? hostFront + 2.4 },

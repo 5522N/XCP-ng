@@ -396,6 +396,38 @@ function fakeRes() {
 	const noView = await get("/api/view/inventory-all");
 	check("route: an unknown view is a 404", noView.status === 404);
 
+	// Atlas Task 17 (Codex 003-03): the vms view marks the Xen Orchestra guest and the sandbox gateway by ADDRESS, as the broker
+	// identifies XO, against the agent's own SITE_XO / SITE_AGW (read back from the environment: they are set with ??= above).
+	// Only the role WORD reaches the console; a role the broker or a guest sent is replaced; a sandbox never takes a role.
+	{
+		const xoIp = process.env.SITE_XO!, agwIp = process.env.SITE_AGW!;
+		const net = (n: string, d: number) => ({ device: d, network: n, network_uuid: `u-${n}` });
+		replies.vms = { status: 200, body: [
+			{ name: "orch-01", uuid: "u-1", ip: xoIp, tags: [], networks: [net("lan", 0)] },
+			{ name: "gw-01", uuid: "u-2", ip: agwIp, tags: [], networks: [net("lan", 0), net("agents-alpha", 1)] },
+			{ name: "dual-01", uuid: "u-3", ip: "192.0.2.77", tags: [], networks: [net("lan", 0), net("agents-alpha", 1)], role: "gateway" },
+			{ name: "deb-01", uuid: "u-4", ip: "192.0.2.78", tags: [], networks: [net("lan", 0)] },
+			{ name: "halted-01", uuid: "u-5", ip: null, tags: [], networks: [net("lan", 0)] },
+			{ name: "sbx-01", uuid: "u-6", ip: xoIp, tags: ["sandbox"], networks: [net("agents-alpha", 0)] },
+		] };
+		calls.length = 0;
+		const v1 = await get("/api/view/vms"), v2 = await get("/api/view/vms");
+		const roles = (v: any) => JSON.stringify(Array.isArray(v.json) ? v.json.map((x: any) => [x.name, x.role]) : v.json);
+		const want = JSON.stringify([["orch-01", "xo"], ["gw-01", "gateway"], ["dual-01", null], ["deb-01", null], ["halted-01", null], ["sbx-01", null]]);
+		check("Task 17: /api/view/vms marks role xo and gateway by the SITE addresses; a spoofed role, a halted guest and a sandbox get null",
+			v1.status === 200 && roles(v1) === want, roles(v1));
+		check("Task 17: the cached answer is marked the same and the broker's own body is not changed in place (one broker call)",
+			roles(v2) === want && calls.filter((c) => c.path === "vms").length === 1 && (replies.vms.body as any[])[2].role === "gateway" && !("role" in (replies.vms.body as any[])[0]), JSON.stringify(calls));
+		check("Task 17: no field beyond the role word is added (the SITE values are only compared, never sent)",
+			JSON.stringify(Object.keys(v1.json[0]).sort()) === JSON.stringify(["ip", "name", "networks", "role", "tags", "uuid"]), JSON.stringify(Object.keys(v1.json[0])));
+		// The pure helper with explicit site values (the pre-commit hook's self-test range), and a body that is not a list.
+		const cv = ((await import("../src/ui.ts")) as any).consoleVms;
+		const site = { xo: "172.16.5.8", agw: "172.16.5.9" };
+		const pure = typeof cv === "function" ? cv([{ name: "a", ip: "172.16.5.8", tags: [] }, { name: "b", ip: "172.16.5.9", tags: [] }, { name: "c", ip: "172.16.5.10", tags: [], role: "xo" }], site) : null;
+		check("Task 17: consoleVms(body, site) marks by the given addresses and passes a non-list body through untouched",
+			JSON.stringify(pure?.map((x: any) => x.role)) === '["xo","gateway",null]' && typeof cv === "function" && JSON.stringify(cv({ error: "x" }, site)) === '{"error":"x"}', JSON.stringify(pure));
+	}
+
 	// POST /api/inventory/refresh
 	replies["inventory/refresh"] = { status: 200, body: { started: true, vms: ["web-01"] } };
 	calls.length = 0;

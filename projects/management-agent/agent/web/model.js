@@ -92,6 +92,9 @@ export function buildRow(v, inv) {
 	const osName = eff?.os?.pretty ?? (v.distro ? `${v.distro}` : null) ?? v.os ?? tagVal(tags, "os:");
 	return {
 		name: v.name, uuid: v.uuid, vm: v, inv: inv ?? null, eff, fromLastOk,
+		// Atlas Task 17: the guest's role as the agent's vms view established it (its address equals the site's Xen Orchestra or
+		// sandbox gateway address; the addresses themselves never reach web/). Only the two words pass; anything else is null.
+		role: v.role === "xo" || v.role === "gateway" ? v.role : null,
 		kind, policy, sandbox, running, power: v.power_state, ip: v.ip ?? null,
 		networks: v.networks ?? [], owner: tagVal(tags, "owner:"), tags,
 		os: osName, osShort: shortOs(osName, kind), vcpus: v.vcpus ?? null, memGib: v.memory_gib ?? null, upS,

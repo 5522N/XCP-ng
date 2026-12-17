@@ -71,7 +71,15 @@ await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, dev
 // A hash-only change is a same-document navigation (no reload): a query string that changes every time forces a real load.
 let loads = 0;
 async function go(url, settle = 3500) { const u = url.startsWith("file:") || (folderServer && url.startsWith(base)) ? url.replace("#", `?load=${++loads}#`) : url; await send("Page.navigate", { url: u }); await wait(settle); }
-const stats = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
+// [data-stats] is written by the render loop (at most once a second), so a read straight after a navigation can come before the
+// first frame (Task 16: one run in 8 read null). stats() polls for it, bounded (Atlas Task 17, item 7); statsOnce() is the
+// single read, kept for the check that shows why the poll is needed.
+const statsOnce = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
+async function stats(maxMs = 8000) {
+	for (const t0 = Date.now(); ; await wait(200)) { const st = await statsOnce(); if (st !== null || Date.now() - t0 >= maxMs) return st; }
+}
+// Task 17: the scene's flows of its last draw (the read-only test view of scene3d.js, through the mock-up's window.__mock).
+const sceneFlows = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.flows ?? null)`));
 const cardTitle = () => ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`);
 
 // ==== part 1: the mock-up ===========================================================================================
@@ -97,9 +105,13 @@ console.log(`     webgl renderer: ${await ev(`document.querySelector("#s3-stage"
 check("the scene starts (canvas, no failure message)", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden`)) === true, await ev(`document.querySelector("#s3-msg")?.textContent`));
 check("a label per VM and component", (await ev(`document.querySelectorAll("#s3-labels .s3-lbl.vm").length`)) === 29 && (await ev(`!!document.querySelector('.s3-lbl[data-key="c:host"]')`)) === true);
 check("the text alternative describes the scene", /29 VMs/.test(await ev(`document.querySelector("#s3-summary").textContent`)), (await ev(`document.querySelector("#s3-summary").textContent`)).slice(0, 160));
-check("the gateway is found by structure (gw-01) and Xen Orchestra by policy (orch-01)", /gateway gw-01/.test(await ev(`document.querySelector("#s3-summary").textContent`)) && /Xen Orchestra: orch-01/.test(await ev(`document.querySelector("#s3-summary").textContent`)));
+check("the gateway (gw-01) and Xen Orchestra (orch-01) come from the agent's role field (Task 17)", /sandbox gateway is gw-01/.test(await ev(`document.querySelector("#s3-summary").textContent`)) && /Xen Orchestra: orch-01/.test(await ev(`document.querySelector("#s3-summary").textContent`)), await ev(`document.querySelector("#s3-summary").textContent`));
 let st = await stats();
 check("frames are drawn and particles move", st && st.fps > 0 && st.particles > 0, JSON.stringify(st));
+// Task 17 item 7: straight after a navigation the stats are read through the bounded poll, never a single early read.
+await go(`${base}#theme=dark&tab=environment`, 0);
+{ const early = await statsOnce(), polled = await stats(); console.log(`     [data-stats] straight after navigation: ${JSON.stringify(early)} (a single read; the old helper's)`); check("[data-stats] is read after the first rendered frame (bounded poll), not straight after navigation", polled !== null, JSON.stringify({ early, polled })); }
+await go(`${base}#theme=dark&tab=environment&sim=1`, 4500);
 await shot("dark-normal");
 const camBefore = await ev(`document.querySelector('.s3-lbl[data-key="c:host"]').style.transform`);
 
@@ -206,6 +218,9 @@ check("…while the broker component keeps its card", (await cardTitle()) === "b
 const L = (n) => `[...document.querySelectorAll(".s3-lbl.vm")].filter((b) => b.querySelector(".n")?.textContent === "${n}")`;
 await go(`${base}#theme=dark&tab=environment&dup=web-01`, 4500);
 check("two VMs with the same name are two blocks (keyed by uuid)", (await ev(`(() => { const t = ${L("web-01")}; return t.length === 2 && t[0].dataset.key !== t[1].dataset.key; })()`)) === true);
+// Task 17 item 6: a shared name says WHY there are no figures (vm-stats is read by name), never "no stats yet".
+{ await ev(`${L("web-01")}[0].click(), true`); await wait(500); const t = await ev(`document.querySelector("#s3-card:not([hidden])")?.textContent ?? ""`); await key("Escape");
+	check("a shared-name guest's card says why it has no figures (2 guests named web-01: vm-stats is read by name)", /2 guests named web-01: vm-stats is read by name/.test(t) && !/no stats yet/.test(t), t.slice(0, 300)); }
 await ev(`window.__mock.failView("vms", true)`); await wait(2500);
 const capFail = await ev(`document.querySelector("#s3-caption").textContent`);
 check("a failing VM list: the scene stays, the caption says how old the data is", /data from \d\d:\d\d \(could not refresh\)/.test(capFail) && (await ev(`document.querySelectorAll(".s3-lbl.vm").length`)) === 30 && (await ev(`document.querySelector("#s3-msg").hidden`)) === true, capFail);
@@ -238,7 +253,14 @@ st = await stats();
 // the check names the activity itself, from the scene's text summary: at 43 s the simulated backup run is going, the lock window
 // 10-40 s has just closed.)
 const active = await ev(`document.querySelector("#s3-summary")?.textContent.match(/Active now: [^.]*/)?.[0] ?? ""`);
-check("activity flows run (the simulated backup run is going; the lock window has closed by now: final review E5)", st && st.flows > 20 && /backup run/.test(active), `${active} · ${JSON.stringify(st)}`);
+// (Task 17: HEAD 9248d61 counted 28 flow objects here: 1 control, 4 per-guest backup flows, 3 sandbox egress lines and about 20
+// net flows. The backup run is now ONE flow and egress is gone, so about 22 remain; the floor moves from 20 to 15 to keep the
+// same margin over the sampled guests' net flows.)
+const FLOWS_AT_43 = 15;
+check("activity flows run (the simulated backup run is going; the lock window has closed by now: final review E5)", st && st.flows > FLOWS_AT_43 && /backup run/.test(active), `${active} · ${JSON.stringify(st)}`);
+{ const fl = await sceneFlows() ?? [], bk = fl.filter((f) => f.kind === "backup");
+	check("Task 17: the backup run is ONE job-level flow (storage to backups) naming no guest, and nothing is drawn as egress",
+		bk.length === 1 && bk[0].vm === null && !bk[0].route.some((x) => /^(vm|bus|spine|sbxbus):/.test(x)) && !fl.some((f) => f.kind === "egress" || f.route.includes("out")), JSON.stringify(bk)); }
 await shot("after-change");
 await wait(60_000);
 // The simulation pauses off the 3D tab: on the fleet tab the row count stays put for 25 s.
@@ -247,6 +269,32 @@ const rows0 = await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`
 check("mock: the simulation is paused while the 3D tab is not shown", (await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`)) === rows0 && rows0 > 0, String(rows0));
 await key("e"); await wait(1500);
 check("the sandbox is destroyed later", (await ev(`!![...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "sbx-alpha-04")`)) === false);
+
+// Task 17: traffic from evidence. Two guests only (a sandbox and an ordinary one), so both are sampled within a few 10 s ticks;
+// every vm-stats answer carries send only, then receive only, then zero (window.__mock.statsVariant, mock-api.js).
+{
+	await go(`${base}#theme=dark&tab=environment&focus=1&dup=sbx-alpha-02`, 3000);
+	// item 6 for a sandbox: its traffic row says why it has no figures when its name is shared.
+	await ev(`${L("sbx-alpha-02")}[0].click(), true`); await wait(500);
+	const sc = await ev(`document.querySelector("#s3-card:not([hidden])")?.textContent ?? ""`); await key("Escape");
+	check("Task 17: a shared-name sandbox's traffic row says why it has no figures", /traffic2 guests named sbx-alpha-02: vm-stats is read by name/.test(sc), sc.slice(0, 400));
+	await go(`${base}#theme=dark&tab=environment&focus=1`, 3000);
+	await ev(`(window.__mock.statsVariant.v = "txonly", window.__mock.inventory.vms.map((e) => e.vm).filter((n) => n !== "sbx-alpha-01" && n !== "web-02").forEach((n) => window.__mock.remove(n)), true)`);
+	const net = async () => (await sceneFlows() ?? []).filter((f) => f.kind === "net");
+	const both = async (pred) => { let fl = []; for (const t0 = Date.now(); Date.now() - t0 < 30_000; await wait(1000)) { fl = await net(); if (pred(fl)) break; } return fl; };
+	const sampled = (fl) => ["sbx-alpha-01", "web-02"].every((n) => fl.some((f) => f.vm === n));
+	let fl = await both(sampled);
+	check("Task 17: send only (receive measured 0): each guest has a send flow and no receive; the sandbox's is its own send, not egress",
+		sampled(fl) && fl.every((f) => f.dir === "send" && f.active) && fl.find((f) => f.vm === "sbx-alpha-01")?.route.join() === fl.find((f) => f.vm === "sbx-alpha-01")?.route.filter((x) => /^(vm|bus):/.test(x)).join() && !(await sceneFlows()).some((f) => f.kind === "egress"), JSON.stringify(fl));
+	await ev(`(window.__mock.statsVariant.v = "rxonly", true)`);
+	fl = await both((x) => sampled(x) && x.every((f) => f.dir === "receive"));
+	check("Task 17: receive only: only receive flows", sampled(fl) && fl.every((f) => f.dir === "receive"), JSON.stringify(fl));
+	await ev(`(window.__mock.statsVariant.v = "zero", true)`);
+	fl = await both((x) => x.length === 0);
+	await wait(1500);
+	check("Task 17: zero rates: no traffic flow and no particles on the guests' links", fl.length === 0 && (await ev(`document.querySelector("#s3-stage").dataset.netFlows`)) === "0", JSON.stringify(fl));
+	await ev(`(window.__mock.statsVariant.v = "ok", true)`);
+}
 
 // Reduced motion: static flows, no particles.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });

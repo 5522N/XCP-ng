@@ -8,7 +8,11 @@
 //   State: power (solid, ghost with dashed edges when halted, pause bars when paused), problems as a floating marker
 //   whose SHAPE and colour both say what it is (legend in the tab), CPU as block height and memory as a gauge when
 //   stats exist. Flows: particles along their paths, with rates from the data where the data has them (net traffic from
-//   vm-stats, the ops lock, backup runs, the inventory collection, a patch run) and a slow idle shimmer otherwise.
+//   vm-stats, the ops lock, backup runs, the inventory collection, a patch run); nothing moves otherwise.
+//   Evidence only (Atlas Task 17, Codex 003-03): Xen Orchestra and the sandbox gateway are the guests the agent's vms view marks
+//   with a role (by the site's addresses; scene3d-layout.js), never guessed from a policy, an OS or the networks a guest is on.
+//   vm-stats net figures are ALL of a guest's interfaces, so they are drawn as its own send and receive (each on its own figure,
+//   nothing at zero), never as egress to the outside; a backup or patch run is one job-level flow that names no guest.
 //
 // Data (all through core.js's api layer, every source optional: a missing route degrades to "no data", never an error):
 //   the fleet model (model.js: /api/view/vms, inventory, networks), and the shared reads' copies: host, srs, health, lock,
@@ -50,7 +54,7 @@ import { every, pageHidden } from "./poll.js";
 import { approvals } from "./approvals.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
-import { layoutScene, sceneId } from "./scene3d-layout.js";
+import { layoutScene, sceneId, pruneStats, netFlows, jobFlows } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
@@ -105,10 +109,9 @@ const WORD = Object.fromEntries(MARKS.map(([k, , w]) => [k, w]));
 const FLOWS = {
 	control: { role: "flow-control", title: "plans and jobs", what: "the agent asks the broker, the broker drives Xen Orchestra, Xen Orchestra drives the host" },
 	inventory: { role: "flow-inventory", title: "inventory collection", what: "the broker reads each guest over SSH (read-only), every 6 h" },
-	backup: { role: "flow-backup", title: "backup run", what: "VM disks copied to the backup target on the host" },
-	patch: { role: "flow-patch", title: "patch run", what: "the monthly guest patching, VM by VM" },
-	egress: { role: "flow-egress", title: "sandbox egress", what: "sandbox traffic leaves only through the gateway and its allow-list" },
-	net: { role: "net", title: "network traffic", what: "a VM's measured send and receive rate (vm-stats), on its own network" },
+	backup: { role: "flow-backup", title: "backup run", what: "a backup run is going (the backups read): VM disks copied from storage to the backup target; one flow for the whole job, the data does not say which guests" },
+	patch: { role: "flow-patch", title: "patch run", what: "a monthly patch run is going (patch-status or the ops lock): driven from the broker; one flow for the whole job, the data does not say which guest it is on" },
+	net: { role: "net", title: "guest send / receive", what: "a guest's measured send and receive (vm-stats: all its network interfaces, to anywhere, not only to the outside), each direction on its own figure" },
 };
 
 // ---- palette from the page's tokens ----------------------------------------------------------------------------------
@@ -255,18 +258,16 @@ function syncRunning() {
 	if (visible()) {
 		S.gfx.start();
 		// One second clock, no requests: (a) the guard sweep, one calm ring across the floor per guard check, ONLY when the
-		// watch feed says when the guard last ran (its checks are every 30 s; no data, no ring); (b) the backup and patch
-		// flows walk their candidate VMs every 8 s (FLOW_SLOT_MS), so the flows are recomputed when the slot changes; (c) the
-		// stats ages (Atlas Task 4): the labels' "N min old" and the caption follow the clock, and a guest whose figures turn
-		// stale loses its flow (a redraw only when the set of stale guests changes).
+		// watch feed says when the guard last ran (its checks are every 30 s; no data, no ring); (b) (Task 17: the backup and
+		// patch flows no longer walk guests, so nothing redraws on a slot); (c) the stats ages (Atlas Task 4): the labels'
+		// "N min old" and the caption follow the clock, and a guest whose figures turn stale loses its flow (a redraw only when
+		// the set of stale guests changes).
 		if (!S.sweepTimer) S.sweepTimer = setInterval(() => {
 			if (!visible() || !S.drawn) return;
 			paintAges();
 			if (staleSig() !== S.staleSig) draw(false);
 			const last = Date.parse(S.data.watch?.status?.guard?.last ?? ""), now = Date.now();
 			if (Number.isFinite(last) && (now - last) % 30_000 < 1000 && now - (S.lastSweep ?? 0) > 5000) { S.lastSweep = now; S.gfx.sweep(); }
-			const slot = Math.floor(now / FLOW_SLOT_MS);
-			if (slot !== S.slot && (backupRunning() || patchRunning())) { S.slot = slot; draw(false); }
 		}, 1000);
 	} else {
 		S.gfx.stop(); clearInterval(S.sweepTimer); S.sweepTimer = 0; // (the scene's job stops by its own condition, poll.js)
@@ -314,7 +315,7 @@ async function pollStats() {
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
 	const running = statsCandidates(onScreen);
-	for (const k of [...S.stats.keys()]) if (!fleet.byId.has(k)) S.stats.delete(k); // (figures of guests that left the fleet: Task 16)
+	pruneStats(S.stats, fleet.rows); // (figures of guests that left the fleet: Task 16; by sceneId over the rows, the cache's own key: Task 17)
 	S.statsOn = running.length;
 	if (!running.length) return;
 	S.statsBusy = true;
@@ -351,7 +352,9 @@ function statsCandidates(onScreen = () => true) {
 }
 // Test view (Task 16): the candidates and the cache keys, read by web-dev/ui-test.mjs through the mock-up's window.__mock.sceneStats.
 // Read only: it changes nothing and asks nothing.
-hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])] });
+// Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for scene3d-test.mjs.
+hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
+	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route })) });
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
@@ -426,35 +429,30 @@ function compState() {
 const srOf = () => { const s = S.data.srs; return Array.isArray(s) ? s.find((x) => x.name === "Local storage") ?? s[0] ?? null : null; };
 // A backup run counts as running when its status says so (XO's run states; "pending"/"started" taken as running: set, not
 // tested against a live run) and it has no duration yet.
-const FLOW_SLOT_MS = 8000;
 const backupRunning = () => (S.data.backups?.recent_runs ?? []).some((r) => /^(running|started|pending)$/i.test(r.status ?? "") && !r.minutes);
 const patchRunning = () => Boolean(S.data.patch?.patch_run_in_progress || S.data.lock?.patch_run);
 
-/** The flows to draw now. Rates come from data where it exists; otherwise a slow idle shimmer on the control path. */
+/** The flows to draw now. Particles only where data says something is happening (Task 17: the rules are scene3d-layout.js's
+ *  netFlows and jobFlows, checked in Node); a path with no evidence of activity is a faint line or nothing. */
 function flowDefs() {
-	const out = [], d = S.data, slot = Math.floor(Date.now() / FLOW_SLOT_MS);
+	const out = [], d = S.data;
 	const running = fleet.rows.filter((r) => r.running);
 	const busy = Boolean(d.lock?.held);
 	// The control path is always drawn (a faint line: it exists), but particles run only while the ops lock is held.
 	out.push({ key: "flow:control", kind: "control", role: FLOWS.control.role, route: ["agent", "broker", "xo", "host"], rate: busy ? 5 : 0, active: busy, speed: 5.5 });
 	if (fleet.inventory?.running) for (const r of running) if (!r.sandbox) out.push({ key: `flow:inventory:${sceneId(r)}`, kind: "inventory", vm: r.name, role: FLOWS.inventory.role, route: ["broker", `vmtop:${sceneId(r)}`], rate: 0.7, active: true, reverse: true, speed: 7 });
-	// Backups and patching: the data says THAT a run is going, not which VM it is on, so the flow walks the candidate VMs a
-	// few at a time, moving on every FLOW_SLOT_MS (the one second clock in syncRunning redraws when the slot changes). The
-	// card says so.
-	const cycle = (list, n) => list.length ? Array.from({ length: Math.min(n, list.length) }, (_, i) => list[(slot * n + i) % list.length]) : [];
-	if (backupRunning()) for (const r of cycle(running.filter((x) => !x.sandbox), 4)) out.push({ key: `flow:backup:${sceneId(r)}`, kind: "backup", vm: r.name, role: FLOWS.backup.role, route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`, `spine:${sceneId(r)}`, "hostfront", "vault"], rate: 4, active: true });
-	if (patchRunning()) for (const r of cycle(running.filter((x) => !x.sandbox && x.policy === "auto"), 3)) out.push({ key: `flow:patch:${sceneId(r)}`, kind: "patch", vm: r.name, role: FLOWS.patch.role, route: ["hostfront", `spine:${sceneId(r)}`, `bus:${sceneId(r)}`, `vm:${sceneId(r)}`], rate: 3, active: true });
+	// Backups and patching: the data says THAT a run is going, never which guests it touches, so each is ONE job-level flow
+	// between components (storage → backups; broker → host) that names no guest (Task 17). The card says where the data is from.
+	const job = { backup: { rate: 4 }, patch: { rate: 3 } };
+	for (const f of jobFlows({ backup: backupRunning(), patch: patchRunning() })) out.push({ ...f, role: FLOWS[f.kind].role, rate: job[f.kind].rate, active: true });
+	// A guest's measured traffic: its own send and receive on its link (all its interfaces, so never "egress"), each direction
+	// only on its OWN fresh figure over the threshold; a missing figure (A2 "no sample"), a zero or a stale sample moves nothing.
 	for (const r of running) {
-		const st = freshStats(r), fresh = Boolean(st);
-		const rate = (mib) => Math.min(9, 0.6 + 2.2 * Math.log2(1 + mib * 4));
-		// Sandbox egress: the path through the gateway is drawn; particles only for MEASURED traffic (vm-stats send rate).
-		// (A2: a figure the answer did not carry is null, "no sample": it moves nothing; the flow's card says the sample's age.)
-		const tx = fresh && typeof st.tx === "number" ? st.tx : null, rx = fresh && typeof st.rx === "number" ? st.rx : null, age = fresh ? ageWords(st) : "";
-		if (r.sandbox && S.layout?.gateways.length) out.push({ key: `flow:egress:${sceneId(r)}`, kind: "egress", vm: r.name, role: FLOWS.egress.role, route: [`vm:${sceneId(r)}`, `sbxbus:${sceneId(r)}`, "gate", "uplink", "out"], rate: tx !== null && tx > 0.02 ? rate(tx) : 0, active: tx !== null && tx > 0.02, mib: tx, age });
-		if ((tx ?? 0) + (rx ?? 0) > 0.02) {
-			if (tx !== null) out.push({ key: `flow:net-tx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(tx), active: true, showLine: false, speed: 2.4, mib: tx, dir: "send", age });
-			if (rx !== null) out.push({ key: `flow:net-rx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(rx), active: true, showLine: false, speed: 2.4, reverse: true, mib: rx, dir: "receive", age });
-		} // no measured traffic: nothing moves on the VM's link
+		const st = freshStats(r), age = st ? ageWords(st) : "";
+		for (const n of netFlows(st)) {
+			const send = n.dir === "send";
+			out.push({ key: `flow:net-${send ? "tx" : "rx"}:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: n.rate, active: true, showLine: false, speed: 2.4, reverse: !send, mib: n.mib, dir: n.dir, age });
+		}
 	}
 	return out;
 }
@@ -470,7 +468,7 @@ function draw(initial) {
 	S.gfx.setModel(layout, { vms: states, comps: compState() }, flows, { initial });
 	// Atlas Task 4: how many measured-traffic flows move now (the tests read it: a stale guest's flow stops), and the stale set
 	// this draw used (the 1 s clock redraws when it changes).
-	$("#s3-stage").dataset.netFlows = String(flows.filter((f) => (f.kind === "net" || f.kind === "egress") && f.active).length);
+	$("#s3-stage").dataset.netFlows = String(flows.filter((f) => f.kind === "net" && f.active).length);
 	S.staleSig = staleSig();
 	announce(states);
 	syncLabels(layout, states);
@@ -519,7 +517,7 @@ function describe(L) {
 		`Host ${host?.name ?? "(not read)"}${host?.product ? `, ${host.product}` : ""}; health ${compState().health}.`,
 		`${plural(rows.length, "VM")}: ${run} running, ${halted} halted${other ? `, ${other} paused or suspended` : ""}.`,
 		`Networks: ${lanes || "none"}.`,
-		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `traffic leaves them only through the gateway ${L.gatewayNames.join(", ")}` : "no gateway VM was found"}.` : "",
+		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `the sandbox gateway is ${L.gatewayNames.join(", ")}` : "no guest has the sandbox gateway's address"}.` : "",
 		`Xen Orchestra: ${L.xo.derived ? L.xo.name : "not identified among the VMs"}.`,
 		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : "No VM needs attention.",
 		kinds.length ? `Active now: ${kinds.join(", ")}.` : "No plan, backup, patch run or collection is running.",
@@ -679,10 +677,11 @@ function fillCard(card) {
 function flowRows(f) {
 	const rows = [["state", f.active ? "running now" : "idle: nothing measured, so nothing moves"]];
 	if (f.kind === "control") rows.push(["ops lock", S.data.lock?.held ? `held${S.data.lock.info?.holder ? ` · ${S.data.lock.info.holder}` : ""}` : "free"], ["plans waiting", String(S.data.approvals?.pending?.length ?? "—")]);
-	if (f.kind === "backup" || f.kind === "patch") rows.push(["note", `the data says a run is going, not which VM it is on: the flow moves to the next few candidate VMs every ${FLOW_SLOT_MS / 1000} s`]);
+	if (f.kind === "backup") rows.push(["from", "the backups read: a run with a running status and no duration yet"], ["note", "one flow for the whole job: the data does not say which guests it copies"]);
+	if (f.kind === "patch") rows.push(["from", S.data.patch?.patch_run_in_progress ? "patch-status: a run in progress" : "the ops lock: held for the patch run"], ["note", "one flow for the whole job: the data does not say which guest it is on"]);
+	if (f.kind === "net") rows.push(["measures", "vm-stats: all of this guest's network interfaces (other guests, the jump host, anywhere), not only traffic to the outside"]);
 	if (f.kind === "inventory") rows.push(["next run", fmtDate(fleet.inventory?.next_run)]);
 	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (vm-stats, last minute${f.age ? `; sample ${f.age}` : ""})`]);
-	if (f.kind === "egress" && typeof f.mib !== "number") rows.push(["rate", "no stats yet for this VM: nothing is drawn moving"]);
 	return rows;
 }
 function vmCard(r, head, acts, go) {
@@ -691,6 +690,13 @@ function vmCard(r, head, acts, go) {
 	const iss = vmIssues(r);
 	const watched = r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
 	const memPct = e?.memory?.total_mib ? Math.round(100 * (1 - e.memory.available_mib / e.memory.total_mib)) : null;
+	// Task 17 (Task 16 review minor 1): a guest whose name another guest shares is never asked for vm-stats (asked by name; the
+	// broker answers 409); its card says why instead of "no stats yet", in the inspector's words.
+	const shared = resolveName(r.name);
+	const noStats = shared.count > 1 ? `${shared.why}: vm-stats is read by name, so no figures are asked for` : "no stats yet";
+	const fmt = (x) => (x === null ? "no sample" : x.toFixed(2));
+	// A sandbox's traffic row (Task 17): what vm-stats measures, said plainly (all its interfaces, not egress through the gateway).
+	const traffic = !r.sandbox ? null : st ? ["traffic", `send ${fmt(st.tx)} · receive ${fmt(st.rx)} MiB/s (vm-stats: all its interfaces, not only through the gateway)`] : ["traffic", `${noStats}: nothing is drawn moving`];
 	return [
 		head(role, r.name, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, text: r.power.toLowerCase() })),
 		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: r.inv ? "no open issues" : "no inventory yet" }),
@@ -700,7 +706,8 @@ function vmCard(r, head, acts, go) {
 			["watched units", watched, r.watchedDown.length ? "bad" : null], ["uptime", r.running ? fmtDur(r.upS) : "—"],
 			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)}`],
 			// (A2: each figure "no sample" when the answer did not carry it, never 0; the sample's age always, in words past 3 min)
-			st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${st.tx === null ? "no sample" : st.tx.toFixed(2)} ↓${st.rx === null ? "no sample" : st.rx.toFixed(2)} MiB/s · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (no stats yet)` : null],
+			st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, all its interfaces) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
+			traffic,
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
 		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([r.name]))),
@@ -715,7 +722,7 @@ function laneCard(k, head) {
 	return [head(`network · ${l.kind}`, l.name),
 		dl([["bridge", l.bridge], ["physical", l.pifs.map((p) => `${p.device}${p.ip ? ` ${p.ip}` : ""}`).join(", ") || "none"], ["vms", `${members.length} · ${members.filter((r) => r.running).length} running`],
 			["multi-homed", multi.length ? multi.map((r) => r.name).join(", ") : "none"]]),
-		l.sandbox ? h("p", { class: "s3-p", text: gws.length ? `Fenced: guests here reach the outside only through ${S.layout.gatewayNames.join(", ")} and its egress allow-list.` : "Fenced sandbox network: no gateway VM is on it at the moment." } ) : null,
+		l.sandbox ? h("p", { class: "s3-p", text: gws.length ? `Fenced sandbox network. The sandbox gateway is ${S.layout.gatewayNames.join(", ")} (the guest with the gateway's address, from the agent's site settings).` : "Fenced sandbox network: no guest has the sandbox gateway's address at the moment." } ) : null,
 		h("div", { class: "s3-chips" }, members.slice(0, 40).map((r) => h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}`, onclick: () => openCard(`vm:${sceneId(r)}`), text: r.name })))];
 }
 function compCard(k, head, acts, go) {
@@ -743,7 +750,7 @@ function compCard(k, head, acts, go) {
 	if (k === "c:broker") return [head("this mac", "broker"), h("p", { class: "s3-p", text: "Holds the credentials, runs plans only after your Touch ID, and runs the guard, autopilot and inventory collection." }),
 		dl([["ops lock", d.lock?.held ? `held${d.lock.info?.holder ? ` · ${d.lock.info.holder}` : ""}${d.lock.patch_run ? " · patch run" : ""}` : "free"], ["plans waiting", String(cs.plans)], ["inventory", fleet.inventory ? `${fleet.inventory.running ? "collecting now" : `collected ${ago(fleet.inventory.generated_at)}`}` : "not read"]])];
 	if (k === "c:llm") return [head("this mac", "local model"), dl([["model", d.status?.model], ["where", d.status?.llm]])];
-	if (k === "c:xo") return [head("component", "xen orchestra"), h("p", { class: "s3-p", text: "Not identified among the VMs (the inventory marks it with the policy \"manual\"). Drawn here as its own component on the path from the broker to the host." })];
+	if (k === "c:xo") return [head("component", "xen orchestra"), h("p", { class: "s3-p", text: "Not identified among the VMs: no single guest has the Xen Orchestra address from the agent's site settings. Drawn here as its own component on the path from the broker to the host." })];
 	if (k === "c:mac") return [head("this mac", "the management Mac"), h("p", { class: "s3-p", text: "The agent container, the broker and the local model run here, outside the host." })];
 	return [head("component", k)];
 }

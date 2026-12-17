@@ -144,12 +144,15 @@ function emptyData() {
 }
 
 const uuidOf = (i) => `${(0x1000 + i).toString(16).padStart(8, "0")}-0000-4000-8000-${(0x200 + i).toString(16).padStart(12, "0")}`;
+// Atlas Task 17: the roles the agent's vms view sets (src/ui.ts consoleVms: the guest's address equals the site's Xen Orchestra
+// or sandbox gateway address). The mock-up serves them as the agent would; the scene draws these roles from nothing else.
+const ROLES = { "orch-01": "xo", "gw-01": "gateway" };
 export const MOCK_VMS = SPEC.map((spec, i) => {
 	const [name, fam, nets, power, vcpus, gibs, ip, tags] = spec;
 	const F = FAMILY[fam], r = rng(`${name}-xo`), s = STATE[name] ?? {};
 	return {
 		networks: nets.map((k, d) => ({ device: d, network: NETS[k].name, network_uuid: NETS[k].uuid })),
-		name, uuid: uuidOf(i), power_state: power, ip: power === "Halted" ? null : ip,
+		name, uuid: uuidOf(i), power_state: power, ip: power === "Halted" ? null : ip, role: ROLES[name] ?? null,
 		os: fam === "windows" ? "windows-server-2022" : F.pretty, os_source: fam === "windows" ? "tag" : "guest agent", distro: F.distro,
 		vcpus, memory_gib: gibs, tags,
 		kernel: fam === "windows" || power === "Halted" ? null : s.kernelBehind ? F.kernel : F.next ?? F.kernel,

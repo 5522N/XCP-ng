@@ -360,6 +360,10 @@ export async function mockApi(path, opts = {}) {
 				const s = mockStats(name);
 				// Final review A2: statsVariant "nonet" answers without the net figures (a reading the broker did not carry).
 				if (s && statsVariant.v === "nonet") { delete s.net_tx_mib_s; delete s.net_rx_mib_s; }
+				// Atlas Task 17: "txonly" (receive measured 0), "rxonly" (send measured 0), "zero" (both measured 0), for every guest.
+				const z = { last_min_avg: 0, window_peak: 0 };
+				if (s && (statsVariant.v === "rxonly" || statsVariant.v === "zero") && s.net_tx_mib_s) s.net_tx_mib_s = z;
+				if (s && (statsVariant.v === "txonly" || statsVariant.v === "zero") && s.net_rx_mib_s) s.net_rx_mib_s = z;
 				return s ? json(s) : json({ error: `no VM called ${name}` }, 404);
 			}
 			case "vm-activity": return mockVm(name) ? json(mockActivity(name)) : json({ error: `no VM called ${name}` }, 404);
@@ -633,7 +637,8 @@ export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.v
 export const simFailing = new Set();
 /** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
 export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
-/** Test hook (final review A2): "ok", or "nonet" (vm-stats answers carry no net_tx/net_rx figures). window.__mock.statsVariant.v */
+/** Test hook (final review A2): "ok", or "nonet" (vm-stats answers carry no net_tx/net_rx figures); Atlas Task 17: "txonly",
+ *  "rxonly", "zero" (the other direction, or both, measured 0). window.__mock.statsVariant.v */
 export const statsVariant = { v: "ok" };
 /** Test hooks (final review A1, C1): GET path prefix → status to answer (window.__mock.failGet(prefix, status), 0 or false clears
  *  it), and GET path prefix → a delay in ms before the answer (window.__mock.delayGet(prefix, ms), 0 clears it). */

@@ -48,7 +48,8 @@ if (want > MOCK_VMS.length) {
 	const nets = [["lan"], ["backend"], ["dmz", "backend"], ["lan", "storage"], ["lan"], ["backend"]];
 	for (let i = 1; MOCK_VMS.length < want; i++) {
 		const t = templates[i % templates.length], name = `app-${String(i).padStart(2, "0")}`, uuid = newUuid();
-		MOCK_VMS.push({ ...structuredClone(t), name, uuid, ip: `198.51.100.${100 + i}`, networks: nets[i % nets.length].map((n, d) => netRef(n, d)), tags: ["agent-built"] });
+		// (Task 17: a placeholder never inherits its template's role: it has its own address, so the agent would set none.)
+		MOCK_VMS.push({ ...structuredClone(t), name, uuid, ip: `198.51.100.${100 + i}`, role: null, networks: nets[i % nets.length].map((n, d) => netRef(n, d)), tags: ["agent-built"] });
 		const e = structuredClone(invOf(t.name)); e.vm = name; e.uuid = uuid; e.policy = "auto";
 		MOCK_INVENTORY.vms.push(e);
 	}
