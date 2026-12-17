@@ -401,6 +401,17 @@ function paintEmpty() {
 		h("p", { class: "hint", text: "Click a row in the fleet or a guest in the 3D view; Enter or \"open in inspector\" also brings this pane forward." })));
 	box?.setAttribute("aria-label", "VM inspector");
 }
+/** The selected guest's uuid is not in the fleet model (final review B1): the pane says "removed / not found" with the name it had,
+ *  and shows nothing of any other guest that may carry that name now. The selection is left as it is (the owner clears it). */
+function paintNotFound(vm) {
+	insp.name = null; insp.uuid = null; insp.seq++; // (the stats job's condition ends with insp.name)
+	const box = $("#inspector");
+	box?.replaceChildren(h("div", { class: "insp-empty insp-gone" }, h("span", { class: "label muted", text: "inspector" }),
+		h("p", { class: "insp-gone-title", text: `${String(vm.name ?? "this guest")}: removed / not found` }),
+		h("p", { class: "hint", text: "The guest selected here is no longer in the fleet model (its uuid is gone). A guest now carrying the same name is a different guest: select it in the fleet or the scene." })));
+	box?.setAttribute("aria-label", "VM inspector: selected guest not found");
+	setOpen(null); setDockLabel("");
+}
 /** The selected VM no longer exists: clear the selection and say so in the header's notice line (#panel-notice). */
 function vmGone(name, why) {
 	closeInspector(false);
@@ -417,7 +428,11 @@ function follow(vm, source) {
 	if (vm) {
 		// The same guest under a new name: followRename() already relabelled it and rebuilt the header; the body is kept.
 		if (source === "rename" && vm.uuid && vm.uuid === insp.uuid) return;
-		const r = vm.uuid ? fleet.byUuid.get(vm.uuid) ?? fleet.byName.get(vm.name) : fleet.byName.get(vm.name);
+		// Final review B1 (Codex 003-02, the new part): a uuid that no longer resolves is NEVER looked up by name: another guest may
+		// carry the name now (a destroyed guest rebuilt under the same name). Once the fleet model has been read, it says "removed /
+		// not found" instead; before the first read nothing is known yet, and the next selection event decides.
+		const r = vm.uuid ? fleet.byUuid.get(vm.uuid) ?? null : fleet.byName.get(vm.name);
+		if (!r && vm.uuid) { if (fleet.loadedAt) paintNotFound(vm); return; }
 		if (r && (r.uuid !== insp.uuid || r.name !== insp.name || !$("#insp-title"))) openRow(r);
 		return;
 	}

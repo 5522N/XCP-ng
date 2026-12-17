@@ -99,15 +99,17 @@ hooks.notify = notify;
 /** An EXPLICIT open of a guest (Enter on a row, a double-click, the 3D card's button, a network chip, the mock-up's &vm=):
  *  select it AND switch the dock to the Inspector (leaving focus mode), then put the keyboard focus on its title. A plain
  *  selection (a row click, a 3D pick) is selection.set() and never switches the dock (spec §12, 001-03). */
-// `vm` is a name or { uuid, name }: by uuid first (a renamed guest is still found), by name when no uuid is known or matches.
+// `vm` is a name or { uuid, name }: by uuid when one is given (a renamed guest is still found), by name only when no uuid is
+// known. Final review B1 (Codex 003-02): a uuid that does not resolve is never looked up by name (another guest may carry the name
+// now): the notice line says "removed / not found" and nothing opens.
 hooks.openInspector = async (vm) => {
 	const uuid = typeof vm === "object" && vm ? vm.uuid ?? null : null, name = typeof vm === "string" ? vm : vm?.name ?? null;
-	const find = () => (uuid ? fleet.byUuid.get(uuid) : null) ?? (name ? fleet.byName.get(name) : null);
+	const find = () => (uuid ? fleet.byUuid.get(uuid) ?? null : name ? fleet.byName.get(name) ?? null : null);
 	// The inspector reads the fleet model: load it first if this tab has not (the network tab loads it too).
 	// The fleet table must exist too (prev/next walk its order), even when the fleet tab has never been shown.
 	if (!fleetReady() || !find()) await renderFleet().catch(() => {});
 	const r = find();
-	if (!r) return;
+	if (!r) { if (uuid) notify(`${String(name ?? "the guest")}: removed / not found`); return; }
 	selection.set({ uuid: r.uuid, name: r.name }, "open");
 	setDockMode("inspector");
 	$("#insp-title")?.focus({ preventScroll: true });

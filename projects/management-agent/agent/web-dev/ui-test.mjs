@@ -2898,6 +2898,26 @@ await t3section("final review A4: +N shows the most severe state it hides, and k
 			kept === true && refocus.inList && refocus.for === first, JSON.stringify({ first, kept, refocus }));
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
 });
+// ---- Atlas final review, group B: identity (B1) ------------------------------------------------------------------------------------
+await t3section("final review B1: a uuid that no longer resolves is never looked up by name", async () => {
+	// Guest A (web-03, uuid U1) is selected; A is destroyed and another guest (web-04's uuid) is renamed web-03. A later selection
+	// event or explicit open for U1 must say "removed / not found", never show the other guest as if it were the selected one.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=inspector`, 2500);
+	const u1 = await ev(`window.__mock.inventory.vms.find((x) => x.vm === "web-03").uuid`);
+	await ev(`window.__mock.select({ uuid: ${JSON.stringify(u1)}, name: "web-03" })`); await wait(400);
+	const before = await inspTitle();
+	await ev(`(window.__mock.select(null), window.__mock.removeVm("web-03"), window.__mock.renameVm("web-04", "web-03"), document.dispatchEvent(new Event("visibilitychange")), true)`);
+	for (let t0 = Date.now(); Date.now() - t0 < 5000;) { if ((await rowNames()).filter((n) => n === "web-03").length === 1 && !(await rowNames()).includes("web-04")) break; await wait(150); }
+	await ev(`window.__mock.select({ uuid: ${JSON.stringify(u1)}, name: "web-03" })`); await wait(400);
+	const sel = { title: await inspTitle(), text: await ev(`document.querySelector("#insp-dock #inspector")?.textContent ?? ""`) };
+	await ev(`(window.__mock.select(null), true)`); await wait(200);
+	await ev(`window.__mock.openInspector({ uuid: ${JSON.stringify(u1)}, name: "web-03" })`); await wait(400);
+	const open = { title: await inspTitle(), notice: await ev(`document.querySelector("#panel-notice")?.textContent ?? ""`), sel: await ev(`JSON.stringify(window.__mock.selection())`) };
+	check("final review B1: a selection event for a uuid that is gone says 'removed / not found' and shows no other guest of that name",
+		before === "web-03" && sel.title === null && /web-03: removed \/ not found/.test(sel.text), JSON.stringify({ before, sel }));
+	check("final review B1: an explicit open of a gone uuid opens nothing and says 'removed / not found'",
+		open.title === null && /web-03: removed \/ not found/.test(open.notice) && open.sel === "null", JSON.stringify(open));
+});
 await t3section("activity: a saved partial does not come back (review F1)", async () => {
 	// pi-durable may keep the committed message in the live summary after the durable entry lands: the SAME text then keeps arriving
 	// and must stay hidden (it is saved, not "not saved yet"); a NEW partial (the next model message) shows.
