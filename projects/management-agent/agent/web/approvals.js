@@ -83,8 +83,9 @@ export const digest8 = (p) => (/^[0-9a-f]{64}$/.test(String(p?.digest ?? "")) ? 
 export const planKey = (p) => `${p.id}:${digest8(p) ?? "none"}`;
 
 /**
- * The card of a plan waiting for the owner. `opts.changedFrom` (8 hex, or "none") is the digest the owner first saw for this
- * plan id: when it differs from the plan's own, the card says so at its top ("changed since you opened it"), so the owner
+ * The card of a plan waiting for the owner. `opts.changedFrom` (8 hex, or "none") is the digest this page first read for this
+ * plan id: when it differs from the plan's own, the card says so at its top ("changed since this page first read it": the first
+ * read, not the owner opening the card; final review E5, TRI-13), so the owner
  * compares the NEW digest on the broker page. The card can take the focus (tabindex -1: reviews.js openReview moves it there).
  */
 export function planCard(p, opts = {}) {
@@ -108,7 +109,7 @@ export function planCard(p, opts = {}) {
 	const changed = typeof opts.changedFrom === "string" && opts.changedFrom !== (d8 ?? "none");
 	const card = h("article", { class: `plan${changed ? " changed" : ""}`, "data-plan": p.id, "data-key": planKey(p), "data-digest": d8 ?? "none", tabindex: "-1" },
 		h("span", { class: "label", text: "| approval needed" }),
-		changed ? h("div", { class: "changed-note", role: "note", text: `changed since you opened it: the digest was ${opts.changedFrom}, it is now ${d8 ?? "none"}; compare the new one in the broker window` }) : null,
+		changed ? h("div", { class: "changed-note", role: "note", text: `changed since this page first read it: the digest was ${opts.changedFrom}, it is now ${d8 ?? "none"}; compare the new one in the broker window` }) : null,
 		h("div", { class: "summary", text: p.summary }),
 		h("dl", {}, rows.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
 		brokerLink,

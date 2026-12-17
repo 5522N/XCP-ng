@@ -173,7 +173,7 @@ button.tag { background: transparent; cursor: pointer; font-family: var(--font-m
 .top > .label.muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 100 auto; }
 .top .seg, .top .btn { flex: none; }
 
-/* ---- approvals (phase 5): plans waiting for the owner, above the transcript ----------------------- */
+/* ---- approvals (phase 5): plans waiting for the owner, in the reviews tray since Atlas Task 5 (final review E5) ---------- */
 .approvals { max-height: 45vh; overflow: auto; padding: var(--sp-3) var(--sp-5); display: grid; gap: var(--sp-3); border-bottom: var(--rule); }
 .plan { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border: var(--rule); border-left: 2px solid var(--warning); border-radius: var(--r-md); background: var(--surface); max-width: 78ch; }
 /* the card's label ("| approval needed", "| delegated window open") is a status word: the warning text colour, with the

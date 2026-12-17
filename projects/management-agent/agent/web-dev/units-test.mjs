@@ -214,7 +214,7 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	check("chips: sentence punctuation and brackets around an id still make a chip: m12. (p-abcdef1234) m3,",
 		kinds("Entry m12. Plan (p-abcdef1234) and m3, done.").join() === "memory:m12,plan:p-abcdef1234,memory:m3", kinds("Entry m12. Plan (p-abcdef1234) and m3, done.").join());
 	check("chips: m12.5, m12-x, /var/p-abcdef1234, p-abcdef1234_x and a 41-character id are not chips",
-		kinds(`m12.5 m12-x /var/p-abcdef1234 p-abcdef1234_x p-${"a".repeat(41)}`).join() === "", kinds(`m12.5 m12-x /var/p-abcdef1234 p-${"a".repeat(41)}`).join());
+		kinds(`m12.5 m12-x /var/p-abcdef1234 p-abcdef1234_x p-${"a".repeat(41)}`).join() === "", kinds(`m12.5 m12-x /var/p-abcdef1234 p-abcdef1234_x p-${"a".repeat(41)}`).join()); // (the detail parses the asserted input: E5, TRI-13)
 	check("chips: an id inside a URL, an image or a refused labelled link is not a chip",
 		kinds("https://example.com/p-abcdef1234 ![m12](https://example.com/m12) [p-abcdef1234](http://localhost:8471/approve/p-abcdef1234) http://localhost:8471/approve/p-abcdef1234").join() === "",
 		kinds("https://example.com/p-abcdef1234 ![m12](https://example.com/m12) [p-abcdef1234](http://localhost:8471/approve/p-abcdef1234) http://localhost:8471/approve/p-abcdef1234").join());
@@ -263,10 +263,12 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 {
 	const { spawnSync } = await import("node:child_process");
 	const { fileURLToPath } = await import("node:url");
-	for (const f of ["richtext-units-test.mjs", "chartblock-units-test.mjs"]) {
+	// (final review E5, TRI-13/TST-10: poll-units-test.mjs, poll.js the one scheduler, is folded in too, so a poll.js change is
+	// caught by the row's one command)
+	for (const f of ["richtext-units-test.mjs", "chartblock-units-test.mjs", "poll-units-test.mjs"]) {
 		const r = spawnSync(process.execPath, [fileURLToPath(new URL(`./${f}`, import.meta.url))], { encoding: "utf8" });
 		const lines = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n");
-		const ok = (l) => /^(PASS|ok)\s/.test(l) && !/^PASS (chartblock|richtext) units:/.test(l); // (a suite's own summary line is shown)
+		const ok = (l) => /^(PASS|ok)\s/.test(l) && !/^PASS (chartblock|richtext) units:/.test(l); // (a suite's own summary line is shown, as is poll's "ALL PASS")
 		for (const l of lines) if (!ok(l)) console.log(`  ${f}: ${l}`);
 		check(`suite: ${f} passes (${lines.filter(ok).length} passing checks)`, r.status === 0, r.status === 0 ? "" : `exit ${r.status}`);
 	}

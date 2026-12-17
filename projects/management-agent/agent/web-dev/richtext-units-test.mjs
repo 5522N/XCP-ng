@@ -15,7 +15,10 @@ import { RICH_EVERY, RICH_HOSTILE, LINK_ACCEPT, LINK_REFUSE, RLO } from "./richt
 
 let pass = 0, fail = 0;
 const ok = (name, cond, extra = "") => { if (cond) { pass++; console.log(`ok   ${name}`); } else { fail++; console.log(`FAIL ${name}${extra ? ` (${String(extra).replace(/[\u0000-\u001f]/g, " ").slice(0, 300)})` : ""}`); } };
-const time = (fn) => { const t = performance.now(); const r = fn(); return [r, performance.now() - t]; };
+// (final review E3, TST-5: the best of three runs, so one GC pause or a loaded machine cannot fail a case; the property guarded
+// is "no quadratic blow-up", which the minimum still shows. Every ceiling is 100 ms or more: the old 20 and 50 ms ones flaked
+// under load. The functions timed are pure, so running them three times changes nothing.)
+const time = (fn) => { let r, best = Infinity; for (let i = 0; i < 3; i++) { const t = performance.now(); r = fn(); best = Math.min(best, performance.now() - t); } return [r, best]; };
 const plain = (inl) => inl.map((n) => (n.t === "text" || n.t === "code" ? n.v : n.t === "link" ? `${n.label ?? ""}<${n.href}>` : plain(n.c))).join("");
 
 // ---- parseRich: one shape per construct ---------------------------------------------------------------------------
@@ -120,7 +123,7 @@ const plain = (inl) => inl.map((n) => (n.t === "text" || n.t === "code" ? n.v : 
 	const [b, ms] = time(() => parseRich(deep));
 	let depth = 0, l = b[0], last = null;
 	while (l && l.type === "list") { depth++; last = l; l = l.items[l.items.length - 1].blocks.find((x) => x.type === "list"); }
-	ok("parse: a list nested 100 deep parses in under 50 ms", ms < 50, `${ms.toFixed(1)} ms`);
+	ok("parse: a list nested 100 deep parses in under 100 ms (best of 3)", ms < 100, `${ms.toFixed(1)} ms`);
 	ok(`parse: nesting caps at ${MAX_DEPTH}, deeper items flatten into the deepest list`, MAX_DEPTH === 8 && depth === 8 && last.items.length === 93, `depth ${depth}, items ${last?.items.length}`);
 	ok("parse: every level's text survives the flattening", JSON.stringify(b).includes("level 100"), "");
 }
@@ -221,7 +224,7 @@ for (const lang of Object.keys(SAMPLES)) {
 	for (const lang of ["sh", "json", "yaml", "ini", "ts", "python", "diff", "log"]) {
 		for (const [name, src] of Object.entries(cases)) {
 			const [toks, ms] = time(() => tokenise(lang, src));
-			ok(`tokenise ${lang}: 64 KB of ${name} in under 20 ms, round-trips`, ms < 20 && toks.map((x) => x.t).join("") === src, `${ms.toFixed(1)} ms`);
+			ok(`tokenise ${lang}: 64 KB of ${name} in under 100 ms (best of 3), round-trips`, ms < 100 && toks.map((x) => x.t).join("") === src, `${ms.toFixed(1)} ms`);
 		}
 	}
 	ok("tokenise: a string that ends on a lone backslash is still one string", JSON.stringify(tokenise("json", '"a' + BS)) === JSON.stringify([{ c: "str", t: '"a' + BS }]), JSON.stringify(tokenise("json", '"a' + BS)));

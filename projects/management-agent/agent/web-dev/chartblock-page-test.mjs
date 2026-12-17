@@ -14,6 +14,7 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, statSync, rmSync } from "node:fs";
 import { join, dirname, normalize, extname } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { mockApi, metricsLog, metricsVariant } from "./mock-api.js";
 import { brokerSeries, samplesOf } from "./chart-broker-shape.mjs";
@@ -65,8 +66,9 @@ const server = createServer(async (req, res) => {
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
 
 // ---- a minimal CDP client (as ui-test.mjs) --------------------------------------------------------------------------------
-// The Chrome profile lives in the task's scratch folder (builder rule 4), a fresh one per run.
-const SCRATCH = process.env.T14_SCRATCH ?? "/private/tmp/claude-501/s/524177001839/scratchpad/atlas/t14";
+// The Chrome profile is a fresh folder per run: under T14_SCRATCH when set (a builder's scratch area), else the system's temporary
+// folder (final review E3, TST-8: no tracked default names one session's scratch path or one account's uid).
+const SCRATCH = process.env.T14_SCRATCH ?? tmpdir();
 mkdirSync(SCRATCH, { recursive: true });
 const udd = mkdtempSync(join(SCRATCH, "t14-chrome-"));
 const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1200,800", "about:blank"], { stdio: "ignore" });

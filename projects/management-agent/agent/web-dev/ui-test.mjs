@@ -116,6 +116,16 @@ check("pressing it again clears the filter", (await rowNames()).length === 29);
 await ev(`document.querySelector('tr.vrow[data-vm="web-01"] input').click(), true`);
 await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(600);
 await ev(`(document.querySelector("#fleet-scroll").scrollTop = 120, true)`);
+// Final review E2: the rows are marked only once the start has settled: every scheduler job the page has registered so far has
+// run at least once and the fleet table has had no row change for 1.5 s (at most 20 s). The flake was a late first read (a
+// job's first run landing after the marks) rebuilding rows that the check then blamed on the refresh.
+await ev(`(() => { window.__e2rows = 0; new MutationObserver((ms) => { if (ms.some((m) => m.type === "childList")) window.__e2rows = Date.now(); }).observe(document.querySelector("#fleet-body"), { childList: true, subtree: true }); return true; })()`);
+for (let t0 = Date.now(); Date.now() - t0 < 20_000;) {
+	const st = await ev(`JSON.stringify({ quiet: Date.now() - window.__e2rows, runs: window.__mock.pollRuns() })`);
+	const { quiet, runs } = JSON.parse(st);
+	if (quiet >= 1500 && Object.keys(runs).length && Object.values(runs).every((n) => n >= 1)) break;
+	await wait(250);
+}
 await ev(`document.querySelectorAll("#fleet-body tr.vrow").forEach((r) => { r.__keep = 1; }), true`);
 const before = await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="patch"]').textContent`);
 await ev(`window.__mock.setPending("web-02", 99)`);
@@ -126,7 +136,8 @@ for (let t0 = Date.now(); Date.now() - t0 < 5000;) { if ((await ev(`document.que
 await wait(300);
 const after = await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="patch"]').textContent`);
 check("refresh applies the changed figure", after.startsWith("99") && !before.startsWith("99"), `${before} → ${after}`);
-check("only the changed row was rebuilt", (await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].filter((r) => !r.__keep).map((r) => r.dataset.vm).join(",")`)) === "web-02");
+{ const rebuilt = await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].filter((r) => !r.__keep).map((r) => r.dataset.vm).join(",")`);
+check("only the changed row was rebuilt", rebuilt === "web-02", `rebuilt: ${rebuilt || "none"} · runs ${JSON.stringify(await ev(`window.__mock.pollRuns()`))}`); }
 check("tick survives the refresh", (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] input').checked`)) === true);
 check("inspector stays open on its VM", (await inspTitle()) === "db-01");
 check("scroll position survives", Math.abs((await ev(`document.querySelector("#fleet-scroll").scrollTop`)) - 120) <= 2);
@@ -225,7 +236,11 @@ await key("Escape");
 // Cold start on the network tab, inspector opened before the fleet tab was ever shown: prev/next must work.
 await go(`file://${MOCK}#theme=dark&tab=network&vm=db-01`, 2200);
 check("inspector from a cold network tab has its place in the fleet order", (await inspTitle()) === "db-01" && /\d+ \/ 29/.test(await ev(`document.querySelector(".insp-nav .label").textContent`)), await ev(`document.querySelector(".insp-nav .label")?.textContent`));
-await key("]"); check("and ] steps to the next VM", (await inspTitle()) !== "db-01");
+{ // (final review E3, TST-9: the NEXT guest in the fleet's order, not merely "not db-01": a cleared selection would pass that)
+	const order = await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm)`);
+	const want = order.length ? order[order.indexOf("db-01") + 1] ?? null : null;
+	await key("]"); const got = await inspTitle();
+	check("and ] steps to the next VM", got !== null && got !== "db-01" && (want === null || got === want), `${got} (want ${want ?? "the next in the inspector's order"})`); }
 await key("Escape");
 
 // W0.3: the card shows the first 8 hex of the plan's content digest (since roadmap 3.2 stage 2 the owner compares it with the
@@ -1309,7 +1324,7 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	const resolve = (names) => ev(`(() => { const k = document.createElement("canvas"); k.width = k.height = 1; const x = k.getContext("2d", { willReadFrequently: true }); const p = document.createElement("span"); document.body.append(p);
 		const out = {}; for (const n of ${JSON.stringify(names)}) { p.style.color = "var(" + n + ")"; x.clearRect(0, 0, 1, 1); x.fillStyle = getComputedStyle(p).color; x.fillRect(0, 0, 1, 1); out[n] = [...x.getImageData(0, 0, 1, 1).data].slice(0, 3); }
 		p.remove(); return out; })()`);
-	const CAT = [1, 2, 3, 4, 5, 6].map((i) => `--cat-${i}`), ROLES = ["--accent", "--warning", "--error", "--data-3", "--live"], BGS = ["--canvas", "--surface"];
+	const CAT = [1, 2, 3, 4, 5, 6].map((i) => `--cat-${i}`), ROLES = ["--accent", "--warning", "--error", "--data-3", "--live", "--data-1"], BGS = ["--canvas", "--surface"];
 	const SERIES = ["--series-3", "--series-4", "--series-5", "--series-6"], FLOWS = ["--flow-control", "--flow-inventory", "--flow-backup", "--flow-patch", "--flow-egress"];
 	await go(`file://${MOCK}#theme=atlas&tab=fleet`, 2200);
 	const c = await resolve([...CAT, ...ROLES, ...BGS, ...SERIES, ...FLOWS]);
@@ -1320,7 +1335,7 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	const worst = (l) => l.reduce((m, x) => (x[1] < m[1] ? x : m), ["none", Infinity]);
 	const fmt = (x) => `${x[0]} ${x[1].toFixed(1)}`;
 	check(`atlas categories: every pair of --cat-1..6 differs by CIEDE2000 ΔE ≥ 20 (worst ${fmt(worst(pairs))})`, pairs.length === 15 && pairs.every((x) => x[1] >= 20));
-	check(`atlas categories: each differs from mint, amber, coral, blue and live by ΔE ≥ 15 (worst ${fmt(worst(roleD))})`, roleD.length === 30 && roleD.every((x) => x[1] >= 15));
+	check(`atlas categories: each differs from mint, amber, coral, blue, live and ink by ΔE ≥ 15 (worst ${fmt(worst(roleD))}; ink added in final review E5)`, roleD.length === 36 && roleD.every((x) => x[1] >= 15));
 	check(`atlas categories: each holds ≥ 3:1 against the canvas and the surface (worst ${fmt(worst(con))})`, con.length === 12 && con.every((x) => x[1] >= 3));
 	const key = (n) => c[n].join(","), catKeys = CAT.map(key);
 	check("atlas categories: chart series 3-6 and the five flow kinds each take a distinct category",
@@ -2168,9 +2183,9 @@ await t3section("reviews: cards keyed by plan id + digest", async () => {
 	const after = await ev(`(() => { const c = ${card}; if (!c) return null; const d = [...c.querySelectorAll(".meta-row")].find((r) => r.querySelector("dt")?.textContent === "digest")?.querySelector("dd")?.textContent;
 		return { fresh: c.__t5 !== 1, key: c.dataset.key, digest: d, note: c.querySelector(".changed-note")?.textContent ?? null, link: /abcdef01/.test(c.querySelector(".broker-link")?.textContent ?? ""), count: document.querySelectorAll('#approvals .plan[data-plan="p-7f31aa00bb"]').length }; })()`);
 	await t5wake();
-	const sticky = await ev(`/changed since you opened it/.test(${card}?.querySelector(".changed-note")?.textContent ?? "")`);
-	check("reviews: a card is keyed by plan id + digest: a changed digest replaces the card with 'changed since you opened it'",
-		same === true && !!after && after.fresh && after.key === `p-7f31aa00bb:abcdef01` && after.digest === "abcdef01" && /changed since you opened it/.test(after.note ?? "") && /5e0d2c7a/.test(after.note ?? "") && after.link && after.count === 1 && sticky,
+	const sticky = await ev(`/changed since this page first read it/.test(${card}?.querySelector(".changed-note")?.textContent ?? "")`);
+	check("reviews: a card is keyed by plan id + digest: a changed digest replaces the card with 'changed since this page first read it'",
+		same === true && !!after && after.fresh && after.key === `p-7f31aa00bb:abcdef01` && after.digest === "abcdef01" && /changed since this page first read it/.test(after.note ?? "") && /5e0d2c7a/.test(after.note ?? "") && after.link && after.count === 1 && sticky,
 		JSON.stringify({ same, after, sticky }));
 });
 await t3section("reviews: decision, execution and verification", async () => {
@@ -3530,6 +3545,57 @@ await t3section("final review D7: header repaints, parked re-reads, discarded ch
 	check("final review D7 (TRI-12): the chart head reads 'BROKER METRICS · requested by the agent' and the caption is the figure's own last-child figcaption",
 		F.head === "BROKER METRICS · requested by the agent" && F.capTag === "FIGCAPTION" && /chartblock-caption/.test(F.capClass) && F.inFoot === false, fig);
 });
+// ---- Atlas final review, group E: E1 a transient drop on a conversation over 200 entries (TST-1) --------------------------------
+await t3section("final review E1: a transient drop on long-run (over 200 entries) replays with a gap and leaves the view as it was", async () => {
+	// The server answers a reconnect with the ORIGINAL ?after= (0) with the newest 200 AND a gap event; onGap must take its
+	// "replay" branch (before <= lastId + 1): no restart, no duplicate, the load-earlier history, the place and the pill kept.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=long-run`, 3000);
+	const ids = () => ev(`[...document.querySelectorAll("#transcript [data-id]")].map((n) => Number(n.dataset.id))`);
+	const lbl = () => ev(`(() => { const b = document.querySelector("#load-earlier"); return b && !b.hidden ? b.textContent : null; })()`);
+	await ev(`(document.querySelector("#load-earlier").click(), true)`); await wait(1500);
+	await ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = Math.round(t.scrollHeight * 0.5); t.dispatchEvent(new Event("scroll")); return true; })()`); await wait(400);
+	await ev(`window.__mock.appendEntries("long-run", 3)`); await wait(800);
+	const pill = () => ev(`(() => { const p = document.querySelector("#new-pill"); return p && !p.hidden ? p.textContent : null; })()`);
+	const b = { ids: await ids(), lbl: await lbl(), top: await ev(`document.querySelector("#transcript").scrollTop`), pill: await pill(), dups: (await ev(`window.__mock.chatStats()`)).dups };
+	await ev(`window.__mock.dropStream("long-run", "transient", 800)`); await wait(2500);
+	const a = { ids: await ids(), lbl: await lbl(), top: await ev(`document.querySelector("#transcript").scrollTop`), pill: await pill(), dups: (await ev(`window.__mock.chatStats()`)).dups };
+	const r = { n: [b.ids.length, a.ids.length], first: [b.ids[0], a.ids[0]], lbl: [b.lbl, a.lbl], top: [b.top, a.top], pill: [b.pill, a.pill], dups: a.dups - b.dups };
+	check("final review E1 (TST-1): after one load-earlier, a transient drop's replay (with its gap) restarts nothing: the same entries, no duplicate, the same load-earlier label, scrollTop and pill; at least 200 replayed entries dropped as duplicates",
+		b.ids.length > 300 && JSON.stringify(a.ids) === JSON.stringify(b.ids) && new Set(a.ids).size === a.ids.length && a.lbl === b.lbl && /before #\d+/.test(a.lbl ?? "") && Math.abs(a.top - b.top) <= 2 && a.pill === b.pill && b.pill !== null && a.dups - b.dups >= 200, JSON.stringify(r));
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 1500);
+});
+// ---- Atlas final review, group E: E4 the host tab's time axis stays browser-local (TRI-14, ruling T14-a) -------------------------
+await t3section("final review E4 (TRI-14): in a browser whose zone is not UTC, the host tab's Trends axis is local time, the chat's charts UTC", async () => {
+	// The chat blocks pass a UTC formatter to metrics.js chart(); the host tab passes none. Its first x tick is the range's start, so
+	// it must read as that instant's LOCAL HH:MM (Asia/Kolkata is UTC+05:30: never equal to the UTC reading).
+	await send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Kolkata" });
+	try {
+		await ev(`(window.__mock.metricsLog.length = 0, true)`);
+		await go(`file://${MOCK}#theme=atlas&tab=host`, 3500);
+		const r = await ev(`JSON.stringify((() => { const q = window.__mock.metricsLog.map((s) => new URLSearchParams(s)).filter((p) => /points=300/.test(p.toString()) || p.get("points") === "300");
+			const p = q.at(-1); const from = p ? Date.parse(p.get("from")) : NaN; const pad = (n) => String(n).padStart(2, "0"); const d = new Date(from);
+			return { tick0: document.querySelector("#hw-trends .ch-tick.ch-x")?.textContent ?? null, local: pad(d.getHours()) + ":" + pad(d.getMinutes()), utc: pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()), tz: d.getTimezoneOffset(), reqs: q.length }; })())`);
+		const R = JSON.parse(r);
+		check("final review E4 (TRI-14): the host tab's first time tick is the range start in browser-local time (Asia/Kolkata), not UTC", R.tz === -330 && R.tick0 === R.local && R.tick0 !== R.utc, r);
+	} finally { await send("Emulation.setTimezoneOverride", { timezoneId: "" }); }
+});
+// ---- Atlas final review, group E: E3 the dock's remembered width survives a clamp (TST-3, Review Focus 2) -------------------------
+await t3section("final review E3 (TST-3): a stored dock width the window cannot hold is clamped when drawn, never stored, and drawn again when room returns", async () => {
+	// The Inspector stored at 1100 px; at 1900 px it fits (max 1900 - 640 = 1260); at 1500 px it is clamped to 860 when drawn; at
+	// 1900 again it must be 1100 again, and the stored value must stay 1100 throughout.
+	await send("Emulation.setDeviceMetricsOverride", { width: 1900, height: 900, deviceScaleFactor: 1, mobile: false });
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=inspector&dw=1100&vm=db-01`, 2500);
+	const w = () => ev(`Math.round(document.querySelector("#dock").getBoundingClientRect().width)`);
+	const stored = () => ev(`localStorage.getItem("vmh-dock-w-insp")`);
+	const a = { w: await w(), s: await stored() };
+	await send("Emulation.setDeviceMetricsOverride", { width: 1500, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(500);
+	const b = { w: await w(), s: await stored() };
+	await send("Emulation.setDeviceMetricsOverride", { width: 1900, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(500);
+	const c = { w: await w(), s: await stored() };
+	await send("Emulation.clearDeviceMetricsOverride"); await wait(300);
+	check("final review E3 (TST-3): stored 1100 is drawn 1100 at 1900 px, clamped (about 860) at 1500 px, 1100 again at 1900 px; storage says 1100 throughout",
+		Math.abs(a.w - 1100) <= 2 && b.w < 1100 && Math.abs(b.w - 860) <= 2 && Math.abs(c.w - 1100) <= 2 && [a.s, b.s, c.s].every((x) => x === "1100"), JSON.stringify({ a, b, c }));
+});
 // ---- final review D END ----------------------------------------------------------------------------------------------------------
 
 // ---- Task 13: immutable-id chips and "find <name>" (spec §12, review 001-01: find, not identity) ---------------------------------
@@ -3769,7 +3835,7 @@ await t3section("chart: the activity strip stays inert", async () => {
 await t3section("motion: entries", async () => {
 	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
 	// A MutationObserver reads each added entry's transition at the moment it is inserted (the "enter" class lasts 400 ms).
-	await ev(`(() => { window.__t15enter = []; new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1 && n.dataset.id) window.__t15enter.push({ cls: n.className, td: getComputedStyle(n).transitionDuration, op: getComputedStyle(n).opacity }); }).observe(${T9}, { childList: true }); return true; })()`);
+	await ev(`(() => { window.__t15enter = []; new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1 && n.dataset.id) { const rec = { cls: n.className, td: getComputedStyle(n).transitionDuration, op: getComputedStyle(n).opacity, op1: null }; window.__t15enter.push(rec); requestAnimationFrame(() => requestAnimationFrame(() => { rec.op1 = Number(getComputedStyle(n).opacity); })); } }).observe(${T9}, { childList: true }); return true; })()`);
 	const add = async (text) => { await ev(`(window.__t15enter.length = 0, window.__mock.streamRun("ops", [{ at: 0, entries: [{ role: "assistant", text: ${JSON.stringify(text)} }] }]))`); await wait(900); return ev(`window.__t15enter.slice()`); };
 	const on = await add("Motion on.");
 	await blur(); await key("."); const off = await add("Motion off."); await key(".");
@@ -3779,7 +3845,10 @@ await t3section("motion: entries", async () => {
 	const later = await ev(`[...${T9}.querySelectorAll("[data-id]")].at(-1).className`);
 	const zero = (x) => /^0s(, 0s)*$/.test(x?.[0]?.td ?? "");
 	check("motion: a new entry animates (transition-duration 160ms) and not under prefers-reduced-motion or with the switch off (0s)",
-		on.length === 1 && /\benter\b/.test(on[0].cls) && /^0\.16s(, 0\.16s)*$/.test(on[0].td) && zero(off) && zero(reduced) && !/\benter\b/.test(later), JSON.stringify({ on, off, reduced, later }));
+		on.length === 1 && /\benter\b/.test(on[0].cls) && /^0\.16s(, 0\.16s)*$/.test(on[0].td) && zero(off) && zero(reduced) && !/\benter\b/.test(later)
+		// (final review E3, TST-9: the EFFECT too: two frames in, the new entry is still fading in (opacity below 1), and with the
+		// switch off or reduced motion it is already fully shown)
+		&& on[0].op1 !== null && on[0].op1 < 1 && off[0]?.op1 === 1 && reduced[0]?.op1 === 1, JSON.stringify({ on, off, reduced, later }));
 	// The backlog of a conversation opened afresh never animates.
 	await ev(`(window.__t15enter.length = 0, true)`); await t15open("triage", 1200);
 	const backlog = await ev(`window.__t15enter.filter((x) => /\\benter\\b/.test(x.cls)).length`);
@@ -3788,7 +3857,10 @@ await t3section("motion: entries", async () => {
 	await t15open("ops", 1200);
 	const pill = await ev(`(() => { const p = document.querySelector("#new-pill"); p.hidden = false; const a = getComputedStyle(p).transitionDuration; p.hidden = true; return a; })()`);
 	await blur(); await key("."); const pillOff = await ev(`(() => { const p = document.querySelector("#new-pill"); p.hidden = false; const a = getComputedStyle(p).transitionDuration; p.hidden = true; return a; })()`); await key(".");
-	check("motion: the new-entries pill slides in (160 ms), and not with the switch off", /^0\.16s(, 0\.16s)*$/.test(pill) && /^0s(, 0s)*$/.test(pillOff), `${pill} / ${pillOff}`);
+	// (final review E3, T15 M6: and the slide's start really differs from its end: the @starting-style rule for the pill exists and
+	// starts it transparent)
+	const pillStart = await ev(`(() => { const out = []; const walk = (rules) => { for (const r of rules) { if (r.constructor?.name === "CSSStartingStyleRule") for (const c of r.cssRules) if (/new-pill/.test(c.selectorText ?? "")) out.push(c.style.opacity); if (r.cssRules) walk(r.cssRules); } }; for (const sh of document.styleSheets) { try { walk(sh.cssRules); } catch {} } return out.join(","); })()`);
+	check("motion: the new-entries pill slides in (160 ms, from transparent), and not with the switch off", /^0\.16s(, 0\.16s)*$/.test(pill) && /^0s(, 0s)*$/.test(pillOff) && pillStart.split(",").includes("0"), `${pill} / ${pillOff} · starting opacity ${pillStart || "none"}`);
 });
 
 // ---- parity: the spec's parity table (§9, with §12 001-06), one check per row, each asserting presence plus one action ---------------
@@ -3817,8 +3889,11 @@ await t3section("parity table", async () => {
 	await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(400); await blur(); await key("i"); await wait(300);
 	const secs = await ev(`document.querySelectorAll("#insp-dock [role=tab][id^=itab-]").length`);
 	await key("3"); await wait(300); const third = await ev(`document.querySelector("#insp-dock [role=tab][aria-selected=true]")?.id ?? null`);
+	const thirdWant = await ev(`document.querySelectorAll("#insp-dock [role=tab]")[2]?.id ?? "none"`); // (final review E3, T15 M5)
+	const order = await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm)`);
+	const nextWant = order[order.indexOf("db-01") + 1] ?? null; // (T15 M5: the row after db-01 in the fleet's own order)
 	await key("]"); await wait(400); const next = await inspTitle();
-	check("parity table: the inspector sits in the dock with its eight sections; 3 picks the third, ] the next guest", secs === 8 && !!third && next !== "db-01" && (await dockMode()) === "inspector", `${secs} ${third} ${next}`);
+	check("parity table: the inspector sits in the dock with its eight sections; 3 picks the third, ] the next guest", secs === 8 && third === thirdWant && thirdWant !== "none" && !!nextWant && next === nextWant && (await dockMode()) === "inspector", `${secs} ${third}/${thirdWant} ${next}/${nextWant}`);
 	// Focus mode: Z hides the dock.
 	await blur(); await key("z"); const zOff = await paneShown("dock"); await key("z");
 	check("parity table: Z hides the dock and brings it back", zOff === false && (await paneShown("dock")) === true);
@@ -3998,14 +4073,14 @@ check("served: sparklines and the trends chart draw under the CSP (SVG with clas
 const fontsLoaded = () => ev(`document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/"/g, "")).sort().join(","))`);
 check("style: served: Instrument Sans and JetBrains Mono load from the console's own /fonts/", /Instrument Sans/.test(await fontsLoaded()) && /JetBrains Mono/.test(await fontsLoaded()), await fontsLoaded());
 // Roadmap 3.2: the passkeys page links to the broker's own passkey page (new tab, no opener, no referrer).
-await go("http://127.0.0.1:8479/passkeys.html", 1500);
+await go("http://127.0.0.1:8479/passkeys", 1500); // (the agent serves passkeys.html at /passkeys only: final review E3, TST-2)
 check("served: passkeys.html links to the broker's passkey page (http://localhost:8471/approve/passkeys), target _blank, rel noopener noreferrer",
 	(await ev(`(() => { const a = document.querySelector("#broker-passkeys-link"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/passkeys" && a.target === "_blank" && a.rel === "noopener noreferrer"; })()`)) === true);
 check("served (3.2 stage 2): the console's passkeys page registers and tests nothing: no register or test button, no label field, only the read-only list",
 	(await ev(`!document.querySelector("#register") && !document.querySelector("#test") && !document.querySelector("#label") && !!document.querySelector("#list") && [...document.querySelectorAll("button")].length === 0`)) === true,
 	await ev(`[...document.querySelectorAll("button, input")].map((x) => x.id || x.textContent).join("|")`));
 for (const pg of ["login.html", "passkeys.html"]) {
-	await go(`http://127.0.0.1:8479/${pg}`, 1500);
+	await go(`http://127.0.0.1:8479/${pg === "passkeys.html" ? "passkeys" : pg}`, 1500); // (passkeys.html is served at /passkeys only)
 	await ev(STYLE_AUDIT);
 	const bad = [];
 	for (const r of STYLE_RULES) { const list = await ev(`window.__style.${r}()`); if (r === "accent" ? list.length > 1 : list.length) bad.push(`${r}: ${list.slice(0, 4).join(", ")}`); }
@@ -4056,6 +4131,34 @@ check("chart (served): a paragraph claiming the console's provenance gets no cha
 	const svg = existsSync(join(DEV, "../web/favicon.svg")) ? readFileSync(join(DEV, "../web/favicon.svg"), "utf8") : "";
 	check("favicon: every page links it, STATIC serves it, and it is inert SVG", !pages.length && re.test("/favicon.svg") && /^<svg [^>]*viewBox/.test(svg) && !/<script|href=|xlink|on[a-z]+=|url\(/i.test(svg), `pages without it: ${pages.join(", ") || "none"}`);
 	check("favicon: the mock-up carries it inline (data: URI, allowed by img-src)", /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml/.test(readFileSync(MOCK, "utf8")));
+}
+// Final review E3 (TST-2): the dev server answers only what the agent serves (STATIC read from ui.ts, plus /, /index.html and
+// /passkeys): a file that exists under web/ but that production would refuse is 404 here too.
+{
+	// (asked from Node, not the page: a 404 in the page would be logged as a console error)
+	const m = {};
+	for (const u of ["/", "/index.html", "/passkeys", "/app.js", "/shell.css", "/login.html", "/passkeys.html", "/passkeys.js.map", "/web-dev/ui-test.mjs", "/vendor/r185/three.core.min.js", "/intersect/tokens.css"]) m[u] = String((await fetch(`http://127.0.0.1:8479${u}`)).status);
+	check("served (TST-2): the dev server serves the agent's closed list only: pages and STATIC files 200; passkeys.html by its file name, other paths 404",
+		["/", "/index.html", "/passkeys", "/app.js", "/shell.css", "/login.html", "/vendor/r185/three.core.min.js", "/intersect/tokens.css"].every((u) => m[u] === "200") && ["/passkeys.html", "/passkeys.js.map", "/web-dev/ui-test.mjs"].every((u) => m[u] === "404"), JSON.stringify(m));
+}
+// Final review E3 (TST-4): site data blocked from the start (the localStorage getter itself throws, as a browser with site data
+// blocked does): the console still starts on its defaults (atlas theme, the default view, the Agent dock), a send is accepted,
+// and typing says "draft not saved".
+{
+	const blockId = (await send("Page.addScriptToEvaluateOnNewDocument", { source: `Object.defineProperty(window, "localStorage", { configurable: true, get() { throw new DOMException("blocked", "SecurityError"); } });` })).result?.identifier;
+	const errs0 = problems.length;
+	await go("http://127.0.0.1:8479/", 3500);
+	const s = JSON.parse(await ev(`JSON.stringify({ theme: document.documentElement.dataset.theme, dock: document.body.dataset.dock, blocked: (() => { try { localStorage; return false; } catch { return true; } })(), title: document.querySelector("#conv-title")?.textContent ?? null })`));
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.focus(); p.value = "blocked storage send"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(900);
+	const dl = await ev(`(() => { const d = document.querySelector("#draft-line"); return d && !d.hidden ? d.textContent : null; })()`);
+	await ev(`(document.querySelector("#composer").requestSubmit(), true)`); await wait(2500);
+	const sent = await ev(`JSON.stringify({ send: document.querySelector("#composer").dataset.send ?? null, value: document.querySelector("#prompt").value })`);
+	if (blockId) await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: blockId });
+	const newErrs = problems.slice(errs0);
+	await go("http://127.0.0.1:8479/", 2500);
+	const S = JSON.parse(sent);
+	check("served (TST-4): with site data blocked from the start the console starts on its defaults (atlas, Agent dock, ops), says 'draft not saved', and a send is accepted; no exception",
+		s.blocked && s.theme === "atlas" && s.dock === "agent" && s.title === "ops" && dl === "draft not saved" && S.send === "accepted" && S.value === "" && newErrs.length === 0, JSON.stringify({ ...s, dl, ...S, errs: newErrs.slice(0, 3) }));
 }
 // Atlas Task 3: the account menu on the real page (the mock-up points Passkeys at "#"), and Sign out, last because it leaves the
 // page: the click POSTs /api/ui/logout (seen by the network domain) and the page goes to /.

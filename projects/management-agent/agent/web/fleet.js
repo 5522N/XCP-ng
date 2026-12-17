@@ -423,7 +423,6 @@ export function fleetKey(ev) {
 		default: return false;
 	}
 }
-/** The inspector tells the table which VM is open (highlighted row; the cursor follows it). */
 /** Type `q` into the fleet search (Atlas Task 13: an agent entry's "find <name>" button). The view state (kept like a typed
  *  search), the field and the table follow; nothing is selected, ticked or opened, and the cursor stays where it was. */
 export function searchFleet(q) {
@@ -432,6 +431,8 @@ export function searchFleet(q) {
 	const f = $("#fleet-q"); if (f) f.value = fv.q;
 	if (ui.built) paint();
 }
+/** The inspector tells the table which VM is open (highlighted row; the cursor follows it). (final review E5, TRI-13: this
+ *  comment had drifted above searchFleet.) */
 export function setOpen(name) {
 	ui.open = name; if (name) ui.cursor = name; paint();
 	if (name) ui.rowEls.get(`v:${name}`)?.scrollIntoView({ block: "nearest" });

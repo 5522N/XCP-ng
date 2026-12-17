@@ -53,7 +53,8 @@ const oneLine = plainLine; // (final review D6, SEC-3: bidi controls as visible 
 // has not sent a live event since; partialGone: a durable assistant entry landed after the shown partial (it is saved now, and the
 // partial stays hidden while live events keep sending the SAME text: gonePartial, the partial received when the entry landed, or
 // goneText, the entry's own text; review F1: ui.ts sends generation.message as it stands, and if pi-durable keeps the committed
-// message there, the saved answer must not come back under "not saved yet"); // next live event carries the next partial); sleeping: a parked tool was in the last live event; lastPaint/timer: the throttle.
+// message there, the saved answer must not come back under "not saved yet"; the next live event carries the next partial);
+// sleeping: a parked tool was in the last live event; lastPaint/timer: the throttle. (final review E5: a stray fragment removed.)
 const A = { conv: null, live: null, rows: new Map(), watching: false, down: false, partialGone: false, gonePartial: null, goneText: null, sleeping: false, lastPaint: -Infinity, timer: 0 };
 /** conv -> { id, role, kind, at, backlog }: the newest durable entry this console has seen in that conversation. */
 const saved = new Map();

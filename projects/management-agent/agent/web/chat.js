@@ -464,11 +464,12 @@ function addEntries(v, list) {
  * already holds (a transient reconnect with the original after): it changes nothing, so it never resets what "load earlier"
  * has read or brings the button back once nothing more was left.
  *
- * The real rule behind the hole test (fix round 1, Minor 5): the server sends a gap whenever its backlog came back with exactly
- * 200 entries, so ANY gap on a stream this module opened with the view's current after means the backlog was truncated and
- * entries may be missing. `before > lastId + 1` only approximates that, because entry ids rise across ALL conversations (pi-durable),
- * not per conversation: a reconnect that finds exactly 200 new entries and no real hole still restarts the view (the cost: a
- * rebuild, the reader's place and the load-earlier history), and the test misses nothing that is a real hole.
+ * Why `before > lastId + 1` (fix round 1, Minor 5; reworded in final review E5): the server sends a gap whenever its backlog
+ * came back with exactly 200 entries, and `before` is the id of the first of those 200. If that id is the one right after the
+ * newest entry the view holds, nothing is missing; if it is further on, entries may lie between. Because pi-durable's ids rise
+ * across ALL conversations, a gap past lastId + 1 can also come with nothing missing (the other ids belonged to other
+ * conversations): the view then restarts anyway, which costs a rebuild, the reader's place and the load-earlier history but loses
+ * no entry. The test never takes a real hole for a replay.
  */
 function onGap(v, before) {
 	if (!Number.isSafeInteger(before) || before < 1) return;

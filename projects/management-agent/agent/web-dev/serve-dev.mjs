@@ -8,6 +8,11 @@
 //
 // The security headers are READ from agent/src/ui.ts at start (the SECURITY_HEADERS literal), so this server cannot
 // drift from production. No login: every /api request is answered as if signed in. Binds to loopback only.
+// Final review E3 (TST-2): the static files are the agent's CLOSED list too: the STATIC regex is read from ui.ts the same way,
+// plus the three page routes ui.ts answers itself ("/" and "/index.html" give index.html, "/passkeys" gives passkeys.html; the
+// agent's login fallback for a missing session is not modelled: every request is signed in). Any other path is 404, so a page
+// or module that links a file production would not serve (a new root .css, a sub-folder module, passkeys.html by its file name)
+// fails here as it would in the deployed console.
 
 import { createServer } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
@@ -26,6 +31,11 @@ const uiTs = readFileSync(join(DEV, "../src/ui.ts"), "utf8");
 const lit = uiTs.match(/const SECURITY_HEADERS = (\{[\s\S]*?\});/)?.[1];
 if (!lit) throw new Error("SECURITY_HEADERS not found in src/ui.ts");
 const SECURITY_HEADERS = Function(`"use strict"; return (${lit});`)(); // a literal of string pairs from our own source
+const staticSrc = uiTs.match(/^const STATIC = \/(.+)\/;$/m)?.[1];
+if (!staticSrc) throw new Error("STATIC not found in src/ui.ts");
+const STATIC = new RegExp(staticSrc); // (our own source's regex literal, rebuilt from its text)
+/** The file a GET of `p` is answered with, as the agent's routes decide (null = 404). */
+const fileFor = (p) => p === "/" || p === "/index.html" ? "index.html" : p === "/passkeys" ? "passkeys.html" : STATIC.test(p) ? p.slice(1) : null;
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".ttf": "font/ttf", ".svg": "image/svg+xml" };
 
 createServer(async (req, res) => {
@@ -78,9 +88,10 @@ createServer(async (req, res) => {
 		res.end(JSON.stringify(r.body));
 		return;
 	}
-	const rel = p === "/" ? "index.html" : normalize(p.slice(1));
-	const file = join(WEB, rel);
-	if (rel.startsWith("..") || !file.startsWith(WEB) || !existsSync(file) || !statSync(file).isFile()) { res.writeHead(404, SECURITY_HEADERS); res.end("not found"); return; }
+	const want = req.method === "GET" ? fileFor(p) : null;
+	const rel = want === null ? null : normalize(want);
+	const file = rel === null ? null : join(WEB, rel);
+	if (rel === null || rel.startsWith("..") || !file.startsWith(WEB) || !existsSync(file) || !statSync(file).isFile()) { res.writeHead(404, SECURITY_HEADERS); res.end("not found"); return; }
 	res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-cache", ...SECURITY_HEADERS });
 	res.end(readFileSync(file));
 }).listen(PORT, "127.0.0.1", () => console.log(`dev console on http://127.0.0.1:${PORT} (fixtures, production CSP)`));

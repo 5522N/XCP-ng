@@ -26,6 +26,9 @@
 // A 4xx is a definite refusal: not sent, the text stays, the line says why ("not sent: …"). While a send is out or unknown the
 // conversation takes no new send: Check or Retry the one already out (there is no "give up": the owner may Retry until the agent
 // answers, which settles it either way).
+// Limit (final review E5, TRI-13): a send is matched to its user entry by exact text. A message the agent's scrub rewrites (a
+// secret-looking block, such as a PEM key, is replaced before it is stored) never matches, so after a lost reply it stays
+// "unknown": Check cannot find it, and only Retry settles it (the agent answers the repeated request id as the same submission).
 //
 // The field grows from 3 to 12 lines with its text (the rows attribute, no inline style), and never past a quarter of the window's
 // height (C5); Up in an empty field recalls the last

@@ -16,8 +16,8 @@
 //
 // Cards are keyed by plan id + digest (approvals.js planKey). A card whose key and contents are unchanged is KEPT across
 // refreshes (the focus and a half-read card survive the 10 s read); a card whose digest changed is replaced by a new one that
-// says "changed since you opened it" with both digests' first 8 hex. "Opened" is the first digest this page saw for the plan
-// id; the note stays on the card while the plan is pending. A card with a deny in flight is always kept (approvals.busy).
+// says "changed since this page first read it" with both digests' first 8 hex (the first digest this page saw for the plan id,
+// not the owner opening the card: final review E5, TRI-13); the note stays on the card while the plan is pending. A card with a deny in flight is always kept (approvals.busy).
 //
 // Reads: refreshReviews({ list, windows }) is what the scheduler's jobs call (app.js: "approvals" every 10 s with the list only,
 // "delegations" every 30 s with the windows only), and what an act calls through hooks.renderApprovals (both). The tray adds
@@ -35,7 +35,7 @@ const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
 const oneLine = plainLine;
 
 /** The tray's own state: when the list was last read well (ms) and when a read last failed (null after a good one); the first
- *  digest seen per pending plan id (the "changed since you opened it" rule); the last recent list drawn (to keep its block). */
+ *  digest seen per pending plan id (the "changed since this page first read it" rule); the last recent list drawn (to keep its block). */
 const rv = { readAt: null, failedAt: null, first: new Map(), recentSig: null, seq: 0, taken: 0 };
 let showTray = () => {};
 
@@ -109,7 +109,7 @@ function draw(a) {
 	paintButton(approvals.pending.length);
 	paintStrip(approvals.pending);
 	if (!box) return;
-	// "changed since you opened it": the first digest seen per pending plan id; ids that left the list are forgotten.
+	// "changed since this page first read it": the first digest seen per pending plan id; ids that left the list are forgotten.
 	const ids = new Set(approvals.pending.map((p) => p.id));
 	for (const id of [...rv.first.keys()]) if (!ids.has(id)) rv.first.delete(id);
 	const old = new Map($$(":scope > article.plan[data-key]", box).map((c) => [c.dataset.plan, c]));

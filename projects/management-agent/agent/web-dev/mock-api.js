@@ -425,17 +425,23 @@ export async function mockApi(path, opts = {}) {
 		if (mode === "slow") await delay(3000); // the whole request takes 3 s; the entry is recorded when it lands
 		// A repeated request id is the same submission (pi-durable's requestId): accepted again, no second entry, no reply run.
 		const key = rid ? `${conv}\n${rid}` : null;
-		if (key && seenRequests.has(key)) return json({ accepted: true, duplicate: true });
-		if (key) seenRequests.add(key);
+		// (final review E3, TST-6: the reply has the agent's shape, src/main.ts settle(): { submission_id, conversation_id, status };
+		// a repeated request id names the SAME submission, as pi-durable's requestId does)
+		if (key && seenRequests.has(key)) return json(seenRequests.get(key));
+		const reply = { submission_id: `sub-mock-${++submissionSeq}`, conversation_id: `conv-mock-${conv}`, status: "working" };
+		if (key) seenRequests.set(key, reply);
 		archived.delete(conv); // a message to an archived conversation restores it (as the agent does)
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
 		const t = transcripts.get(conv);
 		const user = { id: newId(), role: "user", text: body.text };
 		t.push(user); touched.set(conv, Date.now()); emit("entries", [user], conv);
-		emit("live", { busy: true, partial: "Looking at the inventory", tools: [{ name: "vm_inventory", status: "running" }] }, conv);
+		// (final review E3, TST-6: pi-durable's slot states are pending | running | sleeping | waiting | done: the canned run's tool
+		// is "pending" first, then "running", as a real call goes; streamRun sends any of the five for the tests)
+		emit("live", { busy: true, partial: "", tools: [{ name: "vm_inventory", status: "pending" }] }, conv);
+		setTimeout(() => emit("live", { busy: true, partial: "Looking at the inventory", tools: [{ name: "vm_inventory", status: "running" }] }, conv), 300);
 		setTimeout(() => { const a = { id: newId(), role: "assistant", text: "This is the **mock-up**: no agent is behind it. In the console the agent would answer here, using `vm_inventory` for patch levels and watched units." }; t.push(a); emit("entries", [a], conv); emit("live", { busy: false }, conv); }, 1800);
 		if (mode === "lost-reply") throw new TypeError("Failed to fetch"); // recorded, but the answer never came back
-		return json({ accepted: true });
+		return json(reply);
 	}
 	return json({ error: `mock: no fixture for ${method} ${p}` }, 404);
 }
@@ -449,7 +455,8 @@ function emit(type, data, conv) { if (type === "live") liveNow.set(conv, data); 
 // works under Node (web-dev/mock-sim-test.mjs drives it on a fake clock); nothing touches the DOM at import.
 
 const liveNow = new Map(); // conv -> the newest live summary emitted
-const seenRequests = new Set(); // `${conv}\n${request_id}` of every recorded send
+const seenRequests = new Map(); // `${conv}\n${request_id}` of every recorded send → its reply (the same submission on a repeat)
+let submissionSeq = 0;
 /** Every POST …/messages the console made, in order (also the failed ones): { conv, request_id, text, mode, at }. */
 export const sendLog = [];
 const send = { mode: "ok" };

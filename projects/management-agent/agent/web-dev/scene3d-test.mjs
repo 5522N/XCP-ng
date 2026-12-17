@@ -2,6 +2,11 @@
 // minimal CDP client as ui-test.mjs; no Puppeteer).
 //
 //   node projects/management-agent/agent/web-dev/scene3d-test.mjs <mockup-3d.html> <screenshot-dir> [--gpu]
+//   node projects/management-agent/agent/web-dev/scene3d-test.mjs <dir>/index.html <screenshot-dir>   (a build-mockup --folder build)
+//
+// Final review E4 (TRI-11, ruling T9-d): a --folder build (<dir>/index.html with <dir>/vendor/ beside it) is served over http from
+// an ephemeral port on the loopback (a small static server for that folder only), because Chrome refuses the module import of
+// ./vendor/r…/three.module.min.js from a file:// page; the single-file build is opened from file:// as before.
 //
 // Part 1 drives the single-file mock-up (web-dev/build-mockup.mjs output): the scene starts and draws, labels and the
 // text alternative exist, dark/light and focus mode, a click on a label unfurls a card and its button opens the
@@ -19,7 +24,8 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, basename, normalize, extname } from "node:path";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
@@ -64,12 +70,27 @@ await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable"
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 // A hash-only change is a same-document navigation (no reload): a query string that changes every time forces a real load.
 let loads = 0;
-async function go(url, settle = 3500) { const u = url.startsWith("file:") ? url.replace("#", `?load=${++loads}#`) : url; await send("Page.navigate", { url: u }); await wait(settle); }
+async function go(url, settle = 3500) { const u = url.startsWith("file:") || (folderServer && url.startsWith(base)) ? url.replace("#", `?load=${++loads}#`) : url; await send("Page.navigate", { url: u }); await wait(settle); }
 const stats = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
 const cardTitle = () => ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`);
 
 // ==== part 1: the mock-up ===========================================================================================
-const base = `file://${MOCK}`;
+// (E4: a folder build is served over http from an ephemeral loopback port; the single file stays on file://)
+const FOLDER_DIR = basename(MOCK) === "index.html" && existsSync(join(dirname(MOCK), "vendor")) ? dirname(MOCK) : null;
+let folderServer = null, base = `file://${MOCK}`;
+if (FOLDER_DIR) {
+	const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png" };
+	folderServer = createServer((req, res) => {
+		const rel = normalize(decodeURIComponent(new URL(req.url, "http://127.0.0.1").pathname).slice(1) || "index.html");
+		const file = join(FOLDER_DIR, rel);
+		if (rel.startsWith("..") || !file.startsWith(FOLDER_DIR) || !existsSync(file)) { res.writeHead(404); res.end("not found"); return; }
+		res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
+		res.end(readFileSync(file));
+	});
+	await new Promise((r) => folderServer.listen(0, "127.0.0.1", r));
+	base = `http://127.0.0.1:${folderServer.address().port}/index.html`;
+	console.log(`     folder build served at ${base}`);
+}
 // (sim=1: the particles below come from the simulated activity, which starts only on request since Atlas Task 3.)
 await go(`${base}#theme=dark&tab=environment&sim=1`, 4500);
 console.log(`     webgl renderer: ${await ev(`document.querySelector("#s3-stage")?.dataset.renderer ?? "none"`)}`);
@@ -217,7 +238,7 @@ st = await stats();
 // the check names the activity itself, from the scene's text summary: at 43 s the simulated backup run is going, the lock window
 // 10-40 s has just closed.)
 const active = await ev(`document.querySelector("#s3-summary")?.textContent.match(/Active now: [^.]*/)?.[0] ?? ""`);
-check("activity flows run (lock held, backup)", st && st.flows > 20 && /backup run/.test(active), `${active} · ${JSON.stringify(st)}`);
+check("activity flows run (the simulated backup run is going; the lock window has closed by now: final review E5)", st && st.flows > 20 && /backup run/.test(active), `${active} · ${JSON.stringify(st)}`);
 await shot("after-change");
 await wait(60_000);
 // The simulation pauses off the 3D tab: on the fleet tab the row count stays put for 25 s.
@@ -277,6 +298,6 @@ check("served under the production CSP: no exceptions, console errors or CSP rep
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);
 check("the CSP check is live (a planted inline style is reported)", problems.some((x) => /Content Security Policy|style-src/i.test(x)));
 
-server.kill(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
+server.kill(); folderServer?.close(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

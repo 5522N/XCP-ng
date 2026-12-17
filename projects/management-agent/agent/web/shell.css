@@ -77,9 +77,9 @@ html[data-motion="off"] .env-handle::after { transition: none; }
    first of all (app.css: a muted label in the header gives way 100 times faster). */
 .top .tabs.views > .nav-item, .top .more-btn { padding: 6px 7px; }
 @media (max-width: 1800px) { .top .tabs.views > .nav-item .kbd, .top .more-btn .kbd, .top .focus-btn .focus-word, .top .menu-mark { display: none; } }
-/* Ruling T4-a (Task 4 fix round 1): the safety chips (approvals, window, lock) stay on show at 1440 px, so under 1800 px the header
-   gives a little more: 6 px gaps, narrower view buttons, and the host name (a placeholder until a later task fills it) steps aside
-   under 1600 px. */
+/* Ruling T4-a (Task 4 fix round 1): the safety chips (approvals, window, lock) stay on show at 1440 px, so under 1800 px the
+   header gives a little more: 6 px gaps, narrower view buttons, and the host name (runtime.js fills it from the broker's host
+   read since the final review, D6) steps aside under 1600 px. */
 @media (max-width: 1800px) { .top { gap: 6px; } .top .tabs.views > .nav-item, .top .more-btn { padding: 6px 5px; } }
 @media (max-width: 1600px) { .top .host-name { display: none; } }
 
@@ -89,9 +89,11 @@ html[data-motion="off"] .env-handle::after { transition: none; }
    .tag sets display, which beats the hidden attribute: hidden chips need the rule below. */
 .top .status-chips { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--sp-1); min-width: 0; overflow: hidden; flex: 0 1 auto; }
 .top .chip, .top .chip-more { flex: none; }
-/* Header chips are a little tighter than the bundle's tags (2 px less padding each side, half the tracking): the row needs the room. */
+/* Header chips are a little tighter than the bundle's tags (2 px less padding each side, half the tracking): the row needs the
+   room. */
 .top .chip, .top .chip-more { padding: 2px 5px; letter-spacing: 0; gap: 4px; }
-/* Ruling T4-a: the lock holder and the window's conversation are shortened by an ellipsis (the whole text: title, +N list, evidence). */
+/* Ruling T4-a: the lock holder and the window's conversation are shortened by an ellipsis (the whole text: title, +N list,
+   evidence). */
 .top .chip .chip-t { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top #chip-lock .chip-t { max-width: 12ch; }
 /* (The window chip reads "window · <count>" in full since the final review, A5: no ellipsis rule; its detail is #window-detail.) */
@@ -161,7 +163,7 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 .conv-pop .section-label + * { margin-top: calc(-1 * var(--sp-1)); }
 .conv-pop #host-mini { padding-top: var(--sp-1); }
 
-/* ---- the transcript (Atlas Task 9, chat.js) ------------------------------------------------------------------------------------- */
+/* ---- the transcript (Atlas Task 9, chat.js) -------------------------------------------------------------------------------- */
 /* The wrapper holds the chat's third grid row (the transcript's, app.css); the transcript fills it and is the ONE scroll container.
    The pill and the return point float over the row (absolute), so they never take room or move the transcript. position: relative
    makes the transcript the entries' offsetParent (chat.js measures offsetTop); overflow-anchor: none because chat.js anchors a
@@ -192,10 +194,11 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 .conv-dot.conv-new { background: var(--accent); }
 .conv-dot.conv-run { background: var(--live); }
 
-/* ---- the activity strip (Atlas Task 10, activity.js) ---------------------------------------------------------------------------- */
+/* ---- the activity strip (Atlas Task 10, activity.js) ----------------------------------------------------------------------- */
 /* The chat grid's fourth row (the old live box's): ALWAYS present at a fixed height, so the transcript's row never changes size
    when a run starts or ends (chat.js's ResizeObserver sees nothing). 96 px (lead's ruling T10-b) holds the head line, about two
-   lines of tools or partial, and the last saved line; longer content scrolls inside .act-body (activity.js keeps it at its newest line). */
+   lines of tools or partial, and the last saved line; longer content scrolls inside .act-body (activity.js keeps it at its newest
+   line). */
 .chat > .activity { grid-row: 4; }
 .activity { height: 96px; box-sizing: border-box; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 2px; min-width: 0; padding: var(--sp-2) var(--sp-5);
   border-top: var(--rule); overflow: hidden; }
@@ -221,7 +224,7 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
 html[data-motion="off"] .act-tool { transition: none; }
 @media (prefers-reduced-motion: reduce) { .act-tool { transition: none; } }
 
-/* ---- the reviews tray and the dock strip (Atlas Task 5, reviews.js) ---------------------------------------------------------------- */
+/* ---- the reviews tray and the dock strip (Atlas Task 5, reviews.js) -------------------------------------------------------- */
 /* The tray hangs from the header (position: relative in this file), out of the flex flow: it takes no room from the chips.
    reviews.js sets --tray-right on open so its right edge sits under #reviews-btn. Wide enough for a plan card (78ch at most). */
 .top > .reviews-tray { left: auto; right: var(--tray-right, var(--sp-4)); top: calc(100% + 4px); width: min(620px, calc(100vw - 32px));
@@ -285,8 +288,9 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
  * Moved here unchanged from the builders' staging copies (web-dev/richtext.css, Task 12; web-dev/chartblock-styles.css,
  * Task 14), which are deleted. They belong in shell.css: Task 3 creates web/shell.css and moves this whole section there.
  * Since Task 13, chat.js renders the transcript's assistant and compaction bodies through richtext.js (div.body.rich); the
- * two page tests (richtext-page-test.mjs, chartblock-page-test.mjs) exercise these rules too. Colours are tokens only (no literal), so every theme, Atlas included,
- * styles them. Appended last so the cascade is the one both page tests ran under (app.css, then the staged file). */
+ * two page tests (richtext-page-test.mjs, chartblock-page-test.mjs) exercise these rules too. Colours are tokens only (no
+ * literal), so every theme, Atlas included, styles them. Appended last so the cascade is the one both page tests ran under
+ * (app.css, then the staged file). */
 
 /* -- Rich text and highlighting (web/richtext.js, web/highlight.js; Task 12): everything hangs off .rich (the holder chat.js
  *    puts renderRich's fragment into) or the rt-/hl- classes that richtext.js alone sets. -- */
@@ -363,7 +367,8 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
 .chartblock-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 8px 12px; border-bottom: 1px solid var(--hairline);
 	font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); }
 .chartblock-src { color: var(--ink); }
-/* (Task 15's style audit: --muted on the frame's inset is 4.3:1 in light, so the head, the meta line and the caption use --ink-2.) */
+/* (Task 15's style audit: --muted on the frame's inset is 4.3:1 in light, so the head, the meta line and the caption use
+   --ink-2.) */
 .chartblock .chartblock-meta, .chartblock .chartblock-status { color: var(--ink-2); }
 .chartblock-status:empty, .chartblock-meta:empty, .chartblock-legend:empty, .chartblock-foot:empty { display: none; }
 .chartblock-status { padding: 12px; }
@@ -379,7 +384,7 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 .chartblock[data-chart="unavailable"] .chartblock-status { color: var(--warning-text, var(--warning)); }
 .chartblock-fallback .chartblock-why { margin: 8px 0 4px; }
 
-/* ---- the command palette (Atlas Task 6, palette.js) ------------------------------------------------------------------------------
+/* ---- the command palette (Atlas Task 6, palette.js) ---------------------------------------------------------------------------
    A modal dialog over the whole page (position fixed: outside the body's grid), above the header's menus (50) and the reviews
    tray (60). The page behind is dimmed with a mix of the canvas. The active option carries the selection mark (the accent, mint
    in Atlas) as an inset rule, the text stays ink. No transition: nothing animates (the motion switch has nothing to stop). */
@@ -406,7 +411,7 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 .palette-empty[hidden] { display: none; }
 .palette-foot { font-family: var(--font-mono); font-size: var(--label-size); }
 
-/* ---- the composer's drafts and sends (Atlas Task 11, composer.js) -------------------------------------------------------------- */
+/* ---- the composer's drafts and sends (Atlas Task 11, composer.js) ---------------------------------------------------------- */
 /* The context chips ("about" then one chip per VM, each with its remove button) sit above the field, only while there are some (an
    explicit action adds or removes them, so the transcript's row may change then: chat.js keeps the reader's place). */
 .composer-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); min-width: 0; font-family: var(--font-mono); font-size: var(--label-size); }
@@ -436,7 +441,7 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 .composer-bar > #composer-hint { min-width: 0; flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-bar > #composer-hint[hidden] { display: none; }
 
-/* ---- tool cards, the folded compaction card and the chat's motion (Atlas Task 15; spec §5.3 and §5.4, chat.js) -------------------- */
+/* ---- tool cards, the folded compaction card and the chat's motion (Atlas Task 15; spec §5.3 and §5.4, chat.js) ---------- */
 /* A tool call: a collapsed card, the tool's name and its arguments cut to 120 characters on one line; opened, the full arguments as
    highlighted JSON (span.hl-*, the same classes as richtext.js's code blocks). A tool result keeps app.css's details.result look. */
 .calls { gap: var(--sp-1); }
