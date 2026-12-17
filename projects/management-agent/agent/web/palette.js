@@ -30,8 +30,16 @@ export const PALETTE_MAX = 50;
  *  few of them, and the guests are the list that the cap cuts first. */
 const KIND_ORDER = { view: 0, action: 1, conversation: 2, guest: 3 };
 
-/** ⌘K or Ctrl-K (no Alt, no Shift): the palette's key. shell.js checks it before its modifier guard. */
-export const paletteKey = (ev) => (ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && (ev.key === "k" || ev.key === "K");
+/** Is this a Mac (where Ctrl-K is the text fields' "delete to the end of the line")? userAgentData first, then the old field. */
+export const onMac = () => typeof navigator !== "undefined" && /^(mac|iphone|ipad)/i.test(navigator.userAgentData?.platform || navigator.platform || "");
+/**
+ * ⌘K or Ctrl-K (no Alt, no Shift): the palette's key. shell.js checks it before its modifier guard.
+ * Final review D5 (A11Y-10): on a Mac, Ctrl-K inside a text field (input, textarea, select) keeps its own meaning (delete to the
+ * end of the line) and is not taken; ⌘K opens the palette everywhere, and Ctrl-K does outside fields and on other systems.
+ * @param {KeyboardEvent} ev  @param {boolean} [mac] whether to apply the Mac rule (default: this browser's platform; tests pass it)
+ */
+export const paletteKey = (ev, mac = onMac()) => (ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && (ev.key === "k" || ev.key === "K")
+	&& !(mac && ev.ctrlKey && !ev.metaKey && Boolean(ev.target?.closest?.("input, textarea, select")));
 
 // ---- the items ------------------------------------------------------------------------------------------------------------
 /** The views, in the header's order. `hint` is the key that opens the view (and "more" for the More menu's). */

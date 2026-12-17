@@ -288,6 +288,8 @@ for (const r of KEYMAP) { if (!KEYS.has(r.key)) KEYS.set(r.key, []); KEYS.get(r.
 
 /** The document's one keydown handler. */
 function onKey(ev) {
+	// (final review D7, TRI-9: autofill sends keydown events with no key; nothing below may read ev.key before this guard)
+	if (typeof ev.key !== "string") return;
 	// ⌘K / Ctrl-K first: it is the one key with a modifier the page acts on (the browser's own Ctrl-K is prevented).
 	if (paletteKey(ev)) { ev.preventDefault(); openPalette(); return; }
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -305,10 +307,14 @@ function onKey(ev) {
 export function initShell() {
 	// Theme first (before anything paints): the stored choice if it is one of THEMES, else atlas.
 	{ const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = THEMES.includes(t) ? t : "atlas"; }
+	// (final review D5, A11Y-9: the ◐ button's name says the theme on show and the next one, at start and after each press)
+	const paintTheme = () => { const t = document.documentElement.dataset.theme, b = $("#theme"); if (b) b.setAttribute("aria-label", `Theme: ${t}, next ${THEMES[(THEMES.indexOf(t) + 1) % THEMES.length]}`); };
+	paintTheme();
 	$("#theme")?.addEventListener("click", () => {
 		const r = document.documentElement, i = THEMES.indexOf(r.dataset.theme);
 		r.dataset.theme = THEMES[(i + 1) % THEMES.length]; // an unknown current value (i = -1) goes to atlas
 		lsSet("vmh-theme", r.dataset.theme);
+		paintTheme();
 	});
 	{ const d = lsGet("vmh-density"); if (DENSITIES.includes(d)) setDensity(d); }
 	for (const o of $$("#account-menu .seg-opt[data-density]")) o.addEventListener("click", () => setDensity(o.dataset.density));

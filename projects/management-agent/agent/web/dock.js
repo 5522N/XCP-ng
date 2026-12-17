@@ -54,6 +54,7 @@ function effW(m) {
 /** Apply the current state to the page: body attributes and classes, the panes' visibility, the widths, the controls. Never
  *  writes storage. */
 function apply() {
+	const was = document.activeElement; // (A11Y-5: where the keyboard focus was, to hand it on if its pane hides below)
 	const b = document.body, split = splitOn(), shown = split ? "split" : st.mode;
 	b.dataset.dockMode = st.mode; b.dataset.dock = shown;
 	b.classList.toggle("focus-workspace", st.focus);
@@ -62,7 +63,7 @@ function apply() {
 	if (ins) ins.hidden = !(split || st.mode === "inspector");
 	if (ag) ag.hidden = !(split || st.mode === "agent");
 	for (const m of MODES) { const s = $(`#dock-${m === "agent" ? "agent" : "insp"}-btn`); if (s) { const on = st.mode === m; s.classList.toggle("active", on); s.setAttribute("aria-pressed", on ? "true" : "false"); } }
-	const ib = $("#dock-insp-btn"); if (ib) ib.textContent = st.label ? `Inspector · ${st.label}` : "Inspector";
+	const ib = $("#dock-insp-btn"); if (ib) { ib.textContent = st.label ? `Inspector · ${st.label}` : "Inspector"; ib.title = ib.textContent; } // (title: A11Y-7, the segment is cut at 28ch)
 	const sb = $("#dock-split");
 	if (sb) {
 		const wide = window.innerWidth >= SPLIT_MIN;
@@ -73,6 +74,21 @@ function apply() {
 	if (hd) { const m = edgePane(); hd.setAttribute("aria-valuenow", String(effW(m))); hd.setAttribute("aria-valuemin", String(MIN_W)); hd.setAttribute("aria-valuemax", String(maxW(m))); hd.setAttribute("aria-label", `Resize the ${m === "agent" ? "Agent" : "Inspector"} pane`); }
 	const fb = $("#focus-toggle");
 	if (fb) { fb.setAttribute("aria-pressed", st.focus ? "true" : "false"); fb.lastChild.textContent = st.focus ? " dock" : " focus"; /* the word after the "[Z]" hint (span.focus-word, hidden under 1800 px) */ fb.title = st.focus ? "Bring the dock back (Z)" : "Hide the dock: the view takes the whole width (Z)"; }
+	handOn(was);
+}
+/**
+ * Final review D5 (A11Y-5): C, I, Z and the dock's segments can hide the pane (or the whole dock) that holds the keyboard focus,
+ * which would drop it to the page's body and restart the Tab order and a screen reader's place from the top. The focus goes on
+ * to the shown pane's main element (the Agent's transcript, the Inspector's title), else its segment button; in focus mode (no
+ * dock) to the focus button.
+ */
+function handOn(was) {
+	if (!was || was === document.body || !$("#dock")?.contains(was)) return;
+	const pane = was.closest("#insp-dock, #agent-dock");
+	if (!(document.body.classList.contains("focus-workspace") || (pane && pane.hidden))) return;
+	const to = document.body.classList.contains("focus-workspace") ? $("#focus-toggle")
+		: st.mode === "agent" ? $("#transcript") : $("#insp-title") ?? $("#dock-insp-btn");
+	to?.focus({ preventScroll: true });
 }
 
 /** Set pane m's width (px, or null for its default), clamped, and store it unless `save` is false (during a drag). */

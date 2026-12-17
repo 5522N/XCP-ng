@@ -161,12 +161,19 @@ function paintState() {
 	else if (state === "unknown") text = ck === true ? LINES.checking : typeof ck === "string" ? `${LINES.unknown} · ${ck}` : LINES.unknown;
 	else if (state === "accepted") text = LINES.accepted;
 	else if (note) text = note;
-	line.textContent = text; line.hidden = !text;
+	// (final review D2, A11Y-2: #send-line and #draft-line are role="status": a text written again, even the same text, may be
+	// read out again, so each is written only when it changes; persist() repaints after every debounced save.)
+	if (line.textContent !== text) line.textContent = text;
+	if (line.hidden !== !text) line.hidden = !text;
 	line.classList.toggle("bad", state === "unknown" || Boolean(note && state === "idle"));
+	const had = document.activeElement === chk || document.activeElement === rty;
 	chk.hidden = rty.hidden = state !== "unknown";
+	// (final review D5, A11Y-5: Check and Retry hide when the send settles; a keyboard focus on one goes to the field, never to
+	// the page's body.)
+	if (had && chk.hidden) $("#prompt")?.focus({ preventScroll: true });
 	chk.disabled = rty.disabled = ck === true;
 	dl.hidden = !saveFailed || ro;
-	dl.textContent = LINES.draftFailed;
+	if (dl.textContent !== LINES.draftFailed) dl.textContent = LINES.draftFailed;
 	if (hint) hint.hidden = !line.hidden || !dl.hidden;
 	$("#send").disabled = ro || state === "sending" || state === "unknown";
 }
@@ -178,7 +185,7 @@ function paintChips() {
 	const d = draftOf(conv);
 	row.hidden = !d.ctx.length || Boolean(readOnlyLine(conv));
 	row.replaceChildren(...(d.ctx.length ? [h("span", { class: "ctx-label", text: "about" })] : []), ...d.ctx.map((n) => h("span", { class: "ctx-chip" },
-		h("span", { class: "ctx-name", text: n }),
+		h("span", { class: "ctx-name", title: n, text: n }), // (title: A11Y-7, a long name is cut with an ellipsis)
 		h("button", { type: "button", class: "ctx-x", "aria-label": `remove ${n} from the context`, title: `remove ${n}`, text: "×", onclick: () => removeChip(n) }))));
 }
 function removeChip(n) {

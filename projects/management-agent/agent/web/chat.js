@@ -138,7 +138,7 @@ let T = null, EARLIER = null; // #transcript and #load-earlier (set in initChat)
 function evict() {
 	if (views.size <= MAX_VIEWS) return;
 	const old = [...views.values()].filter((v) => v !== cur).sort((a, b) => a.usedAt - b.usedAt);
-	for (const v of old.slice(0, views.size - MAX_VIEWS)) { resetScope(v.charts); views.delete(v.name); }
+	for (const v of old.slice(0, views.size - MAX_VIEWS)) { dropCharts(v); views.delete(v.name); }
 }
 /** Is the transcript laid out (the Agent pane on show)? A hidden box measures 0 and must not be read as a place. */
 const laidOut = () => { layoutReads++; return T.clientHeight > 0; };
@@ -178,9 +178,27 @@ function detach(v) {
 	for (const n of v.nodes) n.remove();
 	v.usedAt = Date.now();
 }
+/**
+ * Final review D5 (A11Y-8): the transcript is a polite log, so a bulk insert (a re-attached view, the opening backlog, a
+ * load-earlier page) would be read out entry by entry. The log is marked aria-busy around such an insert and cleared a moment
+ * later (a timer, not a frame: a hidden page runs no frames), so a screen reader skips the batch; single live entries are not.
+ */
+let busyTimer = 0;
+function bulkBusy() {
+	if (!T) return;
+	T.setAttribute("aria-busy", "true");
+	clearTimeout(busyTimer);
+	busyTimer = setTimeout(() => T.removeAttribute("aria-busy"), 120);
+}
+/** (A11Y-5) Focus that was on a control which just hid goes to the transcript, never to the page's body. `had` is read BEFORE
+ *  the change: a layout read in between can already have dropped the focus of a control that stopped rendering (Chrome's focus
+ *  fix-up moves it to the body without an event). */
+function keepFocus(el, had) { if (el && had && el.hidden) T?.focus({ preventScroll: true }); }
+
 /** Put a view on the transcript and its reader back where they were. */
 function attach(v) {
 	cur = v; v.usedAt = Date.now();
+	if (v.nodes.length) bulkBusy();
 	const frag = document.createDocumentFragment();
 	frag.append(...v.nodes); v.nodes = [];
 	T.append(frag);
@@ -191,15 +209,23 @@ function attach(v) {
 /** The pill and the return point of the view on show. */
 function paintFloats() {
 	const pill = $("#new-pill"), ret = $("#return-point");
-	if (pill) { pill.hidden = !(cur?.pill > 0); pill.textContent = cur?.pill > 0 ? pillLabel(cur.pill) : ""; }
-	if (ret) { ret.hidden = !cur?.ret; ret.textContent = cur?.ret ? returnLabel(cur.ret.id) : ""; }
+	const put = (el, hide, text) => { if (el.hidden !== hide) el.hidden = hide; if (el.textContent !== text) el.textContent = text; };
+	if (pill) put(pill, !(cur?.pill > 0), cur?.pill > 0 ? pillLabel(cur.pill) : "");
+	if (ret) put(ret, !cur?.ret, cur?.ret ? returnLabel(cur.ret.id) : "");
+	// (final review D6, PAR-2: scrolled up with nothing new waiting, the cue says the view has stopped following)
+	const cue = $("#follow-cue"), cueOn = Boolean(cur && !cur.follow && !(cur.pill > 0));
+	if (cue && cue.hidden === cueOn) cue.hidden = !cueOn;
 }
 /** The load-earlier button of the view on show (an error from the last read in its title). */
 function paintEarlier(err) {
 	if (!EARLIER) return;
-	const v = cur, on = Boolean(v?.more && v.oldest !== null);
+	const v = cur, on = Boolean(v?.more && v.oldest !== null), had = document.activeElement === EARLIER;
 	EARLIER.hidden = !on;
-	EARLIER.disabled = Boolean(v?.loading);
+	// (A11Y-5: aria-disabled, never disabled, during the read: a disabled button drops the keyboard focus; loadEarlier ignores
+	// a click while a read runs. When nothing older is left the button hides and its focus goes to the transcript.)
+	EARLIER.disabled = false;
+	EARLIER.setAttribute("aria-disabled", v?.loading ? "true" : "false");
+	keepFocus(EARLIER, had);
 	if (on) EARLIER.textContent = v.loading ? "loading earlier entries…" : err ? `${earlierLabel(v.oldest)}: not loaded (${err})` : earlierLabel(v.oldest);
 }
 
@@ -248,7 +274,12 @@ function pruneFinds() {
  */
 function reconcileNames() {
 	if (!fleet.loadedAt) return;
+	// (final review D4, TRI-3: the redraw adds "find <name>" buttons, which can rewrap lines; with overflow-anchor off the browser
+	// does not compensate, so the reader's place on show is taken before and put back after, as every other redraw here does.)
+	const place = cur && laidOut() && !cur.follow && T.querySelector(":scope > [data-id] .body[data-rich-early]") ? firstVisible() : null;
+	let redrew = false;
 	for (const v of views.values()) for (const r of rootsOf(v)) for (const b of r.querySelectorAll(".body[data-rich-early]")) {
+		if (v === cur) redrew = true;
 		const src = b.__richSrc; delete b.dataset.richEarly; b.__richSrc = undefined;
 		if (typeof src !== "string") continue;
 		const old = new Map(); // fence text → the blocks made for it, in order
@@ -256,24 +287,40 @@ function reconcileNames() {
 		const base = richCtx(v);
 		const frag = renderRich(src, { ...base, chart: (spec, raw) => old.get(raw)?.shift() ?? base.chart(spec, raw) });
 		releaseBlocks(b, v.charts); // (the reused blocks have moved into frag: only the others are still under b)
+		for (const n of b.querySelectorAll("figure.chartblock, [data-chart=fallback]")) unwatchChart(n); // (ST-6: thrown away with b's old children)
 		b.replaceChildren(frag);
 	}
 	pruneFinds();
+	if (redrew && cur && laidOut()) { if (place) cur.anchor = place; restorePlace(cur); }
 }
 
 // ---- chart blocks growing in place (ruling T9-e) --------------------------------------------------------------------------------
 /** Each chart frame's height as last seen on show (border box, px). */
 const chartH = new WeakMap();
 let growRO = null; // made in initChat
+// The frames growRO watches (final review D7, ST-6): a WeakSet so the record never keeps a frame alive itself, and a count for
+// the tests (chatStats().watched). A frame stays watched until its view's nodes are discarded (dropCharts).
+const watched = new WeakSet();
+let watchedN = 0;
 /** Watch a chart frame's size (a frame made before initChat is never on show, so it needs no watching). */
-function watchChart(n) { growRO?.observe(n); }
+function watchChart(n) { if (!growRO || !n || watched.has(n)) return; growRO.observe(n); watched.add(n); watchedN++; }
+function unwatchChart(n) { if (!growRO || !n || !watched.has(n)) return; growRO.unobserve(n); watched.delete(n); watchedN--; }
+/**
+ * A view's nodes are being discarded (evicted, restarted by a gap, replaced by a new conversation of the same name): stop
+ * watching its chart frames, which the ResizeObserver would otherwise keep alive with their entries and points, and give its
+ * chart slots back (resetScope also disconnects its IntersectionObserver). Call BEFORE the nodes are removed or forgotten.
+ */
+function dropCharts(v) {
+	for (const r of rootsOf(v)) for (const n of r.querySelectorAll?.("figure.chartblock, [data-chart=fallback]") ?? []) unwatchChart(n);
+	resetScope(v.charts);
+}
 /** chartblock.js swapped a frame for its code fallback (an unknown series): watch the new node from the old one's height, so the
  *  swap itself counts as growth (or shrinkage). */
 function swapChart(old, node) {
 	if (!growRO) return;
-	growRO.unobserve(old);
+	unwatchChart(old);
 	if (chartH.has(old)) chartH.set(node, chartH.get(old));
-	growRO.observe(node);
+	watchChart(node);
 }
 /** Take every chart frame's size on show as its baseline (no growth is acted on for what changed while the box was hidden). */
 function resyncCharts() {
@@ -400,6 +447,7 @@ function addEntries(v, list) {
 	if (!nodes.length) return;
 	if (v !== cur) { v.nodes.push(...nodes); return; }
 	if (had) for (const n of nodes) markEnter(n);
+	else bulkBusy(); // (A11Y-8: the opening backlog, up to 200 entries)
 	const frag = document.createDocumentFragment();
 	frag.append(...nodes);
 	T.append(frag);
@@ -426,9 +474,9 @@ function onGap(v, before) {
 	if (!Number.isSafeInteger(before) || before < 1) return;
 	if (v.lastId === 0) { v.oldest = before; v.more = true; }
 	else if (before > v.lastId + 1) {
+		dropCharts(v); // (ST-6: before the nodes go; it also gives the six chart slots back for the backlog)
 		for (const n of (v === cur ? [...T.children].filter((x) => x !== EARLIER) : v.nodes)) n.remove();
 		Object.assign(v, { nodes: [], seen: new Set(), lastId: 0, oldest: before, more: true, follow: true, anchor: null, pill: 0, ret: null, gen: v.gen + 1 });
-		resetScope(v.charts); // (its blocks went with the nodes: six slots again for the backlog)
 	} else return;
 	if (v === cur) { paintEarlier(); paintFloats(); }
 }
@@ -457,6 +505,7 @@ async function loadEarlier() {
 	// Measure the first visible entry BEFORE any change above it (the new nodes, and the button that may now go), then put it back.
 	const a = laidOut() ? firstVisible() : null;
 	if (nodes.length) {
+		bulkBusy(); // (A11Y-8: a page of up to 100 older entries)
 		const frag = document.createDocumentFragment();
 		frag.append(...nodes);
 		EARLIER.after(frag);
@@ -527,6 +576,14 @@ export const readOnlyLine = (name) => (name.startsWith("incident-") ? INCIDENT_R
 /** The open conversation's name. */
 export const currentConversation = () => st.conv;
 
+/** A pick in the switcher (A11Y-5): the switcher hides with the picked button in it, so focus goes to the composer's field, as
+ *  for a new conversation (the transcript when the field is not usable: a read-only conversation). */
+function pickConversation(name) {
+	openConversation(name);
+	const p = $("#prompt");
+	p?.focus({ preventScroll: true });
+	if (document.activeElement !== p) T?.focus({ preventScroll: true });
+}
 /** Open a conversation in the Agent pane: its kept view (place, pill, return point) or a fresh one, and its stream. */
 export function openConversation(name) {
 	st.newConv = null; // opening any conversation ends the wait for a new one (E021)
@@ -553,6 +610,7 @@ export function openConversation(name) {
 function openNewConversation(name) {
 	showSwitcher(false);
 	if (cur) { detach(cur); shownAt.set(cur.name, Date.now()); }
+	{ const old = views.get(name); if (old) dropCharts(old); } // (ST-6: a kept view of that name is replaced)
 	views.delete(name);
 	const v = newView(name); v.placeholder = true; views.set(name, v);
 	st.conv = name; lsSet("vmh-conv", name); hooks.setComposerFor(name);
@@ -609,7 +667,7 @@ const lastUsed = (c) => (c.last_active ? `last used ${ago(c.last_active)}` : "la
 function convRow(c) {
 	const open = c.name === st.conv;
 	const fresh = !open && newActivity(c.last_active, shownAt.get(c.name) ?? PAGE_START);
-	const btn = h("button", { class: `conv${open ? " active" : ""}`, "data-conv": c.name, title: lastUsed(c), onclick: () => openConversation(c.name), "aria-current": open ? "true" : null },
+	const btn = h("button", { class: `conv${open ? " active" : ""}`, "data-conv": c.name, title: lastUsed(c), onclick: () => pickConversation(c.name), "aria-current": open ? "true" : null },
 		h("span", { class: "conv-name", text: c.name }),
 		h("span", { class: "conv-meta" },
 			open && st.live?.busy ? runDot() : null,
@@ -699,7 +757,8 @@ export async function initChat() {
 			if (!cur || !laidOut() || T.clientHeight !== boxH) return;
 			cur.follow = following(T.scrollTop, T.clientHeight, T.scrollHeight);
 			cur.anchor = cur.follow ? null : firstVisible();
-			if (cur.follow && cur.pill) { cur.pill = 0; paintFloats(); }
+			if (cur.follow && cur.pill) cur.pill = 0;
+			paintFloats(); // (the pill, and the PAR-2 cue when following changed; paintFloats writes only what changed)
 		});
 	}, { passive: true });
 	// The box itself changed size (the dock was resized, shown again or split; the activity strip's row is fixed, so a run never
@@ -720,18 +779,24 @@ export async function initChat() {
 		layoutReads++;
 		cur.follow = following(T.scrollTop, T.clientHeight, T.scrollHeight);
 		cur.anchor = cur.follow ? null : firstVisible();
-		if (cur.follow && cur.pill) { cur.pill = 0; paintFloats(); }
+		if (cur.follow && cur.pill) cur.pill = 0;
+		paintFloats();
 	}, true);
-	$("#new-pill").addEventListener("click", () => {
+	// (A11Y-5: the pill and the return point hide themselves when pressed; a keyboard focus on one goes to the transcript)
+	$("#new-pill").addEventListener("click", (ev) => {
 		if (!cur) return;
+		const had = document.activeElement === ev.currentTarget;
 		cur.ret = firstVisible(); cur.pill = 0; cur.follow = true; cur.anchor = null;
 		toBottom(); paintFloats();
+		keepFocus(ev.currentTarget, had);
 	});
-	$("#return-point").addEventListener("click", () => {
+	$("#return-point").addEventListener("click", (ev) => {
 		if (!cur?.ret) return;
+		const had = document.activeElement === ev.currentTarget;
 		const a = cur.ret; cur.ret = null;
 		if (toAnchor(a)) { cur.follow = following(T.scrollTop, T.clientHeight, T.scrollHeight); cur.anchor = cur.follow ? null : a; }
 		paintFloats();
+		keepFocus(ev.currentTarget, had);
 	});
 	EARLIER.addEventListener("click", () => { loadEarlier(); });
 	// Home, End, PageUp and PageDown scroll the transcript when it has focus (or a part of it that is not a field); they stop here,
@@ -768,7 +833,7 @@ export async function initChat() {
 	// composer: an explicit open of a conversation shows the Agent (Atlas Task 2), or it would seem to do nothing under the Inspector.
 	hooks.openConversation = (name) => { setDockMode("agent"); openConversation(name); };
 	hooks.conversations = () => conv.rows; // (palette.js comes before chat.js in the bundle: no import back)
-	hooks.chatStats = () => ({ ...stats, lastBatch: stats.lastBatch ? { ...stats.lastBatch } : null }); // the mock-up's window.__mock.chatStats
+	hooks.chatStats = () => ({ ...stats, watched: watchedN, lastBatch: stats.lastBatch ? { ...stats.lastBatch } : null }); // the mock-up's window.__mock.chatStats
 	document.addEventListener("vmh:fleet", reconcileNames); // Atlas Task 13: find buttons follow the fleet model's reads
 
 	await loadConversations().catch(() => {});

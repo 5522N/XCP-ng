@@ -33,6 +33,7 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // Atlas wave A integration: highlight (Task 12, imports nothing), richtext (Task 12, imports core and highlight) and
 // chartblock (Task 14, imports core and metrics) are bundled in the plan's order. Nothing imports them yet: Tasks 9/13
 // wire them into chat.js and app.js; until then they are in the bundle so the transform checks their imports.
+// Final review D6 (SEC-3): richtext moved up to right after highlight, because reviews (and activity) import its plainLine.
 // Atlas Task 2: dock (imports core only) replaces layout, at the plan's final position right after model, so inspector.js
 // (setDockLabel) and app.js can import it.
 // Atlas Task 3: shell (the header's views, menus and keys; imports dock, fleet, inspector, netmap, scene3d, panels, digest, audit
@@ -50,7 +51,7 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // imports its clearDrafts for Sign out) and app.
 // Atlas Task 15: richtext-fixtures and chart-fixtures (Tasks 12 and 14's fixture texts; they import nothing) before mock-api, which
 // serves them as the "rich", "charts" and "charts-seven" conversations.
-const ORDER = [["core", WEB], ["fixtures", DEV], ["richtext-fixtures", DEV], ["chart-fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["richtext", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
+const ORDER = [["core", WEB], ["fixtures", DEV], ["richtext-fixtures", DEV], ["chart-fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["richtext", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops

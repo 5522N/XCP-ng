@@ -1400,7 +1400,10 @@ const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm
 	["agent-rich-closed", "tab=fleet&dock=agent&conv=rich", `(document.querySelector('#transcript [data-id="4"] details.call')?.scrollIntoView({ block: "center" }), true)`],
 	["agent-ops-closed", "tab=fleet&dock=agent&conv=ops", `(document.querySelector("#transcript .msg.compaction")?.scrollIntoView({ block: "center" }), true)`],
 	["agent-charts", "tab=fleet&dock=agent&conv=charts", `(async () => { for (const id of [2, 3, 4]) { document.querySelector('#transcript [data-id="' + id + '"]')?.scrollIntoView({ block: "center" }); await new Promise((r) => setTimeout(r, 600)); } return true; })()`],
-	["more-open", "tab=fleet&dock=agent&conv=ops", `(document.querySelector("#more-btn").click(), true)`]];
+	["more-open", "tab=fleet&dock=agent&conv=ops", `(document.querySelector("#more-btn").click(), true)`],
+	// Final review D3 (A11Y-11): a context chip on show (web-03 ticked, "ask the agent"), so its × is in the contrast audit; the
+	// chip is removed again after the audit (below), so later sections start with an empty context.
+	["ctx-chip", "tab=fleet&dock=agent&conv=ops", `(document.querySelector('tr.vrow[data-vm="web-03"] input').click(), [...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent)).click(), true)`]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 let atlasInk2 = ""; // atlas: "success = ink-2, info = ink-2, warning differs, error differs" as four booleans
@@ -1425,6 +1428,7 @@ for (const theme of ["atlas", "dark", "light"]) for (const [view, q, act] of STY
 		for (const sel of ["#fleet-q", "#prompt"]) { await ev(`(document.querySelector("${sel}").focus(), true)`); await wait(150); for (const x of await ev(`window.__style.shadows()`)) styleFound.shadows.push(`${view}/${theme} (${sel} focused): ${x}`); }
 		await ev(`(document.activeElement.blur(), true)`);
 	}
+	if (view === "ctx-chip") { await ev(`(async () => { for (const b of [...document.querySelectorAll("#composer-ctx .ctx-x")]) { b.click(); await new Promise((r) => setTimeout(r, 50)); } return true; })()`); await wait(400); }
 }
 // Incident reports Task 6: the report view at 1440 x 900 in both themes (panel in focus mode), for the task report when
 // UI_SHOT_DIR is set. Scratch only: a new image is refused by the pre-commit hook until the owner reviews it.
@@ -1818,9 +1822,12 @@ await t3section("parity: ⌘K / Ctrl-K", async () => {
 	await key("Escape"); await wait(150);
 	await ev(`(document.querySelector("#fleet-q").focus(), true)`); await keyMod("k", 2); await wait(150);
 	const ctrl = { shown: await ev(`!document.querySelector("#palette")?.hidden`), focus: await ev(`document.activeElement?.id ?? null`), q: await ev(`document.querySelector("#fleet-q").value`) };
-	await key("Escape"); await wait(150);
-	check("parity: ⌘K and Ctrl-K open the command palette (Ctrl-K from the fleet search too), nothing else moves; Esc closes it",
-		cmd.shown === true && cmd.focus === "palette-q" && cmd.view === "environment" && ctrl.shown === true && ctrl.focus === "palette-q" && ctrl.q === ""
+	// (final review D5, A11Y-10: on a Mac, Ctrl-K inside a text field keeps its own meaning, delete to the end of the line, and
+	// does not open the palette; off a Mac it does. ⌘K opens it from anywhere.)
+	const mac = await ev(`/^(mac|iphone|ipad)/i.test(navigator.userAgentData?.platform || navigator.platform || "")`);
+	if (ctrl.shown) { await key("Escape"); await wait(150); }
+	check("parity: ⌘K and Ctrl-K open the command palette (Ctrl-K from the fleet search only off a Mac), nothing else moves; Esc closes it",
+		cmd.shown === true && cmd.focus === "palette-q" && cmd.view === "environment" && ctrl.shown === !mac && (mac || ctrl.focus === "palette-q") && ctrl.q === ""
 		&& (await ev(`document.querySelector("#palette").hidden`)) === true && (await ev(`document.activeElement?.id ?? null`)) === "fleet-q", JSON.stringify({ cmd, ctrl }));
 	// Fix round 1 (review I1): the fleet table's own key handler (fleet.js tableKeys on #fleet-body) must let ⌘K / Ctrl-K through: with
 	// the focus on a row, "k" with a modifier opens the palette and the cursor stays where it was (no cursor-up, no stopped event).
@@ -2316,13 +2323,15 @@ await t3section("palette: open and close", async () => {
 	const v0 = await ev(`document.querySelector("#prompt").value`);
 	await t6openKey(2);
 	const ctrl = await t6state();
-	await key("Escape"); await wait(150);
+	// (final review D5, A11Y-10: on a Mac, Ctrl-K in the composer's field is "delete to the end of the line" and opens nothing)
+	const mac6 = await ev(`/^(mac|iphone|ipad)/i.test(navigator.userAgentData?.platform || navigator.platform || "")`);
+	if (ctrl.shown) { await key("Escape"); await wait(150); }
 	const shut2 = { ...(await t6state()), value: await ev(`document.querySelector("#prompt").value`) };
-	check("palette: Cmd-K and Ctrl-K open it with focus in the field; Esc closes and focus returns",
+	check("palette: Cmd-K (and Ctrl-K, except in a Mac text field) open it with focus in the field; Esc closes and focus returns",
 		cmd.shown && cmd.modal === "true" && cmd.label === "Command palette" && cmd.focus === "palette-q" && cmd.combo === "combobox" && cmd.ctl === "palette-list" && cmd.listbox === "listbox"
 		&& tabbed === "palette-q" && again.shown && again.focus === "palette-q"
 		&& !shut.shown && shut.focus === "focus-toggle" && shut.insp === "db-01"
-		&& ctrl.shown && ctrl.focus === "palette-q" && !shut2.shown && shut2.focus === "prompt" && shut2.value === v0,
+		&& (mac6 ? !ctrl.shown && ctrl.focus === "prompt" : ctrl.shown && ctrl.focus === "palette-q") && !shut2.shown && shut2.focus === "prompt" && shut2.value === v0,
 		JSON.stringify({ cmd, tabbed, again, shut, ctrl, shut2 }));
 	// The header's ⌘K button opens it too (enabled, says what it opens).
 	const btn = await ev(`(() => { const b = document.querySelector("#palette-btn"); return { disabled: b.disabled, label: b.getAttribute("aria-label"), pop: b.getAttribute("aria-haspopup"), text: b.textContent }; })()`);
@@ -3259,6 +3268,269 @@ await t3section("final review C5: one composer height across its lines; the fiel
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
 });
 // ---- T11 END ----------------------------------------------------------------------------------------------------------------
+
+// ---- final review D BEGIN: transcript, accessibility, themes ----------------------------------------------------------------------
+await t3section("final review D1: the transcript never scrolls sideways (rich and charts fixtures, default 480 px dock at 1440)", async () => {
+	// The default agent dock (480 px) at a 1440-wide window: every entry stays inside the transcript;
+	// long code lines scroll inside their own code body, long tool summaries are cut inside their own card.
+	const res = [];
+	for (const conv of ["rich", "charts"]) {
+		await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+		await ev(`(localStorage.removeItem("vmh-dock-w-agent"), localStorage.removeItem("vmh-dock-mode"), true)`);
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=${conv}`, 3000);
+		await ev(`(async () => { for (const d of document.querySelectorAll("#transcript details")) d.open = true; await new Promise((r) => setTimeout(r, 400)); return true; })()`);
+		const m = await ev(`(() => { const t = document.querySelector("#transcript"); const d = document.querySelector("#dock").getBoundingClientRect(); const tr = { right: Math.min(d.right, t.getBoundingClientRect().right) }; const tR = Math.round(t.getBoundingClientRect().right - d.right);
+			const over = [...t.querySelectorAll(".msg, .msg .body, .calls, details.call, .rt-code, .chartblock")]
+				.filter((e) => e.getBoundingClientRect().right > tr.right + 1).map((e) => e.className + ":" + Math.round(e.getBoundingClientRect().right - tr.right));
+			return JSON.stringify({ tR, dock: Math.round(document.querySelector("#dock").getBoundingClientRect().width), sw: t.scrollWidth, cw: t.clientWidth, over: over.slice(0, 6), n: over.length }); })()`);
+		res.push([conv, JSON.parse(m)]);
+	}
+	await send("Emulation.clearDeviceMetricsOverride"); await wait(300);
+	check("final review D1: rich and charts fixtures: the transcript stays inside the dock, its scrollWidth <= clientWidth, and no entry, body, tool card, code or chart block past its right edge",
+		res.every(([, m]) => m.tR <= 0 && m.sw <= m.cw + 1 && m.n === 0), JSON.stringify(res));
+});
+// ---- Atlas final review, group D: D2 live regions announce only real changes (A11Y-2, TRI-8) -------------------------------------
+await t3section("final review D2: live regions are written only when their text changes", async () => {
+	// A MutationObserver counts text and child changes (an inserted or rewritten text is what a screen reader announces) in each
+	// live region while nothing changes: two full refreshes (a bare visibilitychange re-reads everything), a 'draft not saved'
+	// state across several pauses in typing, and four paints of one compaction.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 3000);
+	const attrs = await ev(`JSON.stringify({ tags: document.querySelector("#status-tags").getAttribute("aria-live"), cur: document.querySelector("#reviews-tray .reviews-currency").getAttribute("role") })`);
+	check("final review D2: the header row is not a live region and the tray's currency line (a clock time) is not a status", attrs === JSON.stringify({ tags: null, cur: null }), attrs);
+	await ev(`(() => { window.__d2 = {}; for (const sel of ["#status-tags", "#review-strip", "#act-state", "#send-line", "#draft-line"]) { const el = document.querySelector(sel); window.__d2[sel] = 0;
+		new MutationObserver((ms) => { window.__d2[sel] += ms.filter((m) => m.type !== "attributes").length; }).observe(el, { childList: true, characterData: true, subtree: true }); } return true; })()`);
+	await ev(`(document.querySelector("#review-strip .rs-open, #review-strip button")?.focus(), true)`);
+	const f0 = await ev(`document.activeElement?.closest("#review-strip") ? document.activeElement.className : "none"`);
+	for (let i = 0; i < 2; i++) { await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(3000); }
+	const f1 = await ev(`document.activeElement?.closest("#review-strip") ? document.activeElement.className : "none"`);
+	const polls = JSON.parse(await ev(`JSON.stringify(window.__d2)`));
+	check("final review D2 (TRI-8): two full refreshes with nothing changed write no text into the header row or the review strip, and focus on the strip's button stays",
+		polls["#status-tags"] === 0 && polls["#review-strip"] === 0 && f0 !== "none" && f1 === f0, JSON.stringify({ polls, f0, f1 }));
+	try {
+		await ev(`window.__mock.storageFail(true)`);
+		for (const w of ["one", " two", " three"]) { await t11type(w); await wait(900); }
+		const dl = JSON.parse(await ev(`JSON.stringify({ n: window.__d2["#draft-line"], s: window.__d2["#send-line"], shown: !document.querySelector("#draft-line").hidden })`));
+		check("final review D2: 'draft not saved' across three pauses in typing is never rewritten (the line shown, no text mutation)", dl.shown && dl.n === 0 && dl.s === 0, JSON.stringify(dl));
+	} finally { await ev(`window.__mock.storageFail(false)`); await clearComposer(); }
+	await ev(`window.__mock.streamRun("ops", [0, 250, 500, 750].map((at, i) => ({ at, busy: true, compacting: "threshold, blocking", partial: "part " + i })))`); await wait(1500);
+	const ac = JSON.parse(await ev(`JSON.stringify({ n: window.__d2["#act-state"], t: document.querySelector("#act-state").textContent })`));
+	check("final review D2: four paints of one compaction write #act-state once", ac.n === 1 && /compacting the conversation/.test(ac.t), JSON.stringify(ac));
+	await wait(1500);
+});
+// ---- Atlas final review, group D: D3 a visible focus ring in Intersect light (A11Y-3, A11Y-11) -----------------------------------
+// Each control is focused from the keyboard (a Tab press first, so :focus-visible applies to a programmatic focus); its computed
+// outline colour is compared with the background behind it (the first opaque ancestor background, WCAG 2 relative luminance).
+const D3_FN = `const px = (c) => { const p = document.createElement("canvas").getContext("2d"); p.clearRect(0, 0, 1, 1); p.fillStyle = "#000"; p.fillStyle = c; p.fillRect(0, 0, 1, 1); const d = [...p.getImageData(0, 0, 1, 1).data]; return [...d.slice(0, 3), d[3] / 255]; };
+	const D3_BG = (e) => { const layers = []; for (; e; e = e.parentElement) { const c = px(getComputedStyle(e).backgroundColor); if (c[3] > 0) layers.push(c); if (c[3] === 1) break; }
+		let out = [255, 255, 255]; for (const c of layers.reverse()) out = out.map((v, i) => c[i] * c[3] + v * (1 - c[3])); return out; };
+	const L = (c) => { const [r, g, b] = c.slice(0, 3).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+	const ratio = (f, b) => { const x = L(f), y = L(b); return Math.round(((Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)) * 100) / 100; };`;
+const D3_RING = `(sel) => { ${D3_FN} const el = document.querySelector(sel); if (!el) return { sel, missing: true }; if (el.tabIndex < 0 && !el.hasAttribute("tabindex")) el.tabIndex = -1; el.focus();
+	const cs = getComputedStyle(el);
+	const bg = D3_BG(el.parentElement), fg = px(cs.outlineColor);
+	return { sel, fv: el.matches(":focus-visible"), style: cs.outlineStyle, ratio: ratio(fg, bg) }; }`;
+await t3section("final review D3: focus rings of 3:1 or more in Intersect light, and the context chip's ×", async () => {
+	const out = [];
+	await go(`file://${MOCK}#theme=light&tab=fleet&dock=agent&conv=ops`, 2600);
+	await key("Tab"); out.push(await ev(`(${D3_RING})("#prompt")`), await ev(`(${D3_RING})(".chip-pair")`));
+	await ev(`(document.querySelector('tr.vrow[data-vm="web-03"] input').click(), [...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent)).click(), true)`); await wait(300);
+	await key("Tab"); out.push(await ev(`(${D3_RING})("#composer-ctx .ctx-x")`));
+	const x = await ev(`(() => { ${D3_FN} const b = document.querySelector("#composer-ctx .ctx-x"); return { color: getComputedStyle(b).color, ratio: ratio(px(getComputedStyle(b).color), D3_BG(b)) }; })()`);
+	await ev(`(document.querySelector("#composer-ctx .ctx-x").click(), true)`); await wait(200);
+	await ev(`(document.querySelector("#reviews-btn").click(), true)`); await wait(500);
+	await key("Tab"); out.push(await ev(`(${D3_RING})("#reviews-tray .plan")`));
+	await key("Escape"); await wait(200);
+	await ev(`(document.querySelector("#palette-btn").click(), true)`); await wait(400);
+	await key("Tab"); out.push(await ev(`(${D3_RING})(".palette-q")`));
+	await key("Escape"); await wait(200);
+	check("final review D3 (A11Y-3): in Intersect light the field, a header chip pair, the context chip's ×, a tray plan and the palette field each show a solid focus ring of 3:1 or more",
+		out.every((o) => !o.missing && o.style !== "none" && o.ratio >= 3), JSON.stringify(out));
+	check("final review D3 (A11Y-11): the context chip's × is 4.5:1 or more on its chip in light", x.ratio >= 4.5, JSON.stringify(x));
+});
+// ---- Atlas final review, group D: D4 the first fleet read keeps the reader's place (TRI-3, T13-M1) --------------------------------
+await t3section("final review D4: bodies drawn before the first fleet read gain their find buttons and the reader keeps their place", async () => {
+	// fleetdelay holds the fleet's first read, so long-run's backlog is drawn with no names known; the reader scrolls up into it;
+	// then the fleet lands: the early bodies gain "find <name>" buttons and the same entry stays first on show at the same offset.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=long-run&fleetdelay=5000`, 1800);
+	const FV = `(() => { const T = document.querySelector("#transcript"); const top = T.scrollTop; const n = [...T.querySelectorAll(":scope > [data-id]")].find((x) => x.offsetTop + x.offsetHeight > top + 1); return n ? { id: n.dataset.id, off: n.offsetTop - top } : null; })()`;
+	const early = await ev(`document.querySelectorAll("#transcript .body[data-rich-early]").length`);
+	const finds0 = await ev(`document.querySelectorAll("#transcript .rt-find").length`);
+	await ev(`(() => { const T = document.querySelector("#transcript"); T.scrollTop = Math.round(T.scrollHeight * 0.4); T.dispatchEvent(new Event("scroll")); return true; })()`); await wait(400);
+	const before = await ev(FV), h0 = await ev(`document.querySelector("#transcript").scrollHeight`);
+	for (let t0 = Date.now(); Date.now() - t0 < 9000;) { if ((await ev(`document.querySelectorAll("#transcript .rt-find").length`)) > 0) break; await wait(200); }
+	await wait(600);
+	const after = await ev(FV), h1 = await ev(`document.querySelector("#transcript").scrollHeight`);
+	const finds1 = await ev(`document.querySelectorAll("#transcript .rt-find").length`), left = await ev(`document.querySelectorAll("#transcript .body[data-rich-early]").length`);
+	const r = { early, finds0, finds1, left, before, after, grew: h1 - h0 };
+	check("final review D4: entries drawn before the first fleet read gain their find buttons once the fleet lands", early > 0 && finds0 === 0 && finds1 > 0 && left === 0, JSON.stringify(r));
+	check("final review D4: a reader scrolled up keeps the same first visible entry at the same offset across that redraw", before && after && after.id === before.id && Math.abs(after.off - before.off) <= 2, JSON.stringify(r));
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 1500); // (later sections start on ops)
+});
+// ---- Atlas final review, group D: D5 focus hand-offs, head room, bulk inserts, names, the palette key (A11Y-5, 7, 8, 9, 10) ------
+const d5act = () => ev(`(() => { const a = document.activeElement; return a === document.body || !a ? "body" : a.id ? "#" + a.id : a.className; })()`);
+await t3section("final review D5 (A11Y-5): focus goes to a sensible control when the focused one or its pane hides", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	const r = {};
+	// The pill: scrolled up, new entries, the pill pressed from the keyboard; it hides and the transcript takes the focus.
+	await ev(`window.__mock.appendEntries("ops", 40)`); await wait(700);
+	await ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = t.scrollHeight - t.clientHeight - 400; t.dispatchEvent(new Event("scroll")); return true; })()`); await wait(250);
+	await ev(`window.__mock.appendEntries("ops", 3)`); await wait(700);
+	r.pillShown = await ev(`!document.querySelector("#new-pill").hidden`);
+	await ev(`(document.querySelector("#new-pill").focus(), true)`); r.pillFocus = await d5act();
+	await ev(`(document.querySelector("#new-pill").click(), true)`); await wait(300);
+	r.pill = await d5act();
+	await ev(`(document.querySelector("#return-point").focus(), document.querySelector("#return-point").click(), true)`); await wait(300);
+	r.ret = await d5act();
+	// A conversation picked in the switcher: the composer's field.
+	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(200);
+	await ev(`(() => { const b = document.querySelector('#conv-list button.conv[data-conv="rich"]'); b.focus(); b.click(); return true; })()`); await wait(900);
+	r.pick = await d5act();
+	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(200);
+	await ev(`(() => { const b = document.querySelector('#conv-list button.conv[data-conv="ops"]'); b.focus(); b.click(); return true; })()`); await wait(900);
+	// The dock switched to the Inspector (I) with the transcript focused: the focus goes into the shown pane, never the body.
+	await ev(`(document.querySelector("#transcript").focus(), true)`); await key("i"); await wait(400);
+	r.dockI = await d5act();
+	await ev(`(document.querySelector("#dock-agent-btn").click(), true)`); await wait(300);
+	await ev(`(document.querySelector("#transcript").focus(), true)`); await key("z"); await wait(400);
+	r.dockZ = await d5act();
+	await key("z"); await wait(300);
+	// Retry pressed from the keyboard and the send accepted: Check and Retry hide; the field takes the focus.
+	await ev(`window.__mock.sendMode("lost-reply")`);
+	await t11type("d5 retry"); await t11submit(); await wait(800);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(document.querySelector("#send-retry").focus(), document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	r.retry = await d5act();
+	await wait(1500); await clearComposer();
+	check("final review D5 (A11Y-5): the pill and the return point give the focus to the transcript, a switcher pick to the field, I to the Inspector, Z to the focus button, an accepted Retry to the field; never the body",
+		r.pill === "#transcript" && r.ret === "#transcript" && r.pick === "#prompt" && (r.dockI === "#insp-title" || r.dockI === "#dock-insp-btn") && r.dockZ === "#focus-toggle" && r.retry === "#prompt", JSON.stringify(r));
+});
+await t3section("final review D5 (A11Y-5, A11Y-8): load earlier keeps its focus; bulk inserts are made under aria-busy", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	// Every childList change of the transcript that adds more than one entry is checked for aria-busy="true" at that moment.
+	await ev(`(() => { window.__d5 = { bulk: 0, busy: 0, sizes: [] }; const T = document.querySelector("#transcript");
+		new MutationObserver((ms) => { for (const m of ms) { const n = [...m.addedNodes].filter((x) => x.nodeType === 1 && x.dataset?.id).length; if (n > 1) { window.__d5.bulk++; window.__d5.sizes.push(n); if (T.getAttribute("aria-busy") === "true") window.__d5.busy++; } } })
+			.observe(T, { childList: true }); return true; })()`);
+	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(200);
+	await ev(`(document.querySelector('#conv-list button.conv[data-conv="long-run"]').click(), true)`); await wait(2500); // its backlog of 200
+	await ev(`window.__mock.entriesDelay(900)`);
+	await ev(`(() => { const b = document.querySelector("#load-earlier"); b.scrollIntoView(); b.focus(); b.click(); return true; })()`); await wait(300);
+	const during = await ev(`JSON.stringify({ dis: document.querySelector("#load-earlier").disabled, aria: document.querySelector("#load-earlier").getAttribute("aria-disabled"), focus: document.activeElement?.id })`);
+	await wait(1500); await ev(`window.__mock.entriesDelay(0)`);
+	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(200);
+	await ev(`(document.querySelector('#conv-list button.conv[data-conv="ops"]').click(), true)`); await wait(1200); // a re-attached kept view
+	const d5 = JSON.parse(await ev(`JSON.stringify(window.__d5)`)), after = await ev(`document.querySelector("#transcript").getAttribute("aria-busy")`);
+	check("final review D5 (A11Y-5): during an earlier read the button is aria-disabled (not disabled) and keeps the focus", JSON.parse(during).dis === false && JSON.parse(during).aria === "true" && JSON.parse(during).focus === "load-earlier", during);
+	check("final review D5 (A11Y-8): the backlog, the earlier page and the re-attached view are each inserted while the log is aria-busy, cleared afterwards",
+		d5.bulk >= 3 && d5.busy === d5.bulk && after === null, JSON.stringify({ ...d5, after }));
+});
+await t3section("final review D5 (A11Y-7, A11Y-9, A11Y-10): head room, names and the palette key", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false, failure: "max_turns: the run reached its limit of turns for this request" }])`); await wait(900);
+	const head = await ev(`JSON.stringify((() => { const t = document.querySelector("#conv-switch").getBoundingClientRect(), s = document.querySelector("#run-state"), h = document.querySelector(".agent-dock .chat-head").getBoundingClientRect(); const r = s.getBoundingClientRect();
+		const ct = document.querySelector("#conv-title"); return { title: Math.round(t.width), titleCut: ct.scrollWidth > ct.clientWidth, state: Math.round(r.width), head: Math.round(h.width), inside: r.right <= h.right + 1, cut: s.scrollWidth > s.clientWidth, tip: s.title.length > 0 }; })())`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600);
+	const h = JSON.parse(head);
+	check("final review D5 (A11Y-7): a long state word takes at most 45 % of the dock head, is cut with its whole text in the title, and the conversation's name is not cut",
+		h.state <= h.head * 0.45 + 1 && h.inside && h.cut && h.tip && !h.titleCut, head);
+	await ev(`(document.querySelector('tr.vrow[data-vm="web-03"] input').click(), [...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent)).click(), true)`); await wait(300);
+	const titles = await ev(`JSON.stringify({ ctx: document.querySelector("#composer-ctx .ctx-name")?.title, seg: document.querySelector("#dock-insp-btn").title === document.querySelector("#dock-insp-btn").textContent })`);
+	await ev(`(async () => { for (const b of [...document.querySelectorAll("#composer-ctx .ctx-x")]) { b.click(); await new Promise((r) => setTimeout(r, 50)); } return true; })()`); await wait(300);
+	check("final review D5 (A11Y-7): the context chip's name and the Inspector segment carry their whole text as a title", titles === JSON.stringify({ ctx: "web-03", seg: true }), titles);
+	const t0 = await ev(`document.querySelector("#theme").getAttribute("aria-label")`);
+	await ev(`(document.querySelector("#theme").click(), true)`); await wait(200);
+	const t1 = await ev(`document.querySelector("#theme").getAttribute("aria-label")`);
+	await ev(`(document.querySelector("#theme").click(), document.querySelector("#theme").click(), true)`); await wait(200);
+	const fz = await ev(`document.querySelector("#focus-toggle").getAttribute("aria-label")`);
+	check("final review D5 (A11Y-9): the theme button names the theme on show and the next, and the focus button has a real name",
+		t0 === "Theme: atlas, next light" && t1 === "Theme: light, next dark" && fz === "Focus mode: hide the dock (Z)", JSON.stringify({ t0, t1, fz }));
+	const pk = await ev(`(() => { const mac = /^(mac|iphone|ipad)/i.test(navigator.userAgentData?.platform || navigator.platform || ""); const open = () => !document.querySelector("#palette")?.hidden && Boolean(document.querySelector("#palette")?.getClientRects().length);
+		const fire = (el, o) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "k", bubbles: true, cancelable: true, ...o }));
+		const p = document.querySelector("#prompt"); p.focus(); fire(p, { ctrlKey: true }); const ctrlField = open(); document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		return JSON.stringify({ mac, ctrlField }); })()`);
+	await wait(300); await key("Escape"); await wait(200);
+	const pk2 = await ev(`(() => { const open = () => !document.querySelector("#palette")?.hidden && Boolean(document.querySelector("#palette")?.getClientRects().length);
+		const p = document.querySelector("#prompt"); p.focus(); p.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true })); return open(); })()`);
+	await wait(300); await key("Escape"); await wait(300);
+	const P = JSON.parse(pk);
+	check("final review D5 (A11Y-10): Ctrl-K in the composer's field opens the palette only off a Mac (on a Mac it keeps 'delete to end of line'); ⌘K opens it from the field",
+		P.ctrlField === !P.mac && pk2 === true, JSON.stringify({ ...P, metaField: pk2 }));
+});
+// ---- Atlas final review, group D: D6 the follow cue, the host name, the BIOS card's pointer, bidi escapes (PAR-2, 3, 4, SEC-3) ---
+await t3section("final review D6: the 'not following' cue, the header's host name, the BIOS card names the reviews tray, bidi escaped", async () => {
+	await send("Emulation.setDeviceMetricsOverride", { width: 1700, height: 900, deviceScaleFactor: 1, mobile: false }); // (the host name shows from 1600 px)
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	const cue = () => ev(`(() => { const c = document.querySelector("#follow-cue"); return c && !c.hidden && c.getClientRects().length ? c.textContent : null; })()`);
+	await ev(`window.__mock.appendEntries("ops", 30)`); await wait(700);
+	const c0 = await cue();
+	await ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = t.scrollHeight - t.clientHeight - 400; return true; })()`); await wait(400);
+	const c1 = await cue();
+	await ev(`window.__mock.appendEntries("ops", 2)`); await wait(700);
+	const c2 = await cue(), pill = await ev(`!document.querySelector("#new-pill").hidden`);
+	await ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = t.scrollHeight; return true; })()`); await wait(400);
+	const c3 = await cue();
+	check("final review D6 (PAR-2): following shows no cue; scrolled up with nothing new, 'not following · End to resume'; the pill replaces it; back at the bottom it goes",
+		c0 === null && c1 === "not following · End to resume" && c2 === null && pill && c3 === null, JSON.stringify({ c0, c1, c2, pill, c3 }));
+	const hn = await ev(`JSON.stringify({ text: document.querySelector("#host-name").textContent, shown: document.querySelector("#host-name").getClientRects().length > 0 })`);
+	check("final review D6 (PAR-3): the header's host name is the broker's host read (as text), not the placeholder", hn === JSON.stringify({ text: "lab-host-01", shown: true }), hn);
+	await ev(`(window.__mock.biosVariant.v = "cycle", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(1500);
+	const bx = await ev(`document.querySelector("#bx-run")?.textContent ?? ""`);
+	await ev(`(window.__mock.biosVariant.v = "ok", true)`);
+	check("final review D6 (PAR-4): the BIOS running card sends the owner to the reviews tray, never to '(approvals)'", /running card in the reviews tray/.test(bx) && !/\(approvals\)/.test(bx), bx.slice(0, 300));
+	// SEC-3: a pending plan whose summary carries U+202E and U+2066: the strip shows visible escapes, never the raw controls.
+	await ev(`(() => { const p = window.__mock.misc.approvals.pending; window.__d6keep = p.slice(); p.splice(0, p.length, { ...window.__d6keep[0], id: "p-d6bidi000001", summary: "EMERGENCY PAUSE of web-01: \\u202Egnp.exe\\u2066 reason" }); return true; })()`);
+	await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500);
+	const strip = await ev(`(() => { const s = document.querySelector("#review-strip .rs-summary"); return s ? JSON.stringify({ text: s.textContent, title: s.title }) : "none"; })()`);
+	await ev(`(() => { const p = window.__mock.misc.approvals.pending; p.splice(0, p.length, ...window.__d6keep); return true; })()`);
+	await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
+	await send("Emulation.clearDeviceMetricsOverride"); await wait(300);
+	const S = strip === "none" ? {} : JSON.parse(strip), raw = /[‪-‮⁦-⁩]/;
+	check("final review D6 (SEC-3): the review strip shows a summary's bidi controls as visible escapes (text and title), never raw",
+		typeof S.text === "string" && !raw.test(S.text) && !raw.test(S.title) && /U\+202E/.test(S.text) && /U\+2066/.test(S.text), strip);
+});
+// ---- Atlas final review, group D: D7 the header's paint rate, parked re-reads, chart frames, the chart head and caption -----------
+await t3section("final review D7: header repaints, parked re-reads, discarded chart frames, the chart head and caption", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	// ST-3: 12 live events in ~1.2 s, all "working": the header row is rewritten at most a few times (write on change, 250 ms).
+	// (the observer starts once the first event has made the chip "working": what is counted is the same state repeated)
+	await ev(`window.__mock.streamRun("ops", Array.from({ length: 14 }, (_, i) => ({ at: i * 100, busy: true, partial: "streaming " + i })))`); await wait(450);
+	await ev(`(() => { window.__d7 = 0; new MutationObserver((ms) => { window.__d7 += ms.length; }).observe(document.querySelector("#status-tags"), { subtree: true, childList: true, characterData: true, attributes: true }); return true; })()`);
+	await wait(1500);
+	const hdr = await ev(`window.__d7`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(800);
+	check("final review D7 (ST-3): ten more live events of one 'working' state leave the header row untouched", hdr === 0, `${hdr} mutations`);
+	// ST-4: a parked tool re-reads the plans once, on the change into sleeping (not at every live event), and not while hidden.
+	const a0 = await ev(`window.__mock.apiCount("/api/approvals")`);
+	await ev(`window.__mock.streamRun("ops", Array.from({ length: 6 }, (_, i) => ({ at: i * 200, busy: true, partial: "p" + i, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] })))`); await wait(1700);
+	const a1 = await ev(`window.__mock.apiCount("/api/approvals")`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600);
+	await ev(`window.__mock.setHidden(true)`); await wait(300);
+	const a2 = await ev(`window.__mock.apiCount("/api/approvals")`);
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] }, { at: 300, busy: false }])`); await wait(900);
+	const a3 = await ev(`window.__mock.apiCount("/api/approvals")`);
+	await ev(`window.__mock.setHidden(false)`); await wait(1500);
+	check("final review D7 (ST-4): six live events of one parked tool read the plans at most twice (the change into sleeping, perhaps the 10 s job); none while hidden",
+		a1 - a0 >= 1 && a1 - a0 <= 2 && a3 === a2, JSON.stringify({ parked: a1 - a0, hidden: a3 - a2 }));
+	// ST-6: the "charts" view's frames are watched while it is kept; evicted (eight newer views), none of its frames stays watched.
+	const w0 = await ev(`window.__mock.chatStats().watched`);
+	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(150);
+	await ev(`(document.querySelector('#conv-list button.conv[data-conv="charts"]').click(), true)`); await wait(2500);
+	const w1 = await ev(`window.__mock.chatStats().watched`);
+	const fig = await ev(`(() => { const f = document.querySelector("#transcript figure.chartblock[data-chart=drawn]"); if (!f) return null; const head = f.querySelector(".chartblock-head").textContent; const cap = f.lastElementChild;
+		return JSON.stringify({ head, capTag: cap.tagName, capClass: cap.className, inFoot: !!f.querySelector(".chartblock-foot figcaption") }); })()`);
+	for (let i = 1; i <= 8; i++) {
+		await ev(`(document.querySelector("#conv-switch").click(), document.querySelector("#new-conv-name").value = "d7-evict-${i}", document.querySelector("#new-conv").requestSubmit(), true)`); await wait(500);
+	}
+	const w2 = await ev(`window.__mock.chatStats().watched`);
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 1500);
+	check("final review D7 (ST-6): an evicted view's chart frames are no longer watched (the ResizeObserver keeps none of them alive)", w1 > w0 && w2 === w0, JSON.stringify({ w0, w1, w2 }));
+	// TRI-9: autofill's keydown events carry no key (a plain Event): the page's key handler must not throw on them.
+	const e9 = await ev(`(() => { let n = 0; const on = () => { n++; }; window.addEventListener("error", on); for (const sel of ["#fleet-q", "#prompt"]) document.querySelector(sel)?.dispatchEvent(new Event("keydown", { bubbles: true })); window.removeEventListener("error", on); return n; })()`);
+	check("final review D7 (TRI-9): a keydown with no key (autofill) raises no error in the page's key handler", e9 === 0, `${e9} errors`);
+	const F = fig ? JSON.parse(fig) : {};
+	check("final review D7 (TRI-12): the chart head reads 'BROKER METRICS · requested by the agent' and the caption is the figure's own last-child figcaption",
+		F.head === "BROKER METRICS · requested by the agent" && F.capTag === "FIGCAPTION" && /chartblock-caption/.test(F.capClass) && F.inFoot === false, fig);
+});
+// ---- final review D END ----------------------------------------------------------------------------------------------------------
 
 // ---- Task 13: immutable-id chips and "find <name>" (spec §12, review 001-01: find, not identity) ---------------------------------
 // An agent entry's p-… and m… ids are chips (the reviews tray on the CURRENT broker record; the Memory tab on that entry); a fleet

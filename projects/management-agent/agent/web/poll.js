@@ -9,6 +9,10 @@
 // period from then, so each source is re-read exactly once and the jobs keep their spacing afterwards. A bare visibilitychange
 // event while the page is already visible does the same: the mock-up's tests and simulation use it as "refresh everything now".
 // Such a run passes { wake: true } to the job, so a job that otherwise reads only what is due (the scene) can read all of its own.
+// Final review D7 (ST-4): a REAL return from hidden (a visibilitychange to visible after one to hidden) has a floor: a job that ran
+// less than WAKE_FLOOR_MS ago is not run again by it, so an operator flicking between tabs every few seconds re-reads each source
+// at most once per floor instead of at every return. The bare "refresh everything now" event (never hidden in between) has no
+// floor. A job's floor counts from its last real run (ranAt), never from a `defer` stamp, so a deferred job still runs on waking.
 //
 // Budget (idle and visible on Environment, 29 guests; spec §12): see app.js's job list and scene3d.js's; the sum is about 26
 // requests a minute, at most 30. Registering a job again under the same name replaces it (its period and run count are kept).
@@ -24,6 +28,9 @@ import { hooks } from "./core.js";
 const jobs = new Map();
 const runs = {};
 let clock = 0;
+/** (ST-4) The floor of a real wake-up, and whether the page has been hidden since the last wake. */
+export const WAKE_FLOOR_MS = 15_000;
+let hiddenSince = false;
 // The scheduler's own clock is the monotonic performance.now(): a wall-clock change (or the mock-up's shiftClock) never makes
 // every job due at once.
 const mono = () => performance.now();
@@ -38,7 +45,7 @@ hooks.pollRuns = pollRuns; // (the mock-up's window.__mock.pollRuns reads it thr
 /** Run one job now (unless a run is still in flight), stamping its period from now. */
 function fire(j, wake) {
 	if (j.busy) return;
-	j.last = mono(); j.busy = true;
+	j.last = j.ranAt = mono(); j.busy = true;
 	runs[j.name] = (runs[j.name] ?? 0) + 1;
 	let p;
 	try { p = Promise.resolve(j.fn(wake ? { wake: true } : {})); } catch { p = Promise.resolve(); }
@@ -48,7 +55,7 @@ const active = (j) => { try { return !j.when || j.when(); } catch { return false
 
 /** The one-second clock: run every due, active job. Nothing while the page is hidden. */
 function tick() {
-	if (pageHidden()) return;
+	if (pageHidden()) { hiddenSince = true; return; }
 	const now = mono();
 	for (const j of jobs.values()) if (now - j.last >= j.ms && active(j)) fire(j, false);
 }
@@ -56,10 +63,24 @@ function tick() {
 /** One tick now (the unit test's deterministic clock: web-dev/poll-units-test.mjs). */
 export const pollTick = () => tick();
 
-/** Visible again (or asked to refresh): every active job once, at once. */
+/** Visible again (or asked to refresh): every active job once, at once; after a real hidden spell only those past the floor. */
 function wake() {
-	if (pageHidden()) return;
-	for (const j of jobs.values()) if (active(j)) fire(j, true);
+	if (pageHidden()) { hiddenSince = true; return; }
+	const real = hiddenSince, now = mono();
+	hiddenSince = false;
+	for (const j of jobs.values()) if (active(j) && (!real || now - j.ranAt >= WAKE_FLOOR_MS)) fire(j, true);
+}
+
+/**
+ * Run the job `name` once now, through the scheduler (final review D7, ST-4): counted in pollRuns, never while the page is hidden,
+ * never on top of its own run in flight; its period restarts from now. → whether it was started. An unknown name does nothing.
+ * @param {string} name
+ */
+export function runNow(name) {
+	const j = jobs.get(name);
+	if (!j || pageHidden() || j.busy || !active(j)) return false;
+	fire(j, false);
+	return true;
 }
 
 /**
@@ -75,7 +96,7 @@ export function every(name, ms, fn, opts = {}) {
 	const fields = { ms: Math.max(1000, Number(ms) || 1000), fn, when: opts.when ?? null };
 	const old = jobs.get(name);
 	if (old) { Object.assign(old, fields); if (opts.defer) old.last = mono(); }
-	else jobs.set(name, { name, ...fields, last: opts.defer ? mono() : -Infinity, busy: false });
+	else jobs.set(name, { name, ...fields, last: opts.defer ? mono() : -Infinity, ranAt: -Infinity, busy: false });
 	if (!clock && typeof setInterval === "function") {
 		clock = setInterval(tick, 1000);
 		document.addEventListener("visibilitychange", wake);

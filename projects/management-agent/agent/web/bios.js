@@ -205,7 +205,7 @@ function runningCard(rn, rule) {
 	else box.replaceChildren(h("div", { class: "hint", text: rn.phase === "experiment" ? "The host is cycling with the new value; readings start with the watch." : "No watch readings yet." }));
 	const card = h("article", { class: "rp-card bx-card bx-running", id: "bx-run", "data-plan": rn.plan, "data-phase": rn.phase ?? "" },
 		h("div", { class: "rp-head" }, h("span", { class: "rp-name mono", text: `${rn.setting ?? "?"} → ${rn.value ?? "?"}` }), h("span", { class: "tag bx-live", text: rn.status === "resuming" ? "resuming" : "running" })),
-		h("div", { class: "hint mono", text: `${rn.plan} · the owner's Stop is on the plan's running card (approvals)` }),
+		h("div", { class: "hint mono", text: `${rn.plan} · the owner's Stop is on the plan's running card in the reviews tray (the header's reviews button)` /* (final review D6, PAR-4) */ }),
 		strip, figure("live watch", 1, `°C · ${rn.readings_tail?.length ?? 0} readings`, box, legend));
 	// Atlas Task 4: a job of the console's one scheduler (poll.js) instead of an own timer. One job for the one running card
 	// (a newer card registers the same name and replaces it); it runs only while this card is on the page, never while the page

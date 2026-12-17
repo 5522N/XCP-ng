@@ -598,6 +598,13 @@ function parseInline(s, depth, gate = null) {
  */
 /** The context for streamed partials (activity.js): no hooks (charts stay code, no chips) and no "not closed" note. */
 export const INERT_CTX = Object.freeze({ streaming: true });
+/**
+ * One line of untrusted text for a plain text node (final review D6, SEC-3): control characters become spaces, and each run of
+ * bidi controls becomes its visible escape ("<U+202E>", bidiLabel), as rich text shows them (ruling T12-c). The review strip, the
+ * tray's note and the activity strip use it; set the result with textContent (or as a title), never as markup.
+ * @param {unknown} s  @returns {string}
+ */
+export function plainLine(s) { return String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(BIDI_RUNS, (run) => bidiLabel(run)); }
 
 export function renderRich(src, ctx = {}) {
 	const frag = document.createDocumentFragment();

@@ -6,7 +6,7 @@
 
 const listeners = [];
 globalThis.document = { hidden: false, addEventListener: (t, f) => { if (t === "visibilitychange") listeners.push(f); } };
-const { every, pollRuns, pollTick } = await import("../web/poll.js");
+const { every, pollRuns, pollTick, runNow, WAKE_FLOOR_MS } = await import("../web/poll.js");
 let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
 const settle = () => new Promise((r) => setTimeout(r, 0));
@@ -56,6 +56,28 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 		n === 2 && err?.status === 0 && err?.timeout === true, `${n} runs · ${err?.message}`);
 	check("poll + api: with no time limit (the default) a hung read keeps its job busy", m === 1, `${m} runs`);
 	C.setTransport(null);
+}
+// Final review D7 (ST-4): a REAL return from hidden re-runs only the jobs that last ran WAKE_FLOOR_MS ago or more (an operator
+// flicking between tabs every few seconds), while the bare "refresh everything now" event (never hidden between) runs every job.
+{
+	let n = 0;
+	every("t-floor", 60_000, () => { n++; }, { defer: true });
+	listeners.forEach((f) => f()); await settle(); // a bare refresh: runs (n = 1)
+	document.hidden = true; listeners.forEach((f) => f()); document.hidden = false; listeners.forEach((f) => f()); await settle();
+	const afterFlick = n;
+	listeners.forEach((f) => f()); await settle(); // a bare refresh again: runs, floor or not
+	check("poll (ST-4): a return from hidden within the floor does not re-run a job that has just run; a bare refresh does",
+		WAKE_FLOOR_MS >= 10_000 && afterFlick === 1 && n === 2, `${afterFlick} after the flick, ${n} after the refresh`);
+}
+// Final review D7 (ST-4): runNow goes through the scheduler: never while hidden, never on top of a run in flight, counted.
+{
+	let n = 0, release = null;
+	every("t-now", 60_000, () => { n++; return new Promise((r) => { release = r; }); }, { defer: true });
+	document.hidden = true; const hid = runNow("t-now"); document.hidden = false;
+	const vis = runNow("t-now"), again = runNow("t-now");
+	release(); await settle(); await settle();
+	check("poll (ST-4): runNow runs nothing while hidden, runs once when visible, not on top of its run in flight, and is counted",
+		!hid && vis && !again && n === 1 && pollRuns()["t-now"] === 1 && runNow("no-such-job") === false, JSON.stringify({ hid, vis, again, n }));
 }
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

@@ -27,6 +27,10 @@
   --error-text: color-mix(in oklab, var(--error) 75%, var(--ink));
   --info-text: color-mix(in oklab, var(--info) 75%, var(--ink));
 }
+/* Final review D3 (A11Y-3): Intersect light's own --focus (lime-600, #a3c40f) is 1.6:1 on the light canvas, so the keyboard ring
+   was all but invisible; lime-800 (#5b6e09, the accent-text colour) is about 5:1 on the canvas and the surfaces. Light only: dark
+   and atlas keep their own rings (lime-500, mint). The vendored tokens.css is not edited. */
+:root:not([data-theme="dark"], [data-theme="atlas"]) { --focus: var(--lime-800); }
 /* Atlas (atlas.css) as dark: the tokens as they are (success and info are --ink-2 there; amber and coral hold 4.5:1). */
 [data-theme="dark"], [data-theme="atlas"] { --success-text: var(--success); --warning-text: var(--warning); --error-text: var(--error); --info-text: var(--info); }
 
@@ -103,17 +107,18 @@ html[data-motion="off"] .cursor { animation: none; }
 .prog.hot i { background: var(--warning); }
 
 /* ---- chat --------------------------------------------------------------------------------------- */
-.chat { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto; min-height: 0; min-width: 0; }
+/* (minmax(0, 1fr) column, final review D1: the pane's width, never its widest entry's, sets the track) */
+.chat { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto; grid-template-columns: minmax(0, 1fr); min-height: 0; min-width: 0; }
 /* Explicit rows: a hidden child (display: none) leaves the grid, and without these the transcript would
    slide into the "auto" row and the composer into the stretching one. */
 .chat > .chat-head { grid-row: 1; } .chat > .approvals { grid-row: 2; } .chat > .transcript { grid-row: 3; }
 /* (row 4 is the activity strip: shell.css, Atlas Task 10) */ .chat > .composer { grid-row: 5; }
 .chat-head { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border-bottom: var(--rule); }
-.transcript { overflow: auto; padding: var(--sp-4) var(--sp-5); display: grid; gap: var(--sp-4); align-content: start; }
+.transcript { overflow: auto; padding: var(--sp-4) var(--sp-5); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); align-content: start; }
 .msg { display: grid; gap: var(--sp-1); max-width: 78ch; }
 .msg > .label { color: var(--muted); }
 .msg.user > .label { color: var(--accent-text); }
-.msg .body { font-size: var(--body-sm-size); line-height: 1.55; color: var(--ink); display: grid; gap: var(--sp-2); }
+.msg .body { font-size: var(--body-sm-size); line-height: 1.55; color: var(--ink); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
 .msg.user .body { color: var(--ink-2); white-space: pre-wrap; }
 .msg .body p, .msg .body ul, .msg .body ol { margin: 0; }
 .msg .body ul, .msg .body ol { padding-left: 1.3em; }
@@ -132,7 +137,7 @@ html[data-motion="off"] .cursor { animation: none; }
 /* A compaction summary: the agent's own record of earlier turns, set apart by a hairline on the left. */
 .msg.compaction { padding-left: var(--sp-3); border-left: var(--rule); }
 .msg.compaction > .label { font-family: var(--font-mono); text-transform: uppercase; letter-spacing: .04em; font-size: var(--mono-sm-size); }
-.calls { display: grid; gap: 2px; font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); }
+.calls { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); }
 .calls .name { color: var(--ink-2); }
 details.result { font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); max-width: 78ch; }
 details.result summary { cursor: pointer; list-style: none; }

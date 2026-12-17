@@ -45,6 +45,7 @@ import { every } from "./poll.js";
 import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
 import { agentWord as wordOf, agentConsequential } from "./chat-logic.js";
+import { plainLine } from "./richtext.js";
 
 const hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
@@ -333,6 +334,9 @@ async function readHost() {
 	try {
 		const [host, srs] = await Promise.all([view("host", "", R), view("srs", "", R)]);
 		keep("host", host); keep("srs", srs);
+		// (final review D6, PAR-3: the header's host name, as text, from this broker read: the placeholder in index.html says
+		// "host" only until the first read answers; a failed read leaves the last name.)
+		{ const hn = $("#host-name"), name = typeof host?.name === "string" && host.name.trim() ? plainLine(host.name).slice(0, 63) : null; if (hn && name && hn.textContent !== name) { hn.textContent = name; hn.title = `The host this console manages: ${name}`; } }
 		const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
 		const memPct = (host.memory_gib.used / host.memory_gib.total) * 100;
 		const up = Math.floor((Date.now() - Date.parse(host.up_since)) / 86400_000);

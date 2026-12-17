@@ -26,7 +26,7 @@
      Sign out). The two menus are disclosure buttons: aria-expanded, Esc closes them and focus returns to the button. -->
 <header class="top">
   <span class="label wordmark">vmh000<span class="dot">.</span>agent</span>
-  <!-- the host's name: a placeholder until a later task fills it from the broker's host read -->
+  <!-- the host's name: "host" until runtime.js readHost fills it, as text, from the broker's host read (final review D6, PAR-3) -->
   <span class="label muted host-name hide-narrow" id="host-name" title="The host this console manages">host</span>
   <nav class="tabs views" aria-label="Views">
     <button type="button" class="nav-item" data-tab="environment" title="Environment: the 3D scene above the fleet (E)"><span class="kbd">[E]</span> environment</button>
@@ -56,7 +56,9 @@
     <button type="button" class="chip-pair" id="runtime-btn" aria-expanded="false" aria-controls="evidence" title="Runtime evidence: the stream, the agent, the model and recent plans"><span class="tag muted chip" id="chip-stream">stream · connecting</span><span class="tag muted chip" id="chip-agent" data-rank="100">agent · unknown</span></button>
     <div class="menu evidence" id="evidence" role="group" aria-label="Runtime evidence" hidden></div>
   </div>
-  <div class="status-chips" id="status-tags" aria-live="polite">
+  <!-- (final review D2, A11Y-2: no aria-live on the header row: its chips are rewritten by routine polls and a live row read them
+       out every 30 s; each chip says its state in its own text and title, and a changed chip is read when the operator reaches it) -->
+  <div class="status-chips" id="status-tags">
     <button type="button" class="tag muted chip" id="reviews-btn" data-rank="10" aria-expanded="false" aria-controls="reviews-tray">reviews · 0</button>
     <button type="button" class="tag chip" id="chip-window" data-rank="20" aria-expanded="false" aria-controls="window-detail" hidden></button>
     <button type="button" class="tag bad chip" id="watch-tag" data-rank="40" hidden></button>
@@ -64,11 +66,13 @@
     <span class="tag chip" id="chip-health" data-rank="50">health · …</span>
     <span class="tag chip" id="chip-model" data-rank="90">model · …</span>
   </div>
+  <!-- (final review D2: the tray's currency line carries a clock time, so it is not a live region: it would be read out at
+       every list read while the tray is open; the strip below says a failed read once, on its transition.) -->
   <!-- Atlas Task 5 (reviews.js): the reviews tray, a non-modal popover under #reviews-btn. It sits outside #status-tags (that row
        clips and is watched for changes) and out of the header's flow (absolute: it takes no room from the chips). It holds the
        currency line, openReview's note and #approvals (the plan cards of approvals.js: windows, pending, running, recent). -->
   <section class="menu reviews-tray" id="reviews-tray" aria-label="Reviews" hidden>
-    <div class="reviews-head"><span class="label">| reviews</span><span class="hint reviews-currency" role="status">broker record not read yet</span></div>
+    <div class="reviews-head"><span class="label">| reviews</span><span class="hint reviews-currency">broker record not read yet</span></div>
     <div class="reviews-note" role="status" hidden></div>
     <section class="approvals" id="approvals" aria-label="Approvals"></section>
   </section>
@@ -80,7 +84,7 @@
     <button type="button" class="tag muted chip-more" id="chip-more" aria-expanded="false" aria-controls="chip-overflow" title="Status chips that do not fit the header" hidden>+0</button>
     <div class="menu chip-overflow" id="chip-overflow" role="group" aria-label="More status" hidden></div>
   </div>
-  <button type="button" class="nav-item focus-btn" id="focus-toggle" aria-pressed="false"><span class="kbd">[Z]</span><span class="focus-word"> focus</span></button>
+  <button type="button" class="nav-item focus-btn" id="focus-toggle" aria-pressed="false" aria-label="Focus mode: hide the dock (Z)"><span class="kbd">[Z]</span><span class="focus-word"> focus</span></button>
   <button type="button" class="btn ghost palette-btn" id="palette-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="palette" aria-label="Command palette (⌘K or Ctrl-K)" title="Command palette: views, actions, guests, conversations (⌘K / Ctrl-K)">⌘K</button>
   <button type="button" class="btn ghost icon" id="theme" aria-label="Theme: atlas, light or dark (cycles)" title="Theme: atlas → light → dark">◐</button>
   <div class="menu-wrap">
@@ -172,6 +176,9 @@
         </div>
         <button type="button" class="btn chat-float return-point" id="return-point" hidden></button>
         <button type="button" class="btn chat-float new-pill" id="new-pill" hidden></button>
+        <!-- (final review D6, PAR-2, spec §5.1: while the reader is scrolled up and no new entry waits, a quiet cue says the view
+             has stopped following; the pill replaces it when entries arrive. Text only, not a live region.) -->
+        <span class="label chat-float follow-cue" id="follow-cue" hidden>not following · End to resume</span>
       </div>
       <!-- Atlas Task 10 (activity.js): the run in progress, never in the transcript. A reserved row of fixed height (shell.css), so
            the transcript never changes height when a run starts or ends; its body scrolls inside it. The label says it is not

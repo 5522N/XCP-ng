@@ -32,9 +32,10 @@
 import { $, h, hooks } from "./core.js";
 import { onLive, onEntries, toolRows, observed } from "./chat-logic.js";
 import { approvals } from "./approvals.js";
-import { refreshReviews, pulseOnce } from "./reviews.js";
+import { pulseOnce } from "./reviews.js";
+import { runNow } from "./poll.js";
 import { setAgent } from "./runtime.js";
-import { renderRich, INERT_CTX } from "./richtext.js";
+import { renderRich, INERT_CTX, plainLine } from "./richtext.js";
 
 /** The strip repaints at most once per PAINT_MS (4 renders a second); the newest live summary is always painted in the end. */
 const PAINT_MS = 250;
@@ -45,7 +46,7 @@ const MAX_SAVED = 8;
 
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
 /** One line: control characters replaced by spaces. */
-const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
+const oneLine = plainLine; // (final review D6, SEC-3: bidi controls as visible escapes, as rich text shows them)
 
 // conv: the open conversation; live: its newest live summary (null = unknown); rows: the tool rows of the current run; watching:
 // a live event has arrived on this stream (entries after it are new, before it the opening backlog); down: the stream errored and
@@ -82,10 +83,11 @@ export function renderActivity(conv, live) {
 	if (A.partialGone && (!live.busy || (p !== "" && p !== A.gonePartial && p !== A.goneText))) Object.assign(A, { partialGone: false, gonePartial: null, goneText: null });
 	A.live = live; A.down = false; A.watching = true;
 	setAgent(live);
-	// A parked change tool: re-read the plans and, on the change INTO sleeping only, pulse the reviews count once.
+	// A parked change tool: on the change INTO sleeping only, re-read the plans through the scheduler's "approvals" job (final
+	// review D7, ST-4: counted, never while the page is hidden, never stacked on a read in flight; the job's 10 s period covers
+	// the rest of the wait) and pulse the reviews count once.
 	const sleeping = !!live.busy && (Array.isArray(live.tools) ? live.tools : []).some((t) => t?.status === "sleeping");
-	if (sleeping) refreshReviews({ windows: false });
-	if (sleeping && !A.sleeping) pulseOnce();
+	if (sleeping && !A.sleeping) { runNow("approvals"); pulseOnce(); }
 	A.sleeping = sleeping;
 	schedule();
 }
@@ -188,13 +190,18 @@ function paint() {
 	const label = $("#act-label"), state = $("#act-state"), tools = $("#act-tools"), partial = $("#act-partial"), body = $("#act-body");
 	strip.classList.toggle("busy", busy);
 	label.hidden = !busy;
-	label.textContent = busy ? "agent working · not saved yet" : "";
+	const lt = busy ? "agent working · not saved yet" : "";
+	if (label.textContent !== lt) label.textContent = lt;
 	const line = A.down ? "unknown until the stream reconnects"
 		: busy && live.compacting ? `compacting the conversation (${oneLine(live.compacting)})`
 		: busy && live.retry ? `model request failed, retrying: ${oneLine(live.retry)}`
 		: !busy && live?.failure ? `stopped: ${oneLine(live.failure)}` : "";
-	state.hidden = !line; state.textContent = line;
-	state.className = `act-state${!busy && live?.failure ? " bad" : ""}`;
+	// (final review D2, A11Y-2: #act-state is role="status" and this paint runs up to 4 times a second: write its text and
+	// class only when they change, so a compaction or a retry is read out once, not at every paint.)
+	if (state.hidden !== !line) state.hidden = !line;
+	if (state.textContent !== line) state.textContent = line;
+	const sc = `act-state${!busy && live?.failure ? " bad" : ""}`;
+	if (state.className !== sc) state.className = sc;
 	const rows = busy ? [...A.rows.entries()].slice(-SHOW_ROWS) : [];
 	paintRows(tools, rows);
 	tools.hidden = !rows.length;

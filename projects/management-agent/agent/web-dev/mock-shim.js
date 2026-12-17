@@ -43,6 +43,9 @@ if (hash.size) {
 	if (hash.get("running") === "0") MOCK_MISC.approvals.running = [];
 	// Atlas Task 9 fix round 1: convfail=N fails the first N conversation-list reads (the agent not answering at start).
 	if (/^[0-9]$/.test(hash.get("convfail") ?? "")) convReadFail.n = Number(hash.get("convfail"));
+	// Final review D4 (TRI-3): fleetdelay=MS holds the fleet's first reads (the vms view) that long, so the remembered
+	// conversation's backlog is drawn before any name is known (the early bodies the first fleet read draws again).
+	if (/^[0-9]{3,5}$/.test(hash.get("fleetdelay") ?? "")) getSeam.delay.set("/api/view/vms", Number(hash.get("fleetdelay")));
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 

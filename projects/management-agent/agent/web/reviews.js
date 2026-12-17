@@ -26,11 +26,13 @@
 // approvals.js's broker-window link, built only for a plan id matching PLAN_ID_RE.
 
 import { $, $$, h, api, hooks, PLAN_ID_RE, reducedMotion, disclosure, READ_TIMEOUT_MS } from "./core.js";
+import { plainLine } from "./richtext.js";
 import { approvals, planCard, planKey, runningCard, windowCard, recentBlock, loadWindows, repaintVerification } from "./approvals.js";
 
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
-/** One line of text: control characters replaced (the strip shows a broker summary on one line). */
-const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
+/** One line of text: control characters replaced and bidi controls shown as visible escapes (final review D6, SEC-3; the strip
+ *  shows a broker summary, which can carry model-chosen text, on one line). */
+const oneLine = plainLine;
 
 /** The tray's own state: when the list was last read well (ms) and when a read last failed (null after a good one); the first
  *  digest seen per pending plan id (the "changed since you opened it" rule); the last recent list drawn (to keep its block). */
@@ -50,7 +52,7 @@ function paintCurrency() {
 	if (el.textContent !== text) el.textContent = text;
 	el.classList.toggle("warn", rv.failedAt !== null || Boolean(win));
 }
-function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.textContent = text; n.hidden = !text; } }
+function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.textContent = oneLine(text); n.hidden = !text; } }
 /** "reviews · N": text changed only when it differs (runtime.js lays the row out again on every text change) and classes
  *  toggled, never replaced (runtime.js marks a folded chip with chip-off). */
 /** The header button. After a failed list read (final review A1, ST-1) it says "reviews · ?" (warn) and its title says when the

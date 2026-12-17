@@ -256,8 +256,15 @@ export function chartBlock(spec, raw, scope) {
 	const meta = h("div", { class: "hint chartblock-meta" });
 	const foot = h("div", { class: "chartblock-foot" });
 	const fig = h("figure", { class: "chartblock", "data-console-chart": "", "data-chart": "waiting" },
-		h("div", { class: "chartblock-head" }, h("span", { class: "chartblock-src", text: "BROKER METRICS" }), h("span", { class: "chartblock-by", text: "requested by the agent" })),
+		// (final review D7, TRI-12: a " · " between the two words, so copying and screen readers get "BROKER METRICS · requested
+		// by the agent", not the two run together)
+		h("div", { class: "chartblock-head" }, h("span", { class: "chartblock-src", text: "BROKER METRICS" }), h("span", { class: "chartblock-sep", text: " · " }), h("span", { class: "chartblock-by", text: "requested by the agent" })),
 		status, plot, legend, meta, foot);
+	// (TRI-12: the caption is the FIGURE's own figcaption, its last direct child, so the figure is named by it; the foot row keeps
+	// only the buttons, try again and draw. A block with buttons has no caption element at all.)
+	let capEl = null;
+	const caption = (text) => { foot.replaceChildren(); capEl ??= h("figcaption", { class: "chartblock-caption" }); capEl.textContent = text; fig.append(capEl); };
+	const footOnly = (...kids) => { capEl?.remove(); foot.replaceChildren(...kids); };
 	fig.__chartRaw = String(raw); // (the fence's text: chat.js reuses a block by it when it draws a body again)
 	const set = (state, words = "") => { fig.dataset.chart = state; status.textContent = words; };
 	const stale = () => scope.gen !== gen || fig.__chartDead === true;
@@ -265,7 +272,7 @@ export function chartBlock(spec, raw, scope) {
 	async function load() {
 		if (stale()) return;
 		set("loading", "reading broker data");
-		foot.replaceChildren();
+		footOnly();
 		const now = Date.now();
 		const r = await loadChart(sp, scope, now);
 		if (stale()) return;
@@ -280,10 +287,10 @@ export function chartBlock(spec, raw, scope) {
 		}
 		if (r.state === "unavailable") {
 			set("unavailable", "not drawn: broker metrics unavailable");
-			foot.replaceChildren(h("button", { type: "button", class: "btn chartblock-retry", text: "try again", onclick: () => { load(); } }));
+			footOnly(h("button", { type: "button", class: "btn chartblock-retry", text: "try again", onclick: () => { load(); } }));
 			return;
 		}
-		if (r.state === "empty") { set("empty", "no readings in this window"); foot.replaceChildren(h("figcaption", { class: "chartblock-caption", text: chartCaption(sp, now) })); return; }
+		if (r.state === "empty") { set("empty", "no readings in this window"); caption(chartCaption(sp, now)); return; }
 		const { series, markers, labels } = r.answer;
 		const res = chart(plot, series.filter((sr) => !r.missing.includes(sr.name)), markers, { from: r.from, to: r.to }, { timeFmt: fmtTimeUtc });
 		const shown = series.filter((sr) => res.drawn.includes(sr.name));
@@ -297,12 +304,12 @@ export function chartBlock(spec, raw, scope) {
 		meta.textContent = [sp.range ? `last ${sp.range}` : "", steps, cov, `retrieved ${utcHm(new Date(now))} UTC`,
 			skipped.length ? `not drawn (at most two units per chart): ${skipped.map((sr) => `${seriesText(sr.name, labels)} (${unitOf(sr.name) || "value"})`).join(", ")}` : "",
 			r.missing.length ? `no readings: ${r.missing.map((n) => seriesText(n, labels)).join(", ")}` : ""].filter(Boolean).join(" · ");
-		foot.replaceChildren(h("figcaption", { class: "chartblock-caption", text: chartCaption(sp, now) }));
+		caption(chartCaption(sp, now));
 	}
 
 	if (!takeSlot(scope)) {
 		set("capped", `not drawn: ${CHART_LIMIT} charts per view`);
-		foot.replaceChildren(h("button", { type: "button", class: "btn chartblock-draw", text: "draw", onclick: () => { scope.used++; fig.__chartSlot = true; load(); } }));
+		footOnly(h("button", { type: "button", class: "btn chartblock-draw", text: "draw", onclick: () => { scope.used++; fig.__chartSlot = true; load(); } }));
 		return fig;
 	}
 	fig.__chartSlot = true; // (releaseBlocks gives it back)
