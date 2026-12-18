@@ -10,6 +10,13 @@
 // and the storage event, in every other open tab (final review C3; the marker is a stamp cleared at sign-in, Task 18 carry). Another
 // tab's change to the stored drafts drops this tab's copies of conversations with no send of its own out, so a stale pending send is
 // never written back over an accepted one; a pending send that storage refused to hold lives only here and is never dropped.
+// Task 25 (Codex 005-05, ruling R5-E): kept messages are shared between tabs. Each has its own id; a draft holds the SET of kept
+// messages and the ids already ended (drafts.js mergeKept, endKept). Every save first reads storage and takes its kept set and ended
+// ids into this page's copy, and the store merges again as it writes, so a tab never erases a kept message another tab stored and
+// never brings back one another tab discarded or restored. A storage event does the same for the open conversation and repaints:
+// another tab's withdrawal or refusal shows here as the kept message (Send off, with its reason), its end as "Kept message ended in
+// another tab", and its delivery (the stored `accepted` request id equal to the pending send that went) as "Added to conversation".
+// Typing stays each tab's own: the text, the chips and the pending send are not merged.
 //
 // Sends. A send POSTs the chips' "About:" line and the text (drafts.js wireText) with a request id made ONCE (crypto.randomUUID())
 // and kept in the draft's pending send until it settles. Task 22 (Codex hypothesis 4): at Send the field clears to an empty NEXT
@@ -36,6 +43,12 @@
 //             deliver it. The message is kept read-only (stored with the draft) and "Restore to draft" puts it back in the field, on the
 //             owner's click only; the next Send makes a NEW request id.
 //   refused   "Not sent: <reason> · draft kept": a 4xx, a definite refusal; kept and offered again as for withdrawn.
+//             Task 25 (Codex 005 hypothesis 1, ruling R5-A): except a 401 on a RETRY. Every 4xx of the message route comes before the
+//             agent's request store is read; all but 401 depend only on the message and the conversation, so a Retry that gets one
+//             proves the first attempt got it too (not sent). A 401 depends on the sign-in, which can end between a send and its
+//             Retry, so it says nothing about the first attempt: the send stays "Delivery unknown · check status" with the note
+//             "not signed in: sign in, then Check", stored as it was, and Check (after signing in) settles it from the agent's record
+//             of its own request id. A 4xx on a FIRST attempt, 401 included, is still a refusal.
 // Ruling T22-K: a kept message is never dropped implicitly. While one is shown Send is off ("Edit or discard the kept message
 // first" leads the line once a next draft is typed); its line has Edit (back into an EMPTY field, chips too) and Discard (gone,
 // "Kept message discarded"); Enter on the read-only submitted line never sends. Ruling P5-C (extends T22-K): "Restore to draft"
@@ -85,7 +98,7 @@ import { $, h, api, ApiError, hooks } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { onEntries } from "./chat-logic.js";
 import { sendMessage, readOnlyLine, openConversation, currentConversation } from "./chat.js";
-import { createDrafts, wireText, sendOutcome, DRAFT_KEY, askChip, chipKey, cleanChip, addChips, omissionLine, omittedWords, chipMark, recallText, typedOf, ownRecall, entryRecall, newerRecall, occupiedWords } from "./drafts.js";
+import { createDrafts, wireText, sendOutcome, DRAFT_KEY, askChip, chipKey, cleanChip, addChips, omissionLine, omittedWords, chipMark, recallText, typedOf, ownRecall, entryRecall, newerRecall, occupiedWords, mergeKept, endKept } from "./drafts.js";
 import { fleet, loadFleet } from "./model.js";
 
 /** The draft is written this long after the last input. */
@@ -114,6 +127,8 @@ const LINES = {
 	withdrawn: "Withdrawn before delivery · draft kept",
 	keptBlocks: "Edit or discard the kept message first", // (ruling T22-K: why Send is off while a message is kept)
 	discarded: "Kept message discarded",
+	endedElsewhere: "Kept message ended in another tab", // (Task 25: another tab discarded or restored it; it never comes back here)
+	signIn: "not signed in: sign in, then Check", // (Task 25, ruling R5-A: a Retry's 401 leaves the send unknown)
 	// Task 24 (ruling R5-D, P5-C extended): Edit and Restore to draft are off for ONE reason, said the same way on both, naming what
 	// occupies the draft (drafts.js occupiedWords: "text", "guests", "context", or several); Restore to draft's description says what
 	// it does (Codex 005, adopted: it restores the field, and a further Send is needed).
@@ -151,10 +166,12 @@ let START_MARKER = (() => { try { return localStorage.getItem(SIGNED_OUT_KEY); }
 const store = { getItem: (k) => localStorage.getItem(k), setItem: (k, v) => localStorage.setItem(k, v), removeItem: (k) => localStorage.removeItem(k) };
 const drafts = createDrafts(store, () => Date.now());
 
-/** conversation → { text, ctx, pending? }: this page's copy of each draft (loaded from storage on first use). */
+/** conversation → { text, ctx, left, pending?, kept, ended, accepted? }: this page's copy of each draft (loaded from storage on first
+ *  use). Task 25: `kept` is the list of kept messages (oldest first; the first is the one on show), `ended` the ended ids. */
 const mem = new Map();
-/** conversation → "accepted" (the last send was added to the conversation) or "discarded" (the owner discarded a kept message:
- *  ruling T22-K), until the owner types again. (A refusal or a withdrawal is kept with the draft since Task 22: draft.kept.) */
+/** conversation → "accepted" (the last send was added to the conversation), "discarded" (the owner discarded a kept message:
+ *  ruling T22-K) or "ended" (Task 25: another tab discarded or restored the kept message on show), until the owner types again.
+ *  (A refusal or a withdrawal is kept with the draft since Task 22: draft.kept.) */
 const outcome = new Map();
 /** conversation → the request id of the POST out now. A pending send without one here is unknown. */
 const inflight = new Map();
@@ -164,7 +181,8 @@ const checks = new Map();
  *  own? }. Never a wire text: the owner's own text, and for a send made from this page its own chips (rebuilt and judged as chips). */
 const lastSent = new Map();
 /** Conversations whose pending send storage refused to hold (Task 18 carry, final re-review FR-RR): it lives only in this page's
- *  memory, so another tab's storage write must never drop it (that would lose Check and Retry and re-enable Send with a new id). */
+ *  memory, so another tab's storage write must never drop it (that would lose Check and Retry and re-enable Send with a new id).
+ *  Task 25: likewise a kept message storage refused to hold (the copy is kept; the kept set is still merged from storage). */
 const unsaved = new Set();
 /** conversation → a lookup of the pending send's request id started by the stream (Task 18): { again } while it runs (`again`: a
  *  newer user entry arrived meanwhile, so it asks once more when it ends). One at a time per conversation. */
@@ -184,7 +202,8 @@ function draftOf(c) {
 	let d = mem.get(c);
 	if (!d) {
 		const s = drafts.get(c);
-		d = s ? { text: s.text, ctx: s.ctx, left: s.left ?? [], ...(s.pending ? { pending: loaded(s.pending) } : {}), ...(s.kept ? { kept: s.kept } : {}) } : { text: "", ctx: [], left: [] };
+		d = s ? { text: s.text, ctx: s.ctx, left: s.left ?? [], ...(s.pending ? { pending: loaded(s.pending) } : {}), kept: s.kept ?? [], ended: s.ended ?? [], ...(s.accepted ? { accepted: s.accepted } : {}) }
+			: { text: "", ctx: [], left: [], kept: [], ended: [] };
 		mem.set(c, d);
 	}
 	return d;
@@ -202,14 +221,30 @@ function onSignedIn() {
 	try { if (START_MARKER !== null && localStorage.getItem(SIGNED_OUT_KEY) === START_MARKER) localStorage.removeItem(SIGNED_OUT_KEY); } catch { /* blocked storage: nothing to clear */ }
 	START_MARKER = null;
 }
-/** Write a conversation's draft now (and repaint the "draft not saved" line). Never after a sign-out, in this tab or another. */
+/**
+ * Task 25 (Codex 005-05, ruling R5-E): take the stored kept set and ended ids (`stored`: the conversation's stored draft, or null)
+ * into this page's draft `d` (drafts.js mergeKept: nothing kept here or there is lost unless it is ended; nothing ended comes back).
+ * → { changed, ended }: `changed` when the kept set on this page changed; `ended` when a kept message this page held went because
+ * another tab ended it (so the line can say so).
+ */
+function adoptKept(d, stored) {
+	const before = d.kept.map((k) => k.id), m = mergeKept(d, stored ?? {});
+	d.kept = m.kept; d.ended = m.ended;
+	const after = new Set(m.kept.map((k) => k.id));
+	return { changed: before.length !== after.size || before.some((id) => !after.has(id)), ended: before.some((id) => !after.has(id)) };
+}
+/** Write a conversation's draft now (and repaint the "draft not saved" line). Never after a sign-out, in this tab or another.
+ *  Task 25: storage's kept set and ended ids are taken in first (adoptKept), so this page shows what it writes; the store merges
+ *  again as it writes. The text, chips and pending send are this page's own. */
 function persist(c) {
 	if (closed || c === null) return;
 	if (signedOutSince()) { stopWriting(); return; }
 	const d = draftOf(c);
-	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, left: d.left ?? [], at: Date.now(), ...(d.pending ? { pending: d.pending } : {}), ...(d.kept ? { kept: d.kept } : {}) });
-	// (Task 18 carry: a pending send storage refused lives only in this page's memory: onStorage never drops it)
-	if (saveFailed && d.pending) unsaved.add(c); else unsaved.delete(c);
+	adoptKept(d, drafts.get(c));
+	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, left: d.left ?? [], at: Date.now(), ...(d.pending ? { pending: d.pending } : {}), kept: d.kept, ended: d.ended, ...(d.accepted ? { accepted: d.accepted } : {}) });
+	// (Task 18 carry: a pending send storage refused lives only in this page's memory: onStorage never drops it; Task 25: nor a
+	// kept message storage refused)
+	if (saveFailed && (d.pending || d.kept.length)) unsaved.add(c); else unsaved.delete(c);
 	paintState();
 }
 /** Write the save that is due, if any. */
@@ -280,11 +315,12 @@ function followRenames(d) {
 export function sendState(c) {
 	const d = draftOf(c);
 	if (d.pending) return inflight.get(c) === d.pending.request_id ? "sending" : d.pending.state === "queued" ? "queued" : "unknown";
-	if (d.kept) return d.kept.why === "withdrawn" ? "withdrawn" : "refused";
+	if (d.kept.length) return d.kept[0].why === "withdrawn" ? "withdrawn" : "refused";
 	return outcome.get(c) === "accepted" ? "accepted" : "idle";
 }
-/** Task 22 (Codex hypothesis 4): the message a conversation's submitted line shows: the pending send, else a kept one. */
-const submittedOf = (d) => d.pending ?? d.kept ?? null;
+/** Task 22 (Codex hypothesis 4): the message a conversation's submitted line shows: the pending send, else a kept one (Task 25: the
+ *  oldest kept message; the others follow one at a time as each is ended). */
+const submittedOf = (d) => d.pending ?? d.kept[0] ?? null;
 
 /** The bar's line for a state and a Check result `ck` (true: a Check is out; a string: its result), leading with the LATEST
  *  outcome (Task 22, Codex 004-06): a Check result replaces the state's explanation rather than being appended after it. */
@@ -295,12 +331,16 @@ function lineFor(state, ck, d) {
 	if (state === "queued") return ck === true ? LINES.checking : ck === LINES.stillQueued ? ck : typeof ck === "string" ? `${LINES.queued} · ${ck}` : LINES.queued;
 	if (state === "unknown") return ck === true ? LINES.checking : ck === LINES.notFound ? ck : typeof ck === "string" ? `${LINES.unknown} · ${ck}` : LINES.unknown;
 	// (ruling T22-K: while a message is kept, a typed next draft cannot be sent; the reason leads, in visible text)
-	const kept = state === "withdrawn" ? LINES.withdrawn : state === "refused" ? `Not sent: ${d.kept?.note ?? "refused"} · draft kept` : null;
+	let kept = state === "withdrawn" ? LINES.withdrawn : state === "refused" ? `Not sent: ${d.kept[0]?.note ?? "refused"} · draft kept` : null;
+	// (Task 25: two tabs may each have kept a message; one shows at a time and the line counts the others)
+	const more = d.kept.length - 1;
+	if (kept && more > 0) kept += ` · ${more} more kept message${more === 1 ? "" : "s"}`;
 	// (the reason alone once the draft is occupied, Task 24: text, chips or guests left out; the kept line above the field still says
 	// "withdrawn" or "not sent")
 	if (kept) return occupiedWords(d) ? LINES.keptBlocks : kept;
 	if (state === "accepted") return LINES.accepted;
 	if (outcome.get(conv) === "discarded") return LINES.discarded;
+	if (outcome.get(conv) === "ended") return LINES.endedElsewhere;
 	return "";
 }
 
@@ -331,7 +371,7 @@ function paintState() {
 	if (line.hidden !== !text) line.hidden = !text;
 	// (fix round 1: only the draft's own line, a removed chip's reason or the omission, may wrap; send states stay one line, C5)
 	// (T22-K: the kept message's reason may wrap too: no send is out, so the bar may take its second line, as for the draft's own)
-	const keptWhy = Boolean(d.kept && occupiedWords(d));
+	const keptWhy = Boolean(d.kept.length && occupiedWords(d));
 	line.classList.toggle("wrap", out && Boolean(block || hold || unchecked || omit || keptWhy));
 	line.classList.toggle("bad", state === "unknown" || state === "withdrawn" || state === "refused" || (typeof ck === "string" && ck !== LINES.stillQueued) || Boolean((block || unchecked) && out));
 	const had = document.activeElement === chk || document.activeElement === rty || document.activeElement === again;
@@ -348,12 +388,12 @@ function paintState() {
 	if (dl.textContent !== LINES.draftFailed) dl.textContent = LINES.draftFailed;
 	if (hint) hint.hidden = !line.hidden || !dl.hidden;
 	// (ruling T22-K: a kept message is never dropped implicitly: Send is off while one is shown; Edit or Discard ends it)
-	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown" || Boolean(block) || Boolean(hold) || Boolean(d.kept);
+	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown" || Boolean(block) || Boolean(hold) || d.kept.length > 0;
 	// (5e, Codex review 005 evidence, Observation 9: when a removed chip, the guest check (Task 24) or a kept message holds Send off,
 	// its description says why, as the line does on screen; with unchecked guests Send is on and its description says they could not
 	// be checked; empty otherwise, and while a send is out the line itself is the reason)
 	const sw = $("#send-why"), why = ro || d.pending ? "" : block ? `Send is off: ${LINES.removed}` : hold ? `Send is off: ${LINES.checkingGuests}`
-		: d.kept ? `Send is off: ${LINES.keptBlocks}` : unchecked ? LINES.notCheckedWhy : "";
+		: d.kept.length ? `Send is off: ${LINES.keptBlocks}` : unchecked ? LINES.notCheckedWhy : "";
 	if (sw && sw.textContent !== why) sw.textContent = why;
 	paintSubmitted(ro ? null : submittedOf(d), state, d);
 }
@@ -367,6 +407,9 @@ function paintState() {
  * text scrollable with the arrow keys and read out whole; line breaks shown as ↵.
  */
 let boxShown = false;
+/** Task 25: the id of the kept message on show (its Edit, Restore to draft and Discard act on THIS one, even if a storage event
+ *  changes the kept set between the paint and the click), or null. */
+let shownKept = null;
 function paintSubmitted(p, state, d) {
 	const box = $("#sent-box"), word = $("#sent-state"), field = $("#sent-text");
 	if (!box || !word || !field) return;
@@ -384,6 +427,7 @@ function paintSubmitted(p, state, d) {
 	// the text alone, so neither button can merge the kept message's chips into chips an Ask put on the draft; ONE reason for both,
 	// naming what occupies it.
 	const kept = Boolean(p && (state === "withdrawn" || state === "refused"));
+	shownKept = kept ? p.id : null;
 	const ed = $("#sent-edit"), ds = $("#sent-discard"), why = $("#sent-edit-why");
 	const what = kept && d ? occupiedWords(d) : null, off = what ? LINES.restoreOff(what) : "";
 	if (ed) { ed.hidden = !kept; const v = what ? "true" : "false"; if (ed.getAttribute("aria-disabled") !== v) ed.setAttribute("aria-disabled", v); const t = off || "Put the kept message and its chips back in the field"; if (ed.title !== t) ed.title = t; }
@@ -504,7 +548,7 @@ async function send() {
 	syncField();
 	const d = draftOf(c);
 	if (d.pending) { paintState(); return; } // one at a time: Check or Retry the one already out
-	if (d.kept) { paintState(); return; } // (ruling T22-K: never drops a kept message; Edit or Discard it first)
+	if (d.kept.length) { paintState(); return; } // (ruling T22-K: never drops a kept message; Edit or Discard it first)
 	// Task 20: never with a removed guest's chip (Enter reaches here even though the button is off); the line says why.
 	followRenames(d);
 	if (hasRemoved(d)) { paintChips(); paintState(); return; }
@@ -523,8 +567,9 @@ async function send() {
 	await post(c);
 }
 
-/** POST a conversation's pending send (a first send or a Retry: the same request id and text) and settle it from the answer. */
-async function post(c) {
+/** POST a conversation's pending send (a first send or a Retry: the same request id and text) and settle it from the answer.
+ *  `again`: this POST is a Retry (Task 25, ruling R5-A: a 401 then says nothing about the first attempt). */
+async function post(c, again = false) {
 	const d = draftOf(c), p = d.pending;
 	if (!p || inflight.has(c)) return;
 	p.state = "sending"; inflight.set(c, p.request_id);
@@ -536,11 +581,19 @@ async function post(c) {
 	if (draftOf(c).pending?.request_id !== p.request_id) return; // settled meanwhile (a lookup found its entry)
 	// Task 18: the agent answered; its reply says what became of THIS request id (accepted only with its entry).
 	if (!failure) { settleFrom(c, p, reply); return; }
-	if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
-		// The agent answered and refused it: definitely not recorded. Task 22: the submitted message is kept (read-only, with the
-		// reason) and Restore to draft puts it back in the field; a later send of it gets a new request id.
+	if (failure instanceof ApiError && failure.status === 401 && again) {
+		// Task 25 (Codex 005 hypothesis 1, ruling R5-A): a Retry's 401 is the sign-in, not this message: the first attempt may have
+		// been recorded before the session ended. The send stays unknown, stored as it was (the same request id and text); Check,
+		// once signed in, settles it from the agent's own record of that id. Never "not sent", never a new request id.
+		p.state = "unknown";
+		checks.set(c, LINES.signIn);
+	} else if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
+		// The agent answered and refused it: definitely not recorded (a first attempt's 4xx, or a Retry's 400, 403, 404 or 413,
+		// which depend only on the message and the conversation, so the first attempt got the same answer). Task 22: the submitted
+		// message is kept (read-only, with the reason) and Restore to draft puts it back in the field; a later send of it gets a new
+		// request id. Task 25: a kept message has its own id (and its source request id, so a copy another tab made is one).
 		delete d.pending;
-		d.kept = { text: p.text, ctx: p.ctx, why: "refused", note: String(failure.message).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200) };
+		keepMessage(d, p, "refused", String(failure.message).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200));
 	} else p.state = "unknown";
 	persist(c);
 }
@@ -555,6 +608,7 @@ function accept(c, entry) {
 	delete d.pending;
 	checks.delete(c);
 	outcome.set(c, "accepted");
+	d.accepted = p.request_id; // (Task 25: stored, so another tab holding the same pending send can say "Added to conversation")
 	lastSent.set(c, newerRecall(lastSent.get(c), ownRecall(p, entry)));
 	persist(c);
 }
@@ -568,15 +622,28 @@ function withdraw(c) {
 	if (!p) return;
 	if (inflight.get(c) === p.request_id) inflight.delete(c);
 	delete d.pending;
-	d.kept = { text: p.text, ctx: p.ctx, why: "withdrawn" };
+	keepMessage(d, p, "withdrawn");
 	checks.delete(c);
 	persist(c);
 }
-/** Discard (ruling T22-K): the explicit removal of a kept message; the line then says "Kept message discarded". */
-function discardKept(c) {
+/** Task 25: keep pending send `p` of draft `d` as a kept message ("withdrawn" or "refused", with `note`): its OWN new id (never the
+ *  request id), its source request id and the time. A kept message of the same source request id already here (another tab kept it
+ *  first and this page took it from storage) is not doubled. */
+function keepMessage(d, p, why, note) {
+	if (d.kept.some((k) => k.rid === p.request_id)) return;
+	d.kept = [...d.kept, { id: crypto.randomUUID(), rid: p.request_id, at: Date.now(), text: p.text, ctx: p.ctx, why, ...(note ? { note } : {}) }];
+}
+/** Task 25: end kept message `id` of draft `d` (drafts.js endKept: it leaves the set; its id and source request id are ended, so no
+ *  tab's copy of it comes back). */
+function endOne(d, id) { const e = endKept(d, id); d.kept = e.kept; d.ended = e.ended; }
+/** Discard (ruling T22-K): the explicit removal of the kept message on show (Task 25: by its id); the line then says "Kept message
+ *  discarded". The kept set is read from storage first, so a message another tab already ended is not acted on twice. */
+function discardKept(c, id) {
 	const d = draftOf(c);
-	if (!d.kept || d.pending) return;
-	delete d.kept;
+	if (d.pending) return;
+	adoptKept(d, drafts.get(c));
+	if (!d.kept.some((k) => k.id === id)) { paintState(); return; } // (ended meanwhile, in another tab: nothing to discard)
+	endOne(d, id);
 	outcome.set(c, "discarded");
 	persist(c);
 	if (c === conv) P.focus({ preventScroll: true });
@@ -588,16 +655,21 @@ function discardKept(c) {
  * drafts.js occupiedWords); otherwise it does nothing (both buttons are aria-disabled and say why), so a kept message is never merged
  * with another draft's text or chips (one Send would carry two instructions, or the kept guest could land among the guests left out
  * past the cap). On an empty draft the field takes the kept message's OWN text (no generated About line) and its OWN chips, nothing
- * else. (Task 25 gives each kept message its own id: this restores one kept message `d.kept` by itself, so that can follow.)
+ * else. Task 25: it restores the kept message on show by ITS id (`id`) and ends that id, so no other tab can restore or keep it
+ * again; when the kept set changed under it (another tab ended or added one), it only repaints and the owner sees the new state first.
  */
-function restoreKept(c) {
-	const d = draftOf(c), k = d.kept;
-	if (!k || d.pending || c !== conv) return;
+function restoreKept(c, id) {
+	const d = draftOf(c);
+	if (d.pending || c !== conv) return;
 	syncField();
+	// (Task 25: the kept set is read from storage first: a message another tab already ended is never restored here)
+	if (adoptKept(d, drafts.get(c)).changed) { paintState(); return; }
+	const k = d.kept.find((x) => x.id === id);
+	if (!k) { paintState(); return; }
 	if (occupiedWords(d)) { paintState(); return; }
 	d.text = recallText(typedOf(k));
 	d.ctx = k.ctx.map((x) => ({ ...x })); d.left = [];
-	delete d.kept;
+	endOne(d, id); // (Task 25: ended in every tab; the owner's next Send makes a new request id)
 	outcome.delete(c);
 	P.value = d.text;
 	followRenames(d); checkGuests(c); // (Task 24: restored guest chips are judged like any chip, with a fleet read if none is current)
@@ -667,11 +739,11 @@ async function lookupFromStream(c) {
 	} finally { if (lookups.get(c) === me) lookups.delete(c); }
 }
 
-/** Retry: the same request id and text again. */
+/** Retry: the same request id and text again (Task 25: marked as a Retry, so a 401 leaves it unknown). */
 function retry(c) {
 	if (!draftOf(c).pending || inflight.has(c)) return;
 	checks.delete(c);
-	post(c);
+	post(c, true);
 }
 
 /**
@@ -739,20 +811,34 @@ export function clearDrafts() {
  * only this page holds: Task 18 carry) are dropped (read from storage again when next
  * used), so a stale pending send held here is never written back over the other tab's accepted state. The open conversation keeps
  * the field's text (unsaved typing is never replaced) but takes its pending send from storage: gone there, it is gone here.
+ * Task 25 (Codex 005-05, ruling R5-E): every conversation this page keeps (the open one, one with its own send out, one storage
+ * refused) takes the stored kept set and ended ids (adoptKept), whatever its pending send, so an idle tab or one with its own send
+ * out sees another tab's kept messages and their ends. The open one repaints: the kept message with Send off and its reason, or
+ * "Kept message ended in another tab"; a pending send that went from storage because the other tab's send was added (the stored
+ * `accepted` names its request id) reads "Added to conversation".
  */
 function onStorage(ev) {
 	if (ev.key === SIGNED_OUT_KEY) { if (signedOutBy(ev.newValue)) stopWriting(); return; } // (junk or the stale start value: ignored)
 	if (closed || (ev.key !== DRAFT_KEY && ev.key !== null)) return; // (key null: the whole store was cleared)
 	for (const c of [...mem.keys()]) {
-		if (inflight.has(c)) continue; // this page's own send is out: its state is this page's
-		if (unsaved.has(c)) continue; // (Task 18 carry) a pending send storage never held: only this page knows it
-		if (c !== conv) { mem.delete(c); continue; }
+		// (this page's own send is out, or a pending send storage never held, Task 18 carry: its pending state is this page's)
+		const own = inflight.has(c) || unsaved.has(c);
+		if (c !== conv && !own) { mem.delete(c); continue; }
 		const d = mem.get(c), stored = drafts.get(c);
-		const want = stored?.pending ? loaded(stored.pending) : null;
-		if ((d.pending?.request_id ?? null) === (want?.request_id ?? null)) continue;
-		if (want) d.pending = want; else delete d.pending;
-		checks.delete(c);
-		paintState();
+		const kc = adoptKept(d, stored);
+		let changed = kc.changed;
+		if (kc.ended && !d.kept.length) outcome.set(c, "ended");
+		if (!own) {
+			const want = stored?.pending ? loaded(stored.pending) : null, had = d.pending?.request_id ?? null;
+			if (had !== (want?.request_id ?? null)) {
+				if (want) d.pending = want; else delete d.pending;
+				checks.delete(c);
+				// (Task 25: the other tab's send of this same request id was added: say so here too)
+				if (!want && had !== null && stored?.accepted === had && !d.kept.length) { outcome.set(c, "accepted"); d.accepted = had; }
+				changed = true;
+			}
+		}
+		if (changed && c === conv) paintState();
 	}
 }
 
@@ -790,16 +876,17 @@ export function initComposer() {
 		if (conv === null || readOnlyLine(conv)) return;
 		syncField();
 		if (outcome.get(conv) !== undefined) { outcome.delete(conv); paintState(); } // a new draft: the last send's line goes
-		else if (draftOf(conv).kept) paintState(); // (T22-K: typing beside a kept message: Send's reason and Edit's state follow)
+		else if (draftOf(conv).kept.length) paintState(); // (T22-K: typing beside a kept message: Send's reason and Edit's state follow)
 		scheduleSave(conv); grow();
 	});
 	P.addEventListener("focus", grow); // a field shown after it was filled while hidden
 	$("#send-check").addEventListener("click", () => { if (conv !== null) check(conv); });
 	$("#send-retry").addEventListener("click", () => { if (conv !== null && checks.get(conv) !== true) retry(conv); });
 	// (Task 24: Restore to draft and Edit do the same thing under the same rule; both are kept, as the review's wording asks)
-	$("#send-again").addEventListener("click", () => { if (conv !== null) restoreKept(conv); });
-	$("#sent-edit")?.addEventListener("click", () => { if (conv !== null) restoreKept(conv); });
-	$("#sent-discard")?.addEventListener("click", () => { if (conv !== null) discardKept(conv); });
+	// (Task 25: each acts on the kept message on show, by its id)
+	$("#send-again").addEventListener("click", () => { if (conv !== null && shownKept) restoreKept(conv, shownKept); });
+	$("#sent-edit")?.addEventListener("click", () => { if (conv !== null && shownKept) restoreKept(conv, shownKept); });
+	$("#sent-discard")?.addEventListener("click", () => { if (conv !== null && shownKept) discardKept(conv, shownKept); });
 	// (ruling T22-K: the read-only submitted line is a text input inside the form; Enter there must never submit it, in any state)
 	$("#sent-text")?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); } });
 	// A save still due when the page goes away (a reload within 300 ms of typing) is written now.

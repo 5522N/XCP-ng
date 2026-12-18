@@ -174,9 +174,11 @@ function cleanDraft(d) {
 	if (goodId(d.accepted)) out.accepted = d.accepted;
 	return out;
 }
-/** Nothing worth keeping: no text, no chips, no send waiting for an answer, no kept message (Task 22) and no ended ids (Task 25:
- *  removing the entry would forget the ended ids, and a tab still showing an ended kept message would then write it back). */
-const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending && !d.kept && !d.ended;
+/** Nothing worth keeping: no text, no chips, no send waiting for an answer, no kept message (Task 22), no ended ids and no accepted
+ *  marker (Task 25: removing the entry would forget the ended ids, so a tab still showing an ended kept message would write it back,
+ *  and the accepted marker, so a tab holding the same pending send could not say "Added to conversation"; such an entry is small and
+ *  goes with the usual DRAFT_DAYS and DRAFT_MAX pruning). */
+const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending && !d.kept && !d.ended && !d.accepted;
 const copyKept = (k) => ({ ...k, ctx: k.ctx.map((c) => ({ ...c })) });
 const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.left ? { left: d.left.map((c) => ({ ...c })) } : {}), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}), ...(d.kept ? { kept: d.kept.map(copyKept) } : {}), ...(d.ended ? { ended: [...d.ended] } : {}) });
 

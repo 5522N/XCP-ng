@@ -6032,8 +6032,8 @@ await t3section("Task 25 (005-05, second path): a kept message discarded, or res
 			await t25front(null); const sends = await t11sends(`t25 ended by ${how}`); // (A's mock log: read before the reload resets it)
 			await t25reload(b);
 			const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE), kept3 = await ev(T25_KEPT);
-			check(`Task 25 (005-05, second path, ${how}): B showed the kept message, then drops it at A's ${how}; B's save does not bring it back; after reloading both no tab keeps it or offers Restore to draft`,
-				b0.send === "withdrawn" && b0.sent === `t25 ended by ${how}` && b1.sent === null && !b1.again && kept1.length === 0 && kept3.length === 0
+			check(`Task 25 (005-05, second path, ${how}): B showed the kept message, then drops it at A's ${how} ('Kept message ended in another tab', or A's new send 'Added to conversation'; Send on); B's save does not bring it back; after reloading both no tab keeps it or offers Restore to draft`,
+				b0.send === "withdrawn" && b0.sent === `t25 ended by ${how}` && b1.sent === null && !b1.again && b1.line === (how === "discard" ? "Kept message ended in another tab" : "Added to conversation") && !b1.sendOff && kept1.length === 0 && kept3.length === 0
 				&& [a3, b3].every((x) => x.sent === null && !x.again && x.send !== "withdrawn")
 				&& sends.length === (how === "discard" ? 1 : 2) && (how === "discard" || sends[0].request_id !== sends[1].request_id),
 				JSON.stringify({ b0, b1, kept1, kept3, a3, b3, sends }));
