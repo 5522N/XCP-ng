@@ -333,6 +333,17 @@ function relayout() {
 			box.style.setProperty("min-width", `${Math.ceil(Math.min(box.scrollWidth + 1, room))}px`);
 		}
 		if (off.length && top && top.scrollWidth > top.clientWidth + 1) paintMore(more, off, true);
+		// Fix round 3 (ruling P5-J in every state, good reads included): from 901 to about 1075 px the one-line header's fixed parts
+		// (wordmark, views, runtime pair, +N, ⌘K, theme, account) need more than the window even with every chip folded and the
+		// row at 0 px, and the page scrolled sideways (1075 px in a 960 px window, ⌘K, theme and account past the edge). The header
+		// then wraps as above (the controls after the row move to a second line), whatever the reads say.
+		if (top && getComputedStyle(top).flexWrap !== "wrap" && top.scrollWidth > top.clientWidth + 1) { top.classList.add("chips-wrap"); document.body.classList.add("hdr-wrap"); }
+		// (re-review M3: what the header's height really is while it wraps, for the rules that subtract it from the window's height,
+		// the scene band and the reviews tray; unset on one line, where var(--nav-h) is right. Written only on change.)
+		if (top) {
+			const want = getComputedStyle(top).flexWrap === "wrap" ? `${Math.ceil(top.getBoundingClientRect().height)}px` : "";
+			if (document.body.style.getPropertyValue("--hdr-h") !== want) { if (want) document.body.style.setProperty("--hdr-h", want); else document.body.style.removeProperty("--hdr-h"); }
+		}
 		paintOverflow(chips.filter((c) => off.includes(c)));
 		if (!off.length) showOverflow(false);
 		const shown = (e) => !!e && e.isConnected && e.getClientRects().length > 0;

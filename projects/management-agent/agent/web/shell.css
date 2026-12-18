@@ -33,7 +33,8 @@ body.console.focus-workspace .dock { display: none; }
 body[data-tab="environment"] .workspace { grid-template-rows: auto minmax(0, 1fr); }
 body[data-tab="environment"] .workspace > #tab-fleet { grid-row: 2; }
 body[data-tab="environment"][data-band="full"] .workspace { grid-template-rows: minmax(0, 1fr); }
-.env-band { --env-band-h: clamp(200px, calc((100vh - var(--nav-h)) * 0.36), 480px); }
+/* (--hdr-h: the header's real height while it wraps, set by runtime.js relayout; pre-005 fix round 3, re-review M3) */
+.env-band { --env-band-h: clamp(200px, calc((100vh - var(--hdr-h, var(--nav-h))) * 0.36), 480px); }
 body[data-tab="environment"][data-band="shown"] .env-band { height: var(--env-band-px, var(--env-band-h)); border-bottom: var(--rule); }
 /* The band's resize handle (fix round 1, shell.js): an 8 px separator over the band's bottom edge, in the band's grid cell.
    --env-band-px (on <body>, set by shell.js) is the owner's height, already clamped; absent, the default above applies. */
@@ -253,7 +254,7 @@ html[data-motion="off"] .act-tool { transition: none; }
 /* The tray hangs from the header (position: relative in this file), out of the flex flow: it takes no room from the chips.
    reviews.js sets --tray-right on open so its right edge sits under #reviews-btn. Wide enough for a plan card (78ch at most). */
 .top > .reviews-tray { left: auto; right: var(--tray-right, var(--sp-4)); top: calc(100% + 4px); width: min(620px, calc(100vw - 32px));
-  max-height: calc(100vh - var(--nav-h, 48px) - 24px); overflow: auto; padding: var(--sp-3); gap: var(--sp-2); z-index: 60; }
+  max-height: calc(100vh - var(--hdr-h, var(--nav-h, 48px)) - 24px); overflow: auto; padding: var(--sp-3); gap: var(--sp-2); z-index: 60; }
 /* The delegated windows' detail (final review A5): hangs from the header like the tray, under the window chip (--tray-right). */
 .top > .window-detail { left: auto; right: var(--tray-right, var(--sp-4)); top: calc(100% + 4px); width: min(480px, calc(100vw - 32px)); padding: var(--sp-3); gap: var(--sp-2); z-index: 60; }
 .window-detail .wd-line { font-size: var(--body-sm-size); overflow-wrap: anywhere; }
