@@ -25,10 +25,16 @@
 // · approval" for "waiting for approval", "agent · stopped" for "stopped: <reason>"; the whole word stays in its title, the dock's
 // #run-state and the evidence), then any extra (the mock-up's tag). Reviews, window, lock and the Watch problems are never folded
 // at the widths the header is laid out for (1440 px and up); only a narrower window folds them, as a last resort (Watch, lock,
-// window, reviews). The AGENT chip never folds at any width (Task 22, Codex 004-05: idle included, so the header always says what
+// window, reviews). Ruling P5-B (Codex review 005 evidence, Observation 2): an authority chip (lock, window, reviews) whose
+// state is unknown, its read failed ("<name> · unknown", ruling P5-E) or not answered yet ("<name> · …", ruling P5-F), never
+// folds either: a header that cannot say what the broker holds must say so on its face, not behind +N. Such a chip carries the
+// attribute data-auth-unknown (set here and in reviews.js), which relayout's fold step, the CSS (the lock's ellipsis cap is
+// lifted: 5a) and the tests read. The AGENT chip never folds at any width (Task 22, Codex 004-05: idle included, so the header always says what
 // the agent is doing, even while the dock shows the Inspector); after the last resort it shows its state word alone (working,
-// waiting, retrying, failing, unknown, idle). +N shows the most severe state it hides, glyph and word
-// ("+3 · ▲ 1 warning"; final review A4), and its list is rebuilt only when what it lists changed, keeping the keyboard focus.
+// waiting, retrying, failing, unknown, idle). +N shows what it hides by kind, glyph and word, worst first: one kind as before
+// ("+3 · ▲ 1 warning"; final review A4), several each with its count ("+6 · ✕ 1 alert · ▲ 2 warnings", ruling P5-B: never
+// implying it hides only an alert when it hides warnings too); plain status is counted only in "+N". Its list is rebuilt only
+// when what it lists changed, keeping the keyboard focus.
 //
 // Shared reads (poll.js jobs; their answers kept in panels.js's panelCache with the read time in panelCache.at, so the scene and
 // the evidence use the same copy): /api/status 60 s (model, busy), lock 30 s, health 120 s, the Watch count 120 s (/api/watch with
@@ -151,19 +157,32 @@ export function noteStreamEvent(at = Date.now()) { rt.lastEvent = at; if (!$("#e
 /** The agent's live summary from the stream ({ busy, failure, … }), or null when it is not known (no live event yet). */
 export function setAgent(live) { rt.live = live && typeof live === "object" ? live : null; rt.liveAt = Date.now(); scheduleAgent(); }
 
+/**
+ * Ruling P5-B: mark an authority chip whose state is unknown (a failed read or one not answered yet) so relayout never folds it,
+ * and lay the row out again when the mark changed (the row's observer does not watch this attribute).
+ * @param {string} id the chip's element id; @param {boolean} on whether its state is unknown
+ */
+function markUnknown(id, on) {
+	const c = $(`#${id}`); if (!c || c.hasAttribute("data-auth-unknown") === on) return;
+	c.toggleAttribute("data-auth-unknown", on);
+	relayout();
+}
 /** The lock chip, from authority.js's model. A failed read never keeps the last answer as current (final review A1, Codex
  *  003-01): "lock · unknown", with when the read failed and what the last good read said in the title. Before the first read
  *  has answered or failed the chip keeps index.html's placeholder. */
 function paintLock() {
 	const v = lockView();
 	if (v.state === "unknown") {
-		if (v.failedAt === null) return; // not read yet (nothing has failed either): the placeholder stays
+		markUnknown("chip-lock", true);
+		// Not read yet (nothing has failed either): "lock · …" (ruling P5-F: the reading word, as index.html's placeholder).
+		if (v.failedAt === null) { setChip("chip-lock", "lock · …", "muted", "The operation lock has not been read yet", "lock · … (not read yet)"); return; }
 		const last = v.last ? `last good read ${hhmm(v.last.at)}: ${v.last.state === "held" ? `held by ${v.last.holder}` : "free"}` : "no good read yet";
 		const title = `the operation lock could not be read at ${hhmm(v.failedAt)}; ${last}`;
 		setChip("chip-lock", "lock · unknown", "warn", title, `lock · unknown (${title})`);
 		return;
 	}
 	const held = v.state === "held", holder = v.holder;
+	markUnknown("chip-lock", false);
 	setChip("chip-lock", held ? `lock · ${clip(holder, 120)}` : "lock · free", held ? "live" : "muted", held ? `lock held by ${holder}` : "the operation lock is free", held ? `lock · ${holder}` : "lock · free");
 }
 function paintHealth(failed) {
@@ -195,27 +214,33 @@ const windowWords = (w) => {
 };
 /**
  * The delegated-window chip, from approvals.js's read of the open windows (final review A1 and A5). "window · <count>" in full
- * while the last read was good and listed any (hidden when it listed none: a good empty answer); "window · unknown" (warn) when
- * the newest read failed, whatever the last good read said, with that read's time and count in the title. The chip is a
- * disclosure: #window-detail names each window (conversation, guests, end), marked stale after a failed read.
+ * while the last read was good and listed any (hidden ONLY when a good read listed none: a good empty answer); "window ·
+ * unknown" (warn) when the newest read failed, whatever the last good read said, with that read's time and count in the title;
+ * "window · …" (ruling P5-F) while no read has answered or failed yet, whatever order the reads run in (reviews.js reads the
+ * windows after the plans list, so a hung list read used to keep this chip hidden as if empty). The chip is a disclosure:
+ * #window-detail names each window (conversation, guests, end), marked stale after a failed read, or says nothing was read yet.
  */
 function paintWindows() {
 	const c = $("#chip-window"); if (!c) return;
 	const list = Array.isArray(approvals.windows) ? approvals.windows : [], failed = approvals.windowsFailedAt !== null, good = approvals.windowsReadAt;
+	const reading = !failed && good === null, notRead = "The delegated windows have not been read yet";
 	// (Task 19: a reason the failure is known by, "windows: route not found" for a 404, is named in brackets.)
 	const stale = failed ? `the delegated windows could not be read at ${hhmm(approvals.windowsFailedAt)}${approvals.windowsWhy ? ` (${approvals.windowsWhy})` : ""}; ${good !== null ? `last good read ${hhmm(good)}: ${list.length ? `${list.length} open then` : "none open then"}` : "no good read yet"}` : "";
-	const hide = !list.length && !failed;
+	const hide = !list.length && !failed && !reading;
 	if (c.hidden !== hide) c.hidden = hide;
-	setChip("chip-window", failed ? "window · unknown" : `window · ${list.length}`, failed ? "warn" : "", failed ? stale : list.map(windowWords).join("; "));
+	markUnknown("chip-window", failed || reading);
+	setChip("chip-window", failed ? "window · unknown" : reading ? "window · …" : `window · ${list.length}`, failed ? "warn" : reading ? "muted" : "",
+		failed ? stale : reading ? notRead : list.map(windowWords).join("; "));
 	const box = $("#window-detail");
 	if (box) {
-		const sig = JSON.stringify([stale, list.map(windowWords)]);
+		const sig = JSON.stringify([stale, reading, list.map(windowWords)]);
 		if (box.__sig !== sig) {
 			box.__sig = sig;
 			box.replaceChildren(h("span", { class: "label", text: "| delegated windows" }),
 				...(stale ? [h("div", { class: "wd-stale", text: list.length ? `${stale}. The windows below are from that read and may have changed.` : stale })] : []),
 				...list.map((w) => h("div", { class: "wd-line", text: windowWords(w) })),
-				...(!list.length && !stale ? [h("div", { class: "hint", text: "no delegated window open" })] : []));
+				...(reading ? [h("div", { class: "hint", text: notRead })] : []),
+				...(!list.length && !stale && !reading ? [h("div", { class: "hint", text: "no delegated window open" })] : []));
 		}
 	}
 }
@@ -223,7 +248,8 @@ function paintWindows() {
 // ---- room: the chips that do not fit step aside into +N ------------------------------------------------------------------------
 let laying = false;
 /** The severity of a chip for +N: 3 a fault (bad), 2 attention (warn), 1 active (live, or an open delegated window), 0 quiet. */
-const severity = (c) => (c.classList.contains("bad") ? 3 : c.classList.contains("warn") ? 2 : c.classList.contains("live") || c.id === "chip-window" ? 1 : 0);
+// (a window chip counts as active only while it lists windows: "window · …", not read yet, is no open window)
+const severity = (c) => (c.classList.contains("bad") ? 3 : c.classList.contains("warn") ? 2 : c.classList.contains("live") || (c.id === "chip-window" && !c.hasAttribute("data-auth-unknown")) ? 1 : 0);
 const SEV_GLYPH = ["", "●", "▲", "✕"], SEV_WORD = ["", "active", "warning", "alert"], SEV_CLS = ["muted", "live", "warn", "bad"];
 /** A chip's whole words for the +N list (the lock's whole holder: setChip's `long`). */
 const fullOf = (c) => c.__long ?? c.textContent;
@@ -253,7 +279,8 @@ function relayout() {
 		const byId = (id) => chips.find((c) => c.id === id && !c.hidden) ?? null;
 		const extras = inRow.filter((c) => !c.dataset.rank && !c.hidden);
 		const off = [];
-		const fold = (c) => { if (!c || c.hidden || off.includes(c)) return; c.classList.add("chip-off"); off.push(c); paintMore(more, off); };
+		// (ruling P5-B: an authority chip in the unknown state never folds, at any width, like the agent chip)
+		const fold = (c) => { if (!c || c.hidden || off.includes(c) || c.hasAttribute("data-auth-unknown")) return; c.classList.add("chip-off"); off.push(c); paintMore(more, off); };
 		// Task 22 (Codex 004-05): the agent chip NEVER folds, idle or not: it is the one place the header says what the agent is
 		// doing, and the dock's #run-state is out of sight while the dock shows the Inspector. It is compacted instead, and at the
 		// very end, once every other chip that may fold has folded, it shows its state word alone ("working", "waiting", …).
@@ -284,18 +311,20 @@ function relayout() {
 		}
 	} finally { laying = false; }
 }
-/** +N: hidden with nothing folded; else "+N", and the most severe folded state as a glyph and a word ("+3 · ▲ 1 warning"), its
- *  colour class, and a spoken name (A11Y-9). Text written only on change. */
+/** +N: hidden with nothing folded; else "+N", then each folded kind that is not plain status, worst first, as a glyph, a count and
+ *  a word ("+3 · ▲ 1 warning"; ruling P5-B: "+6 · ✕ 1 alert · ▲ 2 warnings", never only the worst kind when it hides others too);
+ *  its colour class is the worst kind's; its spoken name (A11Y-9) counts the same ("6 more status chips, 1 alert, 2 warnings").
+ *  Plain status is counted only in "+N". Text written only on change. */
 function paintMore(more, off) {
 	const hide = !off.length;
 	if (more.hidden !== hide) more.hidden = hide;
-	const worst = off.reduce((m, c) => Math.max(m, severity(c)), 0), k = off.filter((c) => severity(c) === worst).length;
-	const what = worst ? `${k} ${SEV_WORD[worst]}${k > 1 && worst > 1 ? "s" : ""}` : "";
-	const text = worst ? `+${off.length} · ${SEV_GLYPH[worst]} ${what}` : `+${off.length}`;
+	const worst = off.reduce((m, c) => Math.max(m, severity(c)), 0);
+	const kinds = [3, 2, 1].map((sev) => { const k = off.filter((c) => severity(c) === sev).length; return k ? { sev, what: `${k} ${SEV_WORD[sev]}${k > 1 && sev > 1 ? "s" : ""}` } : null; }).filter(Boolean);
+	const text = [`+${off.length}`, ...kinds.map((x) => `${SEV_GLYPH[x.sev]} ${x.what}`)].join(" · ");
 	if (more.textContent !== text) more.textContent = text;
 	const cls = `tag ${SEV_CLS[worst]} chip-more`;
 	if (more.className !== cls) more.className = cls;
-	const label = `${off.length} more status chip${off.length === 1 ? "" : "s"}${worst ? `, ${what}` : ""}`;
+	const label = `${off.length} more status chip${off.length === 1 ? "" : "s"}${kinds.map((x) => `, ${x.what}`).join("")}`;
 	if (more.getAttribute("aria-label") !== label) more.setAttribute("aria-label", label);
 }
 /**
@@ -412,4 +441,6 @@ export function initRuntime() {
 	every("watch", 120_000, readWatch);
 	every("host", 120_000, readHost);
 	paintStream(); paintAgent();
+	// (ruling P5-F: the reading words from the start, "lock · …" and "window · …", before any read has answered)
+	paintLock(); paintWindows();
 }

@@ -204,12 +204,57 @@ export function initMotion() {
  * Returns set(on, refocus = false), which opens or closes it from code (an Esc-like close passes refocus = true).
  * Import-clean: nothing runs until it is called (with the DOM).
  */
+/**
+ * Ruling P5-A (Codex review 005 evidence, Observation 1): a popover that hangs from the header (a menu, the evidence panel, the
+ * reviews tray, the window detail, the +N list) is kept wholly inside the window. At real 200 % zoom (a 720 x 460 CSS window) the
+ * 620 px tray, right-aligned under its button, started 283 px left of the window and could not be scrolled to.
+ *
+ * After the panel is placed by its own rules (CSS, and --tray-right where its module anchors it), this:
+ *   - caps its width at the window less 2 x `margin` (its own CSS cap kept when narrower; a min-width wider than the room gives way);
+ *   - shifts it sideways (the CSS `translate` property) until its right edge is at most `margin` from the window's right edge and
+ *     then its left edge at least `margin` from the left (the left edge wins when the panel is as wide as the room);
+ *   - caps its height at what is left below its top (at least 120 px), scrolling inside, so its bottom stays on screen too.
+ * Every inline value it sets is cleared first, so a later call (a resize, a re-anchor) starts from the panel's own placement.
+ * Geometry goes through the CSSOM only (the console's CSP forbids style attributes in markup). A hidden panel is left alone.
+ * @param {HTMLElement|null} panel the open popover
+ * @param {number} margin the gap kept to the window's edges, in CSS px (default 8, the ruling's figure)
+ */
+export function clampPopover(panel, margin = 8) {
+	if (!panel || panel.hidden || !panel.getClientRects().length) return;
+	const s = panel.style;
+	for (const p of ["translate", "max-width", "min-width", "max-height", "overflow-y"]) s.removeProperty(p);
+	const vw = document.documentElement.clientWidth, vh = window.innerHeight, room = Math.max(0, vw - 2 * margin);
+	const cs = getComputedStyle(panel), cssMax = parseFloat(cs.maxWidth);
+	s.setProperty("max-width", `${Number.isFinite(cssMax) ? Math.min(cssMax, room) : room}px`);
+	if (parseFloat(cs.minWidth) > room) s.setProperty("min-width", `${room}px`);
+	const r = panel.getBoundingClientRect();
+	let dx = 0;
+	if (r.right > vw - margin) dx = vw - margin - r.right;
+	if (r.left + dx < margin) dx = margin - r.left;
+	if (Math.abs(dx) >= 0.5) s.setProperty("translate", `${Math.round(dx)}px 0`);
+	if (r.bottom > vh - margin) {
+		const top = Math.max(0, r.top);
+		s.setProperty("max-height", `${Math.max(120, Math.floor(vh - margin - top))}px`);
+		s.setProperty("overflow-y", "auto");
+	}
+}
+// One resize listener for every open header popover (registered by the first disclosure; it runs a frame later, after any
+// module's own re-anchoring on the same resize, such as reviews.js's place()).
+let clampWired = false;
+function wireClamp() {
+	if (clampWired) return;
+	clampWired = true;
+	window.addEventListener("resize", () => requestAnimationFrame(() => { for (const p of document.querySelectorAll(".top .menu:not([hidden])")) clampPopover(p); }));
+}
+
 export function disclosure(btn, panel, onOpen, onClose) {
+	wireClamp();
 	const set = (on, refocus = false) => {
 		if (!btn || !panel) return;
 		if (panel.hidden === !on) { if (!on && refocus) btn.focus(); return; }
 		panel.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
-		if (on) onOpen?.();
+		// (P5-A: placed by its module first, then kept inside the window)
+		if (on) { onOpen?.(); if (panel.closest(".top")) clampPopover(panel); }
 		else { onClose?.(); if (refocus) btn.focus({ preventScroll: true }); }
 	};
 	btn?.addEventListener("click", () => set(panel.hidden));

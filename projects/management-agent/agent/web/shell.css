@@ -104,6 +104,9 @@ html[data-motion="off"] .env-handle::after { transition: none; }
    evidence). */
 .top .chip .chip-t { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top #chip-lock .chip-t { max-width: 12ch; }
+/* 5a (Codex review 005 evidence, Observation 3): an unknown lock ("lock · unknown", "lock · …") is never cut: the cap is for a
+   long holder's name only. (data-auth-unknown: runtime.js, ruling P5-B) */
+.top #chip-lock[data-auth-unknown] .chip-t { max-width: none; }
 /* (The window chip reads "window · <count>" in full since the final review, A5: no ellipsis rule; its detail is #window-detail.) */
 .top #chip-window { cursor: pointer; }
 .top #chip-window[aria-expanded="true"] { border-color: var(--ink); }
@@ -120,6 +123,9 @@ html[data-motion="off"] .env-handle::after { transition: none; }
 .evidence .ev-plan.pending { color: var(--warning-text); }
 .chip-overflow { left: auto; right: 0; min-width: 200px; }
 .chip-overflow .ov-item { justify-content: flex-start; }
+/* Ruling P5-A: a header popover may be narrowed to the window (core.js clampPopover); the +N list's long entries (the lock's
+   whole holder) then wrap instead of running past the panel. */
+.chip-overflow .ov-item { white-space: normal; overflow-wrap: anywhere; }
 
 /* ---- the dock ---------------------------------------------------------------------------------------------------- */
 .dock { position: relative; display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; border-left: var(--rule); }
@@ -478,7 +484,10 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
    "+N not included" note after the chips is plain text in the same ink. */
 .ctx-mark { flex: none; white-space: nowrap; color: var(--ink-2); }
 .ctx-chip.removed { border-color: var(--warning-text); border-style: dashed; }
-.ctx-more { color: var(--ink-2); white-space: nowrap; }
+/* Ruling P5-D: the omission line names the guests left out ("Not included: a, b, c and 2 more"); it may wrap, and it is a tab stop
+   (its full list is its accessible description), so it shows the focus ring. */
+.ctx-more { color: var(--ink-2); white-space: normal; overflow-wrap: anywhere; border-radius: var(--r-sm); }
+.ctx-more:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 /* (final review D3, A11Y-11: the × in --ink-2, 4.5:1 or more on the chip in every theme; --muted was under it in light. The
    rings here and at .chip-pair, the tray's plans and the palette field use --focus, never --accent: lime is 1.2:1 in light.) */
 .ctx-x { padding: 0 var(--sp-2); border: 0; background: transparent; color: var(--ink-2); font: inherit; line-height: 1.6; cursor: pointer; border-radius: var(--r-sm); }

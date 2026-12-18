@@ -65,15 +65,19 @@ function paintCurrency() {
 function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.textContent = oneLine(text); n.hidden = !text; } }
 /** "reviews · N": text changed only when it differs (runtime.js lays the row out again on every text change) and classes
  *  toggled, never replaced (runtime.js marks a folded chip with chip-off). */
-/** The header button. After a failed list read (final review A1, ST-1) it says "reviews · ?" (warn) and its title says when the
- *  read failed and what the last good read listed: the last count is never shown as if current. */
+/** The header button. After a failed list read (final review A1, ST-1) it says "reviews · unknown" (warn; ruling P5-E: one word
+ *  for a failed authority read across the chips, "lock · unknown", "window · unknown") and its title says when the read failed and
+ *  what the last good read listed: the last count is never shown as if current. While failed or not read yet ("reviews · …") it
+ *  carries data-auth-unknown, so runtime.js never folds it into +N (ruling P5-B). */
 function paintButton(n) {
 	const b = $("#reviews-btn"); if (!b) return;
 	const failed = P.failedAt !== null;
 	// (Task 22, carried from Task 19's review: before the first list read has answered the count is not known, so it says "…",
 	// never a 0 that would read as "nothing waits")
 	const never = !failed && P.readAt === null;
-	const t = failed ? "reviews · ?" : never ? "reviews · …" : `reviews · ${n}`;
+	const t = failed ? "reviews · unknown" : never ? "reviews · …" : `reviews · ${n}`;
+	// (the mark first: the text change below lays the header row out again, and the fold step reads the mark)
+	if (b.hasAttribute("data-auth-unknown") !== (failed || never)) b.toggleAttribute("data-auth-unknown", failed || never);
 	if (b.textContent !== t) b.textContent = t;
 	b.classList.toggle("warn", failed || n > 0); b.classList.toggle("muted", !failed && n === 0);
 	const title = failed ? `${failedWords()}${P.readAt !== null ? ` (${n} waiting then)` : ""}` : never ? "The plans waiting have not been read yet"
