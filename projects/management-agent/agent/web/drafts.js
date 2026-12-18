@@ -11,7 +11,7 @@
 // Also here, because the composer, the stream and Check must agree on them exactly: wireText (the text a send POSTs) and
 // sendOutcome (what the agent's record of the send's OWN request id says; Task 18: a send settles only on the entry its request id
 // maps to, never by matching text). A draft may also hold `kept` (Task 22): a message withdrawn before delivery or refused by the
-// agent, shown read-only until the owner takes it back with Send again.
+// agent, shown read-only until the owner takes it back with Restore to draft or Edit (Task 24: only into an unoccupied draft).
 //
 // Context chips (Task 20, Codex 004-03): a chip is a guest KEYED BY ITS UUID, never by its name (two guests may share a name, and a
 // guest destroyed and rebuilt under its old name is another guest). Three kinds, told apart by their fields:
@@ -79,7 +79,7 @@ function cleanPending(p) {
 	return { request_id: p.request_id, text: p.text, ctx: chips(p.ctx), state: p.state };
 }
 /** Task 22: a kept message (withdrawn before delivery, or refused by the agent) as stored, or undefined when unusable. It is shown
- *  read-only above the field until the owner takes it back with Send again (a new request then). */
+ *  read-only above the field until the owner takes it back with Restore to draft or Edit (a new request then). */
 function cleanKept(k) {
 	if (!k || typeof k !== "object" || typeof k.text !== "string" || !k.text) return undefined;
 	if (k.why !== "withdrawn" && k.why !== "refused") return undefined;
@@ -201,18 +201,88 @@ export function omittedWords(names) {
 	};
 }
 /**
- * What a chip says beside its name, judged against the fleet's current `rows` ({ uuid, name }) → a string or null:
+ * What a chip says beside its name, judged against the fleet's `rows` ({ uuid, name }) → a string or null:
  *   "removed"                  a guest whose uuid is in no row (destroyed, or replaced by a new guest under its name: the chip is
  *                              never re-pointed to it). Only once the fleet has been read (`loaded`): before that nothing is known.
+ *                              A uuid that a good read lacked stays removed whatever `check` says (a destroyed guest never returns).
  *   "name shared by N guests"  a guest (or a scope) whose name N ≥ 2 guests carry now (the broker refuses that name on its routes)
  *   "identity unknown"         a name-only chip (a pre-Task-20 draft): it names no particular guest
+ *   "not checked"              (Task 24, ruling R5-B) a guest chip while no fleet answer is current and no read is out: the console
+ *                              could not check it, and says so; Send stays available and the About line still carries its uuid
+ * @param {"current" | "checking" | "unchecked"} [check] the composer's fleet answer (Task 24): "current" (default) = the latest read
+ *   answered, today's rule; "checking" = a read is out, so a guest chip says nothing yet; "unchecked" = none current, none out.
  */
-export function chipMark(c, rows, loaded) {
+export function chipMark(c, rows, loaded, check = "current") {
 	const list = Array.isArray(rows) ? rows : [];
 	if (c?.unknown) return "identity unknown";
 	if (c?.uuid && loaded && !list.some((r) => r?.uuid === c.uuid)) return "removed";
+	// (Task 24: rows that are not the latest answer say nothing about a guest still in them, shared names included)
+	if (c?.uuid && check !== "current") return check === "unchecked" ? "not checked" : null;
 	const n = list.filter((r) => r?.name === c?.name).length;
 	return n > 1 ? `name shared by ${n} guests` : null;
+}
+
+// ---- Task 24 (Codex 005-03, 005-04; ruling R5-D): recall and restore never smuggle or merge guest context ----------------------
+/**
+ * The owner's own text of a message as the field may take it back (Up's recall, Restore to draft, Edit) → a string. Every LEADING
+ * line that starts "About: " is dropped up to and including its newline: wireText always writes the About line as a first line
+ * ending in a newline, so neither the generated line nor any uuid from it can reach the field. This drops today's quoted form, an
+ * older unquoted one (another client's, or a send from before fix round 1) and the two About lines of an old double-About send alike
+ * (the cheaper error: an owner who typed a first line starting "About: " themselves loses that line on recall). A lone "About: …"
+ * with no newline cannot be a generated line (a send always carries text after it), so it is kept whole. Pure.
+ */
+export function recallText(text) {
+	let t = typeof text === "string" ? text : "";
+	while (t.startsWith("About: ") && t.includes("\n")) t = t.slice(t.indexOf("\n") + 1);
+	return t;
+}
+/** The text the owner typed for a pending or kept message `p` ({ text, ctx }): its wire text without the chips' "About:" line (moved
+ *  here from composer.js in Task 24). A message stored before the About line quoted its names (fix round 1) does not start with
+ *  today's form: its first line ("About: …") is cut at the newline instead. */
+export function typedOf(p) {
+	const text = typeof p?.text === "string" ? p.text : "", ctx = Array.isArray(p?.ctx) ? p.ctx : [];
+	const head = wireText(ctx, "");
+	if (ctx.length && text.startsWith(head)) return text.slice(head.length);
+	return ctx.length && text.startsWith("About: ") && text.includes("\n") ? text.slice(text.indexOf("\n") + 1) : text;
+}
+/**
+ * A recall record (what Up brings back): { typed, ctx, entry?, own? }.
+ *   ownRecall(p, entry)  a send made from THIS page (`p` its pending { text, ctx }): its typed text and copies of its own chips,
+ *                        rebuilt as chips so the removed and replaced checks judge them like any chip; `entry` = the transcript
+ *                        entry id once the agent placed it (absent while it is out). `own` marks it.
+ *   entryRecall(e)       a user entry the stream brought (the CLI's, MCP's, another tab's, or a fresh view's backlog after a reload):
+ *                        its text without any leading About line and NO chips. Transcript text is untrusted: it never mints chips.
+ */
+export const ownRecall = (p, entry) => ({ typed: recallText(typedOf(p)), ctx: (Array.isArray(p?.ctx) ? p.ctx : []).map((c) => ({ ...c })), own: true, ...(Number.isSafeInteger(entry) ? { entry } : {}) });
+export const entryRecall = (e) => ({ typed: recallText(e?.text), ctx: [], ...(Number.isSafeInteger(e?.id) ? { entry: e.id } : {}) });
+/**
+ * Which recall record Up should hold after `next` arrives, given the one it holds (`prev`) → a record. The stream's echo of this page's
+ * own send and the agent's reply to it may arrive in either order: on the SAME entry id the own record (with its chips) wins whichever
+ * came first. An entry older than the record held never replaces it (a backlog read after a send); a newer entry wins; a record with
+ * no entry yet (a send out now) is the newest by definition and wins over what was held. Pure.
+ */
+export function newerRecall(prev, next) {
+	if (!next) return prev ?? null;
+	if (!prev) return next;
+	if (Number.isSafeInteger(prev.entry) && Number.isSafeInteger(next.entry)) {
+		if (next.entry < prev.entry) return prev;
+		if (next.entry === prev.entry) return prev.own && !next.own ? prev : next;
+	}
+	return next;
+}
+/**
+ * What occupies a draft ({ text, ctx, left? }) → null when nothing does, else the words for the one reason Edit, Restore to draft and
+ * Up give while it is occupied (ruling R5-D, P5-C extended): "text" (non-blank text), "guests" (a guest chip, an identity-unknown chip,
+ * or guests left out past the cap), "context" (scope chips: an incident's or explanation's words, no guest), joined "a and b" or
+ * "a, b and c". A kept message is restored only into an unoccupied draft, so it is never merged with other text or chips. Pure.
+ */
+export function occupiedWords(d) {
+	const ctx = Array.isArray(d?.ctx) ? d.ctx : [], left = Array.isArray(d?.left) ? d.left : [];
+	const w = [];
+	if (typeof d?.text === "string" && d.text.trim()) w.push("text");
+	if (left.length || ctx.some((c) => !c?.scope)) w.push("guests");
+	if (ctx.some((c) => c?.scope)) w.push("context");
+	return !w.length ? null : w.length === 1 ? w[0] : `${w.slice(0, -1).join(", ")} and ${w.at(-1)}`;
 }
 
 /**

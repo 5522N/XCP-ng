@@ -17,7 +17,10 @@ import { view, ageS, READ_TIMEOUT_MS } from "./core.js";
 // cursor and open row, the inspector's prev/next). byName maps a name to ONE row (the last read with it, so a shared name hides a
 // guest): it serves only names typed or shown (search, richtext's "find <name>", which select nothing: ruling 001-01). Anything
 // that selects or opens from a bare name goes through resolveName(), which answers only for a name exactly one guest carries.
-export const fleet = { rows: [], byName: new Map(), byUuid: new Map(), byId: new Map(), networks: [], inventory: null, loadedAt: 0, error: null };
+// vmsError (Atlas Task 24, ruling R5-B): the latest VM-list read FAILED (its message), null once one answers. `error` is the INVENTORY's
+// error only; the composer needs to know whether its guest chips were judged against the latest answer, so a read that fails after
+// a good one leaves the rows (the last good answer) but sets vmsError, and the "vmh:fleet-failed" event says so.
+export const fleet = { rows: [], byName: new Map(), byUuid: new Map(), byId: new Map(), networks: [], inventory: null, loadedAt: 0, error: null, vmsError: null };
 
 /** A guest's identity in the console (Atlas Task 16, Codex 003-02): its uuid. A row the model has no uuid for (Xen Orchestra gives
  *  every VM one; this is a guard, not a known case) is "name:<name>", as the scene's sceneId: two such rows sharing a name would
@@ -118,7 +121,13 @@ export function shortOs(pretty, kind) {
  *  moment): one set of reads, one answer. */
 let inflight = null;
 export function loadFleet() {
-	inflight ??= readFleet().finally(() => { inflight = null; });
+	// Task 24: a failed read is recorded (vmsError) and announced ("vmh:fleet-failed", never "vmh:fleet", which every listener takes
+	// as a new answer), then still rejects for its callers, as before.
+	inflight ??= readFleet().catch((e) => {
+		fleet.vmsError = String(e?.message ?? e ?? "failed").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200);
+		if (typeof document !== "undefined") document.dispatchEvent(new Event("vmh:fleet-failed"));
+		throw e;
+	}).finally(() => { inflight = null; });
 	return inflight;
 }
 async function readFleet() {
@@ -137,6 +146,7 @@ async function readFleet() {
 	fleet.byUuid = new Map(fleet.rows.filter((r) => r.uuid).map((r) => [r.uuid, r]));
 	fleet.byId = new Map(fleet.rows.map((r) => [guestId(r), r]));
 	fleet.loadedAt = Date.now();
+	fleet.vmsError = null; // (Task 24: the latest read answered)
 	// Atlas Task 13: say that the names changed (chat.js removes "find <name>" buttons whose name has gone). Only here, when a
 	// read lands: nothing at import (units tests import the console's pure modules in Node).
 	if (typeof document !== "undefined") document.dispatchEvent(new Event("vmh:fleet"));
