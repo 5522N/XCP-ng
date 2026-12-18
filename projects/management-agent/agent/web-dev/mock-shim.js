@@ -54,6 +54,9 @@ if (hash.size) {
 	// beside one that failed ("Not read yet: approvals", the header's "reviews · …").
 	if (/^[0-9]{3,5}$/.test(hash.get("apprdelay") ?? "")) getSeam.delay.set("/api/approvals", Number(hash.get("apprdelay")));
 	if (hash.get("delegfail") === "1") getSeam.fail.set("/api/delegations", 502);
+	// Atlas Task 23 (Codex 005-01): getbody=<JSON { prefix: body }> answers those GETs with that 200 body from the very first read,
+	// so a cold start fed an answer of the wrong shape can be seen (never free, 0 or none).
+	if (hash.get("getbody")) { try { for (const [k, v] of Object.entries(JSON.parse(hash.get("getbody")))) getSeam.body.set(k, v); } catch { /* a bad test hash: no seam */ } }
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 
@@ -98,7 +101,11 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)
 	readShared: () => Promise.resolve(hooks.refreshShared?.()), // (Atlas Task 19: runtime.js refreshChips: the lock and the other shared reads, awaited; each read has its time limit)
 	failGet: (prefix, status) => { if (status) getSeam.fail.set(String(prefix), Number(status)); else getSeam.fail.delete(String(prefix)); return true; },
-	delayGet: (prefix, ms) => { if (Number(ms) > 0) getSeam.delay.set(String(prefix), Number(ms)); else getSeam.delay.delete(String(prefix)); return true; } };
+	delayGet: (prefix, ms) => { if (Number(ms) > 0) getSeam.delay.set(String(prefix), Number(ms)); else getSeam.delay.delete(String(prefix)); return true; },
+	// (Atlas Task 23: a given 200 body for a route, and a scripted sequence of answers; see mock-api.js getSeam)
+	bodyGet(prefix, ...b) { if (b.length) getSeam.body.set(String(prefix), b[0]); else getSeam.body.delete(String(prefix)); return true; },
+	scriptGet: (prefix, list) => { if (Array.isArray(list) && list.length) getSeam.script.set(String(prefix), list.map((e) => ({ ...e }))); else getSeam.script.delete(String(prefix)); return true; },
+	scriptLeft: (prefix) => getSeam.script.get(String(prefix))?.length ?? 0 };
 
 // A visible marker among the header's status chips (data-keep: panels.js's chip refresh keeps it), and the scripted view once the
 // console has started.

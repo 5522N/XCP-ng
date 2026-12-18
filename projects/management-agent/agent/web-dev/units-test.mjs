@@ -415,6 +415,86 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	}
 }
 
+// ---- Atlas Task 23 (Codex 005-01): an answer of the wrong shape is a FAILED read, never free, zero or none ----------------------
+// Each authority source accepts only the shape it needs (lock: an object with boolean `held`; approvals: an object whose `pending`
+// is a list; delegations: a list). Anything else keeps the last good answer, reads unknown and carries the reason "unreadable
+// answer". The whole shape matrix runs here; the browser checks (ui-test, "Task 23") prove the same on every surface for a subset.
+{
+	let A = null;
+	try { A = await import("../web/authority.js"); } catch (e) { check("t23 authority: loads", false, String(e?.message ?? e).slice(0, 120)); }
+	if (A) {
+		const t = (hh, mm) => new Date(2026, 11, 18, hh, mm).getTime();
+		const has = (k) => typeof A[k] === "function";
+		check("t23 authority: exports lockShapeOk, plansShapeOk and windowsShapeOk, and the reason word 'unreadable answer'",
+			has("lockShapeOk") && has("plansShapeOk") && has("windowsShapeOk") && A.UNREADABLE === "unreadable answer", String(A.UNREADABLE));
+		const BAD_LOCK = [["null", null], ["{}", {}], ["[]", []], ["a string", "held"], ["held as a string", { held: "false" }], ["held as 0", { held: 0 }], ["held null", { held: null }], ["patch_run as a string", { held: false, patch_run: "true" }]];
+		const GOOD_LOCK = [["free", { held: false, patch_run: false }], ["held with no holder record", { held: true }], ["held with stale and info", { held: true, stale: false, patch_run: false, info: { holder: "x" } }]];
+		if (has("lockShapeOk")) {
+			check("t23 authority: lockShapeOk refuses every bad lock shape", BAD_LOCK.every(([, a]) => A.lockShapeOk(a) === false), BAD_LOCK.filter(([, a]) => A.lockShapeOk(a)).map(([n]) => n).join(", "));
+			check("t23 authority: lockShapeOk accepts the broker's shapes (held: true with no holder record included)", GOOD_LOCK.every(([, a]) => A.lockShapeOk(a) === true));
+		}
+		// noteLock itself refuses a bad shape on an `ok` call: from a held lock, and from a cold start.
+		for (const [name, bad] of BAD_LOCK) {
+			const L = { answer: null, readAt: null, failedAt: null };
+			A.noteLock(true, { held: true, info: { holder: "t23 holder" } }, t(9, 0), L);
+			const v = A.noteLock(true, bad, t(9, 1), L);
+			const C = { answer: null, readAt: null, failedAt: null };
+			const c = A.noteLock(true, bad, t(9, 2), C);
+			check(`t23 authority: a lock answer of ${name} is a failed read: from held → unknown (last good held, reason 'unreadable answer'); cold → unknown (never read)`,
+				v.state === "unknown" && v.last?.state === "held" && v.last.at === t(9, 0) && v.failedAt === t(9, 1) && v.why === "unreadable answer"
+				&& c.state === "unknown" && c.last === null && c.why === "unreadable answer", JSON.stringify({ v, c }));
+		}
+		{
+			const L = { answer: null, readAt: null, failedAt: null };
+			A.noteLock(true, null, t(9, 0), L); A.noteLock(false, null, t(9, 1), L);
+			const plain = A.lockView(L);
+			A.noteLock(true, { held: false }, t(9, 2), L);
+			check("t23 authority: a transport failure carries no reason (or its own); a good read clears the reason", plain.why !== "unreadable answer" && A.lockView(L).why === null && A.lockView(L).state === "free", JSON.stringify(plain));
+		}
+		// The plans: a count that is not a whole number 0 or more is a failed read, never a known 0.
+		for (const [name, n] of [["NaN", NaN], ["-1", -1], ["1.5", 1.5], ["a string", "3"], ["undefined", undefined]]) {
+			const P = { count: null, readAt: null, failedAt: null };
+			A.notePlans(true, 2, t(10, 0), P);
+			const v = A.notePlans(true, n, t(10, 1), P);
+			check(`t23 authority: a plans count of ${name} is a failed read (unknown, last good 2, 'unreadable answer')`, v.state === "unknown" && v.count === null && v.last?.count === 2 && v.why === "unreadable answer", JSON.stringify(v));
+		}
+		if (has("plansShapeOk")) {
+			const bad = [null, {}, [], "x", { pending: {} }, { pending: null }, { pending: "x" }, { pending: [], recent: {} }, { pending: [], running: "x" }];
+			const good = [{ pending: [] }, { pending: [{ id: "p-abcdefghij12" }], recent: [], running: [] }];
+			check("t23 authority: plansShapeOk refuses null, {}, a list, and a pending/recent/running that is not a list", bad.every((a) => A.plansShapeOk(a) === false), JSON.stringify(bad.filter((a) => A.plansShapeOk(a))));
+			check("t23 authority: plansShapeOk accepts an object whose pending is a list (recent and running lists or absent)", good.every((a) => A.plansShapeOk(a) === true));
+		}
+		if (has("windowsShapeOk")) {
+			check("t23 authority: windowsShapeOk accepts only a list", A.windowsShapeOk([]) && A.windowsShapeOk([{ id: "w" }]) && ![null, {}, { windows: [] }, "x", 0].some((a) => A.windowsShapeOk(a)));
+		}
+		check("t23 authority: a source failed for an unreadable answer names it in the tray line",
+			A.sourceLine({ label: "approvals", readAt: t(9, 0), failedAt: t(9, 1), reason: "unreadable answer" }) === `Could not read approvals (unreadable answer) · last good ${A.hhmmOf(t(9, 0))}`);
+	}
+}
+// core.js api(): a 2xx answer whose body does not parse is a failed read (ApiError "unreadable answer", e.unreadable), never `{}`.
+// The mock-up's transport hands bodies over already parsed, so this path is reachable only through fetch: stubbed here.
+{
+	globalThis.document ??= { hidden: false, addEventListener: () => {} };
+	let C = null;
+	try { C = await import("../web/core.js"); } catch (e) { check("t23 core: loads in Node", false, String(e?.message ?? e).slice(0, 160)); }
+	if (C) {
+		C.setTransport(null);
+		const realFetch = globalThis.fetch;
+		const answer = async (body, status = 200) => { globalThis.fetch = async () => new Response(body, { status, headers: { "content-type": "application/json" } }); try { return { ok: true, v: await C.api("/api/view/lock") }; } catch (e) { return { ok: false, e }; } };
+		for (const [name, body] of [["a truncated body", "{\"held\": tr"], ["an empty body", ""], ["text", "not json"]]) {
+			const r = await answer(body);
+			check(`t23 core: api() on a 200 with ${name} rejects with 'unreadable answer' (never resolves to {})`, !r.ok && r.e?.unreadable === true && r.e?.message === "unreadable answer" && r.e?.status === 200, r.ok ? JSON.stringify(r.v) : `${r.e?.message} ${r.e?.unreadable}`);
+		}
+		const good = await answer("{\"held\": false}");
+		check("t23 core: api() on a 200 with JSON resolves to it", good.ok && good.v?.held === false, JSON.stringify(good));
+		const nul = await answer("null");
+		check("t23 core: api() on a 200 with JSON null resolves to null (the source's shape check refuses it)", nul.ok && nul.v === null);
+		const err = await answer("<html>bad gateway</html>", 502);
+		check("t23 core: api() on a 502 with a non-JSON body still rejects with the HTTP status (not 'unreadable')", !err.ok && err.e?.status === 502 && err.e?.message === "HTTP 502" && !err.e?.unreadable, `${err.e?.message}`);
+		globalThis.fetch = realFetch;
+	}
+}
+
 // ---- Atlas Task 15: the two wave A unit suites run as part of this one (one command for the "pure web modules" row) ----------------
 // richtext-units-test.mjs (Task 12: parseRich, linkTarget, langOf, tokenise) and chartblock-units-test.mjs (Task 14: the chart
 // spec, caption, window, budget, coverage and load with a fake fetch) keep their own files and can still run alone; here each runs

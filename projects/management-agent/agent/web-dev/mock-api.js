@@ -277,6 +277,16 @@ export async function mockApi(path, opts = {}) {
 	if (url.pathname === "/api/ui/client-error" || url.pathname === "/api/ui/logout") return json({ ok: true });
 	const p = url.pathname, method = opts.method ?? "GET", body = opts.body ? JSON.parse(opts.body) : {};
 	const name = url.searchParams.get("name");
+	// Atlas Task 23 (Codex 005-02): a scripted GET takes its entry and its body NOW, when the request starts (before the jitter
+	// below), so two overlapping reads answer in the order the script says, each with the body of its own entry.
+	if (method === "GET") {
+		for (const [pre, list] of getSeam.script) {
+			if (!p.startsWith(pre) || !list.length) continue;
+			const e = list.shift(), st = Number(e.status) || 200, b = st >= 400 ? { error: `mock: ${p} scripted failure (test)` } : structuredClone(e.body);
+			await delay(Math.max(0, Number(e.ms) || 0));
+			return json(b, st);
+		}
+	}
 	await delay(60 + Math.random() * 120);
 	if (p === "/api/explain" || p.startsWith("/api/explain/")) return mockExplain(p, method, body, url);
 	if (method === "GET") {
@@ -284,6 +294,9 @@ export async function mockApi(path, opts = {}) {
 		// the console's opt-in timeouts end it); one in getSeam.fail answers with its status (502: the broker not answering; 404).
 		for (const [pre, ms] of getSeam.delay) if (p.startsWith(pre)) { await delay(ms); break; }
 		for (const [pre, st] of getSeam.fail) if (p.startsWith(pre)) return json({ error: `mock: ${p} failing on purpose (test)` }, st);
+		// Atlas Task 23 (Codex 005-01): a GET whose path starts with a prefix in getSeam.body answers 200 with exactly that body (null,
+		// {}, a wrongly typed field), so a test can feed each authority source an answer of the wrong shape.
+		for (const [pre, b] of getSeam.body) if (p.startsWith(pre)) return json(b);
 		// Atlas phase 2 Task 8: a conversation's entries, ?before= as Task 7's ui.ts route and ?after= as main.ts's.
 		const ent = p.match(/^\/api\/conversations\/([^/]+)\/entries$/);
 		if (ent) {
@@ -682,7 +695,10 @@ export function simCollectEnd() { refresh.runningUntil = 0; }
 export const statsVariant = { v: "ok", by: {} };
 /** Test hooks (final review A1, C1): GET path prefix → status to answer (window.__mock.failGet(prefix, status), 0 or false clears
  *  it), and GET path prefix → a delay in ms before the answer (window.__mock.delayGet(prefix, ms), 0 clears it). */
-export const getSeam = { fail: new Map(), delay: new Map() };
+// Atlas Task 23: `body` (prefix → the 200 body to answer with, null included: window.__mock.bodyGet(prefix, body); bodyGet(prefix)
+// with no body clears it) and `script` (prefix → a list of { ms, status?, body? } consumed one per request, its body taken when the
+// request starts: window.__mock.scriptGet(prefix, list); an empty list clears it).
+export const getSeam = { fail: new Map(), delay: new Map(), body: new Map(), script: new Map() };
 /** Test hook (Atlas Task 5): while `on`, GET /api/approvals answers 502, so the reviews tray's currency line can show a failed
  *  read and the last good one (window.__mock.failApprovals(on)). */
 export const approvalsFail = { on: false };
