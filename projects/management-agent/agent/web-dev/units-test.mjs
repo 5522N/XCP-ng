@@ -606,6 +606,8 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		const s3 = mk(), C = D.createDrafts(s3, () => t);
 		C.put("ops", { text: "x", ctx: [], at: t, accepted: "r-9" });
 		check("t25 drafts: the accepted marker is stored with the draft", C.get("ops")?.accepted === "r-9", JSON.stringify(C.get("ops")));
+		C.put("dev", { text: "", ctx: [], at: t, accepted: "r-10" });
+		check("t25 drafts: an entry holding only the accepted marker is kept (a tab holding that pending send reads it)", C.get("dev")?.accepted === "r-10");
 	}
 }
 

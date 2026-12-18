@@ -6040,6 +6040,23 @@ await t3section("Task 25 (005-05, second path): a kept message discarded, or res
 		} finally { await t25end(b); }
 	}
 });
+await t3section("Task 25 (005-05): two kept messages (one from each tab) show one at a time; the line counts the other; Discard ends only the one on show", async () => {
+	t25log("two kept messages");
+	await t11page(); await wait(600);
+	const now = Date.now();
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "", ctx: [], at: ${now}, kept: [
+		{ id: "t25-k-a", rid: "t25-r-a", at: ${now - 2000}, text: "t25 first kept", ctx: [], why: "withdrawn" },
+		{ id: "t25-k-b", rid: "t25-r-b", at: ${now - 1000}, text: "t25 second kept", ctx: [], why: "refused", note: "text is required" }] } })), true)`);
+	await go(T25_URL, 2500); await t25ops(null);
+	const s0 = await ev(T25_STATE);
+	await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(500);
+	const s1 = await ev(T25_STATE), kept1 = await ev(T25_KEPT);
+	check("Task 25 (005-05): with two kept messages the oldest shows and the line says '1 more kept message'; Discard ends that one only, and the other shows next with Send still off",
+		s0.send === "withdrawn" && s0.sent === "t25 first kept" && s0.line === "Withdrawn before delivery · draft kept · 1 more kept message" && s0.sendOff
+		&& s1.send === "refused" && s1.sent === "t25 second kept" && s1.line === "Not sent: text is required · draft kept" && s1.sendOff && s1.sendWhy === T25_WHY && kept1.join() === "t25 second kept",
+		JSON.stringify({ s0, s1, kept1 }));
+	await t25end(null);
+});
 // ---- TASK 25 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
