@@ -454,6 +454,12 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 .ctx-label { color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-right: var(--sp-1); }
 .ctx-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0 0 0 var(--sp-2); border: var(--rule); border-radius: var(--r-sm); background: var(--chip); color: var(--ink); }
 .ctx-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Task 20 (Codex 004-03): a chip's mark ("name shared by 2 guests", "removed", "identity unknown") is never cut, since it says what
+   the name alone cannot; a removed guest's chip also takes the warning rule (its text stays --ink-2 for contrast on the chip). The
+   "+N not included" note after the chips is plain text in the same ink. */
+.ctx-mark { flex: none; white-space: nowrap; color: var(--ink-2); }
+.ctx-chip.removed { border-color: var(--warning-text); border-style: dashed; }
+.ctx-more { color: var(--ink-2); white-space: nowrap; }
 /* (final review D3, A11Y-11: the × in --ink-2, 4.5:1 or more on the chip in every theme; --muted was under it in light. The
    rings here and at .chip-pair, the tray's plans and the palette field use --focus, never --accent: lime is 1.2:1 in light.) */
 .ctx-x { padding: 0 var(--sp-2); border: 0; background: transparent; color: var(--ink-2); font: inherit; line-height: 1.6; cursor: pointer; border-radius: var(--r-sm); }

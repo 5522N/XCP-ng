@@ -76,9 +76,9 @@ const validView = (v) => v && typeof v === "object" && typeof v.q === "string" &
 export const fv = { ...DEFAULT_VIEW, ...loadPref("vmh-fleet", DEFAULT_VIEW, validView) };
 // selected (the ticks), cursor and open hold guest identities (model.js guestId: the uuid), never names (Atlas Task 16).
 const ui = { selected: new Set(), cursor: null, open: null, collapsed: new Set(), rowEls: new Map(), built: false, order: [], lostRowFocusAt: null };
-/** The names of the ticked guests, in tick order, for the composer's context chips (the agent knows guests by name). Two ticked
- *  guests sharing a name give that name once there (composer.js keeps one chip per name). */
-const tickedNames = () => [...ui.selected].map((id) => fleet.byId.get(id)?.name).filter((n) => typeof n === "string" && n);
+/** The ticked guests, in tick order, for the composer's context chips: { uuid, name } each (Task 20, Codex 004-03: the chips are
+ *  keyed by uuid end to end, so two ticked guests sharing a name are two chips, and the About line names each with its uuid). */
+const tickedGuests = () => [...ui.selected].map((id) => fleet.byId.get(id)).filter((r) => r && typeof r.name === "string" && r.name).map((r) => ({ uuid: r.uuid, name: r.name }));
 const saveView = () => savePref("vmh-fleet", fv);
 
 // ---- columns -----------------------------------------------------------------------------------------------------
@@ -281,7 +281,7 @@ function buildSkeleton(body) {
 			h("button", { type: "button", class: "btn ghost reset", id: "fleet-reset", text: "reset", title: "Clear the search and every filter", onclick: resetView })),
 		h("div", { class: "selbar", id: "fleet-selbar", hidden: true, role: "region", "aria-label": "Selection" },
 			h("span", { class: "label", id: "fleet-selcount" }),
-			h("button", { type: "button", class: "btn", text: "ask the agent about these", onclick: () => hooks.askAbout(tickedNames()) }),
+			h("button", { type: "button", class: "btn", text: "ask the agent about these", onclick: () => hooks.askAbout(tickedGuests()) }),
 			h("button", { type: "button", class: "btn ghost", text: "clear", onclick: () => { ui.selected.clear(); paint(); } })),
 		h("div", { class: "callout note inv-note", id: "fleet-note", hidden: true }),
 		h("div", { class: "fleet-scroll", id: "fleet-scroll" },

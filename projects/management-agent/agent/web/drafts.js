@@ -11,42 +11,83 @@
 // Also here, because the composer, the stream and Check must agree on them exactly: wireText (the text a send POSTs), nextDraftText
 // (what stays in the field once a send is accepted) and sendOutcome (what the agent's record of the send's OWN request id says;
 // Task 18: a send settles only on the entry its request id maps to, never by matching text).
+//
+// Context chips (Task 20, Codex 004-03): a chip is a guest KEYED BY ITS UUID, never by its name (two guests may share a name, and a
+// guest destroyed and rebuilt under its old name is another guest). Three kinds, told apart by their fields:
+//   { name, uuid }          a guest (the fleet's ticks, the Inspector's and the scene card's Ask); the About line names it with its
+//                           full uuid, and the composer marks it "removed" once that uuid leaves the fleet (never re-pointed by name)
+//   { name, scope: true }   words a caller gives without a guest identity (an incident report's scope, an explanation's "the host")
+//   { name, unknown: true } a name-only chip from a draft stored before Task 20 (or a caller row with no uuid): "identity unknown"
+// The agent's message route takes only the text and a request id, so the uuids reach the model in the About line; its VM list
+// carries uuids, and the broker refuses a shared name on every change route (the downstream guard).
 
 export const DRAFT_KEY = "vmh-drafts";
 export const DRAFT_DAYS = 30;
 export const DRAFT_MAX = 50;
 const DAY_MS = 86_400_000;
-/** At most this many context chips per draft (a guard against a runaway caller; the console adds a handful). */
-const CTX_MAX = 20;
+/** At most this many context chips per draft. Never silent (Task 20): the guests left out are counted (Draft.omitted) and shown. */
+export const CTX_MAX = 20;
+/** A guest's uuid as the console accepts it (Xen Orchestra's are hex and hyphens; anything else is not trusted as an identity). */
+const UUID_RE = /^[0-9A-Za-z-]{1,64}$/;
+/** The longest chip name kept (a guard: XO names are short). */
+const NAME_MAX = 200;
 
 /**
- * @typedef {{ request_id: string, text: string, ctx: string[], state: "sending" | "queued" | "unknown" }} Pending
+ * @typedef {{ name: string, uuid?: string, scope?: true, unknown?: true }} Chip   (Task 20: the three kinds above)
+ * @typedef {{ request_id: string, text: string, ctx: Chip[], state: "sending" | "queued" | "unknown" }} Pending
  *   (`queued`: the agent has the send but has not placed it in the transcript yet; Task 18. Before Task 18 a pending also carried
  *   `after`, the floor read's entry id: such a stored pending still loads, without it.)
- * @typedef {{ text: string, ctx: string[], at: number, pending?: Pending }} Draft
+ * @typedef {{ text: string, ctx: Chip[], omitted?: number, at: number, pending?: Pending }} Draft
+ *   (`omitted`: guests an Ask named that did not fit under CTX_MAX; Task 20)
  */
 
-const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === "string" && x.length > 0).slice(0, CTX_MAX) : []);
+const goodName = (n) => typeof n === "string" && n.length > 0 && n.length <= NAME_MAX;
+/**
+ * A chip as a caller of askAbout gives it → a Chip, or null. `{ uuid, name }` is a guest; a row with a name but no usable uuid is
+ * identity unknown (a guard: Xen Orchestra gives every guest a uuid); a plain string is a scope (words, not a guest identity).
+ */
+export function askChip(x) {
+	if (typeof x === "string") return goodName(x) ? { name: x, scope: true } : null;
+	if (!x || typeof x !== "object" || !goodName(x.name)) return null;
+	return typeof x.uuid === "string" && UUID_RE.test(x.uuid) ? { name: x.name, uuid: x.uuid } : { name: x.name, unknown: true };
+}
+/**
+ * A chip as storage holds it → a Chip, or null (dropped). A plain string is a pre-Task-20 chip, stored by name alone: it is kept as
+ * a name-only chip marked identity unknown (it is never resolved to a guest by its name). An object keeps its kind; a uuid that is
+ * not one (hand-edited storage) drops the chip rather than trusting it.
+ */
+export function cleanChip(x) {
+	if (typeof x === "string") return goodName(x) ? { name: x, unknown: true } : null;
+	if (!x || typeof x !== "object" || !goodName(x.name)) return null;
+	if (x.uuid !== undefined) return typeof x.uuid === "string" && UUID_RE.test(x.uuid) ? { name: x.name, uuid: x.uuid } : null;
+	if (x.scope === true) return { name: x.name, scope: true };
+	return { name: x.name, unknown: true };
+}
+/** A chip's identity for comparing chips: a guest by its uuid (whatever its name), a scope or an unknown chip by kind and name. */
+export const chipKey = (c) => (c?.uuid ? `u:${c.uuid}` : `${c?.scope ? "s" : "n"}:${c?.name}`);
+const chips = (a) => (Array.isArray(a) ? a.map(cleanChip).filter(Boolean).slice(0, CTX_MAX) : []);
+const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
 
 /** A pending send as stored, or undefined when any field is missing or of the wrong kind. */
 function cleanPending(p) {
 	if (!p || typeof p !== "object") return undefined;
 	if (typeof p.request_id !== "string" || !p.request_id || typeof p.text !== "string") return undefined;
 	if (p.state !== "sending" && p.state !== "queued" && p.state !== "unknown") return undefined;
-	return { request_id: p.request_id, text: p.text, ctx: strings(p.ctx), state: p.state };
+	return { request_id: p.request_id, text: p.text, ctx: chips(p.ctx), state: p.state };
 }
 /** A draft as stored, or null when its text or time is not usable. Chips that are not strings are skipped. */
 function cleanDraft(d) {
 	if (!d || typeof d !== "object" || Array.isArray(d)) return null;
 	if (typeof d.text !== "string" || !Number.isFinite(d.at)) return null;
-	const out = { text: d.text, ctx: strings(d.ctx), at: d.at };
+	const out = { text: d.text, ctx: chips(d.ctx), at: d.at };
+	if (count(d.omitted)) out.omitted = count(d.omitted);
 	const p = cleanPending(d.pending);
 	if (p) out.pending = p;
 	return out;
 }
 /** Nothing worth keeping: no text, no chips and no send waiting for an answer. */
 const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending;
-const copy = (d) => ({ ...d, ctx: [...d.ctx], ...(d.pending ? { pending: { ...d.pending, ctx: [...d.pending.ctx] } } : {}) });
+const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}) });
 
 /**
  * The drafts store over `store` ({ getItem, setItem, removeItem }, any of which may throw) and the clock `now()` (ms).
@@ -96,9 +137,49 @@ export function createDrafts(store, now) {
 	};
 }
 
-/** The text a send POSTs: the context chips as a first line "About: a, b", then the owner's text. Send, Retry and the
- *  stored pending send use this one form (Task 18: nothing matches on it any more; a send settles by its request id). */
-export const wireText = (ctx, text) => (ctx?.length ? `About: ${ctx.join(", ")}\n${text}` : text);
+/** A chip as the About line names it (Task 20): a guest by its name and full uuid, "web-01 (uuid <uuid>)"; a scope or an
+ *  identity-unknown chip by its name alone (so an old stored pending's text, "About: web-01\n…", still matches its chips). A guest
+ *  name is untrusted text: its control characters (a newline would start a line of its own) become spaces. */
+const aboutName = (c) => {
+	const n = String(c?.name ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
+	return c?.uuid ? `${n} (uuid ${c.uuid})` : n;
+};
+/** The text a send POSTs: the context chips as a first line "About: a (uuid …), b (uuid …)", then the owner's text. Send, Retry and
+ *  the stored pending send use this one form (Task 18: nothing matches on it any more; a send settles by its request id). */
+export const wireText = (ctx, text) => (ctx?.length ? `About: ${ctx.map(aboutName).join(", ")}\n${text}` : text);
+
+/**
+ * Add chips (already Chips) to a draft's chips → { ctx, omitted }: a new array (the input is not changed). One chip per key (the
+ * same guest twice is one chip; two guests sharing a name are two). Past CTX_MAX nothing is dropped silently: `omitted` counts the
+ * NEW chips that did not fit (one already a chip is not counted).
+ */
+export function addChips(ctx, list) {
+	const out = [...(ctx ?? [])], keys = new Set(out.map(chipKey));
+	let omitted = 0;
+	for (const c of list ?? []) {
+		const k = chipKey(c);
+		if (keys.has(k)) continue;
+		keys.add(k);
+		if (out.length < CTX_MAX) out.push(c); else omitted++;
+	}
+	return { ctx: out, omitted };
+}
+/** Send's line when an Ask named more guests than fit: "20 of 23 guests included"; nothing left out → null. */
+export const omissionLine = (included, omitted) => (omitted > 0 ? `${included} of ${included + omitted} guests included` : null);
+/**
+ * What a chip says beside its name, judged against the fleet's current `rows` ({ uuid, name }) → a string or null:
+ *   "removed"                  a guest whose uuid is in no row (destroyed, or replaced by a new guest under its name: the chip is
+ *                              never re-pointed to it). Only once the fleet has been read (`loaded`): before that nothing is known.
+ *   "name shared by N guests"  a guest (or a scope) whose name N ≥ 2 guests carry now (the broker refuses that name on its routes)
+ *   "identity unknown"         a name-only chip (a pre-Task-20 draft): it names no particular guest
+ */
+export function chipMark(c, rows, loaded) {
+	const list = Array.isArray(rows) ? rows : [];
+	if (c?.unknown) return "identity unknown";
+	if (c?.uuid && loaded && !list.some((r) => r?.uuid === c.uuid)) return "removed";
+	const n = list.filter((r) => r?.name === c?.name).length;
+	return n > 1 ? `name shared by ${n} guests` : null;
+}
 
 /**
  * What stays in the field once a send is accepted. `field` is the field's text now, `sent` the (trimmed) text that was sent from

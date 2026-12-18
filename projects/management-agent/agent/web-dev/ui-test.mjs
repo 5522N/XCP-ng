@@ -165,9 +165,11 @@ await ev(`${askSel}.click(), true`); await wait(200);
 	const n0 = await ev(`window.__mock.sendLog.length`);
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "why are these behind?"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(900);
 	const sent = await ev(`window.__mock.sendLog.at(-1)?.text ?? ""`);
-	check("composer: ask about two VMs adds two removable chips and the sent text starts 'About: web-01, web-03'",
+	// (Task 20: each guest is named with its uuid, read from its row.)
+	const uw1 = await ev(`document.querySelector('tr.vrow[data-vm="web-01"]').dataset.uuid`), uw3 = await ev(`document.querySelector('tr.vrow[data-vm="web-03"]').dataset.uuid`);
+	check("composer: ask about two VMs adds two removable chips and the sent text starts 'About: web-01 (uuid …), web-03 (uuid …)'",
 		chips1.join() === "web-01,web-03" && field1 === "" && focused === "prompt" && (await dockMode()) === "agent" && (await dockShown()) === "agent" && chips2.join() === "web-01" && chips3.join() === "web-01,web-03"
-		&& (await ev(`window.__mock.sendLog.length`)) === n0 + 1 && sent === "About: web-01, web-03\nwhy are these behind?" && (await ctxChips()).length === 0 && (await ev(`document.querySelector("#prompt").value`)) === "",
+		&& (await ev(`window.__mock.sendLog.length`)) === n0 + 1 && sent === `About: web-01 (uuid ${uw1}), web-03 (uuid ${uw3})\nwhy are these behind?` && (await ctxChips()).length === 0 && (await ev(`document.querySelector("#prompt").value`)) === "",
 		JSON.stringify({ chips1, field1, focused, chips2, chips3, sent, after: await ctxChips(), dock: await dockMode() }));
 }
 await clearComposer(); await ev(`(document.activeElement.blur(), true)`);
@@ -4644,6 +4646,127 @@ await t3section("pre-004 fix round 1: the focus rules apply only to guest rows (
 		boxBefore.tag === "INPUT" && boxBefore.vm === "web-02" && boxAfter.tag === "INPUT" && boxAfter.vm === "web-02b" && c1 !== null && c2 === c1, JSON.stringify({ c1, c2, boxBefore, boxAfter }));
 });
 // ---- PRE-004 END ----------------------------------------------------------------------------------------------------------------
+// ---- Task 20: Ask keeps guest identity (Codex 004-03) -----------------------------------------------------------------------------
+// The context chips are keyed by uuid end to end: the About line names each guest with its full uuid, two guests of one name are both
+// kept (each chip says the name is shared), a chip whose guest was replaced says "removed" and blocks Send with the reason as text
+// (never re-pointed to the new guest of that name), and past the cap of 20 the chips say "+N not included" and Send's line names it.
+// Every outgoing text is read from the mock's send log (window.__mock.sendLog). Times on the log lines show a stall.
+const t20log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] t20: ${m}`);
+const t20chips = async () => JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#composer-ctx .ctx-chip")].map((c) => ({ name: c.querySelector(".ctx-name")?.textContent ?? null, uuid: c.dataset.uuid ?? null, vis: c.textContent.replace("×", "") })))`));
+const t20line = () => ev(`(() => { const l = document.querySelector("#send-line"); return l && !l.hidden ? l.textContent : null; })()`);
+const t20more = () => ev(`document.querySelector("#composer-ctx .ctx-more")?.textContent ?? null`);
+const t20ask = `[...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent))`;
+const t20tick = (u) => ev(`(document.querySelector('#fleet-body tr.vrow[data-uuid="${u}"] input').click(), true)`);
+const t20untickAll = () => ev(`([...document.querySelectorAll("#fleet-selbar button")].find((b) => b.textContent === "clear")?.click(), true)`);
+/** Type `text` and submit; → the new send-log entry's text, or null when nothing was sent within `ms` (bounded: never hangs). */
+async function t20send(text, ms = 4000) {
+	const n0 = await ev(`window.__mock.sendLog.length`);
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event("input")); document.querySelector("#composer").requestSubmit(); return true; })()`);
+	for (let t0 = Date.now(); Date.now() - t0 < ms; await wait(150)) if ((await ev(`window.__mock.sendLog.length`)) > n0) { await wait(500); return ev(`window.__mock.sendLog.at(-1).text`); }
+	return null;
+}
+await t3section("Task 20: two guests of one name are two chips, each marked shared, both named by uuid in the About line", async () => {
+	t20log("duplicates");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops&dup=web-01`, 2500);
+	await clearComposer(); await wait(200);
+	const [u0, u1] = (await t16rows()).filter((r) => r.name === "web-01").map((r) => r.uuid);
+	// Separately: tick u0, Ask; untick it, tick u1, Ask: two chips (no dedupe by name).
+	await t20tick(u0); await wait(200); await ev(`${t20ask}.click(), true`); await wait(300);
+	await t20tick(u0); await wait(200); await t20tick(u1); await wait(200); await ev(`${t20ask}.click(), true`); await wait(300);
+	const sep = await t20chips();
+	const sentSep = await t20send("which one is slower?");
+	check("Task 20: ticking each web-01 separately and asking gives two chips, each 'web-01 · name shared by 2 guests', with distinct uuids",
+		sep.length === 2 && sep[0].uuid === u0 && sep[1].uuid === u1 && u0 !== u1 && sep.every((c) => c.name === "web-01" && c.vis === "web-01 · name shared by 2 guests"), JSON.stringify({ sep, u0, u1 }));
+	check("Task 20: the outgoing request's text names both guests by uuid: 'About: web-01 (uuid u0), web-01 (uuid u1)'",
+		sentSep === `About: web-01 (uuid ${u0}), web-01 (uuid ${u1})\nwhich one is slower?`, JSON.stringify({ sentSep }));
+	// Together: u1 is still ticked; tick u0 too and Ask once.
+	await t20tick(u0); await wait(200); await ev(`${t20ask}.click(), true`); await wait(300);
+	const tog = await t20chips();
+	const sentTog = await t20send("compare them");
+	check("Task 20: ticking both together and asking once gives both chips and both uuids in the request (tick order)",
+		tog.length === 2 && tog.map((c) => c.uuid).join() === `${u1},${u0}` && sentTog === `About: web-01 (uuid ${u1}), web-01 (uuid ${u0})\ncompare them`, JSON.stringify({ tog, sentTog }));
+	await t20untickAll(); await clearComposer();
+	// Inspector Ask: select u1 (a click on its row; the Inspector follows the selection), "ask the agent" there: the chip carries u1.
+	t20log("inspector ask");
+	await ev(`${t16row(u1)}.click(), true`); await wait(600);
+	const inspOn = await t16insp();
+	await ev(`([...document.querySelectorAll("#insp-dock #inspector .insp-actions button")].find((b) => b.textContent === "ask the agent")?.click(), true)`); await wait(400);
+	const insp = await t20chips();
+	await clearComposer();
+	check("Task 20: Ask from the Inspector of the second web-01 carries its uuid", inspOn === u1 && insp.length === 1 && insp[0].uuid === u1 && insp[0].name === "web-01", JSON.stringify({ inspOn, insp, u1 }));
+	// Scene card Ask: the second web-01's label opens its card; "ask the agent" there carries its uuid.
+	t20log("scene card ask");
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&conv=ops&dup=web-01`, 3000);
+	await clearComposer(); await wait(200);
+	await ev(`(document.querySelector('.s3-lbl[data-key="vm:${u1}"]')?.click(), true)`); await wait(400);
+	const cardOpen = await ev(`!document.querySelector("#s3-card").hidden`);
+	await ev(`([...document.querySelectorAll("#s3-card .s3-acts button")].find((b) => b.textContent === "ask the agent")?.click(), true)`); await wait(400);
+	const scene = await t20chips();
+	await clearComposer();
+	check("Task 20: Ask from the scene card of the second web-01 carries its uuid", cardOpen && scene.length === 1 && scene[0].uuid === u1, JSON.stringify({ cardOpen, scene, u1 }));
+});
+await t3section("Task 20: a chip whose guest was replaced says 'removed', is never re-pointed, and blocks Send with the reason as text", async () => {
+	t20log("replace");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops&dup=web-01`, 2500);
+	await clearComposer(); await wait(200);
+	const [u0, u1] = (await t16rows()).filter((r) => r.name === "web-01").map((r) => r.uuid);
+	await t20tick(u1); await wait(200); await ev(`${t20ask}.click(), true`); await wait(300);
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "is it patched?"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400);
+	const u2 = await ev(`window.__mock.replaceVm(${JSON.stringify(u1)})`);
+	const replaced = await t16wake(async () => (await t16rows()).some((r) => r.uuid === u2) && !(await t16rows()).some((r) => r.uuid === u1));
+	await wait(500);
+	const chips = await t20chips();
+	const st = JSON.parse(await ev(`JSON.stringify((() => { const l = document.querySelector("#send-line"); return { disabled: document.querySelector("#send").disabled, line: l.hidden ? null : l.textContent, cut: l.scrollWidth > l.clientWidth + 1, shown: l.getClientRects().length > 0 }; })())`));
+	check("Task 20: replacing the target while the draft is open marks its chip 'removed' (the old uuid; no chip for the new guest of that name)",
+		replaced && typeof u2 === "string" && chips.length === 1 && chips[0].uuid === u1 && chips[0].vis === "web-01 · removed" && !chips.some((c) => c.uuid === u2 || c.uuid === u0), JSON.stringify({ replaced, chips, u1, u2 }));
+	check("Task 20: Send is off and its line says why, in visible uncut text ('remove the chip marked removed to send')",
+		st.disabled === true && st.line === "remove the chip marked removed to send" && st.shown && !st.cut, JSON.stringify(st));
+	const n0 = await ev(`window.__mock.sendLog.length`);
+	await ev(`(document.querySelector("#prompt").focus(), true)`); await key("Enter"); await wait(900);
+	const n1 = await ev(`window.__mock.sendLog.length`);
+	check("Task 20: Enter in the field sends nothing while the removed chip is there", n1 === n0, JSON.stringify({ n0, n1 }));
+	await ev(`(document.querySelector('#composer-ctx .ctx-chip[data-uuid="${u1}"] .ctx-x').click(), true)`); await wait(300);
+	const after = { chips: await t20chips(), disabled: await ev(`document.querySelector("#send").disabled`), line: await t20line() };
+	check("Task 20: once the removed chip is removed, Send is on again and no chip took its place", after.chips.length === 0 && after.disabled === false && after.line === null, JSON.stringify(after));
+	await clearComposer(); await t20untickAll();
+});
+await t3section("Task 20: a draft stored before Task 20 (chips by name) loads as name-only chips marked 'identity unknown'", async () => {
+	t20log("old draft");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "an old question", ctx: ["web-01"], at: Date.now() } })), true)`);
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	const chips = await t20chips();
+	const sent = await t20send("an old question");
+	check("Task 20: an old name-only chip shows 'web-01 · identity unknown' (no uuid) and is sent by its name alone",
+		chips.length === 1 && chips[0].uuid === null && chips[0].vis === "web-01 · identity unknown" && sent === "About: web-01\nan old question", JSON.stringify({ chips, sent }));
+	await clearComposer();
+});
+await t3section("Task 20: past the cap of 20, the chips say '+N not included' and Send's line names the omission", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	for (const n of [21, 23]) {
+		t20log(`cap ${n}`);
+		await clearComposer(); await t20untickAll(); await wait(200);
+		const us = (await t16rows()).slice(0, n).map((r) => r.uuid);
+		for (const u of us) await t20tick(u);
+		await wait(200); await ev(`${t20ask}.click(), true`); await wait(400);
+		const chips = await t20chips(), more = await t20more(), line = await t20line();
+		check(`Task 20: ${n} ticked guests → 20 chips, '+${n - 20} not included' and the line '20 of ${n} guests included'`,
+			chips.length === 20 && chips.every((c, i) => c.uuid === us[i]) && more === `+${n - 20} not included` && line === `20 of ${n} guests included`, JSON.stringify({ n: chips.length, more, line }));
+		if (n === 21) {
+			// A fleet read that changes nothing on show keeps a keyboard focus on a chip's × (the chips are not rebuilt under it).
+			await ev(`(window.__t20f = 0, document.addEventListener("vmh:fleet", () => { window.__t20f++; }), document.querySelector("#composer-ctx .ctx-chip .ctx-x").focus(), true)`);
+			let reads = 0;
+			for (let t0 = Date.now(); Date.now() - t0 < 6000 && !reads; await wait(150)) { await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`); reads = await ev(`window.__t20f`); }
+			await wait(300);
+			const foc = await ev(`document.activeElement?.closest?.(".ctx-chip")?.dataset.uuid ?? document.activeElement?.id ?? null`);
+			check("Task 20: a fleet read keeps the keyboard focus on a chip's ×", reads > 0 && foc === us[0], JSON.stringify({ reads, foc }));
+			const sent = await t20send("what do these share?");
+			const about = (sent ?? "").split("\n")[0];
+			check("Task 20: the request sent with 21 ticked names the 20 included guests by uuid", (about.match(/\(uuid [^)]+\)/g) ?? []).length === 20 && us.slice(0, 20).every((u) => about.includes(`(uuid ${u})`)) && !about.includes(us[20]), about.slice(0, 120));
+		}
+	}
+	await clearComposer(); await t20untickAll();
+});
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 

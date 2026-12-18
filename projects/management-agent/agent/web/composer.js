@@ -34,6 +34,15 @@
 // queued or unknown the conversation takes no new send: Check or Retry the one already out (there is no "give up": the owner may
 // Retry until the agent answers, which settles it either way).
 //
+// Context chips (Task 20, Codex 004-03; the kinds in drafts.js): a guest chip is keyed by its UUID end to end (the fleet's ticks,
+// the Inspector's and the scene card's Ask pass { uuid, name }), and the About line names it with its full uuid. Two guests of one
+// name are two chips, each marked "name shared by N guests". A chip whose uuid has left the fleet (destroyed, or replaced by a new
+// guest under its name) is marked "removed" and is never re-pointed to the guest that now carries the name; while one is shown the
+// draft cannot be sent (Send off, Enter refused) and the send line says why: the owner removes it first. Past CTX_MAX nothing is
+// silent: the chip row shows "+N not included" and the send line "20 of 23 guests included". The marks are judged against the
+// fleet model when they are painted and again whenever a fleet read lands (model.js's "vmh:fleet" event); before the first read
+// nothing is called removed. A guest renamed in Xen Orchestra keeps its chip (same uuid) and takes its new name.
+//
 // The field grows from 3 to 12 lines with its text (the rows attribute, no inline style), and never past a quarter of the window's
 // height (C5); Up in an empty field recalls the last
 // message sent in this conversation (this page's sends and the user entries the stream brought). Enter sends; Shift+Enter is a
@@ -47,14 +56,13 @@ import { $, h, api, ApiError, hooks } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { onEntries } from "./chat-logic.js";
 import { sendMessage, readOnlyLine, openConversation, currentConversation } from "./chat.js";
-import { createDrafts, wireText, nextDraftText, sendOutcome, DRAFT_KEY } from "./drafts.js";
+import { createDrafts, wireText, nextDraftText, sendOutcome, DRAFT_KEY, askChip, chipKey, addChips, omissionLine, chipMark } from "./drafts.js";
+import { fleet } from "./model.js";
 
 /** The draft is written this long after the last input. */
 const SAVE_MS = 300;
 /** The field's height in lines: from MIN_ROWS (empty) to MAX_ROWS, then it scrolls. */
 const MIN_ROWS = 3, MAX_ROWS = 12;
-/** At most this many context chips per draft. */
-const CTX_MAX = 20;
 /** The send path's time limits (final review C1: TRI-1, ST-2; ruling FR-C1, opt-in per call). A POST that does not answer in
  *  POST_TIMEOUT_MS is "unknown" (Check, and Retry with the same request id, are offered: pi-durable records a request id once); a
  *  Check (or a stream-started lookup) that does not answer in CHECK_TIMEOUT_MS ends as "check failed: timed out…" with Check offered
@@ -72,6 +80,7 @@ const LINES = {
 	notFound: "not found: it has not arrived; Retry sends it again with the same request id",
 	withdrawn: "not sent: the agent withdrew it before it reached the conversation; send it again",
 	draftFailed: "draft not saved",
+	removed: "remove the chip marked removed to send", // (Task 20: short, the line never wraps)
 };
 
 /** The sign-out marker (final review C3: TRI-6, SEC-1): clearDrafts writes a stamp here ({ at, id }: its time and a fresh random
@@ -126,7 +135,7 @@ function draftOf(c) {
 	let d = mem.get(c);
 	if (!d) {
 		const s = drafts.get(c);
-		d = s ? { text: s.text, ctx: s.ctx, ...(s.pending ? { pending: loaded(s.pending) } : {}) } : { text: "", ctx: [] };
+		d = s ? { text: s.text, ctx: s.ctx, omitted: s.omitted ?? 0, ...(s.pending ? { pending: loaded(s.pending) } : {}) } : { text: "", ctx: [], omitted: 0 };
 		mem.set(c, d);
 	}
 	return d;
@@ -149,7 +158,7 @@ function persist(c) {
 	if (closed || c === null) return;
 	if (signedOutSince()) { stopWriting(); return; }
 	const d = draftOf(c);
-	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, at: Date.now(), ...(d.pending ? { pending: d.pending } : {}) });
+	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, omitted: d.omitted ?? 0, at: Date.now(), ...(d.pending ? { pending: d.pending } : {}) });
 	// (Task 18 carry: a pending send storage refused lives only in this page's memory: onStorage never drops it)
 	if (saveFailed && d.pending) unsaved.add(c); else unsaved.delete(c);
 	paintState();
@@ -171,6 +180,24 @@ function syncField() {
 	if (conv !== null && P && !readOnlyLine(conv)) draftOf(conv).text = P.value;
 }
 
+// ---- chips against the fleet (Task 20) -----------------------------------------------------------------------------------------
+/** What a chip says beside its name now (drafts.js chipMark over the fleet model's rows; "removed" only once the fleet was read). */
+const markOf = (c) => chipMark(c, fleet.rows, fleet.loadedAt > 0);
+/** Does a draft hold a chip whose guest has left the fleet? Such a draft is not sent until the owner removes the chip. */
+const hasRemoved = (d) => d.ctx.some((c) => markOf(c) === "removed");
+/** A guest renamed in Xen Orchestra keeps its chip (the uuid) and takes its current name; a removed one keeps the name it had.
+ *  → true when a name changed. The pending send's own chips are never touched (its text was fixed when it was sent). */
+function followRenames(d) {
+	let changed = false;
+	d.ctx = d.ctx.map((c) => {
+		const r = c.uuid ? fleet.byUuid.get(c.uuid) : null;
+		if (!r || typeof r.name !== "string" || !r.name || r.name === c.name) return c;
+		changed = true;
+		return { ...c, name: r.name };
+	});
+	return changed;
+}
+
 // ---- state ---------------------------------------------------------------------------------------------------------------------
 /** The send state of a conversation: "idle" | "sending" | "queued" | "accepted" | "unknown". */
 export function sendState(c) {
@@ -182,7 +209,10 @@ export function sendState(c) {
 /** Paint the bar for the open conversation: the state line, Check and Retry, "draft not saved", the send button. */
 function paintState() {
 	if (!P || conv === null) return;
-	const state = sendState(conv), ro = Boolean(readOnlyLine(conv));
+	const state = sendState(conv), ro = Boolean(readOnlyLine(conv)), d = draftOf(conv);
+	// (Task 20: a removed guest's chip blocks the send, with the reason as text; an Ask past the cap names what was left out.)
+	const block = !ro && hasRemoved(d) ? LINES.removed : null;
+	const omit = ro ? null : omissionLine(d.ctx.length, d.omitted ?? 0);
 	const form = $("#composer"), line = $("#send-line"), chk = $("#send-check"), rty = $("#send-retry"), dl = $("#draft-line"), hint = $("#composer-hint");
 	form.dataset.send = state;
 	const ck = checks.get(conv), note = outcome.get(conv)?.note;
@@ -192,11 +222,12 @@ function paintState() {
 	else if (state === "unknown") text = ck === true ? LINES.checking : typeof ck === "string" ? `${LINES.unknown} · ${ck}` : LINES.unknown;
 	else if (state === "accepted") text = LINES.accepted;
 	else if (note) text = note;
+	if (state === "idle" || state === "accepted") text = [block, text, omit].filter(Boolean).join(" · ");
 	// (final review D2, A11Y-2: #send-line and #draft-line are role="status": a text written again, even the same text, may be
 	// read out again, so each is written only when it changes; persist() repaints after every debounced save.)
 	if (line.textContent !== text) line.textContent = text;
 	if (line.hidden !== !text) line.hidden = !text;
-	line.classList.toggle("bad", state === "unknown" || Boolean(note && state === "idle"));
+	line.classList.toggle("bad", state === "unknown" || Boolean(note && state === "idle") || Boolean(block && (state === "idle" || state === "accepted")));
 	const had = document.activeElement === chk || document.activeElement === rty;
 	chk.hidden = state !== "unknown" && state !== "queued";
 	rty.hidden = state !== "unknown"; // (queued: the agent has it; a Retry would only name the same submission)
@@ -207,23 +238,42 @@ function paintState() {
 	dl.hidden = !saveFailed || ro;
 	if (dl.textContent !== LINES.draftFailed) dl.textContent = LINES.draftFailed;
 	if (hint) hint.hidden = !line.hidden || !dl.hidden;
-	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown";
+	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown" || Boolean(block);
 }
 
-/** The context chips of the open conversation, each with its remove button. */
+/** The context chips of the open conversation, each with its remove button and its mark (Task 20: "name shared by N guests",
+ *  "removed", "identity unknown"), then "+N not included" when an Ask named more guests than fit. Names are set as text. */
 function paintChips() {
 	const row = $("#composer-ctx");
 	if (!row || conv === null) return;
-	const d = draftOf(conv);
-	row.hidden = !d.ctx.length || Boolean(readOnlyLine(conv));
-	row.replaceChildren(...(d.ctx.length ? [h("span", { class: "ctx-label", text: "about" })] : []), ...d.ctx.map((n) => h("span", { class: "ctx-chip" },
-		h("span", { class: "ctx-name", title: n, text: n }), // (title: A11Y-7, a long name is cut with an ellipsis)
-		h("button", { type: "button", class: "ctx-x", "aria-label": `remove ${n} from the context`, title: `remove ${n}`, text: "×", onclick: () => removeChip(n) }))));
+	const d = draftOf(conv), om = d.omitted ?? 0;
+	row.hidden = (!d.ctx.length && !om) || Boolean(readOnlyLine(conv));
+	// (Task 20: a fleet read repaints the chips; one that changes nothing on show rebuilds nothing, so a keyboard focus on a × is
+	// never dropped by a routine refresh. A real rebuild puts the focus back on the same chip's ×, or on the field if it went.)
+	const sig = JSON.stringify([om, d.ctx.map((c) => [chipKey(c), c.name, markOf(c)])]);
+	if (row.dataset.sig === sig) return;
+	row.dataset.sig = sig;
+	const had = document.activeElement?.closest?.("#composer-ctx .ctx-chip")?.dataset.key ?? null;
+	const chip = (c) => {
+		const mark = markOf(c), k = chipKey(c), full = mark ? `${c.name} · ${mark}` : c.name;
+		return h("span", { class: `ctx-chip${mark === "removed" ? " removed" : ""}`, "data-key": k, "data-uuid": c.uuid ?? null, "data-mark": mark ?? null },
+			h("span", { class: "ctx-name", title: full, text: c.name }), // (title: A11Y-7, a long name is cut with an ellipsis)
+			mark ? h("span", { class: "ctx-mark", text: ` · ${mark}` }) : null, // (never cut: it says what the name alone cannot)
+			h("button", { type: "button", class: "ctx-x", "aria-label": `remove ${full} from the context`, title: `remove ${c.name}`, text: "×", onclick: () => removeChip(k) }));
+	};
+	row.replaceChildren(...(d.ctx.length || om ? [h("span", { class: "ctx-label", text: "about" })] : []), ...d.ctx.map(chip),
+		...(om ? [h("span", { class: "ctx-more", title: `${om} more guest${om === 1 ? " was" : "s were"} asked about than a message carries; they are not in it`, text: `+${om} not included` })] : []));
+	if (had !== null) {
+		const x = [...row.querySelectorAll(".ctx-chip")].find((e) => e.dataset.key === had)?.querySelector(".ctx-x");
+		(x ?? P)?.focus({ preventScroll: true });
+	}
 }
-function removeChip(n) {
+/** Remove the chip with this key (drafts.js chipKey). The last chip gone, the count left out goes too (nothing is left to send). */
+function removeChip(k) {
 	if (conv === null) return;
 	const d = draftOf(conv);
-	d.ctx = d.ctx.filter((x) => x !== n);
+	d.ctx = d.ctx.filter((x) => chipKey(x) !== k);
+	if (!d.ctx.length) d.omitted = 0;
 	outcome.delete(conv);
 	scheduleSave(conv); paintChips(); paintState();
 	P.focus({ preventScroll: true });
@@ -271,6 +321,7 @@ export function setComposerFor(name) {
 	P.disabled = Boolean(line);
 	P.placeholder = line ?? PLACEHOLDER;
 	P.value = line ? "" : draftOf(name).text;
+	followRenames(draftOf(name));
 	paintChips(); paintState(); grow();
 }
 
@@ -285,7 +336,10 @@ async function send() {
 	syncField();
 	const d = draftOf(c);
 	if (d.pending) { paintState(); return; } // one at a time: Check or Retry the one already out
-	const text = d.text.trim(), ctx = [...d.ctx];
+	// Task 20: never with a removed guest's chip (Enter reaches here even though the button is off); the line says why.
+	followRenames(d);
+	if (hasRemoved(d)) { paintChips(); paintState(); return; }
+	const text = d.text.trim(), ctx = d.ctx.map((x) => ({ ...x }));
 	if (!text) return;
 	outcome.delete(c); checks.delete(c);
 	d.pending = { request_id: crypto.randomUUID(), text: wireText(ctx, text), ctx, state: "sending" };
@@ -322,7 +376,8 @@ function accept(c) {
 	if (inflight.get(c) === p.request_id) inflight.delete(c);
 	if (c === conv) syncField();
 	d.text = nextDraftText(d.text, typedOf(p));
-	if (d.ctx.length === p.ctx.length && d.ctx.every((x, i) => x === p.ctx[i])) d.ctx = [];
+	// (Task 20: chips compared by key, so a stored-and-reloaded chip still counts as unchanged; a rename keeps the key)
+	if (d.ctx.length === p.ctx.length && d.ctx.every((x, i) => chipKey(x) === chipKey(p.ctx[i]))) { d.ctx = []; d.omitted = 0; }
 	delete d.pending;
 	checks.delete(c);
 	outcome.set(c, "accepted");
@@ -431,19 +486,23 @@ function onNewEntries(c, list) {
 
 // ---- askAbout (fleet selection bar, inspector, the 3D card, incident reports, explanations) ---------------------------------------
 /**
- * Add these VMs (or a scope such as "the host") as context chips of the draft, show the Agent pane and focus the field; `text`, when
- * given, goes into the field after what is there. From a read-only conversation the question goes to ops. Never sends: the owner
- * reads it and sends it (the chips become the message's first line, "About: a, b").
+ * Add these guests (`{ uuid, name }`, Task 20) or scopes (a plain string such as "the host": an incident's or explanation's words,
+ * no guest identity) as context chips of the draft, show the Agent pane and focus the field; `text`, when given, goes into the field
+ * after what is there. From a read-only conversation the question goes to ops. Never sends: the owner reads it and sends it (the
+ * chips become the message's first line, "About: web-01 (uuid …), the host"). One chip per guest (two guests sharing a name are
+ * two); past CTX_MAX the guests left out are counted and shown, never dropped silently.
  */
 export function askAbout(names, text) {
-	const list = Array.isArray(names) ? names.filter((n) => typeof n === "string" && n.length) : [];
+	const list = Array.isArray(names) ? names.map(askChip).filter(Boolean) : [];
 	if (!list.length || !P) return;
 	setDockMode("agent");
 	// I4: a read-only conversation (incident-*, explain-*) has a disabled composer: the question goes to ops instead. Judged by the
 	// composer itself (what the owner sees) as well as by the open conversation's name.
 	if (P.disabled || readOnlyLine(currentConversation())) openConversation("ops");
 	const c = conv, d = draftOf(c);
-	for (const n of list) if (!d.ctx.includes(n) && d.ctx.length < CTX_MAX) d.ctx.push(n);
+	followRenames(d);
+	const add = addChips(d.ctx, list);
+	d.ctx = add.ctx; d.omitted = (d.omitted ?? 0) + add.omitted;
 	if (typeof text === "string" && text) { const v = P.value.trim(); P.value = v ? `${v}\n${text}` : text; }
 	syncField();
 	outcome.delete(c);
@@ -520,4 +579,10 @@ export function initComposer() {
 	// A save still due when the page goes away (a reload within 300 ms of typing) is written now.
 	addEventListener("pagehide", () => { if (saveTimer) flushSave(); });
 	addEventListener("storage", onStorage); // another tab: a sign-out, or drafts it wrote (C3)
+	// Task 20: a fleet read landed: the open draft's chips are judged again (removed, shared, renamed) and Send with them.
+	document.addEventListener("vmh:fleet", () => {
+		if (conv === null || readOnlyLine(conv)) return;
+		if (followRenames(draftOf(conv))) scheduleSave(conv);
+		paintChips(); paintState();
+	});
 }

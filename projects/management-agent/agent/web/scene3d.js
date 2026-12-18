@@ -722,7 +722,7 @@ function vmCard(r, head, acts, go) {
 			traffic,
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
-		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([r.name]))),
+		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([{ uuid: r.uuid, name: r.name }])) /* (Task 20: the chip is keyed by uuid) */),
 	];
 }
 function laneCard(k, head) {

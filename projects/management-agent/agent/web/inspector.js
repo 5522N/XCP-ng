@@ -336,7 +336,7 @@ function header(r) {
 		h("div", { class: "insp-title" }, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, title: r.power }, h("span", { class: "sr-only", text: r.power })), h("h2", { class: "title-md", id: "insp-title", tabindex: "-1", text: r.name })),
 		h("div", { class: "insp-facts mono", text: facts.join(" · ") }),
 		h("div", { class: "row tight insp-actions" },
-			h("button", { type: "button", class: "btn", text: "ask the agent", title: "Write a question about this VM in the chat", onclick: () => hooks.askAbout([r.name]) }),
+			h("button", { type: "button", class: "btn", text: "ask the agent", title: "Write a question about this VM in the chat", onclick: () => hooks.askAbout([{ uuid: r.uuid, name: r.name }]) }), // (Task 20: the chip is keyed by uuid)
 			h("button", { type: "button", class: "btn ghost", text: "refresh inventory", disabled: r.sandbox || !r.running || why ? true : null,
 				title: r.sandbox ? "Sandboxes are not inventoried (they trust only the sandbox key)" : !r.running ? "Not running: the inventory skips it" : why ? `${why}: the broker collects by name, so it cannot tell them apart` : "Collect this VM's inventory now (read-only)",
 				onclick: (ev) => refreshInventory(r.name, ev.target, out) }),

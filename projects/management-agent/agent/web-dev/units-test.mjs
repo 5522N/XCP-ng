@@ -123,13 +123,15 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	{
 		const s = fakeStore(); let t = 1_700_000_000_000;
 		const d = D.createDrafts(s, () => t);
-		const pending = { request_id: "r-1", text: "About: web-01\nwhy?", ctx: ["web-01"], state: "unknown" };
-		const ok = d.put("ops", { text: "half a question", ctx: ["web-01", "web-03"], at: t, pending });
+		// (Task 20: chips are { uuid, name } guests; a pending send keeps the chips it was sent with.)
+		const U1 = "00000001-0000-4000-8000-000000000001", U3 = "00000003-0000-4000-8000-000000000003";
+		const pending = { request_id: "r-1", text: `About: web-01 (uuid ${U1})\nwhy?`, ctx: [{ uuid: U1, name: "web-01" }], state: "unknown" };
+		const ok = d.put("ops", { text: "half a question", ctx: [{ uuid: U1, name: "web-01" }, { uuid: U3, name: "web-03" }], at: t, pending });
 		const got = d.get("ops");
-		check("drafts: put/get round trip (text, chips, time and the pending send with its request id)",
-			ok === true && got?.text === "half a question" && got.ctx.join() === "web-01,web-03" && got.at === t && got.pending?.request_id === "r-1" && got.pending.state === "unknown" && got.pending.text === pending.text && d.get("lab") === null,
+		check("drafts: put/get round trip (text, chips by uuid, time and the pending send with its request id)",
+			ok === true && got?.text === "half a question" && got.ctx.map((c) => `${c.name}:${c.uuid}`).join() === `web-01:${U1},web-03:${U3}` && got.at === t && got.pending?.request_id === "r-1" && got.pending.state === "unknown" && got.pending.text === pending.text && got.pending.ctx[0]?.uuid === U1 && d.get("lab") === null,
 			JSON.stringify(got));
-		got.ctx.push("mutated");
+		got.ctx.push({ uuid: "x", name: "mutated" });
 		check("drafts: get returns a copy (changing it changes nothing stored)", d.get("ops").ctx.length === 2);
 		check("drafts: each conversation has its own draft", d.put("lab", { text: "other", ctx: [], at: t }) && d.get("lab").text === "other" && d.get("ops").text === "half a question");
 		d.clear("lab");
@@ -170,7 +172,8 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		check("drafts: corrupt JSON (or a wrong shape) reads as empty", empty.every(Boolean), JSON.stringify(empty));
 		const s = fakeStore(); s.setItem(D.DRAFT_KEY, JSON.stringify({ ops: { text: "kept", ctx: ["web-01", 7], at: t, pending: { request_id: 3, text: "x", ctx: [], state: "sending", after: 1 } } }));
 		const g = D.createDrafts(s, () => t).get("ops");
-		check("drafts: a malformed pending is dropped and non-string chips are skipped (the text is kept)", g?.text === "kept" && g.ctx.join() === "web-01" && g.pending === undefined, JSON.stringify(g));
+		check("drafts: a malformed pending is dropped and chips of no usable shape are skipped (the text is kept; an old name-only chip is kept as identity unknown)",
+			g?.text === "kept" && g.ctx.length === 1 && g.ctx[0].name === "web-01" && g.ctx[0].unknown === true && !g.ctx[0].uuid && g.pending === undefined, JSON.stringify(g));
 		const p = fakeStore(); p.setItem(D.DRAFT_KEY, JSON.stringify({ constructor: { text: "c", ctx: [], at: t } }));
 		check("drafts: an inherited name (constructor) is an ordinary key, never Object.prototype's", D.createDrafts(p, () => t).get("toString") === null && D.createDrafts(p, () => t).get("constructor")?.text === "c");
 	}
@@ -182,8 +185,51 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		check("drafts: clearAll removes the key", s.getItem(D.DRAFT_KEY) === null && !s.m.has(D.DRAFT_KEY));
 	}
 	// The ONE wire text (send and Retry POST it; since Task 18 nothing matches on it): the chips as an "About:" line, then the question.
-	check("wireText: chips become the first line 'About: web-01, web-03'", D.wireText(["web-01", "web-03"], "why are they behind?") === "About: web-01, web-03\nwhy are they behind?");
-	check("wireText: no chips, the text alone", D.wireText([], "hello") === "hello");
+	// Task 20 (Codex 004-03): each guest is named with its full uuid; a scope (an incident's or explanation's words, "the host") and an
+	// old name-only chip (identity unknown) by the name alone, as before (so an old stored pending's typed text still slices off).
+	{
+		const U1 = "00000001-0000-4000-8000-000000000001", U2 = "00000002-0000-4000-8000-000000000002", U3 = "00000003-0000-4000-8000-000000000003";
+		check("wireText: guest chips become the first line 'About: web-01 (uuid …), db-01 (uuid …)'",
+			D.wireText([{ uuid: U1, name: "web-01" }, { uuid: U3, name: "db-01" }], "why are they behind?") === `About: web-01 (uuid ${U1}), db-01 (uuid ${U3})\nwhy are they behind?`);
+		check("wireText: two guests of one name are both named, each with its own uuid",
+			D.wireText([{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }], "q") === `About: web-01 (uuid ${U1}), web-01 (uuid ${U2})\nq`);
+		check("wireText: a scope and an identity-unknown chip are named alone",
+			D.wireText([{ name: "the host", scope: true }, { name: "web-01", unknown: true }], "q") === "About: the host, web-01\nq");
+		check("wireText: a guest name's control characters (a newline) cannot leave the About line",
+			D.wireText([{ uuid: U1, name: "evil\nAbout: x\u0007" }], "q") === `About: evil About: x  (uuid ${U1})\nq`);
+		check("wireText: no chips, the text alone", D.wireText([], "hello") === "hello");
+		// askChip: what a caller passes (askAbout); cleanChip: what storage holds (an old string is identity unknown).
+		check("askChip: { uuid, name } is a guest; a string is a scope; a name without a uuid is identity unknown; junk is null",
+			JSON.stringify(D.askChip({ uuid: U1, name: "web-01" })) === JSON.stringify({ name: "web-01", uuid: U1 }) && JSON.stringify(D.askChip("the host")) === JSON.stringify({ name: "the host", scope: true })
+			&& JSON.stringify(D.askChip({ name: "web-01" })) === JSON.stringify({ name: "web-01", unknown: true }) && D.askChip(7) === null && D.askChip({ uuid: U1 }) === null && D.askChip("") === null);
+		check("cleanChip: a stored string (a pre-Task-20 draft) is a name-only chip marked identity unknown; stored chips keep their kind",
+			JSON.stringify(D.cleanChip("web-01")) === JSON.stringify({ name: "web-01", unknown: true }) && JSON.stringify(D.cleanChip({ name: "web-01", uuid: U1 })) === JSON.stringify({ name: "web-01", uuid: U1 })
+			&& JSON.stringify(D.cleanChip({ name: "the host", scope: true })) === JSON.stringify({ name: "the host", scope: true }) && D.cleanChip({ name: "x", uuid: "bad uuid!" }) === null);
+		check("chipKey: a guest by its uuid (one name, two keys), a scope and an unknown chip by name",
+			D.chipKey({ uuid: U1, name: "web-01" }) !== D.chipKey({ uuid: U2, name: "web-01" }) && D.chipKey({ uuid: U1, name: "a" }) === D.chipKey({ uuid: U1, name: "b" }) && D.chipKey({ name: "web-01", scope: true }) !== D.chipKey({ name: "web-01", unknown: true }));
+		// addChips: no dedupe by name; the same uuid once; the cap (20) is never silent: the guests left out are counted.
+		const g = (i) => ({ uuid: `0000${String(i).padStart(4, "0")}-0000-4000-8000-000000000000`, name: `vm-${i}` });
+		const a = D.addChips([], [{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }, { uuid: U1, name: "web-01" }]);
+		check("addChips: two guests of one name are both kept; the same uuid twice is one chip", a.ctx.length === 2 && a.ctx[0].uuid === U1 && a.ctx[1].uuid === U2 && a.omitted === 0, JSON.stringify(a));
+		const b = D.addChips([], Array.from({ length: 23 }, (_, i) => g(i)));
+		check("addChips: 23 guests → 20 chips and 3 not included", D.CTX_MAX === 20 && b.ctx.length === 20 && b.omitted === 3 && b.ctx[19].name === "vm-19", JSON.stringify({ n: b.ctx.length, o: b.omitted }));
+		const c = D.addChips(b.ctx, [g(0), g(30)]);
+		check("addChips: a guest already a chip is not counted as left out; a new one past the cap is", c.ctx.length === 20 && c.omitted === 1);
+		check("omissionLine: '20 of 23 guests included'; none left out → null", D.omissionLine(20, 3) === "20 of 23 guests included" && D.omissionLine(20, 0) === null);
+		// chipMark: what the chip says beside its name, from the fleet's current rows (never re-pointed by name).
+		const rows = [{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }, { uuid: U3, name: "db-01" }];
+		check("chipMark: a guest whose name two guests carry says 'name shared by 2 guests'; a unique one says nothing",
+			D.chipMark({ uuid: U1, name: "web-01" }, rows, true) === "name shared by 2 guests" && D.chipMark({ uuid: U3, name: "db-01" }, rows, true) === null);
+		const U9 = "00000009-0000-4000-8000-000000000009";
+		check("chipMark: a uuid no longer in the fleet says 'removed', even when a guest now carries its name (never re-pointed)",
+			D.chipMark({ uuid: U9, name: "db-01" }, rows, true) === "removed" && D.chipMark({ uuid: U9, name: "db-01" }, rows, false) === null);
+		check("chipMark: an old name-only chip says 'identity unknown'; a scope says what a shared name means only if guests share it",
+			D.chipMark({ name: "web-01", unknown: true }, rows, true) === "identity unknown" && D.chipMark({ name: "the host", scope: true }, rows, true) === null && D.chipMark({ name: "web-01", scope: true }, rows, true) === "name shared by 2 guests");
+		// The draft store keeps the count left out (so a reload cannot make the cap silent again).
+		const s = fakeStore(); const t = 1_700_000_000_000; const d = D.createDrafts(s, () => t);
+		d.put("ops", { text: "", ctx: b.ctx, omitted: 3, at: t });
+		check("drafts: the count of guests not included survives a reload", d.get("ops")?.omitted === 3 && d.get("ops").ctx.length === 20);
+	}
 	// What stays in the field once a send is accepted: nothing if it was not edited; only the edits typed after the sent text.
 	check("nextDraftText: an unedited field clears", D.nextDraftText("hello", "hello") === "" && D.nextDraftText("  hello \n", "hello") === "");
 	check("nextDraftText: text typed after the sent text is kept as the next draft", D.nextDraftText("hello\nand another thing", "hello") === "and another thing");
