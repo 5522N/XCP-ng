@@ -227,6 +227,8 @@ function paintState() {
 	// read out again, so each is written only when it changes; persist() repaints after every debounced save.)
 	if (line.textContent !== text) line.textContent = text;
 	if (line.hidden !== !text) line.hidden = !text;
+	// (fix round 1: only the draft's own line, a removed chip's reason or the omission, may wrap; send states stay one line, C5)
+	line.classList.toggle("wrap", (state === "idle" || state === "accepted") && Boolean(block || omit));
 	line.classList.toggle("bad", state === "unknown" || Boolean(note && state === "idle") || Boolean(block && (state === "idle" || state === "accepted")));
 	const had = document.activeElement === chk || document.activeElement === rty;
 	chk.hidden = state !== "unknown" && state !== "queued";
@@ -326,8 +328,13 @@ export function setComposerFor(name) {
 }
 
 // ---- sends ---------------------------------------------------------------------------------------------------------------------
-/** The text the owner typed for a pending send (its wire text without the chips' "About:" line). */
-const typedOf = (p) => p.text.slice(wireText(p.ctx, "").length);
+/** The text the owner typed for a pending send (its wire text without the chips' "About:" line). A pending stored before the About
+ *  line quoted its names (fix round 1) does not start with today's form: its first line ("About: …") is cut at the newline instead. */
+function typedOf(p) {
+	const head = wireText(p.ctx, "");
+	if (p.text.startsWith(head)) return p.text.slice(head.length);
+	return p.ctx.length && p.text.startsWith("About: ") && p.text.includes("\n") ? p.text.slice(p.text.indexOf("\n") + 1) : p.text;
+}
 
 /** Send the open conversation's draft (Enter, the send button). Nothing happens while a send of it is out, queued or unknown. */
 async function send() {
@@ -501,7 +508,7 @@ export function askAbout(names, text) {
 	if (P.disabled || readOnlyLine(currentConversation())) openConversation("ops");
 	const c = conv, d = draftOf(c);
 	followRenames(d);
-	const add = addChips(d.ctx, list);
+	const add = addChips(d.ctx, list, d.left); // (fix round 1: the guests left out earlier stay counted across later Asks)
 	d.ctx = add.ctx; d.left = add.left; // (the left-out guests by key: a repeat Ask never counts one twice)
 	if (typeof text === "string" && text) { const v = P.value.trim(); P.value = v ? `${v}\n${text}` : text; }
 	syncField();

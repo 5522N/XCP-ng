@@ -471,8 +471,12 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 /* A send that is out keeps its text in the field, marked: a dashed rule and muted ink until the agent has it. */
 .composer[data-send="sending"] textarea, .composer[data-send="queued"] textarea { border-style: dashed; color: var(--ink-2); } /* queued: Task 18 */
 /* The bar's one line: the hint, or the send's state with Check and Retry, or "draft not saved". It never wraps, so the composer's
-   height never changes with the state; a long reason is cut with an ellipsis (its full text is the line's textContent). */
+   height never changes with the send state (final review C5, A11Y-4); a long reason is cut with an ellipsis (its full text is the
+   line's textContent). Task 20 fix round 1: the DRAFT's own line (.wrap: a removed chip's reason and "20 of 23 guests included",
+   shown only while no send is out) wraps onto a second line instead, so neither part is cut; the bar grows by one line only then
+   (a whole bar reserved for two lines would take the transcript's room on short windows, A11Y-12). Past two lines it clips. */
 .send-line, .draft-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--label-size); color: var(--ink-2); }
+.send-line.wrap { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .send-line.bad { color: var(--warning-text); }
 .draft-line { color: var(--warning-text); flex: none; }
 .send-line[hidden], .draft-line[hidden], .send-act[hidden] { display: none; }

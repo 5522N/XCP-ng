@@ -125,7 +125,7 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		const d = D.createDrafts(s, () => t);
 		// (Task 20: chips are { uuid, name } guests; a pending send keeps the chips it was sent with.)
 		const U1 = "00000001-0000-4000-8000-000000000001", U3 = "00000003-0000-4000-8000-000000000003";
-		const pending = { request_id: "r-1", text: `About: web-01 (uuid ${U1})\nwhy?`, ctx: [{ uuid: U1, name: "web-01" }], state: "unknown" };
+		const pending = { request_id: "r-1", text: `About: "web-01" (uuid ${U1})\nwhy?`, ctx: [{ uuid: U1, name: "web-01" }], state: "unknown" };
 		const ok = d.put("ops", { text: "half a question", ctx: [{ uuid: U1, name: "web-01" }, { uuid: U3, name: "web-03" }], at: t, pending });
 		const got = d.get("ops");
 		check("drafts: put/get round trip (text, chips by uuid, time and the pending send with its request id)",
@@ -189,14 +189,17 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	// old name-only chip (identity unknown) by the name alone, as before (so an old stored pending's typed text still slices off).
 	{
 		const U1 = "00000001-0000-4000-8000-000000000001", U2 = "00000002-0000-4000-8000-000000000002", U3 = "00000003-0000-4000-8000-000000000003";
-		check("wireText: guest chips become the first line 'About: web-01 (uuid …), db-01 (uuid …)'",
-			D.wireText([{ uuid: U1, name: "web-01" }, { uuid: U3, name: "db-01" }], "why are they behind?") === `About: web-01 (uuid ${U1}), db-01 (uuid ${U3})\nwhy are they behind?`);
+		// (fix round 1: each name is quoted, with " and \ escaped, so a name cannot forge list structure: commas, "(uuid …)")
+		check("wireText: guest chips become the first line 'About: \"web-01\" (uuid …), \"db-01\" (uuid …)'",
+			D.wireText([{ uuid: U1, name: "web-01" }, { uuid: U3, name: "db-01" }], "why are they behind?") === `About: "web-01" (uuid ${U1}), "db-01" (uuid ${U3})\nwhy are they behind?`);
 		check("wireText: two guests of one name are both named, each with its own uuid",
-			D.wireText([{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }], "q") === `About: web-01 (uuid ${U1}), web-01 (uuid ${U2})\nq`);
-		check("wireText: a scope and an identity-unknown chip are named alone",
-			D.wireText([{ name: "the host", scope: true }, { name: "web-01", unknown: true }], "q") === "About: the host, web-01\nq");
-		check("wireText: a guest name's control characters (a newline) cannot leave the About line",
-			D.wireText([{ uuid: U1, name: "evil\nAbout: x\u0007" }], "q") === `About: evil About: x  (uuid ${U1})\nq`);
+			D.wireText([{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }], "q") === `About: "web-01" (uuid ${U1}), "web-01" (uuid ${U2})\nq`);
+		check("wireText: a scope and an identity-unknown chip are named alone (quoted, no uuid)",
+			D.wireText([{ name: "the host", scope: true }, { name: "web-01", unknown: true }], "q") === 'About: "the host", "web-01"\nq');
+		check("wireText: a guest name's C0 and C1 controls and line or paragraph separators cannot leave the About line",
+			D.wireText([{ uuid: U1, name: "evil\nAbout: x\u0007\u0085y\u2028z\u2029" }], "q") === `About: "evil About: x  y z " (uuid ${U1})\nq`);
+		check("wireText: a name that imitates the list (commas, quotes, '(uuid …)', a backslash) stays one quoted name",
+			D.wireText([{ uuid: U1, name: 'a" (uuid X), "b\\' }], "q") === `About: "a\\" (uuid X), \\"b\\\\" (uuid ${U1})\nq`);
 		check("wireText: no chips, the text alone", D.wireText([], "hello") === "hello");
 		// askChip: what a caller passes (askAbout); cleanChip: what storage holds (an old string is identity unknown).
 		check("askChip: { uuid, name } is a guest; a string is a scope; a name without a uuid is identity unknown; junk is null",
@@ -205,6 +208,9 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		check("cleanChip: a stored string (a pre-Task-20 draft) is a name-only chip marked identity unknown; stored chips keep their kind",
 			JSON.stringify(D.cleanChip("web-01")) === JSON.stringify({ name: "web-01", unknown: true }) && JSON.stringify(D.cleanChip({ name: "web-01", uuid: U1 })) === JSON.stringify({ name: "web-01", uuid: U1 })
 			&& JSON.stringify(D.cleanChip({ name: "the host", scope: true })) === JSON.stringify({ name: "the host", scope: true }) && D.cleanChip({ name: "x", uuid: "bad uuid!" }) === null);
+		check("uuid check (fix round 1): only the canonical 8-4-4-4-12 hex form, any case: 'removed' is no uuid",
+			D.cleanChip({ name: "x", uuid: "removed" }) === null && D.askChip({ uuid: "removed", name: "x" })?.uuid === undefined && D.askChip({ uuid: "removed", name: "x" })?.unknown === true
+			&& D.cleanChip({ name: "x", uuid: U1.toUpperCase() })?.uuid === U1.toUpperCase() && D.cleanChip({ name: "x", uuid: `${U1}0` }) === null);
 		check("chipKey: a guest by its uuid (one name, two keys), a scope and an unknown chip by name",
 			D.chipKey({ uuid: U1, name: "web-01" }) !== D.chipKey({ uuid: U2, name: "web-01" }) && D.chipKey({ uuid: U1, name: "a" }) === D.chipKey({ uuid: U1, name: "b" }) && D.chipKey({ name: "web-01", scope: true }) !== D.chipKey({ name: "web-01", unknown: true }));
 		// addChips: no dedupe by name; the same uuid once; the cap (20) is never silent: the guests left out are counted.

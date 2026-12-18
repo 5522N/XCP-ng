@@ -27,8 +27,9 @@ export const DRAFT_MAX = 50;
 const DAY_MS = 86_400_000;
 /** At most this many context chips per draft. Never silent (Task 20): the guests left out are kept by key (Draft.left) and shown. */
 export const CTX_MAX = 20;
-/** A guest's uuid as the console accepts it (Xen Orchestra's are hex and hyphens; anything else is not trusted as an identity). */
-const UUID_RE = /^[0-9A-Za-z-]{1,64}$/;
+/** A guest's uuid as the console accepts it: the canonical 8-4-4-4-12 hex form, any case (Xen Orchestra's form; fix round 1). Anything
+ *  else is not trusted as an identity: a caller's row becomes identity unknown, a stored chip is dropped. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The longest chip name kept (a guard: XO names are short). */
 const NAME_MAX = 200;
 
@@ -139,15 +140,16 @@ export function createDrafts(store, now) {
 	};
 }
 
-/** A chip as the About line names it (Task 20): a guest by its name and full uuid, "web-01 (uuid <uuid>)"; a scope or an
- *  identity-unknown chip by its name alone (so an old stored pending's text, "About: web-01\n…", still matches its chips). A guest
- *  name is untrusted text: its control characters (a newline would start a line of its own) become spaces. */
+/** A chip as the About line names it (Task 20; fix round 1): its name QUOTED, then for a guest its full uuid:
+ *  "web-01" (uuid <uuid>); a scope or an identity-unknown chip is the quoted name alone. A guest name is untrusted text, so it can
+ *  neither leave the line nor forge the list: C0 and C1 controls, DEL and the line and paragraph separators (U+2028, U+2029) become
+ *  spaces, and a " or \ in it is escaped with a backslash, so commas or "(uuid …)" inside a name stay inside its quotes. */
 const aboutName = (c) => {
-	const n = String(c?.name ?? "").replace(/[\u0000-\u001f\u007f]/g, " ");
-	return c?.uuid ? `${n} (uuid ${c.uuid})` : n;
+	const n = String(c?.name ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/["\\]/g, (m) => `\\${m}`);
+	return c?.uuid ? `"${n}" (uuid ${c.uuid})` : `"${n}"`;
 };
-/** The text a send POSTs: the context chips as a first line "About: a (uuid …), b (uuid …)", then the owner's text. Send, Retry and
- *  the stored pending send use this one form (Task 18: nothing matches on it any more; a send settles by its request id). */
+/** The text a send POSTs: the context chips as a first line 'About: "a" (uuid …), "b" (uuid …)', then the owner's text. Send, Retry
+ *  and the stored pending send use this one form (Task 18: nothing matches on it any more; a send settles by its request id). */
 export const wireText = (ctx, text) => (ctx?.length ? `About: ${ctx.map(aboutName).join(", ")}\n${text}` : text);
 
 /**
