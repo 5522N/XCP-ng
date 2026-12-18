@@ -5162,7 +5162,7 @@ await t3section("Task 22: the field clears at Send; the submitted text is kept a
 		h4.send === "accepted" && h4.value === "restart nginx on web-01 and then web-02" && h4sent === "restart nginx on web-01 and then web-02", JSON.stringify({ h4, h4sent }));
 	await clearComposer();
 });
-await t3section("Task 22: a withdrawn send offers 'Send again', which fills the field on click only; Send then makes a NEW request id", async () => {
+await t3section("Task 22: a withdrawn send offers 'Restore to draft' (Task 24's name for Send again), which fills the field on click only; Send then makes a NEW request id", async () => {
 	t22log("send again");
 	await t11page();
 	await ev(`window.__mock.sendMode("queued")`); await t11type("t22 withdrawn then again"); await t11submit(); await wait(900);
@@ -5272,8 +5272,8 @@ await t3section("Task 22 fix round 1 (T22-K): a kept message blocks Send with a 
 	const e0 = await editState();
 	await ev(`(document.querySelector("#sent-edit").click(), true)`); await wait(300);
 	const e1 = await t11();
-	check("T22-K: Edit is off while the field holds a draft, its description says why, and a click changes nothing",
-		e0.shown && e0.off && /field holds a draft/.test(e0.why) && e1.value === "t22k a new draft" && e1.sent === "t22k the kept words", JSON.stringify({ e0, e1 }));
+	check("T22-K: Edit is off while the draft holds text, its description says why, and a click changes nothing",
+		e0.shown && e0.off && /draft holds text/.test(e0.why) && e1.value === "t22k a new draft" && e1.sent === "t22k the kept words", JSON.stringify({ e0, e1 }));
 	// Enter on the read-only submitted line never sends.
 	await ev(`(document.querySelector("#sent-text").focus(), true)`); await key("Enter"); await wait(800);
 	const n2 = await sends(), en = await t11();
@@ -5565,7 +5565,7 @@ await t3section("pre-005 fix round 3: the good-read states across widths 720-144
 	check("pre-005 fix round 3: at every swept width (720-1440, with 901, 930, 959) in the three good-read states the page does not scroll sideways, +N, ⌘K, theme and account lie inside the window and every clipping ancestor, and the authority chips on show are whole",
 		Object.keys(res).length === P5_SWEEP.length * 3 && bad.length === 0, JSON.stringify(bad.slice(0, 3).map(([k, v]) => ({ k, sw: v.sw, iw: v.iw, ctrls: v.ctrls, clip: ["lock", "window", "reviews"].map((id) => v[id]?.clip ?? null) }))) + ` · ${bad.length} of ${Object.keys(res).length} bad: ${bad.map(([k]) => k).join(", ")}`);
 });
-await t3section("pre-005 P5-C: 'Send again' is off while the field holds text (like Edit, with the reason); with an empty field it puts the kept message back", async () => {
+await t3section("pre-005 P5-C: 'Restore to draft' (Send again until Task 24) is off while the field holds text (like Edit, with the reason); with an empty field it puts the kept message back", async () => {
 	p5log("send again");
 	await t11page();
 	const again = () => ev(`(() => { const b = document.querySelector("#send-again"), ids = (b?.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean);
@@ -5579,16 +5579,16 @@ await t3section("pre-005 P5-C: 'Send again' is off while the field holds text (l
 	await ev(`(document.querySelector("#send-again").focus(), true)`); await key("Enter"); await wait(400);
 	await ev(`(document.querySelector("#send-again").click(), true)`); await wait(400);
 	const a1 = { ...(await t11()), n: await ev(`window.__mock.sendLog.length`) };
-	check("pre-005 P5-C: with a draft in the field, Send again is off (aria-disabled, like Edit) and its description says why ('… while the field holds a draft …')",
-		a0.shown && a0.off && /field holds a draft/.test(a0.desc), JSON.stringify(a0));
+	check("pre-005 P5-C: with a draft in the field, Restore to draft is off (aria-disabled, like Edit) and its description says why ('… while the draft holds text …', Task 24's one reason)",
+		a0.shown && a0.off && /draft holds text/.test(a0.desc), JSON.stringify(a0));
 	check("pre-005 P5-C: Enter and a click on the disabled Send again change nothing: the field keeps only the draft, the message stays kept, nothing is sent",
 		a1.value === "p5c a new draft" && a1.sent === "p5c the kept words" && a1.n === n0, JSON.stringify({ a1, n0 }));
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400);
 	const e0 = await again();
 	await ev(`(document.querySelector("#send-again").focus(), true)`); await key("Enter"); await wait(400);
 	const e1 = { ...(await t11()), n: await ev(`window.__mock.sendLog.length`) };
-	check("pre-005 P5-C: with an empty field Send again is on, described 'Put the kept message back and send it as a new request', and puts the kept text back (nothing sent)",
-		e0.shown && !e0.off && e0.desc === "Put the kept message back and send it as a new request" && e1.value === "p5c the kept words" && e1.sent === null && e1.n === n0, JSON.stringify({ e0, e1 }));
+	check("pre-005 P5-C: with an empty field Restore to draft is on, described 'Put the kept message back into the field; press Send to send it as a new request', and puts the kept text back (nothing sent)",
+		e0.shown && !e0.off && e0.desc === "Put the kept message back into the field; press Send to send it as a new request" && e1.value === "p5c the kept words" && e1.sent === null && e1.n === n0, JSON.stringify({ e0, e1 }));
 	await clearComposer();
 });
 
@@ -5641,6 +5641,176 @@ await t3section("pre-005 5d, 5e: a failed Check leads with the outcome; Send dis
 	await clearComposer(); await t20untickAll();
 });
 // ---- PRE-005 END ----------------------------------------------------------------------------------------------------------------
+// ---- TASK 24 START: guest context in the composer that cannot be smuggled or merged (Codex 005-03, 005-04, hypothesis 2, the
+// rename "Send again" → "Restore to draft"; brief task-24-brief.md, rulings R5-D and R5-B) ----------------------------------------
+const t24log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] t24: ${m}`);
+/** The composer as the owner meets it: the field, each chip (name, uuid, mark, its visible words and its ×'s accessible name), the
+ *  omission line, Send (off, its description), the send line, the kept message, and Edit and Restore to draft (on show, off, their
+ *  description, title and label). */
+const t24state = () => ev(`(() => { const q = (s) => document.querySelector(s), desc = (b) => (b?.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean).map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim();
+	const btn = (s) => { const b = q(s); return { shown: !!b && b.getClientRects().length > 0, off: b?.getAttribute("aria-disabled") === "true" || b?.disabled === true, desc: desc(b), title: b?.title ?? "", text: b?.textContent ?? "" }; };
+	const chips = [...document.querySelectorAll("#composer-ctx .ctx-chip")].map((c) => ({ name: c.querySelector(".ctx-name")?.textContent ?? null, uuid: c.dataset.uuid ?? null, mark: c.dataset.mark ?? null, vis: c.textContent.replace("×", ""), x: c.querySelector(".ctx-x")?.getAttribute("aria-label") ?? "" }));
+	return { value: q("#prompt").value, chips, more: q("#composer-ctx .ctx-more")?.textContent ?? null, sendOff: q("#send").disabled, sendWhy: desc(q("#send")), line: q("#send-line").hidden ? null : q("#send-line").textContent,
+		sent: q("#sent-box").hidden ? null : q("#sent-text").value, edit: btn("#sent-edit"), again: btn("#send-again") }; })()`);
+const t24sends = () => ev(`window.__mock.sendLog.length`);
+const t24last = () => ev(`window.__mock.sendLog.at(-1)?.text ?? null`);
+const t24up = async () => { await ev(`(document.querySelector("#prompt").focus(), true)`); await key("ArrowUp"); await wait(300); };
+const t24enter = async () => { await ev(`(document.querySelector("#prompt").focus(), true)`); await key("Enter"); await wait(700); };
+/** Ask about these guests from the fleet's ticks (no typing), then untick. */
+const t24ask = async (uuids) => { await t20untickAll(); for (const u of uuids) await t20tick(u); await wait(200); await ev(`${t20ask}.click(), true`); await wait(400); await t20untickAll(); };
+/** Empty the draft by hand (each chip's ×, the field), leaving storage to the composer (a kept message stays kept). */
+const t24empty = async () => { await ev(`(() => { for (const b of [...document.querySelectorAll("#composer-ctx .ctx-x")]) b.click(); const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400); };
+/** The one reason Edit and Restore to draft give while the draft is occupied (ruling R5-D, P5-C extended). */
+const T24_WHY = (what) => `Edit and Restore to draft are off while the draft holds ${what}: send or clear it first`;
+const T24_WHAT = "Put the kept message back into the field; press Send to send it as a new request";
+
+await t3section("Task 24 (005-03): Up never recalls a generated About line; this console's own send comes back with its chip, judged like any chip", async () => {
+	t24log("recall");
+	await t11page();
+	await ev(`window.__mock.sendMode("ok")`);
+	const u = (await t16rows()).find((x) => x.name === "web-01")?.uuid ?? null;
+	await t24ask([u]);
+	const sentText = await t20send("t24 recall me");
+	await wait(800);
+	// The guest is replaced by a new one under the same name, and a fleet read lands.
+	const u2 = await ev(`window.__mock.replaceVm(${JSON.stringify(u)})`);
+	await t16wake(async () => (await t16rows()).some((r) => r.uuid === u2)); await wait(400);
+	// (a) Up into the empty draft, then Enter.
+	await t24empty(); await t24up();
+	const a = await t24state(), n0 = await t24sends();
+	await t24enter();
+	const n1 = await t24sends();
+	check("Task 24 (005-03 a): Up after the guest was replaced recalls the typed text alone (no 'About:', no uuid) and rebuilds the send's chip by its uuid, marked removed; Send is off",
+		typeof sentText === "string" && sentText.startsWith(`About: "web-01" (uuid ${u})\n`) && a.value === "t24 recall me" && !a.value.includes("About:") && !a.value.includes(u)
+		&& a.chips.length === 1 && a.chips[0].uuid === u && a.chips[0].mark === "removed" && a.sendOff === true, JSON.stringify({ sentText, a, u }));
+	check("Task 24 (005-03 a): Enter then sends nothing (the removed chip blocks it)", n1 === n0, JSON.stringify({ n0, n1 }));
+	// (b) The new web-01 chipped through Ask first (no typing), then Up: the draft is occupied, so Up recalls nothing into it.
+	await t24empty(); await t24ask([u2]); await t24up();
+	const b = await t24state();
+	await t24enter();
+	const n2 = await t24sends(), twoAbout = await ev(`window.__mock.sendLog.some((x) => (x.text.match(/^About: /gm) ?? []).length > 1)`);
+	check("Task 24 (005-03 b): with the new web-01 already chipped through Ask, Up leaves the occupied draft alone (field empty, the new guest's chip alone); Enter sends nothing and no send ever carried two About lines",
+		b.value === "" && b.chips.length === 1 && b.chips[0].uuid === u2 && n2 === n1 && twoAbout === false, JSON.stringify({ b, n1, n2, twoAbout }));
+	// (c) No chips on the draft: Up, remove the recalled (removed) chip, Enter: exactly the typed text goes out.
+	await t24empty(); await t24up();
+	const c0 = await t24state();
+	await ev(`(document.querySelector("#composer-ctx .ctx-chip .ctx-x")?.click(), true)`); await wait(300);
+	await t24enter();
+	const c1 = { n: await t24sends(), last: await t24last() };
+	check("Task 24 (005-03 c): with no chips on the draft, Up then removing the recalled removed chip sends exactly the typed text (no About line, no obsolete uuid)",
+		c0.chips.length === 1 && c0.chips[0].mark === "removed" && c1.n === n2 + 1 && c1.last === "t24 recall me", JSON.stringify({ c0, c1 }));
+	// (d) A message from another client (the CLI, MCP) arrives on the stream carrying an About line: Up recalls its text only.
+	await wait(2000); await t24empty();
+	await ev(`window.__mock.streamRun("ops", [{ at: 0, entries: [{ role: "user", text: ${JSON.stringify(`About: "web-01" (uuid ${u})\nt24 from the cli`)} }] }])`); await wait(900);
+	await t24up();
+	const d = await t24state();
+	await t24enter();
+	const d1 = await t24last();
+	check("Task 24 (005-03 d): a CLI or MCP message's About line is never recalled: Up gives its text alone, with no chip, and Enter sends that text alone",
+		d.value === "t24 from the cli" && d.chips.length === 0 && d1 === "t24 from the cli", JSON.stringify({ d, d1 }));
+	// (e) As after a reload: recall seeded from a fresh view's backlog (a conversation this page has not opened yet, whose last owner
+	// message carries an About line naming the replaced guest's uuid).
+	await wait(2000); await t24empty();
+	await ev(`window.__mock.streamRun("triage", [{ at: 0, entries: [{ role: "user", text: ${JSON.stringify(`About: "web-01" (uuid ${u})\nt24 from the backlog`)} }] }])`); await wait(400);
+	await t9open("triage", 1500); await t24empty(); await t24up();
+	const e = await t24state();
+	await t24enter();
+	const e1 = await ev(`window.__mock.sendLog.at(-1) ?? null`);
+	check("Task 24 (005-03 e): recall seeded from a fresh view's backlog (as after a reload) is the text alone: no About line, no chip; Enter sends no obsolete uuid",
+		e.value === "t24 from the backlog" && e.chips.length === 0 && e1?.conv === "triage" && e1?.text === "t24 from the backlog", JSON.stringify({ e, e1 }));
+	await wait(2000); await t24empty(); await t9ops(); await clearComposer();
+});
+
+await t3section("Task 24 (005-04, rename): Edit and Restore to draft are off while the draft holds text or guests (one reason); on an empty draft each restores the kept message's own text and chip alone", async () => {
+	t24log("occupied");
+	await t11page();
+	const rows = await t16rows();
+	const u = rows.find((x) => x.name === "web-01")?.uuid ?? null, w2 = rows.find((x) => x.name === "web-02")?.uuid ?? null;
+	const seed = async () => {
+		await wait(600); // (a save still due from the last edit lands first: the page's pagehide would write it over the seed)
+		await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "", ctx: [], at: Date.now(), kept: { text: 'About: "web-01" (uuid ${u})\\nt24 reboot it tonight', ctx: [{ uuid: ${JSON.stringify(u)}, name: "web-01" }], why: "withdrawn" } } })), true)`);
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500); await t9ops();
+	};
+	const press = async (sel) => { await ev(`(document.querySelector("${sel}").focus(), true)`); await key("Enter"); await wait(300); await ev(`(document.querySelector("${sel}").click(), true)`); await wait(300); };
+	const res = {};
+	for (const [name, sel] of [["edit", "#sent-edit"], ["restore", "#send-again"]]) {
+		t24log(`occupied: ${name}`);
+		await seed();
+		const e0 = await t24state();
+		await t24ask([w2]);
+		const g = await t24state();
+		await press(sel);
+		const g1 = await t24state();
+		await t11type("t24 typed"); await wait(400);
+		const tg = await t24state();
+		await t24empty();
+		await ev(`(document.querySelector("${sel}").focus(), true)`); await key("Enter"); await wait(400);
+		res[name] = { e0, g, g1, tg, r: await t24state() };
+		await t24empty();
+	}
+	for (const [name, x] of Object.entries(res)) {
+		check(`Task 24 (005-04 ${name}): with a guest chipped through Ask (no text), Edit and Restore to draft are both off, each described '${T24_WHY("guests")}'`,
+			x.g.edit.off && x.g.again.off && x.g.edit.desc === T24_WHY("guests") && x.g.again.desc === T24_WHY("guests"), JSON.stringify(x.g));
+		check(`Task 24 (005-04 ${name}): pressing it then (Enter and a click) changes nothing: the draft keeps the new guest's chip alone, the message stays kept`,
+			x.g1.chips.length === 1 && x.g1.chips[0].uuid === w2 && x.g1.value === "" && x.g1.sent === "t24 reboot it tonight", JSON.stringify(x.g1));
+		check(`Task 24 (005-04 ${name}): with text and a guest, both say '${T24_WHY("text and guests")}'`,
+			x.tg.edit.off && x.tg.again.off && x.tg.edit.desc === T24_WHY("text and guests") && x.tg.again.desc === T24_WHY("text and guests"), JSON.stringify(x.tg));
+		check(`Task 24 (005-04 ${name}): once the draft is cleared, it restores the kept message's own text and its own chip alone (never merged), and the kept message ends`,
+			x.r.value === "t24 reboot it tonight" && x.r.chips.length === 1 && x.r.chips[0].uuid === u && x.r.more === null && x.r.sent === null, JSON.stringify(x.r));
+	}
+	const e0 = res.restore?.e0;
+	check("Task 24 (rename): the button reads 'restore to draft'; on an empty draft it is on, its title and description 'Put the kept message back into the field; press Send to send it as a new request'",
+		!!e0 && e0.again.shown && !e0.again.off && e0.again.text === "restore to draft" && e0.again.title === T24_WHAT && e0.again.desc === T24_WHAT && !e0.edit.off, JSON.stringify(e0));
+	// At the cap: 20 other guests chipped; the kept guest must never land among the guests left out.
+	t24log("occupied: 20 chips");
+	await seed();
+	const twenty = (await t16rows()).filter((x) => x.name !== "web-01").slice(0, 20).map((x) => x.uuid);
+	await t24ask(twenty);
+	const f0 = await t24state();
+	await press("#sent-edit"); await press("#send-again");
+	const f1 = await t24state();
+	check("Task 24 (005-04, 20 chips): with 20 guests chipped, Edit and Restore to draft are off with the reason, and pressing them leaves the 20 chips, no guest left out (no 'Not included: web-01'), the message kept",
+		f0.chips.length === 20 && f0.edit.off && f0.again.off && f0.again.desc === T24_WHY("guests") && f1.chips.length === 20 && !f1.chips.some((c) => c.uuid === u) && f1.more === null && f1.sent === "t24 reboot it tonight",
+		JSON.stringify({ f0: { n: f0.chips.length, edit: f0.edit, again: f0.again }, f1: { n: f1.chips.length, more: f1.more, sent: f1.sent } }));
+	await t24empty();
+	await ev(`(document.querySelector("#send-again").focus(), true)`); await key("Enter"); await wait(400);
+	const f2 = await t24state();
+	check("Task 24 (005-04, 20 chips): cleared, Restore to draft brings back the kept guest alone (one chip, nothing left out)",
+		f2.value === "t24 reboot it tonight" && f2.chips.length === 1 && f2.chips[0].uuid === u && f2.more === null, JSON.stringify(f2));
+	await clearComposer();
+});
+
+await t3section("Task 24 (hypothesis 2): a stored guest draft on a view that reads no fleet asks for its own read: 'checking guests…' while it is out, then removed; 'not checked' when it fails", async () => {
+	const rnd = crypto.randomUUID(); // (a guest the fixtures do not hold: destroyed since the draft was stored)
+	const seedH2 = `(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "t24 h2 words", ctx: [{ name: "web-01", uuid: ${JSON.stringify(rnd)} }], at: Date.now() } })), true)`;
+	t24log("h2: read held");
+	await wait(600); await ev(seedH2); // (after the last section's due save, which pagehide would write over the seed)
+	await go(`file://${MOCK}#theme=atlas&tab=host&dock=agent&conv=ops&fleetdelay=4000`, 1500);
+	const h0 = await t24state(), n0 = await t24sends();
+	await t24enter();
+	const n1 = await t24sends();
+	await wait(4200);
+	const h1 = { ...(await t24state()), reads: await ev(`window.__mock.apiCount("/api/view/vms")`) };
+	check("Task 24 (H2): opened on the host view with a stored chip, the composer's own fleet read is out: Send is off, described 'Send is off: checking guests…', and the line says 'checking guests…'",
+		h0.value === "t24 h2 words" && h0.chips.length === 1 && h0.chips[0].uuid === rnd && h0.sendOff === true && h0.sendWhy === "Send is off: checking guests…" && /checking guests…/.test(h0.line ?? ""), JSON.stringify(h0));
+	check("Task 24 (H2): Enter while the guests are being checked sends nothing", n1 === n0, JSON.stringify({ n0, n1 }));
+	check("Task 24 (H2): once that one read answers, the chip says removed and blocks Send as today (one fleet read, none issued twice)",
+		h1.chips[0]?.mark === "removed" && h1.sendOff === true && /remove the chip marked removed/.test(h1.sendWhy) && h1.reads === 1, JSON.stringify(h1));
+	t24log("h2: read failed");
+	await ev(seedH2);
+	await go(`file://${MOCK}#theme=atlas&tab=host&dock=agent&conv=ops&fleetdelay=3000`, 800);
+	await ev(`window.__mock.failGet("/api/view/vms", 502)`);
+	await wait(3600);
+	const f = await t24state();
+	check("Task 24 (H2): when the read fails the chip says 'not checked' (on screen and in its ×'s accessible name), Send stays on and its description says the guests could not be checked",
+		f.chips.length === 1 && f.chips[0].mark === "not checked" && / · not checked$/.test(f.chips[0].vis) && /not checked/.test(f.chips[0].x) && f.sendOff === false && /could not be checked/.test(f.sendWhy), JSON.stringify(f));
+	await t24enter(); await wait(300);
+	const sentF = await t24last();
+	check("Task 24 (H2): sent unchecked, the guest's uuid still travels in the About line", sentF === `About: "web-01" (uuid ${rnd})\nt24 h2 words`, JSON.stringify(sentF));
+	await ev(`window.__mock.failGet("/api/view/vms", 0)`);
+	await wait(1500); await clearComposer();
+});
+// ---- TASK 24 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 

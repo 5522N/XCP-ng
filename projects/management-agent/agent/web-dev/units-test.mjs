@@ -495,6 +495,62 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	}
 }
 
+// ---- Atlas Task 24 (Codex 005-03, 005-04, hypothesis 2): recall without a generated "About:" line, the occupied draft, the "not
+// checked" chip mark. drafts.js holds the pure rules; composer.js only applies them.
+{
+	const D = await import("../web/drafts.js");
+	const UA = "0000000a-0000-4000-8000-00000000000a", UB = "0000000b-0000-4000-8000-00000000000b";
+	const has = (name) => typeof D[name] === "function";
+	check("t24 drafts: recallText, typedOf, ownRecall, entryRecall, newerRecall and occupiedWords are exported functions",
+		["recallText", "typedOf", "ownRecall", "entryRecall", "newerRecall", "occupiedWords"].every(has), ["recallText", "typedOf", "ownRecall", "entryRecall", "newerRecall", "occupiedWords"].filter((n) => !has(n)).join());
+	if (["recallText", "typedOf", "ownRecall", "entryRecall", "newerRecall", "occupiedWords"].every(has)) {
+		// recallText: every leading generated line ("About: " up to its newline) goes, so neither the line nor a uuid from it reaches
+		// the field; a two-line About (the old double-About sends) loses both; a lone "About: x" with no newline was typed: kept whole.
+		const wire = D.wireText([{ uuid: UA, name: "web-01" }], "recall me");
+		check("t24 recallText: the wire text of a send about a guest recalls as the typed text alone (no About line, no uuid)",
+			D.recallText(wire) === "recall me" && !D.recallText(wire).includes(UA), JSON.stringify(D.recallText(wire)));
+		check("t24 recallText: two leading About lines (an old double-About send) both go; a later line starting 'About: ' stays",
+			D.recallText(`About: "b" (uuid ${UB})\nAbout: "a" (uuid ${UA})\nfirst\nAbout: later`) === "first\nAbout: later");
+		check("t24 recallText: an older unquoted About line (another client's) goes too; plain text and a lone 'About: x' line are kept whole",
+			D.recallText("About: web-01\nhi") === "hi" && D.recallText("plain words") === "plain words" && D.recallText("About: the weather") === "About: the weather" && D.recallText(null) === "");
+		// typedOf moved from composer.js (the typed part of a pending or kept message).
+		check("t24 typedOf: the typed part of a message sent about a guest", D.typedOf({ text: wire, ctx: [{ uuid: UA, name: "web-01" }] }) === "recall me");
+		// The recall records: this page's own send keeps its chips (rebuilt as chips, judged like any chip); a transcript entry (CLI,
+		// MCP, a reload's backlog) is text only, never chips.
+		const own = D.ownRecall({ text: wire, ctx: [{ uuid: UA, name: "web-01" }] }, 5);
+		const echo = D.entryRecall({ id: 5, role: "user", text: wire });
+		check("t24 ownRecall: own send → its typed text and its own chips (copies), with its entry id",
+			own.typed === "recall me" && own.ctx.length === 1 && own.ctx[0].uuid === UA && own.entry === 5 && own.own === true, JSON.stringify(own));
+		check("t24 entryRecall: a transcript entry → its text without the About line and no chips", echo.typed === "recall me" && echo.ctx.length === 0 && echo.entry === 5, JSON.stringify(echo));
+		// Whatever order the agent's reply and the stream's echo of the same send arrive in, the own record (with chips) wins; a newer
+		// entry of another client wins over both; an older backlog entry never replaces a newer record.
+		const replyFirst = D.newerRecall(D.newerRecall(null, own), echo), echoFirst = D.newerRecall(D.newerRecall(null, echo), own);
+		const later = D.newerRecall(own, D.entryRecall({ id: 6, role: "user", text: "from the cli" })), older = D.newerRecall(own, D.entryRecall({ id: 4, role: "user", text: "older" }));
+		const atSend = D.ownRecall({ text: wire, ctx: [{ uuid: UA, name: "web-01" }] }); // (no entry yet: the send is out)
+		check("t24 newerRecall: the reply first or the echo first, the own send's chips are kept",
+			replyFirst.ctx.length === 1 && echoFirst.ctx.length === 1 && replyFirst.own && echoFirst.own, JSON.stringify({ replyFirst, echoFirst }));
+		check("t24 newerRecall: a newer entry (another client) wins; an older backlog entry never replaces a newer record; a send out now wins over an entry",
+			later.typed === "from the cli" && later.ctx.length === 0 && older === own && D.newerRecall(echo, atSend) === atSend, JSON.stringify({ later, older }));
+		// occupiedWords: what occupies a draft (Edit, Restore to draft and Up are off while any does), in one wording.
+		const g = { uuid: UA, name: "web-01" }, sc = { name: "the host", scope: true };
+		check("t24 occupiedWords: an empty draft (blank text too) is not occupied", D.occupiedWords({ text: "  \n", ctx: [], left: [] }) === null && D.occupiedWords({ text: "", ctx: [] }) === null);
+		check("t24 occupiedWords: text → 'text'; guest chips or guests left out → 'guests'; both → 'text and guests'; scope chips alone → 'context'",
+			D.occupiedWords({ text: "x", ctx: [], left: [] }) === "text" && D.occupiedWords({ text: "", ctx: [g], left: [] }) === "guests" && D.occupiedWords({ text: "", ctx: [], left: [g] }) === "guests"
+			&& D.occupiedWords({ text: "x", ctx: [g], left: [] }) === "text and guests" && D.occupiedWords({ text: "", ctx: [sc], left: [] }) === "context"
+			&& D.occupiedWords({ text: "x", ctx: [g, sc], left: [] }) === "text, guests and context");
+	}
+	// chipMark's fourth argument (ruling R5-B): the composer's fleet answer is "current", a read is out ("checking") or none is
+	// current and none is out ("unchecked"): an unchecked guest chip says "not checked"; a uuid a loaded read lacked stays removed.
+	const rows = [{ uuid: UB, name: "web-02" }];
+	check("t24 chipMark: no current fleet answer and none out → a guest chip says 'not checked'; while a read is out it says nothing",
+		D.chipMark({ uuid: UB, name: "web-02" }, [], false, "unchecked") === "not checked" && D.chipMark({ uuid: UB, name: "web-02" }, [], false, "checking") === null
+		&& D.chipMark({ uuid: UB, name: "web-02" }, rows, true, "unchecked") === "not checked");
+	check("t24 chipMark: a uuid an earlier good read lacked stays 'removed' whatever the check state; scope and name-only chips are unaffected; 'current' is today's rule",
+		D.chipMark({ uuid: UA, name: "web-01" }, rows, true, "unchecked") === "removed" && D.chipMark({ uuid: UA, name: "web-01" }, rows, true, "checking") === "removed"
+		&& D.chipMark({ name: "the host", scope: true }, [], false, "unchecked") === null && D.chipMark({ name: "x", unknown: true }, [], false, "unchecked") === "identity unknown"
+		&& D.chipMark({ uuid: UA, name: "web-01" }, rows, true, "current") === "removed" && D.chipMark({ uuid: UB, name: "web-02" }, rows, true) === null);
+}
+
 // ---- Atlas Task 15: the two wave A unit suites run as part of this one (one command for the "pure web modules" row) ----------------
 // richtext-units-test.mjs (Task 12: parseRich, linkTarget, langOf, tokenise) and chartblock-units-test.mjs (Task 14: the chart
 // spec, caption, window, budget, coverage and load with a fake fetch) keep their own files and can still run alone; here each runs
