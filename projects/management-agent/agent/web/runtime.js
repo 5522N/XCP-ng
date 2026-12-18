@@ -299,6 +299,11 @@ function relayout() {
 		const over = () => { const edge = box.getBoundingClientRect().right + 0.5; return box.scrollWidth > box.clientWidth || inRow.some((c) => !c.hidden && !c.classList.contains("chip-off") && c.getBoundingClientRect().right > edge); };
 		paintMore(more, off);
 		for (const step of steps) { if (!over()) break; step(); }
+		// (ruling P5-B: +N names every folded kind; when that longer label itself pushes the header past its width, as at 1180 px
+		// with every chip folded, +N shows the kinds as glyph and count only, "+7 · ✕ 1 · ▲ 1 · ● 2"; the words stay in its spoken
+		// name and title)
+		const top = box.closest(".top");
+		if (off.length && top && top.scrollWidth > top.clientWidth + 1) paintMore(more, off, true);
 		paintOverflow(chips.filter((c) => off.includes(c)));
 		if (!off.length) showOverflow(false);
 		const shown = (e) => !!e && e.isConnected && e.getClientRects().length > 0;
@@ -313,15 +318,20 @@ function relayout() {
 }
 /** +N: hidden with nothing folded; else "+N", then each folded kind that is not plain status, worst first, as a glyph, a count and
  *  a word ("+3 · ▲ 1 warning"; ruling P5-B: "+6 · ✕ 1 alert · ▲ 2 warnings", never only the worst kind when it hides others too);
- *  its colour class is the worst kind's; its spoken name (A11Y-9) counts the same ("6 more status chips, 1 alert, 2 warnings").
+ *  its colour class is the worst kind's; its spoken name (A11Y-9) and title count the same ("6 more status chips, 1 alert, 2
+ *  warnings"). `compact` (relayout, when the label itself would push the header too wide): several kinds as glyph and count only.
  *  Plain status is counted only in "+N". Text written only on change. */
-function paintMore(more, off) {
+function paintMore(more, off, compact = false) {
 	const hide = !off.length;
 	if (more.hidden !== hide) more.hidden = hide;
 	const worst = off.reduce((m, c) => Math.max(m, severity(c)), 0);
 	const kinds = [3, 2, 1].map((sev) => { const k = off.filter((c) => severity(c) === sev).length; return k ? { sev, what: `${k} ${SEV_WORD[sev]}${k > 1 && sev > 1 ? "s" : ""}` } : null; }).filter(Boolean);
-	const text = [`+${off.length}`, ...kinds.map((x) => `${SEV_GLYPH[x.sev]} ${x.what}`)].join(" · ");
+	// (compact, several kinds only: glyph and count, the header has no room for the words; one kind keeps its word as before)
+	const short = compact && kinds.length > 1;
+	const text = [`+${off.length}`, ...kinds.map((x) => (short ? `${SEV_GLYPH[x.sev]} ${x.what.split(" ")[0]}` : `${SEV_GLYPH[x.sev]} ${x.what}`))].join(" · ");
 	if (more.textContent !== text) more.textContent = text;
+	const title = `Status chips that do not fit the header${kinds.length ? `: ${kinds.map((x) => x.what).join(", ")}` : ""}`;
+	if (more.title !== title) more.title = title;
 	const cls = `tag ${SEV_CLS[worst]} chip-more`;
 	if (more.className !== cls) more.className = cls;
 	const label = `${off.length} more status chip${off.length === 1 ? "" : "s"}${kinds.map((x) => `, ${x.what}`).join("")}`;
