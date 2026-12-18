@@ -12,27 +12,33 @@
 // never written back over an accepted one; a pending send that storage refused to hold lives only here and is never dropped.
 //
 // Sends. A send POSTs the chips' "About:" line and the text (drafts.js wireText) with a request id made ONCE (crypto.randomUUID())
-// and kept in the draft's pending send until it settles. Task 18 (Codex H1, ST-7): a send settles ONLY on the transcript entry its
+// and kept in the draft's pending send until it settles. Task 22 (Codex hypothesis 4): at Send the field clears to an empty NEXT
+// draft (its chips too); the submitted message is shown read-only above the field (#sent-box: its state word and text) until it
+// settles, so text typed meanwhile is only ever the next message and nothing already delivered can ride along in a later Send.
+// Task 18 (Codex H1, ST-7): a send settles ONLY on the transcript entry its
 // OWN request id maps to, as the agent reads it from pi-durable's submission record (the POST's reply { state, entry? }, or
 // GET /api/conversations/<name>/requests/<id>; drafts.js sendOutcome). No text is ever compared: another tab's, the CLI's or MCP's
 // message with the same words has another request id and settles nothing here, and an earlier accepted send of the same text
 // cannot settle a later one. (The floor read before each POST and the one-entry-one-send ledger, which the text match needed, are
-// gone with it.) The send's state belongs to the conversation it was sent to, never to the view on show (spec Review Focus 4):
-//   sending   the POST is out: the text stays in the field (marked), the send button is off
-//   queued    shown "sending · queued": the agent has the send but has not placed it in the transcript yet (the conversation was
-//             busy). The text stays marked, Check is offered (it asks the agent again), Retry is not (the agent has it already).
-//   accepted  the request id maps to an entry: in the POST's reply, in Check's answer, or in the lookup a new user entry on the
-//             conversation's stream starts (one lookup at a time per conversation; whichever comes first: a later failure of the
-//             same POST changes nothing). The field clears, except for text typed while the send was out, which stays as the next
-//             draft (drafts.js nextDraftText); the chips clear unless they changed meanwhile.
-//   unknown   the POST failed without an answer (network, a time-out, or a 5xx after which the agent may have recorded it), or the
-//             page went away while it was out. "unknown: not known whether it arrived", with Check (asks the agent for the request
-//             id) and Retry (the SAME request id and text: pi-durable treats a repeated request id as the same submission, so a send
-//             that did arrive is not recorded twice).
-// A 4xx is a definite refusal: not sent, the text stays, the line says why ("not sent: …"). So is a send the agent reports withdrawn
-// (it ended before it was ever placed; a Retry with the same id could not deliver it, so Send makes a new one). While a send is out,
-// queued or unknown the conversation takes no new send: Check or Retry the one already out (there is no "give up": the owner may
-// Retry until the agent answers, which settles it either way).
+// gone with it.) The send's state belongs to the conversation it was sent to, never to the view on show (spec Review Focus 4).
+// The bar's line (Task 22, the review's wording; the latest outcome always leads it):
+//   sending   "Sending…": the POST is out; the send button is off.
+//   queued    "Queued by agent · awaiting placement": the agent has the send but has not placed it in the transcript yet (the
+//             conversation was busy). Check is offered (it reads this send's own request record), Retry is not (the agent has it).
+//   accepted  "Added to conversation": the request id maps to an entry: in the POST's reply, in Check's answer, or in the lookup a
+//             new user entry on the conversation's stream starts (one lookup at a time per conversation; whichever comes first: a
+//             later failure of the same POST changes nothing). The submitted line goes; the field is untouched (the next draft).
+//   unknown   "Delivery unknown · check status": the POST failed without an answer (network, a time-out, or a 5xx after which the
+//             agent may have recorded it), or the page went away while it was out. Check (asks the agent for the request id) and
+//             Retry (the SAME request id and the SAME stored text: pi-durable treats a repeated request id as the same submission,
+//             so a send that did arrive is not recorded twice).
+//   withdrawn "Withdrawn before delivery · draft kept": it ended before it was ever placed; a Retry with the same id could not
+//             deliver it. The message is kept read-only (stored with the draft) and "Send again" puts it back in the field, on the
+//             owner's click only; the next Send makes a NEW request id.
+//   refused   "Not sent: <reason> · draft kept": a 4xx, a definite refusal; kept and offered again as for withdrawn.
+// A Check's result replaces the state's words ("Still queued by agent · awaiting placement", "Not found: …", "Check failed: … ·
+// delivery still unknown"). While a send is out, queued or unknown the conversation takes no new send: Check or Retry the one
+// already out (there is no "give up": the owner may Retry until the agent answers, which settles it either way).
 //
 // Context chips (Task 20, Codex 004-03; the kinds in drafts.js): a guest chip is keyed by its UUID end to end (the fleet's ticks,
 // the Inspector's and the scene card's Ask pass { uuid, name }), and the About line names it with its full uuid. Two guests of one
@@ -56,7 +62,7 @@ import { $, h, api, ApiError, hooks } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { onEntries } from "./chat-logic.js";
 import { sendMessage, readOnlyLine, openConversation, currentConversation } from "./chat.js";
-import { createDrafts, wireText, nextDraftText, sendOutcome, DRAFT_KEY, askChip, chipKey, addChips, omissionLine, chipMark } from "./drafts.js";
+import { createDrafts, wireText, sendOutcome, DRAFT_KEY, askChip, chipKey, addChips, omissionLine, chipMark } from "./drafts.js";
 import { fleet } from "./model.js";
 
 /** The draft is written this long after the last input. */
@@ -70,18 +76,23 @@ const MIN_ROWS = 3, MAX_ROWS = 12;
  *  answers when it has the submission), so 30 s is long for a working agent. */
 const POST_TIMEOUT_MS = 30_000, CHECK_TIMEOUT_MS = 15_000;
 
+// Task 22 (Codex 004-06, the review's wording, adopted verbatim in the disposition): each line LEADS with the latest outcome, so a
+// Check result replaces the earlier explanation instead of being appended where the ellipsis would cut it. The whole line is also
+// the title of #send-line and the description (aria-describedby) of Check, Retry and Send again, so it is reachable by keyboard.
 const LINES = {
-	sending: "sending…",
-	queued: "sending · queued: the agent has it and will take it in turn",
-	stillQueued: "still queued",
-	accepted: "accepted: the agent has it",
-	unknown: "unknown: not known whether it arrived",
-	checking: "checking whether it arrived…",
-	notFound: "not found: it has not arrived; Retry sends it again with the same request id",
-	withdrawn: "not sent: the agent withdrew it before it reached the conversation; send it again",
+	sending: "Sending…",
+	queued: "Queued by agent · awaiting placement",
+	stillQueued: "Still queued by agent · awaiting placement",
+	accepted: "Added to conversation",
+	unknown: "Delivery unknown · check status",
+	checking: "Checking this send's request record…",
+	notFound: "Not found: it has not arrived · Retry sends it again with the same request id",
+	withdrawn: "Withdrawn before delivery · draft kept",
 	draftFailed: "draft not saved",
 	removed: "remove the chip marked removed to send", // (Task 20: short, the line never wraps)
 };
+/** Task 22: the short state word of the submitted message's read-only line (above the field). */
+const SENT_WORD = { sending: "sending", queued: "queued", unknown: "unknown", withdrawn: "withdrawn", refused: "not sent" };
 
 /** The sign-out marker (final review C3: TRI-6, SEC-1): clearDrafts writes a stamp here ({ at, id }: its time and a fresh random
  *  id) before it removes the drafts, so OTHER open tabs (a storage event) stop writing drafts too, and a tab that missed the event
@@ -106,7 +117,8 @@ const drafts = createDrafts(store, () => Date.now());
 
 /** conversation → { text, ctx, pending? }: this page's copy of each draft (loaded from storage on first use). */
 const mem = new Map();
-/** conversation → "accepted" | { note }: what the line says when no send is pending (accepted, or a refusal's reason). */
+/** conversation → "accepted": the last send was added to the conversation (until the owner types again). (A refusal or a
+ *  withdrawal is kept with the draft since Task 22: draft.kept.) */
 const outcome = new Map();
 /** conversation → the request id of the POST out now. A pending send without one here is unknown. */
 const inflight = new Map();
@@ -135,7 +147,7 @@ function draftOf(c) {
 	let d = mem.get(c);
 	if (!d) {
 		const s = drafts.get(c);
-		d = s ? { text: s.text, ctx: s.ctx, left: s.left ?? [], ...(s.pending ? { pending: loaded(s.pending) } : {}) } : { text: "", ctx: [], left: [] };
+		d = s ? { text: s.text, ctx: s.ctx, left: s.left ?? [], ...(s.pending ? { pending: loaded(s.pending) } : {}), ...(s.kept ? { kept: s.kept } : {}) } : { text: "", ctx: [], left: [] };
 		mem.set(c, d);
 	}
 	return d;
@@ -158,7 +170,7 @@ function persist(c) {
 	if (closed || c === null) return;
 	if (signedOutSince()) { stopWriting(); return; }
 	const d = draftOf(c);
-	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, left: d.left ?? [], at: Date.now(), ...(d.pending ? { pending: d.pending } : {}) });
+	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, left: d.left ?? [], at: Date.now(), ...(d.pending ? { pending: d.pending } : {}), ...(d.kept ? { kept: d.kept } : {}) });
 	// (Task 18 carry: a pending send storage refused lives only in this page's memory: onStorage never drops it)
 	if (saveFailed && d.pending) unsaved.add(c); else unsaved.delete(c);
 	paintState();
@@ -199,48 +211,96 @@ function followRenames(d) {
 }
 
 // ---- state ---------------------------------------------------------------------------------------------------------------------
-/** The send state of a conversation: "idle" | "sending" | "queued" | "accepted" | "unknown". */
+/** The send state of a conversation: "idle" | "sending" | "queued" | "accepted" | "unknown", or (Task 22) "withdrawn" | "refused":
+ *  a submitted message that was not delivered and is kept, read-only, until the owner takes it back with Send again. */
 export function sendState(c) {
 	const d = draftOf(c);
 	if (d.pending) return inflight.get(c) === d.pending.request_id ? "sending" : d.pending.state === "queued" ? "queued" : "unknown";
+	if (d.kept) return d.kept.why === "withdrawn" ? "withdrawn" : "refused";
 	return outcome.get(c) === "accepted" ? "accepted" : "idle";
 }
+/** Task 22 (Codex hypothesis 4): the message a conversation's submitted line shows: the pending send, else a kept one. */
+const submittedOf = (d) => d.pending ?? d.kept ?? null;
 
-/** Paint the bar for the open conversation: the state line, Check and Retry, "draft not saved", the send button. */
+/** The bar's line for a state and a Check result `ck` (true: a Check is out; a string: its result), leading with the LATEST
+ *  outcome (Task 22, Codex 004-06): a Check result replaces the state's explanation rather than being appended after it. */
+function lineFor(state, ck, d) {
+	if (state === "sending") return LINES.sending;
+	if (state === "queued") return ck === true ? LINES.checking : ck === LINES.stillQueued ? ck : typeof ck === "string" ? `${ck} · still queued by agent` : LINES.queued;
+	if (state === "unknown") return ck === true ? LINES.checking : ck === LINES.notFound ? ck : typeof ck === "string" ? `${ck} · delivery still unknown` : LINES.unknown;
+	if (state === "withdrawn") return LINES.withdrawn;
+	if (state === "refused") return `Not sent: ${d.kept?.note ?? "refused"} · draft kept`;
+	if (state === "accepted") return LINES.accepted;
+	return "";
+}
+
+/** Paint the bar for the open conversation: the submitted message's line, the state line, Check, Retry and Send again, "draft not
+ *  saved", the send button. */
 function paintState() {
 	if (!P || conv === null) return;
 	const state = sendState(conv), ro = Boolean(readOnlyLine(conv)), d = draftOf(conv);
 	// (Task 20: a removed guest's chip blocks the send, with the reason as text; an Ask past the cap names what was left out.)
 	const block = !ro && hasRemoved(d) ? LINES.removed : null;
 	const omit = ro ? null : omissionLine(d.ctx.length, d.left?.length ?? 0);
-	const form = $("#composer"), line = $("#send-line"), chk = $("#send-check"), rty = $("#send-retry"), dl = $("#draft-line"), hint = $("#composer-hint");
+	const form = $("#composer"), line = $("#send-line"), chk = $("#send-check"), rty = $("#send-retry"), again = $("#send-again"), dl = $("#draft-line"), hint = $("#composer-hint");
 	form.dataset.send = state;
-	const ck = checks.get(conv), note = outcome.get(conv)?.note;
-	let text = "";
-	if (state === "sending") text = LINES.sending;
-	else if (state === "queued") text = ck === true ? `${LINES.queued} · ${LINES.checking}` : typeof ck === "string" ? `${LINES.queued} · ${ck}` : LINES.queued;
-	else if (state === "unknown") text = ck === true ? LINES.checking : typeof ck === "string" ? `${LINES.unknown} · ${ck}` : LINES.unknown;
-	else if (state === "accepted") text = LINES.accepted;
-	else if (note) text = note;
-	if (state === "idle" || state === "accepted") text = [block, text, omit].filter(Boolean).join(" · ");
+	const ck = checks.get(conv);
+	// (Task 22: no send out (idle, accepted, withdrawn, refused): the outcome leads, then the DRAFT's own conditions; only those may
+	// wrap the line (ruling T20-W). While a send is out the draft's conditions wait: Send is off anyway.)
+	const out = !d.pending;
+	let text = lineFor(state, ck, d);
+	if (out) text = [text, block, omit].filter(Boolean).join(" · ");
 	// (final review D2, A11Y-2: #send-line and #draft-line are role="status": a text written again, even the same text, may be
 	// read out again, so each is written only when it changes; persist() repaints after every debounced save.)
 	if (line.textContent !== text) line.textContent = text;
+	if (line.title !== text) line.title = text; // (Task 22: the whole line on hover too; keyboard users get it through aria-describedby)
 	if (line.hidden !== !text) line.hidden = !text;
 	// (fix round 1: only the draft's own line, a removed chip's reason or the omission, may wrap; send states stay one line, C5)
-	line.classList.toggle("wrap", (state === "idle" || state === "accepted") && Boolean(block || omit));
-	line.classList.toggle("bad", state === "unknown" || Boolean(note && state === "idle") || Boolean(block && (state === "idle" || state === "accepted")));
-	const had = document.activeElement === chk || document.activeElement === rty;
+	line.classList.toggle("wrap", out && Boolean(block || omit));
+	line.classList.toggle("bad", state === "unknown" || state === "withdrawn" || state === "refused" || (typeof ck === "string" && ck !== LINES.stillQueued) || Boolean(block && out));
+	const had = document.activeElement === chk || document.activeElement === rty || document.activeElement === again;
 	chk.hidden = state !== "unknown" && state !== "queued";
 	rty.hidden = state !== "unknown"; // (queued: the agent has it; a Retry would only name the same submission)
+	again.hidden = state !== "withdrawn" && state !== "refused";
 	// (final review D5, A11Y-5: Check and Retry hide when the send settles; a keyboard focus on one goes to the field, never to
 	// the page's body.)
-	if (had && chk.hidden) $("#prompt")?.focus({ preventScroll: true });
-	chk.disabled = rty.disabled = ck === true;
+	if (had && document.activeElement?.hidden) $("#prompt")?.focus({ preventScroll: true });
+	// (Task 22: while a Check is out Check and Retry are aria-disabled, not disabled: a disabled button drops the keyboard focus,
+	// and Check must keep it so its result is read where the owner is; a click meanwhile does nothing, check() refuses it.)
+	for (const b of [chk, rty]) { const v = ck === true ? "true" : "false"; if (b.getAttribute("aria-disabled") !== v) b.setAttribute("aria-disabled", v); }
 	dl.hidden = !saveFailed || ro;
 	if (dl.textContent !== LINES.draftFailed) dl.textContent = LINES.draftFailed;
 	if (hint) hint.hidden = !line.hidden || !dl.hidden;
 	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown" || Boolean(block);
+	paintSubmitted(ro ? null : submittedOf(d), state);
+}
+
+/**
+ * Task 22 (Codex hypothesis 4): the submitted message, read-only, above the field: its state word and its text (the typed part;
+ * the chips' About line is in the title). The field itself holds only the NEXT draft from the moment of Send, so nothing already
+ * delivered can ride along in a later Send. Shown while a send is out (sending, queued, unknown) and while a withdrawn or refused
+ * one is kept. It takes the field's first line (the field loses a row while it shows: grow), so the composer keeps ONE height
+ * across the send states (final review C5, ruling T20-W). The text is a read-only input: one line, keyboard-focusable, its whole
+ * text scrollable with the arrow keys and read out whole; line breaks shown as ↵.
+ */
+let boxShown = false;
+function paintSubmitted(p, state) {
+	const box = $("#sent-box"), word = $("#sent-state"), field = $("#sent-text");
+	if (!box || !word || !field) return;
+	const show = Boolean(p);
+	if (show) {
+		const w = SENT_WORD[state] ?? state;
+		if (word.textContent !== w) word.textContent = w;
+		const typed = typedOf(p), v = typed.replace(/\r?\n/g, " ↵ ");
+		if (field.value !== v) field.value = v;
+		if (field.title !== p.text) field.title = p.text;
+	} else if (field.value) field.value = "";
+	if (box.hidden !== !show) box.hidden = !show;
+	if (boxShown !== show) {
+		boxShown = show;
+		if (!show && document.activeElement === field) P.focus({ preventScroll: true });
+		grow();
+	}
 }
 
 /** The context chips of the open conversation, each with its remove button and its mark (Task 20: "name shared by N guests",
@@ -289,7 +349,9 @@ let M = null;
  *  measures nothing and keeps its rows until it is shown and focused or typed in. */
 function grow() {
 	if (!P) return;
-	if (!P.value) { P.rows = MIN_ROWS; return; }
+	// (Task 22: while the submitted line shows it stands in for the field's first row, so the field has one row fewer)
+	const lift = boxShown ? 1 : 0;
+	if (!P.value) { P.rows = MIN_ROWS - lift; return; }
 	if (!P.clientWidth) return;
 	if (!M) {
 		M = h("textarea", { class: `${P.className} composer-measure`, rows: "1", tabindex: "-1", "aria-hidden": "true", disabled: true });
@@ -304,7 +366,7 @@ function grow() {
 	// Final review C5 (A11Y-12, Codex 003-05): the field never takes more than a quarter of the window's height (at least MIN_ROWS),
 	// so on a short window or at 200 % zoom a long draft leaves the transcript usable room; past that the field scrolls.
 	const cap = Math.max(MIN_ROWS, Math.min(MAX_ROWS, Math.floor((innerHeight * 0.25 - pad) / lh)));
-	P.rows = Math.max(MIN_ROWS, Math.min(cap, need));
+	P.rows = Math.max(MIN_ROWS - lift, Math.min(cap - lift, need));
 }
 
 // ---- the open conversation -----------------------------------------------------------------------------------------------------
@@ -350,6 +412,11 @@ async function send() {
 	if (!text) return;
 	outcome.delete(c); checks.delete(c);
 	d.pending = { request_id: crypto.randomUUID(), text: wireText(ctx, text), ctx, state: "sending" };
+	// Task 22 (Codex hypothesis 4): the field clears to an empty NEXT draft at once, chips and the left-out count with it (they
+	// travel with the submitted message, shown read-only above the field). A kept withdrawn or refused message gives way to this
+	// one. Nothing typed from now on can be mistaken for, or sent again with, what was submitted.
+	d.text = ""; d.ctx = []; d.left = []; delete d.kept;
+	if (c === conv) { P.value = ""; paintChips(); grow(); }
 	lastSent.set(c, d.pending.text);
 	await post(c);
 }
@@ -368,41 +435,57 @@ async function post(c) {
 	// Task 18: the agent answered; its reply says what became of THIS request id (accepted only with its entry).
 	if (!failure) { settleFrom(c, p, reply); return; }
 	if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
-		// The agent answered and refused it: definitely not recorded. The text stays; the line says why.
+		// The agent answered and refused it: definitely not recorded. Task 22: the submitted message is kept (read-only, with the
+		// reason) and Send again puts it back in the field; a later send of it gets a new request id.
 		delete d.pending;
-		outcome.set(c, { note: `not sent: ${String(failure.message).replace(/[\u0000-\u001f\u007f]/g, " ")}` });
+		d.kept = { text: p.text, ctx: p.ctx, why: "refused", note: String(failure.message).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200) };
 	} else p.state = "unknown";
 	persist(c);
 }
 
-/** A conversation's pending send arrived: clear what was sent from the field (keeping text typed since) and its chips (unless
- *  they changed meanwhile), and say accepted. */
+/** A conversation's pending send arrived: the submitted line goes and the bar says "Added to conversation". The field and its
+ *  chips are the NEXT draft since Send (Task 22) and are left exactly as they are. */
 function accept(c) {
 	const d = draftOf(c), p = d.pending;
 	if (!p) return;
 	if (inflight.get(c) === p.request_id) inflight.delete(c);
-	if (c === conv) syncField();
-	d.text = nextDraftText(d.text, typedOf(p));
-	// (Task 20: chips compared by key, so a stored-and-reloaded chip still counts as unchanged; a rename keeps the key)
-	if (d.ctx.length === p.ctx.length && d.ctx.every((x, i) => chipKey(x) === chipKey(p.ctx[i]))) { d.ctx = []; d.left = []; }
 	delete d.pending;
 	checks.delete(c);
 	outcome.set(c, "accepted");
 	lastSent.set(c, p.text);
-	if (c === conv) { P.value = d.text; paintChips(); grow(); }
 	persist(c);
 }
 
-/** A send the agent reports withdrawn (ended before it was ever placed): not delivered, and its request id cannot deliver it, so
- *  it is a refusal: the pending send goes, the text and chips stay, the line says so and Send makes a new one. */
+/** A send the agent reports withdrawn (ended before it was ever placed): not delivered, and its request id cannot deliver it.
+ *  Task 22: the pending send goes; its text and chips are kept read-only ("Withdrawn before delivery · draft kept", stored with
+ *  the draft) until the owner presses Send again, which puts them in the field for a NEW request (a new id at the next Send). */
 function withdraw(c) {
-	const d = draftOf(c);
-	if (!d.pending) return;
-	if (inflight.get(c) === d.pending.request_id) inflight.delete(c);
+	const d = draftOf(c), p = d.pending;
+	if (!p) return;
+	if (inflight.get(c) === p.request_id) inflight.delete(c);
 	delete d.pending;
+	d.kept = { text: p.text, ctx: p.ctx, why: "withdrawn" };
 	checks.delete(c);
-	outcome.set(c, { note: LINES.withdrawn });
 	persist(c);
+}
+/**
+ * Send again (Task 22): a withdrawn or refused message back into the field, on the owner's click only. It is never sent from
+ * here: the owner reads it and presses Send, which makes a NEW request id. A next draft already in the field is never overwritten:
+ * the kept text goes before it, on its own line; the kept chips join the draft's (one per guest, drafts.js addChips).
+ */
+function sendAgain(c) {
+	const d = draftOf(c), k = d.kept;
+	if (!k || d.pending || c !== conv) return;
+	syncField();
+	const typed = typedOf(k), now = d.text.trim();
+	d.text = now ? `${typed}\n${now}` : typed;
+	const add = addChips(d.ctx, k.ctx, d.left);
+	d.ctx = add.ctx; d.left = add.left;
+	delete d.kept;
+	outcome.delete(c);
+	P.value = d.text;
+	scheduleSave(c); paintChips(); paintState(); grow();
+	P.focus({ preventScroll: true }); P.setSelectionRange(P.value.length, P.value.length);
 }
 /**
  * Settle pending send `p` of conversation `c` from the agent's record of its OWN request id (`view`: the POST's reply, Check's or a
@@ -438,7 +521,7 @@ async function check(c) {
 	try { view = await lookup(c, p); }
 	catch (e) { err = String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " "); }
 	if (draftOf(c).pending?.request_id !== p.request_id) { checks.delete(c); if (c === conv) paintState(); return; } // settled meanwhile
-	if (err) { checks.set(c, `check failed: ${err}`); if (c === conv) paintState(); return; }
+	if (err) { checks.set(c, `Check failed: ${err}`); if (c === conv) paintState(); return; }
 	const out = settleFrom(c, p, view, true);
 	if (out === "accepted" || out === "withdrawn") return; // (accept and withdraw repaint through persist)
 	checks.set(c, out === "queued" ? LINES.stillQueued : LINES.notFound);
@@ -582,7 +665,8 @@ export function initComposer() {
 	});
 	P.addEventListener("focus", grow); // a field shown after it was filled while hidden
 	$("#send-check").addEventListener("click", () => { if (conv !== null) check(conv); });
-	$("#send-retry").addEventListener("click", () => { if (conv !== null) retry(conv); });
+	$("#send-retry").addEventListener("click", () => { if (conv !== null && checks.get(conv) !== true) retry(conv); });
+	$("#send-again").addEventListener("click", () => { if (conv !== null) sendAgain(conv); });
 	// A save still due when the page goes away (a reload within 300 ms of typing) is written now.
 	addEventListener("pagehide", () => { if (saveTimer) flushSave(); });
 	addEventListener("storage", onStorage); // another tab: a sign-out, or drafts it wrote (C3)

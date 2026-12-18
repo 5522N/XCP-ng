@@ -188,21 +188,32 @@
            the partial (it repaints up to 4 times a second): only the state line announces. -->
       <section class="activity" id="activity" aria-label="Agent activity (not saved)">
         <div class="act-head"><span class="act-label" id="act-label" hidden></span><span class="act-state" id="act-state" role="status" hidden></span></div>
-        <div class="act-body" id="act-body">
-          <div class="act-tools" id="act-tools" hidden></div>
-          <div class="act-partial rich" id="act-partial" hidden></div>
+        <!-- Task 22 (Codex 004-05): on short windows (under 540 px of height) the strip is one line, and this button discloses the
+             detail (tool rows, partial answer, last saved line) over the transcript, so the row's height never changes. Taller
+             windows show the detail always, and the button is not shown (no tab stop). -->
+        <button type="button" class="act-toggle" id="act-toggle" aria-expanded="false" aria-controls="act-detail">detail</button>
+        <div class="act-detail" id="act-detail">
+          <div class="act-body" id="act-body">
+            <div class="act-tools" id="act-tools" hidden></div>
+            <div class="act-partial rich" id="act-partial" hidden></div>
+          </div>
+          <div class="act-saved" id="act-saved">nothing saved yet in this view</div>
         </div>
-        <div class="act-saved" id="act-saved">nothing saved yet in this view</div>
       </section>
       <!-- Atlas Task 11 (composer.js): a draft per conversation (drafts.js), its context chips ("about", each removable; sent as the
-           message's first line "About: a, b"), and the send's state in the bar: sending / accepted / unknown, with Check and Retry
-           (the same request id) for an unknown send, and "draft not saved" when storage refuses the draft. The state, Check and
+           message's first line "About: a, b"), and the send's state in the bar: sending / queued / accepted / unknown, with Check
+           and Retry (the same request id) for an unknown send, Send again for a withdrawn or refused one (Task 22), and "draft not
+           saved" when storage refuses the draft. The state, Check and
            Retry live in the bar's one line (replacing the hint), so they never change the composer's height. -->
       <form class="composer" id="composer" data-send="idle">
         <div class="composer-ctx" id="composer-ctx" aria-label="Context of the next message" hidden></div>
+        <!-- Task 22 (Codex hypothesis 4): the submitted message, read-only, with its state word, while it is out (sending, queued,
+             unknown) or kept (withdrawn, refused). The field below holds only the next draft from the moment of Send. It takes the
+             field's first line (composer.js grow), so the composer's height does not change with the send state. -->
+        <div class="sent-box" id="sent-box" hidden><span class="label sent-state" id="sent-state"></span><input type="text" class="sent-text" id="sent-text" readonly aria-label="Submitted message (read only)" aria-describedby="send-line"></div>
         <label class="sr-only" for="prompt">Message to the agent</label>
         <textarea class="input" id="prompt" rows="3" placeholder="Ask about vmh000: VMs, health, storage, backups, patching…"></textarea>
-        <div class="row composer-bar"><span class="hint" id="composer-hint" title="enter sends · shift+enter new line · changes wait for your touch id approval">enter sends · shift+enter new line · changes wait for your touch id approval</span><span class="send-line" id="send-line" role="status" hidden></span><button type="button" class="btn ghost send-act" id="send-check" title="Read the conversation for this message" hidden>check</button><button type="button" class="btn ghost send-act" id="send-retry" title="Send it again with the same request id (the agent records it once)" hidden>retry</button><span class="draft-line" id="draft-line" role="status" hidden>draft not saved</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
+        <div class="row composer-bar"><span class="hint" id="composer-hint" title="enter sends · shift+enter new line · changes wait for your touch id approval">enter sends · shift+enter new line · changes wait for your touch id approval</span><span class="send-line" id="send-line" role="status" hidden></span><button type="button" class="btn ghost send-act" id="send-check" title="Read this send's own request record from the agent (by its request id)" aria-describedby="send-line" hidden>check</button><button type="button" class="btn ghost send-act" id="send-retry" title="Send the same stored text again with the same request id (the agent records it once)" aria-describedby="send-line" hidden>retry</button><button type="button" class="btn ghost send-act" id="send-again" title="Put the kept message back in the field; Send then makes a new request" aria-describedby="send-line" hidden>send again</button><span class="draft-line" id="draft-line" role="status" hidden>draft not saved</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
       </form>
     </section>
   </div>

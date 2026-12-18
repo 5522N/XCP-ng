@@ -322,6 +322,27 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	check("Task 21: the legend says what dim motion means", /dim.*over 3 min/i.test(await ev(`document.querySelector("#s3-legend")?.textContent ?? ""`)), await ev(`document.querySelector(".s3-leg-note")?.textContent ?? ""`));
 	const vcard = await card21(vm);
 	check("Task 21: the aged guest's card states the age and that its motion is dimmed", /sample 3 min old/.test(vcard) && /dimmed/.test(vcard), vcard.slice(0, 500));
+	// Task 22 (Task 21 review item 9): with motion off (the console's switch, key .) nothing moves, so nothing says "dimmed and
+	// slowed": the card and the label's accessible name keep the age only. Motion back on: the words come back.
+	const ariaOf = (n) => ev(`${L(n)}[0]?.getAttribute("aria-label") ?? ""`);
+	await ev(`(document.activeElement?.blur(), true)`); await key("."); await wait(600);
+	const offMotion = await ev(`document.documentElement.dataset.motion ?? ""`), offCard = await card21(vm), offAria = await ariaOf(vm);
+	await ev(`(document.activeElement?.blur(), true)`); await key("."); await wait(1500);
+	const onMotion = await ev(`document.documentElement.dataset.motion ?? ""`), onAria = await ariaOf(vm);
+	check("Task 22: with motion off the aged guest's card and accessible name give the sample's age without 'dimmed and slowed'; with motion on they say it",
+		offMotion === "off" && /sample 3 min old/.test(offCard) && !/dimmed/.test(offCard) && /3 min old/.test(offAria) && !/dimmed/.test(offAria) && /dimmed and slowed/.test(onAria),
+		JSON.stringify({ offMotion, onMotion, offCard: offCard.slice(0, 400), offAria, onAria }));
+	// A CPU-only sample draws no traffic, so past 3 min it says its age without "dimmed": the next guest the round robin reads after
+	// the switch to CPU-only answers (its vm-stats call is seen in the mock's log), then the clock moves 200 s on.
+	const calls0 = await ev(`window.__mock.calls.length`);
+	await ev(`(window.__mock.statsVariant.v = "cpuonly", true)`);
+	const cpuVm = await until21(async () => { const p = await ev(`window.__mock.calls.slice(${calls0}).map((c) => c.path).find((x) => x.startsWith("/api/view/vm-stats?name=")) ?? null`); return p ? decodeURIComponent(p.split("name=")[1]) : null; }, 25_000, 500);
+	await wait(1500);
+	await ev(`window.__mock.shiftClock(200_000)`); await wait(1500);
+	const cpuAria = cpuVm ? await ariaOf(cpuVm) : "";
+	await ev(`(window.__mock.shiftClock(-200_000), window.__mock.statsVariant.v = "ok", true)`);
+	check("Task 22: an aged CPU-only sample (no traffic drawn) gives its age without 'dimmed and slowed'",
+		Boolean(cpuVm) && /3 min old/.test(cpuAria) && !/dimmed/.test(cpuAria), JSON.stringify({ cpuVm, cpuAria }));
 	// Labels off: no label carries the age, so the block's hover tooltip must.
 	for (let i = 0; i < 3 && !/off/.test(await ev(`document.querySelector("#s3-labels-btn").textContent`)); i++) await ev(`(document.querySelector("#s3-labels-btn").click(), true)`);
 	// (closing the card gave the label focus, and a focused label always shows, over its block: blur it so labels are really off)
@@ -347,6 +368,17 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	check("Task 21: inventory running → exactly one inventory flow, from the broker, naming no guest",
 		before.length === 0 && inv.length === 1 && inv[0].vm === null && inv[0].active && inv[0].route[0] === "broker" && !inv[0].route.some((s) => /^(vm|vmtop|bus|spine|sbxbus):/.test(s)) && /one flow for the whole job/.test(JSON.stringify(inv[0].rows)),
 		JSON.stringify({ before, inv }));
+	// Task 22 (Task 21 review item 10): the flow goes when the job ends, and when the inventory read fails (no answer is no evidence
+	// that a collection is going).
+	await ev(`(window.__mock.collectEnd(), document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	const ended = await until21(async () => ((await invOf()).length === 0 ? "gone" : null), 10_000, 500);
+	await ev(`(window.__mock.collect(30_000), document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	const again = await until21(async () => ((await invOf()).length === 1 ? "back" : null), 10_000, 500);
+	await ev(`(window.__mock.failGet("/api/view/inventory", 502), document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	const failed = await until21(async () => ((await invOf()).length === 0 ? "gone" : null), 10_000, 500);
+	await ev(`(window.__mock.failGet("/api/view/inventory", 0), window.__mock.collectEnd(), document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	check("Task 22: the inventory flow disappears when the collection ends and when the inventory read fails",
+		ended === "gone" && again === "back" && failed === "gone", JSON.stringify({ ended, again, failed, now: await invOf() }));
 
 	// Task 19 review item 8: the broker's padlock never looks free while the lock is unknown.
 	const look = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.brokerLock ?? null)`));
@@ -377,6 +409,12 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	const fl = await net();
 	check("Task 21: after positive send and receive, an empty successful answer → no flow for that guest, its card says 'no sample HH:MM' with no figures; the other guest still moves",
 		Boolean(seeded) && HM.test(emptyCard) && !/↑\d/.test(emptyCard) && dirsOf(fl, "web-02") === "" && dirsOf(fl, "sbx-alpha-01") !== "", JSON.stringify({ fl, card: emptyCard.slice(0, 400) }));
+	// Task 22 (Task 21 review item 9): a "no sample" guest draws NO memory strip from the inventory's figure (as if it were current);
+	// its card's memory row says it is the inventory's, with its age. The other guest keeps its strip.
+	const memOf = async (n) => (JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.mem ?? [])`)).find((x) => x.vm === n) ?? {}).mem;
+	const memNone = await memOf("web-02"), memOther = await memOf("sbx-alpha-01");
+	check("Task 22: a 'no sample' guest draws no memory strip; the other guest keeps its strip; the card's memory row is labelled 'memory from the inventory, <age>'",
+		memNone === null && typeof memOther === "number" && /memory from the inventory, .+ ago/.test(emptyCard), JSON.stringify({ memNone, memOther, card: emptyCard.slice(0, 600) }));
 	await ev(`(window.__mock.statsVariant.by = { "web-02": "cpuonly" }, true)`);
 	const cpuCard = await until21(async () => { const t = await card21("web-02"); return /cpu \(1 min\)\d+\.\d %/.test(t) && /net ↑no sample ↓no sample/.test(t) ? t : null; }) ?? await card21("web-02");
 	check("Task 21: a CPU-only answer shows the CPU figure, 'no sample' for send and receive, and draws no traffic",

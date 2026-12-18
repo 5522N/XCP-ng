@@ -2028,10 +2028,11 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 	// holds the folded chips by id, each with its whole words.)
 	const ok = (x) => x.clipped.length === 0 && !x.overlap && x.headerFits && x.sw <= x.cw + 1
 		&& (x.off.length === 0 ? x.more === null : (x.more === `+${x.off.length}` || (x.more ?? "").startsWith(`+${x.off.length} · `)) && x.listedFor.join("|") === x.offIds.join("|"));
-	// Ruling FR-A3 (supersedes T4-a's order): at 1440 px at most 2 chips fold, only from the model, the agent chip while idle, health
-	// and the mock-up's tag, in that order of preference; never reviews, window, lock or the Watch problems.
-	const fr3 = (x, idle = true) => x.off.length <= 2 && x.safeHidden.length === 0 && !x.offIds.includes("watch-tag")
-		&& x.offIds.every((id) => ["chip-model", "chip-health", "extra", ...(idle ? ["chip-agent"] : [])].includes(id))
+	// Ruling FR-A3 (supersedes T4-a's order): at 1440 px at most 2 chips fold, only from the model, health and the mock-up's tag, in
+	// that order of preference; never reviews, window, lock or the Watch problems; and since Task 22 (Codex 004-05) never the agent
+	// chip, idle included.
+	const fr3 = (x) => x.off.length <= 2 && x.safeHidden.length === 0 && !x.offIds.includes("watch-tag")
+		&& x.offIds.every((id) => ["chip-model", "chip-health", "extra"].includes(id))
 		&& (x.offIds.length === 0 || x.offIds.includes("chip-model"));
 	// `zero` (Atlas Task 6): nothing pending, so #reviews-btn reads "reviews · 0" (it is always on show) beside the now-enabled ⌘K button.
 	const at = async (w, zero = false) => {
@@ -2053,7 +2054,7 @@ await t3section("chips: header room at 1440 px (ruling T3-a)", async () => {
 	check("chips: at 1440 px the chips on show fit without overlap or clipping, and any that cannot are summarised by +N", ok(mid) && mid.lockTitle && mid.mock, JSON.stringify(mid));
 	// Ruling FR-A3 (was T4-a): at 1440 px in this setup at most 2 chips go under +N (the model first, then the idle agent chip), never
 	// approvals, the window or the lock; the lock shows a shortened holder and its whole text is in the +N list and the evidence panel.
-	check("chips: at 1440 px at most 2 chips are under +N (model, then the idle agent), and approvals, window, lock and Watch stay on show (ruling FR-A3)",
+	check("chips: at 1440 px at most 2 chips are under +N (model first; never the agent chip: Task 22), and approvals, window, lock and Watch stay on show (ruling FR-A3)",
 		fr3(mid), JSON.stringify({ off: mid.offIds, safeHidden: mid.safeHidden, more: mid.more }));
 	// Atlas Task 6 (the lead's ruling T4-a, carried): the enabled ⌘K button pushes no safety chip under +N, with 1 review pending and
 	// with 0 (#reviews-btn is always on show, reading "reviews · 0").
@@ -2798,8 +2799,9 @@ await t3section("activity: header room in every agent state (ruling FR-A3; final
 	// (A consequential agent chip is never folded: when the header has no room for its whole word it shows the compact form,
 	// "agent · approval" or "agent · stopped", with the whole word in its title and the dock's #run-state. The whole words at a
 	// width with room are checked in "final review A3" at 2560 px.)
-	const fine = (x, idle) => x.off.length <= 2 && x.safeHidden.length === 0 && x.clipped.length === 0 && !x.overlap && x.headerFits
-		&& x.off.every((id) => ["chip-model", "chip-health", "extra", ...(idle ? ["chip-agent"] : [])].includes(id)) && (x.off.length === 0 || x.off.includes("chip-model"));
+	// (Task 22, Codex 004-05: the agent chip never folds, idle included)
+	const fine = (x) => x.off.length <= 2 && x.safeHidden.length === 0 && x.clipped.length === 0 && !x.overlap && x.headerFits
+		&& x.off.every((id) => ["chip-model", "chip-health", "extra"].includes(id)) && (x.off.length === 0 || x.off.includes("chip-model"));
 	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 	try {
 		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
@@ -2819,14 +2821,14 @@ await t3section("activity: header room in every agent state (ruling FR-A3; final
 		const down = await room();
 		await wait(3500);
 		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(500);
-		check("activity: at 1440 px with the agent idle at most 2 chips fold (model, then the idle agent) and reviews, window, lock and Watch stay on show", fine(idle, true) && idle.agent === "agent · idle", JSON.stringify(idle));
-		check("activity: at 1440 px with the agent busy the agent chip stays on show and at most 2 chips fold", fine(busy, false) && busy.agent === "agent · working", JSON.stringify(busy));
+		check("activity: at 1440 px with the agent idle at most 2 chips fold (never the agent chip: Task 22) and reviews, window, lock and Watch stay on show", fine(idle) && idle.agent === "agent · idle", JSON.stringify(idle));
+		check("activity: at 1440 px with the agent busy the agent chip stays on show and at most 2 chips fold", fine(busy) && busy.agent === "agent · working", JSON.stringify(busy));
 		check("activity: at 1440 px with the agent waiting for approval the agent chip stays on show (whole or compact, the whole word in its title and #run-state) and at most 2 chips fold",
-			fine(waiting, false) && ["agent · waiting for approval", "agent · approval"].includes(waiting.agent) && waiting.agentTitle.startsWith("waiting for approval") && waiting.run === "waiting for approval", JSON.stringify(waiting));
+			fine(waiting) && ["agent · waiting for approval", "agent · approval"].includes(waiting.agent) && waiting.agentTitle.startsWith("waiting for approval") && waiting.run === "waiting for approval", JSON.stringify(waiting));
 		check("activity: at 1440 px a long 'stopped: <reason>' stays on show (cut at 48 characters, or compact) with at most 2 chips folded; #run-state has it cut at 48 and the title whole",
-			fine(stopped, false) && [`agent · ${("stopped: " + reason).slice(0, 47)}…`, "agent · stopped"].includes(stopped.agent) && stopped.agentTitle.startsWith(`stopped: ${reason}`) && stopped.run === `${("stopped: " + reason).slice(0, 47)}…`, JSON.stringify(stopped));
+			fine(stopped) && [`agent · ${("stopped: " + reason).slice(0, 47)}…`, "agent · stopped"].includes(stopped.agent) && stopped.agentTitle.startsWith(`stopped: ${reason}`) && stopped.run === `${("stopped: " + reason).slice(0, 47)}…`, JSON.stringify(stopped));
 		check("activity: at 1440 px while the stream reconnects at most 2 chips fold too (final review A6: no exemption), the agent chip says unknown and #run-state why",
-			fine(down, false) && down.agent === "agent · unknown" && down.run === "unknown (stream reconnecting)" && /^stream · (reconnecting|↻)$/.test(down.stream), JSON.stringify(down));
+			fine(down) && down.agent === "agent · unknown" && down.run === "unknown (stream reconnecting)" && /^stream · (reconnecting|↻)$/.test(down.stream), JSON.stringify(down));
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
 });
 // ---- Atlas final review, group A: authority and freshness (A1, A3-A7) -----------------------------------------------------------
@@ -2951,7 +2953,7 @@ await t3section("Task 19: the lock and the plans say unknown everywhere after a 
 	const never = await say();
 	await ev(`window.__mock.failGet("/api/view/lock", 0)`);
 	check("Task 19: a first-load lock failure is 'unknown (never read)' in the header's title, both cards, the label and the flow; never 'free'",
-		firstRead && /^lock · (unknown|…)$/.test(never.chip ?? "") && /no good read yet/.test(never.chipTitle ?? "") && /unknown \(never read\)/.test(never.broker ?? "") && /unknown \(never read\)/.test(never.agent ?? "") && /unknown \(never read\)/.test(never.label ?? "")
+		firstRead && never.chip === "lock · unknown" /* (Task 22, carried from Task 19's review: exactly, never the shortened "…") */ && /no good read yet/.test(never.chipTitle ?? "") && /unknown \(never read\)/.test(never.broker ?? "") && /unknown \(never read\)/.test(never.agent ?? "") && /unknown \(never read\)/.test(never.label ?? "")
 		&& never.ctl?.active === false && !/ops lockfree/.test(`${never.broker}${never.agent}`), JSON.stringify(never));
 });
 await t3section("Task 19: the reviews tray says 'Nothing waits' only after good reads; window reads are ordered; a 404 is a failed read", async () => {
@@ -3271,13 +3273,15 @@ await t3section("activity: a saved partial does not come back (review F1)", asyn
 // ---- T10 END ----------------------------------------------------------------------------------------------------------------
 // ---- T11 BEGIN: drafts and sends (Atlas phase 2 Task 11) ---------------------------------------------------------------------
 // The composer (composer.js) keeps a draft per conversation (text and context chips) in localStorage ("vmh-drafts", drafts.js),
-// saved 300 ms after input and restored on a reload or a switch. A send keeps its text in the field, marked sending, until the
-// POST is accepted; a network failure leaves it "unknown" with Check (reads the entries after the send for the user entry) and
-// Retry (the SAME request id: the agent treats it as the same send). The state, Check and Retry belong to the conversation the
+// saved 300 ms after input and restored on a reload or a switch. Since Task 22 a send clears the field to the next draft at once and
+// shows the submitted text read-only above it (#sent-box) until it settles; a network failure leaves it "Delivery unknown · check
+// status" with Check (reads the send's own request record) and Retry (the SAME request id and stored text). The state, Check and Retry belong to the conversation the
 // message was sent to (Review Focus 4); storage that throws only says "draft not saved" (Review Focus 3).
 const t11 = () => ev(`(() => { const q = (s) => document.querySelector(s), shown = (s) => { const e = q(s); return !!e && !e.hidden && e.getClientRects().length > 0; };
 	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, check: shown("#send-check"), retry: shown("#send-retry"),
-		draft: shown("#draft-line") ? q("#draft-line").textContent : null, conv: q("#conv-title").textContent, errors: document.querySelectorAll("#transcript .callout.error").length }; })()`);
+		draft: shown("#draft-line") ? q("#draft-line").textContent : null, conv: q("#conv-title").textContent, errors: document.querySelectorAll("#transcript .callout.error").length,
+		// (Task 22: the submitted message, read-only above the field: its text and state word; null when not shown)
+		sent: shown("#sent-box") ? q("#sent-text").value : null, sentState: shown("#sent-box") ? q("#sent-state").textContent : null, again: shown("#send-again") }; })()`);
 const t11type = async (text) => { await ev(`(document.querySelector("#prompt").focus(), true)`); await send("Input.insertText", { text }); };
 const t11submit = () => ev(`(document.querySelector("#composer").requestSubmit(), true)`);
 const t11users = (text) => ev(`[...document.querySelectorAll("#transcript .msg.user .body")].filter((b) => b.textContent === ${JSON.stringify(text)}).length`);
@@ -3316,16 +3320,17 @@ await t3section("drafts: storage failing (Review Focus 3)", async () => {
 
 await t3section("send: sending, accepted, unknown, Check and Retry", async () => {
 	await t11page();
-	// sending → accepted: the text stays (marked) while the POST is out.
+	// sending → accepted (Task 22): the field clears at once; the submitted text shows read-only above it while the POST is out.
 	await ev(`window.__mock.sendMode("slow")`);
 	await t11type("a slow message"); await t11submit(); await wait(500);
 	const s1 = await t11(); await wait(3500); const s2 = await t11();
-	check("send: the text stays in the field (marked sending) until the POST succeeds, then clears",
-		s1.value === "a slow message" && s1.send === "sending" && /^sending/.test(s1.line ?? "") && !s1.check && !s1.retry && s2.value === "" && s2.send === "accepted",
+	check("send: at Send the field clears and the submitted text shows read-only ('sending', 'Sending…') until the POST succeeds; then 'Added to conversation'",
+		s1.value === "" && s1.sent === "a slow message" && s1.sentState === "sending" && s1.send === "sending" && s1.line === "Sending…" && !s1.check && !s1.retry
+		&& s2.value === "" && s2.send === "accepted" && s2.sent === null && s2.line === "Added to conversation",
 		JSON.stringify({ s1, s2 }));
-	// Edits typed while the send is out stay as the next draft (the sent text itself goes).
+	// Text typed while the send is out is the next draft, untouched when the send is accepted.
 	await t11type("first part"); await t11submit(); await wait(400);
-	await t11type("\nnext thoughts"); await wait(3600);
+	await t11type("next thoughts"); await wait(3600);
 	const e1 = await t11(), firstSent = await t11sends("first part");
 	await ev(`window.__mock.sendMode("ok")`);
 	check("send: edits typed during an outstanding send are kept as the next draft", e1.value === "next thoughts" && e1.send === "accepted" && firstSent.length === 1, JSON.stringify({ e1, firstSent }));
@@ -3334,8 +3339,8 @@ await t3section("send: sending, accepted, unknown, Check and Retry", async () =>
 	await ev(`window.__mock.sendMode("network")`);
 	await t11type("lost in the network"); await t11submit(); await wait(600);
 	const u1 = await t11();
-	check("send: a network failure shows 'unknown: not known whether it arrived' with Check and Retry",
-		u1.send === "unknown" && u1.line === "unknown: not known whether it arrived" && u1.check && u1.retry && u1.value === "lost in the network" && u1.errors === 0, JSON.stringify(u1));
+	check("send: a network failure shows 'Delivery unknown · check status' with Check and Retry; the text stays as the submitted line",
+		u1.send === "unknown" && u1.line === "Delivery unknown · check status" && u1.check && u1.retry && u1.value === "" && u1.sent === "lost in the network" && u1.sentState === "unknown" && u1.errors === 0, JSON.stringify(u1));
 	// The same request then arrives (posted by the mock with the SAME id): the stream's user entry settles it by itself.
 	await ev(`window.__mock.sendMode("ok")`);
 	const rid = (await t11sends("lost in the network"))[0]?.request_id ?? "";
@@ -3382,8 +3387,8 @@ await t3section("send: switching conversation while unknown (Review Focus 4)", a
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(900);
 	const done = await t11(), sends = await t11sends("sent from ops");
 	check("send: switching conversation while unknown keeps Check and Retry with the conversation it was sent to",
-		onTriage.conv === "triage" && onTriage.send === "idle" && !onTriage.check && !onTriage.retry && onTriage.value === "triage words" && onTriage.errors === 0
-		&& onOps.send === "unknown" && onOps.check && onOps.retry && onOps.value === "sent from ops" && done.send === "accepted" && sends.length === 2 && sends.every((x) => x.conv === "ops" && x.request_id === sends[0].request_id),
+		onTriage.conv === "triage" && onTriage.send === "idle" && !onTriage.check && !onTriage.retry && onTriage.value === "triage words" && onTriage.sent === null && onTriage.errors === 0
+		&& onOps.send === "unknown" && onOps.check && onOps.retry && onOps.value === "" && onOps.sent === "sent from ops" && done.send === "accepted" && sends.length === 2 && sends.every((x) => x.conv === "ops" && x.request_id === sends[0].request_id),
 		JSON.stringify({ onTriage, onOps, done, sends }));
 	// Up in the empty field recalls the last message sent in this conversation.
 	await clearComposer();
@@ -3417,7 +3422,7 @@ await t3section("send: an earlier identical message never settles a send", async
 	await ev(`(document.querySelector("#send-retry")?.click(), true)`); await wait(900);
 	const a3 = await t11();
 	check("send: an older identical message present before the send does not settle a lost send",
-		a1.conv === "lab-03-setup" && a1.send === "unknown" && a1.value === "continue" && a2.send === "unknown" && /not found/.test(a2.line ?? "") && a3.send === "accepted" && (await t11users("continue")) === 2,
+		a1.conv === "lab-03-setup" && a1.send === "unknown" && a1.sent === "continue" && a2.send === "unknown" && /^Not found/.test(a2.line ?? "") && a3.send === "accepted" && (await t11users("continue")) === 2,
 		JSON.stringify({ a1, a2, a3, users: await t11users("continue") }));
 	await t9open("ops"); await clearComposer();
 	// (b) The first "yes again" is accepted by its 2xx while the stream is down (its entry not yet seen here); the second, the same
@@ -3436,7 +3441,7 @@ await t3section("send: an earlier identical message never settles a send", async
 	await ev(`(document.querySelector("#send-retry")?.click(), true)`); await wait(1200);
 	const b5 = await t11(), sends = await t11sends("yes again");
 	check("send: two sends of the same text each need their own entry",
-		b1.send === "accepted" && b2.send === "unknown" && b3.send === "unknown" && b3.value === "yes again" && b4.send === "unknown" && /not found/.test(b4.line ?? "")
+		b1.send === "accepted" && b2.send === "unknown" && b3.send === "unknown" && b3.sent === "yes again" && b4.send === "unknown" && /^Not found/.test(b4.line ?? "")
 		&& b5.send === "accepted" && sends.length === 3 && sends[0].request_id !== sends[1].request_id && sends[1].request_id === sends[2].request_id && (await t11users("yes again")) === 2,
 		JSON.stringify({ b1, b2, b3, b4, b5, sends, users: await t11users("yes again") }));
 	await clearComposer();
@@ -3445,7 +3450,7 @@ await t3section("send: an earlier identical message never settles a send", async
 // ---- Task 18 (Codex H1, ST-7): a send settles ONLY on the entry its own request id maps to ------------------------------------
 // The agent answers GET /api/conversations/<name>/requests/<id> from pi-durable's submission record ({ state, entry? }); the POST's
 // reply carries the same. Another client's identical text has another request id and settles nothing; a queued send (admitted, not
-// yet placed) shows "sending · queued" with Check until its OWN entry arrives.
+// yet placed) shows "Queued by agent · awaiting placement" (Task 22's wording) with Check until its OWN entry arrives.
 const t18uuid = () => ev(`crypto.randomUUID()`);
 await t3section("Task 18: another client's identical message never settles this send (by request id, not text)", async () => {
 	await t11page();
@@ -3464,13 +3469,13 @@ await t3section("Task 18: another client's identical message never settles this 
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
 	const a4 = await t11(), sends = await t11sends("check again");
 	check("Task 18: client A's lost send is NOT settled by client B's identical text (different request id); Check says not found; A's Retry with the same id settles A",
-		a1.send === "unknown" && a2.send === "unknown" && a2.value === "check again" && a2.check && a2.retry
-		&& a3.send === "unknown" && /not found/.test(a3.line ?? "") && a4.send === "accepted" && a4.value === ""
+		a1.send === "unknown" && a2.send === "unknown" && a2.sent === "check again" && a2.check && a2.retry
+		&& a3.send === "unknown" && /^Not found/.test(a3.line ?? "") && a4.send === "accepted" && a4.value === "" && a4.sent === null
 		&& sends.length === 3 && sends[0].request_id === sends[2].request_id && sends[1].request_id === bId && sends[0].request_id !== bId && (await t11users("check again")) === 2,
 		JSON.stringify({ a1, a2, a3, a4, sends }));
 	await clearComposer();
 });
-await t3section("Task 18: a queued send stays 'sending · queued' until its own entry arrives", async () => {
+await t3section("Task 18: a queued send stays queued until its own entry arrives", async () => {
 	await t11page();
 	// The agent admits the send but the conversation is busy: queued, no entry yet.
 	await ev(`window.__mock.sendMode("queued")`);
@@ -3485,21 +3490,22 @@ await t3section("Task 18: a queued send stays 'sending · queued' until its own 
 	// The busy run ends and the queued send is placed: its OWN entry arrives on the stream and settles it.
 	await ev(`window.__mock.placeQueued("ops")`); await wait(1200);
 	const q5 = await t11();
-	check("Task 18: a queued send shows 'sending · queued' with Check (no Retry, Send off); another client's identical entry leaves it queued; Check says queued; its own later entry settles it",
-		q1.send === "queued" && /^sending · queued/.test(q1.line ?? "") && q1.check && !q1.retry && q1dis === true && q1.value === "queued words"
-		&& q2.send === "queued" && q2.value === "queued words" && q3.send === "queued" && /^sending · queued/.test(q3.line ?? "")
-		&& q5.send === "accepted" && q5.value === "" && (await t11users("queued words")) === 2,
+	check("Task 18: a queued send shows 'Queued by agent · awaiting placement' with Check (no Retry, Send off); another client's identical entry leaves it queued; Check says still queued; its own later entry settles it",
+		q1.send === "queued" && q1.line === "Queued by agent · awaiting placement" && q1.check && !q1.retry && q1dis === true && q1.value === "" && q1.sent === "queued words" && q1.sentState === "queued"
+		&& q2.send === "queued" && q2.sent === "queued words" && q3.send === "queued" && q3.line === "Still queued by agent · awaiting placement"
+		&& q5.send === "accepted" && q5.value === "" && q5.sent === null && (await t11users("queued words")) === 2,
 		JSON.stringify({ q1, q1dis, q2, q3, q5 }));
 	await clearComposer();
-	// Withdrawn: a queued send that ended before it was placed is "not sent"; the text stays and Send is on again.
+	// Withdrawn: a queued send that ended before it was placed; the text is kept read-only and Send again is offered (Task 22).
 	await ev(`window.__mock.sendMode("queued")`);
 	await t11type("withdrawn words"); await t11submit(); await wait(800);
 	await ev(`window.__mock.sendMode("ok")`);
 	await ev(`window.__mock.withdrawQueued("ops")`);
 	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
 	const w = await t11(), wdis = await ev(`document.querySelector("#send").disabled`);
-	check("Task 18: a withdrawn send (ended before it was placed) reads 'not sent', keeps its text, and Send is on again",
-		w.send === "idle" && /^not sent: /.test(w.line ?? "") && /withdrew it/.test(w.line ?? "") && w.value === "withdrawn words" && !w.check && !w.retry && wdis === false, JSON.stringify({ w, wdis }));
+	check("Task 18: a withdrawn send (ended before it was placed) reads 'Withdrawn before delivery · draft kept', keeps its text read-only, offers Send again, and Send is on again",
+		w.send === "withdrawn" && w.line === "Withdrawn before delivery · draft kept" && w.sent === "withdrawn words" && w.sentState === "withdrawn" && w.again && w.value === "" && !w.check && !w.retry && wdis === false, JSON.stringify({ w, wdis }));
+	await ev(`(document.querySelector("#send-again").click(), true)`); await wait(200);
 	await clearComposer();
 	// A reload keeps a queued send as queued (its request id and Check; never a new Send). (The mock-up's agent restarts with the
 	// page, so this send is never placed: the next section's t11page clears the stored drafts.)
@@ -3510,7 +3516,7 @@ await t3section("Task 18: a queued send stays 'sending · queued' until its own 
 	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops();
 	const r = await t11(), rid2 = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
 	check("Task 18: a reload keeps a queued send queued, with the same request id and Check, Send off",
-		r.send === "queued" && r.value === "queued across a reload" && r.check && !r.retry && rid !== null && rid2 === rid && (await ev(`document.querySelector("#send").disabled`)) === true, JSON.stringify({ r, rid, rid2 }));
+		r.send === "queued" && r.value === "" && r.sent === "queued across a reload" && r.check && !r.retry && rid !== null && rid2 === rid && (await ev(`document.querySelector("#send").disabled`)) === true, JSON.stringify({ r, rid, rid2 }));
 	// The mock-up's agent restarted with the page, so it no longer has this send (as after a reset agent volume): Check's "unknown"
 	// makes the queued send unknown with Retry, and Retry (the same request id) settles it. Never a queued send with no way out.
 	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
@@ -3518,7 +3524,7 @@ await t3section("Task 18: a queued send stays 'sending · queued' until its own 
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
 	const k2 = await t11(), ksends = await t11sends("queued across a reload");
 	check("Task 18 follow-up: Check finding no record of a queued send makes it unknown with Retry; Retry with the same id settles it",
-		k.send === "unknown" && /not found/.test(k.line ?? "") && k.check && k.retry && k2.send === "accepted" && k2.value === ""
+		k.send === "unknown" && /^Not found/.test(k.line ?? "") && k.check && k.retry && k2.send === "accepted" && k2.value === ""
 		&& ksends.length === 1 && ksends[0].request_id === rid, JSON.stringify({ k, k2, ksends })); // (the send log restarted with the page: only the Retry)
 });
 
@@ -3560,8 +3566,9 @@ await t3section("final review C1: no send stays 'sending' or 'checking' for good
 	await wait(15500);
 	const c2 = await t11(), c2dis = await ev(`document.querySelector("#send-check").disabled`);
 	await ev(`window.__mock.delayGet("/api/conversations/ops/requests", 0)`);
-	check("final review C1: a Check that never answers ends after its limit as 'check failed: timed out…' with Check offered again",
-		/checking whether it arrived/.test(c1.line ?? "") && /check failed: timed out after 15 s/.test(c2.line ?? "") && c2.check && c2dis === false, JSON.stringify({ c1, c2, c2dis }));
+	check("final review C1: a Check that never answers ends after its limit as 'Check failed: timed out…' (leading the line) with Check offered again",
+		/^Checking this send's request record/.test(c1.line ?? "") && /^Check failed: timed out after 15 s/.test(c2.line ?? "") && c2.check && c2dis === false
+		&& (await ev(`document.querySelector("#send-check").getAttribute("aria-disabled")`)) === "false", JSON.stringify({ c1, c2, c2dis }));
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(2500);
 	await clearComposer();
 	// POST: the agent never answers the POST (it lands in the mock only after 60 s, past this section).
@@ -3574,7 +3581,7 @@ await t3section("final review C1: no send stays 'sending' or 'checking' for good
 	const rid = await ev(`(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}"); return all.ops?.pending?.request_id ?? null; })()`);
 	await ev(`window.__mock.postDelay(0)`);
 	check("final review C1: a POST that never answers ends after its limit as 'unknown' with Check and Retry, never a permanent 'sending'",
-		p1.send === "sending" && p2.send === "unknown" && /^unknown: not known whether it arrived/.test(p2.line ?? "") && p2.check && p2.retry, JSON.stringify({ p1, p2 }));
+		p1.send === "sending" && p2.send === "unknown" && p2.line === "Delivery unknown · check status" && p2.check && p2.retry, JSON.stringify({ p1, p2 }));
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(2500);
 	const r = await t11(), ids = (await t11sends("post that hangs")).map((x) => x.request_id);
 	check("final review C1: after a timed-out POST, Retry sends the SAME request id and the send settles as accepted",
@@ -3595,7 +3602,7 @@ await t3section("final review C3: another tab's sign-out and accepted send reach
 	await t9open("triage"); await t9open("ops");
 	const stored = await ev(`(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "null"); const map = all?.drafts ?? all ?? {}; return map.ops ? { pending: !!map.ops.pending } : null; })()`);
 	check("final review C3 (ST-9): another tab's accepted send clears this tab's stale pending send, and this tab never writes it back",
-		u.send === "unknown" && wrote && after.send === "idle" && !after.check && after.value === "two tabs, one send" && (stored === null || stored.pending === false), JSON.stringify({ u, after, stored }));
+		u.send === "unknown" && wrote && after.send === "idle" && !after.check && after.value === "" && after.sent === null && (stored === null || stored.pending === false), JSON.stringify({ u, after, stored }));
 	await clearComposer();
 	// (2) TRI-6/SEC-1: the other tab signs out (its marker); this tab then writes no draft at all.
 	// (Task 18 carry: the marker is a JSON stamp { at, id } as composer.js clearDrafts writes it; a junk value is ignored.)
@@ -3626,8 +3633,8 @@ await t3section("Task 18 carry: a pending send that lives only in memory survive
 		await t9open("triage");
 		const a2 = await t11();
 		check("Task 18 carry: while storage refuses writes, an unknown send held only in memory keeps Check, Retry and its request id after another tab's storage write (open and other conversation); Send stays off",
-			u1.send === "unknown" && u1.draft === "draft not saved" && u2.send === "unknown" && u2.check && u2.retry && u2.value === "memory only, open" && u2dis === true
-			&& a2.conv === "triage" && a2.send === "unknown" && a2.check && a2.retry && a2.value === "memory only, away", JSON.stringify({ u1, u2, u2dis, a2 }));
+			u1.send === "unknown" && u1.draft === "draft not saved" && u2.send === "unknown" && u2.check && u2.retry && u2.sent === "memory only, open" && u2dis === true
+			&& a2.conv === "triage" && a2.send === "unknown" && a2.check && a2.retry && a2.sent === "memory only, away", JSON.stringify({ u1, u2, u2dis, a2 }));
 	} finally { await ev(`window.__mock.storageFail(false)`); await ev(`window.__mock.sendMode("ok")`); }
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
 	const t = await t11(), tsends = await t11sends("memory only, away");
@@ -3652,7 +3659,7 @@ await t3section("Task 18 carry: a junk or stale sign-out marker never stops draf
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
 	const j2 = await t11();
 	check("Task 18 carry: a junk sign-out marker leaves the unknown send's Check and Retry, and drafts are still written",
-		j.send === "unknown" && j.check && j.retry && j.value === "junk marker send" && jStored === true && j2.send === "accepted", JSON.stringify({ j, jStored, j2 }));
+		j.send === "unknown" && j.check && j.retry && j.sent === "junk marker send" && jStored === true && j2.send === "accepted", JSON.stringify({ j, jStored, j2 }));
 	await t9open("triage"); await clearComposer(); await t9open("ops");
 	// A stale marker from an earlier session, stamped by a clock that later stepped back (an hour ahead of now), present when a new
 	// page starts: the new session writes drafts, and its first authenticated read (sign-in) clears the marker.
@@ -4800,6 +4807,256 @@ await t3section("Task 20: past the cap of 20, the chips say '+N not included' an
 	check("Task 20 fix round 1: with a removed chip and an omission the send line reads both, wrapped within two lines, unclipped",
 		typeof u2 === "string" && wrap.text === "remove the chip marked removed to send · 20 of 24 guests included" && !wrap.clipX && !wrap.clipY && wrap.lines <= 2, JSON.stringify(wrap));
 	await clearComposer(); await t20untickAll();
+});
+
+// ---- Task 22: the dock (Codex 004-05, 004-06, 004-07, hypotheses 4-5; Task 19 and Task 21 review carries) ---------------------------
+// The agent chip never folds; on a short window the one-line activity strip discloses its detail by keyboard; the send line leads
+// with the latest outcome in the review's wording; the field clears at Send and the submitted text is kept apart, read-only; the
+// review strip's "→ open" keeps the keyboard focus across its rebuilds. Waits are bounded (t22until); log lines carry the time.
+const t22log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] t22: ${m}`);
+/** Poll `fn` (async → a value or null/false) every 150 ms for at most `ms`; → its first truthy value, or null (never hangs). */
+const t22until = async (fn, ms = 5000) => { for (let t0 = Date.now(); Date.now() - t0 < ms; await wait(150)) { const v = await fn(); if (v) return v; } return null; };
+/** The agent chip as the header shows it: its text, whether it is folded, and whether it lies wholly inside the header and the
+ *  window, unclipped. */
+const t22agent = () => ev(`(() => { const c = document.querySelector("#chip-agent"), r = c.getBoundingClientRect(), hb = document.querySelector("header.top").getBoundingClientRect();
+	return { text: c.textContent, title: c.title, off: c.classList.contains("chip-off"), shown: c.getClientRects().length > 0 && r.width > 0,
+		inside: r.left >= hb.left - 0.5 && r.right <= hb.right + 0.5 && r.top >= hb.top - 0.5 && r.bottom <= hb.bottom + 0.5 && r.left >= -0.5 && r.right <= innerWidth + 0.5,
+		clipped: c.scrollWidth > c.clientWidth + 1, overflowList: [...document.querySelectorAll("#chip-overflow .ov-item")].map((e) => e.dataset.for), dock: document.body.dataset.dock }; })()`);
+await t3section("Task 22: the agent chip never folds into +N; at 720 x 460 with the Inspector selected every state is on the header", async () => {
+	t22log("runtime chip");
+	await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 460, deviceScaleFactor: 1, mobile: false });
+	try {
+		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=inspector`, 4500);
+		const LONG = "broker-plan:p-t4lockholder000a1x host_maintenance reboot (guests down, XO last, Arc checked)";
+		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: ${JSON.stringify(LONG)} } }, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(1500);
+		const states = [
+			["idle", [{ at: 0, busy: false }], /^(agent · idle|idle)$/],
+			["working", [{ at: 0, busy: true, partial: "Working" }], /^(agent · working|working)$/],
+			["waiting", [{ at: 0, busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] }], /^(agent · waiting for approval|agent · approval|waiting)$/],
+			["retrying", [{ at: 0, busy: true, retry: "the model did not answer" }], /^(agent · retrying|retrying)$/],
+			["failing", [{ at: 0, busy: false, failure: "max_turns: the run reached its limit of turns" }], /^(agent · stopped.*|failing)$/],
+		];
+		const seen = {};
+		for (const [name, script, want] of states) {
+			await ev(`window.__mock.streamRun("ops", ${JSON.stringify(script)})`); await wait(800);
+			const a = await t22agent();
+			seen[name] = a;
+			check(`Task 22: at 720 x 460 with the Inspector selected the agent state '${name}' is on the header (never folded, inside the header, unclipped)`,
+				a.dock === "inspector" && !a.off && a.shown && a.inside && !a.clipped && want.test(a.text) && !a.overflowList.includes("chip-agent"), JSON.stringify(a));
+		}
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Working" }])`); await wait(500);
+		await ev(`window.__mock.dropStream("ops", "transient", 2500)`); await wait(500);
+		const down = await t22agent();
+		check("Task 22: at 720 x 460 with the Inspector selected an unknown agent (stream reconnecting) is on the header",
+			!down.off && down.shown && down.inside && !down.clipped && /^(agent · unknown|unknown)$/.test(down.text), JSON.stringify(down));
+		await wait(3500);
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(500);
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
+await t3section("Task 22: on a short window the one-line activity strip discloses the tool rows and the last saved line by keyboard", async () => {
+	t22log("activity detail");
+	await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 460, deviceScaleFactor: 1, mobile: false });
+	try {
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 3000); await t9ops();
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Reading the backups…", tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "pending" }] }])`); await wait(900);
+		const vis = (sel) => `(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e || !e.getClientRects().length) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.top >= -0.5 && r.bottom <= innerHeight + 0.5; })()`;
+		const st = async () => ({ exp: await ev(`document.querySelector("#act-toggle")?.getAttribute("aria-expanded") ?? null`), tools: await ev(vis("#act-tools .act-tool")), saved: await ev(vis("#act-saved")),
+			btn: await ev(`(() => { const b = document.querySelector("#act-toggle"); return !!b && b.tagName === "BUTTON" && b.getClientRects().length > 0 && b.getAttribute("aria-controls") === "act-detail"; })()`),
+			focus: await ev(`document.activeElement?.id ?? null`), stripH: await ev(`Math.round(document.querySelector("#activity").getBoundingClientRect().height)`), trH: await ev(`document.querySelector("#transcript").clientHeight`) });
+		const closed = await st();
+		// Reach the button with Tab from the transcript's last stop before it (the transcript is focusable), then Enter.
+		await ev(`(document.querySelector("#act-toggle")?.focus(), true)`);
+		const focusedBy = await ev(`document.activeElement?.id ?? null`);
+		await key("Enter"); await wait(300);
+		const open = await st();
+		await key("Escape"); await wait(200);
+		const shut = await st();
+		check("Task 22: at 720 x 460 the strip is one line with a 'detail' button (aria-expanded false, aria-controls act-detail); the tool rows are not shown",
+			closed.btn && closed.exp === "false" && !closed.tools && closed.stripH <= 30, JSON.stringify(closed));
+		check("Task 22: Enter on the focused button opens the detail: the tool rows and the last saved line are on screen; the strip's row keeps its height and the transcript does not move",
+			focusedBy === "act-toggle" && open.exp === "true" && open.tools && open.saved && open.stripH === closed.stripH && open.trH === closed.trH, JSON.stringify({ focusedBy, open, closed }));
+		check("Task 22: Esc closes the detail and the focus stays on the button", shut.exp === "false" && !shut.tools && shut.focus === "act-toggle", JSON.stringify(shut));
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600);
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	// A taller window shows the detail always: the button is not displayed (no tab stop).
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	const tall = await ev(`({ btn: document.querySelector("#act-toggle")?.getClientRects().length ?? -1, saved: document.querySelector("#act-saved")?.getClientRects().length ?? 0 })`);
+	check("Task 22: at 1440 x 900 the detail always shows and the button takes no room and no tab stop", tall.btn === 0 && tall.saved > 0, JSON.stringify(tall));
+});
+/** The send line: its text, whether its first `n` characters are drawn inside its box (not under the ellipsis), and what has the focus.
+ *  (12: the outcome's opening words, "Not found: i", "Check failed", "Still queued". At the default 480 px dock the bar leaves the
+ *  line about 160 px beside Check, Retry and Send, some 20 characters; the whole text is its title and Check's description.) */
+const t22lead = (n = 12) => ev(`(() => { const l = document.querySelector("#send-line"); if (!l || l.hidden || !l.firstChild) return { text: null };
+	const k = Math.min(${n}, l.firstChild.length), rg = document.createRange(); rg.setStart(l.firstChild, 0); rg.setEnd(l.firstChild, k);
+	const a = rg.getBoundingClientRect(), b = l.getBoundingClientRect();
+	return { text: l.textContent, title: l.title, leadShown: a.width > 0 && a.right <= b.right + 0.5 && a.left >= b.left - 0.5, lead: [Math.round(a.left), Math.round(a.right)], box: [Math.round(b.left), Math.round(b.right)], focus: document.activeElement?.id ?? null,
+		describes: document.querySelector("#send-check").getAttribute("aria-describedby") }; })()`);
+await t3section("Task 22: a Check result leads the send line, visible, with Check keeping the focus (unknown, a failed Check, queued)", async () => {
+	t22log("check results");
+	await t11page();
+	// unknown → Check (by keyboard) → not found
+	await ev(`window.__mock.sendMode("network")`); await t11type("t22 unknown then check"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	const u0 = await t22lead();
+	await ev(`(document.querySelector("#send-check").focus(), true)`); await key("Enter"); await wait(1000);
+	const u1 = await t22lead();
+	check("Task 22: unknown → Check: 'Not found: …' leads the line, its start drawn (not under the ellipsis), Check still focused and described by the line",
+		u0.text === "Delivery unknown · check status" && /^Not found: it has not arrived/.test(u1.text ?? "") && u1.leadShown && u1.focus === "send-check" && u1.describes === "send-line" && u1.title === u1.text, JSON.stringify({ u0, u1 }));
+	// a Check whose request read fails (transport failure)
+	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 502)`);
+	await ev(`(document.querySelector("#send-check").focus(), true)`); await key("Enter"); await wait(1000);
+	const f1 = await t22lead();
+	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 0)`);
+	check("Task 22: a failed Check: 'Check failed: …' leads the line (replacing, not appended to, the earlier words), visible, Check still focused",
+		/^Check failed: /.test(f1.text ?? "") && !/Not found/.test(f1.text ?? "") && f1.leadShown && f1.focus === "send-check", JSON.stringify(f1));
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200); await clearComposer();
+	// queued → Check → still queued
+	await ev(`window.__mock.sendMode("queued")`); await t11type("t22 queued then check"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(document.querySelector("#send-check").focus(), true)`); await key("Enter"); await wait(1000);
+	const q1 = await t22lead();
+	check("Task 22: queued → Check: 'Still queued by agent · awaiting placement' leads the line, visible, Check still focused",
+		q1.text === "Still queued by agent · awaiting placement" && q1.leadShown && q1.focus === "send-check", JSON.stringify(q1));
+	await ev(`window.__mock.placeQueued("ops")`); await wait(1200); await clearComposer();
+});
+await t3section("Task 22: the review's wording for the five send states, and Check's title", async () => {
+	t22log("wording");
+	await t11page();
+	const line = async () => (await t11()).line;
+	await ev(`window.__mock.sendMode("slow")`); await t11type("t22 words a"); await t11submit(); await wait(500);
+	const sending = await line(); await wait(3500);
+	const added = await line();
+	await ev(`window.__mock.sendMode("queued")`); await t11type("t22 words b"); await t11submit(); await wait(900);
+	const queued = await line();
+	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+	const withdrawn = await line();
+	await ev(`(document.querySelector("#send-again").click(), true)`); await clearComposer();
+	await ev(`window.__mock.sendMode("network")`); await t11type("t22 words c"); await t11submit(); await wait(900);
+	const unknown = await line();
+	await ev(`window.__mock.sendMode("ok")`); await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	const title = await ev(`document.querySelector("#send-check").title`);
+	check("Task 22: the send line reads 'Sending…', 'Added to conversation', 'Queued by agent · awaiting placement', 'Withdrawn before delivery · draft kept', 'Delivery unknown · check status'",
+		sending === "Sending…" && added === "Added to conversation" && queued === "Queued by agent · awaiting placement" && withdrawn === "Withdrawn before delivery · draft kept" && unknown === "Delivery unknown · check status",
+		JSON.stringify({ sending, added, queued, withdrawn, unknown }));
+	check("Task 22: Check's title says it reads this send's own request record", /this send's own request record/.test(title ?? ""), title);
+	await clearComposer();
+});
+await t3section("Task 22: the field clears at Send; the submitted text is kept apart and Retry resends exactly it with the same id", async () => {
+	t22log("submitted text");
+	await t11page();
+	await ev(`window.__mock.sendMode("network")`); await t11type("t22 the submitted words"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	const a = await t11();
+	// The next draft, typed while the send is unknown; the stored pending send is what Retry must send.
+	await t11type("t22 a next draft, not sent yet"); await wait(500);
+	const stored = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending ?? null`);
+	const n0 = await ev(`window.__mock.sendLog.length`);
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200);
+	const last = await ev(`window.__mock.sendLog.at(-1)`), n1 = await ev(`window.__mock.sendLog.length`), b = await t11();
+	check("Task 22: at Send the field is empty and the submitted text shows read-only above it (state 'unknown')",
+		a.value === "" && a.sent === "t22 the submitted words" && a.sentState === "unknown" && (await ev(`document.querySelector("#sent-text").readOnly`)) === true, JSON.stringify(a));
+	check("Task 22: Retry's body is exactly the stored submitted text with the same request id; the next draft is not in it and stays in the field",
+		n1 === n0 + 1 && stored?.text === "t22 the submitted words" && last?.text === stored.text && last?.request_id === stored.request_id && !/next draft/.test(last?.text ?? "")
+		&& b.send === "accepted" && b.value === "t22 a next draft, not sent yet" && b.sent === null, JSON.stringify({ stored, last, b }));
+	// Hypothesis 4: a queued send, a next draft that starts with the same words, then the placement: the next draft is untouched,
+	// and its own Send carries only the next draft.
+	await clearComposer();
+	await ev(`window.__mock.sendMode("queued")`); await t11type("restart nginx on web-01"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	// (the field is SET to the next draft, as an owner who selected all and retyped it: a next draft that starts with the sent words)
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "restart nginx on web-01 and then web-02"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(300);
+	await ev(`window.__mock.placeQueued("ops")`); await wait(1200);
+	const h4 = await t11();
+	await t11submit(); await wait(1000);
+	const h4sent = await ev(`window.__mock.sendLog.at(-1)?.text ?? null`);
+	check("Task 22 (hypothesis 4): a next draft typed while a send is queued is left whole when the send is placed, and its Send carries only itself",
+		h4.send === "accepted" && h4.value === "restart nginx on web-01 and then web-02" && h4sent === "restart nginx on web-01 and then web-02", JSON.stringify({ h4, h4sent }));
+	await clearComposer();
+});
+await t3section("Task 22: a withdrawn send offers 'Send again', which fills the field on click only; Send then makes a NEW request id", async () => {
+	t22log("send again");
+	await t11page();
+	await ev(`window.__mock.sendMode("queued")`); await t11type("t22 withdrawn then again"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	const id1 = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
+	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+	const w = await t11();
+	// A reload keeps the withdrawn message and its Send again. (The mock's send log restarts with the page.)
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops();
+	const w2 = await t11(), n0 = await ev(`window.__mock.sendLog.length`);
+	await ev(`(document.querySelector("#send-again").focus(), true)`); await key("Enter"); await wait(400);
+	const g = await t11(), n1 = await ev(`window.__mock.sendLog.length`), focus = await ev(`document.activeElement?.id ?? null`);
+	await t11submit(); await wait(1200);
+	const last = await ev(`window.__mock.sendLog.at(-1)`), done = await t11();
+	check("Task 22: a withdrawn send is kept read-only ('withdrawn') with Send again, also after a reload; the field stays empty until the click",
+		w.send === "withdrawn" && w.sent === "t22 withdrawn then again" && w.again && w.value === "" && w2.send === "withdrawn" && w2.sent === "t22 withdrawn then again" && w2.again, JSON.stringify({ w, w2 }));
+	check("Task 22: Send again puts the text in the field (nothing is sent by the click; the focus goes to the field), and Send then posts it with a NEW request id",
+		g.value === "t22 withdrawn then again" && g.sent === null && !g.again && n1 === n0 && focus === "prompt"
+		&& last?.text === "t22 withdrawn then again" && typeof id1 === "string" && typeof last?.request_id === "string" && last.request_id !== id1 && done.send === "accepted", JSON.stringify({ g, id1, last, done }));
+	await clearComposer();
+});
+await t3section("Task 22: the review strip's '→ open' keeps the keyboard focus across its rebuilds, or hands it to the strip with the reason", async () => {
+	t22log("strip focus");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&running=0`, 3000);
+	const read = () => ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`);
+	const where = () => ev(`({ id: document.activeElement?.id || null, open: document.activeElement?.classList?.contains("rs-open") ?? false, strip: document.querySelector("#review-strip").textContent })`);
+	await ev(`(window.__t22a = JSON.parse(JSON.stringify(window.__mock.misc.approvals.pending)), true)`);
+	await read(); await wait(200);
+	await ev(`(document.querySelector("#review-strip .rs-open").focus(), true)`);
+	const f0 = await where();
+	await ev(`(window.__mock.misc.approvals.pending[0].summary = "t22 a changed summary", true)`); await read(); await wait(200);
+	const f1 = await where();
+	await ev(`(window.__mock.misc.approvals.pending.push({ ...window.__mock.misc.approvals.pending[0], id: "p-t22secondplan00", summary: "t22 a second proposal" }), true)`); await read(); await wait(200);
+	const f2 = await where();
+	await ev(`window.__mock.failApprovals(true)`); await read(); await wait(200);
+	const f3 = await where();
+	await ev(`(window.__mock.failApprovals(false), window.__mock.misc.approvals.pending = [], true)`); await read(); await wait(200);
+	const f4 = await where();
+	await ev(`(window.__mock.misc.approvals.pending = window.__t22a, true)`); await read(); await wait(200);
+	const f5 = await where();
+	check("Task 22: '→ open' keeps the focus when the first summary changes, when a second proposal arrives and after a failed list read",
+		f0.open && f1.open && /t22 a changed summary/.test(f1.strip) && f2.open && /2 reviews waiting/.test(f2.strip) && f3.open && /not read since/.test(f3.strip), JSON.stringify({ f0, f1, f2, f3 }));
+	check("Task 22: when every review has left the list the focus moves to the strip (tabindex -1) and the strip says why; a new review gives it back to '→ open'",
+		f4.id === "review-strip" && /no reviews waiting: the review that was here has left the list/.test(f4.strip) && (await ev(`document.querySelector("#review-strip").tabIndex`)) === -1 && f5.open,
+		JSON.stringify({ f4, f5 }));
+});
+await t3section("Task 22 (hypothesis 5): after a review-strip change at 720 x 460 the first transcript line is wholly visible at the top", async () => {
+	t22log("first line");
+	await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 460, deviceScaleFactor: 1, mobile: false });
+	try {
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&running=0`, 3000); await t9ops(); await wait(800);
+		const look = () => ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = 0; const first = [...t.children].find((c) => c.matches("[data-id]") && c.getClientRects().length);
+			const s = document.querySelector("#review-strip").getBoundingClientRect(), tr = t.getBoundingClientRect(), f = first?.getBoundingClientRect();
+			// (its first line: the entry's first text line, measured with a range over its first characters)
+			const tw = first ? document.createTreeWalker(first, NodeFilter.SHOW_TEXT, { acceptNode: (n) => (n.textContent.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP) }) : null;
+			const n = tw?.nextNode(); let line = null; if (n) { const rg = document.createRange(); rg.setStart(n, 0); rg.setEnd(n, Math.min(1, n.length)); line = rg.getBoundingClientRect(); }
+			return { has: !!first, stripB: s.bottom, trT: tr.top, firstT: f?.top ?? null, lineT: line?.top ?? null, lineB: line?.bottom ?? null, trB: tr.bottom }; })()`);
+		const before = await look();
+		await ev(`(window.__t22h = JSON.parse(JSON.stringify(window.__mock.misc.approvals.pending)), window.__mock.misc.approvals.pending.push({ ...window.__mock.misc.approvals.pending[0], id: "p-t22hypothesis5", summary: "t22 a much longer summary for the strip so that it would wrap if it could wrap at all on a narrow dock" }), true)`);
+		await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(400);
+		const after = await look();
+		await ev(`(window.__mock.misc.approvals.pending = [], true)`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(400);
+		const empty = await look();
+		await ev(`(window.__mock.misc.approvals.pending = window.__t22h, true)`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(200);
+		const ok = (x) => x.has && x.lineT !== null && x.lineT >= x.stripB - 0.5 && x.lineT >= x.trT - 0.5 && x.lineB <= x.trB + 0.5;
+		check("Task 22 (hypothesis 5): at 720 x 460, scrolled to the top, the first transcript line lies wholly below the review strip, before and after the strip changes (two waiting, none)",
+			ok(before) && ok(after) && ok(empty), JSON.stringify({ before, after, empty }));
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
+await t3section("Task 22 (Task 19 carry): a source never read is named in the tray, also beside a failed one; the header says 'reviews · …' until the first list read", async () => {
+	t22log("not read yet");
+	// The first list read is held 8 s; meanwhile the windows-only job runs and its read fails (both seams from the page's start).
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&running=0&apprdelay=8000&delegfail=1`, 1200);
+	const first = { btn: await ev(`document.querySelector("#reviews-btn")?.textContent ?? null`), box: await ev(`document.querySelector("#approvals")?.textContent ?? ""`), strip: await ev(`document.querySelector("#review-strip")?.textContent ?? ""`) };
+	await ev(`window.__mock.reviewsRead({ list: false }).then(() => true)`); await wait(300);
+	const early = { btn: await ev(`document.querySelector("#reviews-btn")?.textContent ?? null`), box: await ev(`document.querySelector("#approvals")?.textContent ?? ""`) };
+	const later = await t22until(async () => { const b = await ev(`document.querySelector("#reviews-btn")?.textContent ?? ""`); return /^reviews · \d+$/.test(b) ? { btn: b, box: await ev(`document.querySelector("#approvals")?.textContent ?? ""`) } : null; }, 12000);
+	await ev(`(window.__mock.failGet("/api/delegations", 0), window.__mock.delayGet("/api/approvals", 0), true)`);
+	check("Task 22: before any read answers, the header says 'reviews · …' (never 0), the tray 'Not read yet: approvals, delegations' and the strip claims nothing",
+		first.btn === "reviews · …" && /Not read yet: approvals, delegations/.test(first.box) && !/no reviews waiting/.test(first.strip), JSON.stringify(first));
+	check("Task 22: with the list still unread and the windows read failed, the tray names 'Not read yet: approvals' beside 'Could not read delegations'",
+		early.btn === "reviews · …" && /Not read yet: approvals(?!,)/.test(early.box) && /Could not read delegations/.test(early.box) && !/Nothing waits/.test(early.box), JSON.stringify(early));
+	check("Task 22: once the list read answers the header shows the count and 'Not read yet' goes", !!later && !/Not read yet/.test(later.box), JSON.stringify(later));
 });
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

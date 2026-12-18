@@ -70,10 +70,13 @@ function setNote(text) { const n = $("#reviews-tray .reviews-note"); if (n) { n.
 function paintButton(n) {
 	const b = $("#reviews-btn"); if (!b) return;
 	const failed = P.failedAt !== null;
-	const t = failed ? "reviews · ?" : `reviews · ${n}`;
+	// (Task 22, carried from Task 19's review: before the first list read has answered the count is not known, so it says "…",
+	// never a 0 that would read as "nothing waits")
+	const never = !failed && P.readAt === null;
+	const t = failed ? "reviews · ?" : never ? "reviews · …" : `reviews · ${n}`;
 	if (b.textContent !== t) b.textContent = t;
 	b.classList.toggle("warn", failed || n > 0); b.classList.toggle("muted", !failed && n === 0);
-	const title = failed ? `${failedWords()}${P.readAt !== null ? ` (${n} waiting then)` : ""}`
+	const title = failed ? `${failedWords()}${P.readAt !== null ? ` (${n} waiting then)` : ""}` : never ? "The plans waiting have not been read yet"
 		: n ? `${n} plan${n === 1 ? "" : "s"} waiting for your decision (approve in the broker window; deny here)` : "No plan waits for your decision: running plans, windows and recent decisions are in the tray";
 	if (b.title !== title) b.title = title;
 }
@@ -84,22 +87,30 @@ function paintButton(n) {
  */
 function paintStrip(pending) {
 	const s = $("#review-strip"); if (!s) return;
-	const n = pending.length, failed = P.failedAt !== null;
-	const sig = JSON.stringify([failed ? P.readAt : null, failed, n, n ? oneLine(pending[0].summary) : null]);
+	const n = pending.length, failed = P.failedAt !== null, never = !failed && P.readAt === null;
+	const sig = JSON.stringify([failed ? P.readAt : null, failed, never, n, n ? oneLine(pending[0].summary) : null]);
 	if (s.__sig === sig) return;
 	s.__sig = sig;
-	s.classList.toggle("empty", !n && !failed);
+	// Task 22 (Codex 004-07): a rebuild replaces "→ open" with a new button; a keyboard focus on the old one (or on the strip, where
+	// it was put when the list emptied) is given back to the new one, so the 10 s reads never drop it to the page's body.
+	const had = s.contains(document.activeElement);
+	s.classList.toggle("empty", !n && !failed && !never);
 	s.classList.toggle("failed", failed);
 	const open = () => h("button", { type: "button", class: "btn ghost rs-open", "aria-controls": "reviews-tray", onclick: () => showTray(true) }, "→ open");
-	if (failed) {
-		s.replaceChildren(h("span", { class: "rs-count", text: P.readAt !== null ? `reviews not read since ${hhmmss(P.readAt)} (${n} waiting then) ` : "reviews not read yet: the broker record could not be read " }), open());
-		return;
-	}
-	if (!n) { s.replaceChildren(h("span", { class: "hint", text: "no reviews waiting" })); return; }
-	s.replaceChildren(
+	if (failed) s.replaceChildren(h("span", { class: "rs-count", text: P.readAt !== null ? `reviews not read since ${hhmmss(P.readAt)} (${n} waiting then) ` : "reviews not read yet: the broker record could not be read " }), open());
+	// (no pending item is left: when the focus was here it moves to the strip itself (tabindex -1, not a tab stop), and the strip
+	// says why the control it was on has gone)
+	// (Task 22: before the first list read has answered nothing is claimed, as the header's "reviews · …")
+	else if (never) s.replaceChildren(h("span", { class: "hint", text: "reviews not read yet" }));
+	else if (!n) s.replaceChildren(h("span", { class: "hint", text: had ? "no reviews waiting: the review that was here has left the list" : "no reviews waiting" }));
+	else s.replaceChildren(
 		h("span", { class: "rs-count", text: `${n} review${n === 1 ? "" : "s"} waiting: ` }),
 		h("span", { class: "rs-summary", title: oneLine(pending[0].summary), text: oneLine(pending[0].summary) }),
 		" ", open());
+	if (!had) return;
+	const o = s.querySelector(".rs-open");
+	if (o) o.focus({ preventScroll: true });
+	else { s.tabIndex = -1; s.focus({ preventScroll: true }); }
 }
 
 // ---- drawing ------------------------------------------------------------------------------------------------------------------------
@@ -172,11 +183,17 @@ function draw(a) {
 		unread = $(":scope > .reviews-unread", box);
 		if (!unread || unread.__text !== unreadText) { unread = h("div", { class: "callout warn reviews-unread", role: "status" }, lines.map((l) => h("div", { text: l }))); unread.__text = unreadText; }
 	}
+	// Task 22 (carried from Task 19's review): a source that has never answered (no good read, no failure yet) is NAMED, also when
+	// the other source failed: "Not read yet: approvals, delegations".
+	const unanswered = src.filter((x) => x.readAt === null && x.failedAt === null).map((x) => x.label);
+	const notReadText = unanswered.length ? `Not read yet: ${unanswered.join(", ")}` : "";
+	let notRead = null;
+	if (notReadText) { notRead = $(":scope > .reviews-notread", box); if (!notRead || notRead.textContent !== notReadText) notRead = h("div", { class: "hint reviews-notread", text: notReadText }); }
 	const empty = !winCards.length && !cards.length && !runCards.length && !recent;
-	const emptyText = good ? "Nothing waits for you: no plan pending or running, and no delegated window open." : lines.length ? "" : "Not read yet: the tray says nothing waits only after the broker has answered.";
+	const emptyText = good ? "Nothing waits for you: no plan pending or running, and no delegated window open." : "";
 	let none = null;
 	if (empty && emptyText) { none = $(":scope > .reviews-empty", box); if (!none || none.textContent !== emptyText) none = h("div", { class: "hint reviews-empty", text: emptyText }); }
-	setKids(box, [...(unread ? [unread] : []), ...(empty ? (none ? [none] : []) : [...winCards, ...cards, ...runCards, ...(recent ? [recent] : [])])]);
+	setKids(box, [...(unread ? [unread] : []), ...(notRead ? [notRead] : []), ...(empty ? (none ? [none] : []) : [...winCards, ...cards, ...runCards, ...(recent ? [recent] : [])])]);
 	repaintVerification(box);
 }
 
@@ -276,5 +293,6 @@ export function initReviews() {
 	// A fleet read may bring an inventory newer than an executed plan: the verification lines follow without a read of their own.
 	document.addEventListener("vmh:shared", () => repaintVerification($("#approvals") ?? document));
 	window.addEventListener("resize", () => { if (!$("#reviews-tray")?.hidden) place(); });
-	paintButton(0); paintStrip([]); paintCurrency();
+	// (Task 22: the tray is drawn at once, so before any read answers it names both sources "Not read yet", never an empty tray)
+	paintCurrency(); draw(null);
 }

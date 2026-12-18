@@ -360,7 +360,9 @@ function statsCandidates(onScreen = () => true) {
 hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
 	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f),
 		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f) })), // (rows: Task 19; mib … title: Task 21)
-	brokerLock: S.gfx?.look?.("c:broker") ?? null }); // (Task 21: the padlock's look as built, from scene3d-gfx.js)
+	brokerLock: S.gfx?.look?.("c:broker") ?? null, // (Task 21: the padlock's look as built, from scene3d-gfx.js)
+	// (Task 22: each guest's memory strip as drawn, null = no strip, by guest name; read only)
+	mem: [...(S.vmStates?.entries() ?? [])].map(([k, v]) => ({ vm: S.rowBySid?.get(k)?.name ?? null, mem: v.memFrac })) });
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
@@ -384,7 +386,15 @@ function statsNote(r) {
 	if (!st) return "";
 	if (st.none) return ` · ${noSampleWords(st)}: nothing moves`;
 	if (!freshStats(r)) return ` · traffic sample ${ageWords(st) || "too old"}: nothing moves`;
-	return ageWords(st) ? ` · traffic sample ${ageWords(st)}: motion dimmed and slowed` : "";
+	// (Task 22, carried from Task 21's review: "motion dimmed and slowed" only while motion is really drawn for this guest)
+	return ageWords(st) ? ` · traffic sample ${ageWords(st)}${motionDrawn(r) ? ": motion dimmed and slowed" : ""}` : "";
+}
+/** Is a guest's traffic drawn MOVING now (Task 22, carried from Task 21's review)? Only with a fresh sample that carries a send
+ *  or receive figure over the motion threshold (netFlows: a CPU-only or sub-threshold sample draws no flow) and with motion on
+ *  (not the console's motion switch, not reduced motion). The aged wording ("motion dimmed and slowed") is said only then. */
+function motionDrawn(r) {
+	const st = r?.running ? freshStats(r) : null;
+	return Boolean(st && !st.none && netFlows(st).length && !reduced());
 }
 /** "no sample HH:MM": the time of the successful answer that carried no CPU, send or receive figure (Task 21). */
 const noSampleWords = (st) => `no sample ${new Date(st.at).toLocaleTimeString("en-GB").slice(0, 5)}`;
@@ -434,7 +444,11 @@ function vmState(r) {
 	const fresh = freshStats(r);
 	const cpuFrac = fresh && typeof fresh.cpu === "number" && r.vcpus ? Math.min(1, fresh.cpu / (100 * r.vcpus)) : null; // (A2: no CPU sample, no CPU level) // cpu_pct_all_vcpus: the sum over vCPUs (fixtures; set, not tested against the broker)
 	const mem = r.eff?.memory;
-	const memFrac = fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
+	// (Task 22, carried from Task 21's review: a guest whose latest vm-stats answer is "no sample" draws NO memory strip. The
+	// inventory's figure is hours old and would be drawn as if current beside a guest that has just stopped answering; the card
+	// still shows it, labelled as the inventory's with its age.)
+	const none = r.running && S.stats.get(sceneId(r))?.none;
+	const memFrac = none ? null : fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
 	const issue = primaryIssue(r);
 	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, cpuFrac, memFrac, vcpus: r.vcpus };
 	s.sig = JSON.stringify([s.power, s.sandbox, s.xo, issue, cpuFrac === null ? null : Math.round(cpuFrac * 50), memFrac === null ? null : Math.round(memFrac * 50)]);
@@ -495,6 +509,7 @@ function draw(initial) {
 	S.layout = layout;
 	S.rowBySid = new Map(fleet.rows.map((r) => [sceneId(r), r]));
 	const states = new Map(fleet.rows.map((r) => [sceneId(r), vmState(r)]));
+	S.vmStates = states; // (Task 22: read only by the test view below)
 	const flows = flowDefs();
 	S.flows = new Map(flows.map((f) => [f.key, f]));
 	S.gfx.setModel(layout, { vms: states, comps: compState() }, flows, { initial });
@@ -662,7 +677,7 @@ function onFrame(g) {
 
 // ---- the unfurled card ------------------------------------------------------------------------------------------------------
 const dl = (rows) => h("dl", { class: "s3-dl" }, rows.filter(Boolean).map(([k, v, cls]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { class: cls ?? null, text: v === null || v === undefined || v === "" ? "—" : String(v) }))));
-const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}${f.aged ? ` · sample ${f.age}: dimmed and slowed` : ""}`; // (aged: Task 21)
+const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}${f.aged ? ` · sample ${f.age}${reduced() ? "" : ": dimmed and slowed"}` : ""}`; // (aged: Task 21; Task 22: the motion words only while motion is on)
 function openCard(key) {
 	if (!key) { closeCard(); return; }
 	// Atlas Task 2: picking a VM (its label, a click on its block, a chip in a lane's card) SELECTS it: the Inspector follows in
@@ -721,7 +736,7 @@ function flowRows(f) {
 	if (f.kind === "net") rows.push(["measures", "vm-stats: all of this guest's network interfaces (other guests, the jump host, anywhere), not only traffic to the outside"]);
 	if (f.kind === "inventory") rows.push(["from", "the inventory read: a collection (or a one-guest refresh) is running"], ["note", "one flow for the whole job: the data does not say which guests it is reading"], ["next run", fmtDate(fleet.inventory?.next_run)]);
 	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (vm-stats, last minute${f.age ? `; sample ${f.age}` : ""})`]);
-	if (f.aged) rows.push(["age", `sample ${f.age}: drawn dimmed and slowed (older than 3 min; it stops at the round's limit or on "no sample")`]); // (Task 21)
+	if (f.aged) rows.push(["age", reduced() ? `sample ${f.age} (older than 3 min; motion is off, so nothing moves)` : `sample ${f.age}: drawn dimmed and slowed (older than 3 min; it stops at the round's limit or on "no sample")`]); // (Task 21; Task 22: motion words only while motion is on)
 	return rows;
 }
 function vmCard(r, head, acts, go) {
@@ -744,12 +759,13 @@ function vmCard(r, head, acts, go) {
 			["updates", r.pending === null ? null : `${r.pending} pending${r.security ? ` · ${r.security} security` : ""}`, r.security ? "bad" : null],
 			["reboot", r.rebootNeeded ? "needed" : r.inv ? "no" : null, r.rebootNeeded ? "warn" : null], ["kernel", r.kernelBehind ? "behind the installed one" : e?.os?.kernel_running ?? null],
 			["watched units", watched, r.watchedDown.length ? "bad" : null], ["uptime", r.running ? fmtDur(r.upS) : "—"],
-			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)}`],
+			// (Task 22: the memory row is the inventory's figure: it says so, with the collection's age, never as if current)
+			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)} · memory from the inventory, ${ago(e?.collected_at ?? r.inv?.collected_at)}`],
 			// (A2: each figure "no sample" when the answer did not carry it, never 0; the sample's age always, in words past 3 min)
 			// (Task 21: an answer with no CPU, send or receive figure is "no sample HH:MM": the earlier figures are cleared; an aged
 			// sample says its motion is dimmed)
 			st?.none ? ["cpu (1 min)", `${noSampleWords(st)}: the last vm-stats answer carried no cpu, send or receive figure (the earlier figures are cleared), so nothing moves`]
-				: st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, all its interfaces) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}${ageWords(st) ? (freshStats(r) ? ": motion dimmed and slowed" : ": too old, nothing moves") : ""}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
+				: st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, all its interfaces) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}${ageWords(st) ? (!freshStats(r) ? ": too old, nothing moves" : motionDrawn(r) ? ": motion dimmed and slowed" : "") : ""}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
 			traffic,
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),

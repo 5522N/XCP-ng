@@ -241,10 +241,21 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		d.put("ops", { text: "", ctx: b.ctx, left: b.left, at: t });
 		check("drafts: the guests not included survive a reload (by uuid)", d.get("ops")?.left?.map((x) => x.uuid).join() === b.left.map((x) => x.uuid).join() && d.get("ops").ctx.length === 20);
 	}
-	// What stays in the field once a send is accepted: nothing if it was not edited; only the edits typed after the sent text.
-	check("nextDraftText: an unedited field clears", D.nextDraftText("hello", "hello") === "" && D.nextDraftText("  hello \n", "hello") === "");
-	check("nextDraftText: text typed after the sent text is kept as the next draft", D.nextDraftText("hello\nand another thing", "hello") === "and another thing");
-	check("nextDraftText: a rewritten field is kept whole", D.nextDraftText("something else", "hello") === "something else");
+	// Task 22 (Codex hypothesis 4): the field clears at Send, so nothing is cut from it on acceptance: nextDraftText is gone.
+	check("Task 22: nextDraftText (cutting the sent text out of the field on acceptance) is gone", !("nextDraftText" in D));
+	{
+		// Task 22: a withdrawn or refused message is kept with the draft (read-only until Send again) and survives a reload; a
+		// kept message beside a pending send, or of another kind, is dropped (a new Send replaces it).
+		const s = fakeStore(), t = 1_700_000_000_000, d = D.createDrafts(s, () => t);
+		d.put("ops", { text: "", ctx: [], at: t, kept: { text: "About: \"web-01\"\nreboot it", ctx: [{ name: "web-01", unknown: true }], why: "withdrawn" } });
+		const k = d.get("ops")?.kept;
+		d.put("dev", { text: "", ctx: [], at: t, kept: { text: "x", ctx: [], why: "refused", note: "conversation archived" } });
+		d.put("odd", { text: "", ctx: [], at: t, kept: { text: "x", ctx: [], why: "lost" } });
+		d.put("both", { text: "", ctx: [], at: t, pending: { request_id: "r1", text: "y", ctx: [], state: "queued" }, kept: { text: "x", ctx: [], why: "withdrawn" } });
+		check("Task 22: a kept message is stored with its text, chips, kind and note; another kind is dropped; never beside a pending send",
+			k?.why === "withdrawn" && k.text === "About: \"web-01\"\nreboot it" && k.ctx.length === 1 && d.get("dev")?.kept?.note === "conversation archived"
+			&& d.get("odd") === null && d.get("both")?.kept === undefined && d.get("both")?.pending?.request_id === "r1");
+	}
 	// Task 18 (Codex H1, ST-7): a send settles ONLY on the entry its own request id maps to (the agent's POST reply or its
 	// GET …/requests/<id>), never by text; isOwnEntry (the text match) is gone.
 	check("Task 18: isOwnEntry (settling by text) is gone", !("isOwnEntry" in D));

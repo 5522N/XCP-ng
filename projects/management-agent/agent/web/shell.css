@@ -208,8 +208,13 @@ html[data-motion="off"] .dock-handle::after { transition: none; }
    lines of tools or partial, and the last saved line; longer content scrolls inside .act-body (activity.js keeps it at its newest
    line). */
 .chat > .activity { grid-row: 4; }
-.activity { height: 96px; box-sizing: border-box; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 2px; min-width: 0; padding: var(--sp-2) var(--sp-5);
+.activity { height: 96px; box-sizing: border-box; display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; padding: var(--sp-2) var(--sp-5);
   border-top: var(--rule); overflow: hidden; }
+/* (Task 22: the tool rows, the partial and the last saved line sit in one detail box, which short windows disclose by a button; on
+   taller windows the detail always shows and the button is not displayed, so it is no tab stop.) */
+.activity > .act-head { grid-row: 1; grid-column: 1; }
+.activity > .act-detail { grid-row: 2; grid-column: 1; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.act-toggle { display: none; }
 .act-head { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; font-family: var(--font-mono); font-size: var(--label-size); white-space: nowrap; overflow: hidden; }
 .act-head:not(:has(> :not([hidden]))) { display: none; }
 /* The label: a live dot (the reference's cyan is for live dots only) and muted words, so it never reads as part of the answer. */
@@ -311,11 +316,25 @@ html[data-motion="off"] .top #reviews-btn.pulse { animation: none; }
    while there is one, else the last saved line; the tool rows and the partial answer step aside (the header's agent chip and
    #run-state still say what the agent is doing). The composer's padding tightens; its field's growth cap already follows the
    window's height (composer.js). The breakpoint sits below 560 px, so final review C5's 1440 x 560 check is unchanged. */
+/* Task 22 (Codex 004-05): the one line ends with a button, "detail", which discloses the tool rows, the partial answer and the
+   last saved line in a box over the transcript's foot (absolute, so the strip's row keeps its height and the transcript does
+   not move); Esc or the button closes it (activity.js). Closed, the line shows the head while there is one, else the last saved line. */
 @media (max-height: 540px) {
-  .activity { height: 28px; grid-template-rows: auto; padding-top: var(--sp-1); padding-bottom: var(--sp-1); }
-  .activity > .act-body { display: none; }
-  .activity:has(> .act-head > :not([hidden])) > .act-saved { display: none; }
-  .composer { padding-top: var(--sp-2); padding-bottom: var(--sp-2); gap: var(--sp-1); }
+  .activity { height: 28px; grid-template-rows: auto; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--sp-2); padding-top: var(--sp-1); padding-bottom: var(--sp-1);
+    position: relative; overflow: visible; }
+  .activity > .act-detail { grid-row: 1; grid-column: 1; overflow: hidden; }
+  .activity > .act-detail > .act-body { display: none; }
+  .activity:not(.open):has(> .act-head > :not([hidden])) > .act-detail { display: none; }
+  .act-toggle { display: inline-flex; align-items: center; grid-row: 1; grid-column: 2; height: 20px; padding: 0 var(--sp-2); border: var(--rule); border-radius: var(--r-sm);
+    background: transparent; color: var(--ink-2); font-family: var(--font-mono); font-size: var(--label-size); cursor: pointer; }
+  .act-toggle::after { content: " ▴"; white-space: pre; }
+  .act-toggle[aria-expanded="true"]::after { content: " ▾"; }
+  .act-toggle:hover { color: var(--ink); }
+  .act-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .activity.open > .act-detail { position: absolute; left: 0; right: 0; bottom: 100%; z-index: 6; max-height: min(60vh, 240px); box-sizing: border-box; overflow: hidden;
+    padding: var(--sp-2) var(--sp-5); background: var(--surface); border-top: var(--rule); }
+  .activity.open > .act-detail > .act-body { display: grid; overflow: auto; }
+  .composer { padding-top: var(--sp-2); padding-bottom: var(--sp-2); --composer-gap: var(--sp-1); }
 }
 
 /* (Atlas Task 3: the section below moved here from app.css verbatim, still last in the cascade.) */
@@ -468,8 +487,21 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 /* (The field grows with its text through its rows attribute, 3 to 12 lines, composer.js; app.css turns manual resizing off.) Its
    measuring copy is out of the flow and unseen: one line high, so its scrollHeight is the text's own height at the field's width. */
 .composer-measure { position: absolute; left: -10000px; top: 0; visibility: hidden; pointer-events: none; height: auto; overflow: hidden; }
-/* A send that is out keeps its text in the field, marked: a dashed rule and muted ink until the agent has it. */
-.composer[data-send="sending"] textarea, .composer[data-send="queued"] textarea { border-style: dashed; color: var(--ink-2); } /* queued: Task 18 */
+/* Task 22 (Codex hypothesis 4): the field holds only the NEXT draft from the moment of Send; the submitted message sits read-only
+   above it (#sent-box: a state word and the text), with a dashed rule while it is out. The box is exactly one field line high
+   (the textarea's 14 px x 1.5) and its negative bottom margin cancels the grid gap under it, so with the field one row shorter
+   (composer.js grow) the composer's height is the same in every send state (final review C5, ruling T20-W). */
+.composer { --composer-gap: var(--sp-2); gap: var(--composer-gap); }
+.sent-box { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; height: calc(var(--body-sm-size) * var(--body-sm-lh)); box-sizing: border-box;
+  margin-bottom: calc(-1 * var(--composer-gap)); padding: 0 var(--sp-3); border: var(--rule); border-bottom: 0; border-radius: var(--r-sm) var(--r-sm) 0 0; background: var(--inset); }
+.sent-box[hidden] { display: none; }
+.composer:is([data-send="sending"], [data-send="queued"], [data-send="unknown"]) .sent-box { border-style: dashed; }
+.sent-box + .sr-only + textarea { border-top-left-radius: 0; border-top-right-radius: 0; }
+.sent-state { flex: none; color: var(--muted); }
+.composer:is([data-send="unknown"], [data-send="withdrawn"], [data-send="refused"]) .sent-state { color: var(--warning-text); }
+/* (a read-only input: one line, focusable, its whole text scrolled with the arrow keys; it looks like text, not like a field) */
+.sent-text { flex: 1 1 auto; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; color: var(--ink-2); font-family: var(--font-sans); font-size: var(--label-size); text-overflow: ellipsis; }
+.sent-text:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 /* The bar's one line: the hint, or the send's state with Check and Retry, or "draft not saved". It never wraps, so the composer's
    height never changes with the send state (final review C5, A11Y-4); a long reason is cut with an ellipsis (its full text is the
    line's textContent). Task 20 fix round 1: the DRAFT's own line (.wrap: a removed chip's reason and "20 of 23 guests included",

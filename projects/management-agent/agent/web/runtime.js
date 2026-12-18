@@ -21,11 +21,13 @@
 //   #chip-lock (the ops lock and its holder), #chip-health (the host checks), #chip-model (the agent's model).
 // Room (ruling T3-a; fold order ruling FR-A3, which supersedes T4-a's ranks): when the chips do not all fit the header, they step
 // aside one at a time into +N (#chip-more), a disclosure that lists them; a chip is never clipped or silently hidden. First the
-// model, then the agent chip ONLY while idle, then health, then the stream chip's word is shortened (it never folds), then the
-// consequential agent chip's word is compacted ("agent · approval" for "waiting for approval", "agent · stopped" for "stopped:
-// <reason>"; the whole word stays in its title, +N, the dock's #run-state and the evidence), then any extra (the mock-up's tag). Reviews, window, lock, the Watch problems and the agent chip while consequential (busy, waiting,
-// retrying, stopped, unknown) are never folded at the widths the header is laid out for (1440 px and up); only a narrower window
-// folds them, as a last resort (agent, Watch, lock, window, reviews). +N shows the most severe state it hides, glyph and word
+// model, then health, then the stream chip's word is shortened (it never folds), then the agent chip's word is compacted ("agent
+// · approval" for "waiting for approval", "agent · stopped" for "stopped: <reason>"; the whole word stays in its title, the dock's
+// #run-state and the evidence), then any extra (the mock-up's tag). Reviews, window, lock and the Watch problems are never folded
+// at the widths the header is laid out for (1440 px and up); only a narrower window folds them, as a last resort (Watch, lock,
+// window, reviews). The AGENT chip never folds at any width (Task 22, Codex 004-05: idle included, so the header always says what
+// the agent is doing, even while the dock shows the Inspector); after the last resort it shows its state word alone (working,
+// waiting, retrying, failing, unknown, idle). +N shows the most severe state it hides, glyph and word
 // ("+3 · ▲ 1 warning"; final review A4), and its list is rebuilt only when what it lists changed, keeping the keyboard focus.
 //
 // Shared reads (poll.js jobs; their answers kept in panels.js's panelCache with the read time in panelCache.at, so the scene and
@@ -45,7 +47,7 @@ import { every } from "./poll.js";
 import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
 import { lockView, noteLock } from "./authority.js";
-import { agentWord as wordOf, agentConsequential } from "./chat-logic.js";
+import { agentWord as wordOf } from "./chat-logic.js";
 import { plainLine } from "./richtext.js";
 
 const hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
@@ -76,6 +78,11 @@ function setChip(id, text, cls, title = "", long = null) {
 	relayout();
 	return true;
 }
+/** Task 22 (Codex 004-05): the agent's state as one bare word, for the narrowest header: working (compacting is work too), waiting
+ *  (on the owner's approval or on child tasks), retrying, failing (stopped by a failure), unknown, idle. The whole word stays in
+ *  the chip's title, the dock's #run-state and the evidence. */
+const bareWord = (w) => (w === "idle" ? "idle" : w === "working" || w === "compacting" ? "working" : w.startsWith("waiting") ? "waiting" : w === "retrying" ? "retrying"
+	: w.startsWith("stopped:") ? "failing" : "unknown");
 /** The stream chip's word per state, and the shortened word relayout puts in its place when the header has no room (FR-A3). */
 const STREAM_WORD = { live: "stream · live", reconnecting: "stream · reconnecting", offline: "stream · offline", connecting: "stream · connecting", none: "stream · none" };
 const STREAM_SHORT = { live: "stream · live", reconnecting: "stream · ↻", offline: "stream · off", connecting: "stream · …", none: "stream · none" };
@@ -102,6 +109,9 @@ function paintAgent() {
 	// (Set before setChip: its relayout uses it.)
 	const chip = $("#chip-agent");
 	if (chip) chip.__short = down ? "agent · unknown" : w === "waiting for approval" ? "agent · approval" : w.startsWith("stopped:") ? "agent · stopped" : w.startsWith("unknown") ? "agent · unknown" : `agent · ${clip(w, 8)}`;
+	// Task 22 (Codex 004-05): the narrowest form, the state word alone, when even the other chips folded leave no room. The chip
+	// itself never folds into +N, so the state is always on the header.
+	if (chip) chip.__word = down ? "unknown" : bareWord(w);
 	setChip("chip-agent", down ? "agent · unknown" : `agent · ${clip(w, 48)}`, cls,
 		rt.live ? `${w}: from the stream's live events` : down ? `${w}: the last state is not kept while the stream is down` : "no live event on the current stream yet", `agent · ${w}`);
 	const tag = $("#run-state");
@@ -219,11 +229,10 @@ const SEV_GLYPH = ["", "●", "▲", "✕"], SEV_WORD = ["", "active", "warning"
 const fullOf = (c) => c.__long ?? c.textContent;
 /**
  * Lay the chips out: all back on (and the stream and agent chips' whole words back), then while the row overflows take the next
- * step of ruling FR-A3's order (see the header): fold the model; the agent chip if idle; health; shorten the stream chip's word;
- * compact the agent chip's word; fold extras;
- * then, only when that is still not enough (a window narrower than the header is laid out for), the consequential agent chip,
- * the Watch problems, the lock, the window and the reviews. +N then names how many are folded and the most severe state among
- * them, and lists them.
+ * step of ruling FR-A3's order (see the header): fold the model; health; shorten the stream chip's word; compact the agent chip's
+ * word; fold extras; then, only when that is still not enough (a window narrower than the header is laid out for), the Watch
+ * problems, the lock, the window and the reviews; and last the agent chip's state word alone (it never folds: Task 22). +N then
+ * names how many are folded and the most severe state among them, and lists them.
  */
 function relayout() {
 	const box = $("#status-tags"), more = $("#chip-more"); if (!box || !more || laying) return;
@@ -245,15 +254,19 @@ function relayout() {
 		const extras = inRow.filter((c) => !c.dataset.rank && !c.hidden);
 		const off = [];
 		const fold = (c) => { if (!c || c.hidden || off.includes(c)) return; c.classList.add("chip-off"); off.push(c); paintMore(more, off); };
+		// Task 22 (Codex 004-05): the agent chip NEVER folds, idle or not: it is the one place the header says what the agent is
+		// doing, and the dock's #run-state is out of sight while the dock shows the Inspector. It is compacted instead, and at the
+		// very end, once every other chip that may fold has folded, it shows its state word alone ("working", "waiting", …).
+		const compact = (t) => () => { if (agent && t && agent.textContent !== t) agent.textContent = t; };
 		const steps = [
 			() => fold(byId("chip-model")),
-			() => { if (!agentConsequential(rt.live)) fold(agent); },
 			() => fold(byId("chip-health")),
 			() => { const short = STREAM_SHORT[rt.stream]; if (stream && short && stream.textContent !== short) stream.textContent = short; },
-			() => { if (agent && !agent.classList.contains("chip-off") && agent.__short && agent.textContent !== agent.__short) agent.textContent = agent.__short; },
+			compact(agent?.__short),
 			...extras.map((c) => () => fold(c)),
-			// Last resort (narrower than the header is laid out for): the never-folded set, least urgent first.
-			() => fold(agent), () => fold(byId("watch-tag")), () => fold(byId("chip-lock")), () => fold(byId("chip-window")), () => fold(byId("reviews-btn")),
+			// Last resort (narrower than the header is laid out for): the never-folded set, least urgent first; then the agent's word.
+			() => fold(byId("watch-tag")), () => fold(byId("chip-lock")), () => fold(byId("chip-window")), () => fold(byId("reviews-btn")),
+			compact(agent?.__word),
 		];
 		// Overflowing: the row scrolls, or a chip on show ends past the row's edge (sub-pixel widths: scrollWidth is rounded).
 		const over = () => { const edge = box.getBoundingClientRect().right + 0.5; return box.scrollWidth > box.clientWidth || inRow.some((c) => !c.hidden && !c.classList.contains("chip-off") && c.getBoundingClientRect().right > edge); };

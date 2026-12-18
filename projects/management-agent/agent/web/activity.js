@@ -222,10 +222,37 @@ function paint() {
 	if (body && busy) body.scrollTop = body.scrollHeight;
 }
 
+// ---- the short-window disclosure (Task 22, Codex 004-05) ---------------------------------------------------------------------------
+/** Under 540 px of height the strip is one line (shell.css) and #act-toggle, a button with aria-expanded, discloses the detail
+ *  (tool rows, partial, last saved line) over the transcript's foot. The button is not displayed on taller windows (no tab stop),
+ *  and a window that grows past the breakpoint closes it, so a later short window starts closed. Esc inside the strip closes it
+ *  and puts the focus on the button. Opening scrolls the detail to its newest line, as a run's paint does. */
+const SHORT_MQ = "(max-height: 540px)";
+function setDetail(on, refocus = false) {
+	const strip = $("#activity"), btn = $("#act-toggle");
+	if (!strip || !btn) return;
+	strip.classList.toggle("open", on);
+	const v = on ? "true" : "false";
+	if (btn.getAttribute("aria-expanded") !== v) btn.setAttribute("aria-expanded", v);
+	btn.textContent = on ? "hide detail" : "detail";
+	if (on) { const body = $("#act-body"); if (body) body.scrollTop = body.scrollHeight; }
+	if (refocus) btn.focus({ preventScroll: true });
+}
+function initDetail() {
+	const btn = $("#act-toggle"), strip = $("#activity");
+	if (!btn || !strip) return;
+	btn.addEventListener("click", () => setDetail(btn.getAttribute("aria-expanded") !== "true"));
+	strip.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && strip.classList.contains("open")) { ev.preventDefault(); ev.stopPropagation(); setDetail(false, true); } });
+	const mq = globalThis.matchMedia?.(SHORT_MQ);
+	// (a taller window hides the button: a keyboard focus on it goes to the field, never to the page's body)
+	mq?.addEventListener?.("change", () => { if (mq.matches) return; const had = document.activeElement === btn; setDetail(false); if (had) $("#prompt")?.focus({ preventScroll: true }); });
+}
+
 // ---- start ---------------------------------------------------------------------------------------------------------------------
 /** Subscribe to the open conversation's stream (chat-logic.js's registry, fed by chat.js) and expose the paint counter. Once, at
  *  start (chat.js initChat, before the first conversation opens). */
 export function initActivity() {
+	initDetail();
 	onLive((conv, live) => renderActivity(conv, live));
 	onEntries((conv, entries) => { for (const e of entries) noteDurable(conv, e); });
 	hooks.activityStats = () => ({ paints: stats.paints, times: [...stats.times] }); // the mock-up's window.__mock.activityStats

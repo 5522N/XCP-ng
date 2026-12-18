@@ -19,7 +19,7 @@
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC, MOCK_INVENTORY } from "./fixtures.js";
-import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm, simCollect } from "./mock-api.js";
+import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm, simCollect, simCollectEnd } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -49,6 +49,11 @@ if (hash.size) {
 	// Atlas Task 19 (Codex 004-01): lockfail=1 makes the lock view answer 502 from the very first read, so the first-load failure
 	// (no good read yet) can be seen: every reader must say "unknown (never read)", never "free".
 	if (hash.get("lockfail") === "1") getSeam.fail.set("/api/view/lock", 502);
+	// Atlas Task 22 (carried from Task 19's review): apprdelay=MS holds the reviews list's reads that long from the very first one,
+	// and delegfail=1 makes the delegated windows answer 502 from the start, so a source that has never answered can be seen
+	// beside one that failed ("Not read yet: approvals", the header's "reviews · …").
+	if (/^[0-9]{3,5}$/.test(hash.get("apprdelay") ?? "")) getSeam.delay.set("/api/approvals", Number(hash.get("apprdelay")));
+	if (hash.get("delegfail") === "1") getSeam.fail.set("/api/delegations", 502);
 	put("vmh-fleet", JSON.stringify({ q: hash.get("q") ?? "", issue: hash.get("issue") ?? null, power: "all", os: "all", role: "all", policy: "all", group: hash.get("group") ?? "none", sort: hash.get("sort") ?? "name", dir: 1 }));
 }
 
@@ -87,6 +92,7 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	openInspector: (vm) => Promise.resolve(hooks.openInspector?.(vm)).then(() => true), // (B1: an explicit open by { uuid, name })
 	statsVariant, // (final review A2)
 	collect: (ms) => { simCollect(ms); return true; }, // (Atlas Task 21: an inventory collection running for ms, as the simulation starts one)
+	collectEnd: () => { simCollectEnd(); return true; }, // (Atlas Task 22: the collection ends now)
 	renameVmUuid, replaceVm, // (Task 16: a guest addressed by uuid; replaceVm builds a new guest under the old name, → the new uuid)
 	sceneStats: () => hooks.sceneStats?.() ?? null, // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)

@@ -8,9 +8,10 @@
 // Stored values are validated on the way back (hand-edited or older shapes, inherited names such as "constructor"): anything that
 // fails is dropped, never trusted.
 //
-// Also here, because the composer, the stream and Check must agree on them exactly: wireText (the text a send POSTs), nextDraftText
-// (what stays in the field once a send is accepted) and sendOutcome (what the agent's record of the send's OWN request id says;
-// Task 18: a send settles only on the entry its request id maps to, never by matching text).
+// Also here, because the composer, the stream and Check must agree on them exactly: wireText (the text a send POSTs) and
+// sendOutcome (what the agent's record of the send's OWN request id says; Task 18: a send settles only on the entry its request id
+// maps to, never by matching text). A draft may also hold `kept` (Task 22): a message withdrawn before delivery or refused by the
+// agent, shown read-only until the owner takes it back with Send again.
 //
 // Context chips (Task 20, Codex 004-03): a chip is a guest KEYED BY ITS UUID, never by its name (two guests may share a name, and a
 // guest destroyed and rebuilt under its old name is another guest). Three kinds, told apart by their fields:
@@ -77,6 +78,13 @@ function cleanPending(p) {
 	if (p.state !== "sending" && p.state !== "queued" && p.state !== "unknown") return undefined;
 	return { request_id: p.request_id, text: p.text, ctx: chips(p.ctx), state: p.state };
 }
+/** Task 22: a kept message (withdrawn before delivery, or refused by the agent) as stored, or undefined when unusable. It is shown
+ *  read-only above the field until the owner takes it back with Send again (a new request then). */
+function cleanKept(k) {
+	if (!k || typeof k !== "object" || typeof k.text !== "string" || !k.text) return undefined;
+	if (k.why !== "withdrawn" && k.why !== "refused") return undefined;
+	return { text: k.text, ctx: chips(k.ctx), why: k.why, ...(typeof k.note === "string" && k.note ? { note: k.note.slice(0, 200) } : {}) };
+}
 /** A draft as stored, or null when its text or time is not usable. Chips that are not strings are skipped. */
 function cleanDraft(d) {
 	if (!d || typeof d !== "object" || Array.isArray(d)) return null;
@@ -86,11 +94,13 @@ function cleanDraft(d) {
 	if (left.length) out.left = left;
 	const p = cleanPending(d.pending);
 	if (p) out.pending = p;
+	const k = p ? undefined : cleanKept(d.kept); // (a pending send and a kept one never stand together: Send drops the kept one)
+	if (k) out.kept = k;
 	return out;
 }
-/** Nothing worth keeping: no text, no chips and no send waiting for an answer. */
-const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending;
-const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.left ? { left: d.left.map((c) => ({ ...c })) } : {}), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}) });
+/** Nothing worth keeping: no text, no chips, no send waiting for an answer and no kept message (Task 22). */
+const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending && !d.kept;
+const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.left ? { left: d.left.map((c) => ({ ...c })) } : {}), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}), ...(d.kept ? { kept: { ...d.kept, ctx: d.kept.ctx.map((c) => ({ ...c })) } } : {}) });
 
 /**
  * The drafts store over `store` ({ getItem, setItem, removeItem }, any of which may throw) and the clock `now()` (ms).
@@ -184,19 +194,6 @@ export function chipMark(c, rows, loaded) {
 	if (c?.uuid && loaded && !list.some((r) => r?.uuid === c.uuid)) return "removed";
 	const n = list.filter((r) => r?.name === c?.name).length;
 	return n > 1 ? `name shared by ${n} guests` : null;
-}
-
-/**
- * What stays in the field once a send is accepted. `field` is the field's text now, `sent` the (trimmed) text that was sent from
- * it. Unchanged → "". Text typed AFTER the sent text while the send was out → only that text (its leading blank lines dropped).
- * A field rewritten some other way → kept whole: the owner's edits are never lost.
- */
-export function nextDraftText(field, sent) {
-	const f = String(field ?? ""), s = String(sent ?? "");
-	if (f.trim() === s.trim()) return "";
-	const lead = f.trimStart();
-	if (s && lead.startsWith(s)) return lead.slice(s.length).replace(/^\s+/, "");
-	return f;
 }
 
 /**

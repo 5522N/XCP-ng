@@ -674,6 +674,8 @@ export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.v
 export const simFailing = new Set();
 /** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
 export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
+/** Test hook (Atlas Task 22): the running collection ends now (simCollect only ever lengthens one). */
+export function simCollectEnd() { refresh.runningUntil = 0; }
 /** Test hook (final review A2): "ok", or "nonet" (vm-stats answers carry no net_tx/net_rx figures); Atlas Task 17: "txonly",
  *  "rxonly", "zero" (the other direction, or both, measured 0). window.__mock.statsVariant.v */
 // Atlas Task 21: "empty", "cpuonly", "rxfig" (see vm-stats above), and `by`: { <guest name>: variant } for one guest alone.
