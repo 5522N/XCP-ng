@@ -5207,6 +5207,20 @@ await t3section("pre-005 P5-A: every header popover lies inside the window at 72
 	}
 });
 
+await t3section("pre-005 P5-A: at 720 x 460 the reviews tray opened from the dock's review strip (the page scrolled to the dock) opens inside the window", async () => {
+	p5log("tray from the strip");
+	let r = null;
+	try {
+		await send("Emulation.setDeviceMetricsOverride", P5_NARROW);
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 4000);
+		await ev(`(document.querySelector("#review-strip").scrollIntoView({ block: "start" }), true)`); await wait(300);
+		await ev(`(document.querySelector("#review-strip .rs-open")?.click(), true)`); await wait(300);
+		r = { ...(await p5box("reviews-tray")), scrollY: await ev(`Math.round(scrollY)`) };
+		await key("Escape"); await wait(150);
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	check("pre-005 P5-A: the tray opened by the strip's '→ open' with the header a window or more above lies wholly inside the window (not opened out of sight)",
+		!!r && r.scrollY > 460 && r.ok === true, JSON.stringify(r));
+});
 await t3section("pre-005 P5-B, 5a, P5-E: a failed lock, window or reviews read is never folded, never cut, and says '<name> · unknown'; +N counts what it hides by kind", async () => {
 	let narrow = null, wide = null, mixed = null;
 	try {
@@ -5234,8 +5248,10 @@ await t3section("pre-005 P5-B, 5a, P5-E: a failed lock, window or reviews read i
 	const w720 = narrow?.more ? p5moreWant(narrow.off) : null;
 	check("pre-005 P5-B: at 720 x 460 the +N button's text and spoken name count what it hides by kind (here an alert among plain status)",
 		!!narrow?.more && narrow.more.text === w720.text && narrow.more.label === w720.label, JSON.stringify({ more: narrow?.more, off: narrow?.off, want: w720 }));
-	check("pre-005 5a, P5-E: at 1440 x 920 the failed chips show their whole text ('lock · unknown' uncut, 'window · unknown', 'reviews · unknown'), none folded",
-		whole(wide?.lock, "lock · unknown") && whole(wide?.window, "window · unknown") && whole(wide?.reviews, "reviews · unknown"), JSON.stringify(wide));
+	// (and ruling FR-A3 still holds for the Watch problem: the wider unknown chips must not push it under +N at 1440; runtime.js's
+	// back pass brings it back once the agent chip's state word alone has made the room)
+	check("pre-005 5a, P5-E: at 1440 x 920 the failed chips show their whole text ('lock · unknown' uncut, 'window · unknown', 'reviews · unknown'), none folded, and the Watch problem stays on show (FR-A3)",
+		whole(wide?.lock, "lock · unknown") && whole(wide?.window, "window · unknown") && whole(wide?.reviews, "reviews · unknown") && !wide.off.some((o) => o.id === "watch-tag"), JSON.stringify(wide));
 	const wm = mixed?.more ? p5moreWant(mixed.off) : null, kinds = new Set((mixed?.off ?? []).map((o) => o.kind).filter((k) => k !== "plain"));
 	check("pre-005 P5-B: with an alert, a warning and active chips folded at once, +N names each kind with its count (never only the worst), in its text and spoken name",
 		kinds.size >= 2 && !!mixed.more && mixed.more.text === wm.text && mixed.more.label === wm.label, JSON.stringify({ more: mixed?.more, off: mixed?.off, want: wm }));
