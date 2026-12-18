@@ -25,7 +25,7 @@ export const DRAFT_KEY = "vmh-drafts";
 export const DRAFT_DAYS = 30;
 export const DRAFT_MAX = 50;
 const DAY_MS = 86_400_000;
-/** At most this many context chips per draft. Never silent (Task 20): the guests left out are counted (Draft.omitted) and shown. */
+/** At most this many context chips per draft. Never silent (Task 20): the guests left out are kept by key (Draft.left) and shown. */
 export const CTX_MAX = 20;
 /** A guest's uuid as the console accepts it (Xen Orchestra's are hex and hyphens; anything else is not trusted as an identity). */
 const UUID_RE = /^[0-9A-Za-z-]{1,64}$/;
@@ -37,8 +37,8 @@ const NAME_MAX = 200;
  * @typedef {{ request_id: string, text: string, ctx: Chip[], state: "sending" | "queued" | "unknown" }} Pending
  *   (`queued`: the agent has the send but has not placed it in the transcript yet; Task 18. Before Task 18 a pending also carried
  *   `after`, the floor read's entry id: such a stored pending still loads, without it.)
- * @typedef {{ text: string, ctx: Chip[], omitted?: number, at: number, pending?: Pending }} Draft
- *   (`omitted`: guests an Ask named that did not fit under CTX_MAX; Task 20)
+ * @typedef {{ text: string, ctx: Chip[], left?: Chip[], at: number, pending?: Pending }} Draft
+ *   (`left`: the guests Asks named that did not fit under CTX_MAX, one per key, so asking again never counts them twice; Task 20)
  */
 
 const goodName = (n) => typeof n === "string" && n.length > 0 && n.length <= NAME_MAX;
@@ -66,7 +66,8 @@ export function cleanChip(x) {
 /** A chip's identity for comparing chips: a guest by its uuid (whatever its name), a scope or an unknown chip by kind and name. */
 export const chipKey = (c) => (c?.uuid ? `u:${c.uuid}` : `${c?.scope ? "s" : "n"}:${c?.name}`);
 const chips = (a) => (Array.isArray(a) ? a.map(cleanChip).filter(Boolean).slice(0, CTX_MAX) : []);
-const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
+/** The most left-out guests kept (a guard; the fleet is a few dozen guests). */
+const LEFT_MAX = 500;
 
 /** A pending send as stored, or undefined when any field is missing or of the wrong kind. */
 function cleanPending(p) {
@@ -80,14 +81,15 @@ function cleanDraft(d) {
 	if (!d || typeof d !== "object" || Array.isArray(d)) return null;
 	if (typeof d.text !== "string" || !Number.isFinite(d.at)) return null;
 	const out = { text: d.text, ctx: chips(d.ctx), at: d.at };
-	if (count(d.omitted)) out.omitted = count(d.omitted);
+	const left = Array.isArray(d.left) ? d.left.map(cleanChip).filter(Boolean).slice(0, LEFT_MAX) : [];
+	if (left.length) out.left = left;
 	const p = cleanPending(d.pending);
 	if (p) out.pending = p;
 	return out;
 }
 /** Nothing worth keeping: no text, no chips and no send waiting for an answer. */
 const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending;
-const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}) });
+const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.left ? { left: d.left.map((c) => ({ ...c })) } : {}), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}) });
 
 /**
  * The drafts store over `store` ({ getItem, setItem, removeItem }, any of which may throw) and the clock `now()` (ms).
@@ -149,20 +151,21 @@ const aboutName = (c) => {
 export const wireText = (ctx, text) => (ctx?.length ? `About: ${ctx.map(aboutName).join(", ")}\n${text}` : text);
 
 /**
- * Add chips (already Chips) to a draft's chips → { ctx, omitted }: a new array (the input is not changed). One chip per key (the
- * same guest twice is one chip; two guests sharing a name are two). Past CTX_MAX nothing is dropped silently: `omitted` counts the
- * NEW chips that did not fit (one already a chip is not counted).
+ * Add chips (already Chips) to a draft's chips → { ctx, left }: new arrays (the inputs are not changed). One chip per key (the same
+ * guest twice is one chip; two guests sharing a name are two). Past CTX_MAX nothing is dropped silently: `left` holds every guest an
+ * Ask named that is not a chip, one per key (`left` given: those already left out), so the same Ask twice counts them once, and a
+ * left-out guest that fits on a later Ask becomes a chip and leaves the list. A freed slot (a chip removed) is NOT filled from the
+ * list by itself: the owner removed a chip, not asked for another; the note stays until an Ask brings them in or the chips clear.
  */
-export function addChips(ctx, list) {
+export function addChips(ctx, list, left = []) {
 	const out = [...(ctx ?? [])], keys = new Set(out.map(chipKey));
-	let omitted = 0;
+	const rest = new Map((left ?? []).filter((c) => !keys.has(chipKey(c))).map((c) => [chipKey(c), c]));
 	for (const c of list ?? []) {
 		const k = chipKey(c);
 		if (keys.has(k)) continue;
-		keys.add(k);
-		if (out.length < CTX_MAX) out.push(c); else omitted++;
+		if (out.length < CTX_MAX) { out.push(c); keys.add(k); rest.delete(k); } else if (!rest.has(k) && rest.size < LEFT_MAX) rest.set(k, c);
 	}
-	return { ctx: out, omitted };
+	return { ctx: out, left: [...rest.values()] };
 }
 /** Send's line when an Ask named more guests than fit: "20 of 23 guests included"; nothing left out → null. */
 export const omissionLine = (included, omitted) => (omitted > 0 ? `${included} of ${included + omitted} guests included` : null);

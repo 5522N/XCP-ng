@@ -3172,7 +3172,7 @@ await t3section("Task 16: two guests named web-01 are two rows, each selected, t
 	await ev(`(${t16row(u0)}.querySelector("input").click(), true)`); await wait(300);
 	const t = { rows: (await t16rows()).filter((r) => r.ticked || r.box).map((r) => r.uuid), count: await ev(`document.querySelector("#fleet-selcount")?.textContent ?? null`) };
 	check("Task 16: ticking one web-01 ticks that row alone", t.rows.join() === u0 && t.count === "1 selected", JSON.stringify({ t, u0 }));
-	// Independence: select the OTHER one; the tick stays on u0, the inspector follows the selection; Ask takes the ticked rows' names
+	// Independence: select the OTHER one; the tick stays on u0, the inspector follows the selection; Ask takes the ticked rows (by uuid since Task 20)
 	// and changes neither the selection nor the inspector.
 	await ev(`${t16row(u1)}.click(), true`); await wait(400);
 	await ev(`([...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent)).click(), true)`); await wait(400);
@@ -4752,7 +4752,21 @@ await t3section("Task 20: past the cap of 20, the chips say '+N not included' an
 		const chips = await t20chips(), more = await t20more(), line = await t20line();
 		check(`Task 20: ${n} ticked guests → 20 chips, '+${n - 20} not included' and the line '20 of ${n} guests included'`,
 			chips.length === 20 && chips.every((c, i) => c.uuid === us[i]) && more === `+${n - 20} not included` && line === `20 of ${n} guests included`, JSON.stringify({ n: chips.length, more, line }));
+		// (Task 20 fix) Ask again with the same ticks: the same guests are left out, counted once.
+		await ev(`${t20ask}.click(), true`); await wait(400);
+		const again = { n: (await t20chips()).length, more: await t20more(), line: await t20line() };
+		check(`Task 20: asking again about the same ${n} keeps '+${n - 20} not included' and '20 of ${n} guests included' (never counted twice)`,
+			again.n === 20 && again.more === `+${n - 20} not included` && again.line === `20 of ${n} guests included`, JSON.stringify(again));
 		if (n === 21) {
+			// (Task 20 fix) Remove the first chip and untick its guest, Ask again: the guest left out now fits, and the note goes.
+			await ev(`(document.querySelector('#composer-ctx .ctx-chip[data-uuid="${us[0]}"] .ctx-x').click(), true)`); await wait(200);
+			await t20tick(us[0]); await wait(200); await ev(`${t20ask}.click(), true`); await wait(400);
+			const fit = { chips: (await t20chips()).map((c) => c.uuid), more: await t20more(), line: await t20line() };
+			check("Task 20: once there is room, asking again brings the left-out guest in and the '+N' note and the omission line go",
+				fit.chips.length === 20 && fit.chips.includes(us[20]) && !fit.chips.includes(us[0]) && fit.more === null && fit.line === null, JSON.stringify({ ...fit, chips: fit.chips.length }));
+			await clearComposer(); await t20untickAll(); await wait(200);
+			for (const u of us) await t20tick(u);
+			await wait(200); await ev(`${t20ask}.click(), true`); await wait(400);
 			// A fleet read that changes nothing on show keeps a keyboard focus on a chip's × (the chips are not rebuilt under it).
 			await ev(`(window.__t20f = 0, document.addEventListener("vmh:fleet", () => { window.__t20f++; }), document.querySelector("#composer-ctx .ctx-chip .ctx-x").focus(), true)`);
 			let reads = 0;

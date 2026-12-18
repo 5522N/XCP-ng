@@ -135,7 +135,7 @@ function draftOf(c) {
 	let d = mem.get(c);
 	if (!d) {
 		const s = drafts.get(c);
-		d = s ? { text: s.text, ctx: s.ctx, omitted: s.omitted ?? 0, ...(s.pending ? { pending: loaded(s.pending) } : {}) } : { text: "", ctx: [], omitted: 0 };
+		d = s ? { text: s.text, ctx: s.ctx, left: s.left ?? [], ...(s.pending ? { pending: loaded(s.pending) } : {}) } : { text: "", ctx: [], left: [] };
 		mem.set(c, d);
 	}
 	return d;
@@ -158,7 +158,7 @@ function persist(c) {
 	if (closed || c === null) return;
 	if (signedOutSince()) { stopWriting(); return; }
 	const d = draftOf(c);
-	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, omitted: d.omitted ?? 0, at: Date.now(), ...(d.pending ? { pending: d.pending } : {}) });
+	saveFailed = !drafts.put(c, { text: d.text, ctx: d.ctx, left: d.left ?? [], at: Date.now(), ...(d.pending ? { pending: d.pending } : {}) });
 	// (Task 18 carry: a pending send storage refused lives only in this page's memory: onStorage never drops it)
 	if (saveFailed && d.pending) unsaved.add(c); else unsaved.delete(c);
 	paintState();
@@ -212,7 +212,7 @@ function paintState() {
 	const state = sendState(conv), ro = Boolean(readOnlyLine(conv)), d = draftOf(conv);
 	// (Task 20: a removed guest's chip blocks the send, with the reason as text; an Ask past the cap names what was left out.)
 	const block = !ro && hasRemoved(d) ? LINES.removed : null;
-	const omit = ro ? null : omissionLine(d.ctx.length, d.omitted ?? 0);
+	const omit = ro ? null : omissionLine(d.ctx.length, d.left?.length ?? 0);
 	const form = $("#composer"), line = $("#send-line"), chk = $("#send-check"), rty = $("#send-retry"), dl = $("#draft-line"), hint = $("#composer-hint");
 	form.dataset.send = state;
 	const ck = checks.get(conv), note = outcome.get(conv)?.note;
@@ -246,7 +246,7 @@ function paintState() {
 function paintChips() {
 	const row = $("#composer-ctx");
 	if (!row || conv === null) return;
-	const d = draftOf(conv), om = d.omitted ?? 0;
+	const d = draftOf(conv), om = d.left?.length ?? 0;
 	row.hidden = (!d.ctx.length && !om) || Boolean(readOnlyLine(conv));
 	// (Task 20: a fleet read repaints the chips; one that changes nothing on show rebuilds nothing, so a keyboard focus on a × is
 	// never dropped by a routine refresh. A real rebuild puts the focus back on the same chip's ×, or on the field if it went.)
@@ -268,12 +268,12 @@ function paintChips() {
 		(x ?? P)?.focus({ preventScroll: true });
 	}
 }
-/** Remove the chip with this key (drafts.js chipKey). The last chip gone, the count left out goes too (nothing is left to send). */
+/** Remove the chip with this key (drafts.js chipKey). The last chip gone, the guests left out go too (nothing is left to send). */
 function removeChip(k) {
 	if (conv === null) return;
 	const d = draftOf(conv);
 	d.ctx = d.ctx.filter((x) => chipKey(x) !== k);
-	if (!d.ctx.length) d.omitted = 0;
+	if (!d.ctx.length) d.left = [];
 	outcome.delete(conv);
 	scheduleSave(conv); paintChips(); paintState();
 	P.focus({ preventScroll: true });
@@ -377,7 +377,7 @@ function accept(c) {
 	if (c === conv) syncField();
 	d.text = nextDraftText(d.text, typedOf(p));
 	// (Task 20: chips compared by key, so a stored-and-reloaded chip still counts as unchanged; a rename keeps the key)
-	if (d.ctx.length === p.ctx.length && d.ctx.every((x, i) => chipKey(x) === chipKey(p.ctx[i]))) { d.ctx = []; d.omitted = 0; }
+	if (d.ctx.length === p.ctx.length && d.ctx.every((x, i) => chipKey(x) === chipKey(p.ctx[i]))) { d.ctx = []; d.left = []; }
 	delete d.pending;
 	checks.delete(c);
 	outcome.set(c, "accepted");
@@ -502,7 +502,7 @@ export function askAbout(names, text) {
 	const c = conv, d = draftOf(c);
 	followRenames(d);
 	const add = addChips(d.ctx, list);
-	d.ctx = add.ctx; d.omitted = (d.omitted ?? 0) + add.omitted;
+	d.ctx = add.ctx; d.left = add.left; // (the left-out guests by key: a repeat Ask never counts one twice)
 	if (typeof text === "string" && text) { const v = P.value.trim(); P.value = v ? `${v}\n${text}` : text; }
 	syncField();
 	outcome.delete(c);

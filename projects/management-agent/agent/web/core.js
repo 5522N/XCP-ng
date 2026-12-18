@@ -253,8 +253,8 @@ export const selection = {
 //   openInspector(vm)      an EXPLICIT open (vm = a name or { uuid, name }; uuid first): select the VM and switch the dock to the Inspector (Atlas Task 2; Enter on a row,
 //                          the 3D card's "open in inspector", a network chip); a plain selection is selection.set()
 //   setDockMode(mode)      show the dock's "agent" or "inspector" (dock.js sets it; it also leaves focus mode)
-//   askAbout(names, text?) add these VMs as context chips of the composer's draft (text, if any, into the field), show the Agent and
-//                          focus the field; never sends (composer.js sets it, Atlas Task 11)
+//   askAbout(list, text?)  add these guests ({ uuid, name }, Task 20) or scopes (plain strings) as context chips of the composer's
+//                          draft (text, if any, into the field), show the Agent and focus the field; never sends (composer.js, Task 11)
 //   setComposerFor(name)   point the composer at the conversation just opened (composer.js sets it; chat.js calls it, since
 //                          composer.js comes after chat.js in the bundle: Atlas Task 11)
 //   renderApprovals(opts?) re-read the approvals list and redraw the reviews tray (reviews.js refreshReviews since Atlas Task 5;

@@ -210,11 +210,16 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		// addChips: no dedupe by name; the same uuid once; the cap (20) is never silent: the guests left out are counted.
 		const g = (i) => ({ uuid: `0000${String(i).padStart(4, "0")}-0000-4000-8000-000000000000`, name: `vm-${i}` });
 		const a = D.addChips([], [{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }, { uuid: U1, name: "web-01" }]);
-		check("addChips: two guests of one name are both kept; the same uuid twice is one chip", a.ctx.length === 2 && a.ctx[0].uuid === U1 && a.ctx[1].uuid === U2 && a.omitted === 0, JSON.stringify(a));
+		check("addChips: two guests of one name are both kept; the same uuid twice is one chip", a.ctx.length === 2 && a.ctx[0].uuid === U1 && a.ctx[1].uuid === U2 && a.left.length === 0, JSON.stringify(a));
 		const b = D.addChips([], Array.from({ length: 23 }, (_, i) => g(i)));
-		check("addChips: 23 guests → 20 chips and 3 not included", D.CTX_MAX === 20 && b.ctx.length === 20 && b.omitted === 3 && b.ctx[19].name === "vm-19", JSON.stringify({ n: b.ctx.length, o: b.omitted }));
-		const c = D.addChips(b.ctx, [g(0), g(30)]);
-		check("addChips: a guest already a chip is not counted as left out; a new one past the cap is", c.ctx.length === 20 && c.omitted === 1);
+		check("addChips: 23 guests → 20 chips and 3 not included", D.CTX_MAX === 20 && b.ctx.length === 20 && b.left.map((x) => x.name).join() === "vm-20,vm-21,vm-22" && b.ctx[19].name === "vm-19", JSON.stringify({ n: b.ctx.length, o: b.left }));
+		const c = D.addChips(b.ctx, [g(0), g(30)], b.left);
+		check("addChips: a guest already a chip is not counted as left out; a new one past the cap is (added to those already left out)", c.ctx.length === 20 && c.left.length === 4 && c.left[3].name === "vm-30");
+		// (Task 20 fix: the left-out guests are a list by key, never a running count, so the same Ask twice counts them once.)
+		const twice = D.addChips(b.ctx, Array.from({ length: 23 }, (_, i) => g(i)), b.left);
+		check("addChips: the same 23 guests asked about again still leave out 3 (not 6)", twice.ctx.length === 20 && twice.left.length === 3, JSON.stringify({ n: twice.left.length }));
+		const freed = D.addChips(b.ctx.slice(1), [g(20)], b.left);
+		check("addChips: a guest left out that fits on a later Ask becomes a chip and leaves the list", freed.ctx.length === 20 && freed.ctx[19].name === "vm-20" && freed.left.map((x) => x.name).join() === "vm-21,vm-22", JSON.stringify(freed.left));
 		check("omissionLine: '20 of 23 guests included'; none left out → null", D.omissionLine(20, 3) === "20 of 23 guests included" && D.omissionLine(20, 0) === null);
 		// chipMark: what the chip says beside its name, from the fleet's current rows (never re-pointed by name).
 		const rows = [{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }, { uuid: U3, name: "db-01" }];
@@ -227,8 +232,8 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 			D.chipMark({ name: "web-01", unknown: true }, rows, true) === "identity unknown" && D.chipMark({ name: "the host", scope: true }, rows, true) === null && D.chipMark({ name: "web-01", scope: true }, rows, true) === "name shared by 2 guests");
 		// The draft store keeps the count left out (so a reload cannot make the cap silent again).
 		const s = fakeStore(); const t = 1_700_000_000_000; const d = D.createDrafts(s, () => t);
-		d.put("ops", { text: "", ctx: b.ctx, omitted: 3, at: t });
-		check("drafts: the count of guests not included survives a reload", d.get("ops")?.omitted === 3 && d.get("ops").ctx.length === 20);
+		d.put("ops", { text: "", ctx: b.ctx, left: b.left, at: t });
+		check("drafts: the guests not included survive a reload (by uuid)", d.get("ops")?.left?.map((x) => x.uuid).join() === b.left.map((x) => x.uuid).join() && d.get("ops").ctx.length === 20);
 	}
 	// What stays in the field once a send is accepted: nothing if it was not edited; only the edits typed after the sent text.
 	check("nextDraftText: an unedited field clears", D.nextDraftText("hello", "hello") === "" && D.nextDraftText("  hello \n", "hello") === "");
