@@ -299,6 +299,16 @@ function relayout() {
 		const over = () => { const edge = box.getBoundingClientRect().right + 0.5; return box.scrollWidth > box.clientWidth || inRow.some((c) => !c.hidden && !c.classList.contains("chip-off") && c.getBoundingClientRect().right > edge); };
 		paintMore(more, off);
 		for (const step of steps) { if (!over()) break; step(); }
+		// Back pass (pre-005: ruling FR-A3 kept beside P5-B). A last-resort fold taken before a later step made room is undone
+		// when the row fits without it: the steps run in a fixed order, so the Watch problem could fold before the agent chip's
+		// bare word (and the shorter +N that the fold itself would leave) freed enough room for it. Seen at 1440 px with every
+		// authority read failed: the unknown chips, which never fold, took the room and the Watch problem went under +N although
+		// it fits once the agent chip says its state word alone. Most urgent first; each stays folded if the row overflows again.
+		for (const id of ["reviews-btn", "chip-window", "chip-lock", "watch-tag"]) {
+			const c = off.find((x) => x.id === id); if (!c) continue;
+			c.classList.remove("chip-off"); off.splice(off.indexOf(c), 1); paintMore(more, off);
+			if (over()) { c.classList.add("chip-off"); off.push(c); paintMore(more, off); }
+		}
 		// (ruling P5-B: +N names every folded kind; when that longer label itself pushes the header past its width, as at 1180 px
 		// with every chip folded, +N shows the kinds as glyph and count only, "+7 · ✕ 1 · ▲ 1 · ● 2"; the words stay in its spoken
 		// name and title)

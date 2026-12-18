@@ -87,7 +87,8 @@ const POST_TIMEOUT_MS = 30_000, CHECK_TIMEOUT_MS = 15_000;
 
 // Task 22 (Codex 004-06, the review's wording, adopted verbatim in the disposition): each line LEADS with the latest outcome, so a
 // Check result replaces the earlier explanation instead of being appended where the ellipsis would cut it. The whole line is also
-// the title of #send-line and the description (aria-describedby) of Check, Retry and Send again, so it is reachable by keyboard.
+// the title of #send-line and the description (aria-describedby) of Check and Retry, so it is reachable by keyboard. (Send again
+// has its own description since pre-005, ruling P5-C: what it does, or why it is off.)
 const LINES = {
 	sending: "Sending…",
 	queued: "Queued by agent · awaiting placement",
@@ -343,7 +344,8 @@ function paintSubmitted(p, state) {
 }
 
 /** The context chips of the open conversation, each with its remove button and its mark (Task 20: "name shared by N guests",
- *  "removed", "identity unknown"), then "+N not included" when an Ask named more guests than fit. Names are set as text. */
+ *  "removed", "identity unknown"), then the omission line when an Ask named more guests than fit ("Not included: a, b, c and N
+ *  more", ruling P5-D; a tab stop with the full list as its description). Names are set as text. */
 function paintChips() {
 	const row = $("#composer-ctx");
 	if (!row || conv === null) return;

@@ -213,6 +213,9 @@ export function initMotion() {
  *   - caps its width at the window less 2 x `margin` (its own CSS cap kept when narrower; a min-width wider than the room gives way);
  *   - shifts it sideways (the CSS `translate` property) until its right edge is at most `margin` from the window's right edge and
  *     then its left edge at least `margin` from the left (the left edge wins when the panel is as wide as the room);
+ *   - when its top is not in the window (the page is scrolled down, as when the dock's review strip opens the tray at 200 %, where
+ *     the header lies a window or more above), it is held at `margin` from the window's top (position: fixed) instead of opening
+ *     out of sight;
  *   - caps its height at what is left below its top (at least 120 px), scrolling inside, so its bottom stays on screen too.
  * Every inline value it sets is cleared first, so a later call (a resize, a re-anchor) starts from the panel's own placement.
  * Geometry goes through the CSSOM only (the console's CSP forbids style attributes in markup). A hidden panel is left alone.
@@ -222,11 +225,12 @@ export function initMotion() {
 export function clampPopover(panel, margin = 8) {
 	if (!panel || panel.hidden || !panel.getClientRects().length) return;
 	const s = panel.style;
-	for (const p of ["translate", "max-width", "min-width", "max-height", "overflow-y"]) s.removeProperty(p);
+	for (const p of ["translate", "max-width", "min-width", "max-height", "overflow-y", "position", "top"]) s.removeProperty(p);
 	const vw = document.documentElement.clientWidth, vh = window.innerHeight, room = Math.max(0, vw - 2 * margin);
 	const cs = getComputedStyle(panel), cssMax = parseFloat(cs.maxWidth);
 	s.setProperty("max-width", `${Number.isFinite(cssMax) ? Math.min(cssMax, room) : room}px`);
 	if (parseFloat(cs.minWidth) > room) s.setProperty("min-width", `${room}px`);
+	{ const t = panel.getBoundingClientRect().top; if (t < 0 || t > vh - 48) { s.setProperty("position", "fixed"); s.setProperty("top", `${margin}px`); } }
 	const r = panel.getBoundingClientRect();
 	let dx = 0;
 	if (r.right > vw - margin) dx = vw - margin - r.right;
