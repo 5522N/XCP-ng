@@ -73,18 +73,57 @@ export function netFlows(st) {
 	return out;
 }
 /**
- * The job-level flows: the data says THAT a backup or patch run is going (the backups read, patch-status or the ops lock's
- * patch-run flag), never which guests it touches, so each is ONE aggregate flow between components and names no guest.
- *   backup: host → backups (VM disks copied from the host's storage to the backup target; Codex 003-03 "host → vault")
- *   patch:  broker → host (the monthly run is driven from the Mac; the route stops at the host, guests unnamed)
- * @param run { backup: boolean, patch: boolean }
+ * The job-level flows: the data says THAT a backup, patch or inventory run is going (the backups read, patch-status or the ops
+ * lock's patch-run flag, the inventory read's `running`), never which guests it touches, so each is ONE aggregate flow between
+ * components and names no guest.
+ *   backup:    host → backups (VM disks copied from the host's storage to the backup target; Codex 003-03 "host → vault")
+ *   patch:     broker → host (the monthly run is driven from the Mac; the route stops at the host, guests unnamed)
+ *   inventory: broker → "fleet" (Atlas Task 21, Codex 004 hypothesis 3: the broker reads the guests over SSH; `running` is one
+ *              flag for a whole collection AND for a one-guest refresh, the run skips some guests and finishes others early, and
+ *              no per-guest signal exists; so the flow ends at the guests as a whole, the middle of the host's virtual switch
+ *              where the lanes meet, never at any one guest, and on a route of its own, not the patch flow's)
+ * @param run { backup: boolean, patch: boolean, inventory: boolean }
  * @returns [{ key, kind, route }]
  */
 export function jobFlows(run) {
 	const out = [];
 	if (run?.backup) out.push({ key: "flow:backup", kind: "backup", route: ["hostfront", "vault"] });
 	if (run?.patch) out.push({ key: "flow:patch", kind: "patch", route: ["broker", "host"] });
+	if (run?.inventory) out.push({ key: "flow:inventory", kind: "inventory", route: ["broker", "fleet"] });
 	return out;
+}
+
+// ---- samples and their age (Atlas Task 21, Codex 004-04 and builder question 4) ---------------------------------------------
+/** A finite number, else null ("no sample": never 0). */
+const figure = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+/**
+ * One vm-stats answer as the scene keeps it. A figure the answer does not carry (or carries as anything but a finite number)
+ * is null, "no sample" (the A2 rule); a measured zero stays 0. An answer with NO usable CPU, send or receive figure (the
+ * broker's `{ vm, power_state, note: "not running: no stats" }` for a guest that stopped before the fleet read shows it, or
+ * anything else empty) is still a successful read: it is recorded as `none` at that time, REPLACING the guest's earlier figures,
+ * so nothing keeps moving on a figure the broker no longer reports. (Before Task 21 such an answer was dropped and the old
+ * figures went on driving motion until they aged out.) With `none` the memory figure is dropped too: it says nothing alone.
+ * @param s   the answer (any value; a non-object is treated as empty)
+ * @param at  the time of the read (ms)
+ * @returns { at, cpu, tx, rx, free, none }
+ */
+export function statsSample(s, at) {
+	const o = s && typeof s === "object" ? s : {};
+	const cpu = figure(o.cpu_pct_all_vcpus?.last_min_avg), tx = figure(o.net_tx_mib_s?.last_min_avg), rx = figure(o.net_rx_mib_s?.last_min_avg);
+	const none = cpu === null && tx === null && rx === null;
+	return { at, cpu, tx, rx, free: none ? null : figure(o.memory_free_mib?.last_min_avg), none };
+}
+/** Past this age (ms) a sample's motion is drawn aged (the lead's ruling on question 4; the same 3 minutes as the age words). */
+export const STATS_AGED_MS = 180_000;
+/**
+ * How a guest's measured traffic moves for a sample of this age (ms). Up to 3 minutes: as measured. Past 3 minutes (the vm-stats
+ * round can be several minutes long, so the figures may still count): dimmed and slowed, so motion never looks current while its
+ * age label may be hidden (labels off, auto by zoom, collisions). Whether it moves at all is the caller's rule (the adaptive
+ * limit, and "no sample"); this only says how.
+ * @returns { aged, rateK, speedK, fade } factors for the particle rate, their speed and their brightness
+ */
+export function netMotion(ageMs) {
+	return ageMs > STATS_AGED_MS ? { aged: true, rateK: 0.5, speedK: 0.5, fade: 0.4 } : { aged: false, rateK: 1, speedK: 1, fade: 1 };
 }
 
 export const DIM = {

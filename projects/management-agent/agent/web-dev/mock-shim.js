@@ -19,7 +19,7 @@
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC, MOCK_INVENTORY } from "./fixtures.js";
-import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm } from "./mock-api.js";
+import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm, simCollect } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -86,6 +86,7 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	select: (vm) => { selection.set(vm, "scene"); return true; }, // (final review B1: a selection event as the 3D scene makes one)
 	openInspector: (vm) => Promise.resolve(hooks.openInspector?.(vm)).then(() => true), // (B1: an explicit open by { uuid, name })
 	statsVariant, // (final review A2)
+	collect: (ms) => { simCollect(ms); return true; }, // (Atlas Task 21: an inventory collection running for ms, as the simulation starts one)
 	renameVmUuid, replaceVm, // (Task 16: a guest addressed by uuid; replaceVm builds a new guest under the old name, → the new uuid)
 	sceneStats: () => hooks.sceneStats?.() ?? null, // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)

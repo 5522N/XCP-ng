@@ -138,6 +138,35 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 	check("Task 17: no run, no job flow", JSON.stringify(jf({ backup: false, patch: false })) === "[]");
 }
 
+// ---- Atlas Task 21 (Codex 004-04, Q4, hypothesis 3): samples, aged motion, the inventory job ----
+{
+	const ss = typeof LAY.statsSample === "function" ? LAY.statsSample : () => null;
+	const fig = (avg) => ({ last_min_avg: avg, window_peak: avg });
+	const empty = ss({ vm: "web-01", power_state: "Halted", note: "not running: no stats" }, 1000);
+	check("Task 21: an empty successful answer is 'no sample' at that time: every figure null, marked none, so nothing moves",
+		empty?.none === true && empty.at === 1000 && empty.cpu === null && empty.tx === null && empty.rx === null && empty.free === null && LAY.netFlows(empty).length === 0, JSON.stringify(empty));
+	check("Task 21: a null or non-object answer is 'no sample' too", ss(null, 5)?.none === true && ss("x", 5)?.none === true, JSON.stringify([ss(null, 5), ss("x", 5)]));
+	const cpu = ss({ cpu_pct_all_vcpus: fig(12.5) }, 2000);
+	check("Task 21: CPU only: a sample (not none) with the CPU figure and no send or receive; no motion",
+		cpu?.none === false && cpu.cpu === 12.5 && cpu.tx === null && cpu.rx === null && LAY.netFlows(cpu).length === 0, JSON.stringify(cpu));
+	const rx = ss({ net_rx_mib_s: fig(1.2) }, 3000);
+	check("Task 21: RX only: a sample with the receive figure alone; one receive flow", rx?.none === false && rx.cpu === null && rx.tx === null && rx.rx === 1.2 && JSON.stringify(LAY.netFlows(rx).map((f) => f.dir)) === '["receive"]', JSON.stringify(rx));
+	const zero = ss({ cpu_pct_all_vcpus: fig(0), net_tx_mib_s: fig(0), net_rx_mib_s: fig(0) }, 4000);
+	check("Task 21: a figure of zero stays a measured zero (not none), and moves nothing", zero?.none === false && zero.cpu === 0 && zero.tx === 0 && zero.rx === 0 && LAY.netFlows(zero).length === 0, JSON.stringify(zero));
+	check("Task 21: non-finite figures are no sample, never a number", ss({ cpu_pct_all_vcpus: fig(NaN), net_tx_mib_s: fig("3"), net_rx_mib_s: { last_min_avg: Infinity } }, 1)?.none === true);
+	const nm = typeof LAY.netMotion === "function" ? LAY.netMotion : () => null;
+	const young = nm(60_000), old = nm(LAY.STATS_AGED_MS + 20_000), edge = nm(LAY.STATS_AGED_MS);
+	check("Task 21: motion of a sample up to 3 min old is plain; past 3 min it is aged, dimmed and slowed (factors under 1)",
+		LAY.STATS_AGED_MS === 180_000 && young?.aged === false && young.rateK === 1 && young.speedK === 1 && young.fade === 1 && edge?.aged === false
+		&& old?.aged === true && old.rateK < 1 && old.speedK < 1 && old.fade < 1 && old.fade > 0, JSON.stringify({ young, edge, old }));
+	const jf = typeof LAY.jobFlows === "function" ? LAY.jobFlows : () => null;
+	const inv = (jf({ inventory: true }) ?? []).filter((f) => f.kind === "inventory");
+	const patch = (jf({ patch: true }) ?? []).find((f) => f.kind === "patch");
+	check("Task 21: an inventory collection is ONE aggregate flow from the broker, naming no guest, on a route of its own (not the patch flow's)",
+		inv.length === 1 && inv[0].key === "flow:inventory" && inv[0].route[0] === "broker" && !inv[0].route.some((s) => /^(vm|vmtop|bus|spine|sbxbus):/.test(s)) && JSON.stringify(inv[0].route) !== JSON.stringify(patch?.route), JSON.stringify(inv));
+	check("Task 21: no collection, no inventory flow", (jf({ inventory: false, backup: true }) ?? []).every((f) => f.kind !== "inventory"));
+}
+
 // ---- Atlas Task 17 (Task 16 review, minor 5): one identity rule for the scene and the model ----
 {
 	const odd = { uuid: 42, name: "odd-01" }, plain = { uuid: "u-plain", name: "plain-01" }, none = { name: "bare-01" };

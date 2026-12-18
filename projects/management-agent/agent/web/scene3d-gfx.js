@@ -117,6 +117,7 @@ export function createScene(THREE, mount, hooks) {
 	// so no VM name (whatever it is) can take a component's, a lane's or a flow's place; "net:<uuid>" lanes;
 	// "flow:…" flows.
 	const objects = new Map();   // key → { group, kind, labelY, pick: [meshes] }
+	const looks = new Map(); // (Atlas Task 21) what a component's state looks like as built (the broker padlock), read by the dev test
 	const pickables = [];        // meshes and lines the raycaster tests
 	function addPick(key, obj) { obj.userData.key = key; pickables.push(obj); }
 	function dropPicks(key) { for (let i = pickables.length - 1; i >= 0; i--) if (pickables[i].userData.key === key) pickables.splice(i, 1); }
@@ -242,7 +243,16 @@ export function createScene(THREE, mount, hooks) {
 		comp("c:agent", "agent", a, 1.6, [ab]);
 		const b = new THREE.Group(); b.position.set(m.broker.x, 0.18, m.broker.z);
 		const bb = box(1.5, 0.8, 1.4, M.chassis); b.add(bb, edges(1.5, 0.8, 1.4, M.chassisLine));
-		const lock = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.045, 8, 24, Math.PI), st.lock ? M.ledWarn : M.bezel); lock.position.set(0, 0.95, 0); b.add(lock, box(0.4, 0.26, 0.2, st.lock ? M.ledWarn : M.bezel, 0, 0.82, 0));
+		// The padlock: free = neutral, shackle closed; held = lit in the warning colour, shackle closed; unknown (Atlas Task 21, Task
+		// 19 review item 8: a failed or missing lock read) = its OWN look, never free's: the shackle in the warning colour but lifted
+		// and tilted off the body (ajar: neither open nor closed), over a muted body. Warning alone would read as held, so the shape
+		// differs too. lockLook records what was built, for the dev test (look("c:broker")).
+		const ls = st.lockState === "held" || st.lockState === "free" ? st.lockState : st.lock ? "held" : "unknown";
+		const shackleMat = ls === "free" ? M.bezel : M.ledWarn, bodyMat = ls === "held" ? M.ledWarn : ls === "free" ? M.bezel : M.markMuted;
+		const lock = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.045, 8, 24, Math.PI), shackleMat);
+		if (ls === "unknown") { lock.position.set(0.06, 1.07, 0); lock.rotation.z = -0.45; } else lock.position.set(0, 0.95, 0);
+		b.add(lock, box(0.4, 0.26, 0.2, bodyMat, 0, 0.82, 0));
+		looks.set("c:broker", { state: ls, shackle: ls === "free" ? "neutral" : "warning", body: ls === "held" ? "warning" : ls === "free" ? "neutral" : "muted", open: ls === "unknown" ? "ajar" : "closed" });
 		b.add(box(0.12, 0.12, 0.03, st.plans === 0 ? M.ledOk : M.ledWarn, -0.5, 0.6, 0.71)); // (null: the plans are unknown, never "none")
 		comp("c:broker", "broker", b, 1.6, [bb]);
 		const llm = new THREE.Group(); llm.position.set(m.llm.x, 0.18, m.llm.z);
@@ -421,6 +431,8 @@ export function createScene(THREE, mount, hooks) {
 			else if (kind === "xo") { const v = L.xo.derived ? vmP(L.xo.vm) : null; push(v ? new V3(v.x, (vms.get(L.xo.vm)?.h ?? 0.8) + 0.4, v.z) : new V3(L.xo.x, 1.5, L.xo.z), 3.2); }
 			else if (kind === "host") push(prev && prev.y > 0.5 ? hostTop : hostFront, prev && prev.y > 0.5 ? 2.4 : 0);
 			else if (kind === "hostfront") push(hostFront);
+			// (Atlas Task 21) the guests as a whole: the middle of the host's virtual switch, where the lanes meet; never one guest
+			else if (kind === "fleet") push(new V3(0, 0.3, (L.spine.z0 + L.spine.z1) / 2), 3.6);
 			else if (kind === "sr") push(new V3(L.sr.x, 2.1, L.sr.z), 1.2);
 			else if (kind === "vault") push(new V3(L.vault.x, 1.7, L.vault.z), 1.6);
 			else if (kind === "vm") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12, v.z), prev && prev.y > 0.9 ? 4 : 0); }
@@ -486,8 +498,9 @@ export function createScene(THREE, mount, hooks) {
 		}
 	}
 	const tmp = new V3();
+	let agedN = 0; // (Atlas Task 21) particles drawn from aged flows in the last step, for stats()
 	function stepParticles(dt) {
-		let n = 0;
+		let n = 0; agedN = 0;
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
 			const d = f.def;
@@ -495,7 +508,8 @@ export function createScene(THREE, mount, hooks) {
 			const speed = (d.speed ?? 4.5) / f.len;
 			f.acc += dt * d.rate;
 			while (f.acc >= 1) { f.acc -= 1; if (f.parts.length < 60) f.parts.push(0); }
-			const c = col(d.role), fade = d.active ? 1 : 0.55;
+			// (Atlas Task 21: an aged flow's own fade dims its particles; see scene3d-layout.js netMotion)
+			const c = col(d.role), fade = (d.active ? 1 : 0.55) * (d.fade ?? 1);
 			for (let i = f.parts.length - 1; i >= 0; i--) {
 				const t = (f.parts[i] += dt * speed);
 				if (t >= 1) { f.parts.splice(i, 1); continue; }
@@ -504,7 +518,7 @@ export function createScene(THREE, mount, hooks) {
 				pPos[n * 3] = tmp.x; pPos[n * 3 + 1] = tmp.y; pPos[n * 3 + 2] = tmp.z;
 				const e = Math.min(1, Math.min(t, 1 - t) * 8) * fade; // fade in and out at the ends
 				pCol[n * 3] = c.r * e; pCol[n * 3 + 1] = c.g * e; pCol[n * 3 + 2] = c.b * e;
-				n++;
+				n++; if (d.aged) agedN++;
 			}
 		}
 		pGeo.setDrawRange(0, n);
@@ -764,7 +778,8 @@ export function createScene(THREE, mount, hooks) {
 	const api = {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick,
 		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },
-		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: pGeo.drawRange.count, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),
+		look: (k) => looks.get(k) ?? null, // (Atlas Task 21)
+		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: pGeo.drawRange.count, aged: agedN, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),
 		renderer: () => renderer.getContext().getParameter(renderer.getContext().getExtension("WEBGL_debug_renderer_info")?.UNMASKED_RENDERER_WEBGL ?? renderer.getContext().RENDERER),
 		get running() { return running; },
 		keys: () => [...objects.keys()],

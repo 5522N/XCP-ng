@@ -15,7 +15,7 @@
 //   30 – 80 s    a backup run is going (VM → host → backups flows)
 //   40 s         a new sandbox, sbx-alpha-04, appears (it grows in behind the fence) …
 //   100 s        … and is destroyed (it sinks and fades)
-//   85 – 100 s   an inventory collection runs (broker → VMs)
+//   85 – 100 s   an inventory collection runs (one aggregate flow: broker → the guests as a whole)
 //   100 – 118 s  a monthly patch run is in progress (host → VMs)
 // Net traffic per VM already varies: fixtures.mockStats() draws new figures every 10 s.
 //

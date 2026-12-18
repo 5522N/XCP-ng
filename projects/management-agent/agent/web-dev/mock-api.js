@@ -366,13 +366,21 @@ export async function mockApi(path, opts = {}) {
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-inventory": { const e = MOCK_INVENTORY.vms.find((x) => x.vm === name); return e ? json(e) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-stats": {
-				const s = mockStats(name);
+				let s = mockStats(name);
+				// Atlas Task 21: a per-guest variant (statsVariant.by[name]) wins over the fleet-wide one, so a test can stop one guest
+				// while another keeps moving.
+				const sv = statsVariant.by?.[name] ?? statsVariant.v;
 				// Final review A2: statsVariant "nonet" answers without the net figures (a reading the broker did not carry).
-				if (s && statsVariant.v === "nonet") { delete s.net_tx_mib_s; delete s.net_rx_mib_s; }
+				if (s && sv === "nonet") { delete s.net_tx_mib_s; delete s.net_rx_mib_s; }
 				// Atlas Task 17: "txonly" (receive measured 0), "rxonly" (send measured 0), "zero" (both measured 0), for every guest.
 				const z = { last_min_avg: 0, window_peak: 0 };
-				if (s && (statsVariant.v === "rxonly" || statsVariant.v === "zero") && s.net_tx_mib_s) s.net_tx_mib_s = z;
-				if (s && (statsVariant.v === "txonly" || statsVariant.v === "zero") && s.net_rx_mib_s) s.net_rx_mib_s = z;
+				if (s && (sv === "rxonly" || sv === "zero") && s.net_tx_mib_s) s.net_tx_mib_s = z;
+				if (s && (sv === "txonly" || sv === "zero") && s.net_rx_mib_s) s.net_rx_mib_s = z;
+				// Atlas Task 21 (Codex 004-04): "empty" is the broker's answer for a guest that stopped before the fleet read shows it
+				// (200, no figures at all); "cpuonly" carries the CPU figure alone; "rxfig" the receive figure alone (no CPU, no send).
+				if (s && sv === "empty") s = { vm: name, power_state: "Halted", note: "not running: no stats" };
+				if (s && sv === "cpuonly") { delete s.net_tx_mib_s; delete s.net_rx_mib_s; delete s.memory_free_mib; }
+				if (s && sv === "rxfig") { delete s.cpu_pct_all_vcpus; delete s.net_tx_mib_s; delete s.memory_free_mib; }
 				return s ? json(s) : json({ error: `no VM called ${name}` }, 404);
 			}
 			case "vm-activity": return mockVm(name) ? json(mockActivity(name)) : json({ error: `no VM called ${name}` }, 404);
@@ -668,7 +676,8 @@ export const simFailing = new Set();
 export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
 /** Test hook (final review A2): "ok", or "nonet" (vm-stats answers carry no net_tx/net_rx figures); Atlas Task 17: "txonly",
  *  "rxonly", "zero" (the other direction, or both, measured 0). window.__mock.statsVariant.v */
-export const statsVariant = { v: "ok" };
+// Atlas Task 21: "empty", "cpuonly", "rxfig" (see vm-stats above), and `by`: { <guest name>: variant } for one guest alone.
+export const statsVariant = { v: "ok", by: {} };
 /** Test hooks (final review A1, C1): GET path prefix → status to answer (window.__mock.failGet(prefix, status), 0 or false clears
  *  it), and GET path prefix → a delay in ms before the answer (window.__mock.delayGet(prefix, ms), 0 clears it). */
 export const getSeam = { fail: new Map(), delay: new Map() };

@@ -54,7 +54,7 @@ import { every, pageHidden } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
-import { layoutScene, sceneId, pruneStats, netFlows, jobFlows } from "./scene3d-layout.js";
+import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
@@ -108,7 +108,7 @@ const WORD = Object.fromEntries(MARKS.map(([k, , w]) => [k, w]));
 /** The flows, their colour roles and what they mean (legend and cards). */
 const FLOWS = {
 	control: { role: "flow-control", title: "plans and jobs", what: "the agent asks the broker, the broker drives Xen Orchestra, Xen Orchestra drives the host" },
-	inventory: { role: "flow-inventory", title: "inventory collection", what: "the broker reads each guest over SSH (read-only), every 6 h" },
+	inventory: { role: "flow-inventory", title: "inventory collection", what: "an inventory collection is going (the inventory read's running flag): the broker reads the guests over SSH (read-only), every 6 h or on a refresh; one flow for the whole job, the data does not say which guests it is reading" },
 	backup: { role: "flow-backup", title: "backup run", what: "a backup run is going (the backups read): VM disks copied from the host to the backup target; one flow for the whole job, the data does not say which guests" },
 	patch: { role: "flow-patch", title: "patch run", what: "a monthly patch run is going (patch-status or the ops lock): driven from the broker; one flow for the whole job, the data does not say which guest it is on" },
 	net: { role: "net", title: "guest send / receive", what: "a guest's measured send and receive (vm-stats: all its network interfaces, to anywhere, not only to the outside), each direction on its own figure" },
@@ -198,7 +198,7 @@ function mount() {
 		h("div", { class: "s3-leg-grid" }, MARKS.map(([k, g, w, why]) => h("div", { class: `s3-leg ${k === "stale" ? "muted" : k === "reboot" || k === "failed" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
-		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · accent = selected · ring across the floor = a guard check (every 30 s)" }));
+		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · accent = selected · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card)" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	body.replaceChildren(stage, bar, legend, changes,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
@@ -338,9 +338,9 @@ async function pollStats() {
 				}
 				S.statsFailSince = null; S.statsOkAt = Date.now();
 				// A missing reading stays null ("no sample", A2): never 0, and it drives no motion (flowDefs checks each figure).
-				const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
-				const fig = { at: Date.now(), cpu: num(s?.cpu_pct_all_vcpus?.last_min_avg), tx: num(s?.net_tx_mib_s?.last_min_avg), rx: num(s?.net_rx_mib_s?.last_min_avg), free: num(s?.memory_free_mib?.last_min_avg) };
-				if (fig.cpu !== null || fig.tx !== null || fig.rx !== null) S.stats.set(n, fig);
+				// Atlas Task 21 (Codex 004-04): EVERY successful answer replaces the guest's figures, an empty one too (the broker's
+				// "not running: no stats"): it is kept as `none` at this time, so the old figures stop driving motion at once.
+				S.stats.set(n, statsSample(s, Date.now()));
 			}
 		}
 	} finally { S.statsBusy = false; }
@@ -358,7 +358,9 @@ function statsCandidates(onScreen = () => true) {
 // Read only: it changes nothing and asks nothing.
 // Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for scene3d-test.mjs.
 hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
-	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f) })) }); // (rows: Task 19)
+	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f),
+		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f) })), // (rows: Task 19; mib … title: Task 21)
+	brokerLock: S.gfx?.look?.("c:broker") ?? null }); // (Task 21: the padlock's look as built, from scene3d-gfx.js)
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
@@ -367,9 +369,25 @@ const freshStats = (r) => { const st = S.stats.get(sceneId(r)); return st && Dat
 const ageWords = (st) => (st && Date.now() - st.at > STATS_STALE_MIN ? `${Math.floor((Date.now() - st.at) / 60_000)} min old` : "");
 /** The vm-stats round: one guest per tick over the running guests on screen (s), for the caption. */
 const statsRound = () => Math.max(1, S.statsOn) * POLL_MS / 1000;
-/** The running guests whose figures are stale (their labels say how old; their flows stop). */
-const staleNames = () => fleet.rows.filter((r) => r.running && S.stats.has(sceneId(r)) && !freshStats(r)).map((r) => sceneId(r));
-const staleSig = () => staleNames().join("|");
+/** The running guests whose figures are stale (their labels say how old; their flows stop). A "no sample" record (Task 21) is not
+ *  counted: it carries no figure to age and moves nothing already. */
+const staleNames = () => fleet.rows.filter((r) => r.running && S.stats.has(sceneId(r)) && !S.stats.get(sceneId(r)).none && !freshStats(r)).map((r) => sceneId(r));
+/** The guests whose fresh figures are past 3 minutes old (Task 21: their motion is drawn aged), each with its age in whole minutes,
+ *  so the 1 s clock redraws when a guest turns aged and once a minute after (the flows' age words follow). */
+const agedNames = () => fleet.rows.filter((r) => { const st = r.running ? freshStats(r) : null; return st && !st.none && Date.now() - st.at > STATS_AGED_MS; }).map((r) => `${sceneId(r)}:${Math.floor((Date.now() - S.stats.get(sceneId(r)).at) / 60_000)}`);
+const staleSig = () => `${staleNames().join("|")}/${agedNames().join("|")}`;
+/** What a VM's hover tooltip and accessible name add about its figures (Task 21, builder question 4): the age of an aged sample
+ *  (its motion dimmed), a stale one (nothing moves), or "no sample HH:MM". Computed live: a hidden label (labels off, auto by
+ *  zoom, collisions) never leaves undated motion, because the block's own tooltip says it. "" when there is nothing to add. */
+function statsNote(r) {
+	const st = r?.running ? S.stats.get(sceneId(r)) : null;
+	if (!st) return "";
+	if (st.none) return ` · ${noSampleWords(st)}: nothing moves`;
+	if (!freshStats(r)) return ` · traffic sample ${ageWords(st) || "too old"}: nothing moves`;
+	return ageWords(st) ? ` · traffic sample ${ageWords(st)}: motion dimmed and slowed` : "";
+}
+/** "no sample HH:MM": the time of the successful answer that carried no CPU, send or receive figure (Task 21). */
+const noSampleWords = (st) => `no sample ${new Date(st.at).toLocaleTimeString("en-GB").slice(0, 5)}`;
 /** Reads failing, and the newest figures past the limit: the caption's "flow data stale". */
 const flowDataStale = () => S.statsFailSince !== null && Date.now() - (S.statsOkAt || S.statsFailSince) > STATS_STALE_MIN;
 /** Each VM label's "N min old" (empty while its figures are fresh) and the caption's stale note. No request, no redraw. */
@@ -377,7 +395,10 @@ function paintAges() {
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
 		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(sceneId(r)) : null;
-		const word = r?.running && st ? ageWords(st) : ""; // (A2: past 3 min, whatever the round; the flow may still move: see freshStats)
+		const word = r?.running && st && !st.none ? ageWords(st) : ""; // (A2: past 3 min, whatever the round; the flow may still move, dimmed: Task 21)
+		// (Task 21: the accessible name carries the same note as the hover tooltip, live)
+		const aria = S.desc.has(key) ? `${S.desc.get(key)}${statsNote(r)}` : null;
+		if (aria !== null && b.getAttribute("aria-label") !== aria) b.setAttribute("aria-label", aria);
 		let a = b.querySelector(":scope > .age");
 		if (!a && word) { a = h("span", { class: "age" }); b.append(a); }
 		if (a && a.textContent !== word) a.textContent = word;
@@ -447,18 +468,22 @@ function flowDefs() {
 	// an unknown lock (a failed read, or none yet) moves nothing (Task 19, Codex 004-01).
 	const busy = lockView().state === "held";
 	out.push({ key: "flow:control", kind: "control", role: FLOWS.control.role, route: ["agent", "broker", "xo", "host"], rate: busy ? 5 : 0, active: busy, speed: 5.5 });
-	if (fleet.inventory?.running) for (const r of running) if (!r.sandbox) out.push({ key: `flow:inventory:${sceneId(r)}`, kind: "inventory", vm: r.name, role: FLOWS.inventory.role, route: ["broker", `vmtop:${sceneId(r)}`], rate: 0.7, active: true, reverse: true, speed: 7 });
-	// Backups and patching: the data says THAT a run is going, never which guests it touches, so each is ONE job-level flow
-	// between components (host → backups; broker → host) that names no guest (Task 17). The card says where the data is from.
-	const job = { backup: { rate: 4 }, patch: { rate: 3 } };
-	for (const f of jobFlows({ backup: backupRunning(), patch: patchRunning() })) out.push({ ...f, role: FLOWS[f.kind].role, rate: job[f.kind].rate, active: true });
+	// Backups, patching and inventory collection: the data says THAT a run is going, never which guests it touches, so each is ONE
+	// job-level flow between components (host → backups; broker → host; broker → the guests as a whole) that names no guest (Task 17;
+	// inventory since Task 21, Codex 004 hypothesis 3: before, a flow went to every running guest while the one `running` flag was
+	// set, which a one-guest refresh, skipped guests and guests already read all made wrong). The card says where the data is from.
+	// (Inventory particles run from the guests to the broker: reverse, the direction the read data travels.)
+	const job = { backup: { rate: 4 }, patch: { rate: 3 }, inventory: { rate: 2.5, reverse: true, speed: 6 } };
+	for (const f of jobFlows({ backup: backupRunning(), patch: patchRunning(), inventory: Boolean(fleet.inventory?.running) })) out.push({ ...f, role: FLOWS[f.kind].role, ...job[f.kind], active: true });
 	// A guest's measured traffic: its own send and receive on its link (all its interfaces, so never "egress"), each direction
 	// only on its OWN fresh figure over the threshold; a missing figure (A2 "no sample"), a zero or a stale sample moves nothing.
+	// Task 21 (builder question 4): a sample past 3 minutes (still inside the adaptive limit) moves aged: dimmed and slowed, and its
+	// flow carries the age for the tooltip and the card.
 	for (const r of running) {
-		const st = freshStats(r), age = st ? ageWords(st) : "";
+		const st = freshStats(r), age = st ? ageWords(st) : "", m = netMotion(st ? Date.now() - st.at : 0);
 		for (const n of netFlows(st)) {
 			const send = n.dir === "send";
-			out.push({ key: `flow:net-${send ? "tx" : "rx"}:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: n.rate, active: true, showLine: false, speed: 2.4, reverse: !send, mib: n.mib, dir: n.dir, age });
+			out.push({ key: `flow:net-${send ? "tx" : "rx"}:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: n.rate * m.rateK, active: true, showLine: false, speed: 2.4 * m.speedK, fade: m.fade, aged: m.aged, reverse: !send, mib: n.mib, dir: n.dir, age });
 		}
 	}
 	return out;
@@ -628,14 +653,16 @@ function onFrame(g) {
 	if (S.card) placeCard();
 	const tip = $("#s3-tip");
 	// Tooltip under the pointer: a flow's title, or a component's one-line status (the same words as its button's name).
-	const tipText = S.hoverKey && S.hoverAt && S.hoverKey !== S.card?.key ? (S.hoverKey.startsWith("flow:") ? (S.flows.get(S.hoverKey) ? flowTitle(S.flows.get(S.hoverKey)) : null) : S.desc.get(S.hoverKey) ?? null) : null;
+	// (Task 21: a VM's tooltip adds its sample's age or "no sample", live: see statsNote)
+	const tipBase = (k) => { const d = S.desc.get(k); return d === undefined ? null : k.startsWith("vm:") ? `${d}${statsNote(S.rowBySid?.get(k.slice(3)))}` : d; };
+	const tipText = S.hoverKey && S.hoverAt && S.hoverKey !== S.card?.key ? (S.hoverKey.startsWith("flow:") ? (S.flows.get(S.hoverKey) ? flowTitle(S.flows.get(S.hoverKey)) : null) : tipBase(S.hoverKey)) : null;
 	tip.hidden = !tipText;
 	if (tipText) { if (tip.textContent !== tipText) tip.textContent = tipText; tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`; }
 }
 
 // ---- the unfurled card ------------------------------------------------------------------------------------------------------
 const dl = (rows) => h("dl", { class: "s3-dl" }, rows.filter(Boolean).map(([k, v, cls]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { class: cls ?? null, text: v === null || v === undefined || v === "" ? "—" : String(v) }))));
-const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}`;
+const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}${f.aged ? ` · sample ${f.age}: dimmed and slowed` : ""}`; // (aged: Task 21)
 function openCard(key) {
 	if (!key) { closeCard(); return; }
 	// Atlas Task 2: picking a VM (its label, a click on its block, a chip in a lane's card) SELECTS it: the Inspector follows in
@@ -692,8 +719,9 @@ function flowRows(f) {
 	if (f.kind === "backup") rows.push(["from", "the backups read: a run with a running status and no duration yet"], ["note", "one flow for the whole job: the data does not say which guests it copies"]);
 	if (f.kind === "patch") rows.push(["from", S.data.patch?.patch_run_in_progress ? "patch-status: a run in progress" : "the ops lock: held for the patch run"], ["note", "one flow for the whole job: the data does not say which guest it is on"]);
 	if (f.kind === "net") rows.push(["measures", "vm-stats: all of this guest's network interfaces (other guests, the jump host, anywhere), not only traffic to the outside"]);
-	if (f.kind === "inventory") rows.push(["next run", fmtDate(fleet.inventory?.next_run)]);
+	if (f.kind === "inventory") rows.push(["from", "the inventory read: a collection (or a one-guest refresh) is running"], ["note", "one flow for the whole job: the data does not say which guests it is reading"], ["next run", fmtDate(fleet.inventory?.next_run)]);
 	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (vm-stats, last minute${f.age ? `; sample ${f.age}` : ""})`]);
+	if (f.aged) rows.push(["age", `sample ${f.age}: drawn dimmed and slowed (older than 3 min; it stops at the round's limit or on "no sample")`]); // (Task 21)
 	return rows;
 }
 function vmCard(r, head, acts, go) {
@@ -708,7 +736,7 @@ function vmCard(r, head, acts, go) {
 	const noStats = shared.count > 1 ? `${shared.why}: vm-stats is read by name, so no figures are asked for` : "no stats yet";
 	const fmt = (x) => (x === null ? "no sample" : x.toFixed(2));
 	// A sandbox's traffic row (Task 17): what vm-stats measures, said plainly (all its interfaces, not egress through the gateway).
-	const traffic = !r.sandbox ? null : st ? ["traffic", `send ${fmt(st.tx)} · receive ${fmt(st.rx)} MiB/s (vm-stats: all its interfaces, not only through the gateway)`] : ["traffic", `${noStats}: nothing is drawn moving`];
+	const traffic = !r.sandbox ? null : st?.none ? ["traffic", `${noSampleWords(st)}: nothing is drawn moving`] : st ? ["traffic", `send ${fmt(st.tx)} · receive ${fmt(st.rx)} MiB/s (vm-stats: all its interfaces, not only through the gateway)`] : ["traffic", `${noStats}: nothing is drawn moving`];
 	return [
 		head(role, r.name, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, text: r.power.toLowerCase() })),
 		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: r.inv ? "no open issues" : "no inventory yet" }),
@@ -718,7 +746,10 @@ function vmCard(r, head, acts, go) {
 			["watched units", watched, r.watchedDown.length ? "bad" : null], ["uptime", r.running ? fmtDur(r.upS) : "—"],
 			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)}`],
 			// (A2: each figure "no sample" when the answer did not carry it, never 0; the sample's age always, in words past 3 min)
-			st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, all its interfaces) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
+			// (Task 21: an answer with no CPU, send or receive figure is "no sample HH:MM": the earlier figures are cleared; an aged
+			// sample says its motion is dimmed)
+			st?.none ? ["cpu (1 min)", `${noSampleWords(st)}: the last vm-stats answer carried no cpu, send or receive figure (the earlier figures are cleared), so nothing moves`]
+				: st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, all its interfaces) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}${ageWords(st) ? (freshStats(r) ? ": motion dimmed and slowed" : ": too old, nothing moves") : ""}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
 			traffic,
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
