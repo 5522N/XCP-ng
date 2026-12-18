@@ -268,7 +268,8 @@ html[data-motion="off"] .act-tool { transition: none; }
 .reviews-tray > .approvals { max-height: none; overflow: visible; padding: 0; border-bottom: 0; }
 .reviews-tray .plan { max-width: none; }
 .reviews-tray .plan:focus-visible, .reviews-tray .plan:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
-.plan .changed-note { padding: var(--sp-1) var(--sp-2); border: var(--rule); border-color: var(--warning); border-radius: var(--r-sm); color: var(--warning-text); font-family: var(--font-mono); font-size: var(--label-size); overflow-wrap: anywhere; }
+/* (Task 23: a card from the last good read, hypothesis 3, carries the same kind of note) */
+.plan .changed-note, .plan .cached-note { padding: var(--sp-1) var(--sp-2); border: var(--rule); border-color: var(--warning); border-radius: var(--r-sm); color: var(--warning-text); font-family: var(--font-mono); font-size: var(--label-size); overflow-wrap: anywhere; }
 /* Decision, execution and verification: three lines, each its own (spec §12, 001-05). */
 .rv-lines { display: grid; gap: 0; font-family: var(--font-mono); font-size: var(--label-size); color: var(--muted); }
 .rv-lines .rv-line { display: block; }

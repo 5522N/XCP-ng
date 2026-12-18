@@ -52,7 +52,7 @@ import { $, h, api, view, kv, bar, hooks, disclosure, READ_TIMEOUT_MS } from "./
 import { every } from "./poll.js";
 import { approvals, endOf, verification } from "./approvals.js";
 import { panelCache } from "./panels.js";
-import { lockView, noteLock } from "./authority.js";
+import { lockView, noteLock, lockShapeOk, UNREADABLE } from "./authority.js";
 import { agentWord as wordOf } from "./chat-logic.js";
 import { plainLine } from "./richtext.js";
 
@@ -177,7 +177,8 @@ function paintLock() {
 		// Not read yet (nothing has failed either): "lock · …" (ruling P5-F: the reading word, as index.html's placeholder).
 		if (v.failedAt === null) { setChip("chip-lock", "lock · …", "muted", "The operation lock has not been read yet", "lock · … (not read yet)"); return; }
 		const last = v.last ? `last good read ${hhmm(v.last.at)}: ${v.last.state === "held" ? `held by ${v.last.holder}` : "free"}` : "no good read yet";
-		const title = `the operation lock could not be read at ${hhmm(v.failedAt)}; ${last}`;
+		// (Task 23: the reason a failure is known by, "unreadable answer", is named in brackets, as the window chip does)
+		const title = `the operation lock could not be read at ${hhmm(v.failedAt)}${v.why ? ` (${v.why})` : ""}; ${last}`;
 		setChip("chip-lock", "lock · unknown", "warn", title, `lock · unknown (${title})`);
 		return;
 	}
@@ -416,7 +417,7 @@ function paintEvidence() {
 		row("agent", "agent", `${agentWord()} (the stream's live events${rt.live ? `, ${hhmmss(rt.liveAt)}` : ""})`),
 		row("busy", "busy", s && typeof s.busy === "boolean" ? `${s.busy ? "yes" : "no"} (/api/status, read ${hhmmss(at("status"))})` : s ? `not reported (/api/status, read ${hhmmss(at("status"))})` : "unknown (/api/status not read yet)"),
 		row("model", "model", s ? `${String(s.model ?? "unknown")} (read ${hhmmss(at("status"))})` : "unknown"),
-		row("lock", "lock", lv.failedAt !== null ? `unknown: the read failed at ${hhmmss(lv.failedAt)}${lv.last ? ` (last good read ${hhmmss(lv.last.at)}: ${lv.last.state})` : ""}`
+		row("lock", "lock", lv.failedAt !== null ? `unknown: the read failed at ${hhmmss(lv.failedAt)}${lv.why ? ` (${lv.why})` : ""}${lv.last ? ` (last good read ${hhmmss(lv.last.at)}: ${lv.last.state})` : ""}`
 			: lv.state === "held" ? `held by ${lv.patchRun ? "the patch run" : String(lv.rawHolder ?? "unknown")} (read ${hhmmss(lv.readAt)})`
 			: lv.state === "free" ? `free (read ${hhmmss(lv.readAt)})` : "not read yet"),
 		h("div", { class: "section-label", text: "recent executed plans" }),
@@ -434,7 +435,21 @@ const R = { timeoutMs: READ_TIMEOUT_MS };
 async function readStatus() { try { keep("status", await api("/api/status", R)); paintModel(false); } catch { paintModel(true); } paintEvidence(); shared(); }
 // (Atlas Task 19: the answer goes into authority.js's model, never panelCache: a failed read keeps the last answer there for "last
 // good …" while every reader says unknown (A1, Codex 004-01). shared() then tells the scene, which redraws from the model.)
-async function readLock() { try { noteLock(true, await view("lock", "", R)); } catch { noteLock(false); } paintLock(); paintEvidence(); shared(); }
+// Atlas Task 23 (Codex 005-02): reads may overlap (the 30 s job and refreshChips, which the scene's refresh calls, bypass each other's
+// busy flag) and answer out of order. As the plans list and the delegated windows do, only a completion newer than the last one
+// taken is kept, success or failure, whatever started the read: a dropped one records, paints and tells nothing.
+// (005-01: an answer that is not of the lock's shape, or a body that did not parse, is a failed read with the reason "unreadable
+// answer"; noteLock refuses a bad shape itself too.)
+const lockSeq = { seq: 0, taken: 0 };
+async function readLock() {
+	const my = ++lockSeq.seq;
+	let ok = false, a = null, why = null;
+	try { a = await view("lock", "", R); ok = lockShapeOk(a); if (!ok) why = UNREADABLE; } catch (e) { why = e?.unreadable ? UNREADABLE : null; }
+	if (my <= lockSeq.taken) return; // an older read answering after a newer one: dropped
+	lockSeq.taken = my;
+	noteLock(ok, a, Date.now(), undefined, why);
+	paintLock(); paintEvidence(); shared();
+}
 async function readHealth() { try { keep("health", await view("health", "", R)); paintHealth(false); } catch { paintHealth(true); } shared(); }
 async function readWatch() {
 	try { const w = await api("/api/watch?items=1", R); keep("watch", w); setWatchCount(Object.values(w?.status ?? {}).filter((s) => s && !s.ok).length); } catch { /* the last count stays */ }

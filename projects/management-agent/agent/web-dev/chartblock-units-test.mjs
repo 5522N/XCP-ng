@@ -84,7 +84,8 @@ globalThis.fetch = async (path) => {
 	const body = mode === "error" ? { error: "metrics store unavailable" }
 		: u.searchParams.get("list") === "1" ? { names: NAMES }
 		: { series: u.searchParams.get("series").split(",").filter((n) => !(mode === "partial" && n === "hw.ctrl")).map((name) => ({ name, step: "raw", points: [[Date.parse(u.searchParams.get("from")), mode === "empty" ? null : 1], [Date.parse(u.searchParams.get("to")), mode === "empty" ? null : 2]] })), markers: [], labels: {} };
-	return { ok: true, status: 200, json: async () => body };
+	// (Atlas Task 23: core.js api() reads the body as text and parses it itself, so the fake answers text() as a Response does)
+	return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
 };
 const sc2 = chartScope();
 const r1 = await loadChart(rel, sc2, drawnAt);

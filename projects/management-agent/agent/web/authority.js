@@ -29,24 +29,47 @@ export const hhmmOf = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5)
  * plans: the same for the plans list, keeping only the count of pending plans (the cards themselves stay in approvals.js).
  */
 export const authority = {
-	lock: { answer: null, readAt: null, failedAt: null },
-	plans: { count: null, readAt: null, failedAt: null },
+	lock: { answer: null, readAt: null, failedAt: null, why: null },
+	plans: { count: null, readAt: null, failedAt: null, why: null },
 };
 
+// ---- the shapes each source accepts (Atlas Task 23, Codex 005-01) -------------------------------------------------------------------
+// An answer that arrived but is not of the shape its source needs is a FAILED read, exactly as a transport failure: the last good
+// answer is kept, the view says unknown, and the failure carries the reason UNREADABLE. Nothing may establish free, zero or none
+// from such an answer. The shapes are what the agent's routes always send on a 2xx (verify-005-authority.md, builder question 1),
+// so no legitimate answer is refused.
+
+/** The reason word of a failed read whose answer could not be used (an unparseable body, or a body of the wrong shape). */
+export const UNREADABLE = "unreadable answer";
+const isObj = (a) => a !== null && typeof a === "object" && !Array.isArray(a);
+/** The lock: an object with a boolean `held` (`held: true` with no holder record is legitimate; `stale` and `info` may be absent).
+ *  `patch_run`, which names the holder, must be a boolean when present. */
+export const lockShapeOk = (a) => isObj(a) && typeof a.held === "boolean" && (a.patch_run === undefined || typeof a.patch_run === "boolean");
+/** The plans list: an object whose `pending` is a list; `recent` and `running`, which the tray draws, must be lists when present. */
+export const plansShapeOk = (a) => isObj(a) && Array.isArray(a.pending) && (a.recent === undefined || Array.isArray(a.recent)) && (a.running === undefined || Array.isArray(a.running));
+/** The delegated windows: a list. */
+export const windowsShapeOk = (a) => Array.isArray(a);
+
 /**
- * Record one lock read. ok: whether it answered; answer: the answer when ok; now: the time (ms, default Date.now()).
+ * Record one lock read. ok: whether it answered; answer: the answer when ok; now: the time (ms, default Date.now()); why: the
+ * reason a failure is known by (null: none; UNREADABLE for an answer that could not be used).
  * A failure keeps the last good answer (for "last good: …") and stamps failedAt, so the view says unknown, never free.
+ * Task 23 (Codex 005-01): an `ok` call whose answer is not of the lock's shape (lockShapeOk) is recorded as a failure with the
+ * reason UNREADABLE; before, a missing or non-object answer was turned into an explicit free.
  * @returns the new view (lockView())
  */
-export function noteLock(ok, answer = null, now = Date.now(), rec = authority.lock) {
-	if (ok) { rec.answer = answer && typeof answer === "object" ? answer : { held: false }; rec.readAt = now; rec.failedAt = null; }
-	else rec.failedAt = now;
+export function noteLock(ok, answer = null, now = Date.now(), rec = authority.lock, why = null) {
+	if (ok && !lockShapeOk(answer)) { ok = false; why = UNREADABLE; }
+	if (ok) { rec.answer = answer; rec.readAt = now; rec.failedAt = null; rec.why = null; }
+	else { rec.failedAt = now; rec.why = why ?? null; }
 	return lockView(rec);
 }
-/** Record one plans-list read (count: the number of pending plans when ok). Same rule as noteLock. */
-export function notePlans(ok, count = 0, now = Date.now(), rec = authority.plans) {
-	if (ok) { rec.count = Number.isFinite(count) ? count : 0; rec.readAt = now; rec.failedAt = null; }
-	else rec.failedAt = now;
+/** Record one plans-list read (count: the number of pending plans when ok). Same rule as noteLock: a count that is not a whole
+ *  number 0 or more is a failed read with the reason UNREADABLE (Task 23: never coerced to a known 0). */
+export function notePlans(ok, count = null, now = Date.now(), rec = authority.plans, why = null) {
+	if (ok && !(Number.isInteger(count) && count >= 0)) { ok = false; why = UNREADABLE; }
+	if (ok) { rec.count = count; rec.readAt = now; rec.failedAt = null; rec.why = null; }
+	else { rec.failedAt = now; rec.why = why ?? null; }
 	return plansView(rec);
 }
 
@@ -58,25 +81,26 @@ const lockFacts = (a) => (a?.held ? { state: "held", holder: holderOf(a), patchR
 /**
  * The lock as every reader must see it.
  * @returns {{ state: "held"|"free"|"unknown", holder: string|null, patchRun: boolean, rawHolder: string|null,
- *             readAt: number|null, failedAt: number|null, last: null | { state, holder, patchRun, rawHolder, at } }}
+ *             readAt: number|null, failedAt: number|null, last: null | { state, holder, patchRun, rawHolder, at }, why: string|null }}
  *   holder/patchRun/rawHolder describe the CURRENT holder (held only; null/false otherwise, unknown included).
  *   last is the last good answer (also set while current, so a reader can show the read time).
  */
 export function lockView(rec = authority.lock) {
 	const last = rec.answer && rec.readAt !== null ? { ...lockFacts(rec.answer), at: rec.readAt } : null;
-	if (rec.failedAt !== null || !last) return { state: "unknown", holder: null, patchRun: false, rawHolder: null, readAt: rec.readAt, failedAt: rec.failedAt, last };
-	return { state: last.state, holder: last.holder, patchRun: last.patchRun, rawHolder: last.rawHolder, readAt: rec.readAt, failedAt: null, last };
+	// (why: the reason the newest failure is known by, Task 23; null while the newest read answered well)
+	if (rec.failedAt !== null || !last) return { state: "unknown", holder: null, patchRun: false, rawHolder: null, readAt: rec.readAt, failedAt: rec.failedAt, last, why: rec.failedAt !== null ? rec.why ?? null : null };
+	return { state: last.state, holder: last.holder, patchRun: last.patchRun, rawHolder: last.rawHolder, readAt: rec.readAt, failedAt: null, last, why: null };
 }
 
 /**
  * The plans waiting as every reader must see them.
- * @returns {{ state: "known"|"unknown", count: number|null, readAt, failedAt, last: null | { count, at } }}
+ * @returns {{ state: "known"|"unknown", count: number|null, readAt, failedAt, last: null | { count, at }, why: string|null }}
  *   count is null while unknown (a reader must never show the last count as current).
  */
 export function plansView(rec = authority.plans) {
 	const last = rec.count !== null && rec.readAt !== null ? { count: rec.count, at: rec.readAt } : null;
-	if (rec.failedAt !== null || !last) return { state: "unknown", count: null, readAt: rec.readAt, failedAt: rec.failedAt, last };
-	return { state: "known", count: last.count, readAt: rec.readAt, failedAt: null, last };
+	if (rec.failedAt !== null || !last) return { state: "unknown", count: null, readAt: rec.readAt, failedAt: rec.failedAt, last, why: rec.failedAt !== null ? rec.why ?? null : null };
+	return { state: "known", count: last.count, readAt: rec.readAt, failedAt: null, last, why: null };
 }
 
 /**

@@ -19,6 +19,7 @@
 import { $, $$, h, api, ApiError, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE, READ_TIMEOUT_MS } from "./core.js";
 import { fleet } from "./model.js";
 import { every, pageHidden } from "./poll.js";
+import { windowsShapeOk, UNREADABLE } from "./authority.js";
 
 // Atlas Task 4: the list and the open delegated windows are read separately (poll.js jobs in app.js: the list every 10 s, the
 // windows every 30 s); both are kept here so either read can redraw the cards from the other's last answer. `last` is the
@@ -188,11 +189,13 @@ every("job-lines", JOB_REFRESH_MS, () => Promise.all($$("#approvals .plan.runnin
 export async function loadWindows() {
 	const my = ++win.seq;
 	let ok = false, wins = null, why = null;
-	try { wins = await api("/api/delegations", { timeoutMs: READ_TIMEOUT_MS }); ok = true; } // (C1/ST-5)
-	catch (e) { why = e instanceof ApiError && e.status === 404 ? "windows: route not found" : null; }
+	// (Task 23, Codex 005-01: an answer that is not a list, or a body that did not parse, is a failed read with the reason "unreadable
+	// answer", never a good read of "no window open")
+	try { wins = await api("/api/delegations", { timeoutMs: READ_TIMEOUT_MS }); ok = windowsShapeOk(wins); if (!ok) why = UNREADABLE; } // (C1/ST-5)
+	catch (e) { why = e instanceof ApiError && e.status === 404 ? "windows: route not found" : e?.unreadable ? UNREADABLE : null; }
 	if (my <= win.taken) return approvals.windows; // an older read answering after a newer one: dropped
 	win.taken = my;
-	if (ok) { approvals.windows = Array.isArray(wins) ? wins : []; approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null; approvals.windowsWhy = null; }
+	if (ok) { approvals.windows = wins; approvals.windowsReadAt = Date.now(); approvals.windowsFailedAt = null; approvals.windowsWhy = null; }
 	else { approvals.windowsFailedAt = Date.now(); approvals.windowsWhy = why; }
 	hooks.windowsChanged?.(approvals.windows);
 	return approvals.windows;

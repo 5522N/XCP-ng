@@ -135,8 +135,14 @@ async function request(path, opts) {
 	}
 	const r = await fetch(path, { credentials: "same-origin", ...opts, headers: { "x-requested-with": "vmh000-ui", ...(opts.body ? { "content-type": "application/json" } : {}), ...(opts.headers ?? {}) } });
 	if (r.status === 401) { location.href = "/"; throw new ApiError("signed out", 401); }
-	const j = await r.json().catch(() => ({}));
-	if (!r.ok) throw new ApiError(j.error ?? `HTTP ${r.status}`, r.status);
+	// Atlas Task 23 (Codex 005-01): the body is parsed here, and a 2xx answer whose body does not parse (cut short in transit, empty,
+	// not JSON) is a FAILED read: ApiError "unreadable answer" with `unreadable` set, never `{}`, which every caller would take as a
+	// good answer saying nothing (a free lock, no plans, no window). The agent's only bodiless answers (204: POST /api/ui/logout and
+	// /api/ui/client-error) are sent with raw fetch, never through api(). A non-2xx answer keeps its HTTP status whatever its body.
+	let j, parsed = true;
+	try { j = JSON.parse(await r.text()); } catch { parsed = false; }
+	if (!r.ok) throw new ApiError((parsed ? j?.error : undefined) ?? `HTTP ${r.status}`, r.status);
+	if (!parsed) { const e = new ApiError("unreadable answer", r.status); e.unreadable = true; throw e; }
 	hooks.signedIn(); // (Task 18 carry: the first answered authenticated request is the sign-in; composer.js clears a stale marker)
 	return j;
 }
