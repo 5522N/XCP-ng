@@ -5320,7 +5320,8 @@ await t3section("pre-005 fix round 1: every authority chip lies inside every cli
 // Pre-005 fix round 2 (ruling P5-J: every width from 720 up is supported, not only the two tested): the three failure states swept
 // across widths, at each one every authority chip inside every clipping ancestor, no sideways page overflow, and +N holding only
 // chips P5-B lets fold (its count equal to the folded chips).
-const P5_SWEEP = [[720, 460], [800, 920], [900, 920], [960, 920], [1024, 920], [1100, 920], [1180, 920], [1280, 920], [1366, 920], [1440, 920]];
+// (fix round 3: 901, 930 and 959 added, the edges of the narrow layout's breakpoint and of the first wrapped width)
+const P5_SWEEP = [[720, 460], [800, 920], [900, 920], [901, 920], [930, 920], [959, 920], [960, 920], [1024, 920], [1100, 920], [1180, 920], [1280, 920], [1366, 920], [1440, 920]];
 await t3section("pre-005 fix round 2: the failure states across widths 720-1440: no authority chip clipped, no sideways overflow, +N only foldable chips", async () => {
 	const res = {};
 	const auth = async () => { const c = await p5chips(); return { lock: c.lock, window: c.window, reviews: c.reviews, more: c.more, off: c.off.map((o) => o.id), sw: c.sw, iw: c.iw,
@@ -5351,6 +5352,44 @@ await t3section("pre-005 fix round 2: the failure states across widths 720-1440:
 	p5log(`sweep: ${Object.entries(res).map(([k, v]) => `${k}: hdr ${v.hdr}, +N ${v.more?.text ?? "none"}, clip ${["lock", "window", "reviews"].map((id) => v[id]?.clip ? id : "").filter(Boolean).join("/") || "none"}`).join(" | ")}`);
 	check("pre-005 fix round 2: at every swept width (720-1440) in the three failure states the lock, window and reviews chips are whole inside every clipping ancestor, the page does not scroll sideways, and +N holds only foldable chips",
 		Object.keys(res).length === P5_SWEEP.length * 3 && bad.length === 0, JSON.stringify(bad.slice(0, 4).map(([k, v]) => ({ k, lock: v.lock?.clip, window: v.window?.clip, reviews: v.reviews?.clip, off: v.off, more: v.more?.text, sw: v.sw, iw: v.iw }))) + ` · ${bad.length} of ${Object.keys(res).length} bad: ${bad.map(([k]) => k).join(", ")}`);
+});
+// Pre-005 fix round 3 (ruling P5-J in every state, good reads included; the recapture on af37af3 found the page 1075 px wide in a
+// 960 px window with good reads, ⌘K, theme and account past the edge): the good-read states across the same widths. At each width
+// the page is no wider than the window, every header control (+N when on show, ⌘K, theme, account) lies inside the window and
+// inside every clipping ancestor, and the authority chips on show are whole.
+/** Each header control's box against the window and its clipping ancestors (null when not on show). */
+const p5ctrls = () => ev(`(() => { const out = {}; for (const id of ["chip-more", "palette-btn", "theme", "account-btn"]) { const c = document.getElementById(id); if (!c || c.hidden || !c.getClientRects().length) { out[id] = null; continue; }
+	const r = c.getBoundingClientRect(); let clip = null;
+	for (let a = c.parentElement; a && !clip; a = a.parentElement) { const cs = getComputedStyle(a); if (cs.overflowX === "visible" && cs.overflowY === "visible") continue; const q = a.getBoundingClientRect(); if (r.left < q.left - 0.5 || r.right > q.right + 0.5 || r.top < q.top - 0.5 || r.bottom > q.bottom + 0.5) clip = a.id || a.className || a.tagName; }
+	out[id] = { l: Math.round(r.left), r: Math.round(r.right), inWin: r.left >= -0.5 && r.right <= innerWidth + 0.5 && r.top >= -0.5, clip }; } return out; })()`);
+await t3section("pre-005 fix round 3: the good-read states across widths 720-1440: no sideways overflow, every header control inside the window and its clipping ancestors, the authority chips whole", async () => {
+	const res = {};
+	try {
+		for (const [w, hgt] of P5_SWEEP) {
+			p5log(`good sweep ${w}`);
+			await send("Emulation.setDeviceMetricsOverride", { width: w, height: hgt, deviceScaleFactor: w === 720 ? 2 : 1, mobile: false });
+			for (const held of [true, false]) {
+				await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0`, 3500);
+				await ev(`(window.__mock.misc.lock = ${held ? `{ held: true, info: { holder: "plan p-c005demo vm_clean_reboot web-02" } }` : `{ held: false }`}, true)`);
+				await ev(`window.__mock.readShared().then(() => window.__mock.reviewsRead({})).then(() => true)`); await wait(600);
+				res[`${w} ${held ? "held" : "free"} good`] = { ...(await p5chips()), ctrls: await p5ctrls() };
+			}
+			// all good after a first load whose reads were held or failed (the chips then go from unknown and reading to their answers)
+			await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0&lockfail=1&delegfail=1&apprdelay=60000`, 2500);
+			await ev(`(window.__mock.failGet("/api/view/lock", 0), window.__mock.failGet("/api/delegations", 0), window.__mock.delayGet("/api/approvals", 0), window.__mock.misc.lock = { held: false }, true)`);
+			await ev(`window.__mock.readShared().then(() => window.__mock.reviewsRead({})).then(() => true)`); await wait(600);
+			res[`${w} good after first load`] = { ...(await p5chips()), ctrls: await p5ctrls() };
+		}
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	const bad = Object.entries(res).filter(([, v]) => v.sw > v.iw
+		|| ["palette-btn", "theme", "account-btn"].some((id) => !v.ctrls[id] || !v.ctrls[id].inWin || v.ctrls[id].clip)
+		|| (v.ctrls["chip-more"] && (!v.ctrls["chip-more"].inWin || v.ctrls["chip-more"].clip))
+		// (a held lock's long holder is cut by its ellipsis on purpose, ruling T4-a: "whole" here is never clipped by an ancestor, and
+		// uncut only for the unknown and reading words)
+		|| ["lock", "window", "reviews"].some((id) => { const c = v[id]; return !!c && !c.hidden && !c.off && c.shown && (!!c.clip || (c.cut && /· (unknown|…)$/.test(c.text))); }));
+	p5log(`good sweep: ${Object.entries(res).map(([k, v]) => `${k}: sw ${v.sw}/${v.iw}`).join(" | ")}`);
+	check("pre-005 fix round 3: at every swept width (720-1440, with 901, 930, 959) in the three good-read states the page does not scroll sideways, +N, ⌘K, theme and account lie inside the window and every clipping ancestor, and the authority chips on show are whole",
+		Object.keys(res).length === P5_SWEEP.length * 3 && bad.length === 0, JSON.stringify(bad.slice(0, 3).map(([k, v]) => ({ k, sw: v.sw, iw: v.iw, ctrls: v.ctrls, clip: ["lock", "window", "reviews"].map((id) => v[id]?.clip ?? null) }))) + ` · ${bad.length} of ${Object.keys(res).length} bad: ${bad.map(([k]) => k).join(", ")}`);
 });
 await t3section("pre-005 P5-C: 'Send again' is off while the field holds text (like Edit, with the reason); with an empty field it puts the kept message back", async () => {
 	p5log("send again");
