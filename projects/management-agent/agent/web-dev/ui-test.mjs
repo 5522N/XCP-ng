@@ -3021,7 +3021,14 @@ const t23 = {
 		const flows = JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.flows ?? null)`)) ?? [];
 		return { chip: await ev(`document.querySelector("#chip-lock")?.textContent ?? null`), title: await ev(`document.querySelector("#chip-lock")?.title ?? null`), evid,
 			label: await ev(`document.querySelector('.s3-lbl[data-key="c:broker"]')?.getAttribute("aria-label") ?? null`),
-			flow: flows.find((f) => f.key === "flow:control")?.active ?? null };
+			flow: flows.find((f) => f.key === "flow:control")?.active ?? null, pad: await ev(`window.__mock.sceneStats?.()?.brokerLock?.state ?? null`) };
+	},
+	/** The scene's broker card as the owner opens it (clicked, read, closed: Task 19's pattern). */
+	brokerCard: async () => {
+		await ev(`(document.querySelector('.s3-lbl[data-key="c:broker"]')?.click(), true)`); await wait(450);
+		const t = await ev(`document.querySelector("#s3-card:not([hidden])")?.textContent ?? null`);
+		await key("Escape"); await wait(150);
+		return t;
 	},
 	trayText: () => ev(`document.querySelector("#reviews-tray")?.textContent ?? ""`),
 	revSay: async () => ({ btn: await ev(`document.querySelector("#reviews-btn")?.textContent ?? null`), unread: await ev(`document.querySelector("#approvals > .reviews-unread")?.textContent ?? null`),
@@ -3042,11 +3049,11 @@ await t3section("Task 23: an answer of the wrong shape is a failed read on every
 	// The lock fed each bad shape: unknown everywhere (last good held), never free, with the reason.
 	for (const [name, body] of [["{}", {}], ["null", null], ["held as a string", { held: "false", patch_run: false }], ["held missing", { patch_run: false }]]) {
 		await ev(`window.__mock.bodyGet("/api/view/lock", ${JSON.stringify(body)})`); await ev(`window.__mock.readShared().then(() => true)`); await wait(700);
-		const s = await t23.lockSay();
+		const s = { ...(await t23.lockSay()), card: await t23.brokerCard() };
 		await ev(`window.__mock.bodyGet("/api/view/lock")`); await ev(`window.__mock.readShared().then(() => true)`); await wait(500);
 		const unk = new RegExp(`unknown \\(last good: held by t23 holder, ${HH}\\)`);
-		check(`Task 23: a lock answer of ${name} → header 'lock · unknown' (reason 'unreadable answer'), evidence unknown, scene label unknown (last good held), the control flow stops; never free`,
-			s.chip === "lock · unknown" && /unreadable answer/.test(s.title ?? "") && /^unknown/.test(s.evid ?? "") && /unreadable answer/.test(s.evid ?? "") && unk.test(s.label ?? "") && s.flow === false
+		check(`Task 23: a lock answer of ${name} → header 'lock · unknown' (reason 'unreadable answer'), evidence unknown, scene label and broker card unknown (last good held), padlock unknown, the control flow stops; never free`,
+			s.chip === "lock · unknown" && /unreadable answer/.test(s.title ?? "") && /^unknown/.test(s.evid ?? "") && /unreadable answer/.test(s.evid ?? "") && unk.test(s.label ?? "") && unk.test(s.card ?? "") && !/ops lockfree/.test(s.card ?? "") && s.pad === "unknown" && s.flow === false
 			&& !/free/.test(`${s.chip}${s.evid}`), JSON.stringify(s));
 	}
 	// The approvals list fed each bad shape: unknown, the card kept (marked from the last good read), never 0 or "Nothing waits".
@@ -3054,10 +3061,13 @@ await t3section("Task 23: an answer of the wrong shape is a failed read on every
 		const p0 = problems.length;
 		await ev(`window.__mock.bodyGet("/api/approvals", ${JSON.stringify(body)})`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(400);
 		const s = await t23.revSay(), tray = await t23.trayText();
+		const scene = { label: await ev(`document.querySelector('.s3-lbl[data-key="c:broker"]')?.getAttribute("aria-label") ?? null`), card: await t23.brokerCard() };
 		await ev(`window.__mock.bodyGet("/api/approvals")`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(300);
 		check(`Task 23: an approvals answer of ${name} → 'reviews · unknown', 'Could not read approvals (unreadable answer)', the card kept and marked from the last good read, no 'Nothing waits', no exception`,
 			s.btn === "reviews · unknown" && /Could not read approvals \(unreadable answer\)/.test(s.unread ?? "") && !s.empty && s.cards.length === 1 && new RegExp(`last good read ${HH}`).test(s.cards[0])
-			&& !/Nothing waits|reviews · 0|undefined/.test(`${tray}${s.btn}${s.strip}`) && problems.length === p0, JSON.stringify({ s, errs: problems.slice(p0) }));
+			&& !/Nothing waits|reviews · 0|undefined/.test(`${tray}${s.btn}${s.strip}`) && problems.length === p0
+			// (the scene's plans waiting: unknown with the last good count on the broker label and card, never 0)
+			&& new RegExp(`plans waiting for your approval: unknown, last good 1 at ${HH}`).test(scene.label ?? "") && new RegExp(`plans waitingunknown, last good 1 at ${HH}`).test(scene.card ?? ""), JSON.stringify({ s, scene, errs: problems.slice(p0) }));
 	}
 	// The delegations fed each bad shape: unknown, the window card kept (cached), never "none open".
 	for (const [name, body] of [["{}", {}], ["null", null], ["a wrapped list", { windows: [] }], ["a string", "none"]]) {
@@ -3148,21 +3158,26 @@ await t3section("Task 23: at 720 x 460 every cached plan card says it is from th
 	try {
 		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0`, 4500);
 		await ev(`(window.__t23h = { ...window.__mock.misc.approvals }, window.__mock.misc.approvals.pending = ["p-t23aaaaaaaaa1", "p-t23aaaaaaaaa2", "p-t23aaaaaaaaa3"].map((id, i) => ({ ...window.__t23h.pending[0], id, summary: "t23 plan " + (i + 1) })), true)`);
+		await ev(`window.__mock.addRunning("p-t23run000001", "t23 job line")`);
 		await ev(`window.__mock.reviewsRead().then(() => true)`); await wait(200);
 		await ev(`(document.querySelector("#reviews-btn").click(), true)`); await wait(300);
-		await ev(`([...document.querySelectorAll("#approvals > article.plan:not(.running):not(.window)")].forEach((c) => { c.__t23 = 1; }), true)`);
+		await ev(`([...document.querySelectorAll("#approvals > article.plan:not(.window)")].forEach((c) => { c.__t23 = 1; }), true)`);
 		await ev(`window.__mock.failApprovals(true)`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(300);
 		await ev(`(document.querySelector("#reviews-tray").scrollTop = 1e6, true)`); await wait(200);
-		const seen = JSON.parse(await ev(`JSON.stringify((() => { const tray = document.querySelector("#reviews-tray").getBoundingClientRect(); return [...document.querySelectorAll("#approvals > article.plan:not(.window)")].map((c) => { const r = c.getBoundingClientRect(); const lab = c.querySelector(".label"); const lr = lab.getBoundingClientRect(); const nr = c.querySelector(".cached-note")?.getBoundingClientRect(); return { id: c.dataset.plan, kept: c.__t23 === 1 || c.classList.contains("running"), inView: r.bottom > tray.top && r.top < tray.bottom, labelInView: lr.bottom > tray.top && lr.top < tray.bottom, noteInView: !!nr && nr.bottom > tray.top && nr.top < tray.bottom, label: lab.textContent, name: c.getAttribute("aria-label") ?? "", note: c.querySelector(".cached-note")?.textContent ?? null }; }); })())`));
+		const seen = JSON.parse(await ev(`JSON.stringify((() => { const tray = document.querySelector("#reviews-tray").getBoundingClientRect(); return [...document.querySelectorAll("#approvals > article.plan:not(.window)")].map((c) => { const r = c.getBoundingClientRect(); const lab = c.querySelector(".label"); const lr = lab.getBoundingClientRect(); const nr = c.querySelector(".cached-note")?.getBoundingClientRect(); return { id: c.dataset.plan, running: c.classList.contains("running"), job: c.querySelector(".job-lines")?.textContent ?? null, kept: c.__t23 === 1, inView: r.bottom > tray.top && r.top < tray.bottom, labelInView: lr.bottom > tray.top && lr.top < tray.bottom, noteInView: !!nr && nr.bottom > tray.top && nr.top < tray.bottom, label: lab.textContent, name: c.getAttribute("aria-label") ?? "", note: c.querySelector(".cached-note")?.textContent ?? null }; }); })())`));
 		const headInView = await ev(`(() => { const t = document.querySelector("#reviews-tray").getBoundingClientRect(), h = document.querySelector("#reviews-tray .reviews-currency").getBoundingClientRect(); return h.bottom > t.top && h.top < t.bottom; })()`);
 		await ev(`window.__mock.failApprovals(false)`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(300);
-		const after = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#approvals > article.plan:not(.window)")].map((c) => ({ label: c.querySelector(".label").textContent, name: c.getAttribute("aria-label"), note: !!c.querySelector(".cached-note") })))`));
+		const after = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#approvals > article.plan:not(.window)")].map((c) => ({ running: c.classList.contains("running"), kept: c.__t23 === 1, label: c.querySelector(".label").textContent, name: c.getAttribute("aria-label"), note: !!c.querySelector(".cached-note") })))`));
 		const HH = /last good read \d\d:\d\d/;
 		const visible = seen.filter((c) => c.inView);
 		check("Task 23: with the tray scrolled past its warning, every plan card names the last good read HH:MM in its label, its note and its accessible name, and each card in view shows the label or the note on screen; the cards are kept (not rebuilt)",
 			// (on screen: every card in view shows its label or its note, the note sitting just above the card's controls)
-			!headInView && visible.length >= 1 && visible.every((c) => c.labelInView || c.noteInView) && seen.length === 3 && seen.every((c) => c.kept && HH.test(c.label) && HH.test(c.name) && HH.test(c.note ?? "")) && !seen.some((c) => c.label === "| approval needed"), JSON.stringify({ headInView, seen }));
-		check("Task 23: a good read takes the marker off again (label, note and accessible name)", after.length === 3 && after.every((c) => c.label === "| approval needed" && c.name === null && !c.note), JSON.stringify(after));
+			!headInView && visible.length >= 1 && visible.every((c) => c.labelInView || c.noteInView) && seen.filter((c) => !c.running).length === 3 && seen.every((c) => c.kept && HH.test(c.label) && HH.test(c.name) && HH.test(c.note ?? "")) && !seen.some((c) => c.label === "| approval needed"), JSON.stringify({ headInView, seen }));
+		const run = seen.find((c) => c.running);
+		check("Task 23: a running card from the cached read says '| running at the last good read HH:MM' (label, note, accessible name), is the same node and keeps its job lines",
+			!!run && /^\| running at the last good read \d\d:\d\d$/.test(run.label) && HH.test(run.name) && HH.test(run.note ?? "") && run.kept && /t23 job line/.test(run.job ?? ""), JSON.stringify(run));
+		check("Task 23: a good read takes the marker off again (label, note and accessible name), pending and running, on the same nodes",
+			after.length === 4 && after.every((c) => c.kept && c.label === (c.running ? "| running" : "| approval needed") && c.name === null && !c.note), JSON.stringify(after));
 		await ev(`(Object.assign(window.__mock.misc.approvals, window.__t23h), true)`); await ev(`window.__mock.reviewsRead().then(() => true)`); await key("Escape");
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); }
 });
