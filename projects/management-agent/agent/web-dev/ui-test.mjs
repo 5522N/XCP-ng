@@ -5146,11 +5146,16 @@ const p5fail = async (on) => {
 	await ev(`window.__mock.readShared().then(() => window.__mock.reviewsRead({})).then(() => true)`); await wait(600);
 };
 /** The header's authority chips and the agent chip as drawn: text, folded, on show, inside the header and the window, cut; the
- *  +N button's text and spoken name; the folded chips with their kind (the +N rule's kinds); the page's sideways overflow. */
+ *  +N button's text and spoken name; the folded chips with their kind (the +N rule's kinds); the page's sideways overflow.
+ *  `clip` (pre-005 fix round 1): the first ancestor that clips its overflow (overflow not visible: #status-tags is overflow
+ *  hidden) whose box the chip does not lie wholly inside, as "id:left-right", else null. The header's box and the chip's own
+ *  scrollWidth could not see this: a chip pushed past the row's edge is drawn nowhere yet lies inside the header. */
 const p5chips = () => ev(`(() => { const hb = document.querySelector("header.top").getBoundingClientRect();
 	const one = (id) => { const c = document.getElementById(id); if (!c) return null; const r = c.getBoundingClientRect(), t = c.querySelector(".chip-t") ?? c;
 		return { text: c.textContent, title: c.title, off: c.classList.contains("chip-off"), hidden: c.hidden, shown: c.getClientRects().length > 0 && r.width > 0,
-			inside: r.left >= -0.5 && r.right <= innerWidth + 0.5 && r.top >= hb.top - 0.5 && r.bottom <= hb.bottom + 0.5, cut: t.scrollWidth > t.clientWidth + 1 || c.scrollWidth > c.clientWidth + 1 }; };
+			inside: r.left >= -0.5 && r.right <= innerWidth + 0.5 && r.top >= hb.top - 0.5 && r.bottom <= hb.bottom + 0.5, cut: t.scrollWidth > t.clientWidth + 1 || c.scrollWidth > c.clientWidth + 1,
+			clip: (() => { for (let a = c.parentElement; a; a = a.parentElement) { const cs = getComputedStyle(a); if (cs.overflowX === "visible" && cs.overflowY === "visible") continue; const q = a.getBoundingClientRect();
+				if (r.left < q.left - 0.5 || r.right > q.right + 0.5 || r.top < q.top - 0.5 || r.bottom > q.bottom + 0.5) return (a.id || a.className || a.tagName) + ":" + Math.round(q.left) + "-" + Math.round(q.right); } return null; })() }; };
 	const kind = (c) => c.classList.contains("bad") ? "alert" : c.classList.contains("warn") ? "warning" : c.classList.contains("live") || (c.id === "chip-window" && /· \\d+$/.test(c.textContent)) ? "active" : "plain";
 	const more = document.querySelector("#chip-more");
 	return { lock: one("chip-lock"), window: one("chip-window"), reviews: one("reviews-btn"), agent: one("chip-agent"),
@@ -5242,8 +5247,8 @@ await t3section("pre-005 P5-B, 5a, P5-E: a failed lock, window or reviews read i
 		mixed = await p5chips();
 		await ev(`(window.__mock.misc.lock = { held: false }, true)`);
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
-	const whole = (c, text) => !!c && c.text === text && !c.off && !c.hidden && c.shown && c.inside && !c.cut;
-	check("pre-005 P5-B: at 720 x 460 with every authority read failed, 'lock · unknown', 'window · unknown' and 'reviews · unknown' are on the header (never folded, inside it, uncut), the agent chip too, and the page does not scroll sideways",
+	const whole = (c, text) => !!c && c.text === text && !c.off && !c.hidden && c.shown && c.inside && !c.cut && !c.clip;
+	check("pre-005 P5-B: at 720 x 460 with every authority read failed, 'lock · unknown', 'window · unknown' and 'reviews · unknown' are on the header (never folded, inside it and every clipping ancestor, uncut), the agent chip too, and the page does not scroll sideways",
 		whole(narrow?.lock, "lock · unknown") && whole(narrow?.window, "window · unknown") && whole(narrow?.reviews, "reviews · unknown") && !!narrow.agent && !narrow.agent.off && narrow.agent.shown && narrow.sw <= narrow.iw, JSON.stringify(narrow));
 	const w720 = narrow?.more ? p5moreWant(narrow.off) : null;
 	check("pre-005 P5-B: at 720 x 460 the +N button's text and spoken name count what it hides by kind (here an alert among plain status)",
@@ -5275,12 +5280,43 @@ await t3section("pre-005 P5-F: a chip whose source has not answered says '<name>
 		await ev(`window.__mock.reviewsRead({}).then(() => true)`); await wait(500);
 		res.after = (await p5chips()).window;
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
-	const reading = (x) => !!x?.window && x.window.text === "window · …" && !x.window.hidden && !x.window.off && x.window.shown && !x.window.cut && /not been read yet/.test(x.window.title)
-		&& x.reviews?.text === "reviews · …" && !x.reviews.off && x.reviews.shown && /not been read yet/.test(x.detail ?? "") && !/no delegated window open/.test(x.detail ?? "");
+	const reading = (x) => !!x?.window && x.window.text === "window · …" && !x.window.hidden && !x.window.off && x.window.shown && !x.window.cut && !x.window.clip && /not been read yet/.test(x.window.title)
+		&& x.reviews?.text === "reviews · …" && !x.reviews.off && x.reviews.shown && !x.reviews.clip && /not been read yet/.test(x.detail ?? "") && !/no delegated window open/.test(x.detail ?? "");
 	check("pre-005 P5-F: while the approvals read hangs (windows not read yet) the window chip says 'window · …' (title: not read yet; its detail says so, never 'no delegated window open'), at 1440 and at 720, not folded",
 		reading(res["1440"]) && reading(res["720"]) && res.after?.text === "window · 1", JSON.stringify(res));
 });
 
+// Pre-005 fix round 1 (the evidence recapture on 2e7d945, "Found while recapturing" item 1): at 720 CSS px the unknown chips were
+// "on show and not folded" yet drawn past #status-tags' clipping edge (the lock not seen at all, the window cut). Each authority
+// chip must lie inside every clipping ancestor, in the states the recapture shot: held then failed, free then failed, the first
+// load with the lock and windows failing and the plans list held, and at 1440 the same failed state.
+await t3section("pre-005 fix round 1: every authority chip lies inside every clipping ancestor at 720 x 460 and 1440 x 920 (failed and first-load states)", async () => {
+	const res = {};
+	const auth = async () => { const c = await p5chips(); return { lock: c.lock, window: c.window, reviews: c.reviews, more: c.more, off: c.off.map((o) => o.id), sw: c.sw, iw: c.iw }; };
+	try {
+		for (const [name, size] of [["720", P5_NARROW], ["1440", P5_WIDE]]) {
+			p5log(`clip ${name}`);
+			await send("Emulation.setDeviceMetricsOverride", size);
+			for (const held of [true, false]) {
+				await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0`, 4000);
+				await ev(`(window.__mock.misc.lock = ${held ? `{ held: true, info: { holder: "plan p-c005demo vm_clean_reboot web-02" } }` : `{ held: false }`}, true)`);
+				await ev(`window.__mock.readShared().then(() => window.__mock.reviewsRead({})).then(() => true)`); await wait(600);
+				await p5fail(true);
+				res[`${name} ${held ? "held" : "free"} then failed`] = await auth();
+				await p5fail(false);
+			}
+			await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0&lockfail=1&delegfail=1&apprdelay=60000`, 4000);
+			res[`${name} first load`] = await auth();
+			await ev(`(window.__mock.failGet("/api/view/lock", 0), window.__mock.failGet("/api/delegations", 0), window.__mock.delayGet("/api/approvals", 0), true)`);
+			await ev(`(window.__mock.misc.lock = { held: false }, true)`);
+		}
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	for (const [k, v] of Object.entries(res)) {
+		const bad = ["lock", "window", "reviews"].filter((id) => { const c = v[id]; return !c || c.hidden || c.off || !c.shown || c.cut || !!c.clip || !/· (unknown|…)$/.test(c.text); });
+		check(`pre-005 fix round 1: ${k}: the lock, window and reviews chips are on show, unknown or reading, and wholly inside every clipping ancestor (none under +N), the page not wider than the window`,
+			bad.length === 0 && v.sw <= v.iw && !v.off.some((id) => ["chip-lock", "chip-window", "reviews-btn"].includes(id)), JSON.stringify({ bad, ...v }));
+	}
+});
 await t3section("pre-005 P5-C: 'Send again' is off while the field holds text (like Edit, with the reason); with an empty field it puts the kept message back", async () => {
 	p5log("send again");
 	await t11page();
