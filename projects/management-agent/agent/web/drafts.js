@@ -181,6 +181,25 @@ export function addChips(ctx, list, left = []) {
 }
 /** Send's line when an Ask named more guests than fit: "20 of 23 guests included"; nothing left out → null. */
 export const omissionLine = (included, omitted) => (omitted > 0 ? `${included} of ${included + omitted} guests included` : null);
+/** How many left-out guests the omission line names on screen before "and N more" (ruling P5-D). */
+export const OMIT_SHOWN = 3;
+/**
+ * Ruling P5-D (Codex review 005 evidence, Observation 6): the chip row's omission line names the guests an Ask left out, so the
+ * owner sees WHICH guest the message will not carry, not only how many.
+ * @param {string[]} names the left-out guests' names, in the order they were asked about (Draft.left)
+ * @returns {{ short: string, full: string } | null} null when none was left out; else `short`, the words on screen ("Not
+ *   included: sbx-alpha-03"; past OMIT_SHOWN names, the first three then "and N more"), and `full`, every name (the line's title
+ *   and accessible description, reachable by keyboard). Plain strings: the caller sets them as text, never as markup.
+ */
+export function omittedWords(names) {
+	const list = (Array.isArray(names) ? names : []).map((n) => String(n ?? ""));
+	if (!list.length) return null;
+	const head = list.slice(0, OMIT_SHOWN).join(", "), rest = list.length - OMIT_SHOWN;
+	return {
+		short: `Not included: ${head}${rest > 0 ? ` and ${rest} more` : ""}`,
+		full: `Not included, more guests than one message carries (${list.length}): ${list.join(", ")}`,
+	};
+}
 /**
  * What a chip says beside its name, judged against the fleet's current `rows` ({ uuid, name }) → a string or null:
  *   "removed"                  a guest whose uuid is in no row (destroyed, or replaced by a new guest under its name: the chip is

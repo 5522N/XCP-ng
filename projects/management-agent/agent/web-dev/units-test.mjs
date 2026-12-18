@@ -227,6 +227,12 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		const freed = D.addChips(b.ctx.slice(1), [g(20)], b.left);
 		check("addChips: a guest left out that fits on a later Ask becomes a chip and leaves the list", freed.ctx.length === 20 && freed.ctx[19].name === "vm-20" && freed.left.map((x) => x.name).join() === "vm-21,vm-22", JSON.stringify(freed.left));
 		check("omissionLine: '20 of 23 guests included'; none left out → null", D.omissionLine(20, 3) === "20 of 23 guests included" && D.omissionLine(20, 0) === null);
+		// Ruling P5-D (pre-005): the omission line names the guests left out: up to 3 names, then "and N more"; the full list apart.
+		const ow1 = D.omittedWords(["sbx-alpha-03"]), ow3 = D.omittedWords(["a", "b", "c"]), ow5 = D.omittedWords(["a", "b", "c", "d", "e"]);
+		check("omittedWords: one name, three names, five names ('and 2 more'), the full list naming all; none → null",
+			D.OMIT_SHOWN === 3 && ow1.short === "Not included: sbx-alpha-03" && ow3.short === "Not included: a, b, c" && ow5.short === "Not included: a, b, c and 2 more"
+			&& ow5.full === "Not included, more guests than one message carries (5): a, b, c, d, e" && D.omittedWords([]) === null && D.omittedWords(null) === null,
+			JSON.stringify({ ow1, ow3, ow5 }));
 		// chipMark: what the chip says beside its name, from the fleet's current rows (never re-pointed by name).
 		const rows = [{ uuid: U1, name: "web-01" }, { uuid: U2, name: "web-01" }, { uuid: U3, name: "db-01" }];
 		check("chipMark: a guest whose name two guests carry says 'name shared by 2 guests'; a unique one says nothing",

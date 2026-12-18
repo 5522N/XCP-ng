@@ -38,9 +38,14 @@
 //   refused   "Not sent: <reason> · draft kept": a 4xx, a definite refusal; kept and offered again as for withdrawn.
 // Ruling T22-K: a kept message is never dropped implicitly. While one is shown Send is off ("Edit or discard the kept message
 // first" leads the line once a next draft is typed); its line has Edit (back into an EMPTY field, chips too) and Discard (gone,
-// "Kept message discarded"); Enter on the read-only submitted line never sends.
-// A Check's result replaces the state's words ("Still queued by agent · awaiting placement", "Not found: …", "Check failed: … ·
-// delivery still unknown"). While a send is out, queued or unknown the conversation takes no new send: Check or Retry the one
+// "Kept message discarded"); Enter on the read-only submitted line never sends. Ruling P5-C (extends T22-K): "Send again" is off
+// exactly like Edit while the field holds text, with the same stated reason, so it can never merge the kept message into a typed
+// draft; with an empty field it puts the kept message back (a new request id at the next Send). Send, when a removed chip or a
+// kept message holds it off, carries the reason as its accessible description (5e).
+// A Check's result replaces the state's words ("Still queued by agent · awaiting placement", "Not found: …"), except a FAILED
+// Check (5d, Codex review 005 evidence, Observation 8): the outcome still leads, the raw error follows it ("Delivery unknown ·
+// check status · Check failed: <error>", "Queued by agent · awaiting placement · Check failed: <error>"), so the ellipsis cuts
+// the error, never the outcome; the whole line is Check's description. While a send is out, queued or unknown the conversation takes no new send: Check or Retry the one
 // already out (there is no "give up": the owner may Retry until the agent answers, which settles it either way).
 //
 // Context chips (Task 20, Codex 004-03; the kinds in drafts.js): a guest chip is keyed by its UUID end to end (the fleet's ticks,
@@ -48,7 +53,8 @@
 // name are two chips, each marked "name shared by N guests". A chip whose uuid has left the fleet (destroyed, or replaced by a new
 // guest under its name) is marked "removed" and is never re-pointed to the guest that now carries the name; while one is shown the
 // draft cannot be sent (Send off, Enter refused) and the send line says why: the owner removes it first. Past CTX_MAX nothing is
-// silent: the chip row shows "+N not included" and the send line "20 of 23 guests included". The marks are judged against the
+// silent: the chip row's omission line names the guests left out ("Not included: sbx-alpha-03"; past 3 names, the first 3 and
+// "and N more"; ruling P5-D), a tab stop whose accessible description lists them all, and the send line "20 of 23 guests included". The marks are judged against the
 // fleet model when they are painted and again whenever a fleet read lands (model.js's "vmh:fleet" event); before the first read
 // nothing is called removed. A guest renamed in Xen Orchestra keeps its chip (same uuid) and takes its new name.
 //
@@ -65,7 +71,7 @@ import { $, h, api, ApiError, hooks } from "./core.js";
 import { setDockMode } from "./dock.js";
 import { onEntries } from "./chat-logic.js";
 import { sendMessage, readOnlyLine, openConversation, currentConversation } from "./chat.js";
-import { createDrafts, wireText, sendOutcome, DRAFT_KEY, askChip, chipKey, addChips, omissionLine, chipMark } from "./drafts.js";
+import { createDrafts, wireText, sendOutcome, DRAFT_KEY, askChip, chipKey, addChips, omissionLine, omittedWords, chipMark } from "./drafts.js";
 import { fleet } from "./model.js";
 
 /** The draft is written this long after the last input. */
@@ -94,6 +100,9 @@ const LINES = {
 	keptBlocks: "Edit or discard the kept message first", // (ruling T22-K: why Send is off while a message is kept)
 	discarded: "Kept message discarded",
 	editWhy: "Edit is off while the field holds a draft: send or clear it first",
+	// (ruling P5-C: Send again is off for the same reason as Edit, said the same way; its description says what it does)
+	againWhy: "Send again is off while the field holds a draft: send or clear it first",
+	againWhat: "Put the kept message back and send it as a new request",
 	draftFailed: "draft not saved",
 	removed: "remove the chip marked removed to send", // (Task 20: short, the line never wraps)
 };
@@ -232,8 +241,10 @@ const submittedOf = (d) => d.pending ?? d.kept ?? null;
  *  outcome (Task 22, Codex 004-06): a Check result replaces the state's explanation rather than being appended after it. */
 function lineFor(state, ck, d) {
 	if (state === "sending") return LINES.sending;
-	if (state === "queued") return ck === true ? LINES.checking : ck === LINES.stillQueued ? ck : typeof ck === "string" ? `${ck} · still queued by agent` : LINES.queued;
-	if (state === "unknown") return ck === true ? LINES.checking : ck === LINES.notFound ? ck : typeof ck === "string" ? `${ck} · delivery still unknown` : LINES.unknown;
+	// (5d: a failed Check, "Check failed: <error>", FOLLOWS the outcome, which leads: the raw error may be long and the line is one
+	// line cut by an ellipsis; the whole line is its title and Check's and Retry's description)
+	if (state === "queued") return ck === true ? LINES.checking : ck === LINES.stillQueued ? ck : typeof ck === "string" ? `${LINES.queued} · ${ck}` : LINES.queued;
+	if (state === "unknown") return ck === true ? LINES.checking : ck === LINES.notFound ? ck : typeof ck === "string" ? `${LINES.unknown} · ${ck}` : LINES.unknown;
 	// (ruling T22-K: while a message is kept, a typed next draft cannot be sent; the reason leads, in visible text)
 	const kept = state === "withdrawn" ? LINES.withdrawn : state === "refused" ? `Not sent: ${d.kept?.note ?? "refused"} · draft kept` : null;
 	// (the reason alone once a draft is typed: the kept line above the field still says "withdrawn" or "not sent")
@@ -284,6 +295,10 @@ function paintState() {
 	if (hint) hint.hidden = !line.hidden || !dl.hidden;
 	// (ruling T22-K: a kept message is never dropped implicitly: Send is off while one is shown; Edit or Discard ends it)
 	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown" || Boolean(block) || Boolean(d.kept);
+	// (5e, Codex review 005 evidence, Observation 9: when a removed chip or a kept message holds Send off, its description says
+	// why, as the line does on screen; empty otherwise, and while a send is out the line itself is the reason)
+	const sw = $("#send-why"), why = ro || d.pending ? "" : block ? `Send is off: ${LINES.removed}` : d.kept ? `Send is off: ${LINES.keptBlocks}` : "";
+	if (sw && sw.textContent !== why) sw.textContent = why;
 	paintSubmitted(ro ? null : submittedOf(d), state);
 }
 
@@ -315,6 +330,12 @@ function paintSubmitted(p, state) {
 	if (ed) { ed.hidden = !kept; const v = busy ? "true" : "false"; if (ed.getAttribute("aria-disabled") !== v) ed.setAttribute("aria-disabled", v); ed.title = busy ? LINES.editWhy : "Put the kept message and its chips back in the field"; }
 	if (why && why.textContent !== (busy ? LINES.editWhy : "")) why.textContent = busy ? LINES.editWhy : "";
 	if (ds) ds.hidden = !kept;
+	// Ruling P5-C: Send again is off exactly like Edit while the field holds a draft (aria-disabled, so it keeps a keyboard focus
+	// and its description is read; sendAgain() refuses a click or Enter meanwhile), with the same reason; otherwise its description
+	// says what it does.
+	const ag = $("#send-again"), agWhy = $("#send-again-why");
+	if (ag) { const v = busy ? "true" : "false"; if (ag.getAttribute("aria-disabled") !== v) ag.setAttribute("aria-disabled", v); const t = busy ? LINES.againWhy : LINES.againWhat; if (ag.title !== t) ag.title = t; }
+	if (agWhy) { const t = kept ? (busy ? LINES.againWhy : LINES.againWhat) : ""; if (agWhy.textContent !== t) agWhy.textContent = t; }
 	const had = box.contains(document.activeElement);
 	if (box.hidden !== !show) box.hidden = !show;
 	if (had && (!show || document.activeElement?.hidden)) P.focus({ preventScroll: true });
@@ -326,14 +347,15 @@ function paintSubmitted(p, state) {
 function paintChips() {
 	const row = $("#composer-ctx");
 	if (!row || conv === null) return;
-	const d = draftOf(conv), om = d.left?.length ?? 0;
+	const d = draftOf(conv), om = d.left?.length ?? 0, ow = omittedWords((d.left ?? []).map((c) => c.name));
 	row.hidden = (!d.ctx.length && !om) || Boolean(readOnlyLine(conv));
 	// (Task 20: a fleet read repaints the chips; one that changes nothing on show rebuilds nothing, so a keyboard focus on a × is
 	// never dropped by a routine refresh. A real rebuild puts the focus back on the same chip's ×, or on the field if it went.)
-	const sig = JSON.stringify([om, d.ctx.map((c) => [chipKey(c), c.name, markOf(c)])]);
+	const sig = JSON.stringify([om, ow, d.ctx.map((c) => [chipKey(c), c.name, markOf(c)])]);
 	if (row.dataset.sig === sig) return;
 	row.dataset.sig = sig;
 	const had = document.activeElement?.closest?.("#composer-ctx .ctx-chip")?.dataset.key ?? null;
+	const hadOmit = document.activeElement?.classList?.contains("ctx-more") && row.contains(document.activeElement);
 	const chip = (c) => {
 		const mark = markOf(c), k = chipKey(c), full = mark ? `${c.name} · ${mark}` : c.name;
 		return h("span", { class: `ctx-chip${mark === "removed" ? " removed" : ""}`, "data-key": k, "data-uuid": c.uuid ?? null, "data-mark": mark ?? null },
@@ -342,7 +364,11 @@ function paintChips() {
 			h("button", { type: "button", class: "ctx-x", "aria-label": `remove ${full} from the context`, title: `remove ${c.name}`, text: "×", onclick: () => removeChip(k) }));
 	};
 	row.replaceChildren(...(d.ctx.length || om ? [h("span", { class: "ctx-label", text: "about" })] : []), ...d.ctx.map(chip),
-		...(om ? [h("span", { class: "ctx-more", title: `${om} more guest${om === 1 ? " was" : "s were"} asked about than a message carries; they are not in it`, text: `+${om} not included` })] : []));
+		// Ruling P5-D: the omission line names the left-out guests (as text), is a tab stop (reachable by keyboard without hover), and
+		// its accessible description (a hidden span beside it) and title list them all.
+		...(ow ? [h("span", { class: "ctx-more", tabindex: "0", role: "note", "aria-label": ow.short, "aria-describedby": "ctx-omit-full", title: ow.full, text: ow.short }),
+			h("span", { class: "sr-only", id: "ctx-omit-full", text: ow.full })] : []));
+	if (hadOmit) (row.querySelector(".ctx-more") ?? P)?.focus({ preventScroll: true });
 	if (had !== null) {
 		const x = [...row.querySelectorAll(".ctx-chip")].find((e) => e.dataset.key === had)?.querySelector(".ctx-x");
 		(x ?? P)?.focus({ preventScroll: true });
@@ -507,15 +533,16 @@ function discardKept(c) {
 }
 /**
  * Send again (Task 22): a withdrawn or refused message back into the field, on the owner's click only. It is never sent from
- * here: the owner reads it and presses Send, which makes a NEW request id. A next draft already in the field is never overwritten:
- * the kept text goes before it, on its own line; the kept chips join the draft's (one per guest, drafts.js addChips).
+ * here: the owner reads it and presses Send, which makes a NEW request id. Ruling P5-C: only into an EMPTY field, as Edit; while
+ * the field holds a draft it does nothing (it is aria-disabled and says why), so a kept message is never merged into a typed draft
+ * (one Send would carry two instructions). The kept chips join any chips the draft has (one per guest, drafts.js addChips).
  */
 function sendAgain(c) {
 	const d = draftOf(c), k = d.kept;
 	if (!k || d.pending || c !== conv) return;
 	syncField();
-	const typed = typedOf(k), now = d.text.trim();
-	d.text = now ? `${typed}\n${now}` : typed;
+	if (d.text.trim()) { paintState(); return; }
+	d.text = typedOf(k);
 	const add = addChips(d.ctx, k.ctx, d.left);
 	d.ctx = add.ctx; d.left = add.left;
 	delete d.kept;
