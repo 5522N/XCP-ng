@@ -2835,7 +2835,7 @@ await t3section("activity: header room in every agent state (ruling FR-A3; final
 await t3section("final review A1: a failed lock, windows or reviews read is never shown as current", async () => {
 	// The broker stops answering the lock, the delegated windows and the plans list. No chip may keep its last answer in normal
 	// colours: "lock · unknown", "window · unknown" (the window the last good read listed stays named, marked stale, and the chip does
-	// not vanish), "reviews · ?" and the strip "reviews not read since …"; a good EMPTY windows answer then hides the chip (distinct
+	// not vanish), "reviews · unknown" (ruling P5-E: was "reviews · ?") and the strip "reviews not read since …"; a good EMPTY windows answer then hides the chip (distinct
 	// from a failure). Then the out-of-order case (TRI-7): a newer failed read is not cleared by an older read answering after it.
 	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
 	const read = () => ev(`(() => { const t = (id) => { const c = document.querySelector("#" + id); return c ? { text: c.textContent, title: c.title, hidden: c.hidden, warn: c.classList.contains("warn") } : null; };
@@ -2847,11 +2847,11 @@ await t3section("final review A1: a failed lock, windows or reviews read is neve
 	await ev(`document.querySelector("#chip-window").click(), true`); await wait(200);
 	const detail = { exp: await ev(`document.querySelector("#chip-window").getAttribute("aria-expanded")`), text: await ev(`document.querySelector("#window-detail")?.hidden !== false ? null : document.querySelector("#window-detail").textContent`) };
 	await key("Escape"); await wait(150);
-	check("final review A1: failed lock, windows and reviews reads say so (unknown / ?), never the last answer as current",
+	check("final review A1: failed lock, windows and reviews reads say so (unknown; P5-E), never the last answer as current",
 		before.lock?.text === "lock · free" && before.window?.text === "window · 1" && before.reviews?.text === "reviews · 1"
 		&& failed.lock?.text === "lock · unknown" && failed.lock.warn && /could not be read/.test(failed.lock.title) && /last good read \d\d:\d\d: free/.test(failed.lock.title)
 		&& failed.window?.text === "window · unknown" && !failed.window.hidden && failed.window.warn && /1 open then/.test(failed.window.title)
-		&& failed.reviews?.text === "reviews · ?" && failed.reviews.warn && /could not be read/.test(failed.reviews.title)
+		&& failed.reviews?.text === "reviews · unknown" && failed.reviews.warn && /could not be read/.test(failed.reviews.title)
 		&& /reviews not read since \d\d:\d\d:\d\d \(1 waiting then\)/.test(failed.strip ?? "") && !/no reviews waiting/.test(failed.strip ?? "")
 		&& /delegated windows not read since/.test(failed.currency ?? ""), JSON.stringify({ before, failed }));
 	check("final review A1: an open window never vanishes because a read failed: the window chip's detail names the last confirmed window, marked stale",
@@ -2872,7 +2872,7 @@ await t3section("final review A1: a failed lock, windows or reviews read is neve
 	const order = await read();
 	await ev(`window.__mock.setHidden(false)`); await wait(500);
 	check("final review A1 (TRI-7): an older read answering after a newer failed one does not clear the failure",
-		/could not be read/.test(order.currency ?? "") && order.reviews?.text === "reviews · ?", JSON.stringify(order));
+		/could not be read/.test(order.currency ?? "") && order.reviews?.text === "reviews · unknown", JSON.stringify(order));
 	// openReview during a failed re-read: the note says the record could not be read; a cached card is not focused as current.
 	const pid = await ev(`window.__mock.misc.approvals.pending[0].id`);
 	await ev(`(window.__mock.failApprovals(true), true)`);
@@ -3051,7 +3051,17 @@ await t3section("final review A4: +N shows the most severe state it hides, and k
 	await send("Emulation.setDeviceMetricsOverride", { width: 1180, height: 900, deviceScaleFactor: 1, mobile: false });
 	try {
 		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
-		const more = () => ev(`({ text: document.querySelector("#chip-more").textContent, cls: document.querySelector("#chip-more").className, label: document.querySelector("#chip-more").getAttribute("aria-label"), off: [...document.querySelectorAll(".chip-off")].map((c) => c.id || "extra") })`);
+		// (pre-005, ruling P5-B: +N now names EVERY folded kind that is not plain status, worst first, not only the worst; `kinds` is
+		// each folded chip's kind, as runtime.js severity() judges it, and a4want() the label the rule gives for them: the words, or
+		// glyph and count only ("compact") when the words would push the header past its width)
+		const more = () => ev(`({ text: document.querySelector("#chip-more").textContent, cls: document.querySelector("#chip-more").className, label: document.querySelector("#chip-more").getAttribute("aria-label"), off: [...document.querySelectorAll(".chip-off")].map((c) => c.id || "extra"),
+			kinds: [...document.querySelectorAll(".chip-off")].map((c) => c.classList.contains("bad") ? "alert" : c.classList.contains("warn") ? "warning" : c.classList.contains("live") || (c.id === "chip-window" && !c.hasAttribute("data-auth-unknown")) ? "active" : "plain") })`);
+		const a4want = (m) => {
+			const parts = [["alert", "✕", "alerts"], ["warning", "▲", "warnings"], ["active", "●", "active"]].map(([k, g, pl]) => { const n = m.kinds.filter((x) => x === k).length; return n ? { g, n, w: `${n} ${n > 1 ? pl : k}` } : null; }).filter(Boolean);
+			return { full: [`+${m.off.length}`, ...parts.map((x) => `${x.g} ${x.w}`)].join(" · "), compact: parts.length > 1 ? [`+${m.off.length}`, ...parts.map((x) => `${x.g} ${x.n}`)].join(" · ") : null,
+				label: `${m.off.length} more status chips${parts.map((x) => `, ${x.w}`).join("")}` };
+		};
+		const a4ok = (m) => { const w = a4want(m); return (m.text === w.full || m.text === w.compact) && m.label === w.label; };
 		const m0 = await more();
 		// Open +N and put the focus on its first entry; an unchanged refresh must not rebuild it (the same element keeps the focus).
 		await ev(`document.querySelector("#chip-more").click(), true`); await wait(150);
@@ -3064,10 +3074,10 @@ await t3section("final review A4: +N shows the most severe state it hides, and k
 		const refocus = await ev(`({ for: document.activeElement?.dataset?.for ?? null, inList: !!document.activeElement?.closest?.("#chip-overflow") })`);
 		await ev(`(window.__mock.failGet("/api/view/health", 0), true)`); await key("Escape");
 		// (At 1180 px the Watch chip, bad with one duty not ok, is folded too: +N already names one alert.)
-		check("final review A4: +N names how many are folded and the most severe state among them (the folded Watch problem: one alert)",
-			m0.off.includes("watch-tag") && m0.text === `+${m0.off.length} · ✕ 1 alert` && /\bbad\b/.test(m0.cls) && m0.label === `${m0.off.length} more status chips, 1 alert`, JSON.stringify(m0));
-		check("final review A4: another folded chip in fault (health unknown) is counted: glyph and word, bad colour, spoken name",
-			m1.off.includes("chip-health") && m1.text === `+${m1.off.length} · ✕ 2 alerts` && /\bbad\b/.test(m1.cls) && /2 alerts$/.test(m1.label ?? ""), JSON.stringify(m1));
+		check("final review A4 (P5-B): +N names how many are folded and the most severe state first (the folded Watch problem: one alert), then every other folded kind",
+			m0.off.includes("watch-tag") && m0.text.startsWith(`+${m0.off.length} · ✕ 1`) && /\bbad\b/.test(m0.cls) && a4ok(m0) && m0.label.startsWith(`${m0.off.length} more status chips, 1 alert`), JSON.stringify({ m0, want: a4want(m0) }));
+		check("final review A4 (P5-B): another folded chip in fault (health unknown) is counted: glyph and count, bad colour, spoken name",
+			m1.off.includes("chip-health") && m1.text.startsWith(`+${m1.off.length} · ✕ 2`) && /\bbad\b/.test(m1.cls) && a4ok(m1) && m1.label.startsWith(`${m1.off.length} more status chips, 2 alerts`), JSON.stringify({ m1, want: a4want(m1) }));
 		check("final review A4 (Codex H4): keyboard focus inside the +N list survives a relayout (unchanged: the same element; changed: the same chip's entry)",
 			kept === true && refocus.inList && refocus.for === first, JSON.stringify({ first, kept, refocus }));
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
@@ -3566,8 +3576,9 @@ await t3section("final review C1: no send stays 'sending' or 'checking' for good
 	await wait(15500);
 	const c2 = await t11(), c2dis = await ev(`document.querySelector("#send-check").disabled`);
 	await ev(`window.__mock.delayGet("/api/conversations/ops/requests", 0)`);
-	check("final review C1: a Check that never answers ends after its limit as 'Check failed: timed out…' (leading the line) with Check offered again",
-		/^Checking this send's request record/.test(c1.line ?? "") && /^Check failed: timed out after 15 s/.test(c2.line ?? "") && c2.check && c2dis === false
+	// (5d, pre-005: the outcome leads the line and the failed Check follows it)
+	check("final review C1: a Check that never answers ends after its limit as 'Delivery unknown · check status · Check failed: timed out…' with Check offered again",
+		/^Checking this send's request record/.test(c1.line ?? "") && /^Delivery unknown · check status · Check failed: timed out after 15 s/.test(c2.line ?? "") && c2.check && c2dis === false
 		&& (await ev(`document.querySelector("#send-check").getAttribute("aria-disabled")`)) === "false", JSON.stringify({ c1, c2, c2dis }));
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(2500);
 	await clearComposer();
@@ -4656,12 +4667,15 @@ await t3section("pre-004 fix round 1: the focus rules apply only to guest rows (
 // ---- Task 20: Ask keeps guest identity (Codex 004-03) -----------------------------------------------------------------------------
 // The context chips are keyed by uuid end to end: the About line names each guest with its full uuid, two guests of one name are both
 // kept (each chip says the name is shared), a chip whose guest was replaced says "removed" and blocks Send with the reason as text
-// (never re-pointed to the new guest of that name), and past the cap of 20 the chips say "+N not included" and Send's line names it.
+// (never re-pointed to the new guest of that name), and past the cap of 20 the chips' omission line names the guests left out
+// (pre-005 ruling P5-D: "Not included: a, b, c and N more"; it said "+N not included" before) and Send's line counts them.
 // Every outgoing text is read from the mock's send log (window.__mock.sendLog). Times on the log lines show a stall.
 const t20log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] t20: ${m}`);
 const t20chips = async () => JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#composer-ctx .ctx-chip")].map((c) => ({ name: c.querySelector(".ctx-name")?.textContent ?? null, uuid: c.dataset.uuid ?? null, vis: c.textContent.replace("×", "") })))`));
 const t20line = () => ev(`(() => { const l = document.querySelector("#send-line"); return l && !l.hidden ? l.textContent : null; })()`);
 const t20more = () => ev(`document.querySelector("#composer-ctx .ctx-more")?.textContent ?? null`);
+/** The omission line's words for the left-out guests `names` (ruling P5-D, as drafts.js omittedWords: three names, then "and N more"). */
+const t20omit = (names) => `Not included: ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""}`;
 const t20ask = `[...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent))`;
 const t20tick = (u) => ev(`(document.querySelector('#fleet-body tr.vrow[data-uuid="${u}"] input').click(), true)`);
 const t20untickAll = () => ev(`([...document.querySelectorAll("#fleet-selbar button")].find((b) => b.textContent === "clear")?.click(), true)`);
@@ -4748,22 +4762,22 @@ await t3section("Task 20: a draft stored before Task 20 (chips by name) loads as
 		chips.length === 1 && chips[0].uuid === null && chips[0].vis === "web-01 · identity unknown" && sent === 'About: "web-01"\nan old question', JSON.stringify({ chips, sent }));
 	await clearComposer();
 });
-await t3section("Task 20: past the cap of 20, the chips say '+N not included' and Send's line names the omission", async () => {
+await t3section("Task 20: past the cap of 20, the chips' omission line names the guests left out and Send's line counts them", async () => {
 	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
 	for (const n of [21, 23]) {
 		t20log(`cap ${n}`);
 		await clearComposer(); await t20untickAll(); await wait(200);
-		const us = (await t16rows()).slice(0, n).map((r) => r.uuid);
+		const rows = (await t16rows()).slice(0, n), us = rows.map((r) => r.uuid), leftNames = rows.slice(20).map((r) => r.name);
 		for (const u of us) await t20tick(u);
 		await wait(200); await ev(`${t20ask}.click(), true`); await wait(400);
 		const chips = await t20chips(), more = await t20more(), line = await t20line();
-		check(`Task 20: ${n} ticked guests → 20 chips, '+${n - 20} not included' and the line '20 of ${n} guests included'`,
-			chips.length === 20 && chips.every((c, i) => c.uuid === us[i]) && more === `+${n - 20} not included` && line === `20 of ${n} guests included`, JSON.stringify({ n: chips.length, more, line }));
+		check(`Task 20: ${n} ticked guests → 20 chips, the omission line naming the ${n - 20} left out ('${t20omit(leftNames)}') and the line '20 of ${n} guests included'`,
+			chips.length === 20 && chips.every((c, i) => c.uuid === us[i]) && more === t20omit(leftNames) && line === `20 of ${n} guests included`, JSON.stringify({ n: chips.length, more, line }));
 		// (Task 20 fix) Ask again with the same ticks: the same guests are left out, counted once.
 		await ev(`${t20ask}.click(), true`); await wait(400);
 		const again = { n: (await t20chips()).length, more: await t20more(), line: await t20line() };
-		check(`Task 20: asking again about the same ${n} keeps '+${n - 20} not included' and '20 of ${n} guests included' (never counted twice)`,
-			again.n === 20 && again.more === `+${n - 20} not included` && again.line === `20 of ${n} guests included`, JSON.stringify(again));
+		check(`Task 20: asking again about the same ${n} keeps the same omission line and '20 of ${n} guests included' (never counted twice)`,
+			again.n === 20 && again.more === t20omit(leftNames) && again.line === `20 of ${n} guests included`, JSON.stringify(again));
 		if (n === 21) {
 			// (Task 20 fix) Remove the first chip and untick its guest, Ask again: the guest left out now fits, and the note goes.
 			await ev(`(document.querySelector('#composer-ctx .ctx-chip[data-uuid="${us[0]}"] .ctx-x').click(), true)`); await wait(200);
@@ -4788,17 +4802,17 @@ await t3section("Task 20: past the cap of 20, the chips say '+N not included' an
 	}
 	// Fix round 1: a later Ask about other guests keeps the earlier left-out guests counted (23 asked: 3 left out; one more: 4).
 	t20log("cap: later asks");
-	const all = (await t16rows()).map((r) => r.uuid);
+	const allRows = await t16rows(), all = allRows.map((r) => r.uuid), left4 = allRows.slice(20, 24).map((r) => r.name);
 	await t20untickAll(); await wait(200); await t20tick(all[23]); await wait(200); await ev(`${t20ask}.click(), true`); await wait(400);
 	const more1 = { n: (await t20chips()).length, more: await t20more(), line: await t20line() };
-	check("Task 20 fix round 1: an Ask about one more guest after 23 keeps all left out counted ('+4 not included', '20 of 24 guests included')",
-		more1.n === 20 && more1.more === "+4 not included" && more1.line === "20 of 24 guests included", JSON.stringify(more1));
+	check("Task 20 fix round 1: an Ask about one more guest after 23 keeps all left out counted (the omission line: three names 'and 1 more'; '20 of 24 guests included')",
+		more1.n === 20 && more1.more === t20omit(left4) && more1.line === "20 of 24 guests included", JSON.stringify(more1));
 	// Remove a chip, then Ask about one other guest: it fits, and the note still names the four left out.
 	await ev(`(document.querySelector('#composer-ctx .ctx-chip[data-uuid="${all[0]}"] .ctx-x').click(), true)`); await wait(200);
 	await t20untickAll(); await wait(200); await t20tick(all[24]); await wait(200); await ev(`${t20ask}.click(), true`); await wait(400);
 	const more2 = { chips: (await t20chips()).map((c) => c.uuid), more: await t20more(), line: await t20line() };
 	check("Task 20 fix round 1: remove a chip then Ask about one guest: it fits and the note still names the four left out",
-		more2.chips.length === 20 && more2.chips.includes(all[24]) && more2.more === "+4 not included" && more2.line === "20 of 24 guests included", JSON.stringify({ ...more2, chips: more2.chips.length }));
+		more2.chips.length === 20 && more2.chips.includes(all[24]) && more2.more === t20omit(left4) && more2.line === "20 of 24 guests included", JSON.stringify({ ...more2, chips: more2.chips.length }));
 	// A removed chip and an omission at once: the send line wraps (two lines at most) and nothing of it is clipped.
 	const u2 = await ev(`window.__mock.replaceVm(${JSON.stringify(all[1])})`);
 	await t16wake(async () => (await t20chips()).some((c) => c.uuid === all[1] && /removed/.test(c.vis)));
@@ -4907,8 +4921,9 @@ await t3section("Task 22: a Check result leads the send line, visible, with Chec
 	await ev(`(document.querySelector("#send-check").focus(), true)`); await key("Enter"); await wait(1000);
 	const f1 = await t22lead();
 	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 0)`);
-	check("Task 22: a failed Check: 'Check failed: …' leads the line (replacing, not appended to, the earlier words), visible, Check still focused",
-		/^Check failed: /.test(f1.text ?? "") && !/Not found/.test(f1.text ?? "") && f1.leadShown && f1.focus === "send-check", JSON.stringify(f1));
+	// (5d, pre-005: a FAILED Check no longer leads: the outcome does, and the raw error follows it)
+	check("Task 22: a failed Check: the line reads 'Delivery unknown · check status · Check failed: …' (replacing the earlier words), its start visible, Check still focused",
+		/^Delivery unknown · check status · Check failed: /.test(f1.text ?? "") && !/Not found/.test(f1.text ?? "") && f1.leadShown && f1.focus === "send-check", JSON.stringify(f1));
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1200); await clearComposer();
 	// queued → Check → still queued
 	await ev(`window.__mock.sendMode("queued")`); await t11type("t22 queued then check"); await t11submit(); await wait(900);
@@ -5113,6 +5128,219 @@ await t3section("Task 22 fix round 1 (T22-K): a kept message blocks Send with a 
 		JSON.stringify({ u, k0, k1 }));
 	await clearComposer();
 });
+
+// ---- PRE-005 BEGIN: the fix wave before Codex review 005 (brief fix-pre005-brief.md, 2026-12-18) ------------------------------
+// Faults the 005 evidence capture exposed (review/005-build/evidence.md, Observations 1-9): a header popover cut off at 200 %
+// (P5-A), failed authority chips folded away at 200 % behind a +N label that names only the worst kind (P5-B), "Send again"
+// merging a kept message into a typed draft (P5-C), the 21-guest cap not naming the guest left out (P5-D), the lock chip cut at
+// 1440 (5a), "reviews · ?" beside "<name> · unknown" (P5-E), the window chip hidden while its source has not answered (P5-F), a
+// failed Check leading with the raw error (5d) and Send without a description when a removed chip disables it (5e).
+// The 200 % stand-in is the device-metrics override of 720 x 460 CSS px at deviceScaleFactor 2, as in PRE-004. Log lines carry
+// the time, so a stall shows; every wait is bounded.
+const p5log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] p5: ${m}`);
+const P5_NARROW = { width: 720, height: 460, deviceScaleFactor: 2, mobile: false };
+const P5_WIDE = { width: 1440, height: 920, deviceScaleFactor: 1, mobile: false };
+/** Fail the lock, delegations and approvals reads (or clear the failures) and re-read them all, awaited. */
+const p5fail = async (on) => {
+	await ev(`(window.__mock.failGet("/api/view/lock", ${on ? 502 : 0}), window.__mock.failGet("/api/delegations", ${on ? 502 : 0}), window.__mock.failApprovals(${on ? "true" : "false"}), true)`);
+	await ev(`window.__mock.readShared().then(() => window.__mock.reviewsRead({})).then(() => true)`); await wait(600);
+};
+/** The header's authority chips and the agent chip as drawn: text, folded, on show, inside the header and the window, cut; the
+ *  +N button's text and spoken name; the folded chips with their kind (the +N rule's kinds); the page's sideways overflow. */
+const p5chips = () => ev(`(() => { const hb = document.querySelector("header.top").getBoundingClientRect();
+	const one = (id) => { const c = document.getElementById(id); if (!c) return null; const r = c.getBoundingClientRect(), t = c.querySelector(".chip-t") ?? c;
+		return { text: c.textContent, title: c.title, off: c.classList.contains("chip-off"), hidden: c.hidden, shown: c.getClientRects().length > 0 && r.width > 0,
+			inside: r.left >= -0.5 && r.right <= innerWidth + 0.5 && r.top >= hb.top - 0.5 && r.bottom <= hb.bottom + 0.5, cut: t.scrollWidth > t.clientWidth + 1 || c.scrollWidth > c.clientWidth + 1 }; };
+	const kind = (c) => c.classList.contains("bad") ? "alert" : c.classList.contains("warn") ? "warning" : c.classList.contains("live") || (c.id === "chip-window" && /· \\d+$/.test(c.textContent)) ? "active" : "plain";
+	const more = document.querySelector("#chip-more");
+	return { lock: one("chip-lock"), window: one("chip-window"), reviews: one("reviews-btn"), agent: one("chip-agent"),
+		more: more.hidden ? null : { text: more.textContent, label: more.getAttribute("aria-label") },
+		off: [...document.querySelectorAll(".top .chip-off")].map((c) => ({ id: c.id || "extra", kind: kind(c) })), sw: document.scrollingElement.scrollWidth, iw: innerWidth }; })()`);
+/** The +N label the rule expects for the folded chips `off`: "+N", then each kind that is not plain status, worst first, with
+ *  its glyph and count ("+6 · ✕ 1 alert · ▲ 2 warnings"); the spoken name "6 more status chips, 1 alert, 2 warnings". */
+const p5moreWant = (off) => {
+	const kinds = [["alert", "✕", "alerts"], ["warning", "▲", "warnings"], ["active", "●", "active"]].map(([k, g, pl]) => { const n = off.filter((o) => o.kind === k).length; return n ? { g, w: `${n} ${n > 1 ? pl : k}` } : null; }).filter(Boolean);
+	return { text: [`+${off.length}`, ...kinds.map((x) => `${x.g} ${x.w}`)].join(" · "), label: `${off.length} more status chip${off.length === 1 ? "" : "s"}${kinds.map((x) => `, ${x.w}`).join("")}` };
+};
+/** One header popover's box against the window (page scrolled to the top): no part off-screen, at most the window less 16 px
+ *  wide, its left edge at 8 px or more. null when it is not on show. */
+const p5box = (id) => ev(`(() => { const e = document.getElementById(${JSON.stringify(id)}); if (!e || e.hidden || !e.getClientRects().length) return null;
+	const r = e.getBoundingClientRect(), vw = document.documentElement.clientWidth, vh = innerHeight;
+	return { l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom), w: Math.round(r.width), vw, vh,
+		ok: r.left >= 7.5 && r.right <= vw + 0.5 && r.width <= vw - 16 + 0.5 && r.top >= -0.5 && r.bottom <= vh + 0.5 }; })()`);
+/** Open the header popover `panel` through its control `btn` (a folded chip: through its +N entry), measure it, close it (Esc). */
+async function p5open(btn, panel) {
+	await ev(`(scrollTo(0, 0), document.scrollingElement.scrollTop = 0, true)`);
+	const how = await ev(`(() => { const b = document.getElementById(${JSON.stringify(btn)}); if (!b) return "missing";
+		if (b.getClientRects().length && !b.classList.contains("chip-off")) { b.click(); return "direct"; }
+		const m = document.querySelector("#chip-more"); if (!m || m.hidden) return "not on show";
+		m.click(); const it = document.querySelector('#chip-overflow .ov-item[data-for="${btn}"]'); if (!it) return "not listed"; it.click(); return "via +N"; })()`);
+	await wait(250);
+	const box = await p5box(panel);
+	await key("Escape"); await wait(150);
+	return { how, ...(box ?? { box: null }) };
+}
+/** Every header popover at the current size and state. */
+async function p5popovers() {
+	const out = {};
+	for (const [btn, panel] of [["more-btn", "more-menu"], ["runtime-btn", "evidence"], ["reviews-btn", "reviews-tray"], ["chip-window", "window-detail"], ["chip-more", "chip-overflow"], ["account-btn", "account-menu"]]) out[panel] = await p5open(btn, panel);
+	return out;
+}
+
+await t3section("pre-005 P5-A: every header popover lies inside the window at 720 x 460 and 1440 x 920 (good and failed reads)", async () => {
+	const res = {};
+	try {
+		for (const [name, size] of [["720", P5_NARROW], ["1440", P5_WIDE]]) {
+			p5log(`popovers ${name}`);
+			await send("Emulation.setDeviceMetricsOverride", size);
+			await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4000);
+			res[`${name} good`] = await p5popovers();
+			await p5fail(true);
+			res[`${name} failed`] = await p5popovers();
+			await p5fail(false);
+		}
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	for (const [k, v] of Object.entries(res)) {
+		const bad = Object.entries(v).filter(([p, b]) => !(b.ok || (p === "chip-overflow" && b.how === "not on show") || (p === "window-detail" && b.how === "not on show" && /good/.test(k))));
+		check(`pre-005 P5-A: at ${k} every header popover (More, evidence, reviews tray, window detail, +N list, account) opens wholly inside the window, left edge at 8 px or more, at most the window less 16 px wide`,
+			bad.length === 0 && v["reviews-tray"].ok === true, JSON.stringify(bad.length ? Object.fromEntries(bad) : Object.fromEntries(Object.entries(v).map(([p, b]) => [p, [b.how, b.l, b.r, b.b]]))));
+	}
+});
+
+await t3section("pre-005 P5-B, 5a, P5-E: a failed lock, window or reviews read is never folded, never cut, and says '<name> · unknown'; +N counts what it hides by kind", async () => {
+	let narrow = null, wide = null, mixed = null;
+	try {
+		p5log("unknown chips 720");
+		await send("Emulation.setDeviceMetricsOverride", P5_NARROW);
+		await go(`file://${MOCK}#theme=atlas&tab=environment&dock=inspector`, 4000);
+		await p5fail(true);
+		narrow = await p5chips();
+		p5log("unknown chips 1440");
+		await send("Emulation.setDeviceMetricsOverride", P5_WIDE); await wait(600);
+		wide = await p5chips();
+		await p5fail(false);
+		// Mixed kinds folded at once (a narrower window still: everything that may fold has folded): an alert (Watch), a warning
+		// (reviews waiting) and active chips (the held lock, the open window).
+		p5log("mixed +N 560");
+		await send("Emulation.setDeviceMetricsOverride", { width: 560, height: 460, deviceScaleFactor: 2, mobile: false });
+		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: "broker-plan:p-c005demo vm_clean_reboot web-02" } }, true)`);
+		await ev(`window.__mock.readShared().then(() => window.__mock.reviewsRead({})).then(() => true)`); await wait(800);
+		mixed = await p5chips();
+		await ev(`(window.__mock.misc.lock = { held: false }, true)`);
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	const whole = (c, text) => !!c && c.text === text && !c.off && !c.hidden && c.shown && c.inside && !c.cut;
+	check("pre-005 P5-B: at 720 x 460 with every authority read failed, 'lock · unknown', 'window · unknown' and 'reviews · unknown' are on the header (never folded, inside it, uncut), the agent chip too, and the page does not scroll sideways",
+		whole(narrow?.lock, "lock · unknown") && whole(narrow?.window, "window · unknown") && whole(narrow?.reviews, "reviews · unknown") && !!narrow.agent && !narrow.agent.off && narrow.agent.shown && narrow.sw <= narrow.iw, JSON.stringify(narrow));
+	const w720 = narrow?.more ? p5moreWant(narrow.off) : null;
+	check("pre-005 P5-B: at 720 x 460 the +N button's text and spoken name count what it hides by kind (here an alert among plain status)",
+		!!narrow?.more && narrow.more.text === w720.text && narrow.more.label === w720.label, JSON.stringify({ more: narrow?.more, off: narrow?.off, want: w720 }));
+	check("pre-005 5a, P5-E: at 1440 x 920 the failed chips show their whole text ('lock · unknown' uncut, 'window · unknown', 'reviews · unknown'), none folded",
+		whole(wide?.lock, "lock · unknown") && whole(wide?.window, "window · unknown") && whole(wide?.reviews, "reviews · unknown"), JSON.stringify(wide));
+	const wm = mixed?.more ? p5moreWant(mixed.off) : null, kinds = new Set((mixed?.off ?? []).map((o) => o.kind).filter((k) => k !== "plain"));
+	check("pre-005 P5-B: with an alert, a warning and active chips folded at once, +N names each kind with its count (never only the worst), in its text and spoken name",
+		kinds.size >= 2 && !!mixed.more && mixed.more.text === wm.text && mixed.more.label === wm.label, JSON.stringify({ more: mixed?.more, off: mixed?.off, want: wm }));
+});
+
+await t3section("pre-005 P5-F: a chip whose source has not answered says '<name> · …' (window included), whatever order the reads run in; never folded", async () => {
+	const res = {};
+	try {
+		for (const [name, size] of [["1440", P5_WIDE], ["720", P5_NARROW]]) {
+			p5log(`reading ${name}`);
+			await send("Emulation.setDeviceMetricsOverride", size);
+			// (the approvals read is held 60 s from the page's start; the windows are read after it, or by the 30 s windows job)
+			await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&apprdelay=60000`, 3000);
+			const c = await p5chips();
+			await ev(`(document.querySelector("#chip-window")?.click(), true)`); await wait(200);
+			const detail = await ev(`(() => { const d = document.querySelector("#window-detail"); return d && !d.hidden ? d.textContent : null; })()`);
+			await key("Escape"); await wait(150);
+			res[name] = { window: c.window, reviews: c.reviews, detail };
+			await ev(`(window.__mock.delayGet("/api/approvals", 0), true)`);
+		}
+		await ev(`window.__mock.reviewsRead({}).then(() => true)`); await wait(500);
+		res.after = (await p5chips()).window;
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	const reading = (x) => !!x?.window && x.window.text === "window · …" && !x.window.hidden && !x.window.off && x.window.shown && !x.window.cut && /not been read yet/.test(x.window.title)
+		&& x.reviews?.text === "reviews · …" && !x.reviews.off && x.reviews.shown && /not been read yet/.test(x.detail ?? "") && !/no delegated window open/.test(x.detail ?? "");
+	check("pre-005 P5-F: while the approvals read hangs (windows not read yet) the window chip says 'window · …' (title: not read yet; its detail says so, never 'no delegated window open'), at 1440 and at 720, not folded",
+		reading(res["1440"]) && reading(res["720"]) && res.after?.text === "window · 1", JSON.stringify(res));
+});
+
+await t3section("pre-005 P5-C: 'Send again' is off while the field holds text (like Edit, with the reason); with an empty field it puts the kept message back", async () => {
+	p5log("send again");
+	await t11page();
+	const again = () => ev(`(() => { const b = document.querySelector("#send-again"), ids = (b?.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean);
+		return { shown: !!b && b.getClientRects().length > 0, off: b?.getAttribute("aria-disabled") === "true" || b?.disabled === true, desc: ids.map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim(), title: b?.title ?? "" }; })()`);
+	await ev(`window.__mock.sendMode("queued")`); await t11type("p5c the kept words"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+	await t11type("p5c a new draft"); await wait(400);
+	const n0 = await ev(`window.__mock.sendLog.length`);
+	const a0 = await again();
+	await ev(`(document.querySelector("#send-again").focus(), true)`); await key("Enter"); await wait(400);
+	await ev(`(document.querySelector("#send-again").click(), true)`); await wait(400);
+	const a1 = { ...(await t11()), n: await ev(`window.__mock.sendLog.length`) };
+	check("pre-005 P5-C: with a draft in the field, Send again is off (aria-disabled, like Edit) and its description says why ('… while the field holds a draft …')",
+		a0.shown && a0.off && /field holds a draft/.test(a0.desc), JSON.stringify(a0));
+	check("pre-005 P5-C: Enter and a click on the disabled Send again change nothing: the field keeps only the draft, the message stays kept, nothing is sent",
+		a1.value === "p5c a new draft" && a1.sent === "p5c the kept words" && a1.n === n0, JSON.stringify({ a1, n0 }));
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400);
+	const e0 = await again();
+	await ev(`(document.querySelector("#send-again").focus(), true)`); await key("Enter"); await wait(400);
+	const e1 = { ...(await t11()), n: await ev(`window.__mock.sendLog.length`) };
+	check("pre-005 P5-C: with an empty field Send again is on, described 'Put the kept message back and send it as a new request', and puts the kept text back (nothing sent)",
+		e0.shown && !e0.off && e0.desc === "Put the kept message back and send it as a new request" && e1.value === "p5c the kept words" && e1.sent === null && e1.n === n0, JSON.stringify({ e0, e1 }));
+	await clearComposer();
+});
+
+await t3section("pre-005 P5-D: past the cap the omission line names the guests left out on screen, the full list by keyboard", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 2500);
+	const omit = () => ev(`(() => { const e = document.querySelector("#composer-ctx .ctx-more"); if (!e) return null; const ids = (e.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean);
+		return { text: e.textContent, tab: e.tabIndex, shown: e.getClientRects().length > 0, desc: ids.map((i) => document.getElementById(i)?.textContent ?? "").join(" ") }; })()`);
+	const res = {};
+	for (const n of [21, 25]) {
+		p5log(`omission ${n}`);
+		await clearComposer(); await t20untickAll(); await wait(200);
+		const rows = (await t16rows()).slice(0, n);
+		for (const r of rows) await t20tick(r.uuid);
+		await wait(200); await ev(`${t20ask}.click(), true`); await wait(400);
+		const left = rows.slice(20).map((r) => r.name);
+		// A real Tab from the last chip's × reaches the line (no hover).
+		await ev(`([...document.querySelectorAll("#composer-ctx .ctx-x")].at(-1)?.focus(), true)`); await key("Tab");
+		res[n] = { left, o: await omit(), focus: await ev(`document.activeElement?.classList?.contains("ctx-more") ?? false`) };
+	}
+	await clearComposer(); await t20untickAll();
+	const r21 = res[21], r25 = res[25];
+	check("pre-005 P5-D: 21 ticked guests: the line reads 'Not included: <the 21st guest>' on screen, reachable by Tab, its description naming it",
+		!!r21.o && r21.o.text === `Not included: ${r21.left[0]}` && r21.o.shown && r21.o.tab === 0 && r21.focus === true && r21.o.desc.includes(r21.left[0]), JSON.stringify(r21));
+	check("pre-005 P5-D: 25 ticked guests: the first 3 names then 'and 2 more' on screen; the description names all 5",
+		!!r25.o && r25.o.text === `Not included: ${r25.left.slice(0, 3).join(", ")} and 2 more` && r25.focus === true && r25.left.every((x) => r25.o.desc.includes(x)), JSON.stringify(r25));
+});
+
+await t3section("pre-005 5d, 5e: a failed Check leads with the outcome; Send disabled by a removed chip is described", async () => {
+	p5log("check failed");
+	await t11page();
+	await ev(`window.__mock.sendMode("network")`); await t11type("p5d unknown then a failed check"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 502)`);
+	await ev(`(document.querySelector("#send-check").focus(), true)`); await key("Enter"); await wait(1000);
+	const f = await t22lead(16);
+	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 0)`);
+	check("pre-005 5d: a failed Check: the line leads with 'Delivery unknown · check status' (its start drawn), the raw error follows and is in Check's description",
+		/^Delivery unknown · check status · Check failed: /.test(f.text ?? "") && /failing on purpose/.test(f.text ?? "") && f.leadShown && f.describes === "send-line" && f.focus === "send-check", JSON.stringify(f));
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(1500); await clearComposer();
+	p5log("removed chip");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops&dup=web-01`, 2500);
+	await clearComposer(); await wait(200);
+	const [, u1] = (await t16rows()).filter((r) => r.name === "web-01").map((r) => r.uuid);
+	await t20tick(u1); await wait(200); await ev(`${t20ask}.click(), true`); await wait(300);
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "is it patched?"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400);
+	const u2 = await ev(`window.__mock.replaceVm(${JSON.stringify(u1)})`);
+	await t16wake(async () => (await t16rows()).some((r) => r.uuid === u2)); await wait(500);
+	const s = await ev(`(() => { const b = document.querySelector("#send"), ids = (b.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean); return { disabled: b.disabled, desc: ids.map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim() }; })()`);
+	check("pre-005 5e: Send disabled by a removed chip carries an accessible description saying why", s.disabled === true && /remove the chip marked removed/.test(s.desc), JSON.stringify(s));
+	await clearComposer(); await t20untickAll();
+});
+// ---- PRE-005 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
