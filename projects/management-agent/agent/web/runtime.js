@@ -275,8 +275,11 @@ function relayout() {
 		const agent = $("#chip-agent"), stream = $("#chip-stream");
 		const chips = [agent, ...inRow].filter(Boolean);
 		for (const c of chips) { c.classList.add("chip"); c.classList.remove("chip-off"); }
-		// (pre-005 fix round 1: the row's width floor from the last pass is dropped first, so the row is measured at its own size)
+		// (pre-005 fix round 1: the row's width floor from the last pass is dropped first, so the row is measured at its own size;
+		// fix round 2: so is the wide layout's wrap, so the header is measured on one line first)
 		box.style.removeProperty("min-width");
+		const top = box.closest(".top");
+		top?.classList.remove("chips-wrap"); document.body.classList.remove("hdr-wrap");
 		for (const c of [stream, agent]) if (c?.__text !== undefined && c.textContent !== c.__text) c.textContent = c.__text;
 		const byId = (id) => chips.find((c) => c.id === id && !c.hidden) ?? null;
 		const extras = inRow.filter((c) => !c.dataset.rank && !c.hidden);
@@ -314,7 +317,6 @@ function relayout() {
 		// (ruling P5-B: +N names every folded kind; when that longer label itself pushes the header past its width, as at 1180 px
 		// with every chip folded, +N shows the kinds as glyph and count only, "+7 · ✕ 1 · ▲ 1 · ● 2"; the words stay in its spoken
 		// name and title)
-		const top = box.closest(".top");
 		// Pre-005 fix round 1 (evidence recapture on 2e7d945, item 1): chips that may not fold (the unknown authority chips, ruling
 		// P5-B) can still need more room than the row has after everything else folded: at 720 CSS px with every authority read
 		// failed the row was 248 px for 413 px of chips, and #status-tags (overflow hidden) drew the lock past its edge, unseen, and
@@ -322,6 +324,10 @@ function relayout() {
 		// 165 px short), so where the header may wrap (the narrow layout, below 900 px) the row takes the width its chips need as a
 		// floor and the controls after it (+N, ⌘K, theme, account) move to the next line. Never past the header's own width; at
 		// the wide layout (one line, no wrap) the floor is never set, as a floor there would push the page sideways.
+		// Fix round 2 (ruling P5-J: every width from 720 up): the wide layout (900 px and up) is one line, so the floor alone would
+		// push the page sideways (seen from 960 to 1366 px with every authority read failed). There the header is first allowed to
+		// wrap (.chips-wrap; body.hdr-wrap gives its grid row an auto height), then the same floor applies.
+		if (over() && top && getComputedStyle(top).flexWrap !== "wrap") { top.classList.add("chips-wrap"); document.body.classList.add("hdr-wrap"); }
 		if (over() && top && getComputedStyle(top).flexWrap === "wrap") {
 			const cs = getComputedStyle(top), room = top.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
 			box.style.setProperty("min-width", `${Math.ceil(Math.min(box.scrollWidth + 1, room))}px`);

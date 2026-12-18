@@ -112,6 +112,11 @@ html[data-motion="off"] .env-handle::after { transition: none; }
 .top #chip-window[aria-expanded="true"] { border-color: var(--ink); }
 .chip-overflow .ov-detail { padding: var(--sp-1) var(--sp-2); font-family: var(--font-mono); font-size: var(--label-size); color: var(--muted); overflow-wrap: anywhere; max-width: 420px; }
 .top .chip[hidden], .top .chip.chip-off, .top .chip-more[hidden] { display: none; }
+/* Pre-005 fix round 2 (ruling P5-J): when the chips that may not fold (unknown authority chips) do not fit the one-line header,
+   runtime.js lets it wrap: the chip row keeps the width its chips need and the controls after it move to a second line. The
+   console grid's header row then takes the header's own height (it is var(--nav-h) otherwise). */
+.top.chips-wrap { flex-wrap: wrap; row-gap: var(--sp-1); padding-top: var(--sp-1); padding-bottom: var(--sp-1); min-height: var(--nav-h); }
+body.console.hdr-wrap { grid-template-rows: auto minmax(0, 1fr); }
 .chip-pair { display: flex; align-items: center; gap: var(--sp-1); padding: 0; border: 0; background: transparent; cursor: pointer; flex: none; font-family: var(--font-mono); color: inherit; }
 .chip-pair[aria-expanded="true"] .chip { border-color: var(--ink); }
 .chip-pair:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
