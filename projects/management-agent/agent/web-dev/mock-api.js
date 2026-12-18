@@ -460,6 +460,11 @@ export async function mockApi(path, opts = {}) {
 		const rid = typeof body.request_id === "string" ? body.request_id : null, mode = send.mode;
 		sendLog.push({ conv, request_id: rid, text: body.text, mode, at: Date.now() });
 		if (mode === "network") throw new TypeError("Failed to fetch"); // never reached the agent: nothing recorded
+		// Task 25 (Codex 005 hypothesis 1, ruling R5-A): the agent's 4xx answers come BEFORE its request store is read (src/main.ts:
+		// the auth gate, then the body checks), so these record nothing and answer whatever the request id: "unauthorised" is the
+		// sign-in gate's 401 (a session that ended between a send and its Retry), "bad-request" a 400 of the message route.
+		if (mode === "unauthorised") return { status: 401, body: { error: "not signed in (bearer token or UI session required)" } };
+		if (mode === "bad-request") return { status: 400, body: { error: "text is required" } };
 		if (mode === "slow") await delay(3000); // the whole request takes 3 s; the entry is recorded when it lands
 		// A repeated request id is the same submission (pi-durable's requestId): answered again with its CURRENT state, no second
 		// entry, no reply run.
@@ -517,10 +522,11 @@ export function withdrawQueued(conv) { const mine = queuedSends.filter((r) => r.
 /** Every POST …/messages the console made, in order (also the failed ones): { conv, request_id, text, mode, at }. */
 export const sendLog = [];
 const send = { mode: "ok" };
-const SEND_MODES = ["ok", "network", "lost-reply", "slow", "queued"];
+const SEND_MODES = ["ok", "network", "lost-reply", "slow", "queued", "unauthorised", "bad-request"];
 /** How the next sends behave until changed: "ok"; "network" (rejects with a TypeError, nothing recorded); "lost-reply"
  *  (records the user entry and runs the reply, then rejects with a TypeError); "slow" (the request takes 3 s); "queued" (Task 18:
- *  admitted and answered { state: "queued" } with no entry, as a busy conversation does; placeQueued places it later). */
+ *  admitted and answered { state: "queued" } with no entry, as a busy conversation does; placeQueued places it later);
+ *  "unauthorised" (Task 25: a 401 before the request store, nothing recorded) and "bad-request" (Task 25: a 400, likewise). */
 export function sendMode(mode) { if (!SEND_MODES.includes(mode)) throw new Error(`sendMode: one of ${SEND_MODES.join(", ")}`); send.mode = mode; return true; }
 
 const BACKLOG = 200;

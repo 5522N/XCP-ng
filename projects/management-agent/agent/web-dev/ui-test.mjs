@@ -5812,6 +5812,236 @@ await t3section("Task 24 (hypothesis 2): a stored guest draft on a view that rea
 });
 // ---- TASK 24 END ----------------------------------------------------------------------------------------------------------------
 
+// ---- TASK 25 START: kept messages and settlement across tabs and retries (Codex 005-05 and hypothesis 1; rulings R5-E, R5-A) -----
+// Each kept message has its own id; storage holds the conversation's kept SET and the ids already ended, and every save merges with
+// it, so another tab's save never drops a kept message and never brings back one already discarded or restored. A tab shows what
+// another tab settled, withdrew, refused or ended (the storage event), and Send says why. Two REAL tabs in one Chrome profile share
+// the file:// origin's localStorage, so the storage events are the browser's own (the evidence capture's e17-e20 technique: a second
+// page through /json/new and its own CDP socket). Each tab runs its own copy of the mock, so tab B learns outcomes from storage only.
+// Hypothesis 1 (R5-A): a Retry after an ambiguous delivery that answers 401 (the session ended) leaves the send unknown with a sign-in
+// note; Check then settles it from the agent's record; a 400 on that Retry (or any 4xx on a first attempt) is "not sent".
+const t25log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] t25: ${m}`);
+/** The composer's state as both tabs read it (the t11 fields plus Send's state and its description). */
+const T25_STATE = `(() => { const q = (s) => document.querySelector(s), shown = (s) => { const e = q(s); return !!e && !e.hidden && e.getClientRects().length > 0; };
+	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, check: shown("#send-check"), retry: shown("#send-retry"),
+		sent: shown("#sent-box") ? q("#sent-text").value : null, sentState: shown("#sent-box") ? q("#sent-state").textContent : null, again: shown("#send-again"), edit: shown("#sent-edit"),
+		sendOff: q("#send").disabled, sendWhy: q("#send-why")?.textContent ?? "", conv: q("#conv-title").textContent }; })()`;
+const T25_KEPT = `(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}"); const k = all.ops?.kept; return Array.isArray(k) ? k.map((x) => x.text) : k ? [k.text] : []; })()`;
+const T25_WHY = "Send is off: Edit or discard the kept message first";
+/** A second tab (tab B) in the SAME profile: its own CDP socket; its exceptions and console errors count as the page's problems. */
+async function t25tab() {
+	const tgt = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
+	const bws = new WebSocket(tgt.webSocketDebuggerUrl);
+	await new Promise((r) => bws.addEventListener("open", r));
+	let bseq = 0; const bpend = new Map();
+	bws.addEventListener("message", (m) => {
+		const msg = JSON.parse(m.data);
+		if (msg.id && bpend.has(msg.id)) { bpend.get(msg.id)(msg); bpend.delete(msg.id); return; }
+		if (msg.method === "Runtime.exceptionThrown") problems.push(`tab B exception: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`.slice(0, 300));
+		if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") problems.push(`tab B console.error: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`.slice(0, 300));
+	});
+	const bsend = (method, params = {}) => new Promise((r) => { const id = ++bseq; bpend.set(id, r); bws.send(JSON.stringify({ id, method, params })); });
+	const bev = async (expression) => { const r = await bsend("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`tab B: ${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
+	await bsend("Runtime.enable"); await bsend("Page.enable");
+	return {
+		ev: bev, send: bsend,
+		async go(url, settle = 2500) { const u = new URL(url); u.searchParams.set("nav", String(++navN)); await bsend("Page.navigate", { url: u.href }); await wait(settle); },
+		close: async () => { try { bws.close(); } catch {} try { await fetch(`http://127.0.0.1:${port}/json/close/${tgt.id}`); } catch {} },
+	};
+}
+/** Bring a tab to the front (its timers run at full rate: the 300 ms draft save) and focus its field. `x` null = the main tab. */
+const t25front = async (x) => { await (x ? x.send("Page.bringToFront") : send("Page.bringToFront")); await wait(150); };
+/** Type into a tab's field (the browser's own input events). */
+const t25type = async (x, text) => { await t25front(x); await (x ? x.ev : ev)(`(document.querySelector("#prompt").focus(), true)`); await (x ? x.send : send)("Input.insertText", { text }); };
+/** Open ops in a tab (as t9ops does). */
+const t25ops = async (x) => { const e = x ? x.ev : ev; if ((await e(`document.querySelector("#conv-title").textContent`)) !== "ops") { await e(`document.querySelector("#conv-switch").click(), true`); await wait(150); await e(`document.querySelector('#conv-list button.conv[data-conv="ops"]').click(), true`); await wait(1200); } };
+const T25_URL = `file://${MOCK}#theme=atlas&tab=fleet&dock=agent`;
+/** Reload both tabs (A first) and open ops in each. */
+const t25reload = async (b) => { await t25front(null); await go(T25_URL, 2500); await t25ops(null); await t25front(b); await b.go(T25_URL); await t25ops(b); };
+/** End a case: discard what A still keeps, then empty storage and both pages' memory (a fresh load). B is closed by the caller. */
+const t25end = async (b) => {
+	try { if (b) await b.close(); } catch {}
+	await t25front(null);
+	for (let i = 0; i < 3 && (await ev(`!!document.querySelector("#sent-discard") && !document.querySelector("#sent-discard").hidden`)); i++) { await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(300); }
+	await ev(`window.__mock.sendMode("ok")`); await t11page();
+};
+
+await t3section("Task 25 (H1, R5-A): a Retry that answers 401 leaves the send unknown with a sign-in note; Check settles it from the record; a 400 on Retry, or a 4xx on a first attempt, is 'not sent'", async () => {
+	t25log("hypothesis 1");
+	await t11page();
+	// (a) The first POST is recorded but its answer is lost (unknown; the stream is held off, so no lookup settles it first).
+	await ev(`window.__mock.dropStream("ops", "transient", 6000)`); await wait(200);
+	await ev(`window.__mock.sendMode("lost-reply")`);
+	await t11type("t25 h1 words"); await t11submit(); await wait(700);
+	const u0 = await ev(T25_STATE), rid0 = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
+	// The session ends before Retry: the Retry answers 401 (before the request store).
+	await ev(`window.__mock.sendMode("unauthorised")`);
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(700);
+	const u1 = await ev(T25_STATE), st1 = await ev(`(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? {}; return { rid: o.pending?.request_id ?? null, kept: o.kept ?? null }; })()`);
+	check("Task 25 (H1): a Retry answering 401 after a lost reply leaves 'Delivery unknown · check status' with a sign-in note, Check and Retry on, the same stored request id and no kept message (never 'not sent')",
+		u0.send === "unknown" && u1.send === "unknown" && /^Delivery unknown · check status · .*sign in, then Check/.test(u1.line ?? "") && u1.check && u1.retry && u1.sentState === "unknown" && !u1.again
+		&& rid0 !== null && st1.rid === rid0 && st1.kept === null, JSON.stringify({ u0, u1, rid0, st1 }));
+	// Signed in again: Check reads the send's own record and settles it (the first POST was recorded).
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
+	const u2 = await ev(T25_STATE), sends = await t11sends("t25 h1 words");
+	check("Task 25 (H1): after sign-in Check settles it from the record ('Added to conversation'); the two attempts carried ONE request id and nothing was sent with a new one",
+		u2.send === "accepted" && u2.line === "Added to conversation" && sends.length === 2 && sends.every((x) => x.request_id === rid0) && sends[1].mode === "unauthorised", JSON.stringify({ u2, sends }));
+	await wait(5500); await clearComposer();
+	// (b) The same lost reply, then a Retry that answers 400: the message is not sent (kept, "Not sent").
+	await ev(`window.__mock.dropStream("ops", "transient", 6000)`); await wait(200);
+	await ev(`window.__mock.sendMode("lost-reply")`);
+	await t11type("t25 h1 bad words"); await t11submit(); await wait(700);
+	await ev(`window.__mock.sendMode("bad-request")`);
+	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(700);
+	const b1 = await ev(T25_STATE);
+	check("Task 25 (H1): a Retry answering 400 is 'Not sent: text is required · draft kept' (kept, Restore to draft offered)",
+		b1.send === "refused" && b1.line === "Not sent: text is required · draft kept" && b1.sentState === "not sent" && b1.sent === "t25 h1 bad words" && b1.again && !b1.check && !b1.retry, JSON.stringify(b1));
+	await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(5500); await clearComposer();
+	// (c) A 401 on a FIRST attempt is still a refusal (definitely not recorded).
+	await ev(`window.__mock.sendMode("unauthorised")`);
+	await t11type("t25 h1 first words"); await t11submit(); await wait(700);
+	const f1 = await ev(T25_STATE);
+	check("Task 25 (H1): a 401 on the first attempt is 'Not sent: … · draft kept'",
+		f1.send === "refused" && /^Not sent: not signed in .* · draft kept$/.test(f1.line ?? "") && f1.sent === "t25 h1 first words", JSON.stringify(f1));
+	await t25end(null);
+});
+
+await t3section("Task 25 (005-05): withdrawal in tab A while tab B shows the same pending send: B shows the kept message and why Send is off; B's typing and a reload of both keep it", async () => {
+	t25log("withdrawal across tabs");
+	await t11page();
+	await ev(`window.__mock.sendMode("queued")`);
+	await t11type("t25 withdraw words"); await t11submit(); await wait(900);
+	const b = await t25tab();
+	try {
+		await b.go(T25_URL); await t25ops(b);
+		const b0 = await b.ev(T25_STATE);
+		await t25front(null);
+		await ev(`window.__mock.withdrawQueued("ops")`);
+		await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1200);
+		const a1 = await ev(T25_STATE);
+		await wait(400);
+		const b1 = await b.ev(T25_STATE);
+		check("Task 25 (005-05): tab B, open on A's pending send, shows A's withdrawal: the kept message ('withdrawn', its text), Restore to draft, Send off with its reason",
+			b0.send === "queued" && b0.sent === "t25 withdraw words" && a1.send === "withdrawn" && b1.send === "withdrawn" && b1.sentState === "withdrawn" && b1.sent === "t25 withdraw words" && b1.again && b1.sendOff && b1.sendWhy === T25_WHY,
+			JSON.stringify({ b0, a1, b1 }));
+		await t25type(b, "t25 b's words"); await wait(1500);
+		const kept1 = await b.ev(T25_KEPT), b2 = await b.ev(T25_STATE);
+		check("Task 25 (005-05): B types and autosaves: the kept message stays in storage; B's line leads with the kept reason",
+			kept1.join() === "t25 withdraw words" && b2.value === "t25 b's words" && b2.line === "Edit or discard the kept message first" && b2.sendOff, JSON.stringify({ kept1, b2 }));
+		await t25reload(b);
+		const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE);
+		check("Task 25 (005-05): after reloading both tabs the kept instruction is recoverable in both (Restore to draft) and Send says why it is off",
+			[a3, b3].every((x) => x.send === "withdrawn" && x.sent === "t25 withdraw words" && x.again && x.sendOff && (x.value ? x.line === "Edit or discard the kept message first" : x.line === "Withdrawn before delivery · draft kept") && x.sendWhy === T25_WHY),
+			JSON.stringify({ a3, b3 }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 25 (005-05): a refusal in tab A (a Retry answering 400) reaches tab B on the same pending send; B's typing and a reload keep it", async () => {
+	t25log("refusal across tabs");
+	await t11page();
+	await ev(`window.__mock.dropStream("ops", "transient", 6000)`); await wait(200);
+	await ev(`window.__mock.sendMode("network")`);
+	await t11type("t25 refuse words"); await t11submit(); await wait(700);
+	const b = await t25tab();
+	try {
+		await b.go(T25_URL); await t25ops(b);
+		const b0 = await b.ev(T25_STATE);
+		await t25front(null);
+		await ev(`window.__mock.sendMode("bad-request")`);
+		await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(900);
+		const b1 = await b.ev(T25_STATE);
+		check("Task 25 (005-05): tab B, open on A's unknown send, shows A's refusal ('not sent', the reason, its text), Send off with its reason",
+			b0.send === "unknown" && b1.send === "refused" && b1.sentState === "not sent" && b1.line === "Not sent: text is required · draft kept" && b1.sent === "t25 refuse words" && b1.again && b1.sendOff && b1.sendWhy === T25_WHY,
+			JSON.stringify({ b0, b1 }));
+		await t25type(b, "t25 b types"); await wait(1500);
+		const kept1 = await b.ev(T25_KEPT);
+		await t25reload(b);
+		const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE);
+		check("Task 25 (005-05): after B's save and a reload of both, the refused instruction is still kept in both, with Send's reason",
+			kept1.join() === "t25 refuse words" && [a3, b3].every((x) => x.send === "refused" && x.sent === "t25 refuse words" && x.again && x.sendOff && x.sendWhy === T25_WHY), JSON.stringify({ kept1, a3, b3 }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 25 (005-05): an idle tab B (no pending send ever) sees A's refusal and never writes over it", async () => {
+	t25log("idle tab B");
+	await t11page();
+	const b = await t25tab();
+	try {
+		await b.go(T25_URL); await t25ops(b);
+		await t25front(null);
+		await ev(`window.__mock.sendMode("bad-request")`);
+		await t11type("t25 idle words"); await t11submit(); await wait(900);
+		await wait(400);
+		const b1 = await b.ev(T25_STATE);
+		await t25type(b, "t25 idle b"); await wait(1500);
+		const kept1 = await b.ev(T25_KEPT);
+		check("Task 25 (005-05): an idle tab B shows A's kept message with Send off and its reason, and its own save keeps it in storage",
+			b1.send === "refused" && b1.sent === "t25 idle words" && b1.sendOff && b1.sendWhy === T25_WHY && kept1.join() === "t25 idle words", JSON.stringify({ b1, kept1 }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 25 (005-05): delayed acceptance in tab A reaches tab B ('Added to conversation'); B's typing and a reload leave nothing kept", async () => {
+	t25log("delayed acceptance");
+	await t11page();
+	await ev(`window.__mock.sendMode("queued")`);
+	await t11type("t25 accept words"); await t11submit(); await wait(900);
+	const b = await t25tab();
+	try {
+		await b.go(T25_URL); await t25ops(b);
+		const b0 = await b.ev(T25_STATE);
+		await t25front(null);
+		await ev(`window.__mock.placeQueued("ops")`); await wait(1800);
+		const a1 = await ev(T25_STATE);
+		await wait(400);
+		const b1 = await b.ev(T25_STATE);
+		check("Task 25 (005-05): A's delayed acceptance shows in B as 'Added to conversation' (from storage), the submitted line gone, Send on",
+			b0.send === "queued" && a1.send === "accepted" && b1.send === "accepted" && b1.line === "Added to conversation" && b1.sent === null && !b1.sendOff && b1.sendWhy === "", JSON.stringify({ b0, a1, b1 }));
+		await t25type(b, "t25 after accept"); await wait(1500);
+		await t25reload(b);
+		const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE), kept = await ev(T25_KEPT);
+		check("Task 25 (005-05): after B's save and a reload of both, nothing is kept and Send is on in both",
+			kept.length === 0 && [a3, b3].every((x) => x.sent === null && !x.again && !x.sendOff && x.sendWhy === ""), JSON.stringify({ kept, a3, b3 }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 25 (005-05, second path): a kept message discarded, or restored and sent again, in tab A never comes back from tab B and cannot be sent twice", async () => {
+	t25log("second path");
+	for (const how of ["discard", "restore and send"]) {
+		await t11page();
+		const b = await t25tab();
+		try {
+			await b.go(T25_URL); await t25ops(b);
+			await t25front(null);
+			await ev(`window.__mock.sendMode("queued")`);
+			await t11type(`t25 ended by ${how}`); await t11submit(); await wait(900);
+			await ev(`window.__mock.withdrawQueued("ops")`);
+			await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1200);
+			await wait(400);
+			const b0 = await b.ev(T25_STATE);
+			if (how === "discard") { await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(500); }
+			else {
+				await ev(`window.__mock.sendMode("ok")`);
+				await ev(`(document.querySelector("#send-again").click(), true)`); await wait(300);
+				await t11submit(); await wait(1500);
+			}
+			await wait(400);
+			const b1 = await b.ev(T25_STATE);
+			await t25type(b, `t25 b after ${how}`); await wait(1500);
+			const kept1 = await b.ev(T25_KEPT);
+			await t25front(null); const sends = await t11sends(`t25 ended by ${how}`); // (A's mock log: read before the reload resets it)
+			await t25reload(b);
+			const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE), kept3 = await ev(T25_KEPT);
+			check(`Task 25 (005-05, second path, ${how}): B showed the kept message, then drops it at A's ${how}; B's save does not bring it back; after reloading both no tab keeps it or offers Restore to draft`,
+				b0.send === "withdrawn" && b0.sent === `t25 ended by ${how}` && b1.sent === null && !b1.again && kept1.length === 0 && kept3.length === 0
+				&& [a3, b3].every((x) => x.sent === null && !x.again && x.send !== "withdrawn")
+				&& sends.length === (how === "discard" ? 1 : 2) && (how === "discard" || sends[0].request_id !== sends[1].request_id),
+				JSON.stringify({ b0, b1, kept1, kept3, a3, b3, sends }));
+		} finally { await t25end(b); }
+	}
+});
+// ---- TASK 25 END ----------------------------------------------------------------------------------------------------------------
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================

@@ -250,17 +250,18 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	// Task 22 (Codex hypothesis 4): the field clears at Send, so nothing is cut from it on acceptance: nextDraftText is gone.
 	check("Task 22: nextDraftText (cutting the sent text out of the field on acceptance) is gone", !("nextDraftText" in D));
 	{
-		// Task 22: a withdrawn or refused message is kept with the draft (read-only until Send again) and survives a reload; a
-		// kept message beside a pending send, or of another kind, is dropped (a new Send replaces it).
+		// Task 22: a withdrawn or refused message is kept with the draft (read-only until Restore to draft) and survives a reload; a
+		// kept message of another kind is dropped. Task 25 (Codex 005-05, ruling R5-E): the draft holds a LIST of kept messages, each
+		// with its own id; a kept message beside a pending send is no longer dropped (never drops a kept id that is not ended).
 		const s = fakeStore(), t = 1_700_000_000_000, d = D.createDrafts(s, () => t);
-		d.put("ops", { text: "", ctx: [], at: t, kept: { text: "About: \"web-01\"\nreboot it", ctx: [{ name: "web-01", unknown: true }], why: "withdrawn" } });
-		const k = d.get("ops")?.kept;
-		d.put("dev", { text: "", ctx: [], at: t, kept: { text: "x", ctx: [], why: "refused", note: "conversation archived" } });
-		d.put("odd", { text: "", ctx: [], at: t, kept: { text: "x", ctx: [], why: "lost" } });
-		d.put("both", { text: "", ctx: [], at: t, pending: { request_id: "r1", text: "y", ctx: [], state: "queued" }, kept: { text: "x", ctx: [], why: "withdrawn" } });
-		check("Task 22: a kept message is stored with its text, chips, kind and note; another kind is dropped; never beside a pending send",
-			k?.why === "withdrawn" && k.text === "About: \"web-01\"\nreboot it" && k.ctx.length === 1 && d.get("dev")?.kept?.note === "conversation archived"
-			&& d.get("odd") === null && d.get("both")?.kept === undefined && d.get("both")?.pending?.request_id === "r1");
+		d.put("ops", { text: "", ctx: [], at: t, kept: [{ id: "k-ops-1", at: t, text: "About: \"web-01\"\nreboot it", ctx: [{ name: "web-01", unknown: true }], why: "withdrawn" }] });
+		const k = d.get("ops")?.kept?.[0];
+		d.put("dev", { text: "", ctx: [], at: t, kept: [{ id: "k-dev-1", at: t, text: "x", ctx: [], why: "refused", note: "conversation archived" }] });
+		d.put("odd", { text: "", ctx: [], at: t, kept: [{ id: "k-odd-1", at: t, text: "x", ctx: [], why: "lost" }] });
+		d.put("both", { text: "", ctx: [], at: t, pending: { request_id: "r1", text: "y", ctx: [], state: "queued" }, kept: [{ id: "k-both-1", at: t, text: "x", ctx: [], why: "withdrawn" }] });
+		check("Task 22/25: a kept message is stored with its id, text, chips, kind and note; another kind is dropped; beside a pending send it is kept (Task 25)",
+			k?.why === "withdrawn" && k.id === "k-ops-1" && k.text === "About: \"web-01\"\nreboot it" && k.ctx.length === 1 && d.get("dev")?.kept?.[0]?.note === "conversation archived"
+			&& d.get("odd") === null && d.get("both")?.kept?.[0]?.id === "k-both-1" && d.get("both")?.pending?.request_id === "r1", JSON.stringify({ k, both: d.get("both") }));
 	}
 	// Task 18 (Codex H1, ST-7): a send settles ONLY on the entry its own request id maps to (the agent's POST reply or its
 	// GET …/requests/<id>), never by text; isOwnEntry (the text match) is gone.
@@ -549,6 +550,63 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		D.chipMark({ uuid: UA, name: "web-01" }, rows, true, "unchecked") === "removed" && D.chipMark({ uuid: UA, name: "web-01" }, rows, true, "checking") === "removed"
 		&& D.chipMark({ name: "the host", scope: true }, [], false, "unchecked") === null && D.chipMark({ name: "x", unknown: true }, [], false, "unchecked") === "identity unknown"
 		&& D.chipMark({ uuid: UA, name: "web-01" }, rows, true, "current") === "removed" && D.chipMark({ uuid: UB, name: "web-02" }, rows, true) === null);
+}
+
+// ---- Atlas Task 25 (Codex 005-05, ruling R5-E): kept messages across tabs. Each kept message has its own id; the stored draft
+// holds the SET of kept messages and the ids already ended (discarded, restored); every write merges with what storage holds, so a
+// tab's save never drops a kept id that is not ended and never brings back an ended one. Two stores over ONE fake storage play the
+// two tabs (as two pages share localStorage).
+{
+	const D = await import("../web/drafts.js");
+	const has = (name) => typeof D[name] === "function";
+	check("t25 drafts: mergeKept and endKept are exported functions", has("mergeKept") && has("endKept"));
+	const mk = () => { const m = new Map(); return { m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(k, String(v)); }, removeItem: (k) => { m.delete(k); } }; };
+	const t = 1_700_000_000_000, K1 = { id: "k-1", rid: "r-1", at: t, text: "reboot web-01 tonight", ctx: [], why: "withdrawn" };
+	if (has("mergeKept") && has("endKept")) {
+		// (a) tab A stores a kept message; tab B (which never saw it) saves its own typing: the kept message stays in storage.
+		const s = mk(), A = D.createDrafts(s, () => t), B = D.createDrafts(s, () => t);
+		A.put("ops", { text: "", ctx: [], at: t, kept: [K1] });
+		B.put("ops", { text: "b's words", ctx: [], at: t + 1 });
+		const a = B.get("ops");
+		check("t25 put: a save without the kept message never drops a stored kept id that is not ended (B's typing kept, A's kept message kept)",
+			a?.text === "b's words" && a.kept?.length === 1 && a.kept[0].id === "k-1", JSON.stringify(a));
+		// (b) tab A discards it (endKept: the id and its source request id are ended); the entry stays (it holds the ended ids) even
+		// though nothing else is in it.
+		const e = D.endKept({ kept: [K1], ended: [] }, "k-1");
+		check("t25 endKept: the kept message leaves the set; its id and its source request id are ended",
+			e.kept.length === 0 && e.ended.includes("k-1") && e.ended.includes("r-1"), JSON.stringify(e));
+		A.put("ops", { text: "", ctx: [], at: t + 2, kept: e.kept, ended: e.ended });
+		const b = A.get("ops");
+		check("t25 put: after a discard the draft keeps the ended ids (the entry is not removed) and no kept message",
+			!!b && !b.kept && b.ended?.includes("k-1"), JSON.stringify(b));
+		// (c) tab B still holds the old kept message in memory and saves it back: it is not re-added (the second path).
+		B.put("ops", { text: "b again", ctx: [], at: t + 3, kept: [K1] });
+		const c = B.get("ops");
+		check("t25 put: a stale tab writing back an ended kept message does not bring it back", c?.text === "b again" && !c.kept && c.ended?.includes("k-1"), JSON.stringify(c));
+		// (d) both tabs settled the SAME send on their own (two kept ids, one source request id): one kept message, never two copies;
+		// ending it in one tab ends the other's copy too (by its source request id).
+		const K1b = { ...K1, id: "k-1b", at: t + 5 }, K2 = { id: "k-2", rid: "r-2", at: t + 6, text: "second", ctx: [], why: "refused", note: "text is required" };
+		const m1 = D.mergeKept({ kept: [K1b] }, { kept: [{ ...K1, id: "k-1a" }] });
+		check("t25 mergeKept: two kept messages from the same source request id are one", m1.kept.length === 1, JSON.stringify(m1));
+		const m2 = D.mergeKept({ kept: [K1b, K2] }, { ended: ["k-1a", "r-1"] });
+		check("t25 mergeKept: an ended source request id ends every kept copy of it; another kept message stays", m2.kept.map((x) => x.id).join() === "k-2", JSON.stringify(m2));
+		// (e) the union is order-independent and sorted oldest first; the ended list is bounded to the newest ENDED_MAX ids.
+		const u1 = D.mergeKept({ kept: [K2] }, { kept: [K1] }), u2 = D.mergeKept({ kept: [K1] }, { kept: [K2] });
+		check("t25 mergeKept: the union of two tabs' kept messages, oldest first, whichever tab saves", u1.kept.map((x) => x.id).join() === "k-1,k-2" && u2.kept.map((x) => x.id).join() === "k-1,k-2");
+		const many = Array.from({ length: 250 }, (_, i) => `e-${i}`), m3 = D.mergeKept({ ended: many }, {});
+		check("t25 mergeKept: the ended ids are bounded to the newest ENDED_MAX (200)", D.ENDED_MAX === 200 && m3.ended.length === 200 && m3.ended[0] === "e-50" && m3.ended[199] === "e-249", String(m3.ended.length));
+		// (f) a kept message stored before Task 25 (one object, no id) gets a DETERMINISTIC id: two tabs reading it agree, so the
+		// merge cannot double it.
+		const s2 = mk(), old = { text: "", ctx: [], at: t, kept: { text: "old words", ctx: [], why: "withdrawn" } };
+		s2.setItem(D.DRAFT_KEY, JSON.stringify({ ops: old }));
+		const x1 = D.createDrafts(s2, () => t).get("ops")?.kept, x2 = D.createDrafts(s2, () => t).get("ops")?.kept;
+		check("t25 drafts: an old single kept object loads as a list of one with a deterministic id",
+			x1?.length === 1 && x1[0].text === "old words" && typeof x1[0].id === "string" && x1[0].id === x2?.[0]?.id, JSON.stringify({ x1, x2 }));
+		// (g) the accepted marker (the request id of the last send the agent added) is stored, so another tab can say "Added".
+		const s3 = mk(), C = D.createDrafts(s3, () => t);
+		C.put("ops", { text: "x", ctx: [], at: t, accepted: "r-9" });
+		check("t25 drafts: the accepted marker is stored with the draft", C.get("ops")?.accepted === "r-9", JSON.stringify(C.get("ops")));
+	}
 }
 
 // ---- Atlas Task 15: the two wave A unit suites run as part of this one (one command for the "pure web modules" row) ----------------
