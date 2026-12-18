@@ -502,6 +502,12 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 /* (a read-only input: one line, focusable, its whole text scrolled with the arrow keys; it looks like text, not like a field) */
 .sent-text { flex: 1 1 auto; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; color: var(--ink-2); font-family: var(--font-sans); font-size: var(--label-size); text-overflow: ellipsis; }
 .sent-text:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+/* (ruling T22-K: Edit and Discard on a kept message's line, small enough for its one field line; an aria-disabled Edit is muted) */
+.sent-act { flex: none; height: 100%; padding: 0 var(--sp-2); border: 0; border-left: var(--rule); background: transparent; color: var(--ink-2); font-family: var(--font-mono); font-size: var(--label-size); cursor: pointer; }
+.sent-act[hidden] { display: none; }
+.sent-act:hover { color: var(--ink); }
+.sent-act[aria-disabled="true"] { color: var(--muted); cursor: default; }
+.sent-act:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 /* The bar's one line: the hint, or the send's state with Check and Retry, or "draft not saved". It never wraps, so the composer's
    height never changes with the send state (final review C5, A11Y-4); a long reason is cut with an ellipsis (its full text is the
    line's textContent). Task 20 fix round 1: the DRAFT's own line (.wrap: a removed chip's reason and "20 of 23 guests included",

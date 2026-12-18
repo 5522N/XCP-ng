@@ -3503,8 +3503,8 @@ await t3section("Task 18: a queued send stays queued until its own entry arrives
 	await ev(`window.__mock.withdrawQueued("ops")`);
 	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
 	const w = await t11(), wdis = await ev(`document.querySelector("#send").disabled`);
-	check("Task 18: a withdrawn send (ended before it was placed) reads 'Withdrawn before delivery · draft kept', keeps its text read-only, offers Send again, and Send is on again",
-		w.send === "withdrawn" && w.line === "Withdrawn before delivery · draft kept" && w.sent === "withdrawn words" && w.sentState === "withdrawn" && w.again && w.value === "" && !w.check && !w.retry && wdis === false, JSON.stringify({ w, wdis }));
+	check("Task 18: a withdrawn send (ended before it was placed) reads 'Withdrawn before delivery · draft kept', keeps its text read-only and offers Send again (Send itself off: T22-K)",
+		w.send === "withdrawn" && w.line === "Withdrawn before delivery · draft kept" && w.sent === "withdrawn words" && w.sentState === "withdrawn" && w.again && w.value === "" && !w.check && !w.retry && wdis === true /* (ruling T22-K: Send is off while a message is kept) */, JSON.stringify({ w, wdis }));
 	await ev(`(document.querySelector("#send-again").click(), true)`); await wait(200);
 	await clearComposer();
 	// A reload keeps a queued send as queued (its request id and Check; never a new Send). (The mock-up's agent restarts with the
@@ -5057,6 +5057,61 @@ await t3section("Task 22 (Task 19 carry): a source never read is named in the tr
 	check("Task 22: with the list still unread and the windows read failed, the tray names 'Not read yet: approvals' beside 'Could not read delegations'",
 		early.btn === "reviews · …" && /Not read yet: approvals(?!,)/.test(early.box) && /Could not read delegations/.test(early.box) && !/Nothing waits/.test(early.box), JSON.stringify(early));
 	check("Task 22: once the list read answers the header shows the count and 'Not read yet' goes", !!later && !/Not read yet/.test(later.box), JSON.stringify(later));
+});
+
+// ---- Task 22 fix round 1 (ruling T22-K): a kept message is never dropped implicitly ----------------------------------------------
+await t3section("Task 22 fix round 1 (T22-K): a kept message blocks Send with a visible reason; Edit, Discard; Enter on the submitted line sends nothing", async () => {
+	t22log("kept message (T22-K)");
+	await t11page();
+	const lineBox = () => ev(`(() => { const l = document.querySelector("#send-line"); return { text: l.hidden ? null : l.textContent, shown: l.getClientRects().length > 0, cutX: l.scrollWidth > l.clientWidth + 1, cutY: l.scrollHeight > l.clientHeight + 1 }; })()`);
+	const editState = () => ev(`(() => { const b = document.querySelector("#sent-edit"), id = b?.getAttribute("aria-describedby"); return { shown: !!b && b.getClientRects().length > 0, off: b?.getAttribute("aria-disabled") === "true" || b?.disabled === true, why: id ? (document.getElementById(id)?.textContent ?? "") : "" }; })()`);
+	const sends = () => ev(`window.__mock.sendLog.length`);
+	// A withdrawn send, then a new draft typed beside it.
+	await ev(`window.__mock.sendMode("queued")`); await t11type("t22k the kept words"); await t11submit(); await wait(900);
+	await ev(`window.__mock.sendMode("ok")`);
+	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+	await t11type("t22k a new draft"); await wait(400);
+	const n0 = await sends();
+	const a = { ...(await t11()), dis: await ev(`document.querySelector("#send").disabled`), lb: await lineBox() };
+	await t11submit(); await wait(600);
+	await ev(`(document.querySelector("#prompt").focus(), true)`); await key("Enter"); await wait(600);
+	const n1 = await sends(), a2 = await t11();
+	check("T22-K: typing a new draft while a message is kept: Send is off and the line says 'Edit or discard the kept message first', in visible uncut text",
+		a.send === "withdrawn" && a.sent === "t22k the kept words" && a.sentState === "withdrawn" && a.dis === true && a.lb.text === "Edit or discard the kept message first" && a.lb.shown && !a.lb.cutX && !a.lb.cutY, JSON.stringify(a));
+	check("T22-K: submitting the form or Enter in the field sends nothing and keeps the kept message", n1 === n0 && a2.sent === "t22k the kept words" && a2.value === "t22k a new draft", JSON.stringify({ n0, n1, a2 }));
+	// Edit is off while the field holds text, and says why; a click changes nothing.
+	const e0 = await editState();
+	await ev(`(document.querySelector("#sent-edit").click(), true)`); await wait(300);
+	const e1 = await t11();
+	check("T22-K: Edit is off while the field holds a draft, its description says why, and a click changes nothing",
+		e0.shown && e0.off && /field holds a draft/.test(e0.why) && e1.value === "t22k a new draft" && e1.sent === "t22k the kept words", JSON.stringify({ e0, e1 }));
+	// Enter on the read-only submitted line never sends.
+	await ev(`(document.querySelector("#sent-text").focus(), true)`); await key("Enter"); await wait(800);
+	const n2 = await sends(), en = await t11();
+	check("T22-K: Enter on the read-only submitted line sends nothing (the mock records no request) and keeps the kept message", n2 === n0 && en.sent === "t22k the kept words", JSON.stringify({ n0, n2, en }));
+	// The kept message (and the draft beside it) survive a reload.
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops();
+	const r = await t11();
+	check("T22-K: the kept message survives a reload (still kept, Send still off), and so does the next draft",
+		r.send === "withdrawn" && r.sent === "t22k the kept words" && r.value === "t22k a new draft" && (await ev(`document.querySelector("#send").disabled`)) === true, JSON.stringify(r));
+	// Discard: gone, with the notice; nothing sent.
+	const n3 = await sends();
+	await ev(`(document.querySelector("#sent-discard").focus(), true)`); await key("Enter"); await wait(400);
+	const d = { ...(await t11()), n: await sends(), dis: await ev(`document.querySelector("#send").disabled`), stored: await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.kept ?? null`) };
+	check("T22-K: Discard removes the kept message (also from storage), the line says 'Kept message discarded', nothing is sent, and Send is on again for the draft",
+		d.sent === null && d.line === "Kept message discarded" && d.n === n3 && d.stored === null && d.dis === false && d.value === "t22k a new draft", JSON.stringify(d));
+	await clearComposer(); await wait(600); // (the clear's own 300 ms save lands first, so it cannot overwrite the seeded draft)
+	// Edit with an empty field: a stored kept message with a guest chip comes back into the field, chip included.
+	const u = (await t16rows()).find((x) => x.name === "web-01")?.uuid ?? null;
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "", ctx: [], at: Date.now(), kept: { text: 'About: "web-01" (uuid ${u})\\nreboot it tonight', ctx: [{ uuid: ${JSON.stringify(u)}, name: "web-01" }], why: "withdrawn" } } })), true)`);
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500); await t9ops();
+	const k0 = { ...(await t11()), edit: await editState() };
+	await ev(`(document.querySelector("#sent-edit").focus(), true)`); await key("Enter"); await wait(400);
+	const k1 = { ...(await t11()), chips: await ctxChips(), uuid: await ev(`document.querySelector("#composer-ctx .ctx-chip")?.dataset.uuid ?? null`), dis: await ev(`document.querySelector("#send").disabled`), focus: await ev(`document.activeElement?.id ?? null`) };
+	check("T22-K: Edit with an empty field restores the kept text and its chip into the field, ends the kept state (Send on), sends nothing",
+		typeof u === "string" && k0.sent === "reboot it tonight" && !k0.edit.off && k1.value === "reboot it tonight" && k1.chips.join() === "web-01" && k1.uuid === u && k1.sent === null && k1.dis === false && k1.focus === "prompt",
+		JSON.stringify({ u, k0, k1 }));
+	await clearComposer();
 });
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

@@ -36,6 +36,9 @@
 //             deliver it. The message is kept read-only (stored with the draft) and "Send again" puts it back in the field, on the
 //             owner's click only; the next Send makes a NEW request id.
 //   refused   "Not sent: <reason> · draft kept": a 4xx, a definite refusal; kept and offered again as for withdrawn.
+// Ruling T22-K: a kept message is never dropped implicitly. While one is shown Send is off ("Edit or discard the kept message
+// first" leads the line once a next draft is typed); its line has Edit (back into an EMPTY field, chips too) and Discard (gone,
+// "Kept message discarded"); Enter on the read-only submitted line never sends.
 // A Check's result replaces the state's words ("Still queued by agent · awaiting placement", "Not found: …", "Check failed: … ·
 // delivery still unknown"). While a send is out, queued or unknown the conversation takes no new send: Check or Retry the one
 // already out (there is no "give up": the owner may Retry until the agent answers, which settles it either way).
@@ -88,6 +91,9 @@ const LINES = {
 	checking: "Checking this send's request record…",
 	notFound: "Not found: it has not arrived · Retry sends it again with the same request id",
 	withdrawn: "Withdrawn before delivery · draft kept",
+	keptBlocks: "Edit or discard the kept message first", // (ruling T22-K: why Send is off while a message is kept)
+	discarded: "Kept message discarded",
+	editWhy: "Edit is off while the field holds a draft: send or clear it first",
 	draftFailed: "draft not saved",
 	removed: "remove the chip marked removed to send", // (Task 20: short, the line never wraps)
 };
@@ -117,8 +123,8 @@ const drafts = createDrafts(store, () => Date.now());
 
 /** conversation → { text, ctx, pending? }: this page's copy of each draft (loaded from storage on first use). */
 const mem = new Map();
-/** conversation → "accepted": the last send was added to the conversation (until the owner types again). (A refusal or a
- *  withdrawal is kept with the draft since Task 22: draft.kept.) */
+/** conversation → "accepted" (the last send was added to the conversation) or "discarded" (the owner discarded a kept message:
+ *  ruling T22-K), until the owner types again. (A refusal or a withdrawal is kept with the draft since Task 22: draft.kept.) */
 const outcome = new Map();
 /** conversation → the request id of the POST out now. A pending send without one here is unknown. */
 const inflight = new Map();
@@ -228,9 +234,12 @@ function lineFor(state, ck, d) {
 	if (state === "sending") return LINES.sending;
 	if (state === "queued") return ck === true ? LINES.checking : ck === LINES.stillQueued ? ck : typeof ck === "string" ? `${ck} · still queued by agent` : LINES.queued;
 	if (state === "unknown") return ck === true ? LINES.checking : ck === LINES.notFound ? ck : typeof ck === "string" ? `${ck} · delivery still unknown` : LINES.unknown;
-	if (state === "withdrawn") return LINES.withdrawn;
-	if (state === "refused") return `Not sent: ${d.kept?.note ?? "refused"} · draft kept`;
+	// (ruling T22-K: while a message is kept, a typed next draft cannot be sent; the reason leads, in visible text)
+	const kept = state === "withdrawn" ? LINES.withdrawn : state === "refused" ? `Not sent: ${d.kept?.note ?? "refused"} · draft kept` : null;
+	// (the reason alone once a draft is typed: the kept line above the field still says "withdrawn" or "not sent")
+	if (kept) return d.text.trim() ? LINES.keptBlocks : kept;
 	if (state === "accepted") return LINES.accepted;
+	if (outcome.get(conv) === "discarded") return LINES.discarded;
 	return "";
 }
 
@@ -256,7 +265,9 @@ function paintState() {
 	if (line.title !== text) line.title = text; // (Task 22: the whole line on hover too; keyboard users get it through aria-describedby)
 	if (line.hidden !== !text) line.hidden = !text;
 	// (fix round 1: only the draft's own line, a removed chip's reason or the omission, may wrap; send states stay one line, C5)
-	line.classList.toggle("wrap", out && Boolean(block || omit));
+	// (T22-K: the kept message's reason may wrap too: no send is out, so the bar may take its second line, as for the draft's own)
+	const keptWhy = Boolean(d.kept && d.text.trim());
+	line.classList.toggle("wrap", out && Boolean(block || omit || keptWhy));
 	line.classList.toggle("bad", state === "unknown" || state === "withdrawn" || state === "refused" || (typeof ck === "string" && ck !== LINES.stillQueued) || Boolean(block && out));
 	const had = document.activeElement === chk || document.activeElement === rty || document.activeElement === again;
 	chk.hidden = state !== "unknown" && state !== "queued";
@@ -271,7 +282,8 @@ function paintState() {
 	dl.hidden = !saveFailed || ro;
 	if (dl.textContent !== LINES.draftFailed) dl.textContent = LINES.draftFailed;
 	if (hint) hint.hidden = !line.hidden || !dl.hidden;
-	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown" || Boolean(block);
+	// (ruling T22-K: a kept message is never dropped implicitly: Send is off while one is shown; Edit or Discard ends it)
+	$("#send").disabled = ro || state === "sending" || state === "queued" || state === "unknown" || Boolean(block) || Boolean(d.kept);
 	paintSubmitted(ro ? null : submittedOf(d), state);
 }
 
@@ -295,12 +307,18 @@ function paintSubmitted(p, state) {
 		if (field.value !== v) field.value = v;
 		if (field.title !== p.text) field.title = p.text;
 	} else if (field.value) field.value = "";
+	// Ruling T22-K: a KEPT message (withdrawn or refused) has Edit and Discard on its line. Edit is off (aria-disabled, so it keeps a
+	// keyboard focus and its description is read) while the field holds a draft; the description says why.
+	const kept = Boolean(p && (state === "withdrawn" || state === "refused"));
+	const ed = $("#sent-edit"), ds = $("#sent-discard"), why = $("#sent-edit-why");
+	const busy = kept && Boolean(P.value.trim());
+	if (ed) { ed.hidden = !kept; const v = busy ? "true" : "false"; if (ed.getAttribute("aria-disabled") !== v) ed.setAttribute("aria-disabled", v); ed.title = busy ? LINES.editWhy : "Put the kept message and its chips back in the field"; }
+	if (why && why.textContent !== (busy ? LINES.editWhy : "")) why.textContent = busy ? LINES.editWhy : "";
+	if (ds) ds.hidden = !kept;
+	const had = box.contains(document.activeElement);
 	if (box.hidden !== !show) box.hidden = !show;
-	if (boxShown !== show) {
-		boxShown = show;
-		if (!show && document.activeElement === field) P.focus({ preventScroll: true });
-		grow();
-	}
+	if (had && (!show || document.activeElement?.hidden)) P.focus({ preventScroll: true });
+	if (boxShown !== show) { boxShown = show; grow(); }
 }
 
 /** The context chips of the open conversation, each with its remove button and its mark (Task 20: "name shared by N guests",
@@ -405,6 +423,7 @@ async function send() {
 	syncField();
 	const d = draftOf(c);
 	if (d.pending) { paintState(); return; } // one at a time: Check or Retry the one already out
+	if (d.kept) { paintState(); return; } // (ruling T22-K: never drops a kept message; Edit or Discard it first)
 	// Task 20: never with a removed guest's chip (Enter reaches here even though the button is off); the line says why.
 	followRenames(d);
 	if (hasRemoved(d)) { paintChips(); paintState(); return; }
@@ -413,9 +432,9 @@ async function send() {
 	outcome.delete(c); checks.delete(c);
 	d.pending = { request_id: crypto.randomUUID(), text: wireText(ctx, text), ctx, state: "sending" };
 	// Task 22 (Codex hypothesis 4): the field clears to an empty NEXT draft at once, chips and the left-out count with it (they
-	// travel with the submitted message, shown read-only above the field). A kept withdrawn or refused message gives way to this
-	// one. Nothing typed from now on can be mistaken for, or sent again with, what was submitted.
-	d.text = ""; d.ctx = []; d.left = []; delete d.kept;
+	// travel with the submitted message, shown read-only above the field). (A kept message never reaches here: ruling T22-K.)
+	// Nothing typed from now on can be mistaken for, or sent again with, what was submitted.
+	d.text = ""; d.ctx = []; d.left = [];
 	if (c === conv) { P.value = ""; paintChips(); grow(); }
 	lastSent.set(c, d.pending.text);
 	await post(c);
@@ -467,6 +486,24 @@ function withdraw(c) {
 	d.kept = { text: p.text, ctx: p.ctx, why: "withdrawn" };
 	checks.delete(c);
 	persist(c);
+}
+/** Edit (ruling T22-K): the kept message's text and chips back into an EMPTY field, which ends the kept state (never over a
+ *  draft: while the field holds text Edit is off and says why). Nothing is sent; the next Send makes a new request id. */
+function editKept(c) {
+	const d = draftOf(c);
+	if (!d.kept || d.pending || c !== conv) return;
+	syncField();
+	if (d.text.trim()) { paintState(); return; }
+	sendAgain(c);
+}
+/** Discard (ruling T22-K): the explicit removal of a kept message; the line then says "Kept message discarded". */
+function discardKept(c) {
+	const d = draftOf(c);
+	if (!d.kept || d.pending) return;
+	delete d.kept;
+	outcome.set(c, "discarded");
+	persist(c);
+	if (c === conv) P.focus({ preventScroll: true });
 }
 /**
  * Send again (Task 22): a withdrawn or refused message back into the field, on the owner's click only. It is never sent from
@@ -661,12 +698,17 @@ export function initComposer() {
 		if (conv === null || readOnlyLine(conv)) return;
 		syncField();
 		if (outcome.get(conv) !== undefined) { outcome.delete(conv); paintState(); } // a new draft: the last send's line goes
+		else if (draftOf(conv).kept) paintState(); // (T22-K: typing beside a kept message: Send's reason and Edit's state follow)
 		scheduleSave(conv); grow();
 	});
 	P.addEventListener("focus", grow); // a field shown after it was filled while hidden
 	$("#send-check").addEventListener("click", () => { if (conv !== null) check(conv); });
 	$("#send-retry").addEventListener("click", () => { if (conv !== null && checks.get(conv) !== true) retry(conv); });
 	$("#send-again").addEventListener("click", () => { if (conv !== null) sendAgain(conv); });
+	$("#sent-edit")?.addEventListener("click", () => { if (conv !== null) editKept(conv); });
+	$("#sent-discard")?.addEventListener("click", () => { if (conv !== null) discardKept(conv); });
+	// (ruling T22-K: the read-only submitted line is a text input inside the form; Enter there must never submit it, in any state)
+	$("#sent-text")?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); } });
 	// A save still due when the page goes away (a reload within 300 ms of typing) is written now.
 	addEventListener("pagehide", () => { if (saveTimer) flushSave(); });
 	addEventListener("storage", onStorage); // another tab: a sign-out, or drafts it wrote (C3)
