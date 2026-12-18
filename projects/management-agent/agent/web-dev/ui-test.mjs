@@ -5317,6 +5317,41 @@ await t3section("pre-005 fix round 1: every authority chip lies inside every cli
 			bad.length === 0 && v.sw <= v.iw && !v.off.some((id) => ["chip-lock", "chip-window", "reviews-btn"].includes(id)), JSON.stringify({ bad, ...v }));
 	}
 });
+// Pre-005 fix round 2 (ruling P5-J: every width from 720 up is supported, not only the two tested): the three failure states swept
+// across widths, at each one every authority chip inside every clipping ancestor, no sideways page overflow, and +N holding only
+// chips P5-B lets fold (its count equal to the folded chips).
+const P5_SWEEP = [[720, 460], [800, 920], [900, 920], [960, 920], [1024, 920], [1100, 920], [1180, 920], [1280, 920], [1366, 920], [1440, 920]];
+await t3section("pre-005 fix round 2: the failure states across widths 720-1440: no authority chip clipped, no sideways overflow, +N only foldable chips", async () => {
+	const res = {};
+	const auth = async () => { const c = await p5chips(); return { lock: c.lock, window: c.window, reviews: c.reviews, more: c.more, off: c.off.map((o) => o.id), sw: c.sw, iw: c.iw,
+		hdr: await ev(`Math.round(document.querySelector("header.top").getBoundingClientRect().height)`) }; };
+	try {
+		for (const [w, hgt] of P5_SWEEP) {
+			p5log(`sweep ${w}`);
+			await send("Emulation.setDeviceMetricsOverride", { width: w, height: hgt, deviceScaleFactor: w === 720 ? 2 : 1, mobile: false });
+			for (const held of [true, false]) {
+				await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0`, 3500);
+				await ev(`(window.__mock.misc.lock = ${held ? `{ held: true, info: { holder: "plan p-c005demo vm_clean_reboot web-02" } }` : `{ held: false }`}, true)`);
+				await ev(`window.__mock.readShared().then(() => window.__mock.reviewsRead({})).then(() => true)`); await wait(500);
+				await p5fail(true);
+				res[`${w} ${held ? "held" : "free"} then failed`] = await auth();
+				await p5fail(false);
+			}
+			await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0&lockfail=1&delegfail=1&apprdelay=60000`, 3500);
+			res[`${w} first load`] = await auth();
+			await ev(`(window.__mock.failGet("/api/view/lock", 0), window.__mock.failGet("/api/delegations", 0), window.__mock.delayGet("/api/approvals", 0), window.__mock.misc.lock = { held: false }, true)`);
+		}
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+	const AUTH = ["chip-lock", "chip-window", "reviews-btn"];
+	const bad = Object.entries(res).filter(([, v]) => {
+		const chip = ["lock", "window", "reviews"].some((id) => { const c = v[id]; return !c || c.hidden || c.off || !c.shown || c.cut || !!c.clip || !/· (unknown|…)$/.test(c.text); });
+		const more = v.off.length ? !!v.more && v.more.text.startsWith(`+${v.off.length}`) : v.more === null;
+		return chip || v.sw > v.iw || v.off.some((id) => AUTH.includes(id)) || !more;
+	});
+	p5log(`sweep: ${Object.entries(res).map(([k, v]) => `${k}: hdr ${v.hdr}, +N ${v.more?.text ?? "none"}, clip ${["lock", "window", "reviews"].map((id) => v[id]?.clip ? id : "").filter(Boolean).join("/") || "none"}`).join(" | ")}`);
+	check("pre-005 fix round 2: at every swept width (720-1440) in the three failure states the lock, window and reviews chips are whole inside every clipping ancestor, the page does not scroll sideways, and +N holds only foldable chips",
+		Object.keys(res).length === P5_SWEEP.length * 3 && bad.length === 0, JSON.stringify(bad.slice(0, 4).map(([k, v]) => ({ k, lock: v.lock?.clip, window: v.window?.clip, reviews: v.reviews?.clip, off: v.off, more: v.more?.text, sw: v.sw, iw: v.iw }))) + ` · ${bad.length} of ${Object.keys(res).length} bad: ${bad.map(([k]) => k).join(", ")}`);
+});
 await t3section("pre-005 P5-C: 'Send again' is off while the field holds text (like Edit, with the reason); with an empty field it puts the kept message back", async () => {
 	p5log("send again");
 	await t11page();
