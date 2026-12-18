@@ -123,7 +123,7 @@ const LINES = {
 	removed: "remove the chip marked removed to send", // (Task 20: short, the line never wraps)
 	// Task 24 (ruling R5-B): a draft with guest chips and no current fleet answer waits for the composer's own fleet read (Send off);
 	// if that read fails the chips say "not checked" and Send stays on, saying so (the About line still carries each uuid).
-	checking: "checking guests…",
+	checkingGuests: "checking guests…",
 	notChecked: "guests not checked: the fleet read failed",
 	notCheckedWhy: "Send is on, but the guests could not be checked (the fleet read failed): their uuids still go in the About line",
 };
@@ -313,7 +313,7 @@ function paintState() {
 	const block = !ro && hasRemoved(d) ? LINES.removed : null;
 	// (Task 24, ruling R5-B: while the composer's own fleet read is out, a guest draft waits ("checking guests…", Send off); if no
 	// current answer could judge its chips, it says so and Send stays on)
-	const hold = !ro && !block && checkingGuests(d) ? LINES.checking : null;
+	const hold = !ro && !block && checkingGuests(d) ? LINES.checkingGuests : null;
 	const unchecked = !ro && !block && !hold && d.ctx.some((c) => markOf(c) === "not checked") ? LINES.notChecked : null;
 	const omit = ro ? null : omissionLine(d.ctx.length, d.left?.length ?? 0);
 	const form = $("#composer"), line = $("#send-line"), chk = $("#send-check"), rty = $("#send-retry"), again = $("#send-again"), dl = $("#draft-line"), hint = $("#composer-hint");
@@ -352,7 +352,7 @@ function paintState() {
 	// (5e, Codex review 005 evidence, Observation 9: when a removed chip, the guest check (Task 24) or a kept message holds Send off,
 	// its description says why, as the line does on screen; with unchecked guests Send is on and its description says they could not
 	// be checked; empty otherwise, and while a send is out the line itself is the reason)
-	const sw = $("#send-why"), why = ro || d.pending ? "" : block ? `Send is off: ${LINES.removed}` : hold ? `Send is off: ${LINES.checking}`
+	const sw = $("#send-why"), why = ro || d.pending ? "" : block ? `Send is off: ${LINES.removed}` : hold ? `Send is off: ${LINES.checkingGuests}`
 		: d.kept ? `Send is off: ${LINES.keptBlocks}` : unchecked ? LINES.notCheckedWhy : "";
 	if (sw && sw.textContent !== why) sw.textContent = why;
 	paintSubmitted(ro ? null : submittedOf(d), state, d);
