@@ -13,6 +13,14 @@
 // maps to, never by matching text). A draft may also hold `kept` (Task 22): a message withdrawn before delivery or refused by the
 // agent, shown read-only until the owner takes it back with Restore to draft or Edit (Task 24: only into an unoccupied draft).
 //
+// Kept messages across tabs (Task 25, Codex 005-05, ruling R5-E): every tab reads and writes the same stored draft, so `kept` is a
+// SET (a list, oldest first), each kept message with its OWN id (a new one per kept message, never the request id; its source
+// request id rides along as `rid`), and the draft also holds `ended`: the ids already ended (discarded, or restored into a draft and
+// so possibly sent again). Every write MERGES with what storage holds (mergeKept): it never drops a kept id that is not ended and
+// never re-adds an ended one, so a tab that never saw a kept message cannot erase it, and a tab still showing one another tab ended
+// cannot bring it back. Only `kept`, `ended` and `accepted` are reconciled: the typed text, the chips and the pending send stay
+// each tab's own (last writer wins), so typing in two tabs stays independent.
+//
 // Context chips (Task 20, Codex 004-03): a chip is a guest KEYED BY ITS UUID, never by its name (two guests may share a name, and a
 // guest destroyed and rebuilt under its old name is another guest). Three kinds, told apart by their fields:
 //   { name, uuid }          a guest (the fleet's ticks, the Inspector's and the scene card's Ask); the About line names it with its
@@ -33,14 +41,28 @@ export const CTX_MAX = 20;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The longest chip name kept (a guard: XO names are short). */
 const NAME_MAX = 200;
+/** Task 25: a kept message's id, its source request id and an ended id as stored: letters, digits, "-" and "_" (crypto.randomUUID's
+ *  form and the legacy ids below); anything else in storage is dropped, never trusted. */
+const KEPT_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+/** Task 25: at most this many ended ids per conversation (newest kept). An id older than that cannot still be shown in any tab: each
+ *  end is one owner click (Discard, Edit, Restore to draft), and a tab re-reads its kept set from storage at every storage event and
+ *  every save, so 200 ends are far past any open tab's view. */
+export const ENDED_MAX = 200;
+/** Task 25: at most this many kept messages per conversation (a guard against hand-edited storage: each one needs a separate send
+ *  that was withdrawn or refused, and Send is off while any is kept, so a real draft holds one or two). */
+const KEPT_MAX = 50;
 
 /**
  * @typedef {{ name: string, uuid?: string, scope?: true, unknown?: true }} Chip   (Task 20: the three kinds above)
  * @typedef {{ request_id: string, text: string, ctx: Chip[], state: "sending" | "queued" | "unknown" }} Pending
  *   (`queued`: the agent has the send but has not placed it in the transcript yet; Task 18. Before Task 18 a pending also carried
  *   `after`, the floor read's entry id: such a stored pending still loads, without it.)
- * @typedef {{ text: string, ctx: Chip[], left?: Chip[], at: number, pending?: Pending }} Draft
- *   (`left`: the guests Asks named that did not fit under CTX_MAX, one per key, so asking again never counts them twice; Task 20)
+ * @typedef {{ id: string, rid?: string, at: number, text: string, ctx: Chip[], why: "withdrawn" | "refused", note?: string }} Kept
+ *   (Task 25: `id` its own id; `rid` the request id of the send it came from; `at` when it was kept, ms; 0 for a pre-Task-25 one)
+ * @typedef {{ text: string, ctx: Chip[], left?: Chip[], at: number, pending?: Pending, kept?: Kept[], ended?: string[], accepted?: string }} Draft
+ *   (`left`: the guests Asks named that did not fit under CTX_MAX, one per key, so asking again never counts them twice; Task 20.
+ *   Task 25: `kept` the kept messages (absent when none), `ended` the ended kept ids and their source request ids (newest last, at
+ *   most ENDED_MAX), `accepted` the request id of the last send the agent added, so another tab can say "Added to conversation".)
  */
 
 const goodName = (n) => typeof n === "string" && n.length > 0 && n.length <= NAME_MAX;
@@ -78,12 +100,61 @@ function cleanPending(p) {
 	if (p.state !== "sending" && p.state !== "queued" && p.state !== "unknown") return undefined;
 	return { request_id: p.request_id, text: p.text, ctx: chips(p.ctx), state: p.state };
 }
+/** Task 25: a short deterministic hash (FNV-1a, 32 bits, hex) of a string, for the id of a kept message stored before Task 25. */
+function fnv(s) {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+	return h.toString(16).padStart(8, "0");
+}
+const goodId = (x) => typeof x === "string" && KEPT_ID_RE.test(x);
 /** Task 22: a kept message (withdrawn before delivery, or refused by the agent) as stored, or undefined when unusable. It is shown
- *  read-only above the field until the owner takes it back with Restore to draft or Edit (a new request then). */
+ *  read-only above the field until the owner takes it back with Restore to draft or Edit (a new request then). Task 25: it keeps its
+ *  id, its source request id and its time. One stored before Task 25 has no id: it gets a DETERMINISTIC one from its content
+ *  ("legacy-<hash>"), so two tabs reading it agree on it and the merge never doubles it (a random id per read would). */
 function cleanKept(k) {
 	if (!k || typeof k !== "object" || typeof k.text !== "string" || !k.text) return undefined;
 	if (k.why !== "withdrawn" && k.why !== "refused") return undefined;
-	return { text: k.text, ctx: chips(k.ctx), why: k.why, ...(typeof k.note === "string" && k.note ? { note: k.note.slice(0, 200) } : {}) };
+	const ctx = chips(k.ctx), note = typeof k.note === "string" && k.note ? k.note.slice(0, 200) : undefined;
+	const id = k.id === undefined ? `legacy-${fnv(`${k.why}\n${k.text}\n${ctx.map(chipKey).join(",")}`)}` : goodId(k.id) ? k.id : null;
+	if (id === null) return undefined; // (an id that is not one: hand-edited storage, dropped)
+	return { id, ...(goodId(k.rid) ? { rid: k.rid } : {}), at: Number.isFinite(k.at) ? k.at : 0, text: k.text, ctx, why: k.why, ...(note ? { note } : {}) };
+}
+/** Kept messages oldest first (then by id), one per id and one per source request id (two tabs that each settled the same send keep
+ *  ONE copy: the oldest), at most KEPT_MAX. */
+function orderKept(list) {
+	const sorted = [...list].sort((a, b) => (a.at - b.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+	const ids = new Set(), rids = new Set(), out = [];
+	for (const k of sorted) {
+		if (ids.has(k.id) || (k.rid && rids.has(k.rid))) continue;
+		ids.add(k.id); if (k.rid) rids.add(k.rid); out.push(k);
+	}
+	return out.slice(0, KEPT_MAX);
+}
+/** Task 25: a stored `kept` → a list of Kept (a pre-Task-25 single object is a list of one); unusable entries are dropped. */
+const keptList = (x) => orderKept((Array.isArray(x) ? x : x ? [x] : []).map(cleanKept).filter(Boolean));
+/** Task 25: a stored `ended` → its usable ids, once each, newest last, at most ENDED_MAX. */
+function endedList(x) {
+	const seen = new Set(), out = [];
+	for (const id of Array.isArray(x) ? x : []) if (goodId(id) && !seen.has(id)) { seen.add(id); out.push(id); }
+	return out.slice(-ENDED_MAX);
+}
+/**
+ * Task 25 (Codex 005-05, ruling R5-E): merge two copies of one conversation's kept state, `local` (this tab's) and `stored` (what
+ * storage holds now; another tab may have written it) → { kept, ended }. `ended` is the union of both (stored first, then this tab's
+ * new ones, newest last, at most ENDED_MAX). `kept` is the union of both by id, minus every kept message whose id OR source request
+ * id is ended (a copy another tab made of the same send ends with it), one per id and source request id, oldest first. Both lists
+ * only grow until an id is ended, so the result is the same whichever tab saves first. Pure; the inputs are not changed.
+ */
+export function mergeKept(local, stored) {
+	const ended = endedList([...(stored?.ended ?? []), ...(local?.ended ?? [])]), gone = new Set(ended);
+	const kept = keptList([...(local?.kept ?? []), ...(stored?.kept ?? [])]).filter((k) => !gone.has(k.id) && !(k.rid && gone.has(k.rid)));
+	return { kept, ended };
+}
+/** Task 25: end kept message `id` of `state` ({ kept, ended }) → { kept, ended }: it leaves the set, and its id and its source request
+ *  id join `ended` (so no tab's copy of it, under either id, comes back). An id not in the set is still ended. Pure. */
+export function endKept(state, id) {
+	const kept = Array.isArray(state?.kept) ? state.kept : [], k = kept.find((x) => x?.id === id);
+	return { kept: kept.filter((x) => x?.id !== id), ended: endedList([...(state?.ended ?? []), id, ...(k?.rid ? [k.rid] : [])]) };
 }
 /** A draft as stored, or null when its text or time is not usable. Chips that are not strings are skipped. */
 function cleanDraft(d) {
@@ -94,19 +165,28 @@ function cleanDraft(d) {
 	if (left.length) out.left = left;
 	const p = cleanPending(d.pending);
 	if (p) out.pending = p;
-	const k = p ? undefined : cleanKept(d.kept); // (a pending send and a kept one never stand together: Send drops the kept one)
-	if (k) out.kept = k;
+	// (Task 25: a kept message beside a pending send is kept too: two tabs may hold one each, and a kept id that is not ended is
+	// never dropped. Send itself stays off while any message is kept, ruling T22-K.)
+	const ended = endedList(d.ended), gone = new Set(ended);
+	const kept = keptList(d.kept).filter((k) => !gone.has(k.id) && !(k.rid && gone.has(k.rid)));
+	if (kept.length) out.kept = kept;
+	if (ended.length) out.ended = ended;
+	if (goodId(d.accepted)) out.accepted = d.accepted;
 	return out;
 }
-/** Nothing worth keeping: no text, no chips, no send waiting for an answer and no kept message (Task 22). */
-const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending && !d.kept;
-const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.left ? { left: d.left.map((c) => ({ ...c })) } : {}), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}), ...(d.kept ? { kept: { ...d.kept, ctx: d.kept.ctx.map((c) => ({ ...c })) } } : {}) });
+/** Nothing worth keeping: no text, no chips, no send waiting for an answer, no kept message (Task 22) and no ended ids (Task 25:
+ *  removing the entry would forget the ended ids, and a tab still showing an ended kept message would then write it back). */
+const isEmpty = (d) => !d.text && !d.ctx.length && !d.pending && !d.kept && !d.ended;
+const copyKept = (k) => ({ ...k, ctx: k.ctx.map((c) => ({ ...c })) });
+const copy = (d) => ({ ...d, ctx: d.ctx.map((c) => ({ ...c })), ...(d.left ? { left: d.left.map((c) => ({ ...c })) } : {}), ...(d.pending ? { pending: { ...d.pending, ctx: d.pending.ctx.map((c) => ({ ...c })) } } : {}), ...(d.kept ? { kept: d.kept.map(copyKept) } : {}), ...(d.ended ? { ended: [...d.ended] } : {}) });
 
 /**
  * The drafts store over `store` ({ getItem, setItem, removeItem }, any of which may throw) and the clock `now()` (ms).
  *   get(conv)      → a copy of that conversation's draft, or null
  *   put(conv, d)   → true when written; false when storage refused it ("draft not saved"). An empty draft (no text, no chips, no
  *                    pending send) removes the conversation's entry instead. `at` is d.at when it is a finite number, else now().
+ *                    Task 25: d's `kept` and `ended` are MERGED with the stored entry's (mergeKept) and `accepted` falls back to the
+ *                    stored one, so no write drops a kept message another tab stored or re-adds one another tab ended.
  *   clear(conv)    removes one conversation's draft
  *   clearAll()     removes the key itself (sign-out)
  */
@@ -140,8 +220,9 @@ export function createDrafts(store, now) {
 	return {
 		get(conv) { const d = read().get(conv); return d ? copy(d) : null; },
 		put(conv, d) {
-			const map = read();
-			const clean = cleanDraft({ ...d, at: Number.isFinite(d?.at) ? d.at : now() });
+			const map = read(), prev = map.get(conv);
+			const m = mergeKept(d, prev);
+			const clean = cleanDraft({ ...d, kept: m.kept, ended: m.ended, accepted: d?.accepted ?? prev?.accepted, at: Number.isFinite(d?.at) ? d.at : now() });
 			if (!clean || isEmpty(clean)) map.delete(conv); else map.set(conv, clean);
 			return write(prune(map));
 		},
