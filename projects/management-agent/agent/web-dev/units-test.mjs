@@ -461,12 +461,13 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		}
 		if (has("plansShapeOk")) {
 			const bad = [null, {}, [], "x", { pending: {} }, { pending: null }, { pending: "x" }, { pending: [], recent: {} }, { pending: [], running: "x" }];
-			const good = [{ pending: [] }, { pending: [{ id: "p-abcdefghij12" }], recent: [], running: [] }];
+			// (final review 2, D1: a member must be a usable plan: id, verb and summary strings)
+			const good = [{ pending: [] }, { pending: [{ id: "p-abcdefghij12", verb: "vm_clean_reboot", summary: "Reboot web-01." }], recent: [], running: [] }];
 			check("t23 authority: plansShapeOk refuses null, {}, a list, and a pending/recent/running that is not a list", bad.every((a) => A.plansShapeOk(a) === false), JSON.stringify(bad.filter((a) => A.plansShapeOk(a))));
 			check("t23 authority: plansShapeOk accepts an object whose pending is a list (recent and running lists or absent)", good.every((a) => A.plansShapeOk(a) === true));
 		}
 		if (has("windowsShapeOk")) {
-			check("t23 authority: windowsShapeOk accepts only a list", A.windowsShapeOk([]) && A.windowsShapeOk([{ id: "w" }]) && ![null, {}, { windows: [] }, "x", 0].some((a) => A.windowsShapeOk(a)));
+			check("t23 authority: windowsShapeOk accepts only a list", A.windowsShapeOk([]) && A.windowsShapeOk([{ id: "w", conversation: "ops", vms: [] }]) && ![null, {}, { windows: [] }, "x", 0].some((a) => A.windowsShapeOk(a)));
 		}
 		check("t23 authority: a source failed for an unreadable answer names it in the tray line",
 			A.sourceLine({ label: "approvals", readAt: t(9, 0), failedAt: t(9, 1), reason: "unreadable answer" }) === `Could not read approvals (unreadable answer) · last good ${A.hhmmOf(t(9, 0))}`);
@@ -510,10 +511,13 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		const wire = D.wireText([{ uuid: UA, name: "web-01" }], "recall me");
 		check("t24 recallText: the wire text of a send about a guest recalls as the typed text alone (no About line, no uuid)",
 			D.recallText(wire) === "recall me" && !D.recallText(wire).includes(UA), JSON.stringify(D.recallText(wire)));
-		check("t24 recallText: two leading About lines (an old double-About send) both go; a later line starting 'About: ' stays",
-			D.recallText(`About: "b" (uuid ${UB})\nAbout: "a" (uuid ${UA})\nfirst\nAbout: later`) === "first\nAbout: later");
-		check("t24 recallText: an older unquoted About line (another client's) goes too; plain text and a lone 'About: x' line are kept whole",
-			D.recallText("About: web-01\nhi") === "hi" && D.recallText("plain words") === "plain words" && D.recallText("About: the weather") === "About: the weather" && D.recallText(null) === "");
+		// (final review 2, D2: once, never repeatedly: a second line is the owner's text whatever its shape)
+		check("t24 recallText: only the first generated About line goes; a second line, and a later line starting 'About: ', stay",
+			D.recallText(`About: "b" (uuid ${UB})\nAbout: "a" (uuid ${UA})\nfirst\nAbout: later`) === `About: "a" (uuid ${UA})\nfirst\nAbout: later`);
+		// (final review 2, T1: only the shapes wireText writes go; an unquoted names-only line carries no uuid and may be the owner's own
+		// first line, so it is kept; the unquoted form WITH a uuid still goes: fx2 T1 below)
+		check("t24 recallText: an older unquoted About line carrying a uuid goes too; plain text and a lone 'About: x' line are kept whole",
+			D.recallText(`About: web-01 (uuid ${UA})\nhi`) === "hi" && D.recallText("plain words") === "plain words" && D.recallText("About: the weather") === "About: the weather" && D.recallText(null) === "");
 		// typedOf moved from composer.js (the typed part of a pending or kept message).
 		check("t24 typedOf: the typed part of a message sent about a guest", D.typedOf({ text: wire, ctx: [{ uuid: UA, name: "web-01" }] }) === "recall me");
 		// The recall records: this page's own send keeps its chips (rebuilt as chips, judged like any chip); a transcript entry (CLI,
@@ -608,6 +612,81 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		check("t25 drafts: the accepted marker is stored with the draft", C.get("ops")?.accepted === "r-9", JSON.stringify(C.get("ops")));
 		C.put("dev", { text: "", ctx: [], at: t, accepted: "r-10" });
 		check("t25 drafts: an entry holding only the accepted marker is kept (a tab holding that pending send reads it)", C.get("dev")?.accepted === "r-10");
+	}
+}
+
+// ---- Final review 2 (fix wave): T4 (ended ids are filtered before the kept cap), T1 (recallText strips only the line shapes
+// wireText writes, so an owner's own first line "About: …" survives Edit, Restore to draft and Up) and C1 (SEC-1: Unicode format
+// characters in a guest name, bidi overrides and isolates among them, are escaped visibly in the About line and never dropped, so two
+// names never merge and the chip shows what the line carries).
+{
+	const D = await import("../web/drafts.js");
+	const UA = "0000000a-0000-4000-8000-00000000000a", UB = "0000000b-0000-4000-8000-00000000000b";
+	const t = 1_700_000_000_000;
+	// T4: 55 kept messages, the 10 oldest ended: the 45 that are not ended all survive (the cap of 50 applies after the filter).
+	const many = Array.from({ length: 55 }, (_, i) => ({ id: `k-${String(i).padStart(2, "0")}`, rid: `r-${i}`, at: t + i, text: `kept ${i}`, ctx: [], why: "withdrawn" }));
+	const ended = many.slice(0, 10).map((k) => k.id);
+	const m = D.mergeKept({ kept: many, ended }, {});
+	check("fx2 T4 mergeKept: ended ids are filtered before the kept cap (55 kept, 10 oldest ended → the 45 others all stay)",
+		m.kept.length === 45 && m.kept[0].id === "k-10" && m.kept.at(-1).id === "k-54", `${m.kept.length} kept, last ${m.kept.at(-1)?.id}`);
+	const mk = () => { const s = new Map(); return { getItem: (k) => (s.has(k) ? s.get(k) : null), setItem: (k, v) => { s.set(k, String(v)); }, removeItem: (k) => { s.delete(k); } }; };
+	const st = mk();
+	st.setItem(D.DRAFT_KEY, JSON.stringify({ ops: { text: "", ctx: [], at: t, kept: many, ended } }));
+	const read = D.createDrafts(st, () => t + 100).get("ops")?.kept ?? [];
+	check("fx2 T4 stored draft: a stored kept set read back filters its ended ids before the cap too (45 stay)",
+		read.length === 45 && read.at(-1)?.id === "k-54", `${read.length} kept, last ${read.at(-1)?.id}`);
+	// T1: only the generated shapes go.
+	check("fx2 T1 recallText: an owner's own first line 'About: …' (not the generated form) is kept whole",
+		D.recallText("About: my notes\nrestart it") === "About: my notes\nrestart it", JSON.stringify(D.recallText("About: my notes\nrestart it")));
+	check("fx2 T1 recallText: today's generated line goes (quoted names, uuids, a scope), once only",
+		D.recallText(D.wireText([{ uuid: UA, name: "web-01" }, { name: "the host", scope: true }], "q")) === "q");
+	check("fx2 T1 recallText: the unquoted Task 20 form with a uuid goes (no uuid ever reaches the field); an unquoted names-only line is the owner's text (kept)",
+		D.recallText(`About: web-01 (uuid ${UA})\nhi`) === "hi" && D.recallText("About: web-01\nhi") === "About: web-01\nhi");
+	const typedOwn = D.typedOf({ text: D.wireText([{ uuid: UA, name: "web-01" }], "About: my notes\nrestart it"), ctx: [{ uuid: UA, name: "web-01" }] });
+	check("fx2 T1 typedOf + recallText: a kept message about a guest whose typed text starts 'About: my notes' restores that line whole",
+		D.recallText(typedOwn) === "About: my notes\nrestart it", JSON.stringify(D.recallText(typedOwn)));
+	// D2 (Codex 006-02): structured provenance: a message that carried chips loses exactly its generated line, once; one with no
+	// chips loses nothing; the owner's "About: …" lines (one or two) come back exactly, by Up (ownRecall), Edit and Restore (typedOf).
+	const T1 = "About: web-01 only\nCheck the failed service.", T2 = "About: web-01 only\nAbout: and db-01\nCheck the failed service.";
+	const g = [{ uuid: UA, name: "web-01" }];
+	const exact = [T1, T2].every((t) => D.typedOf({ text: t, ctx: [] }) === t && D.typedOf({ text: D.wireText(g, t), ctx: g }) === t
+		&& D.ownRecall({ text: t, ctx: [] }).typed === t && D.ownRecall({ text: D.wireText(g, t), ctx: g }).typed === t);
+	check("fx2 D2 typedOf and ownRecall: the owner's text with one or two typed 'About:' lines comes back exactly, with no chips or with one (only the generated line goes, once)", exact);
+	check("fx2 D2 typedOf: a generated line WITH its chips never reaches the field (no uuid); the line text of a message that carried chips is removed once only",
+		!D.typedOf({ text: D.wireText(g, "x"), ctx: g }).includes(UA) && D.typedOf({ text: D.wireText(g, D.wireText(g, "x")), ctx: g }) === D.wireText(g, "x"));
+	check("fx2 T1 ownRecall: this page's own send whose typed text starts 'About: my notes' recalls it whole",
+		D.ownRecall({ text: D.wireText([{ uuid: UA, name: "web-01" }], "About: my notes\nx"), ctx: [{ uuid: UA, name: "web-01" }] }).typed === "About: my notes\nx");
+	// C1: the review's crafted name (RLO, a quote, a decoy uuid), written with \u escapes.
+	const crafted = `web‮10-bew" (uuid ${UB}), "x`;
+	const w = D.wireText([{ uuid: UA, name: crafted }], "q"), head = w.split("\n")[0];
+	check("fx2 C1 wireText: no Unicode format character (Cf: bidi overrides, isolates, marks, ZWJ, BOM) reaches the About line; the RLO is escaped visibly",
+		!/\p{Cf}/u.test(w) && head.includes("⟨U+202E⟩") && head.endsWith(`(uuid ${UA})`), JSON.stringify(head));
+	const pairs = ["a‎b", "a‏b", "a⁦b", "a⁩b", "a‪b", "a‍b", "a﻿b", "ab"].map((n) => D.wireText([{ uuid: UA, name: n }], ""));
+	check("fx2 C1 wireText: names that differ only by a format character stay different on the wire (escaped, never dropped)",
+		new Set(pairs).size === pairs.length && pairs.every((p) => !/\p{Cf}/u.test(p)), JSON.stringify(pairs));
+	check("fx2 C1 visibleName: exported; escapes each run of format characters as '⟨U+XXXX …⟩' and leaves other text alone",
+		typeof D.visibleName === "function" && D.visibleName("a‮⁦b") === "a⟨U+202E U+2066⟩b" && D.visibleName("web-01") === "web-01" && D.visibleName(null) === "",
+		typeof D.visibleName === "function" ? JSON.stringify(D.visibleName("a‮⁦b")) : "missing");
+	check("fx2 C1 recallText: the escaped crafted name's About line is still recognised as generated (recall gives the text alone)",
+		D.recallText(w) === "q", JSON.stringify(D.recallText(w)));
+}
+
+// ---- Final review 2 (D1, Codex 006-01): every member of the plans and windows lists is checked before the answer counts as read.
+{
+	let A = null;
+	try { A = await import("../web/authority.js"); } catch (e) { check("fx2 D1 authority: loads", false, String(e?.message ?? e).slice(0, 120)); }
+	if (A) {
+		const P = { id: "p-abcdefghij12", verb: "vm_clean_reboot", summary: "Reboot web-01.", status: "pending" };
+		const W = { id: "w-1", conversation: "lab", vms: [{ name: "web-01", uuid: "00000000-0000-4000-8000-000000000001" }], end: "2026-12-19T10:00:00Z", note: null };
+		const badPlans = { "pending [null]": { pending: [null] }, "pending [{}]": { pending: [{}] }, "pending mixed": { pending: [P, null] }, "id not a string": { pending: [{ ...P, id: 7 }] },
+			"summary missing": { pending: [{ id: P.id, verb: P.verb }] }, "recent [null]": { pending: [], recent: [null] }, "running [{}]": { pending: [], running: [{}] } };
+		const badPl = Object.entries(badPlans).filter(([, a]) => A.plansShapeOk(a)).map(([n]) => n);
+		check("fx2 D1 plansShapeOk: a list holding an unusable member ([null], [{}], a mixed list, a wrong id, no summary, in pending, recent or running) is refused",
+			badPl.length === 0 && A.plansShapeOk({ pending: [P], recent: [P], running: [P] }), badPl.join(", "));
+		const badWins = { "[null]": [null], "[{}]": [{}], "mixed": [W, {}], "vms not a list": [{ ...W, vms: null }], "a vm without a name": [{ ...W, vms: [{}] }], "conversation missing": [{ id: "w-2", vms: [] }] };
+		const badW = Object.entries(badWins).filter(([, a]) => A.windowsShapeOk(a)).map(([n]) => n);
+		check("fx2 D1 windowsShapeOk: a list holding an unusable window ([null], [{}], a mixed list, vms not a list or without names, no conversation) is refused",
+			badW.length === 0 && A.windowsShapeOk([W]) && A.windowsShapeOk([]), badW.join(", "));
 	}
 }
 

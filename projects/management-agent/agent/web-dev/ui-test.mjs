@@ -59,7 +59,22 @@ await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable"
 // Every navigation gets a fresh query string: a URL that differs from the current one only in its #fragment would be a
 // same-document navigation (no reload), and the mock-up's scripted view would not run.
 let navN = 0;
-async function go(url, settle = 1800) { const u = new URL(url); u.searchParams.set("nav", String(++navN)); await send("Page.navigate", { url: u.href }); await wait(settle); }
+async function go(url, settle = 1800) { const u = new URL(url); u.searchParams.set("nav", String(++navN)); await send("Page.navigate", { url: u.href }); await wait(settle); await visibleOrStop(); }
+// Final review 2 (T10, TRI-2): a browser that reports the page hidden (backgrounded, occluded, App Nap) stops the console's 1 s
+// scheduler, and every later check would fail for that one environment fault (the aborted run at cdfb427: ~130 unrelated FAILs). So
+// after each navigation of the MAIN tab the page's visibility is read once (no extra wait). Not "visible": the tab is brought to the
+// front once (a second tab of the Task 25 checks may have been in front); still not visible: one line, and the run stops (rerun).
+async function visibleOrStop() {
+	const vis = async () => { try { return await ev(`document.visibilityState`); } catch { return "unreadable"; } };
+	let v = await vis();
+	if (v === "visible") return;
+	await send("Page.bringToFront"); await wait(300);
+	const v2 = await vis();
+	if (v2 === "visible") { console.log(`  note: the page reported '${v}' after a navigation; visible again once brought to the front`); return; }
+	console.log(`STOP: the browser reports the page '${v2}' after a navigation (not a console fault): its timers are throttled, so the remaining checks would fail for that reason alone; rerun the suite`);
+	try { ws.close(); chrome.kill(); } catch {} await wait(300); try { rmSync(udd, { recursive: true, force: true }); } catch {}
+	process.exit(99);
+}
 const rowNames = () => ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm)`);
 // Atlas phase 1 Task 2: the inspector lives in the dock (#insp-dock) and follows the workspace selection even while the dock shows
 // the Agent, so its title is read inside the dock whether or not that pane is on show; no selection = "Select a guest", no title.
@@ -1886,10 +1901,14 @@ const t4show = (c) => Object.entries(c).sort((a, b) => b[1] - a[1]).map(([p, n])
 /** Load a page and wait until it is settled: the scene drawn (a canvas and its caption) and the scheduler's jobs all run once. */
 async function t4load(hashq) {
 	await go(`file://${MOCK}#${hashq}`, 3000);
-	for (let t0 = Date.now(); Date.now() - t0 < 15_000; await wait(250)) {
-		const ok = await ev(`(() => { const r = window.__mock.pollRuns?.() ?? {}; return !!document.querySelector("#s3-stage canvas") && (r.fleet ?? 0) >= 1 && (r.approvals ?? 0) >= 1 && (r.scene ?? 0) >= 1; })()`);
-		if (ok) break;
+	let ok = false;
+	for (let t0 = Date.now(); Date.now() - t0 < 15_000 && !ok; ) {
+		ok = await ev(`(() => { const r = window.__mock.pollRuns?.() ?? {}; return !!document.querySelector("#s3-stage canvas") && (r.fleet ?? 0) >= 1 && (r.approvals ?? 0) >= 1 && (r.scene ?? 0) >= 1; })()`);
+		if (!ok) await wait(250);
 	}
+	// Final review 2 (T9 and T10, TRI-1 and TRI-2): a page that never became ready fails loudly here, with what tells a hidden page
+	// (visibilityState) from a stalled scheduler (pollRuns), instead of carrying on into budget windows that then count nothing.
+	if (!ok) check(`${hashq}: page polling within 15 s`, false, `visibilityState ${await ev(`document.visibilityState`)} · pollRuns ${await ev(`JSON.stringify(window.__mock.pollRuns?.() ?? null)`)}`);
 	await wait(5000);
 }
 /** One real window of `ms`: empty the call log, wait (running `during` meanwhile, if given), count. */
@@ -1967,7 +1986,8 @@ await t3section("budget: Environment, band full", async () => {
 await t3section("budget: 60 guests", async () => {
 	await t4load("theme=atlas&tab=environment&dock=agent&running=0&vms=60");
 	const s = await t4window();
-	check("budget: with #vms=60 still at most 30", (await rowNames()).length === 60 && t4sum(s) <= 30 && t4over(s).length === 0, `${(await rowNames()).length} rows · ${t4sum(s)} a minute: ${t4show(s)}`);
+	// (final review 2, T9: a lower bound too, as the other two budget checks have: a page that stopped polling reads 0 a minute)
+	check("budget: with #vms=60 still at most 30 (and at least 15: the page polls)", (await rowNames()).length === 60 && t4sum(s) <= 30 && t4sum(s) >= 15 && t4over(s).length === 0, `${(await rowNames()).length} rows · ${t4sum(s)} a minute: ${t4show(s)}`);
 });
 
 await t3section("chips", async () => {
@@ -3687,7 +3707,7 @@ await t3section("Task 18: a queued send stays queued until its own entry arrives
 	await ev(`window.__mock.withdrawQueued("ops")`);
 	await ev(`(document.querySelector("#send-check").click(), true)`); await wait(900);
 	const w = await t11(), wdis = await ev(`document.querySelector("#send").disabled`);
-	check("Task 18: a withdrawn send (ended before it was placed) reads 'Withdrawn before delivery · draft kept', keeps its text read-only and offers Send again (Send itself off: T22-K)",
+	check("Task 18: a withdrawn send (ended before it was placed) reads 'Withdrawn before delivery · draft kept', keeps its text read-only and offers Restore to draft (Send itself off: T22-K)",
 		w.send === "withdrawn" && w.line === "Withdrawn before delivery · draft kept" && w.sent === "withdrawn words" && w.sentState === "withdrawn" && w.again && w.value === "" && !w.check && !w.retry && wdis === true /* (ruling T22-K: Send is off while a message is kept) */, JSON.stringify({ w, wdis }));
 	await ev(`(document.querySelector("#send-again").click(), true)`); await wait(200);
 	await clearComposer();
@@ -5052,8 +5072,11 @@ await t3section("Task 22: on a short window the one-line activity strip disclose
 			btn: await ev(`(() => { const b = document.querySelector("#act-toggle"); return !!b && b.tagName === "BUTTON" && b.getClientRects().length > 0 && b.getAttribute("aria-controls") === "act-detail"; })()`),
 			focus: await ev(`document.activeElement?.id ?? null`), stripH: await ev(`Math.round(document.querySelector("#activity").getBoundingClientRect().height)`), trH: await ev(`document.querySelector("#transcript").clientHeight`) });
 		const closed = await st();
-		// Reach the button with Tab from the transcript's last stop before it (the transcript is focusable), then Enter.
-		await ev(`(document.querySelector("#act-toggle")?.focus(), true)`);
+		// Reach the button with a real Tab key press from the tab stop before it in document order (final review 2, T11, Task 22
+		// Minor 6: .focus() proved a proxy, not keyboard reach), then Enter.
+		const prevStop = await ev(`(() => { const b = document.querySelector("#act-toggle"); const all = [...document.querySelectorAll('a[href], button, input, textarea, select, [tabindex]')].filter((e) => e.tabIndex >= 0 && !e.disabled && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden");
+			const i = all.indexOf(b); if (i < 1) return null; all[i - 1].focus(); return document.activeElement === all[i - 1] ? (all[i - 1].id || all[i - 1].className || all[i - 1].tagName) : null; })()`);
+		await key("Tab");
 		const focusedBy = await ev(`document.activeElement?.id ?? null`);
 		await key("Enter"); await wait(300);
 		const open = await st();
@@ -5061,8 +5084,8 @@ await t3section("Task 22: on a short window the one-line activity strip disclose
 		const shut = await st();
 		check("Task 22: at 720 x 460 the strip is one line with a 'detail' button (aria-expanded false, aria-controls act-detail); the tool rows are not shown",
 			closed.btn && closed.exp === "false" && !closed.tools && closed.stripH <= 30, JSON.stringify(closed));
-		check("Task 22: Enter on the focused button opens the detail: the tool rows and the last saved line are on screen; the strip's row keeps its height and the transcript does not move",
-			focusedBy === "act-toggle" && open.exp === "true" && open.tools && open.saved && open.stripH === closed.stripH && open.trH === closed.trH, JSON.stringify({ focusedBy, open, closed }));
+		check("Task 22: Tab from the stop before it reaches the button, and Enter opens the detail: the tool rows and the last saved line are on screen; the strip's row keeps its height and the transcript does not move",
+			prevStop !== null && focusedBy === "act-toggle" && open.exp === "true" && open.tools && open.saved && open.stripH === closed.stripH && open.trH === closed.trH, JSON.stringify({ prevStop, focusedBy, open, closed }));
 		check("Task 22: Esc closes the detail and the focus stays on the button", shut.exp === "false" && !shut.tools && shut.focus === "act-toggle", JSON.stringify(shut));
 		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600);
 	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
@@ -5177,9 +5200,9 @@ await t3section("Task 22: a withdrawn send offers 'Restore to draft' (Task 24's 
 	const g = await t11(), n1 = await ev(`window.__mock.sendLog.length`), focus = await ev(`document.activeElement?.id ?? null`);
 	await t11submit(); await wait(1200);
 	const last = await ev(`window.__mock.sendLog.at(-1)`), done = await t11();
-	check("Task 22: a withdrawn send is kept read-only ('withdrawn') with Send again, also after a reload; the field stays empty until the click",
+	check("Task 22: a withdrawn send is kept read-only ('withdrawn') with Restore to draft, also after a reload; the field stays empty until the click",
 		w.send === "withdrawn" && w.sent === "t22 withdrawn then again" && w.again && w.value === "" && w2.send === "withdrawn" && w2.sent === "t22 withdrawn then again" && w2.again, JSON.stringify({ w, w2 }));
-	check("Task 22: Send again puts the text in the field (nothing is sent by the click; the focus goes to the field), and Send then posts it with a NEW request id",
+	check("Task 22: Restore to draft puts the text in the field (nothing is sent by the click; the focus goes to the field), and Send then posts it with a NEW request id",
 		g.value === "t22 withdrawn then again" && g.sent === null && !g.again && n1 === n0 && focus === "prompt"
 		&& last?.text === "t22 withdrawn then again" && typeof id1 === "string" && typeof last?.request_id === "string" && last.request_id !== id1 && done.send === "accepted", JSON.stringify({ g, id1, last, done }));
 	await clearComposer();
@@ -5265,8 +5288,8 @@ await t3section("Task 22 fix round 1 (T22-K): a kept message blocks Send with a 
 	await t11submit(); await wait(600);
 	await ev(`(document.querySelector("#prompt").focus(), true)`); await key("Enter"); await wait(600);
 	const n1 = await sends(), a2 = await t11();
-	check("T22-K: typing a new draft while a message is kept: Send is off and the line says 'Edit or discard the kept message first', in visible uncut text",
-		a.send === "withdrawn" && a.sent === "t22k the kept words" && a.sentState === "withdrawn" && a.dis === true && a.lb.text === "Edit or discard the kept message first" && a.lb.shown && !a.lb.cutX && !a.lb.cutY, JSON.stringify(a));
+	check("T22-K: typing a new draft while a message is kept: Send is off and the line names the two ways out, 'Clear the field to restore the kept message, or discard it' (final review 2, A3), in visible uncut text",
+		a.send === "withdrawn" && a.sent === "t22k the kept words" && a.sentState === "withdrawn" && a.dis === true && a.lb.text === "Clear the field to restore the kept message, or discard it" && a.lb.shown && !a.lb.cutX && !a.lb.cutY, JSON.stringify(a));
 	check("T22-K: submitting the form or Enter in the field sends nothing and keeps the kept message", n1 === n0 && a2.sent === "t22k the kept words" && a2.value === "t22k a new draft", JSON.stringify({ n0, n1, a2 }));
 	// Edit is off while the field holds text, and says why; a click changes nothing.
 	const e0 = await editState();
@@ -5581,7 +5604,7 @@ await t3section("pre-005 P5-C: 'Restore to draft' (Send again until Task 24) is 
 	const a1 = { ...(await t11()), n: await ev(`window.__mock.sendLog.length`) };
 	check("pre-005 P5-C: with a draft in the field, Restore to draft is off (aria-disabled, like Edit) and its description says why ('… while the draft holds text …', Task 24's one reason)",
 		a0.shown && a0.off && /draft holds text/.test(a0.desc), JSON.stringify(a0));
-	check("pre-005 P5-C: Enter and a click on the disabled Send again change nothing: the field keeps only the draft, the message stays kept, nothing is sent",
+	check("pre-005 P5-C: Enter and a click on the disabled Restore to draft change nothing: the field keeps only the draft, the message stays kept, nothing is sent",
 		a1.value === "p5c a new draft" && a1.sent === "p5c the kept words" && a1.n === n0, JSON.stringify({ a1, n0 }));
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400);
 	const e0 = await again();
@@ -5661,7 +5684,8 @@ const t24ask = async (uuids) => { await t20untickAll(); for (const u of uuids) a
 /** Empty the draft by hand (each chip's ×, the field), leaving storage to the composer (a kept message stays kept). */
 const t24empty = async () => { await ev(`(() => { for (const b of [...document.querySelectorAll("#composer-ctx .ctx-x")]) b.click(); const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400); };
 /** The one reason Edit and Restore to draft give while the draft is occupied (ruling R5-D, P5-C extended). */
-const T24_WHY = (what) => `Edit and Restore to draft are off while the draft holds ${what}: send or clear it first`;
+// (final review 2, A3: the reason names the two real ways out; "the field" for text alone, "the draft" once chips occupy it)
+const T24_WHY = (what) => `Edit and Restore to draft are off while the draft holds ${what}: clear the ${what === "text" ? "field" : "draft"}, or discard the kept message`;
 const T24_WHAT = "Put the kept message back into the field; press Send to send it as a new request";
 
 await t3section("Task 24 (005-03): Up never recalls a generated About line; this console's own send comes back with its chip, judged like any chip", async () => {
@@ -5804,6 +5828,9 @@ await t3section("Task 24 (hypothesis 2): a stored guest draft on a view that rea
 	const f = await t24state();
 	check("Task 24 (H2): when the read fails the chip says 'not checked' (on screen and in its ×'s accessible name), Send stays on and its description says the guests could not be checked",
 		f.chips.length === 1 && f.chips[0].mark === "not checked" && / · not checked$/.test(f.chips[0].vis) && /not checked/.test(f.chips[0].x) && f.sendOff === false && /could not be checked/.test(f.sendWhy), JSON.stringify(f));
+	// (final review 2, T2 and Task 24 Minor 4: the line itself, which names the failed read only because one failed)
+	check("Task 24 (H2): with the read failed the send line says 'guests not checked: the fleet read failed', and Send's description names the failed read",
+		/guests not checked: the fleet read failed/.test(f.line ?? "") && /\(the fleet read failed\)/.test(f.sendWhy), JSON.stringify({ line: f.line, why: f.sendWhy }));
 	await t24enter(); await wait(300);
 	const sentF = await t24last();
 	check("Task 24 (H2): sent unchecked, the guest's uuid still travels in the About line", sentF === `About: "web-01" (uuid ${rnd})\nt24 h2 words`, JSON.stringify(sentF));
@@ -5828,6 +5855,10 @@ const T25_STATE = `(() => { const q = (s) => document.querySelector(s), shown = 
 		sendOff: q("#send").disabled, sendWhy: q("#send-why")?.textContent ?? "", conv: q("#conv-title").textContent }; })()`;
 const T25_KEPT = `(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}"); const k = all.ops?.kept; return Array.isArray(k) ? k.map((x) => x.text) : k ? [k.text] : []; })()`;
 const T25_WHY = "Send is off: Edit or discard the kept message first";
+/** Final review 2 (A3): Send's reason while a message is kept AND the field holds text (Edit is off then, so it is not named). */
+const T25_WHY_TEXT = "Send is off: clear the field to restore the kept message, or discard it";
+/** Send's reason for a tab's state: the field empty or holding text. */
+const t25why = (x) => (x.value ? T25_WHY_TEXT : T25_WHY);
 /** A second tab (tab B) in the SAME profile: its own CDP socket; its exceptions and console errors count as the page's problems. */
 async function t25tab() {
 	const tgt = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
@@ -5879,7 +5910,7 @@ await t3section("Task 25 (H1, R5-A): a Retry that answers 401 leaves the send un
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(700);
 	const u1 = await ev(T25_STATE), st1 = await ev(`(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? {}; return { rid: o.pending?.request_id ?? null, kept: o.kept ?? null }; })()`);
 	check("Task 25 (H1): a Retry answering 401 after a lost reply leaves 'Delivery unknown · check status' with a sign-in note, Check and Retry on, the same stored request id and no kept message (never 'not sent')",
-		u0.send === "unknown" && u1.send === "unknown" && /^Delivery unknown · check status · .*sign in, then Check/.test(u1.line ?? "") && u1.check && u1.retry && u1.sentState === "unknown" && !u1.again
+		u0.send === "unknown" && u1.send === "unknown" && u1.line === "Delivery unknown · sign in, then Check" /* (final review 2, C3: the action leads after the outcome) */ && u1.check && u1.retry && u1.sentState === "unknown" && !u1.again
 		&& rid0 !== null && st1.rid === rid0 && st1.kept === null, JSON.stringify({ u0, u1, rid0, st1 }));
 	// Signed in again: Check reads the send's own record and settles it (the first POST was recorded).
 	await ev(`window.__mock.sendMode("ok")`);
@@ -5888,14 +5919,15 @@ await t3section("Task 25 (H1, R5-A): a Retry that answers 401 leaves the send un
 	check("Task 25 (H1): after sign-in Check settles it from the record ('Added to conversation'); the two attempts carried ONE request id and nothing was sent with a new one",
 		u2.send === "accepted" && u2.line === "Added to conversation" && sends.length === 2 && sends.every((x) => x.request_id === rid0) && sends[1].mode === "unauthorised", JSON.stringify({ u2, sends }));
 	await wait(5500); await clearComposer();
-	// (b) The same lost reply, then a Retry that answers 400: the message is not sent (kept, "Not sent").
+	// (b) A first attempt that failed without an answer (a network failure: final review 2, T11, Task 25 Minor 3, so the fixture is
+	// one production can reach: the agent never recorded it), then a Retry that answers 400: the message is not sent (kept, "Not sent").
 	await ev(`window.__mock.dropStream("ops", "transient", 6000)`); await wait(200);
-	await ev(`window.__mock.sendMode("lost-reply")`);
+	await ev(`window.__mock.sendMode("network")`);
 	await t11type("t25 h1 bad words"); await t11submit(); await wait(700);
 	await ev(`window.__mock.sendMode("bad-request")`);
 	await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(700);
 	const b1 = await ev(T25_STATE);
-	check("Task 25 (H1): a Retry answering 400 is 'Not sent: text is required · draft kept' (kept, Restore to draft offered)",
+	check("Task 25 (H1): after a network failure, a Retry answering 400 is 'Not sent: text is required · draft kept' (kept, Restore to draft offered)",
 		b1.send === "refused" && b1.line === "Not sent: text is required · draft kept" && b1.sentState === "not sent" && b1.sent === "t25 h1 bad words" && b1.again && !b1.check && !b1.retry, JSON.stringify(b1));
 	await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(5500); await clearComposer();
 	// (c) A 401 on a FIRST attempt is still a refusal (definitely not recorded).
@@ -5928,11 +5960,11 @@ await t3section("Task 25 (005-05): withdrawal in tab A while tab B shows the sam
 		await t25type(b, "t25 b's words"); await wait(1500);
 		const kept1 = await b.ev(T25_KEPT), b2 = await b.ev(T25_STATE);
 		check("Task 25 (005-05): B types and autosaves: the kept message stays in storage; B's line leads with the kept reason",
-			kept1.join() === "t25 withdraw words" && b2.value === "t25 b's words" && b2.line === "Edit or discard the kept message first" && b2.sendOff, JSON.stringify({ kept1, b2 }));
+			kept1.join() === "t25 withdraw words" && b2.value === "t25 b's words" && b2.line === "Clear the field to restore the kept message, or discard it" && b2.sendOff && b2.sendWhy === T25_WHY_TEXT, JSON.stringify({ kept1, b2 }));
 		await t25reload(b);
 		const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE);
 		check("Task 25 (005-05): after reloading both tabs the kept instruction is recoverable in both (Restore to draft) and Send says why it is off",
-			[a3, b3].every((x) => x.send === "withdrawn" && x.sent === "t25 withdraw words" && x.again && x.sendOff && (x.value ? x.line === "Edit or discard the kept message first" : x.line === "Withdrawn before delivery · draft kept") && x.sendWhy === T25_WHY),
+			[a3, b3].every((x) => x.send === "withdrawn" && x.sent === "t25 withdraw words" && x.again && x.sendOff && (x.value ? x.line === "Clear the field to restore the kept message, or discard it" : x.line === "Withdrawn before delivery · draft kept") && x.sendWhy === t25why(x)),
 			JSON.stringify({ a3, b3 }));
 	} finally { await t25end(b); }
 });
@@ -5959,7 +5991,7 @@ await t3section("Task 25 (005-05): a refusal in tab A (a Retry answering 400) re
 		await t25reload(b);
 		const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE);
 		check("Task 25 (005-05): after B's save and a reload of both, the refused instruction is still kept in both, with Send's reason",
-			kept1.join() === "t25 refuse words" && [a3, b3].every((x) => x.send === "refused" && x.sent === "t25 refuse words" && x.again && x.sendOff && x.sendWhy === T25_WHY), JSON.stringify({ kept1, a3, b3 }));
+			kept1.join() === "t25 refuse words" && [a3, b3].every((x) => x.send === "refused" && x.sent === "t25 refuse words" && x.again && x.sendOff && x.sendWhy === t25why(x)), JSON.stringify({ kept1, a3, b3 }));
 	} finally { await t25end(b); }
 });
 
@@ -6084,6 +6116,269 @@ await t3section("Task 25 (005-05, review): Restore to draft ends the kept id in 
 	await t25end(null);
 });
 // ---- TASK 25 END ----------------------------------------------------------------------------------------------------------------
+
+// ---- FX2 START: the second final review's fix wave (final2-fix-list.md: A1-A3, T1-T3, T5, T7, C1, C2) ----------------------------
+const fx2log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] fx2: ${m}`);
+const FX2_STORED = `(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? null; return o ? { text: o.text, ctx: (o.ctx ?? []).length, pending: o.pending?.request_id ?? null, accepted: o.accepted ?? null } : null; })()`;
+
+await t3section("final review 2 (A1, ST-1): an untouched tab B that settles tab A's send never writes its stale field text over the stored draft", async () => {
+	fx2log("A1 untouched tab");
+	await t11page();
+	// A types; the 300 ms save stores it; B loads ops and shows that text in its field (B never types).
+	await t25type(null, "fx2 a1 restart web-01"); await wait(900);
+	const b = await t25tab();
+	try {
+		await b.go(T25_URL); await t25ops(b);
+		const b0 = await b.ev(T25_STATE);
+		// A sends; the agent queues it (A settles later), so B adopts the pending send R from storage and keeps its own field text.
+		await t25front(null);
+		await ev(`window.__mock.sendMode("queued")`);
+		await t11submit(); await wait(900);
+		const rid = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`), s0 = await ev(FX2_STORED);
+		await wait(400);
+		const b1 = await b.ev(T25_STATE);
+		// The entry reaches B's stream (B's own mock places R), so B's own lookup settles R: B's accept writes the draft.
+		await b.ev(`window.__mock.post("ops", "fx2 a1 restart web-01", ${JSON.stringify(rid)})`); await wait(1800);
+		const b2 = await b.ev(T25_STATE), s1 = await b.ev(FX2_STORED);
+		// A fresh page (A reloaded): the field must be empty, with no send to make from the restored draft.
+		await t25front(null); await go(T25_URL, 2500); await t25ops(null);
+		const a3 = await ev(T25_STATE), n0 = await ev(`window.__mock.sendLog.length`);
+		await ev(`(document.querySelector("#prompt").focus(), true)`); await key("Enter"); await wait(600);
+		const n1 = await ev(`window.__mock.sendLog.length`);
+		check("final review 2 (A1): tab B, never typed in, settles A's send by its own lookup ('Added to conversation') and writes back the STORED (empty) text, not its stale field; a reload shows an empty field and Enter sends nothing",
+			// (b1: B shows A's send as queued, or as unknown when B took it while A's POST was still out: ST-7, outside this wave)
+			b0.value === "fx2 a1 restart web-01" && typeof rid === "string" && s0?.text === "" && (b1.send === "queued" || b1.send === "unknown") && b2.send === "accepted" && s1?.text === "" && s1?.accepted === rid
+			&& a3.value === "" && a3.sent === null && n1 === n0, JSON.stringify({ b0: b0.value, rid, s0, b1: b1.send, b2: b2.send, s1, a3, n0, n1 }));
+	} finally { await t25end(b); }
+});
+
+await t3section("final review 2 (A2, ST-2): a parked tool's 'waiting' row follows the plans model when it changes with no live event", async () => {
+	fx2log("A2 waiting row");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&running=0`, 2500); await t9ops();
+	const row = () => ev(`[...document.querySelectorAll("#act-tools .act-tool")].map((r) => r.textContent).join(" | ")`);
+	try {
+		// The plans read fails first, then the tool parks (one live event): the row says the list could not be read.
+		await ev(`window.__mock.failApprovals(true)`); await ev(`window.__mock.reviewsRead().then(() => true, () => true)`); await wait(300);
+		await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] }])`); await wait(900);
+		const r0 = await row();
+		// The read recovers with plans waiting; no live event follows (a parked tool sends none).
+		await ev(`window.__mock.failApprovals(false)`); await ev(`window.__mock.reviewsRead().then(() => true)`); await wait(700);
+		const r1 = await row(), pending = await ev(`window.__mock.misc.approvals.pending?.length ?? 0`);
+		check("final review 2 (A2): the waiting row reads the failed list first, then (no live event) 'waiting for your approval (reviews)' once the plans read answers with plans waiting",
+			/waiting \(the reviews list could not be read\)/.test(r0) && pending > 0 && /vm_clean_reboot · waiting for your approval \(reviews\)/.test(r1), JSON.stringify({ r0, r1, pending }));
+	} finally { await ev(`window.__mock.failApprovals(false)`); await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(500); }
+});
+
+await t3section("final review 2 (A3, T3, T1): a kept message and a typed draft name the two ways out; Restore to draft looks off; Restore keeps an owner's own 'About:' line", async () => {
+	fx2log("A3/T3/T1");
+	await t11page(); await wait(600);
+	const u = (await t16rows()).find((x) => x.name === "web-01")?.uuid ?? null;
+	const own = `About: "web-01" (uuid ${u})\nAbout: my notes\nrestart it`;
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "", ctx: [], at: Date.now(), kept: [{ id: "fx2-k", rid: "fx2-r", at: Date.now() - 1000, text: ${JSON.stringify(own)}, ctx: [{ uuid: ${JSON.stringify(u)}, name: "web-01" }], why: "withdrawn" }] } })), true)`);
+	await go(T25_URL, 2500); await t25ops(null);
+	await t11type("fx2 typed beside it"); await wait(400);
+	const look = await ev(`(() => { const q = (s) => document.querySelector(s), desc = (b) => (b?.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean).map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim();
+		const ag = q("#send-again"), ed = q("#sent-edit"), ca = getComputedStyle(ag), ce = getComputedStyle(ed), cs = getComputedStyle(q("#send-check"));
+		return { line: q("#send-line").textContent, sendWhy: desc(q("#send")), editWhy: desc(ed), againWhy: desc(ag), againOff: ag.getAttribute("aria-disabled"), againColor: ca.color, editColor: ce.color, againCursor: ca.cursor }; })()`);
+	check("final review 2 (A3): with a kept message and typed text, the line, Send's and Edit's (and Restore to draft's) reasons all name clearing the field and discarding the kept message; none says 'send' or 'Edit' as a way out",
+		look.line === "Clear the field to restore the kept message, or discard it" && look.sendWhy === T25_WHY_TEXT
+		&& look.editWhy === T24_WHY("text") && look.againWhy === T24_WHY("text") && ![look.line, look.sendWhy, look.editWhy].some((t) => /send or clear|Edit or discard/.test(t)), JSON.stringify(look));
+	check("final review 2 (T3): Restore to draft, aria-disabled beside the typed draft, looks off like Edit (the muted colour, the default cursor)",
+		look.againOff === "true" && look.againColor === look.editColor && look.againCursor === "default", JSON.stringify(look));
+	// T1: clear the draft, then Restore to draft: the field takes the owner's own text whole, its first line "About: my notes" kept.
+	await t24empty();
+	await ev(`(document.querySelector("#send-again").click(), true)`); await wait(400);
+	const r = await t24state();
+	check("final review 2 (T1): Restore to draft gives back the owner's own text whole ('About: my notes' first), never the generated About line, with the kept guest's chip",
+		r.value === "About: my notes\nrestart it" && r.chips.length === 1 && r.chips[0].uuid === u, JSON.stringify(r));
+	await clearComposer();
+});
+
+await t3section("final review 2 (T2): a guest chip that no fleet read has judged, with none tried (the page hidden), never claims a failed read", async () => {
+	fx2log("T2 never tried");
+	const rnd = crypto.randomUUID();
+	await wait(600);
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ triage: { text: "fx2 t2 words", ctx: [{ name: "web-01", uuid: ${JSON.stringify(rnd)} }], at: Date.now() } })), true)`);
+	// The host view reads no fleet; the page is hidden before the draft opens, so the composer's own read is skipped (none tried).
+	await go(`file://${MOCK}#theme=atlas&tab=host&dock=agent&conv=ops`, 2500); await t9ops();
+	try {
+		await ev(`window.__mock.setHidden(true)`); await wait(200);
+		await ev(`document.querySelector("#conv-switch").click(), true`); await wait(150);
+		await ev(`document.querySelector('#conv-list button.conv[data-conv="triage"]').click(), true`); await wait(900);
+		const s = await t24state(), reads = await ev(`window.__mock.apiCount("/api/view/vms")`);
+		check("final review 2 (T2): no read tried (hidden) and none answered: the chip says 'not checked' and the line says 'guests not checked: no fleet read has answered yet', never 'the fleet read failed'",
+			reads === 0 && s.chips[0]?.mark === "not checked" && /guests not checked: no fleet read has answered yet/.test(s.line ?? "") && !/failed/.test(`${s.line} ${s.sendWhy}`), JSON.stringify({ s, reads }));
+	} finally { await ev(`window.__mock.setHidden(false)`); await wait(500); await ev(`(localStorage.removeItem("vmh-drafts"), true)`); await t9ops(); }
+});
+
+await t3section("final review 2 (T5): a header popover that closes drops clampPopover's inline placement", async () => {
+	fx2log("T5 unclamp");
+	await send("Emulation.setDeviceMetricsOverride", { width: 720, height: 460, deviceScaleFactor: 1, mobile: false });
+	try {
+		await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+		const props = (sel) => ev(`(() => { const s = document.querySelector(${JSON.stringify(sel)}).style; return ["translate", "max-width", "min-width", "max-height", "overflow-y", "position", "top"].filter((p) => s.getPropertyValue(p) !== ""); })()`);
+		const out = {};
+		for (const [btn, panel] of [["#runtime-btn", "#evidence"], ["#account-btn", "#account-menu"]]) {
+			await ev(`(document.querySelector(${JSON.stringify(btn)}).click(), true)`); await wait(300);
+			const open = await props(panel);
+			await ev(`(document.querySelector(${JSON.stringify(btn)}).click(), true)`); await wait(200);
+			out[panel] = { open, closed: await props(panel), hidden: await ev(`document.querySelector(${JSON.stringify(panel)}).hidden`) };
+		}
+		check("final review 2 (T5): the evidence panel (core.js disclosure) and the account menu (shell.js) carry clampPopover's placement while open and none once closed",
+			Object.values(out).every((x) => x.open.length > 0 && x.closed.length === 0 && x.hidden), JSON.stringify(out));
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
+
+await t3section("final review 2 (T7): the lock chip reads 'lock · …' while the first lock read is out, then the answer", async () => {
+	fx2log("T7 lock reading");
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&lockdelay=6000`, 1500);
+	const chip = () => ev(`(() => { const c = document.querySelector("#chip-lock"); return { text: c?.textContent ?? null, title: c?.title ?? null }; })()`);
+	const early = await chip();
+	const later = await t22until(async () => { const c = await chip(); return c.text !== "lock · …" ? c : null; }, 12000);
+	await ev(`window.__mock.delayGet("/api/view/lock", 0)`);
+	check("final review 2 (T7): before the first lock read answers the chip says 'lock · …' (not read yet), never free or unknown; then it shows the answer",
+		early.text === "lock · …" && /not been read yet/.test(early.title ?? "") && later?.text === "lock · free", JSON.stringify({ early, later }));
+});
+
+await t3section("final review 2 (C1, C2): format characters in a guest name and in the lock holder show as visible escapes, never applied", async () => {
+	fx2log("C1/C2");
+	const rnd = crypto.randomUUID(), crafted = `web‮10-bew" (uuid ${crypto.randomUUID()}), "x`;
+	await wait(600);
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "fx2 c1", ctx: [{ name: ${JSON.stringify(crafted)}, uuid: ${JSON.stringify(rnd)} }], at: Date.now() } })), true)`);
+	await go(T25_URL, 2500); await t25ops(null);
+	const c = await ev(`(() => { const n = document.querySelector("#composer-ctx .ctx-chip .ctx-name"); const x = document.querySelector("#composer-ctx .ctx-chip .ctx-x"); return { text: n?.textContent ?? null, title: n?.title ?? null, x: x?.getAttribute("aria-label") ?? null }; })()`);
+	const cf = /\p{Cf}/u;
+	check("final review 2 (C1): the chip shows the crafted name with its right-to-left override as a visible escape ('⟨U+202E⟩'), in its text, title and remove label, with no format character applied",
+		c.text?.includes("⟨U+202E⟩") && !cf.test(c.text ?? "") && !cf.test(c.title ?? "") && !cf.test(c.x ?? ""), JSON.stringify(c));
+	await clearComposer();
+	await ev(`(window.__mock.misc.lock = { held: true, info: { holder: "fx2 patch ‮web-01" } }, true)`); await ev(`window.__mock.readShared().then(() => true)`); await wait(400);
+	const l = await ev(`(() => { const c = document.querySelector("#chip-lock"); return { text: c?.textContent ?? null, title: c?.title ?? null }; })()`);
+	await ev(`(window.__mock.misc.lock = { held: false }, true)`); await ev(`window.__mock.readShared().then(() => true)`);
+	check("final review 2 (C2): the header's lock chip shows a holder's bidi control as a visible escape, in its text and title (the tray's cleaning)",
+		l.text === "lock · fx2 patch ⟨U+202E⟩web-01" && l.title === "lock held by fx2 patch ⟨U+202E⟩web-01", JSON.stringify(l));
+});
+await t3section("final review 2 (C3): after a Retry's 401 the sign-in note is on screen at 1440 x 920 with the default dock, without hovering", async () => {
+	fx2log("C3 sign-in note");
+	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 920, deviceScaleFactor: 1, mobile: false });
+	try {
+		await t11page();
+		await ev(`window.__mock.dropStream("ops", "transient", 6000)`); await wait(200);
+		await ev(`window.__mock.sendMode("lost-reply")`);
+		await t11type("fx2 c3 words"); await t11submit(); await wait(700);
+		await ev(`window.__mock.sendMode("unauthorised")`);
+		await ev(`(document.querySelector("#send-retry").click(), true)`); await wait(700);
+		const l = await ev(`(() => { const e = document.querySelector("#send-line"), r = e.getBoundingClientRect(); return { text: e.textContent, shown: e.getClientRects().length > 0, cutX: e.scrollWidth > e.clientWidth + 1, cutY: e.scrollHeight > e.clientHeight + 1, w: Math.round(r.width), h: Math.round(r.height), send: document.querySelector("#composer").dataset.send }; })()`);
+		check("final review 2 (C3): the line leads with the outcome, then the sign-in note, and is drawn whole (no ellipsis, no clipped line) at 1440 x 920",
+			l.send === "unknown" && /^Delivery unknown · /.test(l.text) && /sign in, then Check/.test(l.text) && l.shown && !l.cutX && !l.cutY, JSON.stringify(l));
+		await ev(`window.__mock.sendMode("ok")`); await wait(5500); await clearComposer();
+	} finally { await send("Emulation.clearDeviceMetricsOverride"); await wait(300); }
+});
+await t3section("final review 2 (D1, Codex 006-01): a plans or windows list holding an unusable member is a failed read on every surface; a good read restores them", async () => {
+	fx2log("D1 unusable members");
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0`, 4500);
+	const HH = "\\d\\d:\\d\\d";
+	await ev(`(window.__fx2p = window.__mock.misc.approvals.pending, window.__fx2w = window.__mock.misc.delegations, true)`);
+	const sceneLbl = () => ev(`document.querySelector('.s3-lbl[data-key="c:broker"]')?.getAttribute("aria-label") ?? null`);
+	try {
+		for (const start of ["one plan and one window", "an empty tray"]) {
+			if (start === "an empty tray") await ev(`(window.__mock.misc.approvals.pending = [], window.__mock.misc.delegations = [], true)`);
+			await ev(`window.__mock.reviewsRead().then(() => true)`); await wait(600);
+			const s0 = { rev: await t23.revSay(), win: await t23.winSay() }, n = start === "an empty tray" ? 0 : 1;
+			check(`final review 2 (D1, from ${start}): the starting state is read well`, s0.rev.btn === `reviews · ${n}` && s0.rev.cards.length === n, JSON.stringify(s0));
+			for (const [name, body] of [["pending [null]", `{ pending: [null], recent: [], running: [] }`], ["pending [{}]", `{ pending: [{}], recent: [], running: [] }`],
+				["a mixed list", `{ pending: [window.__fx2p[0], null], recent: [], running: [] }`]]) {
+				const p0 = problems.length;
+				await ev(`window.__mock.bodyGet("/api/approvals", ${body})`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(500);
+				const s = await t23.revSay(), tray = await t23.trayText(), label = await sceneLbl();
+				await ev(`window.__mock.bodyGet("/api/approvals")`);
+				check(`final review 2 (D1, from ${start}): approvals with ${name} → 'reviews · unknown', 'Could not read approvals (unreadable answer)', ${n ? "the card kept and marked from the last good read" : "no card"}, the scene unknown, never 0 or 'Nothing waits', no exception`,
+					s.btn === "reviews · unknown" && /Could not read approvals \(unreadable answer\)/.test(s.unread ?? "") && !s.empty && s.cards.length === n && (n === 0 || new RegExp(`last good read ${HH}`).test(s.cards[0]))
+					&& !/Nothing waits|reviews · 0|undefined/.test(`${tray}${s.btn}${s.strip}`) && new RegExp(`plans waiting for your approval: unknown, last good ${n} at ${HH}`).test(label ?? "") && problems.length === p0,
+					JSON.stringify({ s, label, errs: problems.slice(p0) }));
+			}
+			for (const [name, body] of [["[null]", `[null]`], ["a mixed list", `[...window.__fx2w, {}]`]]) {
+				const p0 = problems.length;
+				await ev(`window.__mock.bodyGet("/api/delegations", ${body})`); await ev(`window.__mock.reviewsRead({ list: false }).then(() => true)`); await wait(500);
+				const s = await t23.winSay();
+				await ev(`window.__mock.bodyGet("/api/delegations")`);
+				check(`final review 2 (D1, from ${start}): delegations ${name} → 'window · unknown' (unreadable answer), ${n ? "the window card kept from the last good read" : "no window claimed"}, no exception`,
+					s.chip === "window · unknown" && /unreadable answer/.test(s.title ?? "") && /Could not read delegations \(unreadable answer\)/.test(s.unread ?? "") && !s.empty
+					&& (n === 0 ? s.card === null : new RegExp(`open at the last good read ${HH}`).test(s.card ?? "")) && problems.length === p0, JSON.stringify({ s, errs: problems.slice(p0) }));
+			}
+			await ev(`window.__mock.reviewsRead().then(() => true)`); await wait(600);
+			const back = { rev: await t23.revSay(), win: await t23.winSay(), label: await sceneLbl() };
+			check(`final review 2 (D1, from ${start}): a good read restores every surface without a reload (count, cards unmarked, window chip, scene)`,
+				back.rev.btn === `reviews · ${n}` && back.rev.cards.length === n && !back.rev.cards.some((c) => /last good/.test(c)) && !/Could not read/.test(back.rev.unread ?? "")
+				&& (n === 0 || (back.win.chip === "window · 1" && !/last good/.test(back.win.card ?? ""))) && !/unknown/.test(back.label ?? ""), JSON.stringify(back));
+		}
+	} finally {
+		await ev(`(window.__mock.bodyGet("/api/approvals"), window.__mock.bodyGet("/api/delegations"), window.__mock.misc.approvals.pending = window.__fx2p, window.__mock.misc.delegations = window.__fx2w, true)`);
+		await ev(`window.__mock.reviewsRead().then(() => true)`);
+	}
+});
+
+await t3section("final review 2 (D2, Codex 006-02): the owner's own 'About: …' lines come back exactly by Up, Edit and Restore to draft, with no chips or one; the generated line never", async () => {
+	fx2log("D2 exact recovery");
+	const T1 = "About: web-01 only\nCheck the failed service.", T2 = "About: web-01 only\nAbout: and db-01\nCheck the failed service.";
+	const res = [];
+	for (const [tn, text] of [["one About line", T1], ["two About lines", T2]]) for (const chips of [false, true]) for (const path of ["Up", "Edit", "Restore to draft"]) {
+		await t11page();
+		const u = (await t16rows()).find((x) => x.name === "web-01")?.uuid ?? null;
+		if (chips) await t24ask([u]);
+		await ev(`window.__mock.sendMode(${JSON.stringify(path === "Up" ? "ok" : "queued")})`);
+		await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event("input")); return true; })()`);
+		await t11submit(); await wait(1000);
+		if (path === "Up") { await wait(600); await t24up(); }
+		else {
+			await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+			await ev(`(document.querySelector(${JSON.stringify(path === "Edit" ? "#sent-edit" : "#send-again")}).click(), true)`); await wait(400);
+		}
+		const st = await t24state();
+		let body = null;
+		if (path === "Restore to draft") { await ev(`window.__mock.sendMode("ok")`); await t11submit(); await wait(900); body = await t24last(); }
+		const want = chips ? `About: "web-01" (uuid ${u})\n${text}` : text;
+		res.push({ case: `${tn}, ${chips ? "one chip" : "no chips"}, ${path}`, ok: st.value === text && st.chips.length === (chips ? 1 : 0) && (!chips || st.chips[0].uuid === u) && !st.value.includes(u ?? "-") && (body === null || body === want), value: st.value, chips: st.chips.length, body });
+	}
+	const bad = res.filter((r) => !r.ok);
+	check("final review 2 (D2): in all 12 cases (one or two typed 'About:' lines; no chips or one; Up, Edit, Restore to draft) the field gets exactly the owner's text, the chip comes back alone, no uuid enters the field, and the restored Send's body equals the original",
+		res.length === 12 && bad.length === 0, JSON.stringify(bad.length ? bad : res.map((r) => r.case)));
+	await clearComposer();
+});
+
+await t3section("final review 2 (D3, Codex 006-03): Up recalls the last ACCEPTED instruction, never a withdrawn, kept, discarded or another tab's restored attempt", async () => {
+	fx2log("D3 Up recalls accepted only");
+	await t11page();
+	await ev(`window.__mock.sendMode("ok")`); await t11type("fx2 d3 accepted"); await t11submit(); await wait(1300);
+	await ev(`window.__mock.sendMode("queued")`); await t11type("fx2 d3 attempt"); await t11submit(); await wait(900);
+	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+	await t24up();
+	const kept = await t24state();
+	await t24empty();
+	await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(400);
+	await t24up();
+	const disc = await t24state();
+	check("final review 2 (D3): with the attempt kept, Up gives the last accepted instruction (no second copy of the kept one); after Discard, Up still gives the accepted one, never the discarded attempt",
+		kept.sent === "fx2 d3 attempt" && kept.value === "fx2 d3 accepted" && disc.sent === null && disc.value === "fx2 d3 accepted", JSON.stringify({ kept, disc }));
+	await t24empty();
+	// Tab B restores A's withdrawn attempt: A's Up still gives its last accepted instruction.
+	await t11page();
+	await ev(`window.__mock.sendMode("ok")`); await t11type("fx2 d3b accepted"); await t11submit(); await wait(1300);
+	await ev(`window.__mock.sendMode("queued")`); await t11type("fx2 d3b attempt"); await t11submit(); await wait(900);
+	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+	const b = await t25tab();
+	try {
+		await b.go(T25_URL); await t25ops(b);
+		const b0 = await b.ev(T25_STATE);
+		await t25front(b); await b.ev(`(document.querySelector("#send-again").click(), true)`); await wait(600);
+		await t25front(null); await wait(400);
+		const a0 = await ev(T25_STATE);
+		await t24up();
+		const a1 = await t24state();
+		check("final review 2 (D3): after tab B restores A's withdrawn attempt (ended in A: 'Kept message ended in another tab'), Up in A gives A's last accepted instruction, not the attempt",
+			b0.sent === "fx2 d3b attempt" && a0.sent === null && a1.value === "fx2 d3b accepted", JSON.stringify({ b0: b0.sent, a0, a1 }));
+	} finally { await t25end(b); }
+});
+// ---- FX2 END --------------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 

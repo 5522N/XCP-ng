@@ -49,6 +49,9 @@ if (hash.size) {
 	// Atlas Task 19 (Codex 004-01): lockfail=1 makes the lock view answer 502 from the very first read, so the first-load failure
 	// (no good read yet) can be seen: every reader must say "unknown (never read)", never "free".
 	if (hash.get("lockfail") === "1") getSeam.fail.set("/api/view/lock", 502);
+	// Final review 2 (T7): lockdelay=MS holds the lock view's reads that long from the very first one, so the header's reading state
+	// "lock · …" (no read answered, none failed) can be seen.
+	if (/^[0-9]{3,5}$/.test(hash.get("lockdelay") ?? "")) getSeam.delay.set("/api/view/lock", Number(hash.get("lockdelay")));
 	// Atlas Task 22 (carried from Task 19's review): apprdelay=MS holds the reviews list's reads that long from the very first one,
 	// and delegfail=1 makes the delegated windows answer 502 from the start, so a source that has never answered can be seen
 	// beside one that failed ("Not read yet: approvals", the header's "reviews · …").
