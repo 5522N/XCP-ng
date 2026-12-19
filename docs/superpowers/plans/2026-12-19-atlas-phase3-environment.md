@@ -148,7 +148,9 @@ at `/private/tmp/claude-501/s/524177001839/scratchpad/atlas/spike3d/NOTES.md`.
   - scene3d-test:
     - a combined-state fixture shows zero, max, missing, halted, fault and missing+fault together at Top and Front;
     - each block's label text carries its state word, and the `#s3-summary` text names every state;
-    - the metric chooser switches fills and is remembered across reload.
+    - the metric chooser switches fills and is remembered across reload;
+    - at 60 guests in Top view, colliding labels fold into a counted group button ("+N") whose list keeps every state word and age,
+      reachable by Tab.
 - [ ] **Step 3: Run them.** Expected: FAIL.
 - [ ] **Step 4: Implement.** Glass: per the spike's notes, tint lerped 80 % to white, attenuation distance 9, fill in the lane colour.
   Hatch: an alpha-tested stripe canvas texture. Ghost: dashed `LineSegments`, no shadow.
@@ -202,6 +204,7 @@ at `/private/tmp/claude-501/s/524177001839/scratchpad/atlas/spike3d/NOTES.md`.
   - "under reduced motion the preset is applied in one frame";
   - "a data tick never changes the camera matrix" (shift the mock clock, then compare);
   - "hover draws an outline and the block's y does not change";
+  - "the hover tooltip shows name, power, metric with its age, and issue";
   - "select shows the ring once; under reduced motion the ring has no animation";
   - "the list toggle shows every guest with state words; typing filters; Enter on a row selects that uuid in the table";
   - "a forced WebGL failure shows the callout 'map unavailable: <reason> · the table below has every guest'".
