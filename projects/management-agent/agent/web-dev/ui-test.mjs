@@ -6385,6 +6385,278 @@ await t3section("final review 2 (D3, Codex 006-03): Up recalls the last ACCEPTED
 });
 // ---- FX2 END --------------------------------------------------------------------------------------------------------------------
 
+// ---- TASK 26 START: drafts across tabs say what was sent and lose nothing (Codex 007-01, 007-02, 007-03; rulings R7-A, R7-B, R7-C)
+// R7-A (it withdraws R5-E's last-writer-wins for the draft TEXT): a tab that learns another tab's send was accepted compares its OWN
+// draft with what was sent (text, chips, guests left out): the same → its field clears ("Sent from another tab", Enter sends nothing,
+// Up recalls it); different → kept, "Not sent. Another tab sent “…”". The stored draft carries a revision; a tab with its own change
+// that finds the stored draft changed under it parks the other draft as one kept, unsent entry ("Unsent draft from another tab")
+// before it writes its own; Send's clear empties the stored draft only while it holds what was sent. R7-B: Up from the transcript
+// leaves a generated-looking first line out VISIBLY ("Left out: …", Put it back). R7-C: cached plan and window cards show the recorded
+// deadline, not a live countdown. Two REAL tabs as in Task 25; with sharedstore=1 both mocks share one request store (mock-api.js),
+// so a second POST from tab B would be visible in the shared log end to end.
+const t26log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] t26: ${m}`);
+const T26_URL = `file://${MOCK}#theme=atlas&tab=fleet&dock=agent&sharedstore=1`;
+/** The composer as a tab shows it (Task 26's fields): the field, the line and its title (the full words), Send, the kept box, the chips
+ *  by uuid, the omission line and the recall's left-out line. */
+const T26_STATE = `(() => { const q = (s) => document.querySelector(s), shown = (s) => { const e = q(s); return !!e && !e.hidden && e.getClientRects().length > 0; };
+	const desc = (b) => (b?.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean).map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim();
+	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, title: q("#send-line").title,
+		sent: shown("#sent-box") ? q("#sent-text").value : null, sentState: shown("#sent-box") ? q("#sent-state").textContent : null, sentLabel: q("#sent-text").getAttribute("aria-label"),
+		again: shown("#send-again"), againOff: q("#send-again").getAttribute("aria-disabled") === "true", againWhy: desc(q("#send-again")),
+		sendOff: q("#send").disabled, sendWhy: desc(q("#send")), chips: [...document.querySelectorAll("#composer-ctx .ctx-chip")].map((c) => c.dataset.uuid ?? c.querySelector(".ctx-name")?.textContent ?? null),
+		more: q("#composer-ctx .ctx-more")?.textContent ?? null, omit: shown("#recall-omit") ? q("#recall-omit-text")?.textContent ?? null : null, omitFull: q("#recall-omit-full")?.textContent ?? null,
+		putBack: shown("#recall-putback"), conv: q("#conv-title").textContent }; })()`;
+/** The stored draft of ops as the composer wrote it (text, chips and left-out guests by uuid, revision, kept entries, the marker). */
+const T26_STORED = `(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? null; if (!o) return null; const ids = (a) => (a ?? []).map((c) => c.uuid ?? c.name);
+	return { text: o.text, ctx: ids(o.ctx), left: ids(o.left), rev: o.rev ?? null, kept: (o.kept ?? []).map((k) => ({ why: k.why, text: k.text, ctx: ids(k.ctx), left: ids(k.left) })), accepted: o.accepted ?? null }; })()`;
+/** Measure a line for the fit rule: its text, whether it is cut sideways or below, and how many lines it takes. */
+const T26_FIT = (sel) => `(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e || e.hidden || !e.getClientRects().length) return null; const cs = getComputedStyle(e), lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5;
+	return { text: e.textContent, w: e.clientWidth, cutX: e.scrollWidth > e.clientWidth + 1, cutY: e.scrollHeight > e.clientHeight + 1, lines: Math.round(e.clientHeight / lh) }; })()`;
+/** The fit rule at the default dock (1440 x 900, the suite's window) and at 1440 x 920: drawn whole, in at most two lines. */
+async function t26fit(x, sel) {
+	const s = x ? x.send : send, e = x ? x.ev : ev, out = {};
+	for (const [w, hh] of [[1440, 900], [1440, 920]]) { await s("Emulation.setDeviceMetricsOverride", { width: w, height: hh, deviceScaleFactor: 1, mobile: false }); await wait(300); out[`${w}x${hh}`] = await e(T26_FIT(sel)); }
+	await s("Emulation.clearDeviceMetricsOverride"); await wait(250);
+	return out;
+}
+/** …and it is the expected line (`re`), so a check can never pass on some other text that happens to fit. */
+const t26fits = (f, re) => Object.values(f).every((m) => m && re.test(m.text) && !m.cutX && !m.cutY && m.lines >= 1 && m.lines <= 2);
+/** A real key press in a tab (`x` null: the main tab). */
+async function t26key(x, k) {
+	const s = x ? x.send : send, [code, text] = KEYS[k] ?? [k.toUpperCase().charCodeAt(0), k];
+	await s("Input.dispatchKeyEvent", { type: "keyDown", key: k, windowsVirtualKeyCode: code, text: text || undefined });
+	await s("Input.dispatchKeyEvent", { type: "keyUp", key: k, windowsVirtualKeyCode: code }); await wait(150);
+}
+/** Set a tab's field to `text` as the owner's typing would (an input event), so it is saved 300 ms later. */
+const t26set = (x, text) => (x ? x.ev : ev)(`(() => { const p = document.querySelector("#prompt"); p.focus(); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event("input")); return true; })()`);
+/** A fresh main tab on the shared-store page: no drafts, an empty shared request store, ops open. */
+// (the wait lets a save still due on the page before run first, so a pagehide flush cannot write an earlier case's draft back)
+const t26page = async () => { await wait(400); await ev(`(localStorage.removeItem("vmh-drafts"), localStorage.removeItem("vmh-mock-shared-requests"), true)`); await go(T26_URL, 2500); await t9ops(); await clearComposer(); };
+/** Reload both tabs (A first) on the shared-store page and open ops in each. */
+const t26reload = async (b) => { await t25front(null); await go(T26_URL, 2500); await t25ops(null); await t25front(b); await b.go(T26_URL); await t25ops(b); };
+
+await t3section("Task 26 (007-01, R7-A rule 1): tab B's draft is UNCHANGED from what tab A sent: B's field clears, 'Sent from another tab', Enter on B sends nothing (shared store), Up recalls it", async () => {
+	t26log("007-01 unchanged");
+	await t26page();
+	await t25type(null, "t26 stale text"); await wait(900);
+	const b = await t25tab();
+	try {
+		await b.go(T26_URL); await t25ops(b);
+		const b0 = await b.ev(T26_STATE);
+		await t25front(null); await ev(`window.__mock.sendMode("ok")`); await t11submit(); await wait(1600);
+		await t25front(b); await wait(300);
+		const b1 = await b.ev(T26_STATE), fit = await t26fit(b, "#send-line");
+		const n0 = await b.ev(`window.__mock.sendLog.length`), sh0 = await b.ev(`window.__mock.sharedLog?.()?.length ?? -1`);
+		await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "Enter"); await wait(800);
+		const n1 = await b.ev(`window.__mock.sendLog.length`), sh1 = await b.ev(`window.__mock.sharedLog?.()?.length ?? -1`), log = await b.ev(`(window.__mock.sharedLog?.() ?? []).map((x) => x.text)`);
+		check("Task 26 (007-01, unchanged): before any reload, tab B (which showed A's draft unchanged) clears its field and says 'Sent from another tab', the sent words in the line's description",
+			b0.value === "t26 stale text" && b1.value === "" && b1.chips.length === 0 && b1.line === "Sent from another tab" && /t26 stale text/.test(b1.title) && !/Added to conversation/.test(b1.line ?? ""), JSON.stringify({ b0: b0.value, b1 }));
+		check("Task 26 (007-01, unchanged): Enter on B makes no POST: B's own log and the shared request store both still hold A's one send",
+			n1 === n0 && sh0 === 1 && sh1 === 1 && log.length === 1 && log[0] === "t26 stale text", JSON.stringify({ n0, n1, sh0, sh1, log }));
+		check("Task 26 (007-01, unchanged): 'Sent from another tab' is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Sent from another tab$/), JSON.stringify(fit));
+		await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "ArrowUp"); await wait(400);
+		const b2 = await b.ev(T26_STATE);
+		check("Task 26 (007-01, unchanged): Up on B (its field cleared) still recalls the accepted instruction (R6-U: the last accepted)", b1.value === "" && b2.value === "t26 stale text", JSON.stringify(b2));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 (007-01 and 007-02, t4c): tab B EDITED the draft before A sent: B keeps it, 'Not sent. Another tab sent “…”' (never 'Added'), Send on; after both reload B's edit is still the draft; only B's deliberate send sends it", async () => {
+	t26log("007-01/02 edited (t4c)");
+	await t26page();
+	await t25type(null, "t26 shared base"); await wait(900);
+	const b = await t25tab();
+	try {
+		await b.go(T26_URL); await t25ops(b);
+		await t25type(b, " plus B's own edit"); await wait(900);
+		const s0 = await ev(T26_STORED);
+		await t25front(null); await ev(`window.__mock.sendMode("ok")`); await t11submit(); await wait(1600);
+		const a1 = await ev(T26_STATE), s1 = await ev(T26_STORED);
+		await t25front(b); await wait(300);
+		const b1 = await b.ev(T26_STATE), fit = await t26fit(b, "#send-line");
+		check("Task 26 (007-01, edited): before any reload, B keeps its edited draft and says 'Not sent. Another tab sent “…”' (the accepted words in full in its description), never 'Added to conversation'; Send stays on",
+			s0?.text === "t26 shared base plus B's own edit" && b1.value === "t26 shared base plus B's own edit" && /^Not sent\. Another tab sent “/.test(b1.line ?? "") && /t26 shared base/.test(b1.title)
+			&& !/Added to conversation/.test(`${b1.line} ${b1.title}`) && b1.sendOff === false, JSON.stringify({ s0: s0?.text, b1 }));
+		check("Task 26 (007-02, edited): A's send did not clear the stored draft, which held B's different edit (A's field is empty, A's line 'Added to conversation')",
+			s1?.text === "t26 shared base plus B's own edit" && a1.value === "" && a1.line === "Added to conversation", JSON.stringify({ s1, a1 }));
+		check("Task 26 (007-01, edited): the 'Not sent' line is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Not sent\. Another tab sent “/), JSON.stringify(fit));
+		await t26reload(b);
+		const a2 = await ev(T26_STATE), b2 = await b.ev(T26_STATE);
+		check("Task 26 (007-02, t4c): after both tabs reload, B's edit is the draft in both (nothing lost)", a2.value === "t26 shared base plus B's own edit" && b2.value === "t26 shared base plus B's own edit", JSON.stringify({ a2: a2.value, b2: b2.value }));
+		await t25front(b); await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "Enter"); await wait(1500);
+		const log = await b.ev(`(window.__mock.sharedLog?.() ?? []).map((x) => x.text)`);
+		check("Task 26 (007-01, edited): only B's deliberate send sends the extra words; the shared request store holds A's send and B's, once each",
+			log.length === 2 && log[0] === "t26 shared base" && log[1] === "t26 shared base plus B's own edit", JSON.stringify(log));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 (007-01 and 007-02): identical text with DIFFERENT chips is a different draft ('Not sent'); B's chips and guests left out survive A's send and both reloads", async () => {
+	t26log("different chips, same text");
+	await t26page();
+	const g = (await t16rows()).filter((r) => r.uuid).slice(0, 23).map((r) => ({ uuid: r.uuid, name: r.name }));
+	const ctx = g.slice(0, 20), left = g.slice(20);
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "t26 same words", ctx: ${JSON.stringify(ctx)}, left: ${JSON.stringify(left)}, at: Date.now(), rev: "t26-r0" } })), true)`);
+	await go(T26_URL, 2500); await t25ops(null);
+	const b = await t25tab();
+	try {
+		await b.go(T26_URL); await t25ops(b);
+		await t25front(b); await b.ev(`(document.querySelector("#composer-ctx .ctx-chip .ctx-x").click(), true)`); await wait(900);
+		const s0 = await ev(T26_STORED);
+		await t25front(null); await ev(`window.__mock.sendMode("ok")`); await t11submit(); await wait(1800);
+		await t25front(b); await wait(300);
+		const b1 = await b.ev(T26_STATE);
+		check("Task 26 (007-01): B's draft has the same text but one chip fewer: B says 'Not sent. Another tab sent “t26 same words”', keeps its 19 chips and the guests left out, Send on",
+			s0?.ctx.length === 19 && b1.value === "t26 same words" && /^Not sent\. Another tab sent “/.test(b1.line ?? "") && !/Added/.test(b1.line ?? "") && b1.chips.length === 19 && /^Not included: /.test(b1.more ?? "") && !b1.sendOff,
+			JSON.stringify({ s0: s0 && { ctx: s0.ctx.length, left: s0.left.length }, b1: { ...b1, chips: b1.chips.length } }));
+		await t26reload(b);
+		const a2 = await ev(T26_STATE), b2 = await b.ev(T26_STATE), s2 = await ev(T26_STORED);
+		check("Task 26 (007-02): after both reload, B's draft is recoverable with its own chips (19, by uuid) and its omission state (3 guests left out)",
+			b2.value === "t26 same words" && b2.chips.join() === ctx.slice(1).map((c) => c.uuid).join() && /^Not included: /.test(b2.more ?? "") && s2?.left.join() === left.map((c) => c.uuid).join() && a2.chips.length === 19,
+			JSON.stringify({ b2: { value: b2.value, chips: b2.chips.length, more: b2.more }, s2: s2 && { ctx: s2.ctx.length, left: s2.left.length } }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 (007-02, t3b): A's Up over the draft B just restored parks B's restored text as 'Unsent draft from another tab'; after both reload it comes back with Restore to draft", async () => {
+	t26log("t3b");
+	await t26page();
+	await ev(`window.__mock.sendMode("ok")`); await t11type("t26 accepted baseline"); await t11submit(); await wait(1300);
+	await ev(`window.__mock.sendMode("queued")`); await t11type("t26 restore me"); await t11submit(); await wait(900);
+	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`); await wait(1000);
+	const b = await t25tab();
+	try {
+		await b.go(T26_URL); await t25ops(b);
+		await t25front(b); await b.ev(`(document.querySelector("#send-again").click(), true)`); await wait(700);
+		const b0 = await b.ev(T26_STATE);
+		await t25front(null); await wait(300);
+		await ev(`(document.querySelector("#prompt").focus(), true)`); await key("ArrowUp"); await wait(1000);
+		const a1 = await ev(T26_STATE), s1 = await ev(T26_STORED), fit = await t26fit(null, "#send-line");
+		check("Task 26 (007-02, t3b): A's Up writes its recall, and B's restored text is kept as one parked entry (not lost); A says 'Another tab's draft kept as unsent'",
+			b0.value === "t26 restore me" && a1.value === "t26 accepted baseline" && s1?.text === "t26 accepted baseline" && s1.kept.filter((k) => k.why === "parked").length === 1
+			&& s1.kept.find((k) => k.why === "parked")?.text === "t26 restore me" && a1.line === "Another tab's draft kept as unsent" && a1.sent === "t26 restore me" && a1.sentState === "other tab",
+			JSON.stringify({ b0: b0.value, a1, s1 }));
+		check("Task 26 (007-02): the parked-entry notice is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Another tab's draft kept as unsent$/), JSON.stringify(fit));
+		check("Task 26 (007-02): beside A's own draft the parked entry holds nothing off: Send is on; Restore to draft is off and says to send or clear this draft first (a real way out for this kind)",
+			a1.sendOff === false && a1.againOff === true && /send or clear it first/.test(a1.againWhy), JSON.stringify(a1));
+		await t26reload(b);
+		const b2 = await b.ev(T26_STATE);
+		await t25front(b); await t26set(b, ""); await wait(500);
+		await b.ev(`(document.querySelector("#send-again").click(), true)`); await wait(700);
+		const b3 = await b.ev(T26_STATE);
+		check("Task 26 (007-02, t3b): after both reload, B shows the parked draft ('other tab'); with B's field cleared, Restore to draft brings 't26 restore me' back",
+			b2.value === "t26 accepted baseline" && b2.sent === "t26 restore me" && b2.sentState === "other tab" && /Unsent draft from another tab/.test(b2.sentLabel ?? "") && b3.value === "t26 restore me" && b3.sent === null,
+			JSON.stringify({ b2, b3 }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 (007-02): alternating saves in both tabs (7 saves) park each displaced draft exactly once; the kept cap is unharmed", async () => {
+	t26log("alternating");
+	await t26page();
+	await t25type(null, "t26 draft X"); await wait(900);
+	const b = await t25tab();
+	try {
+		await b.go(T26_URL); await t25ops(b);
+		await t25front(null); await t25type(null, " two"); await wait(900); // (A changes the stored draft; B still shows the old one)
+		await t25front(b); await t26set(b, "t26 draft Y"); await wait(900); // (B, stale: a conflict; X two is parked, Y written)
+		const toggle = (x) => (x ? x.ev : ev)(`(() => { const p = document.querySelector("#prompt"); p.focus(); p.value += "!"; p.dispatchEvent(new Event("input")); p.value = p.value.slice(0, -1); p.dispatchEvent(new Event("input")); return true; })()`);
+		for (let i = 0; i < 3; i++) { await t25front(null); await toggle(null); await wait(800); await t25front(b); await toggle(b); await wait(800); }
+		const s = await ev(T26_STORED), parked = (s?.kept ?? []).filter((k) => k.why === "parked").map((k) => k.text);
+		check("Task 26 (007-02): after 7 alternating saves of the same two drafts, exactly two parked entries: 't26 draft X two' and 't26 draft Y' (one per distinct displaced draft), nothing else kept",
+			parked.length === 2 && parked.includes("t26 draft X two") && parked.includes("t26 draft Y") && s.kept.length === 2 && s.text === "t26 draft Y", JSON.stringify(s));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 (007-02): at the parking cap nothing is overwritten: 'Draft not saved: another tab changed it'; after a discard the next change parks and saves", async () => {
+	t26log("cap");
+	await t26page();
+	const parked = Array.from({ length: 10 }, (_, i) => ({ id: `t26-pk-${i}`, at: Date.now() - 10000 + i, text: `t26 parked ${i}`, ctx: [], why: "parked" }));
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "t26 mine", ctx: [], at: Date.now(), rev: "t26-ra", kept: ${JSON.stringify(parked)} } })), true)`);
+	await go(T26_URL, 2500); await t25ops(null);
+	// Another tab's write, as storage would hold it (same page: no storage event): the stored draft and its revision moved.
+	await ev(`(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts")); all.ops.text = "t26 moved by another tab"; all.ops.rev = "t26-rb"; localStorage.setItem("vmh-drafts", JSON.stringify(all)); return true; })()`);
+	await t11type(" more"); await wait(900);
+	const a1 = await ev(T26_STATE), s1 = await ev(T26_STORED), fit = await t26fit(null, "#send-line");
+	check("Task 26 (007-02, cap): with 10 drafts already parked, this tab does not overwrite the other tab's draft: the stored draft is unchanged, nothing more is parked, the line says 'Draft not saved: another tab changed it'",
+		s1?.text === "t26 moved by another tab" && s1.kept.length === 10 && a1.line === "Draft not saved: another tab changed it" && /discard a kept one/.test(a1.title) && a1.value === "t26 mine more", JSON.stringify({ a1, s1: s1 && { text: s1.text, kept: s1.kept.length } }));
+	check("Task 26 (007-02, cap): the conflict line is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Draft not saved: another tab changed it$/), JSON.stringify(fit));
+	await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(400);
+	await t11type("!"); await wait(900);
+	const s2 = await ev(T26_STORED);
+	check("Task 26 (007-02, cap): after one kept draft is discarded the next change parks the other tab's draft and saves this one (10 parked again)",
+		s2?.text === "t26 mine more!" && s2.kept.length === 10 && s2.kept.some((k) => k.text === "t26 moved by another tab"), JSON.stringify(s2 && { text: s2.text, kept: s2.kept.map((k) => k.text) }));
+	// (the ten parked entries end here, so no later case starts with them: discard each, then empty the field and storage)
+	for (let i = 0; i < 12 && (await ev(`!!document.querySelector("#sent-discard") && !document.querySelector("#sent-discard").hidden`)); i++) { await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(150); }
+	await clearComposer(); await wait(500); await ev(`(localStorage.removeItem("vmh-drafts"), true)`);
+});
+
+await t3section("Task 26 (007-03, R7-B): Up from the transcript leaves a generated-looking first line out VISIBLY ('Left out: …', Put it back as plain text); structured recall is unchanged", async () => {
+	t26log("007-03");
+	await t26page();
+	const u = (await t16rows()).find((x) => x.name === "web-01")?.uuid ?? null;
+	const cases = [["authored quoted line", 'About: "db-01"\nCheck it.', "Check it.", 'About: "db-01"'],
+		["real generated line", `About: "web-01" (uuid ${u})\nrestart it`, "restart it", `About: "web-01" (uuid ${u})`],
+		["authored uuid-bearing line", `About: web-01 (uuid ${u}) only\nhi`, "hi", `About: web-01 (uuid ${u}) only`],
+		["two successive authored lines", 'About: "a"\nAbout: "b"\nthe words', 'About: "b"\nthe words', 'About: "a"']];
+	const res = [];
+	let n = 0, fit = null;
+	for (const [name, text, typed, line] of cases) {
+		await t24empty();
+		await ev(`window.__mock.post("ops", ${JSON.stringify(text)}, "t26-tr-${++n}")`); await wait(2500);
+		await ev(`(document.querySelector("#prompt").focus(), true)`); await key("ArrowUp"); await wait(400);
+		const s0 = await ev(T26_STATE);
+		if (!fit) fit = await t26fit(null, "#recall-omit-text");
+		await ev(`(document.querySelector("#recall-putback")?.click(), true)`); await wait(400);
+		const s1 = await ev(T26_STATE);
+		res.push({ name, ok: s0.value === typed && s0.chips.length === 0 && s0.omit?.startsWith("Left out: “") && s0.omitFull?.includes(line) && /the console may have written it/.test(s0.omitFull ?? "") && s0.putBack
+			&& s1.value === `${line}\n${typed}` && s1.chips.length === 0 && s1.omit === null, s0: { value: s0.value, omit: s0.omit, full: s0.omitFull }, s1: { value: s1.value, chips: s1.chips.length } });
+	}
+	const bad = res.filter((r) => !r.ok);
+	check("Task 26 (007-03): an authored quoted line, a real generated line, an authored uuid-bearing line and the first of two authored lines are each left out VISIBLY ('Left out: “…”', the whole line and 'the console may have written it' in its description); Put it back inserts the line as plain text at the top, no chip",
+		res.length === 4 && bad.length === 0, JSON.stringify(bad.length ? bad : res.map((r) => r.name)));
+	check("Task 26 (007-03): the left-out line is drawn whole in at most two lines at the default dock and at 1440 x 920", fit !== null && t26fits(fit, /^Left out: “About: /), JSON.stringify(fit));
+	// Structured provenance (this page's own send with a chip): unchanged since b921373: nothing is named as left out.
+	await t24empty(); await ev(`window.__mock.sendMode("ok")`);
+	await t11type("t26 own words"); await t11submit(); await wait(1500);
+	await ev(`(document.querySelector("#prompt").focus(), true)`); await key("ArrowUp"); await wait(400);
+	const own = await ev(T26_STATE);
+	check("Task 26 (007-03): Up of this page's own send (structured recall) names nothing as left out", own.value === "t26 own words" && own.omit === null, JSON.stringify(own));
+	await clearComposer();
+});
+
+await t3section("Task 26 (R7-C): while approvals or delegations are unknown, cached plan and window cards show 'deadline recorded HH:MM' (no live countdown) and the plan footer is past tense; a good read puts both back", async () => {
+	t26log("R7-C cached cards");
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0`, 4500);
+	await ev(`(window.__t26p = window.__mock.misc.approvals.pending, window.__t26w = window.__mock.misc.delegations, true)`);
+	// (the words a card shows: hidden parts left out)
+	const vis = (sel) => ev(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null; const walk = (n) => n.nodeType === 3 ? n.textContent : n.nodeType === 1 && !n.hidden ? [...n.childNodes].map(walk).join("") : ""; return walk(e); })()`);
+	const PLAN = "#approvals > article.plan:not(.running):not(.window) > .row .hint", WIN = "#approvals article.plan.window > .row .hint";
+	try {
+		await ev(`window.__mock.reviewsRead().then(() => true)`); await wait(700);
+		const p0 = await vis(PLAN), w0 = await vis(WIN);
+		await ev(`window.__mock.bodyGet("/api/approvals", { pending: [window.__t26p[0], null], recent: [], running: [] })`); await ev(`window.__mock.reviewsRead({ windows: false }).then(() => true)`); await wait(700);
+		const p1 = await vis(PLAN);
+		await ev(`window.__mock.bodyGet("/api/delegations", [...window.__t26w, {}])`); await ev(`window.__mock.reviewsRead({ list: false }).then(() => true)`); await wait(700);
+		const w1 = await vis(WIN);
+		await wait(1300);
+		const p1b = await vis(PLAN), w1b = await vis(WIN);
+		check("Task 26 (R7-C): a cached plan card shows 'deadline recorded HH:MM' and 'was waiting for your decision at the last good read', no live countdown and no present tense; it does not tick",
+			/expires in/.test(p0 ?? "") && /deadline recorded \d\d:\d\d/.test(p1 ?? "") && /was waiting for your decision at the last good read/.test(p1 ?? "") && !/expires in|waits until you decide/.test(p1 ?? "") && p1b === p1,
+			JSON.stringify({ p0, p1, p1b }));
+		check("Task 26 (R7-C): a cached window card shows 'deadline recorded HH:MM' instead of 'ends in …', and it does not tick",
+			/ends in/.test(w0 ?? "") && /deadline recorded \d\d:\d\d/.test(w1 ?? "") && !/ends in/.test(w1 ?? "") && w1b === w1, JSON.stringify({ w0, w1, w1b }));
+		await ev(`window.__mock.bodyGet("/api/approvals")`); await ev(`window.__mock.bodyGet("/api/delegations")`); await ev(`window.__mock.reviewsRead().then(() => true)`); await wait(800);
+		const p2 = await vis(PLAN), w2 = await vis(WIN);
+		check("Task 26 (R7-C): a good read puts the live countdowns and the present-tense footer back", /expires in/.test(p2 ?? "") && /waits until you decide/.test(p2 ?? "") && !/deadline recorded/.test(p2 ?? "") && /ends in/.test(w2 ?? ""), JSON.stringify({ p2, w2 }));
+	} finally {
+		await ev(`(window.__mock.bodyGet("/api/approvals"), window.__mock.bodyGet("/api/delegations"), window.__mock.misc.approvals.pending = window.__t26p, window.__mock.misc.delegations = window.__t26w, true)`);
+		await ev(`window.__mock.reviewsRead().then(() => true)`);
+	}
+});
+
+await t3section("Task 26 (item 6): the shared request store is opt-in: without sharedstore=1 the mock keeps no shared log", async () => {
+	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent`, 2500);
+	check("Task 26 (item 6): without the flag sharedLog() is null (every existing check runs against its own mock as before)", (await ev(`window.__mock.sharedLog?.()`)) === null);
+});
+// ---- TASK 26 END ----------------------------------------------------------------------------------------------------------------
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================

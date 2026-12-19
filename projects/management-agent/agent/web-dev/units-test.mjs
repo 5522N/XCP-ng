@@ -690,6 +690,112 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	}
 }
 
+// ---- Atlas Task 26 (Codex 007-01, 007-02, 007-03; rulings R7-A, R7-B): drafts across tabs say what was sent and lose nothing ----
+// The pure rules live in drafts.js: a draft's signature (its trimmed text, its chips by key and the guests left out past the cap, by
+// key), the accepted marker that names what was sent and is ordered by the send's own time, the draft's revision, parking another
+// tab's displaced draft as one kept, unsent entry (deduplicated by signature, refused at its cap), and recall that leaves out a
+// generated-looking first line VISIBLY. Two stores over ONE fake storage play two tabs.
+{
+	const D = await import("../web/drafts.js");
+	const has = (name) => typeof D[name] === "function";
+	const fns = ["sameDraft", "newerMarker", "parkDraft", "recallSplit", "emptyDraft"];
+	check("t26 drafts: sameDraft, newerMarker, parkDraft, recallSplit and emptyDraft are exported functions", fns.every(has), fns.filter((n) => !has(n)).join());
+	const mk = () => { const m = new Map(); return { m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(k, String(v)); }, removeItem: (k) => { m.delete(k); } }; };
+	const t = 1_700_000_000_000;
+	const UA = "0000000a-0000-4000-8000-00000000000a", UB = "0000000b-0000-4000-8000-00000000000b", UC = "0000000c-0000-4000-8000-00000000000c";
+	const A = { uuid: UA, name: "web-01" }, B = { uuid: UB, name: "db-01" }, C = { uuid: UC, name: "app-01" };
+	// Item 1: the accepted marker names what was sent (text, chips, guests left out) and an OLDER marker never overwrites a NEWER one:
+	// the order is the send's own time (stamped at Send), with the request id as the tie-break, never the time it settled.
+	{
+		const s = mk(), TA = D.createDrafts(s, () => t), TB = D.createDrafts(s, () => t);
+		const m2 = { rid: "r-new", at: t + 20, text: "second words", ctx: [A], left: [] }, m1 = { rid: "r-old", at: t + 10, text: "first words", ctx: [], left: [] };
+		TA.put("ops", { text: "", ctx: [], at: t, accepted: m2 }); // the newer send settled first
+		TB.put("ops", { text: "", ctx: [], at: t + 1, accepted: m1 }); // the older send settled later: it must not overwrite
+		const got = TA.get("ops")?.accepted;
+		check("t26 item 1: two sends settle out of order; the marker of the NEWER send (by its send time) stands",
+			got?.rid === "r-new" && got?.text === "second words" && got?.ctx?.[0]?.uuid === UA, JSON.stringify(got));
+		check("t26 item 1: newerMarker orders by the send's time, then the request id; a missing marker loses",
+			has("newerMarker") && D.newerMarker(m1, m2)?.rid === "r-new" && D.newerMarker(m2, m1)?.rid === "r-new" && D.newerMarker(null, m1)?.rid === "r-old"
+			&& D.newerMarker({ ...m1, rid: "r-b" }, { ...m1, rid: "r-a" })?.rid === "r-b");
+		// A marker stored before Task 26 (the request id alone, a string) still loads, with nothing to compare a draft against.
+		const s2 = mk(); s2.setItem(D.DRAFT_KEY, JSON.stringify({ ops: { text: "", ctx: [], at: t, accepted: "r-legacy" } }));
+		const leg = D.createDrafts(s2, () => t).get("ops")?.accepted;
+		check("t26 item 1: a pre-Task-26 marker (a request id string) loads as { rid } with no words to compare", leg?.rid === "r-legacy" && leg.text === undefined, JSON.stringify(leg));
+	}
+	// The signature: text (trimmed, as Send trims it), chips by key (a guest by uuid, whatever its name; a scope by its words) and the
+	// guests left out by key. Identical text with different chips is a DIFFERENT draft.
+	if (has("sameDraft")) {
+		check("t26 sameDraft: identical text with different chips is a different draft",
+			!D.sameDraft({ text: "check it", ctx: [A] }, { text: "check it", ctx: [B] }) && !D.sameDraft({ text: "check it", ctx: [A] }, { text: "check it", ctx: [] }));
+		check("t26 sameDraft: the same text (trimmed), the same chips in any order and a renamed guest (same uuid) are the same draft",
+			D.sameDraft({ text: " check it \n", ctx: [A, B] }, { text: "check it", ctx: [B, { ...A, name: "web-01-renamed" }] }));
+		check("t26 sameDraft: a different omission state (guests left out past the cap) is a different draft",
+			!D.sameDraft({ text: "x", ctx: [A], left: [B] }, { text: "x", ctx: [A], left: [C] }) && !D.sameDraft({ text: "x", ctx: [A], left: [B] }, { text: "x", ctx: [A] }));
+		check("t26 sameDraft: a scope chip counts (its words); an empty draft equals only an empty draft (null counts as empty)",
+			!D.sameDraft({ text: "x", ctx: [{ name: "the host", scope: true }] }, { text: "x", ctx: [] }) && D.sameDraft(null, { text: "  ", ctx: [] }) && !D.sameDraft(null, { text: "x" }));
+		check("t26 emptyDraft: no text (after trimming), no chips, no guests left out", D.emptyDraft({ text: " \n", ctx: [] }) && D.emptyDraft(null) && !D.emptyDraft({ text: "", ctx: [A] }));
+	}
+	// Item 3: the stored draft carries its revision; the pending send carries its send time and the guests left out.
+	{
+		const s = mk(), T = D.createDrafts(s, () => t);
+		T.put("ops", { text: "words", ctx: [A], left: [B], at: t, rev: "rev-1", pending: { request_id: "r-1", text: "words", ctx: [A], left: [B], at: t + 5, state: "sending" } });
+		const g = T.get("ops");
+		check("t26 item 3: the revision is stored with the draft; the pending send keeps its send time and its guests left out",
+			g?.rev === "rev-1" && g.pending?.at === t + 5 && g.pending?.left?.[0]?.uuid === UB, JSON.stringify(g));
+		s.setItem(D.DRAFT_KEY, JSON.stringify({ ops: { text: "x", ctx: [], at: t, rev: "bad rev!" } }));
+		check("t26 item 3: a revision of no usable shape is dropped (the draft still loads)", T.get("ops")?.text === "x" && T.get("ops").rev === undefined);
+	}
+	// Item 3: parking another tab's displaced draft as ONE kept, unsent entry ("parked"): text, chips and guests left out intact, it
+	// survives a store round trip; the same displaced draft is never parked twice while it is kept; never an empty draft; at the cap
+	// (PARK_MAX parked entries, or the kept list full) it is refused, so it can never push out a real kept message.
+	if (has("parkDraft")) {
+		const disp = { text: "b's own words", ctx: [A], left: [B] };
+		const p1 = D.parkDraft([], disp, t, "park-1");
+		const s = mk(), T = D.createDrafts(s, () => t);
+		T.put("ops", { text: "a's words", ctx: [], at: t, kept: p1.kept });
+		const back = T.get("ops")?.kept?.[0];
+		check("t26 parkDraft: the displaced draft becomes one kept entry (why parked) with its text, chips and guests left out, and survives a store round trip",
+			p1.parked === true && back?.why === "parked" && D.typedOf(back) === "b's own words" && back.ctx?.[0]?.uuid === UA && back.left?.[0]?.uuid === UB && back.id === "park-1", JSON.stringify(back));
+		const p2 = D.parkDraft(p1.kept, { text: "b's own words ", ctx: [{ ...A, name: "renamed" }], left: [B] }, t + 1, "park-2");
+		check("t26 parkDraft: the same displaced draft (same signature) is not parked twice while it is kept", p2.parked === false && p2.reason === "duplicate" && p2.kept.length === 1);
+		const p3 = D.parkDraft(p1.kept, { text: "b's own words", ctx: [C], left: [B] }, t + 1, "park-3");
+		check("t26 parkDraft: identical text with different chips is another draft: parked", p3.parked === true && p3.kept.length === 2);
+		check("t26 parkDraft: an empty displaced draft is never parked", D.parkDraft([], { text: " ", ctx: [] }, t, "x").parked === false);
+		let k = [];
+		for (let i = 0; i < D.PARK_MAX; i++) k = D.parkDraft(k, { text: `draft ${i}`, ctx: [] }, t + i, `pk-${i}`).kept;
+		const over = D.parkDraft(k, { text: "one too many", ctx: [] }, t + 99, "pk-x");
+		check(`t26 parkDraft: at PARK_MAX (${D.PARK_MAX}) parked entries a further one is refused (reason cap), nothing dropped`,
+			Number.isInteger(D.PARK_MAX) && D.PARK_MAX > 0 && D.PARK_MAX < 50 && over.parked === false && over.reason === "cap" && over.kept.length === D.PARK_MAX);
+		const real = Array.from({ length: 49 }, (_, i) => ({ id: `k-${i}`, rid: `r-${i}`, at: t + i, text: `kept ${i}`, ctx: [], why: "withdrawn" }));
+		const full = D.parkDraft([...real, { id: "k-49", rid: "r-49", at: t + 49, text: "kept 49", ctx: [], why: "refused" }], { text: "displaced", ctx: [] }, t + 60, "pk-y");
+		check("t26 parkDraft: with the kept list full (50 real kept messages) parking is refused and no real kept message is pushed out",
+			full.parked === false && full.reason === "cap" && full.kept.length === 50 && full.kept.every((x) => x.why !== "parked"));
+	}
+	// Item 4 (R7-B): recall from the TRANSCRIPT (no structured provenance) leaves a generated-looking first line out VISIBLY:
+	// recallSplit gives the text Up puts in the field AND the line it left out, so the composer can show it ("Left out: …") and put it
+	// back as plain text. recallText keeps its contract (the field's text).
+	if (has("recallSplit")) {
+		const q = D.recallSplit('About: "db-01"\nCheck it.');
+		check("t26 recallSplit: an authored quoted first line (the generated shape) is left out and returned as the omitted line",
+			q.typed === "Check it." && q.omitted === 'About: "db-01"', JSON.stringify(q));
+		const g = D.recallSplit(D.wireText([A], "restart it"));
+		check("t26 recallSplit: a real generated line is left out and named (uuid included, as plain text)",
+			g.typed === "restart it" && g.omitted === `About: "web-01" (uuid ${UA})`, JSON.stringify(g));
+		const u = D.recallSplit(`About: web-01 (uuid ${UA}) only\nhi`);
+		check("t26 recallSplit: an authored uuid-bearing line is left out and named", u.typed === "hi" && u.omitted === `About: web-01 (uuid ${UA}) only`, JSON.stringify(u));
+		const two = D.recallSplit('About: "a"\nAbout: "b"\nthe words');
+		check("t26 recallSplit: of two successive authored lines only the first is left out (named); the second stays in the text",
+			two.typed === 'About: "b"\nthe words' && two.omitted === 'About: "a"', JSON.stringify(two));
+		const plain = D.recallSplit("About: web-01 only\nx");
+		check("t26 recallSplit: text with no generated shape is kept whole and nothing is named", plain.typed === "About: web-01 only\nx" && plain.omitted === null);
+		const e = D.entryRecall({ id: 7, role: "user", text: 'About: "db-01"\nCheck it.' });
+		check("t26 entryRecall: a transcript recall carries the left-out line; recallText still gives the field's text",
+			e.typed === "Check it." && e.omitted === 'About: "db-01"' && e.ctx.length === 0 && D.recallText('About: "db-01"\nCheck it.') === "Check it.", JSON.stringify(e));
+		const o = D.ownRecall({ text: D.wireText([A], "own words"), ctx: [A] }, 9);
+		check("t26 ownRecall: structured provenance is unchanged (nothing named as left out)", o.typed === "own words" && !o.omitted, JSON.stringify(o));
+	}
+}
+
 // ---- Atlas Task 15: the two wave A unit suites run as part of this one (one command for the "pure web modules" row) ----------------
 // richtext-units-test.mjs (Task 12: parseRich, linkTarget, langOf, tokenise) and chartblock-units-test.mjs (Task 14: the chart
 // spec, caption, window, budget, coverage and load with a fake fetch) keep their own files and can still run alone; here each runs
