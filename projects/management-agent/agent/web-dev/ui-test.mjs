@@ -6776,6 +6776,34 @@ await t3section("Task 26 (item 6): the shared request store is opt-in: without s
 });
 // ---- TASK 26 END ----------------------------------------------------------------------------------------------------------------
 
+// ---- ROUND 4 START: the activity strip's throttle holds when its timer fires early -------------------------------------------
+// activity.js paints the strip at most once per 250 ms with one timer. A timer can fire a fraction of a millisecond early measured
+// by performance.now(); the callback must check the time again and wait for the rest, or a fifth paint lands inside one second (the
+// full run at eb8fb1e: "at most 4 renders a second" saw 5). Deterministic: performance.now() is stubbed inside the page to read
+// 300 ms early while the throttle's timer is due, so the timer fires "early"; no paint may happen then, and once the clock is true
+// again the newest state is painted, once.
+await t3section("round 4: the activity strip's throttle timer, firing early by performance.now(), waits for the rest instead of painting; the newest state is still painted, once", async () => {
+	await go(T25_URL, 2500); await t25ops(null); await wait(800);
+	const r = await ev(`(async () => {
+		const st = () => window.__mock.activityStats()?.paints ?? -1, real = performance.now.bind(performance), pause = (ms) => new Promise((res) => setTimeout(res, ms));
+		let lag = 0;
+		performance.now = () => real() - lag;
+		try {
+			window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "r4 one" }, { at: 40, busy: true, partial: "r4 two" }, { at: 1400, busy: false }]);
+			await pause(120);
+			const p1 = st(); lag = 300; // (the first event painted at once; the second waits on the timer, due about 250 ms after that paint)
+			await pause(330);
+			const p2 = st(); lag = 0; // (the timer fired while the clock read 300 ms early: no paint)
+			await pause(500);
+			return { p1, p2, p3: st(), text: document.querySelector("#act-partial")?.textContent ?? "" };
+		} finally { delete performance.now; }
+	})()`);
+	await wait(1200);
+	check("round 4: an early-firing throttle timer paints nothing; once the clock reaches the throttle's time the newest partial ('r4 two') is painted exactly once",
+		r.p1 > 0 && r.p2 === r.p1 && r.p3 === r.p1 + 1 && /r4 two/.test(r.text), JSON.stringify(r));
+});
+// ---- ROUND 4 END ----------------------------------------------------------------------------------------------------------------
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================
