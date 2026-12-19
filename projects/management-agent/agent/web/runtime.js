@@ -182,7 +182,9 @@ function paintLock() {
 		setChip("chip-lock", "lock · unknown", "warn", title, `lock · unknown (${title})`);
 		return;
 	}
-	const held = v.state === "held", holder = v.holder;
+	// (final review 2, C2: the holder is free text from the lock record: one line with bidi controls as visible escapes, as the tray
+	// and the cards show it (richtext.js plainLine), then cut; the title and the +N form get the same cleaning)
+	const held = v.state === "held", holder = plainLine(v.holder);
 	markUnknown("chip-lock", false);
 	setChip("chip-lock", held ? `lock · ${clip(holder, 120)}` : "lock · free", held ? "live" : "muted", held ? `lock held by ${holder}` : "the operation lock is free", held ? `lock · ${holder}` : "lock · free");
 }
