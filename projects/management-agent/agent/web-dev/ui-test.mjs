@@ -6124,7 +6124,8 @@ await t3section("Task 25 (005-05, review): Restore to draft ends the kept id in 
 
 // ---- FX2 START: the second final review's fix wave (final2-fix-list.md: A1-A3, T1-T3, T5, T7, C1, C2) ----------------------------
 const fx2log = (m) => console.log(`  [${new Date().toTimeString().slice(0, 8)}] fx2: ${m}`);
-const FX2_STORED = `(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? null; return o ? { text: o.text, ctx: (o.ctx ?? []).length, pending: o.pending?.request_id ?? null, accepted: o.accepted ?? null } : null; })()`;
+// (Task 26, item 1: the accepted marker is an object naming what was sent; its request id is read here, as the A1 check pinned it)
+const FX2_STORED = `(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? null; return o ? { text: o.text, ctx: (o.ctx ?? []).length, pending: o.pending?.request_id ?? null, accepted: o.accepted?.rid ?? o.accepted ?? null } : null; })()`;
 
 await t3section("final review 2 (A1, ST-1): an untouched tab B that settles tab A's send never writes its stale field text over the stored draft", async () => {
 	fx2log("A1 untouched tab");
@@ -6150,9 +6151,11 @@ await t3section("final review 2 (A1, ST-1): an untouched tab B that settles tab 
 		const a3 = await ev(T25_STATE), n0 = await ev(`window.__mock.sendLog.length`);
 		await ev(`(document.querySelector("#prompt").focus(), true)`); await key("Enter"); await wait(600);
 		const n1 = await ev(`window.__mock.sendLog.length`);
-		check("final review 2 (A1): tab B, never typed in, settles A's send by its own lookup ('Added to conversation') and writes back the STORED (empty) text, not its stale field; a reload shows an empty field and Enter sends nothing",
+		// (Task 26, ruling R7-A rule 1, changed deliberately: B's field held exactly the instruction A sent, so B's own settlement now
+		// clears it and says "Sent from another tab" (it said "Added to conversation" beside the stale field before))
+		check("final review 2 (A1): tab B, never typed in, settles A's send by its own lookup ('Sent from another tab', its unchanged field cleared: Task 26) and writes back the STORED (empty) text, not its stale field; a reload shows an empty field and Enter sends nothing",
 			// (b1: B shows A's send as queued, or as unknown when B took it while A's POST was still out: ST-7, outside this wave)
-			b0.value === "fx2 a1 restart web-01" && typeof rid === "string" && s0?.text === "" && (b1.send === "queued" || b1.send === "unknown") && b2.send === "accepted" && s1?.text === "" && s1?.accepted === rid
+			b0.value === "fx2 a1 restart web-01" && typeof rid === "string" && s0?.text === "" && (b1.send === "queued" || b1.send === "unknown") && b2.line === "Sent from another tab" && b2.value === "" && s1?.text === "" && s1?.accepted === rid
 			&& a3.value === "" && a3.sent === null && n1 === n0, JSON.stringify({ b0: b0.value, rid, s0, b1: b1.send, b2: b2.send, s1, a3, n0, n1 }));
 	} finally { await t25end(b); }
 });

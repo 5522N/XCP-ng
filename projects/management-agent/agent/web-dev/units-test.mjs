@@ -609,9 +609,10 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		// (g) the accepted marker (the request id of the last send the agent added) is stored, so another tab can say "Added".
 		const s3 = mk(), C = D.createDrafts(s3, () => t);
 		C.put("ops", { text: "x", ctx: [], at: t, accepted: "r-9" });
-		check("t25 drafts: the accepted marker is stored with the draft", C.get("ops")?.accepted === "r-9", JSON.stringify(C.get("ops")));
+		// (Task 26, item 1: the marker is an object naming what was sent; a request id string, as Task 25 stored it, loads as { rid })
+		check("t25 drafts: the accepted marker is stored with the draft", C.get("ops")?.accepted?.rid === "r-9", JSON.stringify(C.get("ops")));
 		C.put("dev", { text: "", ctx: [], at: t, accepted: "r-10" });
-		check("t25 drafts: an entry holding only the accepted marker is kept (a tab holding that pending send reads it)", C.get("dev")?.accepted === "r-10");
+		check("t25 drafts: an entry holding only the accepted marker is kept (a tab holding that pending send reads it)", C.get("dev")?.accepted?.rid === "r-10");
 	}
 }
 
