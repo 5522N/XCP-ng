@@ -82,9 +82,13 @@ const SECURITY_HEADERS = {
 // vendored three.js files (MIT, web/vendor/r<release>/, loaded only when the 3D tab is first opened). The release is in
 // the path because these files are cached for a day (an upgrade gets a new folder, never a mix of old and new files).
 // Nothing else under vendor/ is served.
+// Atlas phase 3 Task 1 (design P3-6): the folder may carry a letter (vendor/r185a/: the same core plus add-ons), and the map's
+// three.js add-ons are served by NAME, a fixed list of nine files under addons/ (RoomEnvironment, the composer and bloom passes
+// and the shaders they import; written by web-dev/vendor-addons.mjs). No wildcard: OutputPass and any other add-on file stay
+// unserved, and no dot segment can match. Keep this a ONE-LINE literal: web-dev/serve-dev.mjs reads it from this source.
 // Atlas phase 1 (Task 1): the console's stylesheets are a closed list, app, scene3d, atlas (the Atlas theme's tokens) and
 // shell (the Atlas shell, from Task 3); any other root .css is not served.
-const STATIC = /^\/([a-z][a-z0-9-]*\.js|(?:app|scene3d|atlas|shell)\.css|favicon\.svg|vendor\/r\d{1,4}\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+const STATIC = /^\/([a-z][a-z0-9-]*\.js|(?:app|scene3d|atlas|shell)\.css|favicon\.svg|vendor\/r\d{1,4}[a-z]?\/(?:three\.(?:core|module)\.min\.js|addons\/(?:environments\/RoomEnvironment|postprocessing\/(?:EffectComposer|RenderPass|UnrealBloomPass|ShaderPass|Pass|MaskPass)|shaders\/(?:CopyShader|LuminosityHighPassShader))\.js)|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
 // Roadmap 3.2 stage 2: no passkey ceremony is relayed any more (registering, testing and approving are on the broker's own
 // page at http://localhost:8471/approve/); the console only lists the registered passkeys (GET /api/passkeys, read only).
 /** The verbs of the host plans that run for minutes to days: the console shows them as a running card (GET /api/approvals `running`). */

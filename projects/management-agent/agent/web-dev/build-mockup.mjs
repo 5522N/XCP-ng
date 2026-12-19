@@ -4,10 +4,11 @@
 //   node projects/management-agent/agent/web-dev/build-mockup.mjs [output.html]     (default: <tmpdir>/ui-mockup.html)
 //   node projects/management-agent/agent/web-dev/build-mockup.mjs --folder <dir>     (3D tab: <dir>/index.html + <dir>/vendor/)
 //
-// The 3D tab needs three.js (web/vendor, two ES modules). In the single file they are inlined as strings and imported
-// through blob: URLs; a host that blocks blob: module imports (a sandboxed artifact) needs the FOLDER variant instead:
-// the same page, with no loader, so scene3d.js does its plain relative import("./vendor/r185/three.module.min.js") and the two
-// vendor files are copied next to it.
+// The 3D tab needs three.js (web/vendor, two ES modules) and, since Atlas phase 3 Task 1, the add-ons of the same release
+// (web/vendor/r185a/addons/, nine ES modules). In the single file they are inlined as strings and imported through blob: URLs;
+// a host that blocks blob: module imports (a sandboxed artifact) needs the FOLDER variant instead: the same page, with no
+// loader, so scene3d.js does its plain relative import("./vendor/r185a/three.module.min.js"), scene3d-addons.js imports
+// ./vendor/r185a/addons/…, and the versioned folder's .js tree is copied next to it.
 //
 // What it does: reads web/index.html, inlines the Intersect CSS (fonts, tokens, bundle), atlas.css, app.css, shell.css and scene3d.css (fonts embedded as data: URLs, so the file
 // needs no network), and replaces the module <script> with ONE inline module that holds every console module plus
@@ -20,8 +21,8 @@
 // Limits: the tiny module transform handles only the import/export forms this codebase uses (named imports from
 // relative "./x.js" paths; `export` before function/const/let/class). It refuses anything else rather than guess.
 
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -51,9 +52,10 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // imports its clearDrafts for Sign out) and app.
 // Atlas Task 15: richtext-fixtures and chart-fixtures (Tasks 12 and 14's fixture texts; they import nothing) before mock-api, which
 // serves them as the "rich", "charts" and "charts-seven" conversations.
+// Atlas phase 3 Task 1: scene3d-addons (the lazy add-on loader; imports nothing) right before scene3d, which will import it.
 // Atlas Task 19: authority (the one model of the ops lock and the plans waiting; imports nothing) right after core, before
 // approvals, reviews, runtime, activity and scene3d, which read it.
-const ORDER = [["core", WEB], ["authority", WEB], ["fixtures", DEV], ["richtext-fixtures", DEV], ["chart-fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["richtext", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
+const ORDER = [["core", WEB], ["authority", WEB], ["fixtures", DEV], ["richtext-fixtures", DEV], ["chart-fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["richtext", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d-addons", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops
@@ -94,15 +96,55 @@ if (/<\/script/i.test(js)) throw new Error("the bundle contains </script");
 // module's import at the core's URL and imports it. "</" is escaped so no "</script" can end the element early.
 const lit = (t) => JSON.stringify(t).replace(/<\//g, "<\\/").replace(/<!--/g, "<\\!--");
 // The versioned vendor folder: read from scene3d.js (THREE_DIR), so the builder can never point at another release.
-const THREE_DIR = readFileSync(join(WEB, "scene3d.js"), "utf8").match(/export const THREE_DIR = "(vendor\/r\d+)";/)?.[1];
+// (Atlas phase 3 Task 1: the folder name may end in one letter, vendor/r185a: the same core plus add-ons.)
+const THREE_DIR = readFileSync(join(WEB, "scene3d.js"), "utf8").match(/export const THREE_DIR = "(vendor\/r\d+[a-z]?)";/)?.[1];
 if (!THREE_DIR || !readFileSync(join(WEB, "scene3d.js"), "utf8").includes(`import("./${THREE_DIR}/three.module.min.js")`)) throw new Error("scene3d.js: THREE_DIR and its import disagree");
 const [threeCore, threeModule] = ["three.core.min.js", "three.module.min.js"].map((f) => readFileSync(join(WEB, THREE_DIR, f), "utf8"));
 // (it names the core twice: an import and a re-export; every occurrence is pointed at the core's blob URL)
 if (threeModule.split('"./three.core.min.js"').length < 2 || /from\s*"\.\/(?!three\.core\.min\.js")/.test(threeModule)) throw new Error("three.module.min.js: expected imports of ./three.core.min.js only");
-const threeLoader = `(() => { const core = ${lit(threeCore)}, mod = ${lit(threeModule)}; let p = null;
-globalThis.__vmhLoadThree = () => (p ??= (() => { const url = (t) => URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
-  return import(url(mod.split('"./three.core.min.js"').join(JSON.stringify(url(core))))).catch((e) => { p = null; throw e; }); })()); })();`;
-// (a failed import is not cached: the 3D tab's "try again" really tries again)
+// The add-ons (Atlas phase 3 Task 1): every .js under <THREE_DIR>/addons/, in an order where each file comes after the files it
+// imports (derived from the imports themselves, so a new add-on needs no change here). Each is checked at build time: its only
+// imports are static `from '…'` specifiers that are either the folder's '../../three.module.min.js' (vendor-addons.mjs rewrote
+// every bare 'three' to it) or another add-on of the folder. In the page, __vmhLoadAddons(files) makes a blob: URL per add-on in
+// that order, pointing its imports at the blob URLs already made: three.module.min.js at the VERY blob URL __vmhLoadThree
+// imports (one THREE instance), the others at their dependency's blob URL; then it imports the files asked for (paths under
+// addons/, from scene3d-addons.js) and returns their module namespaces in the same order.
+const ADDON_SPEC = /(\bfrom\s*)(['"])([^'"\n]+)\2/g;
+const addonDir = join(WEB, THREE_DIR, "addons");
+const addonFiles = existsSync(addonDir) ? readdirSync(addonDir, { recursive: true }).map((x) => String(x).split("\\").join("/")).filter((x) => x.endsWith(".js") && statSync(join(addonDir, x)).isFile()).sort() : [];
+const addonSrc = new Map(addonFiles.map((f) => [f, readFileSync(join(addonDir, f), "utf8")]));
+const addonDeps = new Map();
+for (const [f, t] of addonSrc) {
+	// (comment lines such as " * @three_import import { Pass } from 'three/addons/…'" are not imports)
+	const code = t.replace(/^\s*(\*|\/\/|\/\*).*$/gm, "");
+	if (/\bimport\s*\(|\bimport\s*['"]|\bexport\s*\*?\s*\{?[^;]*\bfrom\b/.test(code)) throw new Error(`${THREE_DIR}/addons/${f}: an import form this bundler does not handle (dynamic, side-effect or re-export)`);
+	const deps = [];
+	for (const m of code.matchAll(ADDON_SPEC)) {
+		const spec = m[3];
+		if (spec === "../../three.module.min.js" && f.split("/").length === 2) continue;
+		const target = posix.normalize(posix.join(posix.dirname(f), spec));
+		if (!spec.startsWith(".") || !addonSrc.has(target)) throw new Error(`${THREE_DIR}/addons/${f}: imports '${spec}', which is neither the folder's three nor one of its add-ons`);
+		deps.push(target);
+	}
+	addonDeps.set(f, deps);
+}
+const addonOrder = [];
+const visit = (f, path = []) => { if (addonOrder.includes(f)) return; if (path.includes(f)) throw new Error(`add-on import cycle: ${[...path, f].join(" -> ")}`); for (const d of addonDeps.get(f)) visit(d, [...path, f]); addonOrder.push(f); };
+for (const f of addonFiles) visit(f);
+// [path, text, [[specifier as written, dependency path or null for three]]] per add-on, dependencies first.
+const addonTable = addonOrder.map((f) => [f, addonSrc.get(f), [...addonSrc.get(f).replace(/^\s*(\*|\/\/|\/\*).*$/gm, "").matchAll(ADDON_SPEC)].map((m) => [m[3], m[3] === "../../three.module.min.js" ? null : posix.normalize(posix.join(posix.dirname(f), m[3]))])]);
+const threeLoader = `(() => { const core = ${lit(threeCore)}, mod = ${lit(threeModule)}, addons = ${lit(JSON.stringify(addonTable))};
+const url = (t) => URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
+let modUrl = null, p = null, a = null;
+const threeUrl = () => (modUrl ??= url(mod.split('"./three.core.min.js"').join(JSON.stringify(url(core)))));
+globalThis.__vmhLoadThree = () => (p ??= import(threeUrl()).catch((e) => { p = null; throw e; }));
+globalThis.__vmhLoadAddons = (files) => (a ??= (async () => { await globalThis.__vmhLoadThree(); const urls = {};
+  for (const [f, text, deps] of JSON.parse(addons)) { const map = new Map(deps.map(([spec, dep]) => [spec, dep === null ? threeUrl() : urls[dep]]));
+    urls[f] = url(text.replace(/(\\bfrom\\s*)(['"])([^'"\\n]+)\\2/g, (m, kw, q, spec) => map.has(spec) ? kw + JSON.stringify(map.get(spec)) : m)); }
+  return urls; })().catch((e) => { a = null; throw e; })).then((urls) => Promise.all(files.map((f) => { if (!urls[f]) throw new Error("no inlined add-on " + f); return import(urls[f]); })));
+})();`;
+// (a failed import is not cached: the 3D tab's "try again" really tries again; the three module's blob URL is made once, so the
+// add-ons' three import and the scene's are the same module)
 
 let html = readFileSync(join(WEB, "index.html"), "utf8");
 // The passkeys link (the account menu since Atlas Task 3) points nowhere in the mock-up: every href="/passkeys" in the page's markup (before the modules are inlined) becomes "#" with a
@@ -114,6 +156,7 @@ html = html.replace('href="/favicon.svg"', () => `href="data:image/svg+xml,${enc
 html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n${FOLDER ? "" : `<script>\n${threeLoader}\n</script>\n`}<script type="module">\n${js}\n</script>`)
 	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>");
 if (!html.includes("__m[\"app\"]")) throw new Error("the app module was not inlined (index.html changed?)");
-if (FOLDER) { mkdirSync(join(FOLDER, THREE_DIR), { recursive: true }); for (const f of ["three.core.min.js", "three.module.min.js"]) copyFileSync(join(WEB, THREE_DIR, f), join(FOLDER, THREE_DIR, f)); }
+// --folder: the versioned folder's .js tree (the two core files and addons/…; not its README), as the agent serves it.
+if (FOLDER) for (const f of ["three.core.min.js", "three.module.min.js", ...addonFiles.map((x) => `addons/${x}`)]) { mkdirSync(dirname(join(FOLDER, THREE_DIR, f)), { recursive: true }); copyFileSync(join(WEB, THREE_DIR, f), join(FOLDER, THREE_DIR, f)); }
 writeFileSync(OUT, html);
 console.log(`wrote ${OUT} (${(html.length / 1024).toFixed(0)} KiB)`);

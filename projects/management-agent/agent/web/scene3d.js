@@ -58,11 +58,14 @@ import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netM
 import { createScene } from "./scene3d-gfx.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
-// The vendored files live under a VERSIONED folder (web/vendor/r185/): the agent lets browsers cache them for a day, so an
-// upgrade must change the path, or a browser could pair a cached old core with a new module. Upgrading three.js =
-// new folder + this constant + build-mockup.mjs's THREE_DIR (ui.ts serves any vendor/r<digits>/ folder).
-export const THREE_DIR = "vendor/r185";
-const loadThree = () => (globalThis.__vmhLoadThree ? globalThis.__vmhLoadThree() : import("./vendor/r185/three.module.min.js"));
+// The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
+// set of files) must change the path, or a browser could pair a cached old core with a new module. Upgrading three.js = new
+// folder + this constant + the literal import below (build-mockup.mjs reads both and refuses a mismatch). Since Atlas phase 3
+// Task 1 the folder is vendor/r185a/: the same r185 core, byte for byte, plus the add-ons the map needs (web-dev/vendor-addons.mjs
+// writes it; scene3d-addons.js loads them with this constant, and only when the map is drawn). ui.ts serves the two core names
+// and the nine add-on names under any vendor/r<digits>[letter]/ folder; vendor/r185/ stays served for pages cached before.
+export const THREE_DIR = "vendor/r185a";
+const loadThree = () => (globalThis.__vmhLoadThree ? globalThis.__vmhLoadThree() : import("./vendor/r185a/three.module.min.js"));
 
 const POLL_MS = 10_000;
 /** How often the scene's OWN sources are re-read (ms). The tick runs every POLL_MS; a source is fetched when its time is due. The

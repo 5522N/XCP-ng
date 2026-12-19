@@ -16,7 +16,9 @@
 // figure is NOT the owner's Mac).
 // Part 2 serves the REAL modules under the production CSP (serve-dev.mjs on port 8481) and checks that three.js is NOT
 // requested on Fleet (and the other views), nor on Environment while its scene band is collapsed, then that showing the band
-// loads it from /vendor/ and draws with no exception, console error or CSP report.
+// loads it from /vendor/ and draws with no exception, console error or CSP report. Atlas phase 3 Task 1: no add-on is asked for
+// on another view, with the band collapsed or by drawing; loadAddons(THREE_DIR) then loads the nine /vendor/r185a/addons/ files
+// under the CSP with no report, and they share the scene's THREE (part 1 checks the same on the mock-up's blob or folder copies).
 // (Atlas Task 3: the 3D tab became the Environment view's scene band; #tab=environment, and the old #tab=3d still maps to it.
 // The simulated activity runs only with #sim=1.)
 // Screenshots go to <screenshot-dir>/scene3d-*.png. Exit code = number of failures.
@@ -453,6 +455,26 @@ st = await stats();
 console.log(`     60 VMs: ${JSON.stringify(st)}`);
 check("60 VMs: frame work under 16 ms", st && st.frameMs < 16, `${st?.frameMs} ms of script per frame, ${st?.fps} fps`);
 await shot("60-vms");
+// Atlas phase 3 Task 1 (P3-6): the add-ons in the mock-up. The single file inlines them and loads them through blob: URLs whose
+// "three" import is the SAME blob URL __vmhLoadThree imported (one THREE instance); a folder build imports the copied tree.
+// PROBE builds what later tasks use (RoomEnvironment through PMREMGenerator.fromScene, a composer, a render pass and the bloom pass)
+// on its own small canvas and says whether every instanceof inside three.js held.
+const PROBE = `((T, A) => { const c = document.createElement("canvas"); c.width = c.height = 16; const r = new T.WebGLRenderer({ canvas: c });
+	try { const room = new A.RoomEnvironment(), pm = new T.PMREMGenerator(r), rt = pm.fromScene(room, 0.04);
+		const comp = new A.EffectComposer(r), rp = new A.RenderPass(room, new T.PerspectiveCamera()), bloom = new A.UnrealBloomPass(new T.Vector2(16, 16), 1, 0.4, 0.85);
+		const out = { scene: room instanceof T.Scene, texture: rt.texture instanceof T.Texture, target: rt.isWebGLRenderTarget === true, composer: comp.renderTarget1 instanceof T.WebGLRenderTarget,
+			passes: typeof rp.render === "function" && typeof bloom.render === "function" };
+		rt.dispose(); pm.dispose(); comp.dispose(); bloom.dispose(); return out; }
+	finally { r.dispose(); r.forceContextLoss(); } })`;
+try {
+	const mockAddons = JSON.parse(await ev(`(async () => { const dir = ${JSON.stringify("vendor/r185a")};
+		const T = globalThis.__vmhLoadThree ? await globalThis.__vmhLoadThree() : await import("./" + dir + "/three.module.min.js");
+		const files = ["environments/RoomEnvironment.js", "postprocessing/EffectComposer.js", "postprocessing/RenderPass.js", "postprocessing/UnrealBloomPass.js"];
+		const A = Object.assign({}, ...(globalThis.__vmhLoadAddons ? await globalThis.__vmhLoadAddons(files) : await Promise.all(files.map((f) => import("./" + dir + "/addons/" + f)))));
+		return JSON.stringify({ how: globalThis.__vmhLoadAddons ? "blob" : "folder", ...${PROBE}(T, A) }); })()`));
+	check("mock-up (P3 Task 1): the add-ons load and share the scene's THREE (RoomEnvironment through PMREMGenerator.fromScene, composer, bloom pass)",
+		Object.entries(mockAddons).every(([k, v]) => k === "how" || v === true), JSON.stringify(mockAddons));
+} catch (e) { check("mock-up (P3 Task 1): the add-ons load and share the scene's THREE (RoomEnvironment through PMREMGenerator.fromScene, composer, bloom pass)", false, String(e.message).slice(0, 300)); }
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================
@@ -461,21 +483,49 @@ const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), "8481"], { s
 await new Promise((r) => server.stdout.once("data", r));
 // The stored view is set on a page of the same origin that is not the console (login.html), so no console load has asked for
 // three.js before the checks (Environment, the default view, would).
-const three = () => requests.filter((u) => /\/vendor\/r185\/three\./.test(u));
+// (Atlas phase 3 Task 1: any versioned folder, r185a included, so the "not requested" checks cannot go vacuous when THREE_DIR moves;
+// the add-ons have their own filter.)
+const three = () => requests.filter((u) => /\/vendor\/r\d+[a-z]?\/three\./.test(u));
+const addonReqs = () => requests.filter((u) => /\/vendor\/r\d+[a-z]?\/addons\//.test(u));
+let addonsSeen = [];
 await go("http://127.0.0.1:8481/login.html", 1500);
 await ev(`(localStorage.setItem("vmh-tab", "fleet"), localStorage.removeItem("vmh-env-band"), true)`);
 requests.length = 0; await go("http://127.0.0.1:8481/", 3000);
 for (const k of ["n", "h", "b", "w", "f"]) { await key(k); await wait(500); }
 check("served: three.js is not requested on Fleet (or Network, Host, Backups, Watch)", three().length === 0, three().join(","));
+addonsSeen.push(...addonReqs());
 // A collapsed scene band: Environment shows the fleet and never asks for three.js until V brings the band back.
 await go("http://127.0.0.1:8481/login.html", 1500);
 await ev(`(localStorage.setItem("vmh-tab", "environment"), localStorage.setItem("vmh-env-band", JSON.stringify("collapsed")), true)`);
 requests.length = 0; await go("http://127.0.0.1:8481/", 3500);
 check("served: three.js is not requested on Environment while the scene band is collapsed", three().length === 0 && (await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)) === "environment/collapsed" && (await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`)) === 29,
 	`${three().join(",")} · ${await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)}`);
+addonsSeen.push(...addonReqs());
 await key("v"); await wait(4000);
-check("served: opening the scene on Environment loads three.js from the versioned /vendor/r185/", requests.some((u) => /\/vendor\/r185\/three\.module\.min\.js$/.test(u)) && requests.some((u) => /\/vendor\/r185\/three\.core\.min\.js$/.test(u)));
+check("served: opening the scene on Environment loads three.js from the versioned /vendor/r185a/ (Atlas P3 Task 1)", requests.some((u) => /\/vendor\/r185a\/three\.module\.min\.js$/.test(u)) && requests.some((u) => /\/vendor\/r185a\/three\.core\.min\.js$/.test(u)), three().join(","));
 check("served: the scene draws", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`)) === true);
+// Atlas phase 3 Task 1: nothing asks for an add-on on another view, with the band collapsed, or (until a later task draws with
+// them) by drawing the scene; then the page's own loadAddons(THREE_DIR) loads them under the production CSP with no report, and
+// they share the scene's THREE (RoomEnvironment through PMREMGenerator.fromScene).
+check("served (P3 Task 1): no add-on is requested on another view or with the band collapsed (nor by drawing today's scene)", addonsSeen.length === 0 && addonReqs().length === 0, [...addonsSeen, ...addonReqs()].join(","));
+{
+	const before = problems.length;
+	let got = null;
+	try {
+		got = JSON.parse(await ev(`(async () => { const s = await import("/scene3d.js"), m = await import("/scene3d-addons.js"); const A = await m.loadAddons(s.THREE_DIR);
+			const T = await import("/" + s.THREE_DIR + "/three.module.min.js");
+			return JSON.stringify({ dir: s.THREE_DIR, keys: Object.keys(A).sort().join(","), ...${PROBE}(T, A) }); })()`));
+	} catch (e) { got = { error: String(e.message).slice(0, 300) }; }
+	await wait(600);
+	const fresh = problems.slice(before);
+	const want = ["environments/RoomEnvironment", "postprocessing/EffectComposer", "postprocessing/RenderPass", "postprocessing/UnrealBloomPass", "postprocessing/ShaderPass", "postprocessing/Pass", "postprocessing/MaskPass", "shaders/CopyShader", "shaders/LuminosityHighPassShader"];
+	check("served (P3 Task 1): add-ons load under the production CSP with no CSP report (loadAddons(THREE_DIR): the 9 files from /vendor/r185a/addons/, nothing else)",
+		got && !got.error && got.dir === "vendor/r185a" && got.keys === "EffectComposer,RenderPass,RoomEnvironment,UnrealBloomPass" && fresh.length === 0
+		&& want.every((f) => addonReqs().some((u) => u.endsWith(`/vendor/r185a/addons/${f}.js`))) && addonReqs().every((u) => want.some((f) => u.endsWith(`/vendor/r185a/addons/${f}.js`))),
+		`${JSON.stringify(got)} · ${addonReqs().map((u) => u.replace(/^.*\/addons\//, "")).join(",")} · ${fresh.join(" | ")}`);
+	check("served (P3 Task 1): one THREE instance: addons.RoomEnvironment builds a scene that PMREMGenerator.fromScene accepts (composer and bloom pass too)",
+		!!got && !got.error && ["scene", "texture", "target", "composer", "passes"].every((k) => got[k] === true), JSON.stringify(got));
+}
 await shot("served-csp");
 check("served under the production CSP: no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);

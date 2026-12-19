@@ -1985,5 +1985,38 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("agent_memory (R1): the tool description names the trial verdict word", /trial verdict/.test(desc), desc.slice(0, 200));
 }
 
+// =====================================================================================================================
+// Atlas phase 3 Task 1 (design P3-6): the three.js add-ons vendored in web/vendor/r185a/ are served by NAME only. ui.ts's STATIC
+// lists exactly the folder's two core copies and its nine add-on files; any other file under the folder (OutputPass.js, which
+// the design leaves out) and any path that climbs out of it is not a static route. "Not handled" is what the 404 means at
+// ui.handle's level: main.ts answers every path no route takes. The old r185 folder stays served (its two core files only).
+// =====================================================================================================================
+{
+	const ui = createUi(uiDeps(fakeHarness(), undefined) as any);
+	/** One GET through ui.handle; `raw` hands in the path WITHOUT URL normalisation (a URL-like object), as a hand-made request
+	 *  line could carry it if anything between the socket and ui.handle ever stopped normalising. */
+	const st = async (p: string, raw = false) => { const res = fakeRes(); const url: any = raw ? { pathname: p, searchParams: new URLSearchParams(), search: "" } : new URL(`http://agent${p}`);
+		const handled = await ui.handle(fakeReq("GET"), res, url, false); return { p, handled, status: res.status, cc: String(res.headers?.["cache-control"] ?? "") }; };
+	const ADDONS = ["environments/RoomEnvironment.js", "postprocessing/EffectComposer.js", "postprocessing/RenderPass.js", "postprocessing/UnrealBloomPass.js",
+		"postprocessing/ShaderPass.js", "postprocessing/Pass.js", "postprocessing/MaskPass.js", "shaders/CopyShader.js", "shaders/LuminosityHighPassShader.js"];
+	const served = await Promise.all([...ADDONS.map((f) => `/vendor/r185a/addons/${f}`), "/vendor/r185a/three.module.min.js", "/vendor/r185a/three.core.min.js",
+		"/vendor/r185/three.module.min.js", "/vendor/r185/three.core.min.js"].map((p) => st(p)));
+	const bloom = served.find((r) => r.p.endsWith("UnrealBloomPass.js"))!;
+	check("P3 Task 1: GET /vendor/r185a/addons/postprocessing/UnrealBloomPass.js is served (200, cached a day like the core)", bloom.handled && bloom.status === 200 && /max-age=86400/.test(bloom.cc), JSON.stringify(bloom));
+	check("P3 Task 1: all 11 r185a files (9 add-ons by name, both core copies) and the old r185 core are served (200)", served.every((r) => r.handled && r.status === 200), JSON.stringify(served.filter((r) => !(r.handled && r.status === 200))));
+	const no = await Promise.all(["/vendor/r185a/addons/postprocessing/OutputPass.js", "/vendor/r185a/addons/shaders/OutputShader.js", "/vendor/r185a/README.md",
+		"/vendor/r185a/addons/Pass.js", "/vendor/r185a/Pass.js", "/vendor/r185a/addons/environments/Pass.js", "/vendor/r185a/addons/postprocessing/Pass.js.map", "/vendor/r185a/addons/postprocessing/pass.js",
+		"/vendor/r185aa/three.core.min.js", "/vendor/r185A/three.core.min.js", "/vendor/r185a/addons/../../app.js"].map((p) => st(p)));
+	check("P3 Task 1: /vendor/r185a/addons/postprocessing/OutputPass.js is 404 (not a static route), nor any other name, folder or letter",
+		no.every((r) => !r.handled), JSON.stringify(no.filter((r) => r.handled)));
+	// The names are fixed, the folder is any versioned one (as for the core since phase 9): a listed name in a folder that does not
+	// hold it is routed and answered 404 by sendFile (the file is missing), never served from elsewhere.
+	const absent = await Promise.all(["/vendor/r185/addons/postprocessing/Pass.js", "/vendor/r185b/addons/postprocessing/Pass.js"].map((p) => st(p)));
+	check("P3 Task 1: a listed add-on name in a folder without it (r185, r185b) is 404", absent.every((r) => r.status === 404), JSON.stringify(absent));
+	const climb = await Promise.all(["/vendor/r185a/addons/../../app.js", "/vendor/r185a/addons/../../../src/ui.ts", "/vendor/r185a/addons/postprocessing/../../../../app.js",
+		"/vendor/r185a/addons/%2e%2e/%2e%2e/app.js"].map((p) => st(p, true)));
+	check("P3 Task 1: /vendor/r185a/addons/../../app.js is 404 as a raw path too (dot segments are never a static route)", climb.every((r) => !r.handled), JSON.stringify(climb.filter((r) => r.handled)));
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
