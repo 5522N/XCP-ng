@@ -1903,7 +1903,10 @@ async function t4load(hashq) {
 	await go(`file://${MOCK}#${hashq}`, 3000);
 	let ok = false;
 	for (let t0 = Date.now(); Date.now() - t0 < 15_000 && !ok; ) {
-		ok = await ev(`(() => { const r = window.__mock.pollRuns?.() ?? {}; return !!document.querySelector("#s3-stage canvas") && (r.fleet ?? 0) >= 1 && (r.approvals ?? 0) >= 1 && (r.scene ?? 0) >= 1; })()`);
+		// (final review 2, T9: the fleet job is deferred by design, its first run 60 s after start (app.js startJobs), so it can never
+		// have run within 15 s: waiting on it made this loop a fixed 15 s wait that ended silently. Ready = the scene drawn and the
+		// jobs that run at start (approvals, lock, scene) have run once.)
+		ok = await ev(`(() => { const r = window.__mock.pollRuns?.() ?? {}; return !!document.querySelector("#s3-stage canvas") && (r.approvals ?? 0) >= 1 && (r.lock ?? 0) >= 1 && (r.scene ?? 0) >= 1; })()`);
 		if (!ok) await wait(250);
 	}
 	// Final review 2 (T9 and T10, TRI-1 and TRI-2): a page that never became ready fails loudly here, with what tells a hidden page
@@ -5074,8 +5077,10 @@ await t3section("Task 22: on a short window the one-line activity strip disclose
 		const closed = await st();
 		// Reach the button with a real Tab key press from the tab stop before it in document order (final review 2, T11, Task 22
 		// Minor 6: .focus() proved a proxy, not keyboard reach), then Enter.
-		const prevStop = await ev(`(() => { const b = document.querySelector("#act-toggle"); const all = [...document.querySelectorAll('a[href], button, input, textarea, select, [tabindex]')].filter((e) => e.tabIndex >= 0 && !e.disabled && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden");
-			const i = all.indexOf(b); if (i < 1) return null; all[i - 1].focus(); return document.activeElement === all[i - 1] ? (all[i - 1].id || all[i - 1].className || all[i - 1].tagName) : null; })()`);
+		// (the stop before it: the nearest earlier element in document order that really takes the focus, e.g. the transcript's last
+		// disclosure summary; candidates that refuse the focus are skipped)
+		const prevStop = await ev(`(() => { const b = document.querySelector("#act-toggle"); const all = [...document.querySelectorAll('a[href], button, input, textarea, select, summary, [tabindex]')].filter((e) => e.tabIndex >= 0 && !e.disabled && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden");
+			const i = all.indexOf(b); for (let k = i - 1; k >= 0 && k >= i - 12; k--) { all[k].focus(); if (document.activeElement === all[k]) return all[k].id || all[k].className || all[k].tagName; } return null; })()`);
 		await key("Tab");
 		const focusedBy = await ev(`document.activeElement?.id ?? null`);
 		await key("Enter"); await wait(300);
@@ -5288,8 +5293,8 @@ await t3section("Task 22 fix round 1 (T22-K): a kept message blocks Send with a 
 	await t11submit(); await wait(600);
 	await ev(`(document.querySelector("#prompt").focus(), true)`); await key("Enter"); await wait(600);
 	const n1 = await sends(), a2 = await t11();
-	check("T22-K: typing a new draft while a message is kept: Send is off and the line names the two ways out, 'Clear the field to restore the kept message, or discard it' (final review 2, A3), in visible uncut text",
-		a.send === "withdrawn" && a.sent === "t22k the kept words" && a.sentState === "withdrawn" && a.dis === true && a.lb.text === "Clear the field to restore the kept message, or discard it" && a.lb.shown && !a.lb.cutX && !a.lb.cutY, JSON.stringify(a));
+	check("T22-K: typing a new draft while a message is kept: Send is off and the line names the two ways out, 'Clear the field, or discard the kept one' (final review 2, A3), in visible uncut text",
+		a.send === "withdrawn" && a.sent === "t22k the kept words" && a.sentState === "withdrawn" && a.dis === true && a.lb.text === "Clear the field, or discard the kept one" && a.lb.shown && !a.lb.cutX && !a.lb.cutY, JSON.stringify(a));
 	check("T22-K: submitting the form or Enter in the field sends nothing and keeps the kept message", n1 === n0 && a2.sent === "t22k the kept words" && a2.value === "t22k a new draft", JSON.stringify({ n0, n1, a2 }));
 	// Edit is off while the field holds text, and says why; a click changes nothing.
 	const e0 = await editState();
@@ -5856,7 +5861,7 @@ const T25_STATE = `(() => { const q = (s) => document.querySelector(s), shown = 
 const T25_KEPT = `(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}"); const k = all.ops?.kept; return Array.isArray(k) ? k.map((x) => x.text) : k ? [k.text] : []; })()`;
 const T25_WHY = "Send is off: Edit or discard the kept message first";
 /** Final review 2 (A3): Send's reason while a message is kept AND the field holds text (Edit is off then, so it is not named). */
-const T25_WHY_TEXT = "Send is off: clear the field to restore the kept message, or discard it";
+const T25_WHY_TEXT = "Send is off: clear the field, or discard the kept message";
 /** Send's reason for a tab's state: the field empty or holding text. */
 const t25why = (x) => (x.value ? T25_WHY_TEXT : T25_WHY);
 /** A second tab (tab B) in the SAME profile: its own CDP socket; its exceptions and console errors count as the page's problems. */
@@ -5960,11 +5965,11 @@ await t3section("Task 25 (005-05): withdrawal in tab A while tab B shows the sam
 		await t25type(b, "t25 b's words"); await wait(1500);
 		const kept1 = await b.ev(T25_KEPT), b2 = await b.ev(T25_STATE);
 		check("Task 25 (005-05): B types and autosaves: the kept message stays in storage; B's line leads with the kept reason",
-			kept1.join() === "t25 withdraw words" && b2.value === "t25 b's words" && b2.line === "Clear the field to restore the kept message, or discard it" && b2.sendOff && b2.sendWhy === T25_WHY_TEXT, JSON.stringify({ kept1, b2 }));
+			kept1.join() === "t25 withdraw words" && b2.value === "t25 b's words" && b2.line === "Clear the field, or discard the kept one" && b2.sendOff && b2.sendWhy === T25_WHY_TEXT, JSON.stringify({ kept1, b2 }));
 		await t25reload(b);
 		const a3 = await ev(T25_STATE), b3 = await b.ev(T25_STATE);
 		check("Task 25 (005-05): after reloading both tabs the kept instruction is recoverable in both (Restore to draft) and Send says why it is off",
-			[a3, b3].every((x) => x.send === "withdrawn" && x.sent === "t25 withdraw words" && x.again && x.sendOff && (x.value ? x.line === "Clear the field to restore the kept message, or discard it" : x.line === "Withdrawn before delivery · draft kept") && x.sendWhy === t25why(x)),
+			[a3, b3].every((x) => x.send === "withdrawn" && x.sent === "t25 withdraw words" && x.again && x.sendOff && (x.value ? x.line === "Clear the field, or discard the kept one" : x.line === "Withdrawn before delivery · draft kept") && x.sendWhy === t25why(x)),
 			JSON.stringify({ a3, b3 }));
 	} finally { await t25end(b); }
 });
@@ -6181,7 +6186,7 @@ await t3section("final review 2 (A3, T3, T1): a kept message and a typed draft n
 		const ag = q("#send-again"), ed = q("#sent-edit"), ca = getComputedStyle(ag), ce = getComputedStyle(ed), cs = getComputedStyle(q("#send-check"));
 		return { line: q("#send-line").textContent, sendWhy: desc(q("#send")), editWhy: desc(ed), againWhy: desc(ag), againOff: ag.getAttribute("aria-disabled"), againColor: ca.color, editColor: ce.color, againCursor: ca.cursor }; })()`);
 	check("final review 2 (A3): with a kept message and typed text, the line, Send's and Edit's (and Restore to draft's) reasons all name clearing the field and discarding the kept message; none says 'send' or 'Edit' as a way out",
-		look.line === "Clear the field to restore the kept message, or discard it" && look.sendWhy === T25_WHY_TEXT
+		look.line === "Clear the field, or discard the kept one" && look.sendWhy === T25_WHY_TEXT
 		&& look.editWhy === T24_WHY("text") && look.againWhy === T24_WHY("text") && ![look.line, look.sendWhy, look.editWhy].some((t) => /send or clear|Edit or discard/.test(t)), JSON.stringify(look));
 	check("final review 2 (T3): Restore to draft, aria-disabled beside the typed draft, looks off like Edit (the muted colour, the default cursor)",
 		look.againOff === "true" && look.againColor === look.editColor && look.againCursor === "default", JSON.stringify(look));
