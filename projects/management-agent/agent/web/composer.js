@@ -56,7 +56,7 @@
 //             "not signed in: sign in, then Check" (the line reads "Delivery unknown · sign in, then Check", final review 2 C3), stored as it was, and Check (after signing in) settles it from the agent's record
 //             of its own request id. A 4xx on a FIRST attempt, 401 included, is still a refusal.
 // Ruling T22-K: a kept message is never dropped implicitly. While one is shown Send is off ("Edit or discard the kept message
-// first"; final review 2, A3: once a next draft is typed, "Clear the field to restore the kept message, or discard it" leads the line,
+// first"; final review 2, A3: once a next draft is typed, "Clear the field, or discard the kept one" leads the line,
 // naming the two real ways out, and Send's and Edit's reasons say the same); its line has Edit (back into an EMPTY field, chips too) and Discard (gone,
 // "Kept message discarded"); Enter on the read-only submitted line never sends. Ruling P5-C (extends T22-K): "Restore to draft"
 // ("Send again" until Task 24, Codex 005's wording: it restores the field, and a further Send is needed) is off exactly like Edit
@@ -137,7 +137,10 @@ const LINES = {
 	// Final review 2 (A3, UX-1): with the draft occupied too, Edit and Restore to draft are off as well, so "edit" and "send" are not
 	// ways out; the two real ones are named: clear the draft (then restore the kept message), or discard the kept message. "the field"
 	// when only text occupies it, "the draft" when chips or guests left out do (they are not in the field).
-	keptBlocksOccupied: (what) => `Clear the ${clearWhat(what)} to restore the kept message, or discard it`,
+	// (the line: short enough for its two lines at the default dock, about 22 characters a line at 1440 px; Send's description, which
+	// is not cut, says "the kept message" in full)
+	keptBlocksOccupied: (what) => `Clear the ${clearWhat(what)}, or discard the kept one`,
+	keptBlocksWhy: (what) => `Send is off: clear the ${clearWhat(what)}, or discard the kept message`,
 	discarded: "Kept message discarded",
 	endedElsewhere: "Kept message ended in another tab", // (Task 25: another tab discarded or restored it; it never comes back here)
 	signIn: "not signed in: sign in, then Check", // (Task 25, ruling R5-A: a Retry's 401 leaves the send unknown)
@@ -428,7 +431,7 @@ function paintState() {
 	// its description says why, as the line does on screen; with unchecked guests Send is on and its description says they could not
 	// be checked; empty otherwise, and while a send is out the line itself is the reason)
 	const sw = $("#send-why"), why = ro || d.pending ? "" : block ? `Send is off: ${LINES.removed}` : hold ? `Send is off: ${LINES.checkingGuests}`
-		: d.kept.length ? (occupiedWords(d) ? `Send is off: ${LINES.keptBlocksOccupied(occupiedWords(d)).replace(/^C/, "c")}` : `Send is off: ${LINES.keptBlocks}`)
+		: d.kept.length ? (occupiedWords(d) ? LINES.keptBlocksWhy(occupiedWords(d)) : `Send is off: ${LINES.keptBlocks}`)
 		: unchecked ? LINES.notCheckedWhy(failedRead) : "";
 	if (sw && sw.textContent !== why) sw.textContent = why;
 	paintSubmitted(ro ? null : submittedOf(d), state, d);
