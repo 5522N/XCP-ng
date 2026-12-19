@@ -373,3 +373,122 @@ unchanged. No claim of lossless transcript recall.
 **R7-C: cached cards say what was true then.** While approvals or delegations are unknown, cached plan and window cards show "deadline
 recorded HH:MM" instead of a live countdown, and the plan footer reads "was waiting for your decision at the last good read"; a good
 read puts the countdown and the present tense back.
+
+## 14. Phase 3, Environment: scope and the lead's decisions (draft for Codex review 009)
+
+Phase 3 rebuilds the Environment view's map (sections 6.1 and 6.2) on top of phase 1's map, table and dock, which already work
+together (selection by uuid, the band, the `V` collapse key). This section turns sections 6 and 12 into a buildable scope. Where it
+differs from section 6, this section and section 12 win.
+
+**Section 12 already overrides section 6.** It wins in all of these:
+- no emissive lanes;
+- hover is an outline, never a lift;
+- the idle budget is at most 30 requests a minute (not 20), with 0 while hidden;
+- temperature tint appears only on inlet, CPU 1 and CPU 2;
+- metric domains are fixed;
+- effort order: glass blocks and typography, then Layers into a paired comparison, then lighting, shadows and camera presets, then bloom
+  (bloom is the first thing to cut).
+
+**P3-1 The look: glass blocks, trays and a label column.** These come from the 002 spike and concepts.
+- **Blocks.** Each guest is a near-clear glass shell with an inner fill whose height is the chosen metric on a fixed domain. The metric
+  is CPU by default and can be switched to memory used, net rx or disk write. The number sits in a DOM label with tabular figures.
+- **States.**
+  - No sample: a hatched full-height column with the words "no sample", never an empty fill.
+  - Halted now: a dashed wire ghost with no shadow.
+  - Fault: coral shell and edges, a glyph and a word, and never in bloom.
+- **Trays.** Network lanes become solid, subdued trays the guests stand on. They show membership, not traffic. The sandbox tray has a
+  dashed inset fence.
+- **Labels.** They sit to the right of each block in two lines (name; metric and value), never over the block. Priority labels win
+  collisions, and the rest fold into the "labels: auto" rule.
+
+**P3-2 The tower host, drawn schematic.** A procedural tower body with a front bezel and a drive cage, plus a plate that says
+"schematic". The cage draws exactly the disks the hardware view lists from the controller (bay ids such as `1I:2:1`, with status).
+When the read fails it draws an empty cage reading "disks not read", never an invented count. Fans are drawn only where the iLO names
+them. A temperature tint goes on the inlet, CPU 1 and CPU 2 zones, from real readings with their age. This replaces today's
+rack-unit body; the ML150 Gen9 is a tower.
+
+**P3-3 Interaction.**
+- **Camera presets.** Front, Angle and Top, with a smooth return (620 ms; instant under reduced motion). Data never moves the camera.
+- **Hover.** An outline plus a compact tooltip: name, power, metric with its age, issue.
+- **Click.** Selects as now (map, table and inspector), with one settling mint ring (750 ms).
+- **Show connections.** The guest's trays and the other guests on them are emphasised and everything else dims. Esc resets.
+- **Text equivalent.** A "list" toggle gives a searchable text equivalent of the scene.
+- **WebGL failure.** It keeps the table, with a callout naming the failure.
+- **Filter-dim (section 4.2).** It is in phase 3: the fleet table's filter dims non-matching guests in the map, and a chip says
+  "N urgent outside filter" so the filter never hides an urgent marker.
+
+**P3-4 Layers and the paired comparison.**
+- **Layers.** With a guest selected, Layers separates four plates (CPU, memory, network, disk) above the host. Each plate has the exact
+  reading, its age, a sparkline, a unit and a keyboard target. The separation takes 620 ms (reduced motion shows the final state). The
+  plates are labelled "an abstraction, not physical placement".
+- **Compare.** Picking a second guest puts its plates beside the first, on a common scale, coloured blue for comparison.
+- **Data.**
+  - Plates and sparklines read the agent's existing metrics route by VM uuid: `vm.<uuid>.cpu`, `mem_used_mib`, `net_rx_bps`,
+    `net_tx_bps`, `disk_read_bps` and `disk_write_bps` over the last hour, at most 60 points each.
+  - It is one request for the two guests' series, sent when Layers opens or the selection changes, then refreshed every 60 s while
+    Layers stays open.
+  - No broker change.
+- **Budget.** The Layers reads count in the idle budget: with Layers open on Environment the console stays at or under 30 requests a
+  minute (measured).
+- **Ending.** A series whose uuid no longer matches a current VM ends the comparison with "removed or renamed".
+
+**P3-5 Lighting, shadows and the quality setting.**
+- **Environment light.** The environment map is generated in the browser (RoomEnvironment through PMREMGenerator, intensity about
+  0.55), with tone mapping and contact shadows.
+- **Quality setting.** High / Balanced / Low, remembered.
+  - Shadows and bloom only at High.
+  - Automatic step-down when the frame time stays above 22 ms over 60 frames, shown as "quality lowered: slow frames".
+  - The headless suite runs at Low with software GL, and asserts that High and Balanced build and render without errors. It does not
+    assert frame times (the 60-VM test still prints them).
+
+**P3-6 Add-ons, vendored without changing the CSP.**
+- **Which files.** RoomEnvironment, EffectComposer, RenderPass, UnrealBloomPass, ShaderPass, Pass and MaskPass, plus CopyShader and
+  LuminosityHighPassShader. OutputPass is not needed: selective bloom composites additively over a canvas that is already tone-mapped.
+- **Where from.** They come from the same `three@0.185.1` tarball whose integrity the r185 header records.
+- **Where they go.** They are copied into a NEW versioned folder `vendor/r185a/` beside the two core files, keeping the
+  `addons/<dir>/` tree. The bare `three` specifier is rewritten to the folder's own `three.module.min.js` (one THREE instance).
+- **What else changes.**
+  - The agent's static allowlist (`src/ui.ts`) widens to exactly these files under the new folder, a fixed list rather than a pattern.
+  - `build-mockup.mjs` inlines them.
+  - `THREE_DIR` moves to the new folder.
+- **Rules kept.** No CSP change, no import map, no inline script. Bloom is the last task; if it fails its budget it is cut and the
+  add-on list shrinks to RoomEnvironment.
+
+**P3-7 Measured flows (stretch).** Flow particles get short trails, and their speed follows the measured rate band (three bands, with a
+legend). Only measured activity moves.
+
+**Pull a lane forward (stretch).** Pulling a lane forward raises one tray, with a multi-NIC note ("NIC 1 · private / NIC 2 ·
+sandbox"). It is built only if P3-1 to P3-6 land within the fix-loop caps.
+
+**Not in phase 3:**
+- time scrub and the replay banner (phase 4, Signals);
+- the host's Watch swimlane (phase 5);
+- any raster image (the hatch and every texture are drawn in the browser, so no image needs the owner's hash);
+- any broker change.
+
+**Phase 1-2 leftovers.** They ship separately as a small composer branch ahead of phase 3 and do not wait for this review:
+- R8-B: clear a conversation's status line when another tab's change drops its draft;
+- after Up on the owner's own accepted send, the line reads "Recalled · Send sends it again" instead of "Added to conversation".
+
+The untouched-second-tab residual (A1) stays a known limit. Fixing it needs a design for marking a mirrored field, and that design comes
+with phase 4's shared clock at the earliest.
+
+**Tests first.**
+- `scene3d-test` gains checks for:
+  - presets, including the return under reduced motion;
+  - the plates' 620 ms and their final state under reduced motion;
+  - compare, and its "removed or renamed" end;
+  - hatched no-sample and the wire ghost;
+  - filter-dim and the "outside filter" chip;
+  - the list toggle;
+  - the quality step-down, driven by an injected frame time;
+  - part 2 under the production CSP with the new vendor folder: no CSP report, and no add-on requested before the map opens.
+- `ui-test` counts requests over a fixed simulated window with Layers open.
+- `scene3d-layout-test` covers the label column and the trays.
+
+**Questions for the critic (009):**
+1. Do the glass block's states (fill, hatched, ghost, coral) read as distinct without colour? Is "no sample" safe against being read as
+   0?
+2. Is Layers plus Compare on the host band the right home, or should Compare live in the Inspector?
+3. Is the drawn drive cage, with exactly the controller's disks and an empty cage on a failed read, honest enough for a schematic?
+4. Is filter-dim with an "urgent outside filter" chip the right guard against a filter hiding a fault?
