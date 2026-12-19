@@ -27,7 +27,8 @@
 //   - What was accepted is said exactly. The accepted marker names the send (its words, chips and guests left out; drafts.js
 //     sameDraft compares all three). A tab that learns another tab's send was accepted (a storage event, or its own lookup or Check
 //     of a pending send it took from storage) compares its OWN draft: the same instruction → its field and chips clear in memory
-//     ("Sent from another tab", the words in the line's description; Enter sends nothing; Up recalls it). Fix round 1 (ruling T26-C1):
+//     ("Sent from another tab", the words in the line's description; Enter sends nothing; Up recalls it, and the line then reads
+//     "Recalled · Send sends it again", R8-A; Up after this tab's OWN accepted send reads the same). Fix round 1 (ruling T26-C1):
 //     so does a CLEAN draft, one not edited on this page since it was loaded or last cleared (`d.edited` false), whatever its text:
 //     it is an inherited copy (a prefix of what the other tab went on to type, say). A draft EDITED here that differs → it is
 //     kept and the line says "Not sent. Another tab sent “…”" (never "Added to conversation" beside it); an empty one → "Added to
@@ -251,8 +252,11 @@ const drafts = createDrafts(store, () => Date.now());
  *  use). Task 25: `kept` is the list of kept messages (oldest first; the first is the one on show), `ended` the ended ids. */
 const mem = new Map();
 /** conversation → "accepted" (the last send was added to the conversation), "discarded" (the owner discarded a kept message:
- *  ruling T22-K) or "ended" (Task 25: another tab discarded or restored the kept message on show), until the owner types again.
- *  (A refusal or a withdrawal is kept with the draft since Task 22: draft.kept.) */
+ *  ruling T22-K), "ended" (Task 25: another tab discarded or restored the kept message on show), and since Task 26 "elsewhere"
+ *  (another tab's send cleared this field), "notsent" (another tab sent something else; this draft stays), "parked" (another tab's
+ *  draft kept as unsent) and "recalled" (Up put the last accepted instruction back: from "elsewhere", R8-A, or from this tab's own
+ *  "accepted", atlas-composer fix), until the owner types again. A storage event that drops a non-open conversation's draft drops
+ *  its outcome too (R8-B). (A refusal or a withdrawal is kept with the draft since Task 22: draft.kept.) */
 const outcome = new Map();
 /** Task 26: conversation → the words of another tab's accepted send, for the "elsewhere" and "notsent" outcomes (their lines). */
 const elsewhereText = new Map();
@@ -467,7 +471,13 @@ function lineFor(state, ck, d) {
 	if (kept) { const what = occupiedWords(d); return one(what ? LINES.keptBlocksOccupied(what) : kept); }
 	// (Task 26: this page's draft could not be saved without overwriting another tab's: said until a save succeeds)
 	if (d.conflict) return { text: LINES.conflict, full: LINES.conflictFull(d.kept.filter((k) => k.why === "parked").length), wrap: true, bad: true };
-	const o = outcome.get(conv);
+	// (atlas-composer fix, ruling R8-B, second guard: an outcome whose line says Send or Enter WILL send something ("recalled",
+	// "notsent") is never shown over a draft with nothing to send (no text, no chips, no guests left out); the empty field's own line
+	// shows instead. Outcomes that report a finished send ("Added to conversation", "Sent from another tab") stay true over an empty
+	// field and are kept. The mirror case: "elsewhere" says Enter sends nothing, which is false over a draft that holds something, so
+	// it is not shown then either; every path that fills the field already retires it, this only guards against one that does not.)
+	const claimsSend = (x) => x === "recalled" || x === "notsent", raw = outcome.get(conv), empty = emptyDraft(d);
+	const o = (claimsSend(raw) && empty) || (raw === "elsewhere" && !empty) ? undefined : raw;
 	if (state === "accepted") return one(LINES.accepted);
 	// (Task 26, R7-A: another tab's accepted send, said against THIS page's draft: the same one cleared, or a different one kept)
 	if (o === "recalled") return { text: LINES.recalled, full: LINES.recalledFull, wrap: true, bad: false };
@@ -1088,7 +1098,10 @@ function onStorage(ev) {
 	for (const c of [...mem.keys()]) {
 		// (this page's own send is out, or a pending send storage never held, Task 18 carry: its pending state is this page's)
 		const own = inflight.has(c) || unsaved.has(c);
-		if (c !== conv && !own) { mem.delete(c); continue; }
+		// (atlas-composer fix, ruling R8-B: a non-open conversation's draft is dropped here and read from storage again on return,
+		// so its outcome goes with it: a line kept from before ("Recalled · Send sends it again", "Sent from another tab", …) would
+		// describe a field that may no longer exist (another tab cleared or rewrote it). The line on return is built afresh.)
+		if (c !== conv && !own) { mem.delete(c); outcome.delete(c); elsewhereText.delete(c); continue; }
 		const d = mem.get(c), stored = drafts.get(c);
 		const kc = adoptKept(d, stored);
 		let changed = kc.changed;
@@ -1151,8 +1164,11 @@ export function initComposer() {
 			followRenames(d); checkGuests(conv);
 			// (Fix round 5, R8-A: the field is no longer settled. The "elsewhere" guidance said Enter sends nothing; it gives way to
 			// "Recalled · Send sends it again" on the line, its title and both descriptions (all built from lineFor). Typing instead
-			// of Up already retires it: the input listener deletes the outcome. Other outcomes are left as they were.)
-			if (outcome.get(conv) === "elsewhere") outcome.set(conv, "recalled");
+			// of Up already retires it: the input listener deletes the outcome. Atlas-composer fix: the same for this tab's OWN accepted
+			// send: "Added to conversation" described the field Send had just cleared, not the recalled words now in it, so
+			// "accepted" becomes "recalled" too (and sendState goes back to idle). Other outcomes are left as they were.)
+			const was = outcome.get(conv);
+			if (was === "elsewhere" || was === "accepted") outcome.set(conv, "recalled");
 			scheduleSave(conv); paintChips(); paintState(); grow();
 			P.setSelectionRange(P.value.length, P.value.length);
 		}
