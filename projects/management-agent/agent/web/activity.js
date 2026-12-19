@@ -133,7 +133,17 @@ function schedule() {
 	if (A.timer) return;
 	const left = A.lastPaint + PAINT_MS - performance.now();
 	if (left <= 0) paint();
-	else A.timer = setTimeout(() => { A.timer = 0; paint(); }, left);
+	else A.timer = setTimeout(throttled, Math.ceil(left));
+}
+/** The throttle's one timer. Fix round 4: a timer can fire early measured by performance.now() (timer clamping and rounding, a
+ *  fraction of a millisecond or more), and painting then let a fifth paint into one second. So the time is checked again: still
+ *  under PAINT_MS since the last paint, the timer is set again for the rest (still ONE timer: A.timer); otherwise the newest state
+ *  is painted, so it is always painted in the end. */
+function throttled() {
+	A.timer = 0;
+	const left = A.lastPaint + PAINT_MS - performance.now();
+	if (left > 0) { A.timer = setTimeout(throttled, Math.ceil(left)); return; }
+	paint();
 }
 
 const ROLE_WORD = { assistant: "agent", user: "you", toolResult: "tool result" };
