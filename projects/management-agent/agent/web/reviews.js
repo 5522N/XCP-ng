@@ -253,6 +253,9 @@ export async function refreshReviews(opts = {}) {
 			if (my > rv.taken) { rv.taken = my; approvals.last = got; notePlans(true, got.pending.length); }
 			// Task 23 (Codex 005-06, success twin): draw as soon as the list has answered, so a new plan (or an empty list's
 			// assurance withdrawn by a failed windows read) never waits up to the windows read's time limit; drawn again below.
+			// (final review 2, T6, Task 23 Minor 4: an OLDER good read that lands after a newer one draws too, ON PURPOSE: it draws
+			// approvals.last, the newest answer taken, never its own `got`, so the redraw is harmless and keeps one draw path; do not
+			// "fix" it by skipping the draw, which would leave a failed windows read's assurance on screen until the next read)
 			paintCurrency(); draw(approvals.last); plansChanged();
 		} else {
 			// A newer failure also takes the sequence (TRI-7): an OLDER read answering after it can no longer clear it and say
