@@ -33,9 +33,13 @@
 // loads, to check the 3D layout and frame time with a large fleet.
 
 import { MOCK_VMS, MOCK_INVENTORY, MOCK_MISC, MOCK_NETWORKS } from "./fixtures.js";
-import { mockApi, simCollect, simFailing, removeVm, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail, placeQueued, withdrawQueued } from "./mock-api.js";
+import { mockApi, simCollect, simFailing, removeVm, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail, placeQueued, withdrawQueued, useSharedStore, sharedLog } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
+// Atlas Task 26 (item 6): sharedstore=1 shares the send route's request store between the tabs of this profile (mock-api.js
+// useSharedStore: one log of every tab's POSTs, one record per request id), so a duplicate POST from a second tab is visible end to
+// end. Off without the flag. Its storage key is one the console ignores.
+if (hash.get("sharedstore") === "1") { try { useSharedStore(localStorage, Math.random().toString(36).slice(2, 8)); } catch { /* blocked storage: stays off */ } }
 const byName = (n) => MOCK_VMS.find((v) => v.name === n);
 const invOf = (n) => MOCK_INVENTORY.vms.find((e) => e.vm === n);
 const netRef = (name, device) => { const n = MOCK_NETWORKS.find((x) => x.name === name); return { device, network: n.name, network_uuid: n.uuid }; };
@@ -88,6 +92,8 @@ const hooks3d = {
 // The conversation drivers: thin wrappers, so each returns something small that the DevTools protocol can pass back.
 const hooksChat = {
 	sendMode, sendLog,
+	/** Task 26: the shared log of every tab's POSTs ({ conv, request_id, text, mode, at, tab }), or null when sharedstore=1 is off. */
+	sharedLog: () => sharedLog(),
 	streamRun: (conv, script) => streamRun(conv, script),
 	dropStream: (conv, mode = "transient", ms = 3000) => dropStream(conv, mode, ms),
 	appendEntries: (conv, n) => appendEntries(conv, n),

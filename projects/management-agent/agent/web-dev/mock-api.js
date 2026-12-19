@@ -459,6 +459,7 @@ export async function mockApi(path, opts = {}) {
 		// Atlas phase 2 Task 8: every attempt is logged (what the console sent), then the send mode decides what happens.
 		const rid = typeof body.request_id === "string" ? body.request_id : null, mode = send.mode;
 		sendLog.push({ conv, request_id: rid, text: body.text, mode, at: Date.now() });
+		sharedPush({ conv, request_id: rid, text: body.text, mode, at: Date.now() }); // (Task 26: the shared request store, when on)
 		if (mode === "network") throw new TypeError("Failed to fetch"); // never reached the agent: nothing recorded
 		// Task 25 (Codex 005 hypothesis 1, ruling R5-A): the agent's 4xx answers come BEFORE its request store is read (src/main.ts:
 		// the auth gate, then the body checks), so these record nothing and answer whatever the request id: "unauthorised" is the
@@ -472,8 +473,12 @@ export async function mockApi(path, opts = {}) {
 		// (final review E3, TST-6: the reply has the agent's shape, src/main.ts settle(): { submission_id, conversation_id, status };
 		// Task 18: plus the send's own { state, entry? } from send-request.ts submittedView)
 		if (key && seenRequests.has(key)) { const rec = seenRequests.get(key); return json({ ...rec.reply, ...viewOf(rec) }); }
-		const rec = { reply: { submission_id: `sub-mock-${++submissionSeq}`, conversation_id: `conv-mock-${conv}`, status: "working" }, conv, text: body.text, state: "queued", entry: null };
-		if (key) seenRequests.set(key, rec);
+		// (Task 26: with the shared store on, a request id ANOTHER tab's mock recorded is the same submission here too: answered with
+		// its state, no second entry; the shared log still shows this tab's POST)
+		const other = key ? sharedRec(key) : null;
+		if (other) return json({ submission_id: other.submission_id, conversation_id: `conv-mock-${conv}`, status: "working", ...(other.entry !== null ? { state: other.state, entry: other.entry } : { state: other.state }) });
+		const rec = { reply: { submission_id: `sub-mock-${++submissionSeq}`, conversation_id: `conv-mock-${conv}`, status: "working" }, conv, reqId: rid, text: body.text, state: "queued", entry: null };
+		if (key) { seenRequests.set(key, rec); sharedSet(key, rec); }
 		archived.delete(conv); // a message to an archived conversation restores it (as the agent does)
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
 		// Task 18: "queued" admits the send but places nothing yet (a busy conversation); placeQueued(conv) places it later,
@@ -502,12 +507,38 @@ const queuedSends = [];
 /** A recorded send's { state, entry? } as src/send-request.ts gives it (placed sends read "placed", as an agent whose run is on). */
 const viewOf = (rec) => (rec.entry !== null ? { state: rec.state, entry: rec.entry } : { state: rec.state });
 /** GET …/requests/<id>: the recorded send of this conversation and id, or unknown. */
-const requestViewOf = (conv, rid) => { const rec = seenRequests.get(`${conv}\n${rid}`); return rec ? viewOf(rec) : { state: "unknown" }; };
+const requestViewOf = (conv, rid) => { const rec = seenRequests.get(`${conv}\n${rid}`) ?? sharedRec(`${conv}\n${rid}`); return rec ? viewOf(rec) : { state: "unknown" }; };
+
+// ---- Atlas Task 26 (item 6): an opt-in request store SHARED between the tabs of one browser profile -----------------------------
+// Off by default (every existing check runs as before: each tab's mock is its own agent). The single-file mock-up turns it on with
+// the hash flag sharedstore=1 (mock-sim.js passes localStorage and a short tab id). Then every POST of the message route is also
+// appended to one shared log (with the tab that made it), and every recorded request's state and entry are kept under its
+// conversation and request id, so tab B's POST of a request id tab A's mock recorded is the SAME submission (as one agent would
+// answer it), its Check reads A's record, and a duplicate POST under a NEW request id is visible end to end in the shared log.
+// It lives under its own localStorage key, which the console's storage listener ignores (composer.js reacts to its drafts key and
+// the sign-out marker only), so the app never misreads it. Pure apart from the storage it is given; nothing at import.
+const SHARED_KEY = "vmh-mock-shared-requests";
+const shared = { store: null, tab: null };
+/** Turn the shared store on over `storage` ({ getItem, setItem }), naming this tab `tab` in the log. */
+export function useSharedStore(storage, tab) { shared.store = storage ?? null; shared.tab = String(tab ?? ""); return Boolean(shared.store); }
+function sharedRead() {
+	try { const o = JSON.parse(shared.store.getItem(SHARED_KEY) ?? "null"); return o && typeof o === "object" && Array.isArray(o.log) && o.recs && typeof o.recs === "object" ? o : { log: [], recs: {} }; } catch { return { log: [], recs: {} }; }
+}
+function sharedWrite(o) { try { shared.store.setItem(SHARED_KEY, JSON.stringify(o)); } catch { /* a full or blocked store: the tab's own log still has it */ } }
+/** Append one POST to the shared log (nothing when off). */
+function sharedPush(entry) { if (!shared.store) return; const o = sharedRead(); o.log.push({ ...entry, tab: shared.tab }); sharedWrite(o); }
+/** Record a request's state and entry for every tab (nothing when off). */
+function sharedSet(key, rec) { if (!shared.store) return; const o = sharedRead(); o.recs[key] = { state: rec.state, entry: rec.entry, submission_id: rec.reply?.submission_id ?? null, tab: o.recs[key]?.tab ?? shared.tab }; sharedWrite(o); }
+/** A request another tab's mock recorded ({ state, entry, submission_id }), or null (also when off). */
+function sharedRec(key) { if (!shared.store) return null; const r = sharedRead().recs[key]; return r && typeof r.state === "string" ? { state: r.state, entry: Number.isSafeInteger(r.entry) ? r.entry : null, submission_id: r.submission_id ?? null } : null; }
+/** The shared log of every tab's POSTs (oldest first, each with its `tab`), or null while the store is off. */
+export function sharedLog() { return shared.store ? sharedRead().log : null; }
 /** Place a recorded send: its user entry goes into the transcript (and the stream), then the canned agent run answers it. */
 function place(rec) {
 	const conv = rec.conv, t = transcripts.get(conv) ?? (transcripts.set(conv, []), transcripts.get(conv));
 	const user = { id: newId(), role: "user", text: rec.text };
 	rec.state = "placed"; rec.entry = user.id;
+	if (rec.reqId) sharedSet(`${conv}\n${rec.reqId}`, rec);
 	t.push(user); touched.set(conv, Date.now()); emit("entries", [user], conv);
 	// (final review E3, TST-6: pi-durable's slot states are pending | running | sleeping | waiting | done: the canned run's tool
 	// is "pending" first, then "running", as a real call goes; streamRun sends any of the five for the tests)
@@ -518,7 +549,7 @@ function place(rec) {
 /** Task 18 seam: place every queued send of a conversation, oldest first (the busy run ended and took its inbox). → how many */
 export function placeQueued(conv) { const mine = queuedSends.filter((r) => r.conv === conv); for (const r of mine) { queuedSends.splice(queuedSends.indexOf(r), 1); place(r); } return mine.length; }
 /** Task 18 seam: withdraw every queued send of a conversation (pi-durable's "unanswered" with no entry). → how many */
-export function withdrawQueued(conv) { const mine = queuedSends.filter((r) => r.conv === conv); for (const r of mine) { queuedSends.splice(queuedSends.indexOf(r), 1); r.state = "withdrawn"; } return mine.length; }
+export function withdrawQueued(conv) { const mine = queuedSends.filter((r) => r.conv === conv); for (const r of mine) { queuedSends.splice(queuedSends.indexOf(r), 1); r.state = "withdrawn"; if (r.reqId) sharedSet(`${conv}\n${r.reqId}`, r); } return mine.length; }
 /** Every POST …/messages the console made, in order (also the failed ones): { conv, request_id, text, mode, at }. */
 export const sendLog = [];
 const send = { mode: "ok" };
