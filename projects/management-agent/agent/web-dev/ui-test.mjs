@@ -6510,6 +6510,9 @@ await t3section("Task 26 (007-01 and 007-02): identical text with DIFFERENT chip
 		check("Task 26 (007-01): B's draft has the same text but one chip fewer: B says 'Not sent. Another tab sent “t26 same words”', keeps its 19 chips and the guests left out, Send on",
 			s0?.ctx.length === 19 && b1.value === "t26 same words" && /^Not sent\. Another tab sent “/.test(b1.line ?? "") && !/Added/.test(b1.line ?? "") && b1.chips.length === 19 && /^Not included: /.test(b1.more ?? "") && !b1.sendOff,
 			JSON.stringify({ s0: s0 && { ctx: s0.ctx.length, left: s0.left.length }, b1: { ...b1, chips: b1.chips.length } }));
+		const fitC = await t26fit(b, "#send-line");
+		check("Task 26 (007-01): 'Not sent…' with the draft's omission ('· 19 of 22 guests included') is drawn whole in at most two lines at the default dock and at 1440 x 920",
+			t26fits(fitC, /^Not sent\. Another tab sent “.*” · 19 of 22 guests included$/), JSON.stringify(fitC));
 		await t26reload(b);
 		const a2 = await ev(T26_STATE), b2 = await b.ev(T26_STATE), s2 = await ev(T26_STORED);
 		check("Task 26 (007-02): after both reload, B's draft is recoverable with its own chips (19, by uuid) and its omission state (3 guests left out)",
@@ -6540,13 +6543,52 @@ await t3section("Task 26 (007-02, t3b): A's Up over the draft B just restored pa
 		check("Task 26 (007-02): beside A's own draft the parked entry holds nothing off: Send is on; Restore to draft is off and says to send or clear this draft first (a real way out for this kind)",
 			a1.sendOff === false && a1.againOff === true && /send or clear it first/.test(a1.againWhy), JSON.stringify(a1));
 		await t26reload(b);
-		const b2 = await b.ev(T26_STATE);
+		const b2 = await b.ev(T26_STATE), fitO = await t26fit(b, "#send-line");
 		await t25front(b); await t26set(b, ""); await wait(500);
+		const fitI = await t26fit(b, "#send-line");
+		check("Task 26 (007-02): beside a parked draft, 'Send or clear yours to restore it' (a draft here) and 'Unsent draft from another tab kept' (none) are each drawn whole in at most two lines at the default dock and at 1440 x 920",
+			t26fits(fitO, /^Send or clear yours to restore it$/) && t26fits(fitI, /^Unsent draft from another tab kept$/), JSON.stringify({ fitO, fitI }));
 		await b.ev(`(document.querySelector("#send-again").click(), true)`); await wait(700);
 		const b3 = await b.ev(T26_STATE);
 		check("Task 26 (007-02, t3b): after both reload, B shows the parked draft ('other tab'); with B's field cleared, Restore to draft brings 't26 restore me' back",
 			b2.value === "t26 accepted baseline" && b2.sent === "t26 restore me" && b2.sentState === "other tab" && /Unsent draft from another tab/.test(b2.sentLabel ?? "") && b3.value === "t26 restore me" && b3.sent === null,
 			JSON.stringify({ b2, b3 }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 (R7-A): this tab's own queued send, settled by another tab's lookup, still reads 'Added to conversation' here before any reload, and Up recalls it", async () => {
+	t26log("own send settled elsewhere");
+	await t11page(); // (each tab its own mock: tab B's post seam places the send in B's mock, so B's own lookup settles it)
+	await ev(`window.__mock.sendMode("queued")`); await t11type("t26 queued own"); await t11submit(); await wait(900);
+	const rid = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
+	const b = await t25tab();
+	try {
+		await b.go(T25_URL); await t25ops(b);
+		const b0 = await b.ev(T26_STATE);
+		await t25front(b); await b.ev(`window.__mock.post("ops", "t26 queued own", ${JSON.stringify(rid)})`); await wait(2000);
+		await t25front(null); await wait(300);
+		const a1 = await ev(T26_STATE);
+		await ev(`(document.querySelector("#prompt").focus(), true)`); await key("ArrowUp"); await wait(400);
+		const a2 = await ev(T26_STATE);
+		check("Task 26 (R7-A): A's own send, settled by B (B's lookup), reads 'Added to conversation' in A (its submitted line gone), never a blank line; Up in A recalls it",
+			typeof rid === "string" && (b0.send === "queued" || b0.send === "unknown") && a1.sent === null && a1.line === "Added to conversation" && a2.value === "t26 queued own", JSON.stringify({ rid, b0: b0.send, a1, a2: a2.value }));
+	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 (R7-A): 'Not sent. Another tab sent “…”' beside a parked draft (Restore to draft on show) still fits its two lines", async () => {
+	t26log("not sent beside restore");
+	await t26page();
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "t26 base words", ctx: [], at: Date.now(), rev: "t26-rn", kept: [{ id: "t26-pk-n", at: Date.now() - 5000, text: "t26 an older draft", ctx: [], why: "parked" }] } })), true)`);
+	await go(T26_URL, 2500); await t25ops(null);
+	const b = await t25tab();
+	try {
+		await b.go(T26_URL); await t25ops(b);
+		await t25type(b, " plus mine"); await wait(900);
+		await t25front(null); await ev(`window.__mock.sendMode("ok")`); await t11submit(); await wait(1600);
+		await t25front(b); await wait(300);
+		const b1 = await b.ev(T26_STATE), fit = await t26fit(b, "#send-line");
+		check("Task 26 (R7-A): with Restore to draft on show beside it, 'Not sent. Another tab sent “…”' is drawn whole in at most two lines at the default dock and at 1440 x 920",
+			b1.again && b1.value === "t26 base words plus mine" && t26fits(fit, /^Not sent\. Another tab sent “/), JSON.stringify({ b1: { line: b1.line, again: b1.again }, fit }));
 	} finally { await t25end(b); }
 });
 
@@ -6564,6 +6606,13 @@ await t3section("Task 26 (007-02): alternating saves in both tabs (7 saves) park
 		const s = await ev(T26_STORED), parked = (s?.kept ?? []).filter((k) => k.why === "parked").map((k) => k.text);
 		check("Task 26 (007-02): after 7 alternating saves of the same two drafts, exactly two parked entries: 't26 draft X two' and 't26 draft Y' (one per distinct displaced draft), nothing else kept",
 			parked.length === 2 && parked.includes("t26 draft X two") && parked.includes("t26 draft Y") && s.kept.length === 2 && s.text === "t26 draft Y", JSON.stringify(s));
+		// B sends its draft "t26 draft Y": the parked copy of that same instruction ends in every tab (never offered again: Restore
+		// and Send would deliver it twice); the other parked draft stays.
+		await t25front(b); await b.ev(`window.__mock.sendMode("ok")`); await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "Enter"); await wait(1600);
+		await t25front(null); await wait(300);
+		const s2 = await ev(T26_STORED), a2 = await ev(T26_STATE), parked2 = (s2?.kept ?? []).filter((k) => k.why === "parked").map((k) => k.text);
+		check("Task 26 (007-02): once B sends 't26 draft Y', its parked copy ends (stored and in tab A); 't26 draft X two' stays kept",
+			parked2.length === 1 && parked2[0] === "t26 draft X two" && a2.sent === "t26 draft X two", JSON.stringify({ parked2, a2: { sent: a2.sent, line: a2.line } }));
 	} finally { await t25end(b); }
 });
 
