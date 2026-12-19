@@ -492,3 +492,92 @@ with phase 4's shared clock at the earliest.
 2. Is Layers plus Compare on the host band the right home, or should Compare live in the Inspector?
 3. Is the drawn drive cage, with exactly the controller's disks and an empty cage on a failed read, honest enough for a schematic?
 4. Is filter-dim with an "urgent outside filter" chip the right guard against a filter hiding a fault?
+
+## 15. Revisions after review 009 (binding; they override section 14 where they differ)
+
+Codex review 009 (`review/009-phase3-design/review.md`, the lead's `disposition.md`) kept the direction and asked for three design
+clarifications (Major) and three acceptance rules (Minor). All six are accepted.
+
+**What the metrics route actually returns.** Read from `broker/metrics.ts`. It changes nothing in the broker.
+- Each series comes back as `{ name, step: "raw" | "5m" | "1h", points: [[ms, value | null], …] }`.
+- **Raw window.** Within the last 48 h the raw tier is used, with one sample per VM per minute at its real collection time.
+- **Gaps.** An uncapped answer marks a gap with a null point wherever two stored samples are more than 3× the series' median interval
+  apart.
+- **Capping.** Only when the rows exceed `points` is the answer aggregated in SQLite into equal-width time buckets. Each run of empty
+  buckets becomes one null.
+- **Never collected.** A series the store has never seen comes back as `points: []`.
+- **For Layers.** Phase 3 asks for the last 60 minutes with `points=120`, so the answer is never capped. The points are raw samples at
+  their own times, and the aggregation is "none: one-minute samples".
+
+**R9-A (009-01): one time grid, visible gaps, honest coverage.**
+- **The grid.** Both guests' series go on one shared grid: the same 60-minute window, ending at the read time and cut into one-minute
+  slots.
+  - Each sample lands in the slot of its own timestamp.
+  - A slot with no sample stays empty and is drawn as a gap. Lines never join across it.
+  - Positions in an array are never compared.
+- **Coverage per plate.** Each plate states it, for example "52 of 60 min".
+- **The reading.** Each plate's figure is the newest sample, with its own age ("14:02, 1 min old"). The map block keeps its own vm-stats
+  reading. When the two differ in time, the plate says "plate: 14:02 · map: 14:03"; neither is substituted for the other.
+- **States kept apart.**
+  - A measured 0 is "0" with its unit.
+  - An empty series is "history not collected" (sandboxes, restore copies, or a guest newer than the collector).
+  - A failed read is "not read · try again", which keeps the last good plates marked with their read time.
+- **Units.**
+  - CPU stays "% of its own vCPUs".
+  - Memory shows MiB used, plus the percentage of its allocation only when the fleet model holds the allocation.
+  - Network and disk are in bytes a second.
+- **Domains.** They are fixed per metric. A common scale applies only between the two guests on the same metric.
+
+**R9-B (009-02): two identities, bound responses, careful endings.**
+- **Two uuids.**
+  - The workspace selection (primary) and the comparison guest are separate uuids.
+  - Compare is picked explicitly: a "Compare with…" action on the plates, then a pick on the map, in the table or the list. That pick
+    never changes the primary selection, the Inspector, the camera, the table position or the Agent draft. Esc cancels the pick.
+- **Bound responses.** Every Layers request carries its pair and window. A response whose pair or window is no longer active is dropped.
+- **Renames.** A rename with the same uuid keeps the comparison and updates the name.
+- **Endings.**
+  - A comparison ends only when a SUCCESSFUL fleet read no longer holds that uuid. It then reads "Guest no longer in current
+    inventory".
+  - A failed fleet read shows "inventory not read · comparison unverified" and keeps the plates.
+  - A guest with the same name is never substituted.
+
+**R9-C (009-03): urgent markers survive every focus.**
+- **No mode hides them.** Urgent markers and their labels are exempt from every dimming and label-suppression rule: the fleet filter,
+  Show connections, a pulled lane, Layers, and label collisions.
+- **One disclosure.** A single chip covers all three focus modes: "N urgent outside focus".
+  - It counts distinct guest uuids.
+  - It is a real button. Its list names each guest and its issue, and choosing one shows that guest without clearing the focus or
+    changing the selection until the owner clicks.
+  - It stays visible with the map collapsed (in the band header) and with Layers open.
+
+**R9-D (009-04): block states compose.** Each property has its own channel, and the channels combine.
+
+| Property | Shown as |
+|---|---|
+| Measured zero | An empty inner fill, plus "0" with its unit |
+| Missing metric | A patterned interior, plus "no sample" |
+| Halted now | A dashed outline, plus "halted" |
+| Fault | Its own glyph, plus the issue word |
+| Selection | A separate mint ring |
+
+- **Label space.** A label never drops its state word or the three-minute age. Collisions fold into a counted, keyboard-reachable group.
+- **Reduced motion.** It also stills the selection ring.
+
+**R9-E (009-05): the cage tells read-failed from empty.**
+- **Failed read.** The cage is drawn hatched with "disks not read".
+- **Success with no disks.** The cage is drawn clear with "no disks reported".
+- **Disks.** Reported disks are listed members carrying their bay id and status. They sit in reported order, never at a claimed physical
+  position, and imply no chassis capacity.
+- **Fans.** Named fans are listed on the host plate, not placed on the body.
+- **Sensors.** A missing sensor shows no tint and no normal state.
+
+**R9-F (009-06): comparison stays legible and spatial memory holds.**
+- **Positions.** Opening or closing Layers or Compare never moves guests or the camera.
+- **Layout.** Four aligned metric groups, each with named primary and comparison readings. The primary trace is solid and the
+  comparison trace dashed, on the same domain, so they differ without colour.
+- **Narrow fallback.** Below a minimum plate width (dock open at 1120 px, say, or 200 % zoom) the plates give way to a compact paired
+  text table. It holds the same readings, ages and coverage, with the same keyboard access. The WebGL-failure path offers the same
+  table.
+
+**Quality step-down (009 note).** It measures only frames actually rendered, over active periods. A long idle gap with render on demand
+can never trigger a downgrade.
