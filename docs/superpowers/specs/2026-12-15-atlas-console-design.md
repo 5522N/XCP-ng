@@ -338,7 +338,25 @@ governs the kept set and its ended ids, which every save merges).
    the tab says so. The same displaced draft is never kept twice. At most 10 such entries per conversation (and never past the kept
    list's 50): at the cap nothing is overwritten and the tab says "Draft not saved: another tab changed it". A send clears the stored
    draft only when storage still holds that tab's own revision or exactly what was sent. Texts and guest contexts are never merged.
-   This is a check before each write, not an atomic one: truly simultaneous writes remain the disclosed residual R6-H.
+   The revision is checked before each write; truly simultaneous writes remain the disclosed residual R6-H.
+4. (Ruling T26-C1, fix round 1.) "Unchanged" means CLEAN: a draft not edited in this tab since it was loaded or last cleared is an
+   inherited copy of the shared draft (a prefix of what the other tab went on to type, say). When another tab's send is accepted, a
+   clean draft clears with "Sent from another tab" whatever its text, Enter sends nothing, and Up recalls the sent words with their
+   chips. Only a draft edited in this tab that differs from the send reads "Not sent…". Clean fields do not follow other storage
+   events: the rule applies at acceptance only.
+
+**Disclosed residuals of R7-A and R7-B (Task 26):**
+
+- A single tab can read "Another tab": the console knows which sends it made only in the page's memory, so a tab that reloads while its
+  own send is out, then types a next draft, reads "Not sent. Another tab sent …" when that send settles. A per-tab id in sessionStorage
+  would fix it, but a browser's "duplicate tab" copies sessionStorage, giving two tabs one id.
+- R7-B's "Left out" notice lives in the page's memory only: after a reload the recalled text is still in the field but the notice is
+  gone. The left-out line is still in the transcript, so nothing is lost.
+- Same-page ABA: when another tab changes the draft and then changes it back to this tab's text, the revision has still moved, so this
+  tab's next edit keeps a copy of (a prefix of) its own words as an "Unsent draft from another tab". It is harmless (deduplicated and
+  recoverable) but noisy.
+- Truly simultaneous writes (R6-H): the revision is checked before each write, so two tabs saving at the same instant can both keep the
+  same displaced draft, which is then kept twice.
 
 **R7-B: recall from the transcript leaves nothing out silently.** With no structured provenance (the CLI's, MCP's, another tab's or a
 reload's backlog), a first line in the shape of the console's own About line (quoted, with or without a uuid) is left out of the field
