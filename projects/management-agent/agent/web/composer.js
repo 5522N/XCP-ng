@@ -740,6 +740,7 @@ async function send() {
 	// (A1: the owner's change. Task 26, R7-A: written as Send's clear: the stored draft empties only while it is still this page's own
 	// revision or exactly what was sent; another tab's different draft stays stored, persist)
 	d.sendClear = { text, ctx, left };
+	d.conflict = false; // (the conflicted draft is sent: its "not saved" line no longer applies)
 	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.omit = null;
 	if (c === conv) { P.value = ""; paintChips(); grow(); }
 	// (final review 2, D3, Codex 006-03, the lead's ruling: Up recalls the last instruction the agent ACCEPTED, so nothing is recorded
@@ -792,6 +793,7 @@ function accept(c, entry) {
 	// names what was sent (the typed words, the chips, the guests left out) and its send time; the newer of two markers stands)
 	const m = { rid: p.request_id, at: Number.isFinite(p.at) ? p.at : Date.now(), text: typedOf(p), ctx: p.ctx.map((x) => ({ ...x })), left: (p.left ?? []).map((x) => ({ ...x })), ...(Number.isSafeInteger(entry) && entry > 0 ? { entry } : {}) };
 	d.accepted = newerMarker(d.accepted ?? null, m);
+	endSentParked(d, m); // (Task 26: a parked copy of exactly this instruction is delivered now: never offered again)
 	// (Task 25: "delivered" ends too: a kept copy of this request id, which another tab may hold after refusing an earlier attempt of
 	// it, ends in every tab, so the delivered instruction is never offered to send again)
 	d.ended = endKept(d, p.request_id).ended; d.kept = d.kept.filter((k) => k.rid !== p.request_id);
@@ -800,6 +802,14 @@ function accept(c, entry) {
 	// THIS page's draft, exactly as a storage event would say it)
 	if (mine.has(p.request_id)) outcome.set(c, "accepted"); else acceptedElsewhere(c, d, m, p.request_id);
 	persist(c);
+}
+/** Task 26 (R7-A): an accepted send `m` (a marker with its words) ends every PARKED entry holding exactly that instruction
+ *  (drafts.js sameDraft: words, chips, guests left out), in this page and, through `ended`, in every tab: a delivered instruction is
+ *  never offered again as an unsent draft from another tab (Restore, then Send, would send it twice). A marker without words ends
+ *  nothing. */
+function endSentParked(d, m) {
+	if (typeof m?.text !== "string") return;
+	for (const k of d.kept.filter((x) => x.why === "parked" && sameDraft({ text: typedOf(x), ctx: x.ctx, left: x.left }, m))) endOne(d, k.id);
 }
 /**
  * Task 26 (R7-A rules 1 and 2, Codex 007-01): another tab's send `m` (an accepted marker) was accepted; say what that means for THIS
@@ -815,6 +825,7 @@ function accept(c, entry) {
  */
 function acceptedElsewhere(c, d, m, had) {
 	if (c === conv) syncField();
+	endSentParked(d, m);
 	if (typeof m.text === "string") lastSent.set(c, newerRecall(lastSent.get(c), { typed: m.text, ctx: (m.ctx ?? []).map(cleanChip).filter(Boolean), own: true, ...(m.entry ? { entry: m.entry } : {}) }));
 	if (typeof m.text !== "string" || emptyDraft(d)) { if (had === m.rid) outcome.set(c, "accepted"); return; }
 	elsewhereText.set(c, m.text);
@@ -1033,8 +1044,10 @@ export function clearDrafts() {
  * Task 25 (Codex 005-05, ruling R5-E): every conversation this page keeps (the open one, one with its own send out, one storage
  * refused) takes the stored kept set and ended ids (adoptKept), whatever its pending send, so an idle tab or one with its own send
  * out sees another tab's kept messages and their ends. The open one repaints: the kept message with Send off and its reason, or
- * "Kept message ended in another tab"; a pending send that went from storage because the other tab's send was added (the stored
- * `accepted` names its request id) reads "Added to conversation".
+ * "Kept message ended in another tab".
+ * Task 26 (R7-A): a NEWER accepted marker is taken in. Another page's send is said against this page's draft (acceptedElsewhere:
+ * "Sent from another tab", "Not sent. Another tab sent …", or, for an empty draft that showed that send, "Added to conversation"). A
+ * send made on THIS page that another page settled (its lookup or Check) reads "Added to conversation" here, as Task 25 said it.
  */
 function onStorage(ev) {
 	if (ev.key === SIGNED_OUT_KEY) { if (signedOutBy(ev.newValue)) stopWriting(); return; } // (junk or the stale start value: ignored)
@@ -1061,7 +1074,15 @@ function onStorage(ev) {
 		const m = stored?.accepted ?? null;
 		if (m && m.rid !== d.accepted?.rid && newerMarker(d.accepted ?? null, m) === m) {
 			d.accepted = m;
-			if (!mine.has(m.rid)) { acceptedElsewhere(c, d, m, had); changed = true; }
+			if (!mine.has(m.rid)) acceptedElsewhere(c, d, m, had);
+			else if (had === m.rid) {
+				// (this page's own send, settled by another page's lookup or Check: its submitted line went, so say where it went, and
+				// Up recalls it, as this page's own accept() would have)
+				outcome.set(c, "accepted");
+				if (typeof m.text === "string") lastSent.set(c, newerRecall(lastSent.get(c), { typed: m.text, ctx: (m.ctx ?? []).map(cleanChip).filter(Boolean), own: true, ...(m.entry ? { entry: m.entry } : {}) }));
+			}
+			endSentParked(d, m);
+			changed = true;
 		}
 		if (changed && c === conv) paintState();
 	}
