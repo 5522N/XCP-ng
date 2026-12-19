@@ -34,6 +34,29 @@ function invariants(label, L, rows, nets = MOCK_NETWORKS) {
 	check(`${label}: sandbox lanes last, management first`, kinds.lastIndexOf("management") <= 0 && kinds.findIndex((k) => k === "sandbox") === -1 || kinds.slice(kinds.indexOf("sandbox")).every((k) => k === "sandbox"), kinds.join(","));
 	check(`${label}: no VM on the host's footprint or the spine`, L.vms.every((p) => Math.abs(p.x) > 0.6 || p.z < L.spine.z0));
 	check(`${label}: deterministic`, JSON.stringify(layoutScene({ rows, networks: nets })) === JSON.stringify(L));
+	// Atlas phase 3 Task 2 (P3-1): the label column and the trays.
+	// Each VM's label anchor sits to the right of its block, in the column before the next block; its footprint (the column's width
+	// and depth, DIM.LABEL) never overlaps another block's footprint.
+	const LB = DIM.LABEL ?? null;
+	let labelBad = LB ? null : "DIM.LABEL missing";
+	for (const p of LB ? L.vms : []) {
+		const lb = p.label;
+		if (!lb || !(lb.x >= p.x + DIM.VM.w / 2) || Math.abs(lb.z - p.z) > 1e-9 || !(lb.w > 0)) { labelBad = `${p.name}: ${JSON.stringify(lb)}`; break; }
+		const r = { x0: lb.x, x1: lb.x + lb.w, z0: lb.z - LB.d / 2, z1: lb.z + LB.d / 2 };
+		const hit = L.vms.find((q) => q !== p && r.x0 < q.x + DIM.VM.w / 2 && r.x1 > q.x - DIM.VM.w / 2 && r.z0 < q.z + DIM.VM.d / 2 && r.z1 > q.z - DIM.VM.d / 2);
+		if (hit) { labelBad = `${p.name}'s label over ${hit.name}`; break; }
+	}
+	check(`${label}: labels sit right of their block, never overlapping another block`, !labelBad, labelBad ?? "");
+	// Each lane is ONE tray whose rectangle holds its blocks (a gateway standing in the gate row is outside every tray by design).
+	const trays = L.trays ?? [];
+	const trayOf = new Map(trays.map((t) => [t.key, t]));
+	const oneEach = trays.length === L.lanes.length && L.lanes.every((l) => trayOf.has(l.key)) && trayOf.size === trays.length;
+	const outside = L.vms.filter((p) => !p.gate).find((p) => { const t = trayOf.get(p.lane); return !t || p.x - DIM.VM.w / 2 < t.x0 || p.x + DIM.VM.w / 2 > t.x1 || p.z - DIM.VM.d / 2 < t.z0 || p.z + DIM.VM.d / 2 > t.z1; });
+	check(`${label}: each lane is one tray whose rectangle holds its blocks`, oneEach && !outside, outside ? `${outside.name} outside ${JSON.stringify(trayOf.get(outside.lane))}` : `${trays.length} trays / ${L.lanes.length} lanes`);
+	const trayOverlap = trays.find((a, i) => trays.some((b, j) => j > i && a.z0 < b.z1 && a.z1 > b.z0));
+	check(`${label}: trays do not overlap one another`, !trayOverlap, JSON.stringify(trayOverlap ?? ""));
+	check(`${label}: the sandbox tray carries a fence (a dashed inset), and only a sandbox tray does`,
+		trays.every((t) => (t.sandbox ? t.fence && t.fence.inset > 0 && t.fence.inset < (t.z1 - t.z0) / 2 : !t.fence)), JSON.stringify(trays.map((t) => [t.key, t.sandbox, t.fence])));
 }
 
 // ---- the fixture fleet (29 VMs, 5 networks + the host's internal one) ----

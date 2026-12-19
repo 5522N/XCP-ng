@@ -811,7 +811,8 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 	const { fileURLToPath } = await import("node:url");
 	// (final review E5, TRI-13/TST-10: poll-units-test.mjs, poll.js the one scheduler, is folded in too, so a poll.js change is
 	// caught by the row's one command)
-	for (const f of ["richtext-units-test.mjs", "chartblock-units-test.mjs", "poll-units-test.mjs"]) {
+	// (Atlas phase 3 Task 2: scene3d-p3-units-test.mjs, the map's pure modules, folded in the same way)
+	for (const f of ["richtext-units-test.mjs", "chartblock-units-test.mjs", "poll-units-test.mjs", "scene3d-p3-units-test.mjs"]) {
 		const r = spawnSync(process.execPath, [fileURLToPath(new URL(`./${f}`, import.meta.url))], { encoding: "utf8" });
 		const lines = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n");
 		const ok = (l) => /^(PASS|ok)\s/.test(l) && !/^PASS (chartblock|richtext) units:/.test(l); // (a suite's own summary line is shown, as is poll's "ALL PASS")

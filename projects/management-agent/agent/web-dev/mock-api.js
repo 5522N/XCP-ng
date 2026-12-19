@@ -394,6 +394,10 @@ export async function mockApi(path, opts = {}) {
 				if (s && sv === "empty") s = { vm: name, power_state: "Halted", note: "not running: no stats" };
 				if (s && sv === "cpuonly") { delete s.net_tx_mib_s; delete s.net_rx_mib_s; delete s.memory_free_mib; }
 				if (s && sv === "rxfig") { delete s.cpu_pct_all_vcpus; delete s.net_tx_mib_s; delete s.memory_free_mib; }
+				// Atlas phase 3 Task 2 (the states fixture): "cpuzero" measures 0 for CPU, send, receive and disk (memory still in use);
+				// "cpumax" measures the CPU at the top of the guest's own domain (100 % of each vCPU, summed as the broker sums it).
+				if (s && sv === "cpuzero") for (const k of ["cpu_pct_all_vcpus", "net_tx_mib_s", "net_rx_mib_s", "disk_write_mib_s", "disk_read_mib_s"]) s[k] = { ...z };
+				if (s && sv === "cpumax") { const top = 100 * (MOCK_VMS.find((x) => x.name === name)?.vcpus ?? 1); s.cpu_pct_all_vcpus = { last_min_avg: top, window_peak: top }; }
 				return s ? json(s) : json({ error: `no VM called ${name}` }, 404);
 			}
 			case "vm-activity": return mockVm(name) ? json(mockActivity(name)) : json({ error: `no VM called ${name}` }, 404);
@@ -729,6 +733,7 @@ export function simCollectEnd() { refresh.runningUntil = 0; }
 /** Test hook (final review A2): "ok", or "nonet" (vm-stats answers carry no net_tx/net_rx figures); Atlas Task 17: "txonly",
  *  "rxonly", "zero" (the other direction, or both, measured 0). window.__mock.statsVariant.v */
 // Atlas Task 21: "empty", "cpuonly", "rxfig" (see vm-stats above), and `by`: { <guest name>: variant } for one guest alone.
+// Atlas phase 3 Task 2: "cpuzero" and "cpumax" (the states fixture, mock-sim.js #states=1).
 export const statsVariant = { v: "ok", by: {} };
 /** Test hooks (final review A1, C1): GET path prefix → status to answer (window.__mock.failGet(prefix, status), 0 or false clears
  *  it), and GET path prefix → a delay in ms before the answer (window.__mock.delayGet(prefix, ms), 0 clears it). */

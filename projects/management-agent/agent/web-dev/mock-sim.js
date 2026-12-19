@@ -33,7 +33,7 @@
 // loads, to check the 3D layout and frame time with a large fleet.
 
 import { MOCK_VMS, MOCK_INVENTORY, MOCK_MISC, MOCK_NETWORKS } from "./fixtures.js";
-import { mockApi, simCollect, simFailing, removeVm, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail, placeQueued, withdrawQueued, useSharedStore, sharedLog } from "./mock-api.js";
+import { mockApi, simCollect, simFailing, removeVm, statsVariant, sendMode, sendLog, streamRun, dropStream, appendEntries, storageFail, placeQueued, withdrawQueued, useSharedStore, sharedLog } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 // Atlas Task 26 (item 6): sharedstore=1 shares the send route's request store between the tabs of this profile (mock-api.js
@@ -72,6 +72,17 @@ for (const name of (hash.get("dup") ?? "").split(",").filter((n) => byName(n))) 
 	const uuid = newUuid();
 	MOCK_VMS.push({ ...structuredClone(byName(name)), uuid });
 	const e = structuredClone(invOf(name)); e.uuid = uuid; MOCK_INVENTORY.vms.push(e);
+}
+
+// ---- the block states fixture: #states=1 (Atlas phase 3 Task 2, R9-D) ------------------------------------------------------
+// Six guests that carry every block state at once, so one screenshot shows them side by side: web-01 a measured CPU of 0 (every
+// figure 0, memory still in use), web-04 the top of its CPU domain, dns-01 no sample (each answer empty), legacy-app-01 halted,
+// cache-01 a fault (its watched redis is down) with figures, web-03 no sample AND a fault (its watched nginx is down). Every other
+// guest is taken out of the fixtures before the console loads.
+if (hash.get("states") === "1") {
+	const keep = new Set(["web-01", "web-04", "dns-01", "legacy-app-01", "cache-01", "web-03"]);
+	for (const list of [MOCK_VMS, MOCK_INVENTORY.vms]) for (let i = list.length - 1; i >= 0; i--) if (!keep.has(list[i].name ?? list[i].vm)) list.splice(i, 1);
+	Object.assign(statsVariant.by, { "web-01": "cpuzero", "web-04": "cpumax", "dns-01": "empty", "web-03": "empty" });
 }
 
 // ---- test hooks for web-dev/scene3d-test.mjs (added to the shim's window.__mock once it exists) ------------------------

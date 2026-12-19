@@ -83,6 +83,13 @@ async function stats(maxMs = 8000) {
 // Task 17: the scene's flows of its last draw (the read-only test view of scene3d.js, through the mock-up's window.__mock).
 const sceneFlows = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.flows ?? null)`));
 const cardTitle = () => ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`);
+// Atlas phase 3 Task 2: labels sit to the RIGHT of their block (the label column), so a point under a label is no longer on its block.
+// blockAt(name) reads the block's own projected centre from the scene's read-only test view (sceneStats().blocks[].at, stage
+// pixels) and returns it in page pixels, or null when the guest has no block on screen.
+async function blockAt(name) {
+	return JSON.parse(await ev(`(() => { const b = (window.__mock.sceneStats?.()?.blocks ?? []).find((x) => x.name === ${JSON.stringify(name)}), r = document.querySelector("#s3-stage").getBoundingClientRect();
+		return JSON.stringify(b?.at ? { x: r.left + b.at.x, y: r.top + b.at.y } : null); })()`));
+}
 
 // ==== part 1: the mock-up ===========================================================================================
 // (E4: a folder build is served over http from an ephemeral loopback port; the single file stays on file://)
@@ -129,9 +136,9 @@ await key("Escape"); await wait(300);
 
 // Pick on the canvas: click just below a VM's label (on its block).
 await ev(`document.activeElement?.blur(), true`);
-const pos = JSON.parse(await ev(`(() => { const b = [...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "web-02"), r = b.getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom }); })()`));
-await click(pos.x, pos.y + 14);
-check("a click on the canvas picks the VM under the pointer", (await cardTitle()) === "web-02", `clicked ${Math.round(pos.x)},${Math.round(pos.y + 14)} → ${await cardTitle()}`);
+const pos = (await blockAt("web-02")) ?? { x: -1, y: -1 };
+await click(pos.x, pos.y);
+check("a click on the canvas picks the VM under the pointer", (await cardTitle()) === "web-02", `clicked ${Math.round(pos.x)},${Math.round(pos.y)} → ${await cardTitle()}`);
 await key("Escape");
 check("Esc closes the card", (await cardTitle()) === null);
 
@@ -169,7 +176,7 @@ const lb = JSON.parse(await ev(`JSON.stringify(document.querySelector('.s3-lbl[d
 before = await hostT(); await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: lb.left + 4, y: lb.top + 4, deltaX: 0, deltaY: -240 }); await wait(900);
 check("the wheel zooms over a label too", (await hostT()) !== before, `label at ${Math.round(lb.left)},${Math.round(lb.top)}`);
 await key("0"); await wait(1500);
-const hv = JSON.parse(await ev(`(() => { const r = [...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "web-02").getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom + 14 }); })()`));
+const hv = (await blockAt("web-02")) ?? { x: -1, y: -1 };
 await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hv.x, y: hv.y }); await wait(700);
 check("hovering a block shows its tooltip", /web-02/.test(await ev(`document.querySelector("#s3-tip").hidden ? "" : document.querySelector("#s3-tip").textContent`)), await ev(`document.querySelector("#s3-tip").textContent`));
 await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: ex, y: ey }); await wait(300);
@@ -236,7 +243,7 @@ await key("Escape");
 await ev(`window.__mock.flicker("web-02", 400)`); await wait(3000);
 check("a VM back mid-removal has its button again", (await ev(`${L("web-02")}.length`)) === 1);
 await ev(`document.activeElement?.blur(), true`);
-const fp = JSON.parse(await ev(`(() => { const r = ${L("web-02")}[0].getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom + 14 }); })()`));
+const fp = (await blockAt("web-02")) ?? { x: -1, y: -1 };
 await click(fp.x, fp.y);
 check("…and is pickable on the canvas again", (await cardTitle()) === "web-02", `clicked ${Math.round(fp.x)},${Math.round(fp.y)} → ${await cardTitle()}`);
 await key("Escape");
@@ -349,7 +356,8 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	for (let i = 0; i < 3 && !/off/.test(await ev(`document.querySelector("#s3-labels-btn").textContent`)); i++) await ev(`(document.querySelector("#s3-labels-btn").click(), true)`);
 	// (closing the card gave the label focus, and a focused label always shows, over its block: blur it so labels are really off)
 	await ev(`(document.activeElement?.blur(), true)`); await wait(600);
-	const at = JSON.parse(await ev(`(() => { const b = ${L(vm)}[0], m = /translate\\((-?[\\d.]+)px, (-?[\\d.]+)px\\)/.exec(b?.style.transform ?? ""), r = document.querySelector("#s3-stage").getBoundingClientRect(); return JSON.stringify(m ? { x: r.left + Number(m[1]), y: r.top + Number(m[2]) + 14, hid: b.classList.contains("hid") } : null); })()`));
+	// (Atlas P3 Task 2: the block's own centre, since the label sits beside it)
+	const at = await (async () => { const p = await blockAt(vm); return p ? { ...p, hid: await ev(`${L(vm)}[0]?.classList.contains("hid") ?? null`) } : null; })();
 	if (at) { await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y }); await wait(800); }
 	const tip = await ev(`document.querySelector("#s3-tip").hidden ? "" : document.querySelector("#s3-tip").textContent`);
 	check("Task 21: with labels off, hovering the aged guest's block shows a tooltip with its name and the sample's age",
@@ -433,6 +441,71 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	await ev(`(window.__mock.statsVariant.by = {}, window.__mock.statsVariant.v = "ok", true)`);
 }
 
+// ---- Atlas phase 3 Task 2 (P3-1, R9-D): glass blocks, composed states, the metric chooser, trays and the label column -------------
+// #states=1 (mock-sim.js) cuts the fleet to six guests that carry every block state at once: web-01 a measured CPU of 0, web-04 the
+// top of the domain, dns-01 no sample (its every answer empty), legacy-app-01 halted, cache-01 a fault (redis down) with a figure,
+// web-03 no sample AND a fault (nginx down). The scene's read-only test view gives each block's composed state and its look as
+// built by scene3d-gfx.js (sceneStats().blocks[].look).
+{
+	const P2 = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.blocks ?? null)`));
+	const byN = (bs, n) => (bs ?? []).find((b) => b.name === n);
+	await ev(`(localStorage.removeItem("atlas.scene.metric"), true)`);
+	await go(`${base}#theme=dark&tab=environment&focus=1&states=1`, 3500);
+	// (five running guests, one vm-stats read per 10 s tick: the three with figures are all read within about a minute)
+	let bs = null;
+	for (const t0 = Date.now(); Date.now() - t0 < 80_000; await wait(1000)) {
+		bs = await P2();
+		if (bs && ["web-01", "web-04", "cache-01"].every((n) => typeof byN(bs, n)?.fill === "number")) break;
+	}
+	const s = (n) => byN(bs, n) ?? {};
+	console.log(`     states fixture: ${JSON.stringify((bs ?? []).map((b) => [b.name, b.fill, b.missing, b.halted, b.fault, b.look]))}`);
+	check("P3 T2: the states fixture draws six blocks with the composed states (zero, max, missing, halted, fault, missing+fault)",
+		bs?.length === 6 && s("web-01").fill === 0 && s("web-01").missing === false && s("web-04").fill === 1 && s("dns-01").missing === true && s("dns-01").fill === null
+		&& s("legacy-app-01").halted === true && s("legacy-app-01").fill === null && s("cache-01").fault === "service down" && typeof s("cache-01").fill === "number"
+		&& s("web-03").missing === true && s("web-03").fault === "service down", JSON.stringify(bs));
+	const lk = (n) => s(n).look ?? {};
+	check("P3 T2: as built: glass shells; a measured 0 has NO fill (empty, never a hatch); the top of the domain is a full fill",
+		lk("web-01").shell === "glass" && lk("web-01").fillH === 0 && lk("web-01").hatch === false && lk("web-04").shell === "glass" && lk("web-04").fillH > 0.9 && lk("web-04").hatch === false,
+		JSON.stringify([lk("web-01"), lk("web-04")]));
+	check("P3 T2: as built: no sample is a full-height hatch on a neutral shell (no fill); halted is a dashed ghost with no shell, fill or hatch, still pickable",
+		lk("dns-01").hatch === true && lk("dns-01").fillH === 0 && lk("dns-01").shellRole === "muted" && lk("legacy-app-01").shell === "ghost" && lk("legacy-app-01").fillH === 0
+		&& lk("legacy-app-01").hatch === false && lk("legacy-app-01").pickable === true, JSON.stringify([lk("dns-01"), lk("legacy-app-01")]));
+	check("P3 T2: as built: a fault is a coral shell and coral edges; missing + fault keeps the hatch AND the coral",
+		lk("cache-01").shellRole === "error" && lk("cache-01").edgeRole === "error" && lk("web-03").hatch === true && lk("web-03").shellRole === "error" && lk("web-03").edgeRole === "error",
+		JSON.stringify([lk("cache-01"), lk("web-03")]));
+	// Each label carries its state word on line 2 (DOM text), whatever the metric value.
+	const lineOf = (n) => ev(`${L(n)}[0]?.querySelector(".m")?.textContent ?? null`);
+	const lines = Object.fromEntries(await Promise.all(["web-01", "web-04", "dns-01", "legacy-app-01", "cache-01", "web-03"].map(async (n) => [n, await lineOf(n)])));
+	check("P3 T2: each block's label carries its state word: 0 %, 100 %, no sample, halted, the fault's glyph and word, both for missing + fault",
+		/cpu 0 %/.test(lines["web-01"] ?? "") && /cpu 100 %/.test(lines["web-04"] ?? "") && /no sample/.test(lines["dns-01"] ?? "") && /halted/.test(lines["legacy-app-01"] ?? "")
+		&& /▼ service down/.test(lines["cache-01"] ?? "") && /no sample/.test(lines["web-03"] ?? "") && /▼ service down/.test(lines["web-03"] ?? ""), JSON.stringify(lines));
+	const summary = await ev(`document.querySelector("#s3-summary").textContent`);
+	check("P3 T2: the text alternative (#s3-summary) names every state (metric and domain, 0 %, 100 %, no sample, halted, the fault words)",
+		/CPU/.test(summary) && /web-01 0 %/.test(summary) && /web-04 100 %/.test(summary) && /no sample: [^.;]*dns-01/.test(summary) && /halted: legacy-app-01/.test(summary) && /cache-01 ▼ service down/.test(summary) && /web-03 ▼ service down/.test(summary), summary);
+	// Top and Front (the camera poses Task 4 puts on buttons; here through the test hook): every state's block is on the stage together.
+	for (const pose of ["top", "front"]) {
+		await ev(`(window.__mock.scenePreset?.(${JSON.stringify(pose)}), true)`); await wait(1200);
+		const on = JSON.parse(await ev(`(() => { const r = document.querySelector("#s3-stage").getBoundingClientRect(); return JSON.stringify((window.__mock.sceneStats?.()?.blocks ?? []).map((b) => [b.name, !!b.at && b.at.x > 0 && b.at.x < r.width && b.at.y > 0 && b.at.y < r.height])); })()`));
+		check(`P3 T2: at ${pose}, all six state blocks are on the stage together`, on.length === 6 && on.every(([, ok]) => ok), JSON.stringify(on));
+		await shot(`p3t2-states-${pose}`);
+	}
+	await ev(`(window.__mock.scenePreset?.("angle"), true)`); await wait(800);
+	await shot("p3t2-states-angle");
+	// The metric chooser: memory fills differ from CPU fills (web-01's CPU is 0 but its memory is in use); it is remembered.
+	const btnText = () => ev(`document.querySelector("#s3-metric")?.textContent ?? null`);
+	const cpuFill = s("web-01").fill;
+	await ev(`(document.querySelector("#s3-metric")?.click(), true)`); await wait(800);
+	const memBs = await P2();
+	check("P3 T2: the metric chooser switches the fills (metric · memory: web-01 now shows memory used, not its CPU of 0) and every label's metric word",
+		/metric · memory/.test(await btnText() ?? "") && cpuFill === 0 && byN(memBs, "web-01")?.metric === "mem" && byN(memBs, "web-01")?.fill > 0 && byN(memBs, "web-01")?.look?.fillH > 0 && /mem \d+ MiB/.test(await lineOf("web-01") ?? ""),
+		JSON.stringify({ btn: await btnText(), w1: byN(memBs, "web-01"), line: await lineOf("web-01") }));
+	await go(`${base}#theme=dark&tab=environment&focus=1&states=1`, 3500);
+	check("P3 T2: the chosen metric is remembered across a reload (localStorage atlas.scene.metric)",
+		/metric · memory/.test(await btnText() ?? "") && JSON.parse(await ev(`localStorage.getItem("atlas.scene.metric")`) ?? "null") === "mem", String(await btnText()));
+	for (let i = 0; i < 4 && !/metric · CPU/.test(await btnText() ?? ""); i++) await ev(`(document.querySelector("#s3-metric")?.click(), true)`);
+	await ev(`(localStorage.removeItem("atlas.scene.metric"), true)`);
+}
+
 // Reduced motion: static flows, no particles.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
 await go(`${base}#theme=dark&tab=environment&focus=1`, 4500);
@@ -455,6 +528,34 @@ st = await stats();
 console.log(`     60 VMs: ${JSON.stringify(st)}`);
 check("60 VMs: frame work under 16 ms", st && st.frameMs < 16, `${st?.frameMs} ms of script per frame, ${st?.fps} fps`);
 await shot("60-vms");
+// Atlas phase 3 Task 2 (R9-D label space): at 60 guests in Top view the label column collides; colliding labels fold into a counted
+// group button ("+N") whose list keeps every state word and age, and which Tab reaches. Every guest is shown or in exactly one group.
+{
+	await ev(`(window.__mock.scenePreset?.("top"), true)`); await wait(1500);
+	const fold = JSON.parse(await ev(`JSON.stringify((() => {
+		const shown = [...document.querySelectorAll("#s3-labels .s3-lbl.vm:not(.hid)")].map((b) => b.dataset.key);
+		const groups = [...document.querySelectorAll("#s3-labels .s3-fold")].filter((g) => !g.hidden).map((g) => ({ text: g.textContent, keys: (g.dataset.keys ?? "").split(" ").filter(Boolean), label: g.getAttribute("aria-label") ?? "", tag: g.tagName }));
+		return { shown, groups };
+	})())`));
+	const inGroups = fold.groups.flatMap((g) => g.keys);
+	const all = new Set([...fold.shown, ...inGroups]);
+	check("P3 T2: 60 guests at Top: colliding labels fold into counted group buttons (\"+N\" = the number folded)",
+		fold.groups.length > 0 && fold.groups.every((g) => g.tag === "BUTTON" && g.text === `+${g.keys.length}`), JSON.stringify(fold.groups.map((g) => [g.text, g.keys.length])));
+	check("P3 T2: 60 guests at Top: every guest is shown or folded, none twice", all.size === 60 && inGroups.length + fold.shown.length === 60, JSON.stringify({ shown: fold.shown.length, folded: inGroups.length }));
+	// The list of the first group: one entry per folded guest, each with its name and its state words (the label's own line 2).
+	await ev(`(document.querySelector("#s3-labels .s3-fold:not([hidden])")?.click(), true)`); await wait(400);
+	const list = JSON.parse(await ev(`JSON.stringify((() => { const l = document.querySelector("#s3-fold-list"); return l && !l.hidden ? [...l.querySelectorAll("button[data-key]")].map((b) => ({ key: b.dataset.key, text: b.textContent })) : null; })())`));
+	const want = JSON.parse(await ev(`JSON.stringify(Object.fromEntries([...document.querySelectorAll("#s3-labels .s3-lbl.vm")].map((b) => [b.dataset.key, b.querySelector(".m")?.textContent ?? ""])))`));
+	check("P3 T2: the group's list names each folded guest with every state word and age of its label",
+		Array.isArray(list) && list.length === fold.groups[0]?.keys.length && list.every((e) => want[e.key] && e.text.includes(want[e.key])), JSON.stringify((list ?? []).slice(0, 3)));
+	await key("Escape"); await wait(200);
+	// Tab from the stage reaches a group button (bounded walk).
+	await ev(`document.querySelector("#s3-stage").focus(), true`);
+	let reached = false;
+	for (let i = 0; i < 90 && !reached; i++) { await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", windowsVirtualKeyCode: 9 }); await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", windowsVirtualKeyCode: 9 }); reached = await ev(`!!document.activeElement?.classList?.contains("s3-fold")`); }
+	check("P3 T2: Tab reaches a fold group's button", reached);
+	await shot("p3t2-60-top");
+}
 // Atlas phase 3 Task 1 (P3-6): the add-ons in the mock-up. The single file inlines them and loads them through blob: URLs whose
 // "three" import is the SAME blob URL __vmhLoadThree imported (one THREE instance); a folder build imports the copied tree.
 // PROBE builds what later tasks use (RoomEnvironment through PMREMGenerator.fromScene, a composer, a render pass and the bloom pass)

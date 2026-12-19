@@ -100,7 +100,8 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	collect: (ms) => { simCollect(ms); return true; }, // (Atlas Task 21: an inventory collection running for ms, as the simulation starts one)
 	collectEnd: () => { simCollectEnd(); return true; }, // (Atlas Task 22: the collection ends now)
 	renameVmUuid, replaceVm, // (Task 16: a guest addressed by uuid; replaceVm builds a new guest under the old name, → the new uuid)
-	sceneStats: () => hooks.sceneStats?.() ?? null, // (Task 16: the scene's stats candidates and cache keys, read only)
+	sceneStats: () => hooks.sceneStats?.() ?? null,
+	scenePreset: (name) => Boolean(hooks.scenePreset?.(name)), // (Atlas phase 3 Task 2: a camera pose, front | angle | top, applied at once) // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)
 	readShared: () => Promise.resolve(hooks.refreshShared?.()), // (Atlas Task 19: runtime.js refreshChips: the lock and the other shared reads, awaited; each read has its time limit)
 	failGet: (prefix, status) => { if (status) getSeam.fail.set(String(prefix), Number(status)); else getSeam.fail.delete(String(prefix)); return true; },
