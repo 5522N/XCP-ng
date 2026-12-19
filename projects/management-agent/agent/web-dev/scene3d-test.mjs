@@ -85,10 +85,16 @@ const sceneFlows = async () => JSON.parse(await ev(`JSON.stringify(window.__mock
 const cardTitle = () => ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`);
 // Atlas phase 3 Task 2: labels sit to the RIGHT of their block (the label column), so a point under a label is no longer on its block.
 // blockAt(name) reads the block's own projected centre from the scene's read-only test view (sceneStats().blocks[].at, stage
-// pixels) and returns it in page pixels, or null when the guest has no block on screen.
+// pixels) and returns it in page pixels, or null when the guest has no block on screen. Another guest's label or a "+N" group may lie
+// over part of a block, so the first point (the centre, then points nearer its middle first) where the canvas itself is under the
+// pointer is chosen.
 async function blockAt(name) {
 	return JSON.parse(await ev(`(() => { const b = (window.__mock.sceneStats?.()?.blocks ?? []).find((x) => x.name === ${JSON.stringify(name)}), r = document.querySelector("#s3-stage").getBoundingClientRect();
-		return JSON.stringify(b?.at ? { x: r.left + b.at.x, y: r.top + b.at.y } : null); })()`));
+		if (!b?.at) return "null";
+		const c = document.querySelector("#s3-stage canvas"), pts = [[b.at.x, b.at.y]];
+		if (b.rect) for (const fy of [0.5, 0.4, 0.6, 0.3, 0.7]) for (const fx of [0.5, 0.4, 0.6, 0.3, 0.7]) pts.push([b.rect.x0 + (b.rect.x1 - b.rect.x0) * fx, b.rect.y0 + (b.rect.y1 - b.rect.y0) * fy]);
+		const p = pts.find(([x, y]) => document.elementFromPoint(r.left + x, r.top + y) === c) ?? pts[0];
+		return JSON.stringify({ x: r.left + p[0], y: r.top + p[1] }); })()`));
 }
 
 // ==== part 1: the mock-up ===========================================================================================
@@ -164,7 +170,11 @@ async function drag(x0, y0, x1, y1, modifiers = 0) {
 	await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: x1, y: y1, button: "left", buttons: 0, clickCount: 1, modifiers }); await wait(900);
 }
 const R = JSON.parse(await ev(`JSON.stringify(document.querySelector("#s3-stage").getBoundingClientRect())`));
-const ex = R.left + R.width * 0.5, ey = R.top + 70; // empty floor under the toolbar
+// Empty floor under the toolbar: the first point of a short scan where the canvas itself is under the pointer (Atlas phase 3 Task 2:
+// labels and "+N" groups now sit beside the blocks, and one may be at the stage's middle).
+const [ex, ey] = JSON.parse(await ev(`(() => { const c = document.querySelector("#s3-stage canvas"), R = ${JSON.stringify(R)};
+	for (const dy of [70, 60, 80, 50, 90]) for (const fx of [0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7]) { const x = R.left + R.width * fx, y = R.top + dy; if (document.elementFromPoint(x, y) === c) return JSON.stringify([x, y]); }
+	return JSON.stringify([R.left + R.width * 0.5, R.top + 70]); })()`));
 let before = await hostT(); await drag(ex, ey, ex + 120, ey + 30);
 check("a mouse drag orbits", (await hostT()) !== before);
 before = await hostT(); await drag(ex, ey, ex - 80, ey + 10, 8);
@@ -534,7 +544,7 @@ await shot("60-vms");
 	await ev(`(window.__mock.scenePreset?.("top"), true)`); await wait(1500);
 	const fold = JSON.parse(await ev(`JSON.stringify((() => {
 		const shown = [...document.querySelectorAll("#s3-labels .s3-lbl.vm:not(.hid)")].map((b) => b.dataset.key);
-		const groups = [...document.querySelectorAll("#s3-labels .s3-fold")].filter((g) => !g.hidden).map((g) => ({ text: g.textContent, keys: (g.dataset.keys ?? "").split(" ").filter(Boolean), label: g.getAttribute("aria-label") ?? "", tag: g.tagName }));
+		const groups = [...document.querySelectorAll("#s3-stage .s3-fold")].filter((g) => !g.hidden).map((g) => ({ text: g.textContent, keys: (g.dataset.keys ?? "").split(" ").filter(Boolean), label: g.getAttribute("aria-label") ?? "", tag: g.tagName }));
 		return { shown, groups };
 	})())`));
 	const inGroups = fold.groups.flatMap((g) => g.keys);
@@ -543,7 +553,7 @@ await shot("60-vms");
 		fold.groups.length > 0 && fold.groups.every((g) => g.tag === "BUTTON" && g.text === `+${g.keys.length}`), JSON.stringify(fold.groups.map((g) => [g.text, g.keys.length])));
 	check("P3 T2: 60 guests at Top: every guest is shown or folded, none twice", all.size === 60 && inGroups.length + fold.shown.length === 60, JSON.stringify({ shown: fold.shown.length, folded: inGroups.length }));
 	// The list of the first group: one entry per folded guest, each with its name and its state words (the label's own line 2).
-	await ev(`(document.querySelector("#s3-labels .s3-fold:not([hidden])")?.click(), true)`); await wait(400);
+	await ev(`(document.querySelector("#s3-stage .s3-fold:not([hidden])")?.click(), true)`); await wait(400);
 	const list = JSON.parse(await ev(`JSON.stringify((() => { const l = document.querySelector("#s3-fold-list"); return l && !l.hidden ? [...l.querySelectorAll("button[data-key]")].map((b) => ({ key: b.dataset.key, text: b.textContent })) : null; })())`));
 	const want = JSON.parse(await ev(`JSON.stringify(Object.fromEntries([...document.querySelectorAll("#s3-labels .s3-lbl.vm")].map((b) => [b.dataset.key, b.querySelector(".m")?.textContent ?? ""])))`));
 	check("P3 T2: the group's list names each folded guest with every state word and age of its label",

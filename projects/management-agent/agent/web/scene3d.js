@@ -47,6 +47,13 @@
 // changes are announced politely. Meaning never rests on colour alone (shapes and words).
 //
 // Safety: every string from the server is inserted as text (h()'s "text"), as everywhere in the console.
+//
+// Atlas phase 3 Task 2 (design §14 P3-1, §15 R9-D): guests are glass blocks whose inner fill is the metric chosen in the toolbar
+// ("metric · CPU / memory / net rx / disk write", remembered in localStorage atlas.scene.metric) on its fixed domain; each block's
+// state is composed by scene3d-look.js (blockState: measured 0, no sample, halted, fault, each its own channel). Each guest's label
+// sits in the label column to the right of its block, in two lines (its name; the metric reading or "halted", the sample's age
+// past 3 minutes, the fault's glyph and word). Colliding labels never drop a word: they fold into a counted "+N" group button
+// (#s3-folds, after the labels in the Tab order) whose list (#s3-fold-list) names each folded guest with its line 2.
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
@@ -56,6 +63,7 @@ import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
+import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels } from "./scene3d-look.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
 // The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
@@ -90,6 +98,10 @@ const S = {
 	// blocks under it), so there it is a preference of its own, closed until the owner opens it.
 	legendBand: loadPref("vmh-3d-legend-band", false, (v) => typeof v === "boolean"),
 	hoverKey: null, focusKey: null, desc: new Map(), lastSig: "",
+	// Atlas phase 3 Task 2: the metric the blocks' fills show (one of METRICS), each guest's composed block state by scene id (the last
+	// draw's), and the fold groups' buttons by their host label's key.
+	metric: loadPref("atlas.scene.metric", "cpu", (v) => METRICS.includes(v)),
+	looks: new Map(), folds: new Map(), foldOpen: null,
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
 // call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
@@ -97,15 +109,9 @@ const S = {
 const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 const reduced = reducedMotion;
 
-/** Issue priority for the one marker a VM shows, with its legend glyph and the word that goes with it. */
-const MARKS = [
-	["unreachable", "✕", "unreachable", "the last inventory could not reach or read the VM"],
-	["watched", "▼", "unit down", "a watched unit (remediation.json) is not active"],
-	["security", "◆", "security", "security updates are waiting"],
-	["reboot", "○", "reboot", "a reboot is needed (update or kernel behind)"],
-	["failed", "■", "failed", "the monthly patch run failed, or a unit has failed"],
-	["stale", "◦", "stale", "the inventory is older than 7 h"],
-];
+/** Issue priority for the one marker a VM shows, with its legend glyph and the word that goes with it (Atlas phase 3 Task 2: the one
+ *  table is scene3d-look.js's MARKS, whose level picks the colour role; a watched unit down is "service down"). */
+const MARKS = LOOK_MARKS.map(([k, g, w, , why]) => [k, g, w, why]);
 const GLYPH = Object.fromEntries(MARKS.map(([k, g]) => [k, g]));
 const WORD = Object.fromEntries(MARKS.map(([k, , w]) => [k, w]));
 /** The flows, their colour roles and what they mean (legend and cards). */
@@ -168,6 +174,8 @@ function readPalette() {
 		gauge: t("--ink-2"), success: t("--success"), warning: t("--warning"), error: t("--error"), info: t("--info"), muted: t("--muted"), ink: t("--ink"), accent: t("--accent"),
 		"data-3": t("--data-3"), "data-4": t("--data-4"), "data-5": t("--data-5"), "data-6": t("--data-6"), live: t("--live"), net: t("--ink-2"),
 		// The flow kinds' roles (app.css; Atlas maps them to its categorical palette, light and dark to the tokens above).
+		// (Atlas phase 3 Task 2) the lanes' colour roles, one per lane kind (scene3d.css): trays, fills and the glass tint.
+		"lane-management": t("--lane-management"), "lane-external": t("--lane-external"), "lane-private": t("--lane-private"), "lane-internal": t("--lane-internal"), "lane-sandbox": t("--lane-sandbox"), "lane-none": t("--lane-none"),
 		"flow-control": t("--flow-control"), "flow-inventory": t("--flow-inventory"), "flow-backup": t("--flow-backup"), "flow-patch": t("--flow-patch"), "flow-egress": t("--flow-egress"),
 	};
 	// Which tokens fell back to muted ("" when none): a test hook and a visible sign of a theme the scene cannot read.
@@ -190,6 +198,8 @@ function mount() {
 		btn("s3-reset", "reset view", "Frame the whole environment again (0)", () => S.gfx?.resetView()),
 		// Atlas Task 3: the band can take the whole workspace (the fleet steps aside) and give it back (shell.js keeps the state).
 		btn("s3-full", "full height", "Give the scene the whole workspace; again to bring the fleet table back", () => hooks.setSceneBand(document.body.dataset.band === "full" ? "shown" : "full")),
+		// Atlas phase 3 Task 2: the metric the fills show, cycling CPU, memory, net rx, disk write (remembered).
+		btn("s3-metric", metricText(), metricTitle(), () => { S.metric = METRICS[(METRICS.indexOf(S.metric) + 1) % METRICS.length]; savePref("atlas.scene.metric", S.metric); const b = $("#s3-metric"); b.textContent = metricText(); b.title = metricTitle(); if (S.gfx && S.drawn) draw(false); }),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
 		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
 		btn("s3-legend-btn", "legend", "Show or hide the legend", () => {
@@ -198,11 +208,14 @@ function mount() {
 		}));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !legendOn(), "aria-label": "Legend" },
 		h("div", { class: "label muted", text: "markers" }),
-		h("div", { class: "s3-leg-grid" }, MARKS.map(([k, g, w, why]) => h("div", { class: `s3-leg ${k === "stale" ? "muted" : k === "reboot" || k === "failed" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
+		h("div", { class: "s3-leg-grid" }, LOOK_MARKS.map(([, g, w, level, why]) => h("div", { class: `s3-leg ${level === "muted" ? "muted" : level === "attention" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
-		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · accent = selected · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card)" }));
+		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card)" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
+	// (Atlas phase 3 Task 2: the fold groups after the labels in the Tab order, and the one list a group opens)
+	stage.insertBefore(h("div", { class: "s3-folds", id: "s3-folds" }), stage.querySelector("#s3-tip"));
+	stage.insertBefore(h("section", { class: "s3-fold-list", id: "s3-fold-list", hidden: true, role: "dialog", "aria-modal": "false", "aria-label": "Labels folded here" }), stage.querySelector("#s3-card"));
 	body.replaceChildren(stage, bar, legend, changes,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
@@ -227,6 +240,8 @@ function mount() {
 	every("scene", POLL_MS, (o) => refresh(false, o?.wake ? "own" : "due"), { when: () => Boolean(S.gfx) && visible(), defer: true });
 	mq?.addEventListener?.("change", motionChanged);
 }
+const metricText = () => `metric · ${METRIC_WORDS[S.metric].name}`;
+const metricTitle = () => `The blocks' fill: ${METRIC_WORDS[S.metric].name}, ${METRIC_WORDS[S.metric].domain}. Click for the next metric (CPU, memory, net rx, disk write).`;
 const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${motionOn() ? "on" : "off"}`);
 // statsAt = 0: the frame that reducedChanged() kicks writes the stage's stats at once (a frame with no particles), instead of
 // leaving the last second's figures on the stage while the scene, now still, draws no further frames.
@@ -365,7 +380,19 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f) })), // (rows: Task 19; mib … title: Task 21)
 	brokerLock: S.gfx?.look?.("c:broker") ?? null, // (Task 21: the padlock's look as built, from scene3d-gfx.js)
 	// (Task 22: each guest's memory strip as drawn, null = no strip, by guest name; read only)
-	mem: [...(S.vmStates?.entries() ?? [])].map(([k, v]) => ({ vm: S.rowBySid?.get(k)?.name ?? null, mem: v.memFrac })) });
+	mem: [...(S.vmStates?.entries() ?? [])].map(([k, v]) => ({ vm: S.rowBySid?.get(k)?.name ?? null, mem: v.memFrac })),
+	// (Atlas phase 3 Task 2: the chosen metric, and each guest's block: its composed state (scene3d-look.js), its look as built
+	// (scene3d-gfx.js look("vm:<key>")) and its centre on the stage (pixels), so the dev tests aim at blocks, not labels; read only)
+	metric: S.metric,
+	blocks: [...(S.rowBySid?.entries() ?? [])].map(([sid, r]) => {
+		const lk = S.looks.get(sid), br = S.gfx?.blockRect?.(`vm:${sid}`) ?? null;
+		return { name: r.name, uuid: r.uuid ?? null, key: sid, metric: lk?.metric ?? null, fill: lk?.fill ?? null, missing: Boolean(lk?.missing), halted: Boolean(lk?.halted), fault: lk?.fault?.word ?? null,
+			ageWords: lk?.ageWords ?? null, look: S.gfx?.look?.(`vm:${sid}`) ?? null, at: br ? { x: Math.round(br.cx), y: Math.round(br.cy) } : null,
+			rect: br ? { x0: Math.round(br.x0), y0: Math.round(br.y0), x1: Math.round(br.x1), y1: Math.round(br.y1) } : null };
+	}) });
+// (Atlas phase 3 Task 2) A camera pose applied at once (front | angle | top), for the dev tests through the mock-up's window.__mock
+// until Task 4 puts the poses on the toolbar. The owner's own action, never data.
+hooks.scenePreset = (name) => { if (!S.gfx) return false; S.gfx.setPreset(name, 0); return true; };
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
@@ -408,14 +435,19 @@ function paintAges() {
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
 		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(sceneId(r)) : null;
-		const word = r?.running && st && !st.none ? ageWords(st) : ""; // (A2: past 3 min, whatever the round; the flow may still move, dimmed: Task 21)
+		// (A2: past 3 min, whatever the round; the flow may still move, dimmed: Task 21. Atlas phase 3 Task 2: a halted guest whose last
+		// sample exists keeps its age too, as its block state does)
+		const word = st && !st.none ? ageWords(st) : "";
 		// (Task 21: the accessible name carries the same note as the hover tooltip, live)
 		const aria = S.desc.has(key) ? `${S.desc.get(key)}${statsNote(r)}` : null;
 		if (aria !== null && b.getAttribute("aria-label") !== aria) b.setAttribute("aria-label", aria);
-		let a = b.querySelector(":scope > .age");
-		if (!a && word) { a = h("span", { class: "age" }); b.append(a); }
+		const a = b.querySelector(".m > .age"), sep = b.querySelector(".m > .sep-age");
 		if (a && a.textContent !== word) a.textContent = word;
+		if (sep && sep.textContent !== (word ? " · " : "")) sep.textContent = word ? " · " : "";
 	}
+	// (Atlas phase 3 Task 2: the fold groups' names and an open fold list follow the labels' live words)
+	for (const gb of S.folds.values()) { const a = foldAria(gb.dataset.keys); if (gb.getAttribute("aria-label") !== a) { gb.setAttribute("aria-label", a); gb.title = a; } }
+	if (S.foldOpen) fillFoldList(S.foldOpen);
 	const cap = $("#s3-caption");
 	if (cap) {
 		const base = cap.textContent.replace(/ · flow data stale$/, "");
@@ -426,16 +458,8 @@ function paintAges() {
 }
 
 // ---- derive the scene state from the data ---------------------------------------------------------------------------------
-function primaryIssue(r) {
-	const i = r.issues;
-	if (i.includes("unreachable")) return "unreachable";
-	if (i.includes("watched")) return "watched";
-	if (i.includes("security")) return "security";
-	if (i.includes("reboot") || i.includes("kernel")) return "reboot";
-	if (r.monthly?.result === "failed" || r.failedUnits.length) return "failed";
-	if (i.includes("stale")) return "stale";
-	return null;
-}
+/** The one issue a guest's block shows (scene3d-look.js issueOf: the one table, Atlas phase 3 Task 2). */
+const primaryIssue = issueOf;
 function vmIssues(r) { // every issue word for the card and the label's accessible name
 	const out = [];
 	for (const k of ["unreachable", "watched", "security", "reboot", "kernel", "stale"]) if (r.issues.includes(k)) out.push(k === "kernel" ? "kernel behind" : WORD[k] ?? ISSUES[k]?.label ?? k);
@@ -443,18 +467,25 @@ function vmIssues(r) { // every issue word for the card and the label's accessib
 	if (r.failedUnits.length) out.push(plural(r.failedUnits.length, "failed unit"));
 	return out;
 }
-function vmState(r) {
+/**
+ * A guest's state for the scene. Atlas phase 3 Task 2: `look` is its block (scene3d-look.js blockState on the chosen metric: fill,
+ * missing, halted, fault level), composed from its cached sample, which counts only within the freshness limit (statsLimit; past
+ * it the block is "no sample" while its label still says the sample's age). `laneRole` is its lane's colour role. memFrac stays for
+ * the test view (Task 22: a "no sample" guest has none).
+ */
+function vmState(r, laneKind) {
 	const fresh = freshStats(r);
-	const cpuFrac = fresh && typeof fresh.cpu === "number" && r.vcpus ? Math.min(1, fresh.cpu / (100 * r.vcpus)) : null; // (A2: no CPU sample, no CPU level) // cpu_pct_all_vcpus: the sum over vCPUs (fixtures; set, not tested against the broker)
 	const mem = r.eff?.memory;
-	// (Task 22, carried from Task 21's review: a guest whose latest vm-stats answer is "no sample" draws NO memory strip. The
-	// inventory's figure is hours old and would be drawn as if current beside a guest that has just stopped answering; the card
-	// still shows it, labelled as the inventory's with its age.)
-	const none = r.running && S.stats.get(sceneId(r))?.none;
+	const st = S.stats.get(sceneId(r)) ?? null;
+	const none = r.running && st?.none;
 	const memFrac = none ? null : fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
 	const issue = primaryIssue(r);
-	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, cpuFrac, memFrac, vcpus: r.vcpus };
-	s.sig = JSON.stringify([s.power, s.sandbox, s.xo, issue, cpuFrac === null ? null : Math.round(cpuFrac * 50), memFrac === null ? null : Math.round(memFrac * 50)]);
+	const look = blockState(r, st, Date.now(), S.metric, { limitMs: statsLimit() });
+	S.looks.set(sceneId(r), look);
+	const laneRole = `lane-${laneKind ?? "none"}`;
+	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, memFrac, vcpus: r.vcpus, laneRole,
+		look: { fill: look.fill, missing: look.missing, halted: look.halted, faultLevel: look.fault?.level ?? null } };
+	s.sig = JSON.stringify([s.power, s.sandbox, s.xo, issue, laneRole, look.fill === null ? null : Math.round(look.fill * 200), look.missing, look.halted, s.look.faultLevel, memFrac === null ? null : Math.round(memFrac * 50)]);
 	return s;
 }
 function compState() {
@@ -511,7 +542,10 @@ function draw(initial) {
 	const layout = layoutScene({ rows: fleet.rows, networks: fleet.networks ?? [] });
 	S.layout = layout;
 	S.rowBySid = new Map(fleet.rows.map((r) => [sceneId(r), r]));
-	const states = new Map(fleet.rows.map((r) => [sceneId(r), vmState(r)]));
+	// (Atlas phase 3 Task 2: each guest's primary lane kind gives its fill's colour role)
+	const laneKindOf = new Map(layout.vms.map((p) => [p.key, layout.lanes.find((l) => l.key === p.lane)?.kind ?? "none"]));
+	S.looks = new Map();
+	const states = new Map(fleet.rows.map((r) => [sceneId(r), vmState(r, laneKindOf.get(sceneId(r)))]));
 	S.vmStates = states; // (Task 22: read only by the test view below)
 	const flows = flowDefs();
 	S.flows = new Map(flows.map((f) => [f.key, f]));
@@ -570,13 +604,17 @@ function describe(L) {
 		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `the sandbox gateway is ${L.gatewayNames.join(", ")}` : "no guest has the sandbox gateway's address"}.` : "",
 		`Xen Orchestra: ${L.xo.derived ? L.xo.name : "not identified among the VMs"}.`,
 		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : "No VM needs attention.",
+		// (Atlas phase 3 Task 2: what the blocks show, every state named: the metric and its domain, lowest and highest, no sample,
+		// halted, the issues' glyphs and words, the ages)
+		blockSummary(rows.filter((r) => S.looks.has(sceneId(r))).map((r) => ({ name: r.name, row: r, state: S.looks.get(sceneId(r)) })), S.metric),
 		kinds.length ? `Active now: ${kinds.join(", ")}.` : "No plan, backup, patch run or collection is running.",
 		S.data.watch?.status?.guard ? `The guard checks every 30 s (last ${ago(S.data.watch.status.guard.last)}: ${S.data.watch.status.guard.summary ?? (S.data.watch.status.guard.ok ? "ok" : "attention")}).` : "",
 	].filter(Boolean).join(" ");
 }
 
 // ---- labels (the components' buttons) -----------------------------------------------------------------------------------
-function labelFor(key, text, cls, aria) {
+/** A component's label button (made once, kept by key). */
+function labelButton(key) {
 	let b = S.labels.get(key);
 	if (!b) {
 		b = h("button", { type: "button", class: "s3-lbl", "data-key": key });
@@ -586,6 +624,36 @@ function labelFor(key, text, cls, aria) {
 		b.addEventListener("pointerenter", () => S.gfx?.setHover(key));
 		S.labels.set(key, b);
 	}
+	return b;
+}
+/**
+ * A guest's label (Atlas phase 3 Task 2): line 1 its name (.n), line 2 (.m) its parts (scene3d-look.js labelParts) as spans, text
+ * only: the reading or "halted" (.p), then the age (.age, kept live by paintAges with its own separator .sep-age), then the fault
+ * (.p.fault). Rebuilt only when the name or the parts change.
+ */
+function vmLabelFor(key, name, parts, cls, aria) {
+	const b = labelButton(key);
+	b.className = `s3-lbl ${cls.replace(/\s+/g, " ").trim()}`;
+	const sig = JSON.stringify([name, parts.filter((p) => p.kind !== "age")]);
+	if (b.dataset.text !== sig) {
+		const age = parts.find((p) => p.kind === "age")?.text ?? "";
+		const kids = [];
+		parts.forEach((p, i) => {
+			if (p.kind === "age") return;
+			if (i > 0 && kids.length) kids.push(h("span", { class: "sep", text: " · " }));
+			kids.push(h("span", { class: `p ${p.kind}`, text: p.text }));
+			// the age goes right after the reading: its separator and text are kept live by paintAges
+			if (kids.length === 1) kids.push(h("span", { class: "sep-age", text: age ? " · " : "" }), h("span", { class: "age", text: age }));
+		});
+		b.replaceChildren(h("span", { class: "n", text: name }), h("span", { class: "m" }, kids));
+		b.dataset.text = sig;
+	}
+	b.setAttribute("aria-label", aria);
+	S.desc.set(key, aria);
+	return b;
+}
+function labelFor(key, text, cls, aria) {
+	const b = labelButton(key);
 	b.className = `s3-lbl ${cls}`;
 	// Text: "name" or "name\0sub"; a sub starting with a marker glyph is split so the compact form can keep the glyph only.
 	if (b.dataset.text !== text) {
@@ -615,13 +683,15 @@ function syncLabels(L, states) {
 		for (const p of L.vms.filter((v) => v.lane === l.key)) { // a gateway counts under its primary lane
 			const r = S.rowBySid.get(p.key), s = states.get(p.key);
 			if (!r || want.includes(S.labels.get(`vm:${p.key}`))) continue;
-			const g = s.issue ? `\u0000${GLYPH[s.issue]} ${WORD[s.issue]}` : "";
 			const role = p.gateway ? "sandbox gateway, " : L.xo.vm === p.key ? "Xen Orchestra, " : r.sandbox ? "sandbox, " : "";
-			want.push(labelFor(`vm:${p.key}`, `${p.name}${g}`, `vm ${s.issue ? `has-issue ${s.issue}` : ""} ${r.running ? "" : "off"}`, `VM ${p.name}: ${role}${r.power.toLowerCase()}${vmIssues(r).length ? `, ${vmIssues(r).join(", ")}` : ""}`));
+			// (Atlas phase 3 Task 2: two lines, the name and line 2, the block's reading or state, its age and its fault, all as words)
+			const look = S.looks.get(p.key), parts = labelParts(r, look, S.metric), lvl = look?.fault?.level;
+			want.push(vmLabelFor(`vm:${p.key}`, p.name, parts, `vm ${s.issue ? `has-issue ${s.issue} lvl-${lvl}` : ""} ${r.running ? "" : "off"} ${look?.missing ? "missing" : ""} ${look?.halted ? "halted" : ""}`,
+				`VM ${p.name}: ${role}${r.power.toLowerCase()}${vmIssues(r).length ? `, ${vmIssues(r).join(", ")}` : ""}; ${parts.filter((x) => x.kind !== "age").map((x) => x.text).join(" · ")}`));
 		}
 	}
 	// Any VM not placed yet goes at the end.
-	for (const p of L.vms) if (!want.includes(S.labels.get(`vm:${p.key}`))) { const r = S.rowBySid.get(p.key); if (r) want.push(labelFor(`vm:${p.key}`, p.name, "vm", `VM ${p.name}: ${r.power.toLowerCase()}`)); }
+	for (const p of L.vms) if (!want.includes(S.labels.get(`vm:${p.key}`))) { const r = S.rowBySid.get(p.key); if (r) { const parts = labelParts(r, S.looks.get(p.key), S.metric); want.push(vmLabelFor(`vm:${p.key}`, p.name, parts, "vm", `VM ${p.name}: ${r.power.toLowerCase()}; ${parts.filter((x) => x.kind !== "age").map((x) => x.text).join(" · ")}`)); } }
 	const box = $("#s3-labels");
 	for (const [k, b] of S.labels) if (!want.includes(b)) { b.remove(); S.labels.delete(k); S.desc.delete(k); }
 	// Re-append in order only when the order changed (appending a focused button would blur it).
@@ -635,39 +705,41 @@ function onFrame(g) {
 	// Frame statistics on the stage, once a second (read by the dev test web-dev/scene3d-test.mjs; harmless otherwise).
 	if (performance.now() - statsAt > 1000) { statsAt = performance.now(); stage.dataset.stats = JSON.stringify(g.stats()); }
 	const spacing = g.ppu() * 1.75; // pixels between neighbouring VMs at the target distance
-	// Pass 1: what each label WANTS (level of detail by zoom and mode) and where it is.
-	const cand = [];
+	// Pass 1: what each label WANTS (level of detail by zoom and mode), where it is and its screen rectangle. Atlas phase 3 Task 2: a
+	// guest's label always wants to show (except with labels off): it sits in the label column right of its block (CSS translate 0
+	// -50%), and where it cannot, it folds into a group (pass 2) instead of shrinking or dropping its words (R9-D).
+	const items = [], cand = [], obstacles = [];
 	for (const [k, b] of S.labels) {
 		const p = g.project(k);
-		const isVm = b.classList.contains("vm");
+		const isVm = b.classList.contains("vm"), isLane = b.classList.contains("lane");
 		const special = k === S.hoverKey || k === S.focusKey || k === S.card?.key;
-		let show = p && p.x > -40 && p.x < W + 40 && p.y > -20 && p.y < H + 20;
-		if (show && S.labelMode === "off") show = special;
-		else if (show && S.labelMode === "auto" && isVm) show = special || spacing > 70 || (b.classList.contains("has-issue") && !b.classList.contains("stale") && spacing > 18);
-		else if (show && S.labelMode === "auto" && b.classList.contains("small")) show = special || spacing > 36;
-		// Zoomed out, a VM with a problem keeps only its marker glyph (its name comes back on hover, focus or zoom).
-		const compact = isVm && !special && S.labelMode === "auto" && spacing <= 70;
-		if (b.classList.contains("compact") !== compact) { b.classList.toggle("compact", compact); b._w = 0; }
+		let want = Boolean(p && p.x > -40 && p.x < W + 40 && p.y > -20 && p.y < H + 20);
+		if (want && S.labelMode === "off") want = special;
+		else if (want && S.labelMode === "auto" && !isVm && b.classList.contains("small")) want = special || spacing > 36;
 		b.classList.toggle("on", special);
 		if (p) b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
-		// Priority when labels collide: the hovered/focused/selected one, components, lanes, VMs with a problem, others.
-		const prio = special ? 0 : b.classList.contains("comp") ? 1 : b.classList.contains("lane") ? 2 : b.classList.contains("has-issue") ? 3 : 4;
-		cand.push({ b, p, show: Boolean(show), special, prio, lane: b.classList.contains("lane") });
-	}
-	// Pass 2: collision avoidance (every mode): place in priority order, hide a label that would overlap one already
-	// placed; the hovered, focused or selected label always shows. Sizes are measured once per text change.
-	cand.sort((x, y) => x.prio - y.prio);
-	const placed = [];
-	for (const c of cand) {
-		let show = c.show;
-		if (show) {
-			const b = c.b; if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; }
-			const r = c.lane ? { x0: c.p.x - b._w - 6, x1: c.p.x - 6, y0: c.p.y - b._h / 2, y1: c.p.y + b._h / 2 } : { x0: c.p.x - b._w / 2, x1: c.p.x + b._w / 2, y0: c.p.y - b._h, y1: c.p.y };
-			const hit = placed.some((q) => r.x0 < q.x1 && r.x1 > q.x0 && r.y0 < q.y1 && r.y1 > q.y0);
-			if (hit && !c.special) show = false; else placed.push(r);
+		if (want) {
+			if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; }
+			const r = isLane ? { x0: p.x - b._w - 6, x1: p.x - 6, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : isVm ? { x0: p.x, x1: p.x + b._w, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : { x0: p.x - b._w / 2, x1: p.x + b._w / 2, y0: p.y - b._h, y1: p.y };
+			// Priority when labels collide: the hovered/focused/open one, components, lanes, guests with a fault, with attention, others.
+			const prio = special ? 0 : b.classList.contains("comp") ? 1 : isLane ? 2 : b.classList.contains("lvl-fault") ? 3 : b.classList.contains("lvl-attention") ? 3.5 : 4;
+			// (a guest's label may also sit a little above or below its block's middle, still in its column, before it folds)
+			items.push({ key: k, ...r, prio, special, fold: isVm && S.labelMode !== "off", alts: isVm ? [{ dx: 0, dy: -1.05 * b._h }, { dx: 0, dy: 1.05 * b._h }] : undefined });
 		}
-		c.b.classList.toggle("hid", !show);
+		cand.push({ b, k, want, p });
+		// Another guest's block is an obstacle for a label (the middle of its projected box: the label column may brush a box's corner
+		// in a slanted view, never cover its body).
+		if (isVm) { const br = g.blockRect(k); if (br) { const ix = (br.x1 - br.x0) * 0.18, iy = (br.y1 - br.y0) * 0.18; obstacles.push({ key: k, x0: br.x0 + ix, x1: br.x1 - ix, y0: br.y0 + iy, y1: br.y1 - iy }); } }
 	}
+	// Pass 2: place in priority order; a label that would cover a placed one or another guest's block is hidden, and a guest's
+	// joins a counted group (scene3d-look.js placeLabels). The hovered, focused or open label always shows.
+	const { shown, groups, offset, placed } = placeLabels(items, obstacles);
+	for (const c of cand) {
+		c.b.classList.toggle("hid", !(c.want && shown.has(c.k)));
+		const o = offset.get(c.k);
+		if (o && c.p) c.b.style.transform = `translate(${Math.round(c.p.x + o.dx)}px, ${Math.round(c.p.y + o.dy)}px)`;
+	}
+	syncFolds(groups, items, placed, obstacles);
 	if (S.card) placeCard();
 	const tip = $("#s3-tip");
 	// Tooltip under the pointer: a flow's title, or a component's one-line status (the same words as its button's name).
@@ -676,6 +748,73 @@ function onFrame(g) {
 	const tipText = S.hoverKey && S.hoverAt && S.hoverKey !== S.card?.key ? (S.hoverKey.startsWith("flow:") ? (S.flows.get(S.hoverKey) ? flowTitle(S.flows.get(S.hoverKey)) : null) : tipBase(S.hoverKey)) : null;
 	tip.hidden = !tipText;
 	if (tipText) { if (tip.textContent !== tipText) tip.textContent = tipText; tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`; }
+}
+
+// ---- fold groups (Atlas phase 3 Task 2, R9-D label space) -------------------------------------------------------------------------
+/** A fold group's accessible name: how many guests are folded here, and each one's name with its line 2 (every state word and age). */
+function foldAria(keys) {
+	const ks = String(keys ?? "").split(" ").filter(Boolean);
+	const each = ks.map((k) => { const b = S.labels.get(k); return b ? `${b.querySelector(".n")?.textContent ?? ""}: ${b.querySelector(".m")?.textContent ?? ""}` : null; }).filter(Boolean);
+	return `${plural(ks.length, "more guest")} here (labels folded): ${each.join("; ")}`;
+}
+/**
+ * Show the fold groups this frame's placement made: one "+N" button per group (kept by its host label's key, so focus and the open
+ * list survive frames), just under its host label (a group of its own sits at its first guest's place). Buttons whose group is gone
+ * are removed. The DOM changes only when a group's members change; positions follow the camera.
+ */
+function syncFolds(groups, items, placed = [], obstacles = []) {
+	const box = $("#s3-folds"); if (!box) return;
+	const rect = new Map(items.map((it) => [it.key, it]));
+	for (const q of placed) rect.set(q.key, q); // (a label placed in another slot: its final rectangle)
+	const taken = [...placed, ...obstacles];
+	const clear = (x, y, w, hh) => !taken.some((q) => x < q.x1 && x + w > q.x0 && y < q.y1 && y + hh > q.y0);
+	for (const [host, keys] of groups) {
+		let gb = S.folds.get(host);
+		if (!gb) {
+			gb = h("button", { type: "button", class: "s3-fold", "aria-haspopup": "dialog", "aria-expanded": "false", "aria-controls": "s3-fold-list" });
+			gb.addEventListener("click", () => toggleFold(host));
+			box.append(gb); S.folds.set(host, gb);
+		}
+		const sig = keys.join(" ");
+		if (gb.dataset.keys !== sig) { gb.dataset.keys = sig; gb.textContent = `+${keys.length}`; const a = foldAria(sig); gb.setAttribute("aria-label", a); gb.title = a; if (S.foldOpen === host) fillFoldList(host); }
+		// Beside its host label (a shown guest label): at its right end, else under it, else above it, whichever covers no label and no
+		// block; a group of its own (its host is one of its folded guests) sits at that guest's place.
+		const standalone = keys.includes(host), r = rect.get(standalone ? keys[0] : host);
+		if (r) {
+			const w = gb.offsetWidth || 24, hh = gb.offsetHeight || 16;
+			const at = standalone ? [[r.x0, r.y0]] : [[r.x1 + 3, (r.y0 + r.y1 - hh) / 2], [r.x0, r.y1 + 1], [r.x0, r.y0 - hh - 1]];
+			const [x, y] = at.find(([ax, ay]) => clear(ax, ay, w, hh)) ?? at[0];
+			gb.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+		}
+		gb.hidden = false;
+	}
+	for (const [host, gb] of S.folds) if (!groups.has(host)) { if (S.foldOpen === host) closeFold(false); gb.remove(); S.folds.delete(host); }
+}
+/** Open (or close) the list of a fold group: each folded guest as a button with its name and line 2; choosing one opens its card. */
+function toggleFold(host) { if (S.foldOpen === host) { closeFold(true); return; } S.foldOpen = host; fillFoldList(host); const l = $("#s3-fold-list"); l.hidden = false; S.folds.get(host)?.setAttribute("aria-expanded", "true"); l.querySelector("button")?.focus({ preventScroll: true }); }
+function fillFoldList(host) {
+	const l = $("#s3-fold-list"), gb = S.folds.get(host);
+	if (!l || !gb) return;
+	const keys = (gb.dataset.keys ?? "").split(" ").filter(Boolean);
+	const sig = keys.map((k) => S.labels.get(k)?.textContent ?? k).join("\u0001");
+	if (l.dataset.sig !== `${host}|${sig}`) {
+		const fi = [...l.querySelectorAll("button")].indexOf(document.activeElement);
+		l.replaceChildren(h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
+			...keys.map((k) => { const b = S.labels.get(k); return h("button", { type: "button", class: "s3-fold-item", "data-key": k, onclick: () => { closeFold(false); openCard(k); } },
+				h("span", { class: "n", text: b?.querySelector(".n")?.textContent ?? k }), " ", h("span", { class: "m", text: b?.querySelector(".m")?.textContent ?? "" })); }));
+		l.dataset.sig = `${host}|${sig}`;
+		if (fi >= 0) l.querySelectorAll("button")[fi]?.focus({ preventScroll: true });
+	}
+	// beside the group's button, clamped inside the stage
+	const stage = $("#s3-stage"), m = /translate\((-?\d+)px, (-?\d+)px\)/.exec(gb.style.transform ?? "");
+	const x = Math.max(8, Math.min(stage.clientWidth - l.offsetWidth - 8, (m ? Number(m[1]) : 8) + gb.offsetWidth + 6)), y = Math.max(8, Math.min(stage.clientHeight - l.offsetHeight - 8, m ? Number(m[2]) : 8));
+	l.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+}
+function closeFold(refocus) {
+	const host = S.foldOpen; if (!host) return;
+	S.foldOpen = null; const l = $("#s3-fold-list"); l.hidden = true; l.replaceChildren(); delete l.dataset.sig;
+	const gb = S.folds.get(host); gb?.setAttribute("aria-expanded", "false");
+	if (refocus) gb?.focus({ preventScroll: true });
 }
 
 // ---- the unfurled card ------------------------------------------------------------------------------------------------------
@@ -832,8 +971,9 @@ function placeCard() {
 // ---- keys ---------------------------------------------------------------------------------------------------------------------
 function stageKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+	if (ev.key === "Escape" && S.foldOpen) { ev.stopPropagation(); ev.preventDefault(); closeFold(true); return; } // (Atlas phase 3 Task 2)
 	if (ev.key === "Escape" && S.card) { ev.stopPropagation(); ev.preventDefault(); closeCard(); return; }
-	if (ev.target.closest("#s3-card")) return; // keys inside the card stay with its buttons
+	if (ev.target.closest("#s3-card") || ev.target.closest("#s3-fold-list")) return; // keys inside the card (or a fold list) stay with its buttons
 	const g = S.gfx; if (!g) return;
 	const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
 	if (step) { ev.preventDefault(); ev.stopPropagation(); if (ev.shiftKey) g.pan(-step[0] * 60, -step[1] * 60); else g.orbit(step[0] * 0.12, step[1] * 0.08); return; }

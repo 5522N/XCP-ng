@@ -111,7 +111,9 @@ export function statsSample(s, at) {
 	const o = s && typeof s === "object" ? s : {};
 	const cpu = figure(o.cpu_pct_all_vcpus?.last_min_avg), tx = figure(o.net_tx_mib_s?.last_min_avg), rx = figure(o.net_rx_mib_s?.last_min_avg);
 	const none = cpu === null && tx === null && rx === null;
-	return { at, cpu, tx, rx, free: none ? null : figure(o.memory_free_mib?.last_min_avg), none };
+	// (Atlas phase 3 Task 2: the disk-write figure too, for the metric chooser; like free memory it says nothing alone, so the `none`
+	// rule is unchanged and an empty answer drops it)
+	return { at, cpu, tx, rx, free: none ? null : figure(o.memory_free_mib?.last_min_avg), diskw: none ? null : figure(o.disk_write_mib_s?.last_min_avg), none };
 }
 /** Past this age (ms) a sample's motion is drawn aged (the lead's ruling on question 4; the same 3 minutes as the age words). */
 export const STATS_AGED_MS = 180_000;
@@ -136,6 +138,13 @@ export const DIM = {
 	HOST: { w: 6.4, h: 1.15, d: 2.6 },
 	HOST_Z: -3.2,        // host centre z
 	VM: { w: 1.1, d: 1.1 },
+	// Atlas phase 3 Task 2 (P3-1): each guest's label column, to the right of its block: it starts GAP past the block's right edge
+	// and is W wide and D deep (scene units), so it fits between the block and the next one in its row (SP - VM.w = 0.65) and
+	// never covers a block. The DOM label anchored there may be wider on screen: scene3d-look.js placeLabels folds any collision.
+	LABEL: { gap: 0.06, w: 0.52, d: 0.5 },
+	// The tray under each lane (P3-1: solid, subdued, membership not traffic): from TRAY.front before the lane's bus to TRAY.back
+	// past its last row; the sandbox tray's dashed fence is drawn TRAY.inset inside its edge.
+	TRAY: { front: 0.35, back: 0.95, inset: 0.22 },
 };
 
 /** What kind of lane a network is (same words as the network tab). */
@@ -152,9 +161,11 @@ const KIND_ORDER = { management: 0, external: 1, private: 2, internal: 3, none: 
  * @param {object} input
  *   rows      fleet rows (model.js buildRow): name, uuid, networks [{device, network, network_uuid}], sandbox, role …
  *   networks  /api/view/networks entries: name, uuid, bridge, pifs, private
- * @returns {object} { lanes, vms, host, sr, vault, mac, xo, gateways, fence, spine, halfW, bounds }
+ * @returns {object} { lanes, vms, trays, host, sr, vault, mac, xo, gateways, fence, spine, halfW, bounds }
  *   lanes[]   { key, uuid, name, kind, bridge, pifs, z, rows, x0, x1, uplink: boolean, sandbox: boolean }
- *   vms[]     { key (= sceneId: the uuid), name, x, z, lane (key), row, gateway (role), gate (stands in the gate row), xo, links }
+ *   vms[]     { key (= sceneId: the uuid), name, x, z, lane (key), row, gateway (role), gate (stands in the gate row), xo, links,
+ *               label: { x, z, w } (Task 2: the label column's anchor, right of the block) }
+ *   trays[]   { key (the lane's), kind, sandbox, x0, x1, z0, z1, fence: { inset } | null } (Task 2: one per lane)
  *   gateways  scene keys of the gateway VMs (gatewayNames: their names); xo.vm is a scene key too (xo.name its name)
  * Pure and deterministic: the same input gives the same output (the diffing in the graphics module relies on it).
  */
@@ -234,6 +245,12 @@ export function layoutScene({ rows = [], networks = [] }) {
 		delete p.v;
 	}
 
+	// The label column (Task 2): the anchor of each guest's label, to the right of its block at its depth.
+	for (const p of out.vms) p.label = { x: p.x + DIM.VM.w / 2 + DIM.LABEL.gap, z: p.z, w: DIM.LABEL.w };
+	// The trays (Task 2): one per lane, holding its rows; the sandbox tray carries a dashed inset fence.
+	const trays = out.lanes.map((l) => ({ key: l.key, kind: l.kind, sandbox: l.sandbox, x0: l.x0, x1: l.x1, z0: l.z - DIM.TRAY.front, z1: l.z + DIM.LANE_PAD + (l.rows - 1) * DIM.ROW + DIM.VM.d / 2 + DIM.TRAY.back,
+		fence: l.sandbox ? { inset: DIM.TRAY.inset } : null }));
+
 	const hostZ = DIM.HOST_Z;
 	// Exactly one guest marked "xo"; two claimants prove nothing (and neither is crowned).
 	const xoMarked = out.vms.filter((p) => p.xo);
@@ -241,7 +258,7 @@ export function layoutScene({ rows = [], networks = [] }) {
 	const xoVm = xoMarked.length === 1 ? xoMarked[0] : null;
 	const sandboxLanes = out.lanes.filter((l) => l.sandbox);
 	const result = {
-		...out, halfW, fence: fence && sandboxLanes.length ? fence : null, gateways: gateways.map((v) => sceneId(v.r)), gatewayNames: gateways.map((v) => v.r.name),
+		...out, trays, halfW, fence: fence && sandboxLanes.length ? fence : null, gateways: gateways.map((v) => sceneId(v.r)), gatewayNames: gateways.map((v) => v.r.name),
 		host: { x: 0, z: hostZ, ...DIM.HOST },
 		sr: { x: DIM.HOST.w / 2 + 2.2, z: hostZ },
 		vault: { x: DIM.HOST.w / 2 + 5.6, z: hostZ },

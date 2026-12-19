@@ -114,3 +114,37 @@ html[data-motion="off"] .s3-lbl { transition: none; }
 /* Atlas Task 4: a VM label's stats age ("4 min old"), shown only while its figures are stale (scene3d.js paintAges). */
 .s3-lbl .age { margin-left: 4px; color: var(--warning-text); }
 .s3-lbl .age:empty { display: none; }
+
+/* ---- Atlas phase 3 Task 2 (design §14 P3-1, §15 R9-D): lanes' colours, the label column, fold groups -------------------------- */
+/* The lanes' colour roles (scene3d.js readPalette → trays, the fills and the glass tint). Named per lane kind so each theme maps them
+   to its palette. Never mint (selection), amber (attention), coral (fault) or the comparison blue: Atlas uses the spike's management
+   sky, two of its categorical colours and the muted ink; light and dark keep their data series. */
+:root { --lane-management: var(--data-3); --lane-external: var(--data-4); --lane-private: var(--data-5); --lane-internal: var(--data-1); --lane-sandbox: var(--data-muted-3); --lane-none: var(--muted); }
+html[data-theme="atlas"] { --lane-management: #70DEFF; --lane-external: var(--cat-5); --lane-private: var(--cat-3); --lane-internal: var(--data-muted-3); --lane-sandbox: var(--cat-2); --lane-none: var(--muted); }
+
+/* A guest's label: in the label column to the RIGHT of its block (its anchor is the left edge, vertically centred), two lines: the
+   name, then line 2 (the reading or "halted", the age, the fault's glyph and word) in tabular figures. Colours stay on marks:
+   a fault's words in the error text colour, attention in the warning text colour; "no sample" and "halted" in ink-2. */
+.s3-lbl.vm { translate: 0 -50%; align-items: flex-start; text-align: left; padding: 1px 5px 1px 4px; }
+.s3-lbl.vm .m { font-size: 9.5px; letter-spacing: 0.03em; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.s3-lbl.vm .m .fault { color: var(--warning-text); }
+.s3-lbl.vm.lvl-fault .m .fault { color: var(--error-text); }
+.s3-lbl.vm.lvl-muted .m .fault { color: var(--muted); }
+.s3-lbl.vm .m .age { margin-left: 0; }
+.s3-lbl.vm.off .m, .s3-lbl.vm.missing .m .metric { color: var(--muted); }
+
+/* Fold groups: a counted button ("+N") under the label that won the place, after every label in the Tab order; its list names each
+   folded guest with its line 2. Positions are set through the CSSOM (style.transform). */
+.s3-folds { position: absolute; inset: 0; pointer-events: none; }
+.s3-fold { position: absolute; left: 0; top: 0; pointer-events: auto; padding: 0 5px; height: 16px; border: var(--rule-soft); border-radius: var(--r-xs);
+	background: color-mix(in srgb, var(--canvas) 80%, transparent); color: var(--ink-2); font-family: var(--font-mono); font-size: 10px; line-height: 14px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.s3-fold[hidden] { display: none; }
+.s3-fold[aria-expanded="true"] { border-color: var(--ink-2); color: var(--ink); }
+.s3-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; z-index: 3; }
+.s3-fold-list { position: absolute; left: 0; top: 0; z-index: 5; display: grid; gap: 2px; max-height: calc(100% - 16px); max-width: min(380px, calc(100% - 16px)); overflow: auto;
+	padding: var(--sp-2); border: var(--rule); border-radius: var(--r-sm); background: var(--canvas); font-family: var(--font-mono); font-size: 10.5px; }
+.s3-fold-list[hidden] { display: none; }
+.s3-fold-item { display: grid; justify-items: start; gap: 0; padding: 2px 6px; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
+.s3-fold-item .m { color: var(--ink-2); font-size: 9.5px; font-variant-numeric: tabular-nums; }
+.s3-fold-item:hover { background: var(--chip); }
+.s3-fold-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }

@@ -15,6 +15,15 @@
 // A new VM grows out of the floor, a removed one sinks and fades, a moved one glides, a changed state sends a pulse ring;
 // the camera is never touched by an update (only by the owner, or by resetView()).
 //
+// Atlas phase 3 Task 2 (design §14 P3-1, §15 R9-D): guests are GLASS blocks. A near-clear shell (MeshPhysicalMaterial with
+// transmission: the tint lerped 80 % to white, attenuation distance 9, the spike's recipe) holds an inner fill whose height is the
+// chosen metric on its fixed domain, in the guest's lane colour. The states, each its own channel (scene3d-look.js decides them):
+// a measured 0 is an empty shell; no sample is a full-height hatched column (an alpha-tested stripe texture drawn in the browser)
+// on a neutral shell; halted is a dashed wire ghost (no shell, fill or hatch; an invisible hit box keeps it pickable); a fault is a
+// coral shell with coral edges (missing + fault keeps the hatch too). Lanes are solid, subdued TRAYS (no emissive strip); the sandbox
+// tray carries a dashed inset fence. Each guest's label anchor sits to the right of its block (the label column, scene3d-layout.js).
+// setGlass("phys" | "fake") swaps every shell to the cheaper transparent shell (Task 8's quality setting will call it).
+//
 // Battery: the loop runs only between start() and stop() (scene3d.js stops it when the tab or the page is hidden), at
 // full rate while the owner interacts or something moves, and at about 30 frames per second otherwise. With reduced
 // motion (prefers-reduced-motion, or the tab's motion switch) there are no particles, rings or tweens, and a frame is
@@ -68,8 +77,20 @@ export function createScene(THREE, mount, hooks) {
 		paint(mat, role, kind, alphaMul);
 		return mat;
 	}
+	const WHITE = new THREE.Color(1, 1, 1); // (a neutral to lerp toward, not a palette colour)
 	function paint(mat, role, kind, alphaMul) {
 		const c = col(role);
+		// Glass (Atlas phase 3 Task 2): the shell's tint is the role's colour lerped 80 % to white, and the colour light picks up
+		// travelling through it (attenuation) is the role's own. The physical shell is opaque to the sorter (transmission does the
+		// see-through); the fake one is a thin transparent shell.
+		if (kind === "glass") {
+			mat.color.copy(c).lerp(WHITE, mat.userData.fake ? 0.35 : 0.8);
+			if (mat.attenuationColor) mat.attenuationColor.copy(c);
+			mat.needsUpdate = true;
+			return;
+		}
+		// A tray: the canvas colour with `alphaMul` of the lane's colour mixed in (subdued, never emissive), opaque.
+		if (kind === "tray") { mat.color.copy(col("canvas")).lerp(c, alphaMul); mat.transparent = false; mat.opacity = 1; mat.needsUpdate = true; return; }
 		if (kind === "emit") { mat.color.copy(c); if (mat.emissive) mat.emissive.copy(c).multiplyScalar(0.55); }
 		else mat.color.copy(c);
 		const a = alpha(role) * alphaMul;
@@ -86,6 +107,9 @@ export function createScene(THREE, mount, hooks) {
 	BOX.translate(0, 0.5, 0); // footprint on the floor: scale y = height
 	const BOX_EDGES = new THREE.EdgesGeometry(BOX);
 	const CENTRED_BOX = new THREE.BoxGeometry(1, 1, 1);
+	// Atlas phase 3 Task 2: a guest's glass block. Every block has the same shell height (the fill, not the shell, carries the metric);
+	// the fill and the hatch sit INSET inside it; the label column starts LABEL_GAP past its right edge (scene3d-layout.js DIM.LABEL).
+	const BLOCK = { h: 1.25, inset: 0.07, labelGap: 0.06 };
 	const MARK = {
 		security: new THREE.OctahedronGeometry(0.2),                     // ◆ diamond
 		watched: new THREE.ConeGeometry(0.21, 0.36, 3).rotateX(Math.PI),  // ▼ inverted triangle
@@ -172,6 +196,50 @@ export function createScene(THREE, mount, hooks) {
 		hover: lineMat("ink"), ringOk: reg("success", new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }), "line"),
 	};
 	M.glass.userData.forceTransparent = true;
+
+	// ---- Atlas phase 3 Task 2: glass shells, fills, the hatch, trays -----------------------------------------------------------
+	// Materials are shared per colour role (never one per guest), registered so setPalette recolours them in place.
+	let glassKind = "phys";
+	const glassMats = new Map(); // role → the shell material of the current kind
+	function makeGlass(kind) {
+		if (kind === "phys") return new THREE.MeshPhysicalMaterial({ transmission: 1, thickness: 0.25, roughness: 0.06, ior: 1.4, metalness: 0, attenuationDistance: 9, specularIntensity: 1, fog: true });
+		const m = new THREE.MeshPhysicalMaterial({ transparent: true, opacity: 0.16, roughness: 0.08, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.1, depthWrite: false, fog: true });
+		m.userData.fake = true;
+		return m;
+	}
+	const glassMat = (role) => { if (!glassMats.has(role)) glassMats.set(role, reg(role, makeGlass(glassKind), "glass")); return glassMats.get(role); };
+	/** Swap every shell to the physical (transmission) or the cheaper transparent glass ("phys" | "fake"). */
+	function setGlass(kind) {
+		const k = kind === "fake" ? "fake" : "phys";
+		if (k === glassKind) return;
+		glassKind = k;
+		for (const [role, m] of glassMats) { for (const e of [...(roleMats.get(role) ?? [])]) if (e.mat === m) roleMats.get(role).delete(e); m.dispose(); }
+		glassMats.clear();
+		for (const r of vms.values()) if (r.st) styleVm(r);
+		kick();
+	}
+	// The fill: the guest's lane colour, a matte solid inside the shell.
+	const fillMats = new Map();
+	const laneFillMat = (role) => { if (!fillMats.has(role)) fillMats.set(role, reg(role, new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.05, fog: true }), "fill")); return fillMats.get(role); };
+	// The hatch (no sample): diagonal stripes drawn once into a canvas as a WHITE ALPHA MASK (the stripes are opaque, the gaps clear;
+	// alpha-tested, so no sorting), coloured by its material from the muted token, so a theme switch recolours it. Generated in the
+	// browser: no image file. (#fff is the mask's opacity, not a palette colour.)
+	const hatchTex = (() => {
+		const c = document.createElement("canvas"); c.width = c.height = 64;
+		const g = c.getContext("2d"); g.strokeStyle = "#fff"; g.lineWidth = 7;
+		for (let k = -64; k < 128; k += 16) { g.beginPath(); g.moveTo(k, 64); g.lineTo(k + 64, 0); g.stroke(); }
+		const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(1.5, 1.5); t.colorSpace = THREE.SRGBColorSpace; return t;
+	})();
+	const hatchMat = reg("muted", new THREE.MeshBasicMaterial({ map: hatchTex, alphaTest: 0.5, side: THREE.DoubleSide, fog: true }), "fill");
+	// The pick box: the block's full size, never drawn (material.visible false), so a ghost (no shell) stays pickable.
+	const HIT_MAT = new THREE.MeshBasicMaterial({ visible: false });
+	// Trays: the canvas with a little of the lane's colour mixed in (the bed) and a little more (the front rim, where links land).
+	const trayMats = new Map();
+	// (unlit: the bed is exactly the subdued mix, whatever the lights do; lighting and contact shadows are Task 8's)
+	const trayMat = (role, mix) => { const k = `${role}:${mix}`; if (!trayMats.has(k)) trayMats.set(k, reg(role, new THREE.MeshBasicMaterial({ fog: true }), "tray", mix)); return trayMats.get(k); };
+	const fenceMat = reg("lane-sandbox", new THREE.LineDashedMaterial({ dashSize: 0.28, gapSize: 0.2, fog: true }), "line", 0.6);
+	/** The colour role of a lane kind (scene3d.js readPalette reads --lane-<kind>). */
+	const laneRole = (kind) => `lane-${kind ?? "none"}`;
 	function comp(key, kind, group, labelY, picks) {
 		const old = objects.get(key);
 		if (old) { G.comps.remove(old.group); disposeTree(old.group); dropPicks(key); }
@@ -272,42 +340,34 @@ export function createScene(THREE, mount, hooks) {
 		for (const l of L.lanes) if (!l.sandbox && l.z <= s.z1 + 0.01) { const j = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.14, 20), M.bezel); j.position.set(0, 0.07, l.z); g.add(j); }
 		comp("c:spine", "spine", g, 0.4, []);
 	}
-	/** The fence around the sandbox lanes: posts, two rails and faint panels, with a gate (taller posts) per gateway. */
+	/** The sandbox side's gate (Atlas phase 3 Task 2: the sandbox TRAY carries its own dashed inset fence, buildLane): two taller posts
+	 *  at each gateway's place on the fence line, where the gateway stands guard. */
 	function buildFence() {
 		const f = L.fence;
 		if (!f) { if (objects.has("c:fence")) { const o = objects.get("c:fence"); G.comps.remove(o.group); disposeTree(o.group); objects.delete("c:fence"); } return; }
-		const g = new THREE.Group(), gates = f.gates ?? [];
-		const inGate = (x) => gates.some((gx) => Math.abs(x - gx) < 0.75);
-		const rails = [];
-		const side = (ax, az, bx, bz, back) => {
-			const len = Math.hypot(bx - ax, bz - az), n = Math.max(1, Math.round(len / 1.5));
-			for (let i = 0; i <= n; i++) {
-				const x = ax + ((bx - ax) * i) / n, z = az + ((bz - az) * i) / n;
-				if (back && inGate(x)) continue;
-				g.add(box(0.07, 0.8, 0.07, M.post, x, 0, z));
-			}
-			for (const y of [0.35, 0.72]) {
-				if (back && gates.length) { // rails broken at each gate
-					const cuts = [ax, ...gates.flatMap((gx) => [gx + 0.75, gx - 0.75]).sort((p, q) => p - q), bx].sort((p, q) => p - q);
-					for (let i = 0; i + 1 < cuts.length; i += 2) rails.push(cuts[i], y, az, cuts[i + 1], y, bz);
-				} else rails.push(ax, y, az, bx, y, bz);
-			}
-			if (!back) { const p = new THREE.Mesh(new THREE.PlaneGeometry(len, 0.8), M.fencePanel); p.position.set((ax + bx) / 2, 0.4, (az + bz) / 2); p.rotation.y = Math.abs(bx - ax) < 0.01 ? Math.PI / 2 : 0; g.add(p); }
-		};
-		side(f.x0, f.z0, f.x1, f.z0, true); side(f.x0, f.z1, f.x1, f.z1, false); side(f.x0, f.z0, f.x0, f.z1, false); side(f.x1, f.z0, f.x1, f.z1, false);
-		for (const gx of gates) for (const dx of [-0.75, 0.75]) g.add(box(0.12, 1.3, 0.12, M.bezel, gx + dx, 0, f.z0));
-		const rg = new THREE.BufferGeometry(); rg.setAttribute("position", new THREE.Float32BufferAttribute(rails, 3)); g.add(new THREE.LineSegments(rg, M.fence));
+		const g = new THREE.Group();
+		for (const gx of f.gates ?? []) for (const dx of [-0.75, 0.75]) g.add(box(0.1, 1.1, 0.1, M.post, gx + dx, 0, f.z0));
 		comp("c:fence", "fence", g, 1.0, []);
 	}
 
 	// ---- lanes ------------------------------------------------------------------------------------------------------
+	/** A lane as a TRAY (Atlas phase 3 Task 2): a solid, subdued bed holding the lane's rows (its rectangle from the layout), a front rim
+	 *  where the guests' links land (the old bus), a faint hairline outline, and for a sandbox lane a dashed fence inset from the edge.
+	 *  Membership, not traffic: nothing here glows or moves. */
 	function buildLane(l) {
 		const g = new THREE.Group(); g.position.set(0, 0, l.z);
-		const w = l.x1 - l.x0, depth = DIMS.pad + l.rows * DIMS.row + 0.2;
-		const plate = new THREE.Mesh(new THREE.PlaneGeometry(w, depth).rotateX(-Math.PI / 2), M.plate); plate.position.set(0, 0.004, depth / 2 - 0.35);
-		const outline = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([new V3(-w / 2, 0.006, -0.35), new V3(w / 2, 0.006, -0.35), new V3(w / 2, 0.006, depth - 0.35), new V3(-w / 2, 0.006, depth - 0.35)]), M.plateLine);
-		const bus = box(w, 0.07, 0.16, M.bus, 0, 0, 0);
-		g.add(plate, outline, bus);
+		const t = L.trays?.find((x) => x.key === l.key) ?? { x0: l.x0, x1: l.x1, z0: l.z - 0.35, z1: l.z + DIMS.pad + l.rows * DIMS.row, fence: null };
+		const w = t.x1 - t.x0, depth = t.z1 - t.z0, zc = (t.z0 + t.z1) / 2 - l.z, role = laneRole(l.kind);
+		const plate = box(w, 0.04, depth, trayMat(role, 0.12), (t.x0 + t.x1) / 2, 0, zc);
+		const bus = box(w, 0.07, 0.16, trayMat(role, 0.3), (t.x0 + t.x1) / 2, 0, 0);
+		const lz0 = t.z0 - l.z, lz1 = t.z1 - l.z;
+		const outline = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([new V3(t.x0, 0.045, lz0), new V3(t.x1, 0.045, lz0), new V3(t.x1, 0.045, lz1), new V3(t.x0, 0.045, lz1)]), M.plateLine);
+		g.add(plate, bus, outline);
+		if (t.fence) { // the sandbox tray's dashed inset fence
+			const i = t.fence.inset;
+			const f = new THREE.Line(new THREE.BufferGeometry().setFromPoints([[t.x0 + i, lz0 + i], [t.x1 - i, lz0 + i], [t.x1 - i, lz1 - i], [t.x0 + i, lz1 - i], [t.x0 + i, lz0 + i]].map(([x, z]) => new V3(x, 0.05, z))), fenceMat);
+			f.computeLineDistances(); g.add(f);
+		}
 		if (l.uplink) { // the physical port: a socket block and an arrow pointing out of the scene
 			g.add(solid(0.6, 0.4, 0.6, M.bezel, M.chassisLine, l.x1 + 0.45, 0, 0));
 			const cone = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.4, 16).rotateZ(-Math.PI / 2), M.bus); cone.position.set(l.x1 + 1.35, 0.2, 0);
@@ -321,49 +381,56 @@ export function createScene(THREE, mount, hooks) {
 	// ---- VMs ----------------------------------------------------------------------------------------------------------
 	function makeVm(p) {
 		const g = new THREE.Group(); g.position.set(p.x, 0, p.z);
-		const fill = new THREE.MeshLambertMaterial({ fog: true }), line = new THREE.LineBasicMaterial({ fog: true }), dash = new THREE.LineDashedMaterial({ dashSize: 0.12, gapSize: 0.1, fog: true });
-		const body = new THREE.Mesh(BOX, fill), edge = new THREE.LineSegments(BOX_EDGES, line), dashed = new THREE.LineSegments(BOX_EDGES, dash);
+		// Per guest: only its edge materials (their colour follows selection, hover and fault); shells, fills and the hatch share
+		// materials per colour role.
+		const line = new THREE.LineBasicMaterial({ fog: true }), dash = new THREE.LineDashedMaterial({ dashSize: 0.12, gapSize: 0.1, fog: true });
+		const shell = new THREE.Mesh(BOX, glassMat("lane-none")), fill = new THREE.Mesh(BOX, laneFillMat("lane-none")), hatch = new THREE.Mesh(BOX, hatchMat);
+		const hit = new THREE.Mesh(BOX, HIT_MAT);
+		shell.renderOrder = 2;
+		const edge = new THREE.LineSegments(BOX_EDGES, line), dashed = new THREE.LineSegments(BOX_EDGES, dash);
 		dashed.computeLineDistances();
-		const led = new THREE.Mesh(CENTRED_BOX, M.ledOk);
-		const gauge = new THREE.Mesh(CENTRED_BOX, M.gauge);
-		const crown = solid(1, 1, 1, fill, line);
+		const crown = solid(1, 1, 1, M.node, M.chassisLine);
 		const pause = new THREE.Group(); pause.add(box(0.1, 0.06, 0.4, M.ledWarn, -0.12, 0, 0), box(0.1, 0.06, 0.4, M.ledWarn, 0.12, 0, 0));
 		const marker = new THREE.Group(); // static: markers never move on their own (no frames spent on idle motion)
 		const links = new THREE.Group();
-		const sel = new THREE.Mesh(SEL_RING, M.sel); sel.visible = false; sel.position.y = 0.02;
-		g.add(body, edge, dashed, led, gauge, crown, pause, marker, links, sel);
-		const rec = { key: p.key, p, g, body, edge, dashed, led, gauge, crown, pause, marker, links, sel, fill, line, dash, st: null, h: 0.7, w: 1.1, d: 1.1,
-			from: null, t0: 0, born: performance.now(), dying: 0, linkSig: "" };
+		const sel = new THREE.Mesh(SEL_RING, M.sel); sel.visible = false; sel.position.y = 0.06;
+		g.add(fill, hatch, shell, edge, dashed, hit, crown, pause, marker, links, sel);
+		const rec = { key: p.key, p, g, shell, fillMesh: fill, hatch, hit, edge, dashed, crown, pause, marker, links, sel, line, dash, st: null, w: 1.1, d: 1.1,
+			fillNow: 0, fillTarget: 0, from: null, t0: 0, born: performance.now(), dying: 0, linkSig: "" };
 		G.vms.add(g);
 		registerVm(rec);
 		return rec;
 	}
-	/** Make a VM's block pickable and labelled (at creation, and again when a VM that was being removed comes back). */
+	/** Make a VM's block pickable and labelled (at creation, and again when a VM that was being removed comes back). Its label's anchor
+	 *  is the label column (Atlas phase 3 Task 2): just right of the block, a little above its middle, following the block as it glides. */
 	function registerVm(rec) {
 		const k = `vm:${rec.key}`;
-		dropPicks(k); addPick(k, rec.body);
-		objects.set(k, { group: rec.g, kind: "vm", get labelY() { return rec.h + (rec.marker.children.length ? 1.05 : 0.55); }, pick: [rec.body] }); // above the marker when there is one
+		dropPicks(k); addPick(k, rec.hit);
+		objects.set(k, { group: rec.g, kind: "vm", labelY: BLOCK.h * 0.55, pick: [rec.hit], anchor: () => new V3(rec.g.position.x + rec.w / 2 + BLOCK.labelGap, BLOCK.h * 0.55, rec.g.position.z) });
 	}
-	/** Apply a VM's state to its block: size, materials, LED, gauge, crown, pause bars, marker. */
+	/** Apply a guest's state to its block (Atlas phase 3 Task 2): shell, fill, hatch, ghost, edges, pause bars, crown, marker. The state's
+	 *  `look` is scene3d-look.js's blockState (fill, missing, halted, fault level); `laneRole` the colour role of its lane. */
 	function styleVm(r) {
-		const s = r.st, running = s.power === "Running", halted = !running && s.power !== "Paused" && s.power !== "Suspended";
+		const s = r.st, lk = s.look ?? { fill: null, missing: true, halted: s.power === "Halted", faultLevel: null };
+		const halted = Boolean(lk.halted), running = s.power === "Running";
 		r.w = s.sandbox ? 0.9 : 1.1; r.d = r.w;
-		const h = halted ? 0.32 : s.power === "Paused" || s.power === "Suspended" ? 0.6 : s.cpuFrac !== null && s.cpuFrac !== undefined ? 0.5 + 1.5 * Math.sqrt(Math.min(1, s.cpuFrac)) : 0.55 + 0.11 * Math.log2(Math.max(1, s.vcpus ?? 1));
-		r.hTarget = h;
-		const fillRole = halted ? "ghost" : s.sandbox ? "sandboxFill" : "node";
-		r.fill.color.copy(col(fillRole)); r.fill.transparent = halted; r.fill.opacity = halted ? 0.35 : 1; r.fill.needsUpdate = true;
-		r.body.visible = true;
+		const lane = s.laneRole ?? "lane-none", fault = lk.faultLevel === "fault";
+		// The shell: the lane's glass; neutral (muted) when the metric has no sample; coral when the guest has a fault.
+		const shellRole = fault ? "error" : lk.missing ? "muted" : lane;
+		r.shell.material = glassMat(shellRole); r.shell.visible = !halted;
+		r.fillMesh.material = laneFillMat(lane);
+		r.fillTarget = !halted && typeof lk.fill === "number" ? lk.fill : 0;
+		if (hooks.reducedMotion() || r.fillNow === undefined) r.fillNow = r.fillTarget;
+		r.hatch.visible = !halted && Boolean(lk.missing);
 		const sel = selKey === `vm:${r.key}`, hov = hoverKey === `vm:${r.key}`;
-		const edgeRole = sel ? "accent" : hov ? "ink" : "edge";
-		r.line.color.copy(col(edgeRole)); r.line.opacity = sel || hov ? 1 : alpha("edge"); r.line.transparent = !(sel || hov);
-		r.dash.color.copy(col(sel ? "accent" : hov ? "ink" : "muted")); r.dash.transparent = false;
+		const edgeRole = sel ? "accent" : hov ? "ink" : fault ? "error" : lane;
+		r.line.color.copy(col(edgeRole)); r.line.opacity = sel || hov || fault ? 1 : 0.7; r.line.transparent = !(sel || hov || fault); r.line.needsUpdate = true;
+		r.dash.color.copy(col(sel ? "accent" : hov ? "ink" : fault ? "error" : "muted")); r.dash.transparent = false;
 		r.edge.visible = !halted || sel; r.dashed.visible = halted && !sel;
 		r.sel.visible = sel; r.sel.scale.setScalar(r.w * 1.05);
-		r.led.visible = !halted; r.led.material = running ? M.ledOk : M.ledWarn;
 		r.pause.visible = !running && !halted;
 		r.crown.visible = Boolean(s.xo);
-		r.gauge.visible = running && typeof s.memFrac === "number";
-		// Marker: the most important issue; shape and colour both carry the meaning (legend in the overlay).
+		// Marker: the most important issue; shape and colour both carry the meaning (legend in the overlay; the label says the word).
 		r.marker.clear();
 		const iss = s.issue;
 		if (iss) {
@@ -371,18 +438,21 @@ export function createScene(THREE, mount, hooks) {
 			if (iss === "unreachable") { const a = new THREE.Mesh(CENTRED_BOX, mat), b = new THREE.Mesh(CENTRED_BOX, mat); a.scale.set(0.42, 0.08, 0.08); b.scale.set(0.42, 0.08, 0.08); a.rotation.z = Math.PI / 4; b.rotation.z = -Math.PI / 4; r.marker.add(a, b); }
 			else r.marker.add(new THREE.Mesh(MARK[iss] ?? MARK.failed, mat));
 		}
-		placeVmParts(r, r.h || h);
+		// What was built, for the dev test (look("vm:<key>")): the shell kind and its colour role, the edges' role, the fill's share of
+		// the inner height (the target), the hatch, and that the block is pickable.
+		looks.set(`vm:${r.key}`, { shell: halted ? "ghost" : "glass", shellRole: halted ? null : shellRole, edgeRole: halted && !sel ? (fault ? "error" : "muted") : edgeRole, fillH: r.fillTarget, hatch: r.hatch.visible, pickable: true, glass: glassKind });
+		placeVmParts(r, r.fillNow);
 	}
-	function placeVmParts(r, h) {
-		r.h = h;
-		const k = r.dying ? 1 - r.dying : 1;
-		r.body.scale.set(r.w, h, r.d); r.edge.scale.set(r.w, h, r.d); r.dashed.scale.set(r.w, h, r.d);
-		r.led.scale.set(0.11, 0.11, 0.03); r.led.position.set(-r.w / 2 + 0.18, h - 0.16, r.d / 2 + 0.016);
-		const mf = r.st?.memFrac ?? 0; r.gauge.scale.set(Math.max(0.02, (r.w - 0.3) * Math.min(1, mf)), 0.06, 0.03); r.gauge.position.set(-r.w / 2 + 0.15 + r.gauge.scale.x / 2, 0.14, r.d / 2 + 0.016);
-		r.gauge.material = mf > 0.9 ? M.ledWarn : M.gauge;
-		r.crown.scale.set(0.62, 0.3, 0.62); r.crown.position.set(0, h, 0);
-		r.pause.position.set(0, h + 0.03, 0);
-		r.marker.position.set(0, h + (r.crown.visible ? 0.3 : 0) + 0.55, 0);
+	/** Size and place a guest's parts for a fill share `f` (0..1 of the inner height; tweened by the frame loop). */
+	function placeVmParts(r, f) {
+		r.fillNow = f;
+		const H = BLOCK.h, i = BLOCK.inset, k = r.dying ? 1 - r.dying : 1, inW = r.w - 2 * i, inD = r.d - 2 * i, inH = H - 2 * i;
+		for (const m of [r.shell, r.edge, r.dashed, r.hit]) { m.scale.set(r.w, H, r.d); m.position.y = 0; }
+		r.fillMesh.scale.set(inW, Math.max(0.0001, inH * f), inD); r.fillMesh.position.y = i; r.fillMesh.visible = f > 0.0005 && r.shell.visible;
+		r.hatch.scale.set(inW, inH, inD); r.hatch.position.y = i;
+		r.crown.scale.set(0.62, 0.3, 0.62); r.crown.position.set(0, H, 0);
+		r.pause.position.set(0, H + 0.03, 0);
+		r.marker.position.set(0, H + (r.crown.visible ? 0.3 : 0) + 0.55, 0);
 		r.g.scale.set(1, Math.max(0.001, k), 1);
 	}
 	/** Links from a VM to each of its lanes' buses: a straight stub to its own bus, an arc to every other one. */
@@ -428,7 +498,7 @@ export function createScene(THREE, mount, hooks) {
 			const [kind, name] = s.split(/:(.*)/s);
 			if (kind === "agent") push(new V3(L.mac.agent.x, 1.3, L.mac.agent.z));
 			else if (kind === "broker") push(new V3(L.mac.broker.x, 1.15, L.mac.broker.z), 0.6);
-			else if (kind === "xo") { const v = L.xo.derived ? vmP(L.xo.vm) : null; push(v ? new V3(v.x, (vms.get(L.xo.vm)?.h ?? 0.8) + 0.4, v.z) : new V3(L.xo.x, 1.5, L.xo.z), 3.2); }
+			else if (kind === "xo") { const v = L.xo.derived ? vmP(L.xo.vm) : null; push(v ? new V3(v.x, BLOCK.h + 0.4, v.z) : new V3(L.xo.x, 1.5, L.xo.z), 3.2); }
 			else if (kind === "host") push(prev && prev.y > 0.5 ? hostTop : hostFront, prev && prev.y > 0.5 ? 2.4 : 0);
 			else if (kind === "hostfront") push(hostFront);
 			// (Atlas Task 21) the guests as a whole: the middle of the host's virtual switch, where the lanes meet; never one guest
@@ -436,7 +506,7 @@ export function createScene(THREE, mount, hooks) {
 			else if (kind === "sr") push(new V3(L.sr.x, 2.1, L.sr.z), 1.2);
 			else if (kind === "vault") push(new V3(L.vault.x, 1.7, L.vault.z), 1.6);
 			else if (kind === "vm") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12, v.z), prev && prev.y > 0.9 ? 4 : 0); }
-			else if (kind === "vmtop") { const v = vmP(name); if (!v) return null; push(new V3(v.x, (vms.get(name)?.h ?? 0.7) + 0.2, v.z), 5); }
+			else if (kind === "vmtop") { const v = vmP(name); if (!v) return null; push(new V3(v.x, BLOCK.h + 0.2, v.z), 5); }
 			else if (kind === "bus") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12, laneZ(v.lane) ?? v.z)); }
 			else if (kind === "spine") { const v = vmP(name); if (!v) return null; const z = laneZ(v.lane) ?? v.z; push(new V3(0, 0.12, z)); if (z > L.spine.z1 + 0.01) return null; }
 			else if (kind === "sbxbus") { const v = vmP(name), gw = gwFor(v); if (!v || !gw) return null; curGw = gw; const z = laneZ(v.lane); push(new V3(v.x, 0.12, z)); push(new V3(gw.x, 0.12, z)); push(new V3(gw.x, 0.12, L.fence?.z0 ?? gw.z + 1)); }
@@ -558,7 +628,26 @@ export function createScene(THREE, mount, hooks) {
 		if (instant || hooks.reducedMotion()) { Object.assign(cam, { theta: goal.theta, phi: goal.phi, radius: goal.radius }); cam.target.copy(goal.target); }
 		kick();
 	}
-	const clampGoal = () => { goal.phi = Math.min(1.42, Math.max(0.18, goal.phi)); goal.radius = Math.min(320, Math.max(6, goal.radius)); };
+	/**
+	 * A camera pose (the interface Task 4 builds its Front / Angle / Top buttons and key P on): "angle" is home (the framed default),
+	 * "front" looks along the lanes from low in front, "top" is the plan view from above. Same target and distance as home, so the
+	 * whole environment stays framed. `ms` 0 (and always under reduced motion) applies it at once; otherwise the camera's own damping
+	 * eases there. Only the owner's actions call it: data never moves the camera.
+	 */
+	function setPreset(name, ms = 0) {
+		if (!home) return;
+		const pose = { angle: { theta: home.theta, phi: home.phi }, front: { theta: 0, phi: 1.2 }, top: { theta: 0, phi: 0.06 } }[name];
+		if (!pose) return;
+		// Top looks straight down, so the footprint's whole depth faces the camera (home's distance allows for the tilt): back off until
+		// the depth fits the view's height, with a margin for the toolbar; the target is the footprint's middle.
+		const b = L.bounds, half = Math.tan((camera.fov * Math.PI) / 360);
+		const topR = Math.max(home.radius, ((b.z1 - b.z0) * 0.62 + 2) / half);
+		Object.assign(goal, { theta: pose.theta, phi: pose.phi, radius: name === "top" ? topR : home.radius });
+		goal.target.copy(home.target); if (name === "top") goal.target.z = (b.z0 + b.z1) / 2 - 0.6;
+		if (!ms || hooks.reducedMotion()) { Object.assign(cam, { theta: goal.theta, phi: goal.phi, radius: goal.radius }); cam.target.copy(goal.target); }
+		lastInteract = performance.now(); kick();
+	}
+	const clampGoal = () => { goal.phi = Math.min(1.42, Math.max(0.05, goal.phi)); goal.radius = Math.min(320, Math.max(6, goal.radius)); }; // (phi down to 0.05: the Top pose, a plan view; Atlas phase 3 Task 2)
 	// Every camera move counts as interaction: the loop runs at full rate while the owner moves (keys included).
 	function orbit(dx, dy) { goal.theta -= dx; goal.phi -= dy; clampGoal(); lastInteract = performance.now(); kick(); }
 	function zoom(f) { goal.radius *= f; clampGoal(); lastInteract = performance.now(); kick(); }
@@ -657,7 +746,7 @@ export function createScene(THREE, mount, hooks) {
 		const laneKeys = new Set(L.lanes.map((l) => l.key));
 		for (const l of L.lanes) {
 			let rec = lanes.get(l.key);
-			const sig = JSON.stringify([l.x0, l.x1, l.rows, l.uplink]);
+			const sig = JSON.stringify([l.x0, l.x1, l.rows, l.uplink, l.kind, L.trays?.find((t) => t.key === l.key) ?? null]);
 			if (rec && rec.sig !== sig) { G.lanes.remove(rec.group); disposeTree(rec.group); dropPicks(l.key); rec = null; }
 			if (!rec) { rec = { ...buildLane(l), sig, z: l.z }; lanes.set(l.key, rec); G.lanes.add(rec.group); if (!still) { rec.group.scale.set(0.001, 1, 1); fx.push({ t0: now, dur: 700, update: (k) => rec.group.scale.set(Math.max(0.001, ease(k)), 1, 1), done() {} }); } }
 			rec.lane = l;
@@ -692,7 +781,7 @@ export function createScene(THREE, mount, hooks) {
 		}
 		for (const [k, r] of vms) if (!seen.has(k) && !r.dying) {
 			dropPicks(`vm:${k}`); objects.delete(`vm:${k}`);
-			if (still) { G.vms.remove(r.g); disposeTree(r.g); r.fill.dispose(); r.line.dispose(); r.dash.dispose(); vms.delete(k); }
+			if (still) { G.vms.remove(r.g); disposeTree(r.g); r.line.dispose(); r.dash.dispose(); vms.delete(k); looks.delete(`vm:${k}`); }
 			else { r.dying = 0.0001; r.dieT0 = now; ring(r.p.x, r.p.z, 0.4, 2.4, 1400, "muted"); }
 		}
 		setFlows(flowDefs);
@@ -716,9 +805,11 @@ export function createScene(THREE, mount, hooks) {
 		for (const [k, r] of vms) {
 			if (r.from) { const q = ease((now - r.t0) / 800); r.g.position.lerpVectors(r.from, new V3(r.p.x, 0, r.p.z), q); if (q >= 1) r.from = null; moving = true; }
 			if (r.growing) { const q = ease((now - r.growing) / 900); r.g.scale.y = Math.max(0.001, q); if (q >= 1) r.growing = 0; moving = true; }
-			if (r.hTarget !== undefined && Math.abs(r.h - r.hTarget) > 0.002) { placeVmParts(r, hooks.reducedMotion() ? r.hTarget : r.h + (r.hTarget - r.h) * (1 - Math.exp(-dt * 4))); moving = true; }
-			if (r.dying) { r.dying = Math.min(1, (now - r.dieT0) / 1100); r.fill.transparent = true; r.fill.opacity = 1 - r.dying; r.line.transparent = true; r.line.opacity = 1 - r.dying; r.g.scale.y = Math.max(0.001, 1 - ease(r.dying)); moving = true;
-				if (r.dying >= 1) { G.vms.remove(r.g); disposeTree(r.g); r.fill.dispose(); r.line.dispose(); r.dash.dispose(); vms.delete(k); } }
+			// (Atlas phase 3 Task 2: a new reading eases the fill to its height, about 320 ms; reduced motion puts it there at once)
+			if (Math.abs(r.fillNow - r.fillTarget) > 0.002) { placeVmParts(r, hooks.reducedMotion() ? r.fillTarget : r.fillNow + (r.fillTarget - r.fillNow) * (1 - Math.exp(-dt * 9))); moving = true; }
+			else if (r.fillNow !== r.fillTarget) placeVmParts(r, r.fillTarget);
+			if (r.dying) { r.dying = Math.min(1, (now - r.dieT0) / 1100); r.line.transparent = true; r.line.opacity = 1 - r.dying; r.g.scale.y = Math.max(0.001, 1 - ease(r.dying)); moving = true;
+				if (r.dying >= 1) { G.vms.remove(r.g); disposeTree(r.g); r.line.dispose(); r.dash.dispose(); vms.delete(k); looks.delete(`vm:${k}`); } }
 		}
 		for (let i = fx.length - 1; i >= 0; i--) { const e = fx[i], k = Math.min(1, (now - e.t0) / e.dur); e.update(k); if (k >= 1) { e.done(); fx.splice(i, 1); } }
 		if (fx.length) moving = true;
@@ -760,6 +851,23 @@ export function createScene(THREE, mount, hooks) {
 		if (pv.z > 1) return null;
 		return { x: (pv.x * 0.5 + 0.5) * mount.clientWidth, y: (-pv.y * 0.5 + 0.5) * mount.clientHeight, z: pv.z };
 	}
+	/** A guest's block on screen (Atlas phase 3 Task 2): the bounding rectangle of its projected box (CSS pixels within the mount) and
+	 *  its centre, or null when it is not drawn or any corner is behind the camera. The label column treats other guests' blocks as
+	 *  obstacles (scene3d-look.js placeLabels), and the dev tests aim pointer events at the centre. */
+	function blockRect(k) {
+		const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null;
+		if (!r || r.dying) return null;
+		let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+		const W = mount.clientWidth, Hh = mount.clientHeight, gp = r.g.position;
+		for (const dx of [-r.w / 2, r.w / 2]) for (const y of [0, BLOCK.h]) for (const dz of [-r.d / 2, r.d / 2]) {
+			pv.set(gp.x + dx, y, gp.z + dz).project(camera);
+			if (pv.z > 1) return null;
+			const sx = (pv.x * 0.5 + 0.5) * W, sy = (-pv.y * 0.5 + 0.5) * Hh;
+			x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, sy); y1 = Math.max(y1, sy);
+		}
+		pv.set(gp.x, BLOCK.h / 2, gp.z).project(camera);
+		return { x0, y0, x1, y1, cx: (pv.x * 0.5 + 0.5) * W, cy: (-pv.y * 0.5 + 0.5) * Hh };
+	}
 	/** Pixels per scene unit at the orbit target: drives the labels' level of detail. */
 	const ppu = () => mount.clientHeight / (2 * Math.tan((camera.fov * Math.PI) / 360) * cam.radius);
 
@@ -776,7 +884,7 @@ export function createScene(THREE, mount, hooks) {
 	}
 
 	const api = {
-		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick,
+		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
 		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },
 		look: (k) => looks.get(k) ?? null, // (Atlas Task 21)
 		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: pGeo.drawRange.count, aged: agedN, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),

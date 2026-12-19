@@ -149,6 +149,10 @@ if (LOOK) {
 		// a label over ANOTHER block's rectangle folds (never drawn over a block); its own block does not count
 		const r3 = placeLabels([lab("vm:a", 0, 0), lab("vm:b", 200, 0)], [{ key: "vm:a", x0: -40, y0: -20, x1: -2, y1: 20 }, { key: "vm:x", x0: 230, y0: -20, x1: 260, y1: 20 }]);
 		check("placeLabels: a label over another block folds; its own block never blocks it", r3.shown.has("vm:a") && !r3.shown.has("vm:b") && [...r3.groups.values()].flat().includes("vm:b"), J({ shown: [...r3.shown], groups: [...r3.groups] }));
+		// a label that collides at its middle may take another slot to its block's right (above or below) before folding
+		const r6 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 20, 0), alts: [{ dx: 0, dy: -20 }, { dx: 0, dy: 20 }] }], []);
+		check("placeLabels: a colliding label takes its first free other slot (reported in offset) instead of folding",
+			r6.shown.has("vm:b") && J(r6.offset.get("vm:b")) === J({ dx: 0, dy: -20 }) && !r6.groups.size, J({ shown: [...r6.shown], offset: [...r6.offset], groups: [...r6.groups] }));
 		// special (hovered, focused, the card's) always shows
 		const r4 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 10, 0), special: true, prio: 0 }], []);
 		check("placeLabels: a hovered, focused or open label always shows", r4.shown.has("vm:b"), J({ shown: [...r4.shown], groups: [...r4.groups] }));

@@ -1,0 +1,233 @@
+// scene3d-look.js: the map's LOOK RULES (Atlas phase 3 Task 2), pure: no THREE, no DOM, no timer, no storage at import, so
+// web-dev/scene3d-p3-units-test.mjs checks them in Node. scene3d.js composes each guest's block from them and scene3d-gfx.js draws
+// what they decide; later phase 3 tasks (focus modes, Layers) consume blockState, labelLines, METRICS and metricValue.
+//
+// What it decides (design section 14 P3-1 and section 15 R9-D, binding):
+//   - Every property of a block is its OWN channel, and the channels combine:
+//       measured zero  an empty inner fill, plus "0" with its unit
+//       missing        a hatched full-height column (patterned interior), plus "no sample"
+//       halted now     a dashed wire ghost, plus "halted"
+//       fault          its own glyph, plus the issue word (coral shell and edges for a fault, amber words for attention)
+//       selection      a separate mint ring (scene3d-gfx.js; not decided here)
+//     so missing + fault and halted + fault keep both flags.
+//   - The fill is the chosen metric on a FIXED domain (global constraints): CPU 0-100 % of the guest's own vCPUs; memory 0-100 % of
+//     its allocation (MiB and no fill when the allocation is unknown); net rx 0-125 MB/s and disk write 0-500 MB/s on log scales.
+//     A figure the sample does not carry is "no sample", never 0; a measured 0 is 0.
+//   - Ages: a sample older than 3 minutes says so in words ("4 min old", whole minutes rounded down), on line 2 of its label.
+//   - A label never drops its state word or its age (R9-D "label space"): colliding labels fold into a counted group (placeLabels).
+//
+// Units: vm-stats reports MiB/s (scene3d-layout.js statsSample keeps them as is); the domains are in MB/s (decimal), so rates are
+// converted once here (1 MiB = 1.048576 MB).
+
+/** The metrics the toolbar's chooser offers, in its order. */
+export const METRICS = ["cpu", "mem", "netrx", "diskw"];
+/** Each metric's words: `name` for the chooser and the summary, `short` for line 2 of a label, `domain` for the summary and the
+ *  chooser's title (the fixed domain, never auto-scaled). */
+export const METRIC_WORDS = {
+	cpu: { name: "CPU", short: "cpu", domain: "0-100 % of each guest's own vCPUs" },
+	mem: { name: "memory", short: "mem", domain: "0-100 % of each guest's allocation (MiB only, no fill, when the allocation is unknown)" },
+	netrx: { name: "net rx", short: "rx", domain: "0-125 MB/s, log scale" },
+	diskw: { name: "disk write", short: "disk w", domain: "0-500 MB/s, log scale" },
+};
+/** Past this age (ms) a sample's age is said in words (the console's ruling T-fresh; the same 3 minutes as the flows'). */
+export const AGE_WORDS_MS = 180_000;
+const MIB_TO_MB = 1.048576;
+/** The log domains: top of the scale in MB/s, and the knee of log1p (rates well under it read nearly linear, well over it log). */
+const LOG = { netrx: { max: 125, knee: 0.1 }, diskw: { max: 500, knee: 0.1 } };
+
+/**
+ * The issue markers, highest priority first: [issue key, glyph, word, level, why]. A block shows one (its row's first match), its
+ * label line 2 says the glyph and word, and the level picks the colour role: "fault" coral (shell and edges), "attention" amber
+ * (words only), "muted" for a stale inventory. "service down" is the word for a watched unit that is not active (design §14 P3-1).
+ */
+export const MARKS = [
+	["unreachable", "✕", "unreachable", "fault", "the last inventory could not reach or read the VM"],
+	["watched", "▼", "service down", "fault", "a watched unit (remediation.json) is not active"],
+	["security", "◆", "security", "attention", "security updates are waiting"],
+	["reboot", "○", "reboot", "attention", "a reboot is needed (update or kernel behind)"],
+	["failed", "■", "failed", "attention", "the monthly patch run failed, or a unit has failed"],
+	["stale", "◦", "stale", "muted", "the inventory is older than 7 h"],
+];
+const MARK = Object.fromEntries(MARKS.map(([k, glyph, word, level, why]) => [k, { key: k, glyph, word, level, why }]));
+
+/** The one issue a guest's block shows (model.js row), or null. Same order as MARKS. */
+export function issueOf(r) {
+	const i = r?.issues ?? [];
+	if (i.includes("unreachable")) return "unreachable";
+	if (i.includes("watched")) return "watched";
+	if (i.includes("security")) return "security";
+	if (i.includes("reboot") || i.includes("kernel")) return "reboot";
+	if (r?.monthly?.result === "failed" || r?.failedUnits?.length) return "failed";
+	if (i.includes("stale")) return "stale";
+	return null;
+}
+
+/** A finite, non-negative number, else null ("no sample"). */
+const fig = (x) => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : null);
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+/** A rate (MB/s) on its log domain: 0 → 0, max → 1, monotonic. */
+const logFrac = (v, { max, knee }) => clamp01(Math.log1p(v / knee) / Math.log1p(max / knee));
+
+/**
+ * A metric's reading for one guest on its fixed domain.
+ * @param metric  one of METRICS
+ * @param row     the fleet row (model.js): vcpus, memGib
+ * @param sample  the scene's sample (scene3d-layout.js statsSample: cpu = the sum over vCPUs in %, rx / diskw in MiB/s, free MiB;
+ *                optionally memUsed MiB), or null
+ * @returns { value, unit, frac }: value in the unit (null = no sample), frac 0..1 on the domain or null (no sample, or memory with
+ *          no allocation: a number with no scale)
+ */
+export function metricValue(metric, row, sample) {
+	const s = sample && !sample.none ? sample : null;
+	if (metric === "mem") {
+		const alloc = typeof row?.memGib === "number" && row.memGib > 0 ? row.memGib * 1024 : null;
+		// Used MiB: a sample's own used figure, else the allocation less the free figure. vm-stats carries free MiB only, so with no
+		// allocation the used figure is unknown (never free MiB presented as used).
+		const used = fig(s?.memUsed) ?? (alloc !== null && fig(s?.free) !== null ? Math.max(0, alloc - s.free) : null);
+		return { value: used, unit: "MiB", frac: used !== null && alloc !== null ? clamp01(used / alloc) : null };
+	}
+	if (metric === "netrx" || metric === "diskw") {
+		const mib = fig(metric === "netrx" ? s?.rx : s?.diskw);
+		const v = mib === null ? null : mib * MIB_TO_MB;
+		return { value: v, unit: "MB/s", frac: v === null ? null : logFrac(v, LOG[metric]) };
+	}
+	// CPU (the default): the broker's figure is summed over the guest's vCPUs; the domain is each guest's own vCPUs, so the reading
+	// is that sum over the vCPU count. With no vCPU count it cannot be placed on the domain: no value.
+	const c = fig(s?.cpu), n = typeof row?.vcpus === "number" && row.vcpus > 0 ? row.vcpus : null;
+	const v = c !== null && n !== null ? c / n : null;
+	return { value: v, unit: "%", frac: v === null ? null : clamp01(v / 100) };
+}
+
+/** A sample's age in words once it is past 3 minutes ("4 min old"), else null; none for no sample or an empty answer. */
+export function ageWords(sample, now) {
+	if (!sample || sample.none || typeof sample.at !== "number") return null;
+	const age = now - sample.at;
+	return age > AGE_WORDS_MS ? `${Math.floor(age / 60_000)} min old` : null;
+}
+
+/**
+ * A guest's block state, every channel apart (R9-D).
+ * @param row     the fleet row (model.js): power, issues, vcpus, memGib …
+ * @param sample  its cached vm-stats sample (statsSample) or null
+ * @param now     the time to age the sample against (ms; the caller's clock, so the mock's shifted clock works)
+ * @param metric  the chosen metric (optional, CPU by default: Tasks 5 and 7 call it with three arguments)
+ * @param opts    { limitMs }: past this age the sample is no longer drawn (missing), though its age is still said
+ * @returns { fill, missing, halted, fault, ageWords, value, unit, unscaled, metric }
+ *   fill      0..1 on the metric's domain, or null (no fill: missing, halted, or a value with no scale)
+ *   missing   no figure for the metric (the hatch and "no sample"); never set for a halted guest (halted wins the fill)
+ *   halted    powered off now (the dashed ghost and "halted")
+ *   fault     { key, glyph, word, level } of its one issue, or null
+ *   ageWords  "N min old" past 3 minutes (kept for a halted guest whose last sample exists), else null
+ *   unscaled  a value with no domain (memory with no allocation): no fill, not missing
+ */
+export function blockState(row, sample, now, metric = "cpu", opts = {}) {
+	const m = METRICS.includes(metric) ? metric : "cpu";
+	const halted = row?.power === "Halted";
+	const issue = issueOf(row);
+	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : null;
+	const age = ageWords(sample, now);
+	const base = { fill: null, missing: false, halted, fault, ageWords: age, value: null, unit: metricValue(m, row, null).unit, unscaled: false, metric: m };
+	if (halted) return base;
+	const tooOld = sample && typeof opts.limitMs === "number" && now - sample.at > opts.limitMs;
+	const mv = metricValue(m, row, tooOld ? null : sample);
+	return { ...base, fill: mv.frac, missing: mv.value === null, value: mv.value, unit: mv.unit, unscaled: mv.value !== null && mv.frac === null };
+}
+
+/** A metric value in words with its unit: "0 %", "4.2 %", "61 %", "3072 MiB", "0 MB/s", "0.42 MB/s", "12 MB/s". */
+export function fmtValue(metric, value) {
+	if (typeof value !== "number") return "no sample";
+	if (metric === "mem") return `${Math.round(value)} MiB`;
+	const n = value === 0 ? "0" : value < 1 && metric !== "cpu" ? value.toFixed(2) : value < 10 ? value.toFixed(1) : String(Math.round(value));
+	return `${n} ${metric === "cpu" ? "%" : "MB/s"}`;
+}
+
+/**
+ * Line 2 of a guest's label as its parts, in order: the metric reading (or "halted"), the age, the fault. Each part is
+ * { kind: "metric" | "halted" | "age" | "fault", text } (scene3d.js renders each part in its own span, text only).
+ */
+export function labelParts(row, state, metric = state?.metric ?? "cpu") {
+	const w = METRIC_WORDS[metric] ?? METRIC_WORDS.cpu, out = [];
+	if (state?.halted) out.push({ kind: "halted", text: "◌ halted" });
+	else if (state?.missing) out.push({ kind: "metric", text: `${w.short} no sample` });
+	else {
+		let t = `${w.short} ${fmtValue(metric, state?.value)}`;
+		// Memory with its allocation known: the share too ("mem 3072 MiB · 75 %").
+		if (metric === "mem" && typeof state?.fill === "number") t += ` · ${Math.round(state.fill * 100)} %`;
+		out.push({ kind: "metric", text: t });
+	}
+	if (state?.ageWords) out.push({ kind: "age", text: state.ageWords });
+	if (state?.fault) out.push({ kind: "fault", text: `${state.fault.glyph} ${state.fault.word}` });
+	return out;
+}
+/** A guest's two label lines: [its name, the metric reading or "halted", the age and the fault, joined by " · "]. */
+export function labelLines(row, state, metric = state?.metric ?? "cpu") {
+	return [String(row?.name ?? ""), labelParts(row, state, metric).map((p) => p.text).join(" · ")];
+}
+
+/**
+ * The text alternative's sentence about the blocks: the metric and its domain, the lowest and highest readings, then every state by
+ * name (no sample, halted, faults with glyph and word, samples past 3 minutes). Long lists are cut at 12 names with "and N more".
+ * @param entries [{ name, row, state }]
+ */
+export function blockSummary(entries, metric) {
+	const w = METRIC_WORDS[metric] ?? METRIC_WORDS.cpu;
+	const list = (xs) => (xs.length > 12 ? `${xs.slice(0, 12).join(", ")} and ${xs.length - 12} more` : xs.join(", "));
+	const measured = entries.filter((e) => !e.state.halted && !e.state.missing && typeof e.state.value === "number");
+	const parts = [];
+	if (measured.length) {
+		const lo = measured.reduce((a, b) => (b.state.value < a.state.value ? b : a)), hi = measured.reduce((a, b) => (b.state.value > a.state.value ? b : a));
+		parts.push(`${measured.length} measured (lowest ${lo.name} ${fmtValue(metric, lo.state.value)}, highest ${hi.name} ${fmtValue(metric, hi.state.value)})`);
+	} else parts.push("none measured");
+	const missing = entries.filter((e) => e.state.missing).map((e) => e.name);
+	if (missing.length) parts.push(`no sample: ${list(missing)}`);
+	const halted = entries.filter((e) => e.state.halted).map((e) => e.name);
+	if (halted.length) parts.push(`halted: ${list(halted)}`);
+	const faults = entries.filter((e) => e.state.fault && e.state.fault.level !== "muted").map((e) => `${e.name} ${e.state.fault.glyph} ${e.state.fault.word}`);
+	if (faults.length) parts.push(`issues: ${list(faults)}`);
+	const aged = entries.filter((e) => e.state.ageWords).map((e) => `${e.name} ${e.state.ageWords}`);
+	if (aged.length) parts.push(`samples over 3 min old: ${list(aged)}`);
+	return `Blocks show ${w.name} (${w.domain}): ${parts.join("; ")}.`;
+}
+
+/**
+ * The label column's collision rule (R9-D: a label never drops its state words; collisions fold into a counted, keyboard-reachable
+ * group). Labels are placed in priority order (lower prio first; then input order): one that overlaps a label already placed, or
+ * ANOTHER block's rectangle (`obstacles`, keyed by the owning label's key), is not shown. A folding label (a guest's) then joins the
+ * group of the placed guest label it hit first, else of the nearest placed guest label within 160 px, else a group of its own
+ * (keyed by its own key, shown at its place). A special label (hovered, focused, the open card's) always shows.
+ * Before folding, a label may try its `alts` (offsets { dx, dy } from its rectangle, e.g. a guest's label a little above or below the
+ * middle of its block, still to its right); the first free one is used and reported in `offset`.
+ * @param items     [{ key, x0, y0, x1, y1, prio, fold, special, alts? }] screen rectangles (only the labels that want to show)
+ * @param obstacles [{ key, x0, y0, x1, y1 }] the blocks' screen rectangles (a label never sits over another guest's block)
+ * @returns { shown: Set<key>, groups: Map<host key, key[]>, offset: Map<key, { dx, dy }>, placed: rect[] } (a group keyed by a hidden
+ *          label's own key is a standalone group; `placed` are the shown labels' final rectangles)
+ */
+export function placeLabels(items, obstacles = []) {
+	const hit = (a, b) => a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+	const order = items.map((it, i) => [it, i]).sort((a, b) => (a[0].special ? -1 : 0) - (b[0].special ? -1 : 0) || (a[0].prio ?? 9) - (b[0].prio ?? 9) || a[1] - b[1]).map(([it]) => it);
+	const placed = [], shown = new Set(), groups = new Map(), folded = [], offset = new Map();
+	const free = (r) => !placed.some((q) => hit(r, q)) && !obstacles.some((o) => o.key !== r.key && hit(r, o));
+	for (const it of order) {
+		if (it.special || free(it)) { placed.push(it); shown.add(it.key); continue; }
+		// another slot to the right of its block, before giving up its place
+		const alt = (it.alts ?? []).map((a) => ({ ...it, x0: it.x0 + a.dx, x1: it.x1 + a.dx, y0: it.y0 + a.dy, y1: it.y1 + a.dy, a })).find(free);
+		if (alt) { placed.push(alt); shown.add(it.key); offset.set(it.key, alt.a); continue; }
+		const byLabel = placed.find((q) => hit(it, q));
+		if (it.fold) folded.push({ it, host: byLabel && byLabel.fold ? byLabel.key : null });
+	}
+	const centre = (r) => [(r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2];
+	for (const { it, host } of folded) {
+		let h = host;
+		if (!h) {
+			let best = null, bestD = 160;
+			const [cx, cy] = centre(it);
+			for (const q of placed) { if (!q.fold) continue; const [qx, qy] = centre(q), d = Math.hypot(qx - cx, qy - cy); if (d < bestD) { bestD = d; best = q.key; } }
+			// No guest label near: join a standalone group already made within 60 px, else start one here.
+			if (!best) for (const [k] of groups) { const o = items.find((x) => x.key === k); if (o && !shown.has(k)) { const [ox, oy] = centre(o); if (Math.hypot(ox - cx, oy - cy) < 60) { best = k; break; } } }
+			h = best ?? it.key;
+		}
+		if (!groups.has(h)) groups.set(h, []);
+		groups.get(h).push(it.key);
+	}
+	return { shown, groups, offset, placed };
+}
