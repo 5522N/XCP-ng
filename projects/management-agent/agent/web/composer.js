@@ -209,6 +209,9 @@ const LINES = {
  *  2 C1), so the line keeps to its two lines; the whole text goes in the title. */
 const quoteShort = (t, n = 14) => { const v = visibleName(String(t ?? "").replace(/\r?\n/g, " ↵ ")); return `“${v.length > n ? `${v.slice(0, n - 1).trimEnd()}…` : v}”`; };
 const quoteFull = (t) => visibleName(String(t ?? "").replace(/\r?\n/g, " ↵ "));
+/** Task 26 fix round 2: a revision no stored draft can carry (not a revision id's shape, and not null): a page holding it has no
+ *  revision of what storage holds, so its next own write always compares as "moved" and parks a different stored draft. */
+const NO_REV = "\u0000none";
 /** Task 26: the kept messages that hold Send off (withdrawn or refused sends: ruling T22-K); a parked draft does not. */
 const blockingKept = (d) => d.kept.filter((k) => k.why !== "parked");
 /** Task 26: the kept entry on show: a send's kept message first (it holds Send off), else the oldest parked draft. */
@@ -854,7 +857,11 @@ function acceptedElsewhere(c, d, m, had) {
 	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.edited = false; d.sendClear = null; d.omit = null;
 	if (saveConv === c) { clearTimeout(saveTimer); saveTimer = 0; saveConv = null; }
 	const st = drafts.get(c);
-	if (emptyDraft(st)) d.rev = st?.rev ?? null; // (the empty field now holds what storage holds)
+	// (fix round 2: the empty field now holds what storage holds only when storage is empty too, or holds exactly the sent draft (which
+	// may be overwritten: it was delivered). Otherwise storage still holds ANOTHER draft, for instance this page's own unsent one, which
+	// the line no longer shows: this page then holds no revision of it (NO_REV, equal to no stored revision, null included), so its next
+	// write takes the conflict path and parks that draft as an unsent entry instead of overwriting it silently.)
+	d.rev = emptyDraft(st) || sameDraft(st, m) ? st?.rev ?? null : NO_REV;
 	outcome.set(c, "elsewhere");
 	if (c === conv && P) { P.value = ""; paintChips(); grow(); }
 }
