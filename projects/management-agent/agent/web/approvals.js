@@ -32,6 +32,11 @@ import { windowsShapeOk, UNREADABLE } from "./authority.js";
 // null. winSeq / winTaken: the delegations reads started and the newest one whose answer was kept (Task 19, hypothesis 1).
 export const approvals = { pending: [], recent: [], last: null, windows: [], windowsReadAt: null, windowsFailedAt: null, windowsWhy: null, busy: new Set() };
 const win = { seq: 0, taken: 0 };
+/** Task 26 (ruling R7-C): a cached card's deadline as recorded, never counted down: "deadline recorded 14:05" (24-hour local time),
+ *  or "deadline not recorded" when the broker's time does not parse. */
+export const deadlineWords = (iso) => { const t = Date.parse(iso ?? ""); return Number.isFinite(t) ? `deadline recorded ${new Date(t).toLocaleTimeString("en-GB").slice(0, 5)}` : "deadline not recorded"; };
+/** Task 26 (R7-C): a cached plan card's footer: what was true at the last good read, never the present tense. */
+export const FOOT_CACHED = " · was waiting for your decision at the last good read";
 const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
@@ -121,7 +126,14 @@ export function planCard(p, opts = {}) {
 			h("button", { class: "btn", onclick: () => deny(p, card) }, "deny"),
 			// A console plan (STOP, RELEASE) has no tool waiting: approval-watch.ts starts it within a few seconds of the owner's
 			// Touch ID on the broker page (the agent's minute loop is the fallback).
-			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), String(p.key).startsWith("console-") ? " · from the console: it starts within a few seconds of your approval in the broker window" : " · the agent's conversation waits until you decide")),
+			// Task 26 (ruling R7-C): while the plans read is unknown, reviews.js markCached shows the RECORDED deadline ("deadline
+			// recorded HH:MM") instead of the live countdown and the cached footer (FOOT_CACHED) instead of the present tense, then
+			// puts both back on a good read; the parts are separate spans so the card is changed in place, never rebuilt.
+			h("span", { class: "hint plan-deadline" },
+				h("span", { class: "dl-live" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) })),
+				h("span", { class: "dl-rec", hidden: true, text: deadlineWords(p.expires) }),
+				h("span", { class: "dl-foot", "data-live": String(p.key).startsWith("console-") ? " · from the console: it starts within a few seconds of your approval in the broker window" : " · the agent's conversation waits until you decide",
+					text: String(p.key).startsWith("console-") ? " · from the console: it starts within a few seconds of your approval in the broker window" : " · the agent's conversation waits until you decide" }))),
 		h("div", { class: "outcome", role: "status" }));
 	return card;
 }
@@ -297,7 +309,9 @@ export function windowCard(w, opts = {}) {
 		h("div", { class: "summary", text: `Conversation "${w.conversation}" may set up and run commands on ${w.vms.map((v) => v.name).join(", ")} without asking.${w.note ? ` (${w.note})` : ""}` }),
 		h("div", { class: "row" },
 			h("button", { class: "btn", onclick: (ev) => act(ev.target, `/api/delegations/${w.id}/revoke`, { reason: "revoked in the console" }) }, "revoke now"),
-			h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`)),
+			// (Task 26, ruling R7-C: from the last good read, the recorded deadline as a time, never a live countdown)
+			cachedAt !== null ? h("span", { class: "hint", text: `${deadlineWords(w.end)} · ${w.id} · snapshots taken when it opened` })
+				: h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`)),
 		h("div", { class: "act-outcome", role: "status" }));
 }
 // The countdowns: a plain 1 s timer that asks the server nothing (poll.js's rule: only reads go through every()).

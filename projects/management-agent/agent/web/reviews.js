@@ -27,7 +27,7 @@
 
 import { $, $$, h, api, hooks, PLAN_ID_RE, reducedMotion, disclosure, READ_TIMEOUT_MS } from "./core.js";
 import { plainLine } from "./richtext.js";
-import { approvals, planCard, planKey, runningCard, windowCard, recentBlock, loadWindows, repaintVerification } from "./approvals.js";
+import { approvals, planCard, planKey, runningCard, windowCard, recentBlock, loadWindows, repaintVerification, FOOT_CACHED } from "./approvals.js";
 import { authority, notePlans, plansView, sourceLine, allGood, plansShapeOk, UNREADABLE, hhmmOf } from "./authority.js";
 
 const hhmmss = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 8);
@@ -138,6 +138,12 @@ function markCached(card, at) {
 	const lab = card.querySelector(":scope > .label"), when = at === null ? null : hhmmOf(at);
 	const want = when === null ? base : `${base} at the last good read ${when}`;
 	if (lab && lab.textContent !== want) lab.textContent = want;
+	// (Task 26, ruling R7-C: while marked, the recorded deadline as a time instead of the live countdown, and the footer in the past
+	// tense; a good read puts the countdown and the footer back. In place: the card and its focus are kept.)
+	const live = card.querySelector(":scope > .row .dl-live"), rec = card.querySelector(":scope > .row .dl-rec"), foot = card.querySelector(":scope > .row .dl-foot");
+	if (live && live.hidden !== (when !== null)) live.hidden = when !== null;
+	if (rec && rec.hidden !== (when === null)) rec.hidden = when === null;
+	if (foot) { const f = when === null ? foot.dataset.live ?? "" : FOOT_CACHED; if (foot.textContent !== f) foot.textContent = f; }
 	let note = card.querySelector(":scope > .cached-note");
 	if (when === null) { if (card.hasAttribute("aria-label")) card.removeAttribute("aria-label"); note?.remove(); return; }
 	const summary = oneLine(card.querySelector(":scope > .summary")?.textContent ?? "");
