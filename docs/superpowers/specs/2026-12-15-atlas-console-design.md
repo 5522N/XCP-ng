@@ -355,6 +355,8 @@ governs the kept set and its ended ids, which every save merges).
 - Same-page ABA: when another tab changes the draft and then changes it back to this tab's text, the revision has still moved, so this
   tab's next edit keeps a copy of (a prefix of) its own words as an "Unsent draft from another tab". It is harmless (deduplicated and
   recoverable) but noisy.
+- Swapped roles under ruling T26-C5 ("clean" = not edited in this tab since it was loaded or last cleared; a save does not make a draft
+  clean): when tab A typed and saved a prefix and tab B completed and sent it, A keeps its prefix and reads "Not sent…". Accepted.
 - Truly simultaneous writes (R6-H): the revision is checked before each write, so two tabs saving at the same instant can both keep the
   same displaced draft, which is then kept twice.
 
