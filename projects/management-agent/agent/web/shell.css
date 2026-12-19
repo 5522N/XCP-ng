@@ -535,6 +535,9 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
 .draft-line { color: var(--warning-text); flex: none; }
 .send-line[hidden], .draft-line[hidden], .send-act[hidden] { display: none; }
 .send-act { flex: none; }
+/* Final review 2 (T3, UX-2, Task 22 Minor 4): an aria-disabled Check, Retry or Restore to draft looks off, as Edit beside it does
+   (.sent-act above); it stays focusable so its description says why. */
+.send-act[aria-disabled="true"] { color: var(--muted); cursor: default; }
 /* Final review C5 (A11Y-4, ruling T11-c): the hint is one line too (cut with an ellipsis; its whole text in the title), so the bar
    keeps ONE height across the hint, the send states and "draft not saved", and the transcript above it never jumps on a send. */
 .composer-bar > #composer-hint { min-width: 0; flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
