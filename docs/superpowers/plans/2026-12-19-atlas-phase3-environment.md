@@ -47,6 +47,8 @@ at `/private/tmp/claude-501/s/524177001839/scratchpad/atlas/spike3d/NOTES.md`.
   - net rx 0-125 MB/s on a log scale;
   - disk write 0-500 MB/s on a log scale.
 - **Text.** Guest, model and tool text is rendered with `textContent` only. British English in copy and comments.
+- **Keys (ruling P3-K).** New map keys are handled by the map region's own keydown while focus is inside `#scene3d`, never added to the
+  shell KEYMAP (1-8, c and l are taken there): `P` presets, `T` list, `O` connections, `Y` Layers, Esc resets.
 - **Repository rules.**
   - No site values (addresses, MACs, VM names) in tracked files; fixtures use the mock's invented names. The pre-commit hook enforces
     this; never `--no-verify`.
@@ -190,8 +192,8 @@ at `/private/tmp/claude-501/s/524177001839/scratchpad/atlas/spike3d/NOTES.md`.
 ### Task 4: Interaction (presets, hover outline, settling ring, list toggle, WebGL callout)
 
 **Files:**
-- Modify: `web/scene3d.js` (toolbar buttons `Front`, `Angle`, `Top`, `list`; keys `1`, `2` and `3` for presets while the map has focus,
-  and `L` for the list), `web/scene3d-gfx.js` (`setPreset(name, ms)`, hover outline via an `EdgesGeometry` overlay, a ring of 750 ms
+- Modify: `web/scene3d.js` (toolbar buttons `Front`, `Angle`, `Top`, `list`; key `P` cycling Front, Angle and Top, and `T` for the list;
+  both scene-local, ruling P3-K), `web/scene3d-gfx.js` (`setPreset(name, ms)`, hover outline via an `EdgesGeometry` overlay, a ring of 750 ms
   that settles once), `web/scene3d.css`.
 - Test: scene3d-test.
 
@@ -217,7 +219,7 @@ at `/private/tmp/claude-501/s/524177001839/scratchpad/atlas/spike3d/NOTES.md`.
 
 **Files:**
 - Create: `web/scene3d-focus.js` (pure).
-- Modify: `web/scene3d.js` (Show connections: a button on the card plus key `C` on a selected guest, with Esc to reset; filter-dim fed
+- Modify: `web/scene3d.js` (Show connections: a button on the card plus key `O` on a selected guest (scene-local, ruling P3-K), with Esc to reset; filter-dim fed
   by the fleet table's current filter), `web/fleet.js` (an exported read-only `currentFilterUuids(): Set<string> | null`; null = no
   filter), `web/shell.js` (the chip in the band header so it stays visible while collapsed), `web/scene3d.css`.
 - Test: units, scene3d-test.
@@ -287,7 +289,7 @@ at `/private/tmp/claude-501/s/524177001839/scratchpad/atlas/spike3d/NOTES.md`.
 **Files:**
 - Create: `web/scene3d-layers.js` (plates as meshes with canvas-texture sparklines, the DOM readings, the "Compare with…" pick mode, the
   compact paired text table).
-- Modify: `web/scene3d.js` (the `Layers` button and key `Y` on a selected guest; the selection is untouched by the compare pick),
+- Modify: `web/scene3d.js` (the `Layers` button and key `Y` on a selected guest (scene-local, ruling P3-K); the selection is untouched by the compare pick),
   `web/scene3d-gfx.js` (plate separation over 620 ms; no guest or camera moves), `web/scene3d.css`.
 - Test: scene3d-test.
 
