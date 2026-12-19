@@ -219,11 +219,13 @@
         <label class="sr-only" for="prompt">Message to the agent</label>
         <textarea class="input" id="prompt" rows="3" placeholder="Ask about vmh000: VMs, health, storage, backups, patching…"></textarea>
         <div class="row composer-bar"><span class="hint" id="composer-hint" title="enter sends · shift+enter new line · changes wait for your touch id approval">enter sends · shift+enter new line · changes wait for your touch id approval</span><span class="send-line" id="send-line" role="status" hidden></span><button type="button" class="btn ghost send-act" id="send-check" title="Read this send's own request record from the agent (by its request id)" aria-describedby="send-line" hidden>check</button><button type="button" class="btn ghost send-act" id="send-retry" title="Send the same stored text again with the same request id (the agent records it once)" aria-describedby="send-line" hidden>retry</button><button type="button" class="btn ghost send-act" id="send-again" title="Put the kept message back into the field; press Send to send it as a new request" aria-describedby="send-again-why" hidden>restore to draft</button><span class="draft-line" id="draft-line" role="status" hidden>draft not saved</span><div class="grow"></div><button class="btn accent" id="send" aria-describedby="send-why">send <span class="kbd">[⏎]</span></button></div>
+        <!-- Task 26 fix round 1 (Minor 1): #send-line-full holds the whole text of a Task 26 line that is cut (the full accepted words of
+             "Sent from another tab" and "Not sent…"); composer.js links it from #send-line and #send while such a line shows. -->
         <!-- Ruling P5-C: Restore to draft's description (what it does, or why it is off while the draft is occupied: Task 24, text,
              chips or guests left out); 5e: why Send is off when a removed chip, the guest check (Task 24) or a kept message holds
              it, or (Task 24) that its guests could not be checked (empty otherwise). composer.js writes both as text. Kept out of the
              bar's row so they take no room. -->
-        <span class="sr-only" id="send-again-why"></span><span class="sr-only" id="send-why"></span>
+        <span class="sr-only" id="send-again-why"></span><span class="sr-only" id="send-why"></span><span class="sr-only" id="send-line-full"></span>
       </form>
     </section>
   </div>

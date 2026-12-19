@@ -239,7 +239,7 @@ export function newerMarker(a, b) {
  * so typedOf gives the typed text back exactly), its chips and its guests left out: Restore to draft brings all three back. Never
  * merged with anything. Not parked (`parked` false, `kept` unchanged):
  *   reason "empty"      nothing in it to keep
- *   reason "duplicate"  a kept entry still in the list already holds the same draft (sameDraft): the same displaced text is never
+ *   reason "duplicate"  a PARKED entry still in the list already holds the same draft (sameDraft): the same displaced text is never
  *                       parked twice, so a conflict between the same two drafts across many saves parks each at most once
  *   reason "cap"        PARK_MAX parked entries already, or the kept list is full (KEPT_MAX): parking would push out a real kept
  *                       message (orderKept keeps the oldest 50), so the caller keeps both drafts where they are and says so
@@ -249,7 +249,9 @@ export function parkDraft(kept, displaced, at, id) {
 	const list = Array.isArray(kept) ? kept : [];
 	if (emptyDraft(displaced)) return { kept: list, parked: false, reason: "empty" };
 	const ctx = chips(displaced.ctx), left = leftList(displaced.left), typed = typeof displaced.text === "string" ? displaced.text : "";
-	if (list.some((k) => sameDraft({ text: typedOf(k), ctx: k.ctx, left: k.left }, { text: typed, ctx, left }))) return { kept: list, parked: false, reason: "duplicate" };
+	// (fix round 1, Minor 4: only PARKED entries count: a displaced draft equal to a withdrawn or refused kept message is still parked,
+	// or it would survive only as long as that kept message, and Restore or Discard of it would lose the other tab's draft)
+	if (list.some((k) => k.why === "parked" && sameDraft({ text: typedOf(k), ctx: k.ctx, left: k.left }, { text: typed, ctx, left }))) return { kept: list, parked: false, reason: "duplicate" };
 	if (list.filter((k) => k.why === "parked").length >= PARK_MAX || list.length >= KEPT_MAX) return { kept: list, parked: false, reason: "cap" };
 	const entry = cleanKept({ id, at, text: wireText(ctx, typed), ctx, left, why: "parked" });
 	return entry ? { kept: [...list, entry], parked: true, reason: null } : { kept: list, parked: false, reason: "empty" };

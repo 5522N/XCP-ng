@@ -27,7 +27,9 @@
 //   - What was accepted is said exactly. The accepted marker names the send (its words, chips and guests left out; drafts.js
 //     sameDraft compares all three). A tab that learns another tab's send was accepted (a storage event, or its own lookup or Check
 //     of a pending send it took from storage) compares its OWN draft: the same instruction → its field and chips clear in memory
-//     ("Sent from another tab", the words in the line's description; Enter sends nothing; Up recalls it); a different one → it is
+//     ("Sent from another tab", the words in the line's description; Enter sends nothing; Up recalls it). Fix round 1 (ruling T26-C1):
+//     so does a CLEAN draft, one not edited on this page since it was loaded or last cleared (`d.edited` false), whatever its text:
+//     it is an inherited copy (a prefix of what the other tab went on to type, say). A draft EDITED here that differs → it is
 //     kept and the line says "Not sent. Another tab sent “…”" (never "Added to conversation" beside it); an empty one → "Added to
 //     conversation" when it showed that send, as before.
 //   - Nobody's draft is lost silently. The stored draft carries a revision (`rev`, a random id: a counter would restart whenever an
@@ -370,7 +372,7 @@ function scheduleSave(c) {
 function syncField() {
 	if (conv === null || !P || readOnlyLine(conv)) return;
 	const d = draftOf(conv);
-	if (d.text !== P.value) { d.text = P.value; d.dirty = true; d.sendClear = null; } // (Task 26: typed after Send: the owner's own text)
+	if (d.text !== P.value) { d.text = P.value; d.dirty = true; d.edited = true; d.sendClear = null; } // (Task 26: typed after Send: the owner's own text)
 }
 
 // ---- chips against the fleet (Task 20) -----------------------------------------------------------------------------------------
@@ -496,7 +498,16 @@ function paintState() {
 	// (final review D2, A11Y-2: #send-line and #draft-line are role="status": a text written again, even the same text, may be
 	// read out again, so each is written only when it changes; persist() repaints after every debounced save.)
 	if (line.textContent !== text) line.textContent = text;
-	if (line.title !== full) line.title = full; // (Task 22: the whole line on hover too; keyboard users get it through aria-describedby. Task 26: the quoted words in full)
+	if (line.title !== full) line.title = full;
+	// (fix round 1, Minor 1: when the line is cut (a Task 26 line whose quoted words or reasons are longer than its two lines), the whole
+	// text is also an sr-only description of #send-line and of Send, so a keyboard or screen-reader user reaches every word, as
+	// #recall-omit-full does for the left-out line)
+	const lf = $("#send-line-full"), long = full !== text ? full : "";
+	if (lf && lf.textContent !== long) lf.textContent = long;
+	const ld = long ? "send-line-full" : null;
+	if (ld) { if (line.getAttribute("aria-describedby") !== ld) line.setAttribute("aria-describedby", ld); } else if (line.hasAttribute("aria-describedby")) line.removeAttribute("aria-describedby");
+	const sd = long ? "send-why send-line-full" : "send-why", sb = $("#send");
+	if (sb && sb.getAttribute("aria-describedby") !== sd) sb.setAttribute("aria-describedby", sd); // (Task 22: the whole line on hover too; keyboard users get it through aria-describedby. Task 26: the quoted words in full)
 	if (line.hidden !== !text) line.hidden = !text;
 	// (fix round 1: only the draft's own line, a removed chip's reason or the omission, may wrap; send states stay one line, C5)
 	// (T22-K: the kept message's reason may wrap too: no send is out, so the bar may take its second line, as for the draft's own)
@@ -611,7 +622,7 @@ function putBack() {
 	const d = draftOf(conv), line = d.omit;
 	if (!line) return;
 	d.text = P.value = P.value ? `${line}\n${P.value}` : line;
-	d.omit = null; d.dirty = true; d.sendClear = null;
+	d.omit = null; d.dirty = true; d.edited = true; d.sendClear = null;
 	outcome.delete(conv);
 	scheduleSave(conv); paintOmit(); paintState(); grow();
 	P.focus({ preventScroll: true }); P.setSelectionRange(P.value.length, P.value.length);
@@ -656,7 +667,7 @@ function removeChip(k) {
 	const d = draftOf(conv);
 	d.ctx = d.ctx.filter((x) => chipKey(x) !== k);
 	if (!d.ctx.length) d.left = [];
-	d.dirty = true; // (A1: the owner's change)
+	d.dirty = true; d.edited = true; // (A1: the owner's change)
 	outcome.delete(conv);
 	scheduleSave(conv); paintChips(); paintState();
 	P.focus({ preventScroll: true });
@@ -741,7 +752,7 @@ async function send() {
 	// revision or exactly what was sent; another tab's different draft stays stored, persist)
 	d.sendClear = { text, ctx, left };
 	d.conflict = false; // (the conflicted draft is sent: its "not saved" line no longer applies)
-	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.omit = null;
+	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.edited = false; d.omit = null;
 	if (c === conv) { P.value = ""; paintChips(); grow(); }
 	// (final review 2, D3, Codex 006-03, the lead's ruling: Up recalls the last instruction the agent ACCEPTED, so nothing is recorded
 	// here: accept() records it once delivered. A withdrawn, refused, kept or discarded attempt has its own controls (Edit, Restore to
@@ -792,6 +803,7 @@ function accept(c, entry) {
 	// (Task 25: stored, so another tab holding the same pending send can say "Added to conversation". Task 26, item 1: the marker
 	// names what was sent (the typed words, the chips, the guests left out) and its send time; the newer of two markers stands)
 	const m = { rid: p.request_id, at: Number.isFinite(p.at) ? p.at : Date.now(), text: typedOf(p), ctx: p.ctx.map((x) => ({ ...x })), left: (p.left ?? []).map((x) => ({ ...x })), ...(Number.isSafeInteger(entry) && entry > 0 ? { entry } : {}) };
+	const newer = newerMarker(d.accepted ?? null, m) === m;
 	d.accepted = newerMarker(d.accepted ?? null, m);
 	endSentParked(d, m); // (Task 26: a parked copy of exactly this instruction is delivered now: never offered again)
 	// (Task 25: "delivered" ends too: a kept copy of this request id, which another tab may hold after refusing an earlier attempt of
@@ -800,7 +812,11 @@ function accept(c, entry) {
 	lastSent.set(c, newerRecall(lastSent.get(c), ownRecall(p, entry)));
 	// (Task 26, R7-A: a send made on another page (this page took it from storage and its lookup or Check settled it) is said against
 	// THIS page's draft, exactly as a storage event would say it)
-	if (mine.has(p.request_id)) outcome.set(c, "accepted"); else acceptedElsewhere(c, d, m, p.request_id);
+	// (fix round 1, Minor 2: an older send that settles late never speaks over the newer accepted send, as onStorage's rule; its
+	// submitted line goes, and an empty draft that showed it says it was added)
+	if (mine.has(p.request_id)) outcome.set(c, "accepted");
+	else if (newer) acceptedElsewhere(c, d, m, p.request_id);
+	else if (emptyDraft(d)) outcome.set(c, "accepted");
 	persist(c);
 }
 /** Task 26 (R7-A): an accepted send `m` (a marker with its words) ends every PARKED entry holding exactly that instruction
@@ -815,11 +831,13 @@ function endSentParked(d, m) {
  * Task 26 (R7-A rules 1 and 2, Codex 007-01): another tab's send `m` (an accepted marker) was accepted; say what that means for THIS
  * page's draft `d` of conversation `c`. `had`: the request id of the pending send this page showed (taken from storage), or null.
  *   - Up recalls it (R6-U: the last accepted instruction), with its own chips (cleanChip: judged like any chip).
- *   - The same draft (drafts.js sameDraft: text, chips and guests left out): the field and chips clear IN MEMORY ONLY (this page
+ *   - The same draft (drafts.js sameDraft: text, chips and guests left out), or (fix round 1, ruling T26-C1) a CLEAN draft (`d.edited`
+ *     false: not edited on this page since it was loaded from storage or last cleared, so an inherited copy, whatever its text): the
+ *     field and chips clear IN MEMORY ONLY (this page
  *     writes nothing: storage may hold a next draft another tab typed since); a save still due is dropped; "Sent from another tab".
  *     Enter then sends nothing. (The comparison is of the draft's content: one the owner typed here identically is the same
  *     instruction, already sent.)
- *   - A different draft (text, chips or guests left out): kept as it is; "Not sent. Another tab sent “…”"; Send stays on.
+ *   - A different draft EDITED here (text, chips or guests left out): kept as it is; "Not sent. Another tab sent “…”"; Send stays on.
  *   - An empty draft: "Added to conversation" when this page showed that very send (as Task 25), else nothing to say.
  * A marker stored before Task 26 names no words: then only the Task 25 rule applies.
  */
@@ -829,8 +847,11 @@ function acceptedElsewhere(c, d, m, had) {
 	if (typeof m.text === "string") lastSent.set(c, newerRecall(lastSent.get(c), { typed: m.text, ctx: (m.ctx ?? []).map(cleanChip).filter(Boolean), own: true, ...(m.entry ? { entry: m.entry } : {}) }));
 	if (typeof m.text !== "string" || emptyDraft(d)) { if (had === m.rid) outcome.set(c, "accepted"); return; }
 	elsewhereText.set(c, m.text);
-	if (!sameDraft(d, m)) { outcome.set(c, "notsent"); return; }
-	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.sendClear = null; d.omit = null;
+	// (fix round 1, ruling T26-C1: a CLEAN draft, not edited on this page since it was loaded or last cleared, is an inherited copy of
+	// the shared draft (a prefix, say, of what the other tab went on to type) and follows the settlement whatever its text; only a
+	// draft EDITED here that differs from the send is "Not sent")
+	if (d.edited && !sameDraft(d, m)) { outcome.set(c, "notsent"); return; }
+	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.edited = false; d.sendClear = null; d.omit = null;
 	if (saveConv === c) { clearTimeout(saveTimer); saveTimer = 0; saveConv = null; }
 	const st = drafts.get(c);
 	if (emptyDraft(st)) d.rev = st?.rev ?? null; // (the empty field now holds what storage holds)
@@ -896,7 +917,7 @@ function restoreKept(c, id) {
 	// owner's own text, an "About: …" line they typed included, comes back exactly as typed)
 	d.text = typedOf(k);
 	// (Task 26: a parked draft brings back the guests it left out past the cap too: its omission state intact)
-	d.ctx = k.ctx.map((x) => ({ ...x })); d.left = k.why === "parked" ? (k.left ?? []).map((x) => ({ ...x })) : []; d.dirty = true; d.omit = null; // (A1: the owner's change)
+	d.ctx = k.ctx.map((x) => ({ ...x })); d.left = k.why === "parked" ? (k.left ?? []).map((x) => ({ ...x })) : []; d.dirty = true; d.edited = true; d.omit = null; // (A1: the owner's change)
 	endOne(d, id); // (Task 25: ended in every tab; the owner's next Send makes a new request id)
 	outcome.delete(c);
 	P.value = d.text;
@@ -1013,7 +1034,7 @@ export function askAbout(names, text) {
 	const c = conv, d = draftOf(c);
 	followRenames(d);
 	const add = addChips(d.ctx, list, d.left); // (fix round 1: the guests left out earlier stay counted across later Asks)
-	d.ctx = add.ctx; d.left = add.left; d.dirty = true; // (the left-out guests by key: a repeat Ask never counts one twice; A1: the owner's change)
+	d.ctx = add.ctx; d.left = add.left; d.dirty = true; d.edited = true; // (the left-out guests by key: a repeat Ask never counts one twice; A1: the owner's change)
 	if (typeof text === "string" && text) { const v = P.value.trim(); P.value = v ? `${v}\n${text}` : text; }
 	syncField();
 	checkGuests(c); // (Task 24: added guest chips with no current fleet answer ask for one)
@@ -1112,7 +1133,7 @@ export function initComposer() {
 			if (occupiedWords(d) || !rec?.typed) return;
 			ev.preventDefault();
 			P.value = d.text = rec.typed;
-			d.ctx = rec.ctx.map(cleanChip).filter(Boolean); d.left = []; d.dirty = true; // (A1: the owner's change)
+			d.ctx = rec.ctx.map(cleanChip).filter(Boolean); d.left = []; d.dirty = true; d.edited = true; // (A1: the owner's change)
 			// (Task 26, R7-B: a line left out of a transcript recall is shown, with "Put it back"; structured recall leaves none out)
 			d.omit = typeof rec.omitted === "string" && rec.omitted ? rec.omitted : null;
 			followRenames(d); checkGuests(conv);
