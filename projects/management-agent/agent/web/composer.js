@@ -609,6 +609,9 @@ function accept(c, entry) {
 	checks.delete(c);
 	outcome.set(c, "accepted");
 	d.accepted = p.request_id; // (Task 25: stored, so another tab holding the same pending send can say "Added to conversation")
+	// (Task 25: "delivered" ends too: a kept copy of this request id, which another tab may hold after refusing an earlier attempt of
+	// it, ends in every tab, so the delivered instruction is never offered to send again)
+	d.ended = endKept(d, p.request_id).ended; d.kept = d.kept.filter((k) => k.rid !== p.request_id);
 	lastSent.set(c, newerRecall(lastSent.get(c), ownRecall(p, entry)));
 	persist(c);
 }
@@ -673,7 +676,9 @@ function restoreKept(c, id) {
 	outcome.delete(c);
 	P.value = d.text;
 	followRenames(d); checkGuests(c); // (Task 24: restored guest chips are judged like any chip, with a fleet read if none is current)
-	scheduleSave(c); paintChips(); paintState(); grow();
+	// (Task 25: written AT ONCE, not after the 300 ms save delay: until the ended id is in storage, another tab could still restore the
+	// same kept message, and a hidden tab's timers may run much later)
+	persist(c); paintChips(); paintState(); grow(); // (a save still due later writes the same again: harmless)
 	P.focus({ preventScroll: true }); P.setSelectionRange(P.value.length, P.value.length);
 }
 /**
