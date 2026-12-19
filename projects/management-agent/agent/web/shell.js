@@ -32,7 +32,7 @@
 // modifier guard. It is not a KEYMAP row (KEYMAP rows are plain keys, and "k" is already the fleet's cursor up); while the palette
 // is open, its own capture-phase handler takes every key first, so none reaches this handler.
 
-import { $, $$, hooks, loadPref, savePref, setMotion, motionOn, clampPopover } from "./core.js";
+import { $, $$, hooks, loadPref, savePref, setMotion, motionOn, clampPopover, unclampPopover } from "./core.js";
 import { setDockMode, toggleFocusMode, setFocusMode } from "./dock.js";
 import { renderFleet, fleetKey } from "./fleet.js";
 import { inspectorKey } from "./inspector.js";
@@ -220,7 +220,7 @@ function disclosure(btn, menu) {
 		menu.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
 		// (ruling P5-A: kept wholly inside the window, as core.js's disclosures; its resize listener re-clamps an open menu)
 		if (on) { clampPopover(menu); menu.querySelector("button:not([disabled]), a")?.focus({ preventScroll: true }); }
-		else if (refocus) btn.focus({ preventScroll: true });
+		else { unclampPopover(menu); if (refocus) btn.focus({ preventScroll: true }); } // (final review 2, T5: no stale clamp)
 	};
 	btn.addEventListener("click", () => set(menu.hidden));
 	const esc = (ev) => { if (ev.key !== "Escape" || menu.hidden) return; ev.stopPropagation(); ev.preventDefault(); set(false, true); };

@@ -210,6 +210,8 @@ export function initMotion() {
  * Returns set(on, refocus = false), which opens or closes it from code (an Esc-like close passes refocus = true).
  * Import-clean: nothing runs until it is called (with the DOM).
  */
+/** The inline properties clampPopover sets (and clears first). */
+const CLAMP_PROPS = ["translate", "max-width", "min-width", "max-height", "overflow-y", "position", "top"];
 /**
  * Ruling P5-A (Codex review 005 evidence, Observation 1): a popover that hangs from the header (a menu, the evidence panel, the
  * reviews tray, the window detail, the +N list) is kept wholly inside the window. At real 200 % zoom (a 720 x 460 CSS window) the
@@ -231,7 +233,7 @@ export function initMotion() {
 export function clampPopover(panel, margin = 8) {
 	if (!panel || panel.hidden || !panel.getClientRects().length) return;
 	const s = panel.style;
-	for (const p of ["translate", "max-width", "min-width", "max-height", "overflow-y", "position", "top"]) s.removeProperty(p);
+	for (const p of CLAMP_PROPS) s.removeProperty(p);
 	const vw = document.documentElement.clientWidth, vh = window.innerHeight, room = Math.max(0, vw - 2 * margin);
 	const cs = getComputedStyle(panel), cssMax = parseFloat(cs.maxWidth);
 	s.setProperty("max-width", `${Number.isFinite(cssMax) ? Math.min(cssMax, room) : room}px`);
@@ -247,6 +249,16 @@ export function clampPopover(panel, margin = 8) {
 		s.setProperty("max-height", `${Math.max(120, Math.floor(vh - margin - top))}px`);
 		s.setProperty("overflow-y", "auto");
 	}
+}
+/**
+ * Final review 2 (T5, pre-005 Minor 1): a header popover that closes drops clampPopover's inline placement, so a later opening (the
+ * window resized meanwhile, or the panel reopened from another anchor) never starts from a stale clamp. Only these properties are
+ * cleared: a module's own placement (reviews.js's --tray-right) stays.
+ * @param {HTMLElement|null} panel the popover that closed
+ */
+export function unclampPopover(panel) {
+	if (!panel) return;
+	for (const p of CLAMP_PROPS) panel.style.removeProperty(p);
 }
 // One resize listener for every open header popover (registered by the first disclosure; it runs a frame later, after any
 // module's own re-anchoring on the same resize, such as reviews.js's place()).
@@ -265,7 +277,7 @@ export function disclosure(btn, panel, onOpen, onClose) {
 		panel.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
 		// (P5-A: placed by its module first, then kept inside the window)
 		if (on) { onOpen?.(); if (panel.closest(".top")) clampPopover(panel); }
-		else { onClose?.(); if (refocus) btn.focus({ preventScroll: true }); }
+		else { onClose?.(); unclampPopover(panel); if (refocus) btn.focus({ preventScroll: true }); } // (T5: no stale clamp)
 	};
 	btn?.addEventListener("click", () => set(panel.hidden));
 	const esc = (ev) => { if (ev.key !== "Escape" || panel.hidden) return; ev.stopPropagation(); ev.preventDefault(); set(false, true); };
