@@ -6493,6 +6493,27 @@ await t3section("Task 26 fix round 1 (ruling T26-C1): tab B opened on A's PREFIX
 	}
 });
 
+await t3section("Task 26 fix round 2: a clean tab cleared by another tab's send never lets its next edit overwrite its OWN draft still stored (it is parked, never lost)", async () => {
+	t26log("fix round 2: clean clear over own stored draft");
+	await t26page();
+	const b = await t25tab();
+	try {
+		await b.go(T26_URL); await t25ops(b); // (B opens first: its revision is older than what A saves next)
+		await t25front(null); await t25type(null, "t26 own x"); await wait(900);
+		await go(T26_URL, 2500); await t25ops(null); // (A reloads on its own saved draft: clean, at that revision)
+		const a0 = await ev(T26_STATE);
+		await t25front(b); await b.ev(`window.__mock.sendMode("ok")`); await t25type(b, "t26 b sends"); await t26key(b, "Enter"); await wait(1600); // (Enter inside 300 ms: B never saved)
+		await t25front(null); await wait(300);
+		const a1 = await ev(T26_STATE), s1 = await ev(T26_STORED);
+		await t25type(null, "t26 next"); await wait(900);
+		const s2 = await ev(T26_STORED);
+		const kept = (s2?.kept ?? []).filter((k) => k.why === "parked").map((k) => k.text);
+		check("Task 26 fix round 2: after A (clean on its own stored 't26 own x') clears at B's send, A's next edit parks 't26 own x' as an unsent draft from another tab (or leaves it stored), never overwrites it",
+			a0.value === "t26 own x" && s1?.text === "t26 own x" && a1.value === "" && (kept.includes("t26 own x") || s2?.text === "t26 own x"),
+			JSON.stringify({ a0: a0.value, a1: { value: a1.value, line: a1.line }, s1: s1?.text, s2: s2 && { text: s2.text, kept } }));
+	} finally { await t25end(b); }
+});
+
 await t3section("Task 26 fix round 1 (Minor 2): an OLDER send that settles late in this tab never speaks over the newer accepted send", async () => {
 	t26log("late older send");
 	await t26page(); await wait(500); // (the page's own due save runs first, so it cannot write over the draft set below)
