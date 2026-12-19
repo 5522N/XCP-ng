@@ -6403,7 +6403,7 @@ const T26_URL = `file://${MOCK}#theme=atlas&tab=fleet&dock=agent&sharedstore=1`;
  *  by uuid, the omission line and the recall's left-out line. */
 const T26_STATE = `(() => { const q = (s) => document.querySelector(s), shown = (s) => { const e = q(s); return !!e && !e.hidden && e.getClientRects().length > 0; };
 	const desc = (b) => (b?.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean).map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim();
-	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, desc: desc(q("#send-line")), sendDesc: desc(q("#send")),
+	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, desc: desc(q("#send-line")), sendDesc: desc(q("#send")), lineTitle: q("#send-line").title,
 		sent: shown("#sent-box") ? q("#sent-text").value : null, sentState: shown("#sent-box") ? q("#sent-state").textContent : null, sentLabel: q("#sent-text").getAttribute("aria-label"),
 		again: shown("#send-again"), againOff: q("#send-again").getAttribute("aria-disabled") === "true", againWhy: desc(q("#send-again")),
 		sendOff: q("#send").disabled, sendWhy: desc(q("#send")), chips: [...document.querySelectorAll("#composer-ctx .ctx-chip")].map((c) => c.dataset.uuid ?? c.querySelector(".ctx-name")?.textContent ?? null),
@@ -6528,6 +6528,36 @@ await t3section("Task 26 fix round 1 (Minor 2): an OLDER send that settles late 
 		a1.sent === null && !/^Not sent|Sent from another tab/.test(a1.line ?? "") && a1.value === "t26 my own words" && s1?.accepted?.rid === r2,
 		JSON.stringify({ a1: { sent: a1.sent, line: a1.line, value: a1.value }, acc: s1?.accepted?.rid, r2 }));
 	await clearComposer();
+});
+
+await t3section("Task 26 fix round 5 (Codex 008-01, ruling R8-A): after Up in a field settled by another tab's send, no surface still says Enter sends nothing; the line reads 'Recalled · Send sends it again' and one Enter sends the recalled words once, with a new request id", async () => {
+	t26log("R8-A recall after settlement");
+	for (const kind of ["t1a (unchanged draft)", "t5a (clean stale prefix)"]) {
+		await t26page();
+		const words = kind.startsWith("t1a") ? "t26 r5 words" : "t26 r5 prefix fully typed";
+		await t25type(null, kind.startsWith("t1a") ? words : "t26 r5 prefix"); await wait(900);
+		const b = await t25tab();
+		try {
+			await b.go(T26_URL); await t25ops(b);
+			if (!kind.startsWith("t1a")) { await t25front(null); await t25type(null, " fully typed"); await wait(900); }
+			await t25front(null); await ev(`window.__mock.sendMode("ok")`); await t11submit(); await wait(1600);
+			await t25front(b); await wait(300);
+			const s0 = await b.ev(T26_STATE);
+			await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "Enter"); await wait(800);
+			const log0 = await b.ev(`window.__mock.sharedLog?.() ?? []`);
+			check(`Task 26 fix round 5 (control, ${kind}): before Up the settled field keeps its guidance ('Sent from another tab', Enter sends nothing) and Enter makes no POST`,
+				s0.value === "" && s0.line === "Sent from another tab" && /Enter sends nothing/.test(s0.desc) && log0.length === 1, JSON.stringify({ s0: { value: s0.value, line: s0.line, desc: s0.desc }, n: log0.length }));
+			await t26key(b, "ArrowUp"); await wait(500);
+			const s1 = await b.ev(T26_STATE);
+			const claims = [s1.line, s1.lineTitle, s1.desc, s1.sendDesc].filter((t) => /Enter sends nothing|Enter does nothing/i.test(t ?? ""));
+			check(`Task 26 fix round 5 (${kind}): after Up the field holds the sent words, the line reads 'Recalled · Send sends it again', and none of the line, its title, its description or Send's description says Enter sends nothing`,
+				s1.value === words && s1.line === "Recalled · Send sends it again" && /send/i.test(s1.desc) && claims.length === 0 && !s1.sendOff, JSON.stringify({ s1: { value: s1.value, line: s1.line, title: s1.lineTitle, desc: s1.desc, sendDesc: s1.sendDesc }, claims }));
+			await t26key(b, "Enter"); await wait(1500);
+			const log1 = await b.ev(`window.__mock.sharedLog?.() ?? []`);
+			check(`Task 26 fix round 5 (${kind}): one Enter after Up sends the recalled words exactly once, with a request id different from A's`,
+				log1.length === 2 && log1[1].text === words && log1[1].request_id !== log1[0].request_id && log1[0].text === words, JSON.stringify(log1.map((x) => ({ text: x.text, rid: x.request_id }))));
+		} finally { await t25end(b); }
+	}
 });
 
 await t3section("Task 26 (007-01 and 007-02, t4c): tab B EDITED the draft before A sent: B keeps it, 'Not sent. Another tab sent “…”' (never 'Added'), Send on; after both reload B's edit is still the draft; only B's deliberate send sends it", async () => {
