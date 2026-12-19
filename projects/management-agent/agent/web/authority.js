@@ -45,10 +45,25 @@ const isObj = (a) => a !== null && typeof a === "object" && !Array.isArray(a);
 /** The lock: an object with a boolean `held` (`held: true` with no holder record is legitimate; `stale` and `info` may be absent).
  *  `patch_run`, which names the holder, must be a boolean when present. */
 export const lockShapeOk = (a) => isObj(a) && typeof a.held === "boolean" && (a.patch_run === undefined || typeof a.patch_run === "boolean");
-/** The plans list: an object whose `pending` is a list; `recent` and `running`, which the tray draws, must be lists when present. */
-export const plansShapeOk = (a) => isObj(a) && Array.isArray(a.pending) && (a.recent === undefined || Array.isArray(a.recent)) && (a.running === undefined || Array.isArray(a.running));
-/** The delegated windows: a list. */
-export const windowsShapeOk = (a) => Array.isArray(a);
+/**
+ * Final review 2 (D1, Codex 006-01): a list of the right kind can still hold records the console cannot draw (`[null]`, `[{}]`, one
+ * bad record among good ones); taken as a good answer it replaced the last good one and then threw while the strip or the tray drew
+ * it. So every MEMBER is checked for the fields the readers use before the answer counts as read; one unusable member makes the whole
+ * read a failed read ("unreadable answer"): the last good answer is kept and every surface says unknown.
+ * A plan (pending, recent, running): an object with a non-empty string `id` (the tray's card key and the approval link's id), a
+ * string `verb` and a string `summary` (the broker's Plan type carries both always); `status`, when present, a string.
+ */
+const planOk = (p) => isObj(p) && typeof p.id === "string" && p.id.length > 0 && typeof p.verb === "string" && typeof p.summary === "string" && (p.status === undefined || typeof p.status === "string");
+/** A delegated window (the tray's window card, the window chip): an object with a non-empty string `id`, a string `conversation`, a
+ *  list `vms` of objects each with a string `name`; `end` and `note`, when present, strings (`note` may be null). */
+const windowOk = (w) => isObj(w) && typeof w.id === "string" && w.id.length > 0 && typeof w.conversation === "string" && Array.isArray(w.vms)
+	&& w.vms.every((v) => isObj(v) && typeof v.name === "string") && (w.end === undefined || typeof w.end === "string") && (w.note === undefined || w.note === null || typeof w.note === "string");
+const listOf = (x, ok) => Array.isArray(x) && x.every(ok);
+/** The plans list: an object whose `pending` is a list; `recent` and `running`, which the tray draws, must be lists when present;
+ *  every member a usable plan (D1). */
+export const plansShapeOk = (a) => isObj(a) && listOf(a.pending, planOk) && (a.recent === undefined || listOf(a.recent, planOk)) && (a.running === undefined || listOf(a.running, planOk));
+/** The delegated windows: a list of usable windows (D1). */
+export const windowsShapeOk = (a) => listOf(a, windowOk);
 
 /**
  * Record one lock read. ok: whether it answered; answer: the answer when ok; now: the time (ms, default Date.now()); why: the
