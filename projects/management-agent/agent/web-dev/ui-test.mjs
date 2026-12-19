@@ -6403,7 +6403,7 @@ const T26_URL = `file://${MOCK}#theme=atlas&tab=fleet&dock=agent&sharedstore=1`;
  *  by uuid, the omission line and the recall's left-out line. */
 const T26_STATE = `(() => { const q = (s) => document.querySelector(s), shown = (s) => { const e = q(s); return !!e && !e.hidden && e.getClientRects().length > 0; };
 	const desc = (b) => (b?.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean).map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim();
-	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, title: q("#send-line").title,
+	return { value: q("#prompt").value, send: q("#composer").dataset.send ?? null, line: shown("#send-line") ? q("#send-line").textContent : null, desc: desc(q("#send-line")), sendDesc: desc(q("#send")),
 		sent: shown("#sent-box") ? q("#sent-text").value : null, sentState: shown("#sent-box") ? q("#sent-state").textContent : null, sentLabel: q("#sent-text").getAttribute("aria-label"),
 		again: shown("#send-again"), againOff: q("#send-again").getAttribute("aria-disabled") === "true", againWhy: desc(q("#send-again")),
 		sendOff: q("#send").disabled, sendWhy: desc(q("#send")), chips: [...document.querySelectorAll("#composer-ctx .ctx-chip")].map((c) => c.dataset.uuid ?? c.querySelector(".ctx-name")?.textContent ?? null),
@@ -6453,7 +6453,7 @@ await t3section("Task 26 (007-01, R7-A rule 1): tab B's draft is UNCHANGED from 
 		await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "Enter"); await wait(800);
 		const n1 = await b.ev(`window.__mock.sendLog.length`), sh1 = await b.ev(`window.__mock.sharedLog?.()?.length ?? -1`), log = await b.ev(`(window.__mock.sharedLog?.() ?? []).map((x) => x.text)`);
 		check("Task 26 (007-01, unchanged): before any reload, tab B (which showed A's draft unchanged) clears its field and says 'Sent from another tab', the sent words in the line's description",
-			b0.value === "t26 stale text" && b1.value === "" && b1.chips.length === 0 && b1.line === "Sent from another tab" && /t26 stale text/.test(b1.title) && !/Added to conversation/.test(b1.line ?? ""), JSON.stringify({ b0: b0.value, b1 }));
+			b0.value === "t26 stale text" && b1.value === "" && b1.chips.length === 0 && b1.line === "Sent from another tab" && /t26 stale text/.test(b1.desc) && /t26 stale text/.test(b1.sendDesc) && !/Added to conversation/.test(b1.line ?? ""), JSON.stringify({ b0: b0.value, b1 }));
 		check("Task 26 (007-01, unchanged): Enter on B makes no POST: B's own log and the shared request store both still hold A's one send",
 			n1 === n0 && sh0 === 1 && sh1 === 1 && log.length === 1 && log[0] === "t26 stale text", JSON.stringify({ n0, n1, sh0, sh1, log }));
 		check("Task 26 (007-01, unchanged): 'Sent from another tab' is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Sent from another tab$/), JSON.stringify(fit));
@@ -6461,6 +6461,52 @@ await t3section("Task 26 (007-01, R7-A rule 1): tab B's draft is UNCHANGED from 
 		const b2 = await b.ev(T26_STATE);
 		check("Task 26 (007-01, unchanged): Up on B (its field cleared) still recalls the accepted instruction (R6-U: the last accepted)", b1.value === "" && b2.value === "t26 stale text", JSON.stringify(b2));
 	} finally { await t25end(b); }
+});
+
+await t3section("Task 26 fix round 1 (ruling T26-C1): tab B opened on A's PREFIX and never typed (a clean, inherited draft): A completes and sends; B clears with 'Sent from another tab', Enter sends nothing, Up recalls the sent words; control: B edits its prefix, B reads 'Not sent…'", async () => {
+	t26log("T26-C1 clean prefix");
+	for (const edits of [false, true]) {
+		await t26page();
+		await t25type(null, "t26 prefix"); await wait(900);
+		const b = await t25tab();
+		try {
+			await b.go(T26_URL); await t25ops(b);
+			const b0 = await b.ev(T26_STATE);
+			if (edits) { await t25type(b, " mine"); await wait(900); }
+			await t25front(null); await t25type(null, " completed"); await wait(900);
+			await ev(`window.__mock.sendMode("ok")`); await t11submit(); await wait(1600);
+			await t25front(b); await wait(300);
+			const b1 = await b.ev(T26_STATE);
+			if (!edits) {
+				await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "Enter"); await wait(800);
+				const log = await b.ev(`(window.__mock.sharedLog?.() ?? []).map((x) => x.text)`);
+				await t26key(b, "ArrowUp"); await wait(400);
+				const b2 = await b.ev(T26_STATE);
+				check("Task 26 fix round 1 (T26-C1): B, clean on A's prefix 't26 prefix', clears when A sends 't26 prefix completed': 'Sent from another tab' (the sent words in its description), Enter sends nothing (one POST in the shared store), Up recalls the SENT words",
+					b0.value === "t26 prefix" && b1.value === "" && b1.line === "Sent from another tab" && /t26 prefix completed/.test(b1.desc) && log.length === 1 && log[0] === "t26 prefix completed" && b2.value === "t26 prefix completed",
+					JSON.stringify({ b0: b0.value, b1: { value: b1.value, line: b1.line, desc: b1.desc }, log, up: b2.value }));
+			} else {
+				check("Task 26 fix round 1 (T26-C1 control): B EDITED its prefix ('t26 prefix mine'): when A sends, B keeps it and reads 'Not sent. Another tab sent “…”', Send on",
+					b1.value === "t26 prefix mine" && /^Not sent\. Another tab sent “/.test(b1.line ?? "") && !b1.sendOff, JSON.stringify({ b1: { value: b1.value, line: b1.line } }));
+			}
+		} finally { await t25end(b); }
+	}
+});
+
+await t3section("Task 26 fix round 1 (Minor 2): an OLDER send that settles late in this tab never speaks over the newer accepted send", async () => {
+	t26log("late older send");
+	await t26page(); await wait(500); // (the page's own due save runs first, so it cannot write over the draft set below)
+	const r1 = crypto.randomUUID(), r2 = crypto.randomUUID(), now = Date.now();
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "", ctx: [], at: ${now}, pending: { request_id: "${r1}", text: "t26 old send", ctx: [], at: ${now - 60000}, state: "unknown" },
+		accepted: { rid: "${r2}", at: ${now - 1000}, text: "t26 newer send", ctx: [], left: [] } } })), true)`);
+	await go(T26_URL, 2500); await t25ops(null);
+	await t11type("t26 my own words"); await wait(900);
+	await ev(`window.__mock.post("ops", "t26 old send", "${r1}")`); await wait(2000);
+	const a1 = await ev(T26_STATE), s1 = await ev(T26_STORED);
+	check("Task 26 fix round 1 (Minor 2): the older send settles (its submitted line goes) but the line never says 'Not sent' or 'Sent from another tab' about it, and the newer marker stands",
+		a1.sent === null && !/^Not sent|Sent from another tab/.test(a1.line ?? "") && a1.value === "t26 my own words" && s1?.accepted?.rid === r2,
+		JSON.stringify({ a1: { sent: a1.sent, line: a1.line, value: a1.value }, acc: s1?.accepted?.rid, r2 }));
+	await clearComposer();
 });
 
 await t3section("Task 26 (007-01 and 007-02, t4c): tab B EDITED the draft before A sent: B keeps it, 'Not sent. Another tab sent “…”' (never 'Added'), Send on; after both reload B's edit is still the draft; only B's deliberate send sends it", async () => {
@@ -6477,8 +6523,8 @@ await t3section("Task 26 (007-01 and 007-02, t4c): tab B EDITED the draft before
 		await t25front(b); await wait(300);
 		const b1 = await b.ev(T26_STATE), fit = await t26fit(b, "#send-line");
 		check("Task 26 (007-01, edited): before any reload, B keeps its edited draft and says 'Not sent. Another tab sent “…”' (the accepted words in full in its description), never 'Added to conversation'; Send stays on",
-			s0?.text === "t26 shared base plus B's own edit" && b1.value === "t26 shared base plus B's own edit" && /^Not sent\. Another tab sent “/.test(b1.line ?? "") && /t26 shared base/.test(b1.title)
-			&& !/Added to conversation/.test(`${b1.line} ${b1.title}`) && b1.sendOff === false, JSON.stringify({ s0: s0?.text, b1 }));
+			s0?.text === "t26 shared base plus B's own edit" && b1.value === "t26 shared base plus B's own edit" && /^Not sent\. Another tab sent “/.test(b1.line ?? "") && /t26 shared base/.test(b1.desc) && /t26 shared base/.test(b1.sendDesc)
+			&& !/Added to conversation/.test(`${b1.line} ${b1.desc}`) && b1.sendOff === false, JSON.stringify({ s0: s0?.text, b1 }));
 		check("Task 26 (007-02, edited): A's send did not clear the stored draft, which held B's different edit (A's field is empty, A's line 'Added to conversation')",
 			s1?.text === "t26 shared base plus B's own edit" && a1.value === "" && a1.line === "Added to conversation", JSON.stringify({ s1, a1 }));
 		check("Task 26 (007-01, edited): the 'Not sent' line is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Not sent\. Another tab sent “/), JSON.stringify(fit));
@@ -6627,7 +6673,7 @@ await t3section("Task 26 (007-02): at the parking cap nothing is overwritten: 'D
 	await t11type(" more"); await wait(900);
 	const a1 = await ev(T26_STATE), s1 = await ev(T26_STORED), fit = await t26fit(null, "#send-line");
 	check("Task 26 (007-02, cap): with 10 drafts already parked, this tab does not overwrite the other tab's draft: the stored draft is unchanged, nothing more is parked, the line says 'Draft not saved: another tab changed it'",
-		s1?.text === "t26 moved by another tab" && s1.kept.length === 10 && a1.line === "Draft not saved: another tab changed it" && /discard a kept one/.test(a1.title) && a1.value === "t26 mine more", JSON.stringify({ a1, s1: s1 && { text: s1.text, kept: s1.kept.length } }));
+		s1?.text === "t26 moved by another tab" && s1.kept.length === 10 && a1.line === "Draft not saved: another tab changed it" && /discard a kept one/.test(a1.desc) && a1.value === "t26 mine more", JSON.stringify({ a1, s1: s1 && { text: s1.text, kept: s1.kept.length } }));
 	check("Task 26 (007-02, cap): the conflict line is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Draft not saved: another tab changed it$/), JSON.stringify(fit));
 	await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(400);
 	await t11type("!"); await wait(900);

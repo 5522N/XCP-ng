@@ -761,6 +761,11 @@ check("agentConsequential: only idle is not consequential (busy, stopped, unknow
 		check("t26 parkDraft: the same displaced draft (same signature) is not parked twice while it is kept", p2.parked === false && p2.reason === "duplicate" && p2.kept.length === 1);
 		const p3 = D.parkDraft(p1.kept, { text: "b's own words", ctx: [C], left: [B] }, t + 1, "park-3");
 		check("t26 parkDraft: identical text with different chips is another draft: parked", p3.parked === true && p3.kept.length === 2);
+		// (fix round 1, Minor 4: only PARKED entries count for the duplicate test: a displaced draft equal to a withdrawn or refused
+		// kept message is still parked, or it would live only as long as that kept message)
+		const wk = [{ id: "k-w", rid: "r-w", at: t, text: "b's own words", ctx: [], why: "withdrawn" }];
+		const pw = D.parkDraft(wk, { text: "b's own words", ctx: [] }, t + 1, "park-w");
+		check("t26 parkDraft: a displaced draft equal to a withdrawn kept message is still parked (dedup against parked entries only)", pw.parked === true && pw.kept.length === 2, JSON.stringify(pw));
 		check("t26 parkDraft: an empty displaced draft is never parked", D.parkDraft([], { text: " ", ctx: [] }, t, "x").parked === false);
 		let k = [];
 		for (let i = 0; i < D.PARK_MAX; i++) k = D.parkDraft(k, { text: `draft ${i}`, ctx: [] }, t + i, `pk-${i}`).kept;
