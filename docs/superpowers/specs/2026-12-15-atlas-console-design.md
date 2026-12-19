@@ -316,3 +316,36 @@ runtime evidence = two header chips plus one expandable evidence panel with "ver
 
 **Reviewer ideas adopted:** activity strip and return point (phase 2); compare two guests in place with Layers, pull a lane forward
 (phase 3, the latter a stretch); delta since a pinned sample and evidence snapshots in drafts (phase 4).
+
+## 13. Revisions after review 007 (binding; they override earlier sections and earlier rulings where they differ)
+
+Codex follow-up 007 (`review/007-followup/review.md`, the lead's `disposition.md`) showed two ordinary sequential two-tab failures and
+an ambiguity in transcript recall. Built in Task 26.
+
+**R7-A: drafts across tabs say what was sent and lose nothing. It supersedes R5-E's last-writer-wins for the draft TEXT** (R5-E still
+governs the kept set and its ended ids, which every save merges).
+
+1. The accepted marker names what was sent: the typed words, the guest chips (by uuid) and the guests left out past the cap, and the
+   send's own time. An older marker never overwrites a newer one: markers are ordered by the time the owner pressed Send (then by
+   request id), never by when a send settled.
+2. A tab that learns another tab's send was accepted compares its own draft with it (text, chips and omission state: identical text
+   with other chips is a different draft). The same draft: its field and chips clear, Enter sends nothing, the line reads "Sent from
+   another tab" (the words in its description), and Up still recalls it (R6-U). A different draft: it stays, the line reads "Not sent.
+   Another tab sent “…”" (never "Added to conversation" beside it), and Send stays available for a deliberate send.
+3. The stored draft carries a revision. Before a tab writes its own text it re-reads storage; when the revision moved and the stored
+   draft is a different, non-empty one, the stored draft is kept as one unsent entry ("Unsent draft from another tab": text, chips and
+   omission state; it survives reload and comes back with Restore to draft into an empty draft only, R5-D) before this tab writes, and
+   the tab says so. The same displaced draft is never kept twice. At most 10 such entries per conversation (and never past the kept
+   list's 50): at the cap nothing is overwritten and the tab says "Draft not saved: another tab changed it". A send clears the stored
+   draft only when storage still holds that tab's own revision or exactly what was sent. Texts and guest contexts are never merged.
+   This is a check before each write, not an atomic one: truly simultaneous writes remain the disclosed residual R6-H.
+
+**R7-B: recall from the transcript leaves nothing out silently.** With no structured provenance (the CLI's, MCP's, another tab's or a
+reload's backlog), a first line in the shape of the console's own About line (quoted, with or without a uuid) is left out of the field
+VISIBLY: "Left out: “…”" above the field (the whole line and "the console may have written it" in its description) with "Put it back",
+which inserts the line as plain text at the top (no chips, no identity restored). Structured recall of the console's own sends is
+unchanged. No claim of lossless transcript recall.
+
+**R7-C: cached cards say what was true then.** While approvals or delegations are unknown, cached plan and window cards show "deadline
+recorded HH:MM" instead of a live countdown, and the plan footer reads "was waiting for your decision at the last good read"; a good
+read puts the countdown and the present tense back.
