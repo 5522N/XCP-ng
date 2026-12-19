@@ -6437,6 +6437,17 @@ const t26set = (x, text) => (x ? x.ev : ev)(`(() => { const p = document.querySe
 const t26page = async () => { await wait(400); await ev(`(localStorage.removeItem("vmh-drafts"), localStorage.removeItem("vmh-mock-shared-requests"), true)`); await go(T26_URL, 2500); await t9ops(); await clearComposer(); };
 /** Reload both tabs (A first) on the shared-store page and open ops in each. */
 const t26reload = async (b) => { await t25front(null); await go(T26_URL, 2500); await t25ops(null); await t25front(b); await b.go(T26_URL); await t25ops(b); };
+/** atlas-composer fix (R8-B, widening round 5's check): the surfaces of a T26_STATE (the line, its title, its description, Send's
+ *  description) whose claim about what Send or Enter would do is FALSE for the field as it stands. Over an occupied field (text or
+ *  chips) a claim that nothing would be sent is false; over an empty field with no chips a claim that Send or Enter would send
+ *  something ("Send sends it again", "Send (or Enter) sends these words", "Send stays available", "Send sends it as a new request")
+ *  is false. → the offending texts (empty: none). */
+const t26falseClaims = (s) => {
+	const occupied = Boolean((s.value ?? "").trim()) || (s.chips ?? []).length > 0;
+	const nothing = /(Enter|Send) (sends|does) nothing|nothing (is|would be) sent/i;
+	const something = /Send (\(or Enter\) )?sends|sends (it|these words) again|Send stays (on|available)|Enter sends (it|these|the)/i;
+	return [s.line, s.lineTitle, s.desc, s.sendDesc].filter((t) => typeof t === "string" && t && (occupied ? nothing.test(t) : something.test(t)));
+};
 
 await t3section("Task 26 (007-01, R7-A rule 1): tab B's draft is UNCHANGED from what tab A sent: B's field clears, 'Sent from another tab', Enter on B sends nothing (shared store), Up recalls it", async () => {
 	t26log("007-01 unchanged");
@@ -6549,8 +6560,10 @@ await t3section("Task 26 fix round 5 (Codex 008-01, ruling R8-A): after Up in a 
 				s0.value === "" && s0.line === "Sent from another tab" && /Enter sends nothing/.test(s0.desc) && log0.length === 1, JSON.stringify({ s0: { value: s0.value, line: s0.line, desc: s0.desc }, n: log0.length }));
 			await t26key(b, "ArrowUp"); await wait(500);
 			const s1 = await b.ev(T26_STATE);
-			const claims = [s1.line, s1.lineTitle, s1.desc, s1.sendDesc].filter((t) => /Enter sends nothing|Enter does nothing/i.test(t ?? ""));
-			check(`Task 26 fix round 5 (${kind}): after Up the field holds the sent words, the line reads 'Recalled · Send sends it again', and none of the line, its title, its description or Send's description says Enter sends nothing`,
+			// (atlas-composer fix: widened from the old wording alone to any surface whose claim about what Send or Enter would do is
+			// false for the field as it stands, t26falseClaims)
+			const claims = t26falseClaims(s1);
+			check(`Task 26 fix round 5 (${kind}): after Up the field holds the sent words, the line reads 'Recalled · Send sends it again', and none of the line, its title, its description or Send's description makes a false claim about what Send or Enter would do`,
 				s1.value === words && s1.line === "Recalled · Send sends it again" && /send/i.test(s1.desc) && claims.length === 0 && !s1.sendOff, JSON.stringify({ s1: { value: s1.value, line: s1.line, title: s1.lineTitle, desc: s1.desc, sendDesc: s1.sendDesc }, claims }));
 			await t26key(b, "Enter"); await wait(1500);
 			const log1 = await b.ev(`window.__mock.sharedLog?.() ?? []`);
@@ -6559,6 +6572,77 @@ await t3section("Task 26 fix round 5 (Codex 008-01, ruling R8-A): after Up in a 
 		} finally { await t25end(b); }
 	}
 });
+
+// ---- ATLAS COMPOSER FIX START (ruling R8-B, and Up after this tab's own accepted send) ------------------------------------------
+// R8-B: a storage event drops a non-open conversation's in-memory draft (it is read from storage again on return) but used to keep
+// its outcome, so after Up, a switch away, another tab clearing the stored draft and a switch back, an EMPTY field still read
+// "Recalled · Send sends it again" (or "Sent from another tab" over a field that now holds another tab's words). The outcome now goes
+// with the draft, and the line never claims Send or Enter sends something over an empty field with no chips. Second fix: Up after
+// this tab's OWN accepted send ("Added to conversation") turns the outcome into "recalled", exactly as R8-A does for "elsewhere".
+/** Another tab (`x`) rewrites ops's stored draft text as `text` (empty: cleared), chips and left-out guests emptied, a new revision;
+ *  the rest of the entry (kept messages, the accepted marker) stays. Fires a storage event in every other tab. */
+const p2fixStore = (x, text) => x.ev(`(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}"); const o = all.ops ?? {};
+	all.ops = { ...o, text: ${JSON.stringify(text)}, ctx: [], left: [], rev: "p2fix-" + Date.now(), at: Date.now() }; localStorage.setItem("vmh-drafts", JSON.stringify(all)); return true; })()`);
+/** Open a conversation in the main tab through the switcher. */
+const p2fixOpen = async (name) => { await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(150); await t9open(name, 1200); };
+
+await t3section("atlas-composer fix (R8-B): Up, switch away, another tab clears or rewrites the stored draft, switch back: no stale outcome stands over the field and no surface makes a false claim about what Send or Enter would do", async () => {
+	t26log("R8-B stale line after a storage event");
+	for (const kind of ["other tab's send, then Up", "own send, then Up", "other tab's send, no Up, then another tab types"]) {
+		await t26page();
+		const words = `p2fix r8b ${kind.startsWith("own") ? "own" : kind.endsWith("types") ? "typed" : "other"}`;
+		let b = null;
+		try {
+			if (kind.startsWith("own")) {
+				await t25front(null); await ev(`window.__mock.sendMode("ok")`); await t25type(null, words); await t11submit(); await wait(1600);
+				b = await t25tab(); await b.go(T26_URL); await t25ops(b);
+			} else {
+				await t25type(null, words); await wait(900);
+				b = await t25tab(); await b.go(T26_URL); await t25ops(b);
+				await t25front(b); await b.ev(`window.__mock.sendMode("ok")`); await b.ev(`(document.querySelector("#composer").requestSubmit(), true)`); await wait(1600);
+			}
+			await t25front(null); await wait(300);
+			const upped = !kind.endsWith("types");
+			if (upped) { await t24up(); await wait(900); } // (the recalled draft is saved 300 ms later)
+			const a0 = await ev(T26_STATE);
+			await p2fixOpen("long-run");
+			await t25front(b); await p2fixStore(b, upped ? "" : "p2fix r8b b typed after"); await wait(500);
+			await t25front(null); await t25ops(null); await wait(400);
+			const a1 = await ev(T26_STATE), bad = t26falseClaims(a1);
+			const want = upped ? "" : "p2fix r8b b typed after";
+			check(`atlas-composer fix (R8-B, ${kind}): switching back shows the stored field (${upped ? "empty" : "another tab's words"}), no stale outcome line ('Recalled', 'Sent from another tab', 'Not sent', 'Added'), and no surface claims what Send or Enter would do falsely`,
+				(upped ? a0.value === words && a0.line === "Recalled · Send sends it again" : a0.line === "Sent from another tab") && a1.value === want && a1.chips.length === 0
+				&& !/Recalled|Sent from another tab|Not sent|Added to conversation/.test(a1.line ?? "") && bad.length === 0,
+				JSON.stringify({ a0: { value: a0.value, line: a0.line }, a1: { value: a1.value, line: a1.line, title: a1.lineTitle, desc: a1.desc, sendDesc: a1.sendDesc }, bad }));
+		} finally { await t25end(b); }
+	}
+});
+
+await t3section("atlas-composer fix: Up after this tab's OWN accepted send reads 'Recalled · Send sends it again' on every surface (never 'Added to conversation'), one Enter sends once with a new request id; a plain send with no Up still reads 'Added to conversation'", async () => {
+	t26log("Up after own send");
+	await t26page();
+	await t25front(null); await ev(`window.__mock.sendMode("ok")`);
+	await t25type(null, "p2fix own plain"); await t11submit(); await wait(1600);
+	const p0 = await ev(T26_STATE);
+	check("atlas-composer fix (d): a plain send with no Up reads 'Added to conversation' (line and title) over the emptied field",
+		p0.value === "" && p0.line === "Added to conversation" && p0.lineTitle === "Added to conversation" && t26falseClaims(p0).length === 0, JSON.stringify(p0));
+	await t25type(null, "p2fix own recall"); await t11submit(); await wait(1600);
+	const s0 = await ev(T26_STATE), log0 = await ev(`window.__mock.sharedLog?.() ?? []`);
+	await t24up(); await wait(400);
+	const s1 = await ev(T26_STATE), surfaces = [s1.line, s1.lineTitle, s1.desc, s1.sendDesc];
+	const full = "Recalled into this field: Send (or Enter) sends these words again as a new message, with a new request";
+	check("atlas-composer fix (b): after this tab's own send, Up brings the words back and the line reads 'Recalled · Send sends it again'; its title, the line's description and Send's description carry the recalled wording; none says 'Added to conversation'",
+		s0.line === "Added to conversation" && s1.value === "p2fix own recall" && s1.line === "Recalled · Send sends it again" && s1.lineTitle === full && s1.desc.includes(full) && s1.sendDesc.includes(full)
+		&& !surfaces.some((t) => /Added to conversation/.test(t ?? "")) && t26falseClaims(s1).length === 0 && !s1.sendOff,
+		JSON.stringify({ s0: s0.line, s1: { value: s1.value, line: s1.line, title: s1.lineTitle, desc: s1.desc, sendDesc: s1.sendDesc, sendOff: s1.sendOff } }));
+	await ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(null, "Enter"); await wait(1500);
+	const log1 = await ev(`window.__mock.sharedLog?.() ?? []`), s2 = await ev(T26_STATE);
+	check("atlas-composer fix (c): one Enter after that Up sends the recalled words exactly once, with a request id different from the first send's; the line then reads 'Added to conversation'",
+		log0.length === 2 && log1.length === 3 && log1[2].text === "p2fix own recall" && log1[2].request_id !== log1[1].request_id && log1[1].text === "p2fix own recall" && s2.line === "Added to conversation",
+		JSON.stringify({ log: log1.map((x) => ({ text: x.text, rid: x.request_id })), line: s2.line }));
+	await clearComposer();
+});
+// ---- ATLAS COMPOSER FIX END -------------------------------------------------------------------------------------------------------
 
 await t3section("Task 26 (007-01 and 007-02, t4c): tab B EDITED the draft before A sent: B keeps it, 'Not sent. Another tab sent “…”' (never 'Added'), Send on; after both reload B's edit is still the draft; only B's deliberate send sends it", async () => {
 	t26log("007-01/02 edited (t4c)");
