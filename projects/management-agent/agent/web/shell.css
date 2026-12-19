@@ -483,6 +483,12 @@ figure.chartblock > .chartblock-caption { display: block; padding: 8px 12px; bor
    explicit action adds or removes them, so the transcript's row may change then: chat.js keeps the reader's place). */
 .composer-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); min-width: 0; font-family: var(--font-mono); font-size: var(--label-size); }
 .composer-ctx[hidden] { display: none; }
+/* Task 26 (Codex 007-03, ruling R7-B): the line a transcript recall left out, above the field: its words (at most two lines, the whole
+   line in the title and the description) and "Put it back". In the warning colour: something the owner may want is not in the draft. */
+.recall-omit { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; font-family: var(--font-mono); font-size: var(--label-size); color: var(--warning-text); }
+.recall-omit[hidden] { display: none; }
+.recall-omit-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.recall-omit .recall-putback { height: auto; padding: 0 var(--sp-2); border: var(--rule); border-radius: var(--r-sm); }
 .ctx-label { color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-right: var(--sp-1); }
 .ctx-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0 0 0 var(--sp-2); border: var(--rule); border-radius: var(--r-sm); background: var(--chip); color: var(--ink); }
 .ctx-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

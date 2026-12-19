@@ -442,10 +442,18 @@ const GENERATED_UUID = new RegExp(`^About: [^\\n]*${UUID_PART}[^\\n]*\\n`);
  * with no newline. This page's own sends and kept messages do not come here: they carry their chips, so typedOf removes exactly the
  * line wireText wrote for them (ownRecall, Restore to draft, Edit). Pure.
  */
-export function recallText(text) {
+export function recallText(text) { return recallSplit(text).typed; }
+/**
+ * Task 26 (Codex 007-03, ruling R7-B): recallText, and the line it left out → { typed, omitted }. `omitted` is that first line
+ * WITHOUT its newline (null when nothing was left out). With no structured provenance the console cannot tell a line it wrote from
+ * the same shape typed by the owner (`About: "db-01"` on its own line, or a line carrying a uuid), so the composer shows the left-out
+ * line ("Left out: …", "the console may have written it") with "Put it back", which inserts it as plain text: nothing is lost
+ * silently, and no chip or guest identity is ever restored from transcript text. Pure.
+ */
+export function recallSplit(text) {
 	const t = typeof text === "string" ? text : "";
 	const m = GENERATED_QUOTED.exec(t) ?? GENERATED_UUID.exec(t);
-	return m ? t.slice(m[0].length) : t;
+	return m ? { typed: t.slice(m[0].length), omitted: m[0].slice(0, -1) } : { typed: t, omitted: null };
 }
 /** The text the owner typed for a pending or kept message `p` ({ text, ctx }): its wire text without the chips' "About:" line (moved
  *  here from composer.js in Task 24). Final review 2 (D2, Codex 006-02): this is the structured provenance: only a message that
@@ -466,9 +474,10 @@ export function typedOf(p) {
  *                        entry id once the agent placed it (absent while it is out). `own` marks it.
  *   entryRecall(e)       a user entry the stream brought (the CLI's, MCP's, another tab's, or a fresh view's backlog after a reload):
  *                        its text without any leading About line and NO chips. Transcript text is untrusted: it never mints chips.
+ *                        Task 26 (R7-B): `omitted` names the line left out (recallSplit), so the composer shows it.
  */
 export const ownRecall = (p, entry) => ({ typed: typedOf(p), ctx: (Array.isArray(p?.ctx) ? p.ctx : []).map((c) => ({ ...c })), own: true, ...(Number.isSafeInteger(entry) ? { entry } : {}) });
-export const entryRecall = (e) => ({ typed: recallText(e?.text), ctx: [], ...(Number.isSafeInteger(e?.id) ? { entry: e.id } : {}) });
+export const entryRecall = (e) => { const r = recallSplit(e?.text); return { typed: r.typed, ctx: [], ...(r.omitted !== null ? { omitted: r.omitted } : {}), ...(Number.isSafeInteger(e?.id) ? { entry: e.id } : {}) }; };
 /**
  * Which recall record Up should hold after `next` arrives, given the one it holds (`prev`) → a record. The stream's echo of this page's
  * own send and the agent's reply to it may arrive in either order: on the SAME entry id the own record (with its chips) wins whichever

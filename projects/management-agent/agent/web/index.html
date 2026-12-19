@@ -207,6 +207,10 @@
            Retry live in the bar's one line (replacing the hint), so they never change the composer's height. -->
       <form class="composer" id="composer" data-send="idle">
         <div class="composer-ctx" id="composer-ctx" aria-label="Context of the next message" hidden></div>
+        <!-- Task 26 (Codex 007-03, ruling R7-B): a line Up left out of a message recalled from the transcript (it has the shape of
+             the console's own About line, so the console may have written it): shown, never dropped silently, with "Put it back"
+             (plain text at the top of the field, no chips). composer.js writes the words as text. -->
+        <div class="recall-omit" id="recall-omit" hidden><span class="recall-omit-text" id="recall-omit-text" aria-describedby="recall-omit-full"></span><button type="button" class="sent-act recall-putback" id="recall-putback" aria-describedby="recall-omit-full">put it back</button><span class="sr-only" id="recall-omit-full"></span></div>
         <!-- Task 22 (Codex hypothesis 4): the submitted message, read-only, with its state word, while it is out (sending, queued,
              unknown) or kept (withdrawn, refused). The field below holds only the next draft from the moment of Send. It takes the
              field's first line (composer.js grow), so the composer's height does not change with the send state. Ruling T22-K: a

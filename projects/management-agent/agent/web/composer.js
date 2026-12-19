@@ -42,6 +42,8 @@
 //     brings it back into an empty draft only (R5-D).
 //   - Send clears the stored draft only when storage still holds this tab's own revision or exactly what was sent; another tab's
 //     different draft stays stored.
+//   - Up from the transcript (no structured provenance) leaves a generated-looking first line out VISIBLY: "Left out: “…”" above
+//     the field, with "Put it back" (the line as plain text, no chips) (drafts.js recallSplit).
 //
 // Sends. A send POSTs the chips' "About:" line and the text (drafts.js wireText) with a request id made ONCE (crypto.randomUUID())
 // and kept in the draft's pending send until it settles. Task 22 (Codex hypothesis 4): at Send the field clears to an empty NEXT
@@ -197,6 +199,9 @@ const LINES = {
 	restoreParkedWhat: "Put the other tab's draft back into the field, with its chips and the guests it left out; press Send to send it",
 	conflict: "Draft not saved: another tab changed it",
 	conflictFull: (n) => `Not saved: another tab changed this draft while you edited here, and ${n} unsent drafts are already kept (the most kept). Both drafts stay where they are; discard a kept one and this draft is saved at your next change`,
+	// Task 26 (R7-B, Codex 007-03): Up from the transcript left a line of the generated "About:" shape out, and says so
+	leftOut: (short) => `Left out: ${short}`,
+	leftOutFull: (t) => `Left out of the recalled message: “${t}” (the console may have written it: it has the shape of its own About line). Put it back inserts it as plain text, with no guest chips`,
 };
 /** Task 26: words quoted in a line, cut to `n` characters (newlines shown as ↵, format characters escaped visibly, final review
  *  2 C1), so the line keeps to its two lines; the whole text goes in the title. */
@@ -523,6 +528,7 @@ function paintState() {
 		: unchecked ? LINES.notCheckedWhy(failedRead) : "";
 	if (sw && sw.textContent !== why) sw.textContent = why;
 	paintSubmitted(ro ? null : submittedOf(d), state, d);
+	paintOmit();
 }
 
 /**
@@ -579,6 +585,37 @@ function paintSubmitted(p, state, d) {
 	if (boxShown !== show) { boxShown = show; grow(); }
 }
 
+/**
+ * Task 26 (Codex 007-03, ruling R7-B): the line Up left out of a TRANSCRIPT recall (no structured provenance: drafts.js recallSplit),
+ * shown above the field while the recalled draft is there: "Left out: “About: …”" (cut; the whole line and "the console may have
+ * written it" in its description) and "Put it back". Memory only: a reload shows the stored draft without it. The line is
+ * transcript text: shown as text with format characters escaped, never as markup.
+ */
+function paintOmit() {
+	const box = $("#recall-omit"), txt = $("#recall-omit-text"), full = $("#recall-omit-full");
+	if (!box || !txt || !full || conv === null) return;
+	const d = draftOf(conv), show = Boolean(d.omit) && !readOnlyLine(conv);
+	const t = show ? LINES.leftOut(quoteShort(d.omit, 24)) : "", f = show ? LINES.leftOutFull(quoteFull(d.omit)) : "";
+	if (txt.textContent !== t) txt.textContent = t;
+	if (txt.title !== f) txt.title = f;
+	if (full.textContent !== f) full.textContent = f;
+	const had = box.contains(document.activeElement);
+	if (box.hidden !== !show) box.hidden = !show;
+	if (had && !show) P?.focus({ preventScroll: true });
+}
+/** Task 26 (R7-B): "Put it back": the left-out line goes back at the top of the field as plain text (its own line), with no chip
+ *  and no guest identity restored; the owner's change (saved as typing is). */
+function putBack() {
+	if (conv === null || !P || readOnlyLine(conv)) return;
+	syncField();
+	const d = draftOf(conv), line = d.omit;
+	if (!line) return;
+	d.text = P.value = P.value ? `${line}\n${P.value}` : line;
+	d.omit = null; d.dirty = true; d.sendClear = null;
+	outcome.delete(conv);
+	scheduleSave(conv); paintOmit(); paintState(); grow();
+	P.focus({ preventScroll: true }); P.setSelectionRange(P.value.length, P.value.length);
+}
 /** The context chips of the open conversation, each with its remove button and its mark (Task 20: "name shared by N guests",
  *  "removed", "identity unknown"), then the omission line when an Ask named more guests than fit ("Not included: a, b, c and N
  *  more", ruling P5-D; a tab stop with the full list as its description). Names are set as text. */
@@ -703,7 +740,7 @@ async function send() {
 	// (A1: the owner's change. Task 26, R7-A: written as Send's clear: the stored draft empties only while it is still this page's own
 	// revision or exactly what was sent; another tab's different draft stays stored, persist)
 	d.sendClear = { text, ctx, left };
-	d.text = ""; d.ctx = []; d.left = []; d.dirty = false;
+	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.omit = null;
 	if (c === conv) { P.value = ""; paintChips(); grow(); }
 	// (final review 2, D3, Codex 006-03, the lead's ruling: Up recalls the last instruction the agent ACCEPTED, so nothing is recorded
 	// here: accept() records it once delivered. A withdrawn, refused, kept or discarded attempt has its own controls (Edit, Restore to
@@ -782,7 +819,7 @@ function acceptedElsewhere(c, d, m, had) {
 	if (typeof m.text !== "string" || emptyDraft(d)) { if (had === m.rid) outcome.set(c, "accepted"); return; }
 	elsewhereText.set(c, m.text);
 	if (!sameDraft(d, m)) { outcome.set(c, "notsent"); return; }
-	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.sendClear = null;
+	d.text = ""; d.ctx = []; d.left = []; d.dirty = false; d.sendClear = null; d.omit = null;
 	if (saveConv === c) { clearTimeout(saveTimer); saveTimer = 0; saveConv = null; }
 	const st = drafts.get(c);
 	if (emptyDraft(st)) d.rev = st?.rev ?? null; // (the empty field now holds what storage holds)
@@ -848,7 +885,7 @@ function restoreKept(c, id) {
 	// owner's own text, an "About: …" line they typed included, comes back exactly as typed)
 	d.text = typedOf(k);
 	// (Task 26: a parked draft brings back the guests it left out past the cap too: its omission state intact)
-	d.ctx = k.ctx.map((x) => ({ ...x })); d.left = k.why === "parked" ? (k.left ?? []).map((x) => ({ ...x })) : []; d.dirty = true; // (A1: the owner's change)
+	d.ctx = k.ctx.map((x) => ({ ...x })); d.left = k.why === "parked" ? (k.left ?? []).map((x) => ({ ...x })) : []; d.dirty = true; d.omit = null; // (A1: the owner's change)
 	endOne(d, id); // (Task 25: ended in every tab; the owner's next Send makes a new request id)
 	outcome.delete(c);
 	P.value = d.text;
@@ -1055,6 +1092,8 @@ export function initComposer() {
 			ev.preventDefault();
 			P.value = d.text = rec.typed;
 			d.ctx = rec.ctx.map(cleanChip).filter(Boolean); d.left = []; d.dirty = true; // (A1: the owner's change)
+			// (Task 26, R7-B: a line left out of a transcript recall is shown, with "Put it back"; structured recall leaves none out)
+			d.omit = typeof rec.omitted === "string" && rec.omitted ? rec.omitted : null;
 			followRenames(d); checkGuests(conv);
 			scheduleSave(conv); paintChips(); paintState(); grow();
 			P.setSelectionRange(P.value.length, P.value.length);
@@ -1063,6 +1102,8 @@ export function initComposer() {
 	P.addEventListener("input", () => {
 		if (conv === null || readOnlyLine(conv)) return;
 		syncField();
+		const dd = draftOf(conv);
+		if (dd.omit && !P.value) { dd.omit = null; paintOmit(); } // (Task 26: the field emptied: the recall's left-out line goes with it)
 		if (outcome.get(conv) !== undefined) { outcome.delete(conv); paintState(); } // a new draft: the last send's line goes
 		else if (draftOf(conv).kept.length) paintState(); // (T22-K: typing beside a kept message: Send's reason and Edit's state follow)
 		scheduleSave(conv); grow();
@@ -1075,6 +1116,7 @@ export function initComposer() {
 	$("#send-again").addEventListener("click", () => { if (conv !== null && shownKept) restoreKept(conv, shownKept); });
 	$("#sent-edit")?.addEventListener("click", () => { if (conv !== null && shownKept) restoreKept(conv, shownKept); });
 	$("#sent-discard")?.addEventListener("click", () => { if (conv !== null && shownKept) discardKept(conv, shownKept); });
+	$("#recall-putback")?.addEventListener("click", putBack); // (Task 26, R7-B)
 	// (ruling T22-K: the read-only submitted line is a text input inside the form; Enter there must never submit it, in any state)
 	$("#sent-text")?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); } });
 	// A save still due when the page goes away (a reload within 300 ms of typing) is written now.
