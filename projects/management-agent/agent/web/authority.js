@@ -51,11 +51,15 @@ export const lockShapeOk = (a) => isObj(a) && typeof a.held === "boolean" && (a.
  * it. So every MEMBER is checked for the fields the readers use before the answer counts as read; one unusable member makes the whole
  * read a failed read ("unreadable answer"): the last good answer is kept and every surface says unknown.
  * A plan (pending, recent, running): an object with a non-empty string `id` (the tray's card key and the approval link's id), a
- * string `verb` and a string `summary` (the broker's Plan type carries both always); `status`, when present, a string.
+ * string `verb` and a string `summary`; `status`, when present, a string. The producer guarantees these: the broker's Plan type
+ * (broker/plans.ts `Plan`: id, verb, summary and status are required strings), served unchanged by the agent's /api/approvals
+ * (src/ui.ts, which only filters the broker's list into pending, recent and running), so no genuine answer is refused.
  */
 const planOk = (p) => isObj(p) && typeof p.id === "string" && p.id.length > 0 && typeof p.verb === "string" && typeof p.summary === "string" && (p.status === undefined || typeof p.status === "string");
 /** A delegated window (the tray's window card, the window chip): an object with a non-empty string `id`, a string `conversation`, a
- *  list `vms` of objects each with a string `name`; `end` and `note`, when present, strings (`note` may be null). */
+ *  list `vms` of objects each with a string `name`; `end` and `note`, when present, strings (`note` may be null). The broker's
+ *  Window type (broker/delegations.ts `Window`: id, conversation, vms { name, uuid }[], end and note are required strings), served
+ *  as it is by /api/delegations, always meets this. */
 const windowOk = (w) => isObj(w) && typeof w.id === "string" && w.id.length > 0 && typeof w.conversation === "string" && Array.isArray(w.vms)
 	&& w.vms.every((v) => isObj(v) && typeof v.name === "string") && (w.end === undefined || typeof w.end === "string") && (w.note === undefined || w.note === null || typeof w.note === "string");
 const listOf = (x, ok) => Array.isArray(x) && x.every(ok);
