@@ -223,10 +223,10 @@ export function createScene(THREE, mount, hooks) {
 	const laneFillMat = (role) => { if (!fillMats.has(role)) fillMats.set(role, reg(role, new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.05, fog: true }), "fill")); return fillMats.get(role); };
 	// The hatch (no sample): diagonal stripes drawn once into a canvas as a WHITE ALPHA MASK (the stripes are opaque, the gaps clear;
 	// alpha-tested, so no sorting), coloured by its material from the muted token, so a theme switch recolours it. Generated in the
-	// browser: no image file. (#fff is the mask's opacity, not a palette colour.)
+	// browser: no image file. (The stroke "white" is the mask's full opacity, not a palette colour, as the particle dot's 255s.)
 	const hatchTex = (() => {
 		const c = document.createElement("canvas"); c.width = c.height = 64;
-		const g = c.getContext("2d"); g.strokeStyle = "#fff"; g.lineWidth = 7;
+		const g = c.getContext("2d"); g.strokeStyle = "white"; g.lineWidth = 7;
 		for (let k = -64; k < 128; k += 16) { g.beginPath(); g.moveTo(k, 64); g.lineTo(k + 64, 0); g.stroke(); }
 		const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(1.5, 1.5); t.colorSpace = THREE.SRGBColorSpace; return t;
 	})();
