@@ -187,7 +187,7 @@ const LINES = {
 	// Task 26 (R7-A, Codex 007-01): what another tab's accepted send means HERE. Each line fits two lines of the default dock's bar
 	// (about 22 characters a line at 1440 px): the quoted words are cut (quoteShort) and the whole of them is in the line's title.
 	sentElsewhere: "Sent from another tab",
-	sentElsewhereFull: (t) => `Sent from another tab: “${t}”. This tab held the same draft, so its field was cleared and Enter sends nothing; Up recalls it`,
+	sentElsewhereFull: (t) => `Sent from another tab: “${t}”. This tab had no edits of its own, so its field was cleared and Enter sends nothing; Up recalls it`,
 	notSent: (short) => `Not sent. Another tab sent ${short}`,
 	notSentFull: (t) => `Not sent: this tab's draft differs from what another tab sent (“${t}”), so it was not sent; it stays here and Send sends it as a new request`,
 	// (R7-A rule 3, Codex 007-02: a conflict this tab found at its save: the other tab's draft is kept, never replaced silently)

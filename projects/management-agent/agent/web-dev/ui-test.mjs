@@ -6453,7 +6453,7 @@ await t3section("Task 26 (007-01, R7-A rule 1): tab B's draft is UNCHANGED from 
 		await b.ev(`(document.querySelector("#prompt").focus(), true)`); await t26key(b, "Enter"); await wait(800);
 		const n1 = await b.ev(`window.__mock.sendLog.length`), sh1 = await b.ev(`window.__mock.sharedLog?.()?.length ?? -1`), log = await b.ev(`(window.__mock.sharedLog?.() ?? []).map((x) => x.text)`);
 		check("Task 26 (007-01, unchanged): before any reload, tab B (which showed A's draft unchanged) clears its field and says 'Sent from another tab', the sent words in the line's description",
-			b0.value === "t26 stale text" && b1.value === "" && b1.chips.length === 0 && b1.line === "Sent from another tab" && /t26 stale text/.test(b1.desc) && /t26 stale text/.test(b1.sendDesc) && !/Added to conversation/.test(b1.line ?? ""), JSON.stringify({ b0: b0.value, b1 }));
+			b0.value === "t26 stale text" && b1.value === "" && b1.chips.length === 0 && b1.line === "Sent from another tab" && /t26 stale text/.test(b1.desc) && /t26 stale text/.test(b1.sendDesc) && /had no edits of its own/.test(b1.desc) && !/held the same draft/.test(b1.desc) && !/Added to conversation/.test(b1.line ?? ""), JSON.stringify({ b0: b0.value, b1 }));
 		check("Task 26 (007-01, unchanged): Enter on B makes no POST: B's own log and the shared request store both still hold A's one send",
 			n1 === n0 && sh0 === 1 && sh1 === 1 && log.length === 1 && log[0] === "t26 stale text", JSON.stringify({ n0, n1, sh0, sh1, log }));
 		check("Task 26 (007-01, unchanged): 'Sent from another tab' is drawn whole in at most two lines at the default dock and at 1440 x 920", t26fits(fit, /^Sent from another tab$/), JSON.stringify(fit));
@@ -6483,7 +6483,7 @@ await t3section("Task 26 fix round 1 (ruling T26-C1): tab B opened on A's PREFIX
 				await t26key(b, "ArrowUp"); await wait(400);
 				const b2 = await b.ev(T26_STATE);
 				check("Task 26 fix round 1 (T26-C1): B, clean on A's prefix 't26 prefix', clears when A sends 't26 prefix completed': 'Sent from another tab' (the sent words in its description), Enter sends nothing (one POST in the shared store), Up recalls the SENT words",
-					b0.value === "t26 prefix" && b1.value === "" && b1.line === "Sent from another tab" && /t26 prefix completed/.test(b1.desc) && log.length === 1 && log[0] === "t26 prefix completed" && b2.value === "t26 prefix completed",
+					b0.value === "t26 prefix" && b1.value === "" && b1.line === "Sent from another tab" && /t26 prefix completed/.test(b1.desc) && /had no edits of its own/.test(b1.desc) && !/held the same draft/.test(b1.desc) && log.length === 1 && log[0] === "t26 prefix completed" && b2.value === "t26 prefix completed",
 					JSON.stringify({ b0: b0.value, b1: { value: b1.value, line: b1.line, desc: b1.desc }, log, up: b2.value }));
 			} else {
 				check("Task 26 fix round 1 (T26-C1 control): B EDITED its prefix ('t26 prefix mine'): when A sends, B keeps it and reads 'Not sent. Another tab sent “…”', Send on",
