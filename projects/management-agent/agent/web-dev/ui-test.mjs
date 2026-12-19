@@ -6057,6 +6057,32 @@ await t3section("Task 25 (005-05): two kept messages (one from each tab) show on
 		JSON.stringify({ s0, s1, kept1 }));
 	await t25end(null);
 });
+await t3section("Task 25 (005-05, review): Restore to draft ends the kept id in storage at the click (no save delay), and a kept copy of a send that was then delivered ends with it", async () => {
+	t25log("restore ends at once; delivered ends");
+	// (a) Restore to draft: read storage in the SAME turn as the click: the kept id is ended there already, so another tab cannot
+	// restore it too in the 300 ms before a debounced save.
+	await t11page(); await wait(600);
+	const now = Date.now();
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "", ctx: [], at: ${now}, kept: [{ id: "t25-k-r", rid: "t25-r-r", at: ${now - 1000}, text: "t25 restore at once", ctx: [], why: "withdrawn" }] } })), true)`);
+	await go(T25_URL, 2500); await t25ops(null);
+	const at = await ev(`(() => { document.querySelector("#send-again").click(); const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? {}; return { kept: (o.kept ?? []).map((k) => k.id), ended: o.ended ?? [], text: o.text ?? null }; })()`);
+	check("Task 25 (review): Restore to draft writes at once: the kept id (and its source request id) is ended in storage and no longer kept, the restored text stored with it",
+		at.kept.length === 0 && at.ended.includes("t25-k-r") && at.ended.includes("t25-r-r") && at.text === "t25 restore at once", JSON.stringify(at));
+	await clearComposer(); await wait(400);
+	// (b) "Delivered": a kept copy of request R (another tab's refusal of a first attempt) beside the pending send R itself; R then
+	// arrives (the post seam makes this tab's mock know R and places it; the stream's lookup settles it accepted): the kept copy ends.
+	await t11page(); await wait(600);
+	const rid = "0000aaaa-0000-4000-8000-00000000d25d", n2 = Date.now();
+	await ev(`(localStorage.setItem("vmh-drafts", JSON.stringify({ ops: { text: "", ctx: [], at: ${n2}, pending: { request_id: "${rid}", text: "t25 delivered words", ctx: [], state: "unknown" },
+		kept: [{ id: "t25-k-d", rid: "${rid}", at: ${n2 - 1000}, text: "t25 delivered words", ctx: [], why: "refused", note: "not signed in" }] } })), true)`);
+	await go(T25_URL, 2500); await t25ops(null);
+	const d0 = await ev(T25_STATE);
+	await ev(`window.__mock.post("ops", "t25 delivered words", "${rid}")`); await wait(1500);
+	const d1 = await ev(T25_STATE), st = await ev(`(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? {}; return { kept: (o.kept ?? []).map((k) => k.id), ended: o.ended ?? [] }; })()`);
+	check("Task 25 (review): once the send of request R is delivered, a kept copy of R ends (ended in storage), so it is never offered to send again",
+		d0.send === "unknown" && d1.send === "accepted" && d1.sent === null && !d1.again && !d1.sendOff && st.kept.length === 0 && st.ended.includes(rid), JSON.stringify({ d0, d1, st }));
+	await t25end(null);
+});
 // ---- TASK 25 END ----------------------------------------------------------------------------------------------------------------
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
