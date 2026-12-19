@@ -255,5 +255,10 @@ export function initActivity() {
 	initDetail();
 	onLive((conv, live) => renderActivity(conv, live));
 	onEntries((conv, entries) => { for (const e of entries) noteDurable(conv, e); });
+	// Final review 2 (A2, ST-2): a parked tool's "waiting …" row reads the plans model (authority.js plansView), which changes without
+	// a live event (the approvals read that its change into sleeping asked for lands later, a list read fails or recovers): repaint
+	// the strip when the shared model changes ("vmh:shared", reviews.js plansChanged and runtime.js). Throttled like every paint (at
+	// most 4 a second), rows updated in place; nothing to repaint while no run is on show.
+	document.addEventListener("vmh:shared", () => { if (A.live?.busy) schedule(); });
 	hooks.activityStats = () => ({ paints: stats.paints, times: [...stats.times] }); // the mock-up's window.__mock.activityStats
 }
