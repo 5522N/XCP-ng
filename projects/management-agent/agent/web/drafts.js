@@ -44,9 +44,12 @@ const NAME_MAX = 200;
 /** Task 25: a kept message's id, its source request id and an ended id as stored: letters, digits, "-" and "_" (crypto.randomUUID's
  *  form and the legacy ids below); anything else in storage is dropped, never trusted. */
 const KEPT_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
-/** Task 25: at most this many ended ids per conversation (newest kept). An id older than that cannot still be shown in any tab: each
- *  end is one owner click (Discard, Edit, Restore to draft), and a tab re-reads its kept set from storage at every storage event and
- *  every save, so 200 ends are far past any open tab's view. */
+/** Task 25: at most this many ended ids per conversation (newest kept). Final review 2 (T6, Task 25 Minor 1): the budget is spent by
+ *  every owner end (Discard, Edit, Restore to draft: an id and its source request id) AND by every delivered send (composer.js accept
+ *  ends its request id, so another tab's kept copy of it ends too), so 200 ids are about 100 ends or 200 deliveries in one
+ *  conversation within the draft's 30 days. A tab re-reads its kept set from storage at every storage event and every save, so an
+ *  id that old is far past any open tab's view; a tab suspended across that many ends could in principle write an old kept message
+ *  back (accepted limit; ending a delivered id only when a kept copy of it exists would spend less, backlog). */
 export const ENDED_MAX = 200;
 /** Task 25: at most this many kept messages per conversation (a guard against hand-edited storage: each one needs a separate send
  *  that was withdrawn or refused, and Send is off while any is kept, so a real draft holds one or two). */
@@ -120,18 +123,22 @@ function cleanKept(k) {
 	return { id, ...(goodId(k.rid) ? { rid: k.rid } : {}), at: Number.isFinite(k.at) ? k.at : 0, text: k.text, ctx, why: k.why, ...(note ? { note } : {}) };
 }
 /** Kept messages oldest first (then by id), one per id and one per source request id (two tabs that each settled the same send keep
- *  ONE copy: the oldest), at most KEPT_MAX. */
-function orderKept(list) {
+ *  ONE copy: the oldest), at most KEPT_MAX. `gone` (a Set of ended ids, optional): a kept message whose id or source request id is in
+ *  it is left out BEFORE the cap (final review 2, T4: filtered after the cap, ended messages took places among the 50 and kept ones
+ *  past them were dropped, against "never drop a kept id that is not ended"). */
+function orderKept(list, gone = null) {
 	const sorted = [...list].sort((a, b) => (a.at - b.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 	const ids = new Set(), rids = new Set(), out = [];
 	for (const k of sorted) {
+		if (gone && (gone.has(k.id) || (k.rid && gone.has(k.rid)))) continue;
 		if (ids.has(k.id) || (k.rid && rids.has(k.rid))) continue;
 		ids.add(k.id); if (k.rid) rids.add(k.rid); out.push(k);
 	}
 	return out.slice(0, KEPT_MAX);
 }
-/** Task 25: a stored `kept` → a list of Kept (a pre-Task-25 single object is a list of one); unusable entries are dropped. */
-const keptList = (x) => orderKept((Array.isArray(x) ? x : x ? [x] : []).map(cleanKept).filter(Boolean));
+/** Task 25: a stored `kept` → a list of Kept (a pre-Task-25 single object is a list of one); unusable entries are dropped, and (T4)
+ *  those `gone` ends are left out before the cap. */
+const keptList = (x, gone = null) => orderKept((Array.isArray(x) ? x : x ? [x] : []).map(cleanKept).filter(Boolean), gone);
 /** Task 25: a stored `ended` → its usable ids, once each, newest last, at most ENDED_MAX. */
 function endedList(x) {
 	const seen = new Set(), out = [];
@@ -147,7 +154,7 @@ function endedList(x) {
  */
 export function mergeKept(local, stored) {
 	const ended = endedList([...(stored?.ended ?? []), ...(local?.ended ?? [])]), gone = new Set(ended);
-	const kept = keptList([...(local?.kept ?? []), ...(stored?.kept ?? [])]).filter((k) => !gone.has(k.id) && !(k.rid && gone.has(k.rid)));
+	const kept = keptList([...(local?.kept ?? []), ...(stored?.kept ?? [])], gone);
 	return { kept, ended };
 }
 /** Task 25: end kept message `id` of `state` ({ kept, ended }) → { kept, ended }: it leaves the set, and its id and its source request
@@ -168,7 +175,7 @@ function cleanDraft(d) {
 	// (Task 25: a kept message beside a pending send is kept too: two tabs may hold one each, and a kept id that is not ended is
 	// never dropped. Send itself stays off while any message is kept, ruling T22-K.)
 	const ended = endedList(d.ended), gone = new Set(ended);
-	const kept = keptList(d.kept).filter((k) => !gone.has(k.id) && !(k.rid && gone.has(k.rid)));
+	const kept = keptList(d.kept, gone);
 	if (kept.length) out.kept = kept;
 	if (ended.length) out.ended = ended;
 	if (goodId(d.accepted)) out.accepted = d.accepted;
@@ -233,12 +240,24 @@ export function createDrafts(store, now) {
 	};
 }
 
+/** Unicode format characters (general category Cf: the bidi embeddings, overrides and isolates U+202A-U+202E and U+2066-U+2069, the
+ *  marks U+200E, U+200F and U+061C, ZWJ and ZWNJ, the BOM, soft hyphens, tag characters …), in runs. */
+const FORMAT_RUNS = /\p{Cf}+/gu;
+/**
+ * Final review 2, C1 (SEC-1): a guest name as the console shows and sends it → a string in which every run of Unicode format
+ * characters is replaced by a VISIBLE escape, "⟨U+202E⟩" for one, "⟨U+202E U+2066⟩" for a run (one code each, in order). A name
+ * set in Xen Orchestra is untrusted: a right-to-left override would show the chip, the submitted line and the About line reordered
+ * (the model may read the line in yet another order). Escaped, never dropped: two names that differ only by such a character stay
+ * two different names. The escape holds no quote or backslash, so the About line's quoting is unchanged. Pure.
+ */
+export const visibleName = (s) => String(s ?? "").replace(FORMAT_RUNS, (run) => `\u27e8${[...run].map((ch) => `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`).join(" ")}\u27e9`);
 /** A chip as the About line names it (Task 20; fix round 1): its name QUOTED, then for a guest its full uuid:
  *  "web-01" (uuid <uuid>); a scope or an identity-unknown chip is the quoted name alone. A guest name is untrusted text, so it can
  *  neither leave the line nor forge the list: C0 and C1 controls, DEL and the line and paragraph separators (U+2028, U+2029) become
- *  spaces, and a " or \ in it is escaped with a backslash, so commas or "(uuid …)" inside a name stay inside its quotes. */
+ *  spaces, and a " or \ in it is escaped with a backslash, so commas or "(uuid …)" inside a name stay inside its quotes. Final
+ *  review 2 (C1): format characters are escaped visibly first (visibleName). */
 const aboutName = (c) => {
-	const n = String(c?.name ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/["\\]/g, (m) => `\\${m}`);
+	const n = visibleName(c?.name).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/["\\]/g, (m) => `\\${m}`);
 	return c?.uuid ? `"${n}" (uuid ${c.uuid})` : `"${n}"`;
 };
 /** The text a send POSTs: the context chips as a first line 'About: "a" (uuid …), "b" (uuid …)', then the owner's text. Send, Retry
@@ -306,22 +325,35 @@ export function chipMark(c, rows, loaded, check = "current") {
 }
 
 // ---- Task 24 (Codex 005-03, 005-04; ruling R5-D): recall and restore never smuggle or merge guest context ----------------------
+/** A guest uuid inside an About line ("(uuid <canonical uuid>)"). */
+const UUID_PART = "\\(uuid [0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\)";
+/** One name as aboutName writes it: quoted (a backslash escapes the next character), then a guest's uuid part. */
+const QUOTED_NAME = `"(?:[^"\\\\\\n]|\\\\.)*"(?: ${UUID_PART})?`;
+/** The first line wireText writes today: 'About: "a" (uuid …), "the host"', with its newline. */
+const GENERATED_QUOTED = new RegExp(`^About: ${QUOTED_NAME}(?:, ${QUOTED_NAME})*\\n`);
+/** The unquoted form before fix round 1 (Task 20): an About line naming at least one guest by its uuid, with its newline. */
+const GENERATED_UUID = new RegExp(`^About: [^\\n]*${UUID_PART}[^\\n]*\\n`);
 /**
- * The owner's own text of a message as the field may take it back (Up's recall, Restore to draft, Edit) → a string. Every LEADING
- * line that starts "About: " is dropped up to and including its newline: wireText always writes the About line as a first line
- * ending in a newline, so neither the generated line nor any uuid from it can reach the field. This drops today's quoted form, an
- * older unquoted one (another client's, or a send from before fix round 1) and the two About lines of an old double-About send alike
- * (the cheaper error: an owner who typed a first line starting "About: " themselves loses that line on recall). A lone "About: …"
- * with no newline cannot be a generated line (a send always carries text after it), so it is kept whole. Pure.
+ * The text of a TRANSCRIPT entry as Up may take it back (entryRecall: the CLI's, MCP's, another tab's or a reload's backlog; the entry
+ * carries no record of the chips it was sent with) → a string. Final review 2 (T1, Task 24 Minor 5; D2, Codex 006-02): with no
+ * structured provenance the console is conservative ONCE: a first line in a shape wireText writes is dropped, up to and including its
+ * newline: today's quoted form ('About: "web-01" (uuid …), "the host"') or the unquoted Task 20 form that names a guest by its uuid,
+ * so neither a generated line nor any uuid from it reaches the field (ruling R5-D). Anything else is the owner's own text and is kept
+ * whole: a first line "About: web-01 only", an unquoted names-only line (no uuid), a second line of any kind, and a lone "About: …"
+ * with no newline. This page's own sends and kept messages do not come here: they carry their chips, so typedOf removes exactly the
+ * line wireText wrote for them (ownRecall, Restore to draft, Edit). Pure.
  */
 export function recallText(text) {
-	let t = typeof text === "string" ? text : "";
-	while (t.startsWith("About: ") && t.includes("\n")) t = t.slice(t.indexOf("\n") + 1);
-	return t;
+	const t = typeof text === "string" ? text : "";
+	const m = GENERATED_QUOTED.exec(t) ?? GENERATED_UUID.exec(t);
+	return m ? t.slice(m[0].length) : t;
 }
 /** The text the owner typed for a pending or kept message `p` ({ text, ctx }): its wire text without the chips' "About:" line (moved
- *  here from composer.js in Task 24). A message stored before the About line quoted its names (fix round 1) does not start with
- *  today's form: its first line ("About: …") is cut at the newline instead. */
+ *  here from composer.js in Task 24). Final review 2 (D2, Codex 006-02): this is the structured provenance: only a message that
+ *  carried chips had a line generated, and exactly that line (wireText(ctx, "")) is removed, once; the rest is the owner's text,
+ *  returned exactly (an "About: …" line they typed included). A message stored before the About line quoted its names (fix round 1)
+ *  does not start with today's form: its first line ("About: …") is cut at the newline instead, once, and only when it carried chips.
+ *  With no chips nothing is removed. */
 export function typedOf(p) {
 	const text = typeof p?.text === "string" ? p.text : "", ctx = Array.isArray(p?.ctx) ? p.ctx : [];
 	const head = wireText(ctx, "");
@@ -330,13 +362,13 @@ export function typedOf(p) {
 }
 /**
  * A recall record (what Up brings back): { typed, ctx, entry?, own? }.
- *   ownRecall(p, entry)  a send made from THIS page (`p` its pending { text, ctx }): its typed text and copies of its own chips,
+ *   ownRecall(p, entry)  a send made from THIS page (`p` its pending { text, ctx }): its typed text exactly (typedOf: D2) and copies of its own chips,
  *                        rebuilt as chips so the removed and replaced checks judge them like any chip; `entry` = the transcript
  *                        entry id once the agent placed it (absent while it is out). `own` marks it.
  *   entryRecall(e)       a user entry the stream brought (the CLI's, MCP's, another tab's, or a fresh view's backlog after a reload):
  *                        its text without any leading About line and NO chips. Transcript text is untrusted: it never mints chips.
  */
-export const ownRecall = (p, entry) => ({ typed: recallText(typedOf(p)), ctx: (Array.isArray(p?.ctx) ? p.ctx : []).map((c) => ({ ...c })), own: true, ...(Number.isSafeInteger(entry) ? { entry } : {}) });
+export const ownRecall = (p, entry) => ({ typed: typedOf(p), ctx: (Array.isArray(p?.ctx) ? p.ctx : []).map((c) => ({ ...c })), own: true, ...(Number.isSafeInteger(entry) ? { entry } : {}) });
 export const entryRecall = (e) => ({ typed: recallText(e?.text), ctx: [], ...(Number.isSafeInteger(e?.id) ? { entry: e.id } : {}) });
 /**
  * Which recall record Up should hold after `next` arrives, given the one it holds (`prev`) → a record. The stream's echo of this page's
