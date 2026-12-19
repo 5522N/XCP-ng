@@ -188,6 +188,10 @@ const LINES = {
 	// (about 22 characters a line at 1440 px): the quoted words are cut (quoteShort) and the whole of them is in the line's title.
 	sentElsewhere: "Sent from another tab",
 	sentElsewhereFull: (t) => `Sent from another tab: “${t}”. This tab had no edits of its own, so its field was cleared and Enter sends nothing; Up recalls it`,
+	// (Fix round 5, Codex 008-01, ruling R8-A: Up in a field settled by another tab's send puts the words back as an ordinary
+	// unsent draft; the settlement's "Enter sends nothing" must go from every surface, and the line says what Send will now do)
+	recalled: "Recalled · Send sends it again",
+	recalledFull: "Recalled into this field: Send (or Enter) sends these words again as a new message, with a new request",
 	notSent: (short) => `Not sent. Another tab sent ${short}`,
 	notSentFull: (t) => `Not sent: this tab's draft differs from what another tab sent (“${t}”), so it was not sent; it stays here and Send sends it as a new request`,
 	// (R7-A rule 3, Codex 007-02: a conflict this tab found at its save: the other tab's draft is kept, never replaced silently)
@@ -466,6 +470,7 @@ function lineFor(state, ck, d) {
 	const o = outcome.get(conv);
 	if (state === "accepted") return one(LINES.accepted);
 	// (Task 26, R7-A: another tab's accepted send, said against THIS page's draft: the same one cleared, or a different one kept)
+	if (o === "recalled") return { text: LINES.recalled, full: LINES.recalledFull, wrap: true, bad: false };
 	if (o === "elsewhere") return { text: LINES.sentElsewhere, full: LINES.sentElsewhereFull(quoteFull(elsewhereText.get(conv))), wrap: true, bad: false };
 	if (o === "notsent") return { text: LINES.notSent(quoteShort(elsewhereText.get(conv))), full: LINES.notSentFull(quoteFull(elsewhereText.get(conv))), wrap: true, bad: true };
 	if (o === "parked") return { text: LINES.parkedNotice, full: LINES.parkedNoticeFull, wrap: true, bad: false };
@@ -1144,6 +1149,10 @@ export function initComposer() {
 			// (Task 26, R7-B: a line left out of a transcript recall is shown, with "Put it back"; structured recall leaves none out)
 			d.omit = typeof rec.omitted === "string" && rec.omitted ? rec.omitted : null;
 			followRenames(d); checkGuests(conv);
+			// (Fix round 5, R8-A: the field is no longer settled. The "elsewhere" guidance said Enter sends nothing; it gives way to
+			// "Recalled · Send sends it again" on the line, its title and both descriptions (all built from lineFor). Typing instead
+			// of Up already retires it: the input listener deletes the outcome. Other outcomes are left as they were.)
+			if (outcome.get(conv) === "elsewhere") outcome.set(conv, "recalled");
 			scheduleSave(conv); paintChips(); paintState(); grow();
 			P.setSelectionRange(P.value.length, P.value.length);
 		}
