@@ -5,6 +5,7 @@
 // collected too.
 import { test, checks } from "../../lib/fixtures.mjs";
 import { expect } from "@playwright/test";
+import { uiHelpers } from "../../lib/ui-helpers.mjs";
 
 test("served console under the CSP; the collector reports a planted inline style", checks("pw self-test: the per-worker dev server serves the console (29 fleet rows)", "pw self-test: a clean served load reports no problems", "pw self-test: a planted inline style attribute is reported as a CSP problem"), async ({ con, served, problems, check, checkPoll }) => {
 	await con.goUrl(served.url("/"));
@@ -30,4 +31,22 @@ test("the collector sees exceptions, console errors and dialogs, in a second tab
 	await checkPoll("pw self-test: a second tab's exception is collected with its tab label", () => problems.some((x) => /^tab B exception: .*pw-selftest-tabB/.test(x)), true, { detail: () => problems.join(" | ") });
 	await b.close();
 	expect(problems.length).toBeGreaterThanOrEqual(3);
+});
+
+test("the shared helpers drive the composer and a second tab", checks("pw self-test: t11page leaves ops on show with an empty composer", "pw self-test: t25tab opens a second tab of the same profile that sees A's stored draft", "pw self-test: keyMod Meta+K opens the palette and viewNow reads the view"), async ({ con, context, check, checkPoll }) => {
+	const h = uiHelpers(con, { context });
+	await h.t11page();
+	const s0 = await h.t11();
+	check("pw self-test: t11page leaves ops on show with an empty composer", s0.conv === "ops" && s0.value === "", JSON.stringify(s0));
+	await h.t11type("pw-selftest draft");
+	await con.wait(600); // measures: the composer saves a draft 300 ms after input
+	const b = await h.t25tab();
+	await b.go(h.T25_URL);
+	await h.t25ops(b);
+	await checkPoll("pw self-test: t25tab opens a second tab of the same profile that sees A's stored draft", () => b.ev(`document.querySelector("#prompt").value`), "pw-selftest draft");
+	await h.t25end(b);
+	await h.blur(); await h.keyMod("k", 4);
+	const shown = await con.ev(`!document.querySelector("#palette").hidden`);
+	await con.insertText("watch"); await con.wait(200); await con.key("Enter");
+	await checkPoll("pw self-test: keyMod Meta+K opens the palette and viewNow reads the view", async () => shown && (await h.viewNow()) === "watch", true);
 });

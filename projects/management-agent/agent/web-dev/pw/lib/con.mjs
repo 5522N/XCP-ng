@@ -35,7 +35,7 @@ export function makeCon(page) {
 		await page.goto(u.href);
 		if (ready && await page.evaluate(() => !!window.__mock?.pollRuns)) await waitReady(page, quietMs);
 	};
-	const key = (k) => page.keyboard.press(k);
+	const key = (k) => page.keyboard.press(k === " " ? "Space" : k);
 	return {
 		page, ev, go, goUrl, key, wait, MOCK,
 		insertText: (t) => page.keyboard.insertText(t),
