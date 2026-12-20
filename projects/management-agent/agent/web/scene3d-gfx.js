@@ -865,7 +865,7 @@ export function createScene(THREE, mount, hooks) {
 	const locMat = reg("ink", new THREE.MeshBasicMaterial({ fog: false, side: THREE.DoubleSide, depthWrite: false }), "line"); locMat.userData.forceTransparent = true; locMat.transparent = true;
 	const locRing = new THREE.Mesh(SETTLE_RING, locMat); locRing.renderOrder = 2; locRing.position.y = 0.06;
 	const locFx = new THREE.Group(); locFx.add(locRing); locFx.visible = false; G.fx.add(locFx);
-	let locAnim = null, locPlays = 0, locKey = null;
+	let locAnim = null, locPlays = 0, locKey = null, locDrawn = false; // (locDrawn: whether the last DRAWN frame showed it)
 	/** Play the locate ring once on a guest's block ("vm:<id>"); false when that guest has no block. */
 	function locate(k) {
 		const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null;
@@ -915,7 +915,8 @@ export function createScene(THREE, mount, hooks) {
 		}
 		// Locate (Task 5): closing in, holding, fading out; the loop runs only while it plays.
 		const lr = locAnim ? vms.get(locAnim.key.slice(3)) : null;
-		if (locAnim && (!lr || lr.dying || now - locAnim.t0 >= LOCATE.inMs + LOCATE.outMs)) locAnim = null;
+		// (on the frame it ends, one more frame is drawn without it: under reduced motion the last drawn frame held it at full strength)
+		if (locAnim && (!lr || lr.dying || now - locAnim.t0 >= LOCATE.inMs + LOCATE.outMs)) { locAnim = null; if (locFx.visible) moving = true; }
 		locFx.visible = Boolean(locAnim);
 		if (locAnim) {
 			const t = now - locAnim.t0, kin = still ? 1 : ease4(Math.min(1, t / LOCATE.inMs)), kout = still ? 0 : Math.max(0, (t - LOCATE.inMs) / LOCATE.outMs);
@@ -1027,7 +1028,7 @@ export function createScene(THREE, mount, hooks) {
 		const interacting = now - lastInteract < 1500 || drag;
 		const animate = nParts > 0 || flowing || moving || interacting || fx.length;
 		if (dirty || moving || interacting || (animate && now - lastDraw >= 32)) {
-			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false; drawnTotal++;
+			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false; drawnTotal++; locDrawn = locFx.visible;
 			hooks.onFrame(api);
 			frames++; if (now - fpsT0 > 1000) { fps = (frames * 1000) / (now - fpsT0); frames = 0; fpsT0 = now; }
 		}
@@ -1095,7 +1096,7 @@ export function createScene(THREE, mount, hooks) {
 	const api = {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
 		setDim, locate, // (Atlas phase 3 Task 5)
-		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim) }),
+		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim), drawnVisible: locDrawn }),
 		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },
 		look: (k) => looks.get(k) ?? null, // (Atlas Task 21)
 		// (Atlas phase 3 Task 4: read-only views for the dev test and the toolbar) the camera's pose and its world matrix as last drawn (16

@@ -219,11 +219,6 @@ function mount() {
 	const btn = (id, text, title, onclick) => h("button", { type: "button", class: "btn ghost s3-btn", id, title, onclick }, text);
 	const bar = h("div", { class: "s3-bar" },
 		h("span", { class: "label muted s3-caption", id: "s3-caption", text: "3d · environment" }),
-		// (Atlas phase 3 Task 5) the focus in force, in words (the fleet filter's count, whose connections), with a button that ends Show
-		// connections (as Esc on the map does); hidden with no focus. The urgent chip (shell.js) is placed after it.
-		h("span", { class: "s3-focus", id: "s3-focus", hidden: true, role: "status" }, h("span", { class: "s3-focus-t" }),
-			h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" })),
-		h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" }),
 		h("div", { class: "grow" }),
 		// Atlas phase 3 Task 4 (design §14 P3-3): the camera presets, one segmented group; Angle is the framed default (the old "reset
 		// view": key 0 still resets to it), P cycles them while focus is on the map (ruling P3-K). Each eases there over 620 ms.
@@ -240,7 +235,14 @@ function mount() {
 		btn("s3-legend-btn", "legend", "Show or hide the legend", () => {
 			if (fullBand()) { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); } else { S.legendBand = !S.legendBand; savePref("vmh-3d-legend-band", S.legendBand); }
 			bandChanged();
-		}));
+		}),
+		// (Atlas phase 3 Task 5) a second row of the band's header, shown only while a focus mode is on, so the toolbar's first row stays
+		// as it was: the focus in force in words (what dims the map, how many guests are in focus) with × to end Show connections (as Esc
+		// on the map does), and the slot where shell.js puts the urgent chip.
+		h("div", { class: "s3-focusrow", id: "s3-focusrow", hidden: true },
+			h("span", { class: "s3-focus", id: "s3-focus", role: "status" }, h("span", { class: "s3-focus-t" }),
+				h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" })),
+			h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" })));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !legendOn(), "aria-label": "Legend" },
 		h("div", { class: "label muted", text: "markers" }),
 		h("div", { class: "s3-leg-grid" }, LOOK_MARKS.map(([, g, w, level, why]) => h("div", { class: `s3-leg ${level === "muted" ? "muted" : level === "attention" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
@@ -344,7 +346,7 @@ function applyFocus() {
 		const connRow = f.conn ? fleet.rows.find((r) => sceneId(r) === f.conn) : null;
 		const nIn = [...f.inFocus].filter((k) => !k.startsWith("net:")).length;
 		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
-		line.hidden = !f.active;
+		const row = $("#s3-focusrow"); if (row && row.hidden !== !f.active) { row.hidden = !f.active; S.gfx?.kick(); } // (the labels' top bound moves)
 		const t = line.querySelector(".s3-focus-t"); if (t && t.textContent !== `focus · ${words.join(" · ")}`) t.textContent = `focus · ${words.join(" · ")}`;
 		const x = line.querySelector("button"); if (x) x.hidden = !connRow;
 	}
@@ -371,8 +373,6 @@ export function urgentFocus() {
 	const f = focusNow(); // (fresh each time: the chip is painted on its own triggers, the band collapsed included)
 	return { active: f.active, items: f.outside, words: urgentWords(f.outside.length) };
 }
-/** Recompute the focus (the chip's own refresh, e.g. after a fleet read with the band collapsed): never draws a frame by itself. */
-export function refreshFocus() { applyFocus(); return urgentFocus(); }
 /**
  * Show an urgent guest from the chip's list (R9-C): the band is shown if it was collapsed, and the locate ring closes in on the guest's
  * block. Nothing else changes: not the focus, not the workspace selection (no Inspector, no Agent draft), not the camera.
@@ -382,9 +382,15 @@ export function refreshFocus() { applyFocus(); return urgentFocus(); }
 export async function showUrgentGuest(id) {
 	if (document.body.dataset.band === "collapsed") hooks.setSceneBand?.("shown");
 	await renderScene3d(); // mounts and draws when the band was collapsed (a no-op refresh otherwise)
-	const ok = Boolean(S.gfx?.locate(`vm:${id}`));
+	// (ruling T5-C a) the guest must be in view after the owner's click. When its block is off the stage (the owner orbited, panned or
+	// zoomed away), the camera eases to the framed Angle preset, which holds every guest, as the Angle button does (the owner's own
+	// action: data never moves the camera). A guest already on screen leaves the camera exactly where it is.
+	const k = `vm:${id}`, st = $("#s3-stage"), frow = $("#s3-focusrow"), top = ($("#tab-3d .s3-bar")?.offsetHeight ?? 0) + (frow && !frow.hidden ? frow.offsetHeight : 0);
+	const onStage = () => { const b = S.gfx?.blockRect(k); return Boolean(b && st && b.cx > 0 && b.cx < st.clientWidth && b.cy > top && b.cy < st.clientHeight); };
+	if (S.gfx && S.rowBySid?.has(id) && !onStage()) { applyPreset("angle", PRESET_MS); await new Promise((r) => setTimeout(r, reduced() ? 60 : PRESET_MS + 80)); }
+	const ok = Boolean(S.gfx?.locate(k));
 	// the keyboard's place moves to the guest's label (it shows, with the hover outline, and a screen reader reads its state words)
-	if (ok) S.labels.get(`vm:${id}`)?.focus({ preventScroll: true });
+	if (ok) S.labels.get(k)?.focus({ preventScroll: true });
 	const r = fleet.rows.find((x) => sceneId(x) === id);
 	const live = $("#s3-live"); if (live && r) live.textContent = ok ? `Located ${r.name} on the map.` : `${r.name} is not on the map.`;
 	return ok;
@@ -955,6 +961,9 @@ function onFrame(g) {
 	// Pass 2: place in priority order; a label that would cover a placed LABEL in each of its slots is hidden, and a guest's joins a
 	// counted group (scene3d-look.js placeLabels). The hovered, focused or open label, and an urgent (fault) guest's (R9-C), always show.
 	const top = $("#tab-3d .s3-bar")?.offsetHeight ?? 40; // (the toolbar floats over the stage's top edge)
+	// (Atlas phase 3 Task 5) the focus row hangs under the toolbar's right end while a focus mode is on: a hard obstacle, as the pointer's
+	// spot, so no label (the host's plate included) lands under it, and the rest of the stage's top keeps its labels where they were
+	{ const fr = $("#s3-focusrow"); if (fr && !fr.hidden) { const a = fr.getBoundingClientRect(), o = stage.getBoundingClientRect(); obstacles.push({ key: "focusrow", x0: a.left - o.left, x1: a.right - o.left, y0: a.top - o.top, y1: a.bottom - o.top, hard: true }); } }
 	const bounds = { x0: 4, y0: top + 2, x1: W - 4, y1: H - 4 };
 	const plate = placePlateItem(g, items, bounds);
 	const { shown, groups, offset, placed } = placeLabels(items, obstacles, bounds);
