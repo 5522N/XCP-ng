@@ -441,6 +441,7 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 	preset: S.gfx ? { current: S.gfx.presetNow(), last: S.gfx.presetInfo() } : null,
 	hover: S.gfx?.hoverLook?.() ?? null,
 	ring: S.gfx?.ringLook?.() ?? null,
+	drawn: S.gfx?.drawn?.() ?? null, // (frames drawn since the scene started: the tooltip-age check proves a window drew none)
 	// (Atlas phase 3 Task 3: the tower host: its model (scene3d-host.js hostModel) and its look as built (scene3d-gfx.js look("c:host"):
 	// kind, cage, hatched, slabs, slots, fans, zones), and the plate's words as rendered; read only)
 	host: (() => { const m = hostNow(); return { cage: m.cage, disks: m.disks, fans: m.fans, tint: m.tint, readAtWords: m.readAtWords, read: S.hw.ok, look: S.gfx?.look?.("c:host") ?? null, plate: $("#s3-host-plate")?.textContent ?? null }; })(),
@@ -514,6 +515,7 @@ function paintPlate() {
 function paintAges() {
 	paintPlate(); // (Atlas phase 3 Task 3: the host plate's words, its last-read time included)
 	fillList(); // (Atlas phase 3 Task 4: the open list's ages follow the clock; cells change only when their words do)
+	paintTip(); // (and a guest's tooltip, whose reading carries its age)
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
 		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(sceneId(r)) : null;
@@ -871,6 +873,11 @@ function onFrame(g) {
 	const lp = $("#s3-leaders path"); if (lp && lp.getAttribute("d") !== leaders) lp.setAttribute("d", leaders);
 	syncFolds(groups, items, placed, obstacles);
 	if (S.card) placeCard();
+	paintTip();
+}
+/** The tooltip under the pointer (each drawn frame, and from the 1 s clock: Atlas phase 3 Task 4, so a still tooltip's age follows the
+ *  clock while no frame is drawn, as under reduced motion; it draws no frame itself, so true idle holds). */
+function paintTip() {
 	const tip = $("#s3-tip");
 	// Tooltip under the pointer: a flow's title, or a component's one-line status (the same words as its button's name).
 	// (Task 21: a VM's tooltip adds its sample's age or "no sample", live: see statsNote)

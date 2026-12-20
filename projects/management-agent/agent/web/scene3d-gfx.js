@@ -814,11 +814,15 @@ export function createScene(THREE, mount, hooks) {
 	const selRing = new THREE.Mesh(SETTLE_RING, ringMat), selPool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), poolMat);
 	selRing.renderOrder = 2; selPool.renderOrder = 1; selRing.position.y = 0.05; selPool.position.y = 0.02;
 	const ringFx = new THREE.Group(); ringFx.add(selPool, selRing); ringFx.visible = false; G.fx.add(ringFx);
-	let ringAnim = null, ringPlays = 0, ringScale = 1, ringOpacity = 1; // ringAnim: { t0 } while settling; ringPlays: animated plays so far
-	/** The selection changed (setSelected): a guest selected now gets its ring, settling once unless motion is reduced. */
+	// ringAnim: { t0 } while settling; ringPlays: animated plays so far; ringGuest: the guest the ring last played for (a play is per
+	// selection CHANGE: a component's or a lane's card takes the scene's accent while it is open, and closing it hands the accent back to
+	// the same guest, which must not play the ring a second time)
+	let ringAnim = null, ringPlays = 0, ringScale = 1, ringOpacity = 1, ringGuest = null;
+	/** The scene's selection changed (setSelected): a guest newly selected gets its ring, settling once unless motion is reduced. */
 	function ringFor(k) {
-		ringAnim = null;
-		if (!k?.startsWith("vm:")) return;
+		if (!k) { ringAnim = null; ringGuest = null; return; } // nothing selected: the next guest selected plays again
+		if (!k.startsWith("vm:") || k === ringGuest) return;    // a card's interlude, or back to the same guest: no play
+		ringGuest = k; ringAnim = null;
 		if (!hooks.reducedMotion()) { ringAnim = { t0: performance.now() }; ringPlays++; }
 	}
 	/** Place and style both overlays for this frame (`now`: the frame's clock); true while either still moves (a fade or the settle). */
@@ -926,6 +930,7 @@ export function createScene(THREE, mount, hooks) {
 	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 2600, "muted", 0.02); kick(); }
 
 	// ---- loop ------------------------------------------------------------------------------------------------------------
+	let drawnTotal = 0; // (Atlas phase 3 Task 4: every frame drawn since start; the dev test proves a window drew none)
 	let running = false, raf = 0, last = 0, lastDraw = 0, dirty = true, frameMs = 0, frames = 0, fpsT0 = 0, fps = 0;
 	function kick() { dirty = true; if (running && !raf) raf = requestAnimationFrame(frame); }
 	function frame(now) {
@@ -955,7 +960,7 @@ export function createScene(THREE, mount, hooks) {
 		const interacting = now - lastInteract < 1500 || drag;
 		const animate = nParts > 0 || flowing || moving || interacting || fx.length;
 		if (dirty || moving || interacting || (animate && now - lastDraw >= 32)) {
-			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false;
+			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false; drawnTotal++;
 			hooks.onFrame(api);
 			frames++; if (now - fpsT0 > 1000) { fps = (frames * 1000) / (now - fpsT0); frames = 0; fpsT0 = now; }
 		}
@@ -1029,6 +1034,7 @@ export function createScene(THREE, mount, hooks) {
 		// the selection ring (plays = animated settles so far) and a block's pose (its y and vertical scale: hover never lifts it)
 		cameraPose: () => ({ theta: cam.theta, phi: cam.phi, radius: cam.radius, target: cam.target.toArray(), matrix: camera.matrixWorld.elements.map((v) => Math.round(v * 1e5) / 1e5) }),
 		presetNow: () => presetNow,
+		drawn: () => drawnTotal,
 		presetInfo: () => (presetLast ? { ...presetLast } : null),
 		hoverLook: () => ({ key: hoverKey?.startsWith("vm:") ? hoverKey : null, outline: hovFx.visible && Boolean(hoverKey?.startsWith("vm:")), geometry: hovEdges.geometry.type, opacity: Math.round(hovBracketMat.opacity * 1000) / 1000 }),
 		ringLook: () => ({ key: selKey?.startsWith("vm:") ? selKey : null, visible: ringFx.visible, plays: ringPlays, animating: Boolean(ringAnim), scale: ringScale, opacity: ringOpacity }),

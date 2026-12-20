@@ -744,6 +744,8 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	// lands every 10 s and redraws, which would repaint the tooltip anyway; up to four windows of 1.3 s are tried.
 	const ta = JSON.parse(await ev(`(async () => { const tm = () => document.querySelector("#s3-tip:not([hidden]) .tm")?.textContent ?? null; let r = null;
 		for (let i = 0; i < 4; i++) {
+			// (the tooltip first shows the unshifted time: the 1 s clock repaints it within 1.1 s, so a paint left from a shifted window is gone)
+			await new Promise((res) => setTimeout(res, 1100));
 			const n0 = window.__mock.sceneStats?.()?.drawn;
 			const a = tm(); window.__mock.shiftClock(20_000); await new Promise((res) => setTimeout(res, 1300)); const b = tm(); window.__mock.shiftClock(-20_000);
 			const n1 = window.__mock.sceneStats?.()?.drawn, drew = typeof n0 !== "number" || n1 !== n0;
@@ -752,8 +754,9 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 			await new Promise((res) => setTimeout(res, 300));
 		}
 		return JSON.stringify(r); })()`));
-	const ageOf = (t) => { const m = /· (\d+) (s|min) old$/.exec(t ?? ""); return m ? Number(m[1]) * (m[2] === "min" ? 60 : 1) : null; };
-	check("P3 T4: under reduced motion a still tooltip's age follows the clock with no frame drawn (20 s later it says so)", ta?.drew === false && ageOf(ta.tmA) !== null && ageOf(ta.tmB) !== null && ageOf(ta.tmB) - ageOf(ta.tmA) >= 19, J4(ta));
+	// (an age past a minute is said in whole minutes, rounded down: its upper bound is the minute plus 59 s)
+	const ageOf = (t, top = false) => { const m = /· (\d+) (s|min) old$/.exec(t ?? ""); return m ? Number(m[1]) * (m[2] === "min" ? 60 : 1) + (top && m[2] === "min" ? 59 : 0) : null; };
+	check("P3 T4: under reduced motion a still tooltip's age follows the clock with no frame drawn (20 s later it says so)", ta?.drew === false && ageOf(ta.tmA) !== null && ageOf(ta.tmB) !== null && ta.tmB !== ta.tmA && ageOf(ta.tmB, true) - ageOf(ta.tmA) >= 19, J4(ta));
 	await mv(5, 5, 300);
 	await send("Emulation.setEmulatedMedia", { features: [] }); await wait(400);
 	// (review of the build) the ring plays once per selection CHANGE: a component's card (it takes the scene's accent while open) and
