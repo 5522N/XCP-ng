@@ -180,6 +180,7 @@ const bump = (m, k, n = 1) => m.set(k, (m.get(k) ?? 0) + n);
 if (useBaseline) {
 	// EXACT names as a multiset: each printed name must be declared as often as the old run printed it (loop variants included).
 	const B = JSON.parse(readFileSync(BASELINE, "utf8"));
+	const tot = { want: 0, ported: 0, kinds: {} }; // the summary line over both projects
 	for (const project of Object.keys(SUITES)) {
 		const ents = B.entries.filter((e) => e.project === project);
 		const inR = (e) => !RANGES.length || RANGES.some((r) => basename(r.file) === e.file && e.line >= r.from && e.line <= r.to);
@@ -209,7 +210,11 @@ if (useBaseline) {
 		console.log(`   old: ${wantN} checks printed (${wantR.size} names); ported ${ported} (${wantN ? ((100 * ported) / wantN).toFixed(1) : "0"} %)`);
 		for (const l of out) console.log(l);
 		bad += out.length;
+		tot.want += wantN; tot.ported += ported;
+		for (const l of out) { const k = l.trim().split(" ")[0].toLowerCase(); tot.kinds[k] = (tot.kinds[k] ?? 0) + 1; }
 	}
+	const fmt = (x) => x.toLocaleString("en-GB");
+	console.log(`parity: ${RANGES.length ? "slice" : "whole port"} ${fmt(tot.ported)} of ${fmt(tot.want)} ported, ${["missing", "short", "over", "extra", "outside"].map((k) => `${tot.kinds[k] ?? 0} ${k}`).join(", ")}`);
 	console.log(bad ? `parity: ${bad} differences` : "parity: OK for the selected slice");
 	process.exit(Math.min(bad, 255));
 }
