@@ -95,9 +95,12 @@ test("explain: the sbx-alpha-03 panel from open to close (text only, lesson, pro
 	await con.clearComposer(); // (Atlas Task 11: the field, the chips and the stored drafts)
 	await ev(`(() => { const n = document.querySelector("#ex-panel .ex-note"); n.value = "it was a drill"; return true; })()`);
 	await ev(`document.querySelector('#ex-panel .ex-rate button[data-rating="wrong"]').click(), true`);
-	await checkPoll("explain: rating 'wrong' with a note is sent (rate {rating, note}) and the button shows pressed",
-		async () => (await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/rate")).map((x) => x.body))`)) === JSON.stringify([{ rating: "wrong", note: "it was a drill" }])
-			&& (await ev(`document.querySelector('#ex-panel .ex-rate button[data-rating="wrong"]').getAttribute("aria-pressed")`)) === "true", true);
+	// An EXACT request list (one rate, no second): settle (the button pressed), then the runner's 600 ms in which a second rate would be sent; one read.
+	await expect.poll(() => ev(`document.querySelector('#ex-panel .ex-rate button[data-rating="wrong"]').getAttribute("aria-pressed")`)).toBe("true");
+	await con.wait(600);
+	check("explain: rating 'wrong' with a note is sent (rate {rating, note}) and the button shows pressed",
+		(await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/rate")).map((x) => x.body))`)) === JSON.stringify([{ rating: "wrong", note: "it was a drill" }])
+		&& (await ev(`document.querySelector('#ex-panel .ex-rate button[data-rating="wrong"]').getAttribute("aria-pressed")`)) === "true");
 	await ev(`(document.querySelector("#ex-ask-text").focus(), true)`); await con.insertText("draft kept over a repaint");
 	await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`);
 	await expect.poll(() => ev(`document.body.dataset.tab`)).toBe("backups");
@@ -107,8 +110,9 @@ test("explain: the sbx-alpha-03 panel from open to close (text only, lesson, pro
 	check("explain: the open panel, its answer and the follow-up draft survive a repaint of the Watch tab",
 		(await ev(`${exRow("sbx-alpha-03 probed")}.nextElementSibling?.id`)) === "ex-panel" && (await ev(`document.querySelector("#ex-ask-text")?.value`)) === "draft kept over a repaint" && (await exPanel(".ex-verdict")) === "ACT");
 	await ev(`document.querySelector("#ex-ask").click(), true`);
-	await checkPoll("explain: a follow-up question is sent to the item's route (ask {text}) and shows as waiting", async () => (await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/ask")).map((x) => x.body))`)) === JSON.stringify([{ text: "draft kept over a repaint" }])
-		&& /waiting for an answer/.test(await exPanel(".ex-asks")) && (await ev(`document.querySelector("#ex-ask-text").value`)) === "", true, { intervals: [50] });
+	await con.wait(400); // measures: an EXACT request list (one ask): the runner's 400 ms, inside the 3 s before the answer replaces "waiting"
+	check("explain: a follow-up question is sent to the item's route (ask {text}) and shows as waiting", (await ev(`JSON.stringify(window.__mock.explainLog.filter((x) => x.path.endsWith("/ask")).map((x) => x.body))`)) === JSON.stringify([{ text: "draft kept over a repaint" }])
+		&& /waiting for an answer/.test(await exPanel(".ex-asks")) && (await ev(`document.querySelector("#ex-ask-text").value`)) === "");
 	// (the runner's own bounded loop, 5 s, is the poll's timeout)
 	await checkPoll("explain: the follow-up's answer arrives by polling (every 3 s while one waits)", async () => /the agent would answer here/.test(await exPanel(".ex-asks") ?? ""), true,
 		{ timeout: 5000, detail: async () => `${await exPanel(".ex-asks")} | connected ${await ev(`!!document.querySelector("#ex-panel")?.isConnected`)}` });
@@ -212,7 +216,10 @@ test("explain chart: bands, the rise marker, their [?], highlights, the X key, a
 	await ev(`document.querySelector('#hw-trends .ch-ex[data-key^="rise:"]').dispatchEvent(new MouseEvent("click", { bubbles: true })), true`);
 	await checkPoll("explain chart: the rise's [?] opens the same answer as its feed line (NOTHING)", async () => /^rise:/.test(await ev(`document.querySelector("#ex-panel")?.dataset.key ?? ""`)) && (await exPanel(".ex-verdict")) === "NOTHING", true);
 	await ev(`(() => { const s = document.querySelector("#hw-trends .trend-pick"); s.value = s.options[1].value; s.dispatchEvent(new Event("change")); return true; })()`);
-	await checkPoll("explain chart: a VM's chart has no bands, no [?] and no stale panel", () => ev(`document.querySelectorAll("#hw-trends rect.ch-band, #hw-trends .ch-ex, #ex-panel").length`), 0);
+	// A "has none" check: settle (the VM's lines drawn), then the runner's 900 ms in which a late band, [?] or panel would come back; one read.
+	await expect.poll(() => ev(`[...document.querySelectorAll("#hw-trends path.ch-line")].every((p) => /^vm\./.test(p.dataset.series)) && document.querySelectorAll("#hw-trends path.ch-line").length > 0`)).toBe(true);
+	await con.wait(900);
+	check("explain chart: a VM's chart has no bands, no [?] and no stale panel", (await ev(`document.querySelectorAll("#hw-trends rect.ch-band, #hw-trends .ch-ex, #ex-panel").length`)) === 0);
 });
 
 // Pictures for a task report when UI_SHOT_DIR is set (no checks: the runner took them after the chart block).

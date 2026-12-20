@@ -80,17 +80,24 @@ test("motion and the 3D scene: particles, the toolbar button, . again, prefers-r
 		{ timeout: 15_000, detail: () => JSON.stringify(s3) });
 	check("theme: the 3D palette reads every Atlas token (no colour fell back to muted)", (await ev(`document.querySelector("#s3-stage")?.dataset.paletteMiss ?? "unset"`)) === "", await ev(`document.querySelector("#s3-stage")?.dataset.paletteMiss ?? "unset"`));
 	await ev(`document.querySelector("#s3-motion").click(), true`);
-	await checkPoll("motion: the 3D toolbar's motion button drives the global switch, and off draws no particles",
-		async () => { s3 = await s3stats(ev); return (await motionNow(ev)) === "off" && (await ev(`window.__mock.reducedMotion()`)) === true && s3?.particles === 0 && /off/.test(await ev(`document.querySelector("#s3-motion").textContent`)); }, true,
-		{ detail: () => JSON.stringify(s3) });
+	// "off draws no particles": settle (the switch is off), then the runner's 1.5 s of frames in which a particle would be drawn, then one read.
+	await expect.poll(() => motionNow(ev)).toBe("off");
+	await con.wait(1500);
+	s3 = await s3stats(ev);
+	check("motion: the 3D toolbar's motion button drives the global switch, and off draws no particles",
+		(await motionNow(ev)) === "off" && (await ev(`window.__mock.reducedMotion()`)) === true && s3?.particles === 0 && /off/.test(await ev(`document.querySelector("#s3-motion").textContent`)), JSON.stringify(s3));
 	await key(".");
 	await checkPoll("motion: . turns it back on and the 3D button says so", async () => (await motionNow(ev)) === "on" && /motion · on/.test(await ev(`document.querySelector("#s3-motion").textContent`)), true);
 	await page.emulateMedia({ reducedMotion: "reduce" });
 	await con.go("#theme=atlas&tab=3d&focus=1");
-	await expect.poll(() => s3stats(ev), { timeout: 15_000 }).not.toBe(null); // (the scene has drawn: the runner's 4.5 s settle)
-	await checkPoll("motion: prefers-reduced-motion (Emulation.setEmulatedMedia) makes reducedMotion() true and the 3D scene draws no particles",
-		async () => { s3 = await s3stats(ev); return (await ev(`window.__mock.reducedMotion()`)) === true && s3?.particles === 0 && /system/.test(await ev(`document.querySelector("#s3-motion").textContent`)); }, true,
-		{ detail: () => JSON.stringify(s3) });
+	// "draws no particles" is true at the first frame, so this is a measured wait, not a poll: the scene has drawn, then frames run
+	// for the rest of the runner's 4.5 s in which a particle would be drawn; then one read.
+	const t0 = Date.now();
+	await expect.poll(() => s3stats(ev), { timeout: 15_000 }).not.toBe(null);
+	await con.wait(Math.max(0, 4500 - (Date.now() - t0)));
+	s3 = await s3stats(ev);
+	check("motion: prefers-reduced-motion (Emulation.setEmulatedMedia) makes reducedMotion() true and the 3D scene draws no particles",
+		(await ev(`window.__mock.reducedMotion()`)) === true && s3?.particles === 0 && /system/.test(await ev(`document.querySelector("#s3-motion").textContent`)), JSON.stringify(s3));
 	check("motion: prefers-reduced-motion also stops the console's transitions", /^0s(, 0s)*$/.test(await ev(`getComputedStyle(document.querySelector(".top .btn")).transitionDuration`)));
 	await page.emulateMedia({ reducedMotion: null });
 });

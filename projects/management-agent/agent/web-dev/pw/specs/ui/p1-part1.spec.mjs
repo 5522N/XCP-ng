@@ -22,9 +22,13 @@ test("inventory refresh: started, 409 while it runs, 429 within 2 minutes", mock
 	const out = () => ev(`document.querySelector("#fleet-refresh-out").textContent`);
 	await ev(`document.querySelector("#fleet-collect").click(), true`);
 	await checkPoll("collect now starts", async () => /Collecting/.test(await out()), true, { detail: out });
-	await con.wait(3200); // measures: the mock's collect is still running 3.7 s after it started (the runner's 500 + 3200 ms)
+	// measures: the runner's timeline on the mock's real 20 s collection: the second click at 3.7 s (inside it), the third at
+	// 21.7 s (after it, inside the 2 minutes): 500 + 3200 ms here, 500 + 17,500 ms below, as the runner did.
+	await con.wait(500);
+	await con.wait(3200);
 	await ev(`document.querySelector("#fleet-collect").click(), true`);
 	await checkPoll("a second collect while running shows the 409 text", async () => /Already collecting/.test(await out()), true, { detail: out });
+	await con.wait(500);
 	await con.wait(17_500); // measures: the mock's real 17.5 s timer (the collect has ended; the 2-minute window has not)
 	await ev(`document.querySelector("#fleet-collect").click(), true`);
 	await checkPoll("collect again within 2 minutes shows the 429 text", async () => /under 2 minutes/.test(await out()), true, { detail: out });
@@ -37,7 +41,10 @@ test("grouping, persistence across a reload, Enter on a summary", mockChecks("al
 	// Grouping: collapse every group; the table must not claim that nothing matches.
 	await ev(`(() => { const s = document.querySelectorAll(".fleet-tools select")[1]; s.value = "network"; s.dispatchEvent(new Event("change")); return true; })()`);
 	await ev(`document.querySelectorAll(".grp-btn").forEach((b) => b.click()), true`);
-	await checkPoll("all groups collapsed: no 'no VM matches' row", async () => (await ev(`document.querySelectorAll("#fleet-body tr.empty").length`)) === 0 && (await rowNames()).length === 0, true);
+	// A "no row" check: settle first (every row gone), then the runner's 200 ms in which a late "no VM matches" row would appear, then one read.
+	await expect.poll(async () => (await rowNames()).length).toBe(0);
+	await con.wait(200);
+	check("all groups collapsed: no 'no VM matches' row", (await ev(`document.querySelectorAll("#fleet-body tr.empty").length`)) === 0 && (await rowNames()).length === 0);
 	// Persistence across a reload (no hash this time, so the stored view is what loads).
 	await ev(`(() => { const q = document.querySelector("#fleet-q"); q.value = "ci-"; q.dispatchEvent(new Event("input")); return true; })()`);
 	await con.go("", { query: "reload=1" });
@@ -45,7 +52,10 @@ test("grouping, persistence across a reload, Enter on a summary", mockChecks("al
 	// Enter on a <summary> in the transcript must open it, not the inspector.
 	await ev(`(() => { const s = document.querySelector("#transcript details summary"); s.tabIndex = 0; s.focus(); return true; })()`);
 	await key("Enter");
-	await checkPoll("Enter on a summary opens it and leaves the inspector shut", async () => (await ev(`document.querySelector("#transcript details").open`)) === true && (await inspTitle()) === null, true);
+	// "leaves the inspector shut": settle (the summary open), then the runner's 200 ms in which a wrongly opened inspector would show, then one read.
+	await expect.poll(() => ev(`document.querySelector("#transcript details").open`)).toBe(true);
+	await con.wait(200);
+	check("Enter on a summary opens it and leaves the inspector shut", (await ev(`document.querySelector("#transcript details").open`)) === true && (await inspTitle()) === null);
 });
 
 /** Wait until fn() returns the same value on two reads `ms` apart (a layout that has stopped moving); at most `timeout`. */

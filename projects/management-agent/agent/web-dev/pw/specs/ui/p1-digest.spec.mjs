@@ -116,6 +116,7 @@ test("digest: the live view, repaints, hidden, stored daily and weekly, capacity
 			&& (await ev(`[...document.querySelectorAll("#dg-pick option")].map((o) => o.textContent).join("|")`)) === "day to 2026.12.12 09:00|day to 2026.12.11 09:00"
 			&& (await ev(`document.querySelector('.dg-sec[data-key="unusual"] .dg-mark')?.textContent ?? null`)) === "new", true,
 		{ detail: () => ev(`document.querySelector("#dg-view")?.textContent.slice(0, 200) ?? "none"`) });
+	await wait(900); // measures: "never reads /v1/capacity": the runner's 900 ms after the click, in which a capacity read would be made
 	// Task 6b (ambition 6): a stored digest's markers: new in the accent text colour, resolved struck through, shown once.
 	check("6b digest: markers on a stored digest's standing items only (none on runway, handled, changes, capacity): new tags in the accent text colour, a resolved line struck through",
 		(await ev(`document.querySelectorAll("#dg-view .dg-mark-new").length`)) >= 3 && (await ev(`document.querySelectorAll('.dg-sec[data-key="runway"] .dg-mark, .dg-sec[data-key="handled"] .dg-mark, .dg-sec[data-key="changes"] .dg-mark, .dg-sec[data-key="capacity"] .dg-mark').length`)) === 0 && (await ev(`[...document.querySelectorAll('.dg-sec[data-key="waiting"] li.dg-line-resolved')].map((l) => l.textContent).join()`)) === "resolved Plan p-mock000000 (vm_start) waits for your Touch ID"

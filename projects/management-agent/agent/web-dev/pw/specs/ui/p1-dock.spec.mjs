@@ -47,11 +47,16 @@ test("dock: Agent and Inspector widths are remembered separately", mockChecks("d
 });
 
 /** The runner's row click, Enter and Esc (lines 389-399): the precondition of the split block (the Inspector selected, nothing open). */
-async function rowEnterEsc(con, checkPoll) {
+async function rowEnterEsc(con, checkPoll, check) {
 	const { ev, key, inspTitle, dockMode, paneShown } = con;
 	const cp = checkPoll ?? (async (_n, fn, want) => expect.poll(fn).toEqual(want));
+	const rec = check ? async (n, fn, want, { detail } = {}) => check(n, (await fn()) === want, detail ? await detail() : "") : async () => {};
 	await ev(`document.querySelector('tr.vrow[data-vm="web-04"]')?.click(), true`);
-	await cp("dock: a row click while Agent is shown selects, updates the Inspector in the background and the toggle reads 'Inspector · <name>'; the dock stays on Agent",
+	// A "stays on Agent" check: settle (the selection landed), then the runner's 500 ms in which a wrong switch to the Inspector
+	// would happen, then one read.
+	await expect.poll(inspTitle).toBe("web-04");
+	await con.wait(500);
+	await rec("dock: a row click while Agent is shown selects, updates the Inspector in the background and the toggle reads 'Inspector · <name>'; the dock stays on Agent",
 		async () => (await inspTitle()) === "web-04" && (await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`)) === "Inspector · web-04" && (await dockMode()) === "agent"
 			&& (await paneShown("agent-dock")) === true && (await paneShown("insp-dock")) === false && (await ev(`document.activeElement?.id`)) !== "insp-title", true,
 		{ detail: async () => `title ${await inspTitle()} · toggle ${await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`)} · mode ${await dockMode()}` });
@@ -66,9 +71,9 @@ async function rowEnterEsc(con, checkPoll) {
 }
 
 test("dock: a row click, Enter on a row, Esc", mockChecks("dock: a row click while Agent is shown selects, updates the Inspector in the background and the toggle reads 'Inspector · <name>'; the dock stays on Agent",
-	"dock: Enter on a row switches to Inspector", "dock: Esc clears the selection and returns focus to the table row"), async ({ con, checkPoll }) => {
+	"dock: Enter on a row switches to Inspector", "dock: Esc clears the selection and returns focus to the table row"), async ({ con, check, checkPoll }) => {
 	await con.go(START);
-	await rowEnterEsc(con, checkPoll);
+	await rowEnterEsc(con, checkPoll, check);
 });
 
 test("dock: split at 1800 px and wider, and across the threshold", mockChecks("dock: split is offered at 1800 px and wider and shows both side by side",
@@ -104,7 +109,7 @@ test("dock: split at 1800 px and wider, and across the threshold", mockChecks("d
 });
 
 test("dock: a renamed guest keeps the selection; a removed one clears it with the note", mockChecks("dock: a guest renamed while selected keeps the selection and the inspector follows the new name",
-	"dock: a guest whose uuid is gone clears the selection with the note"), async ({ con, checkPoll }) => {
+	"dock: a guest whose uuid is gone clears the selection with the note"), async ({ con, check, checkPoll }) => {
 	const { ev, inspTitle } = con;
 	// Fix round 1 (review 001-03): the selection is keyed by uuid. A guest renamed while selected stays selected (same uuid), the
 	// inspector's heading and the dock's label follow the new name, and no "no longer in Xen Orchestra" note appears; a guest whose
@@ -116,11 +121,13 @@ test("dock: a renamed guest keeps the selection; a removed one clears it with th
 	const u0 = await ev(`window.__mock.selection?.()?.uuid ?? null`);
 	await ev(`window.__mock.renameVm("cache-01", "cache-01b")`);
 	await ev(`document.dispatchEvent(new Event("visibilitychange")), true`);
-	let s1 = null;
-	await checkPoll("dock: a guest renamed while selected keeps the selection and the inspector follows the new name", async () => {
-		s1 = { title: await inspTitle(), label: await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`), uuid: await ev(`window.__mock.selection?.()?.uuid ?? null`), name: await ev(`window.__mock.selection?.()?.name ?? null`), note: await ev(`document.querySelector("#panel-notice")?.textContent ?? null`) };
-		return !!u0 && s1.uuid === u0 && s1.name === "cache-01b" && s1.title === "cache-01b" && s1.label === "Inspector · cache-01b" && !/no longer/.test(s1.note ?? "");
-	}, true, { detail: () => JSON.stringify({ u0, ...s1 }) });
+	// A "keeps" check: wait for the renamed row (the runner's bounded 5 s), then the runner's 400 ms in which a lost selection or a
+	// "no longer" note would show, then one read.
+	await expect.poll(() => ev(`!!document.querySelector('tr.vrow[data-vm="cache-01b"]')`), { timeout: 5000 }).toBe(true).catch(() => {});
+	await con.wait(400);
+	const s1 = { title: await inspTitle(), label: await ev(`document.querySelector("#dock-insp-btn")?.textContent ?? null`), uuid: await ev(`window.__mock.selection?.()?.uuid ?? null`), name: await ev(`window.__mock.selection?.()?.name ?? null`), note: await ev(`document.querySelector("#panel-notice")?.textContent ?? null`) };
+	check("dock: a guest renamed while selected keeps the selection and the inspector follows the new name",
+		!!u0 && s1.uuid === u0 && s1.name === "cache-01b" && s1.title === "cache-01b" && s1.label === "Inspector · cache-01b" && !/no longer/.test(s1.note ?? ""), JSON.stringify({ u0, ...s1 }));
 	await ev(`window.__mock.removeVm("cache-01b")`);
 	await ev(`document.dispatchEvent(new Event("visibilitychange")), true`);
 	await checkPoll("dock: a guest whose uuid is gone clears the selection with the note", async () => (await inspTitle()) === null && (await ev(`window.__mock.selection?.() ?? null`)) === null

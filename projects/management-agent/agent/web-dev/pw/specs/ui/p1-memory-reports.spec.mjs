@@ -73,6 +73,7 @@ for (const theme of ["dark", "light"]) {
 			await ev(`(() => { const d = document.querySelector('#memory .mem-entry[data-id="m4"] details.mem-hist'); d.open = true; return true; })()`);
 			// (the history rows are drawn from the answer: once they are there the read has been made; the log is then read once)
 			await expect.poll(() => ev(`document.querySelectorAll('#memory .mem-entry[data-id="m4"] .mem-hist-row').length`)).toBeGreaterThan(0);
+			await con.wait(700); // measures: an EXACT request log ("?history=m4", once): the runner's 700 ms in which a second read would land
 			check("memory (I4): an entry's history is read only when its disclosure opens (?history=m4) and lists the chain oldest first, as text: m1 entry by the owner, then m4 superseding m1 with its reason",
 				before === 0 && (await ev(`window.__mock.memoryLog.join()`)) === "?history=m4"
 				&& (await ev(`[...document.querySelectorAll('#memory .mem-entry[data-id="m4"] .mem-hist-row')].map((r) => r.dataset.id).join()`)) === "m1,m4"
