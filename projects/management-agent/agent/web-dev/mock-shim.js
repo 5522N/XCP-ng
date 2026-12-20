@@ -103,7 +103,7 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	sceneStats: () => hooks.sceneStats?.() ?? null,
 	// (Atlas phase 3 Task 6: the scene's Layers reads, before Task 7's button and key Y: open on a pair { a: uuid, b: uuid | null }
 	// (a pair change reads at once), close, the read state (read only); the mock's Layers answers and the hold of each coming read)
-	layersOpen: (pair) => Boolean(hooks.sceneLayers?.open(pair)), layersClose: () => Boolean(hooks.sceneLayers?.close()), layersState: () => hooks.sceneLayers?.state() ?? null,
+	layersOpen: (pair) => Boolean(hooks.sceneLayers?.open(pair)), layersClose: () => Boolean(hooks.sceneLayers?.close()), layersRetry: () => Boolean(hooks.sceneLayers?.retry?.()), layersState: () => hooks.sceneLayers?.state() ?? null,
 	layersVariant, layersDelay: (list) => { layersDelay.queue = (Array.isArray(list) ? list : []).map((x) => Math.max(0, Number(x) || 0)); return true; },
 	scenePreset: (name) => Boolean(hooks.scenePreset?.(name)), // (Atlas phase 3 Task 2: a camera pose, front | angle | top, applied at once) // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)

@@ -69,7 +69,8 @@
 // primary and the comparison, or null) and reads the metrics view for both at once; the scheduler's "layers" job re-reads it once a
 // minute while Layers is open and the scene on show, never while the page is hidden. Each read is bound to its pair and window by a
 // token (scene3d-layers-data.js), and only the newest request's reply is kept. layersNow() is what Task 7's plates draw from; Task 7
-// adds the Layers button, key Y and "Compare with…" (until then the mock-up's tests open it through hooks.sceneLayers).
+// adds the Layers button, key Y and "Compare with…" (until then the mock-up's tests open it through hooks.sceneLayers). Each Layers
+// read takes the place of the scene's next vm-stats read (builder ruling T6-B), so Layers open adds nothing to the idle budget.
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
@@ -137,6 +138,9 @@ const S = {
 	// (good or failed), lastGood: the newest good one (a failed read keeps it, with its read time, for "not read · try again"); at:
 	// when the newest accepted read was asked; reads: requests made; stale: replies refused because a newer request was made.
 	layers: { open: false, pair: null, token: null, data: null, lastGood: null, at: null, reads: 0, stale: 0 },
+	// (Task 6, builder ruling T6-B) statsYield: a Layers read was just made, so the scene's next vm-stats batch is skipped (pollStats):
+	// Layers' read takes that tick's place in the idle budget instead of adding to it.
+	statsYield: false,
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
 // call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
@@ -530,6 +534,7 @@ function layersRead() {
 	let token;
 	try { token = layersRequest(pair, to).token; } catch { return Promise.resolve(); }
 	L.token = token; L.reads++;
+	S.statsYield = true; // (T6-B: the next vm-stats tick gives way; several reads before it still displace only that one batch)
 	every("layers", LAYERS_REFRESH_MS, layersJob, { when: layersWhen, defer: true });
 	return readLayers(view, pair, to).then((r) => {
 		if (!acceptAnswer(S.layers.token, r.token)) { S.layers.stale++; return; }
@@ -553,6 +558,13 @@ export function layersOpen(pair) {
 	layersRead();
 	return true;
 }
+/** Read the open pair again now (Task 7's "not read · try again"): the same pair, a new window and token; the last good answer is
+ *  kept until the new reply is taken. → false when Layers is not open. */
+export function layersRetry() {
+	if (!S.layers.open || !S.layers.pair) return false;
+	layersRead();
+	return true;
+}
 /** Close Layers: no more reads, and any reply still on its way is refused (its token is no longer the active one). */
 export function layersClose() {
 	Object.assign(S.layers, { open: false, pair: null, token: null, data: null, lastGood: null, at: null });
@@ -571,7 +583,7 @@ export function layersNow() {
 }
 // (the mock-up's window.__mock.layersOpen/layersClose/layersState: open, close and a small read-only summary of the state)
 hooks.sceneLayers = {
-	open: layersOpen, close: layersClose,
+	open: layersOpen, close: layersClose, retry: layersRetry,
 	state: () => { const L = S.layers, n = layersNow(); return { open: L.open, pair: n.pair, token: L.token, ok: L.data ? L.data.ok : null, at: L.at, uuids: L.data ? Object.keys(L.data.guests) : [], lastGoodAt: L.lastGood?.to ?? null, ended: n.ended, reads: L.reads, stale: L.stale }; },
 };
 /** The shared reads' copies (runtime.js keeps them in panelCache). The ops lock and the plans waiting are NOT copied (Atlas Task
@@ -587,6 +599,10 @@ const lockRow = (lv) => (lv.state === "held" ? `held${lv.rawHolder ? ` · ${lv.r
  *  current camera); switched off for 10 min when the route is missing. Never while the tab is hidden (the tick stops). */
 async function pollStats() {
 	if (S.statsBusy || Date.now() < S.statsOff || !S.gfx) return;
+	// (Atlas phase 3 Task 6, builder ruling T6-B) a Layers read was just made: this tick's vm-stats read gives way to it, so Layers
+	// open costs the idle minute nothing (the console already reaches 30 a minute in some windows without it). The figures on show
+	// age by one more tick (10 s); their staleness limit (statsLimit) is minutes.
+	if (S.statsYield) { S.statsYield = false; return; }
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
 	const running = statsCandidates(onScreen);
