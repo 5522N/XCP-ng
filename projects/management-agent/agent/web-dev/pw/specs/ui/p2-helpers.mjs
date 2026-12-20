@@ -72,3 +72,13 @@ export const t10 = (con) => {
 		T10_SAVED_RE: /^last saved: agent · #(\d+) · \d\d:\d\d:\d\d$/,
 	};
 };
+
+/**
+ * The old runner's 4.5 s settle after a load, as a precondition: the header chips' first reads have all landed (none still shows
+ * its "…" placeholder). The ready rule (every scheduler job ran once) can come before the shared lock read has painted its chip;
+ * a check that reads the chips' FIRST values (lock · free, reviews · 1 …) waits for this, then reads them once.
+ */
+export async function chipsRead(con, ids = ["chip-lock", "chip-window", "reviews-btn"]) {
+	const { expect } = await import("@playwright/test");
+	await expect.poll(() => con.ev(`${JSON.stringify(ids)}.every((id) => { const c = document.querySelector("#" + id); return !!c && !!c.textContent && !/…$/.test(c.textContent); })`), { timeout: 15_000 }).toBe(true);
+}
