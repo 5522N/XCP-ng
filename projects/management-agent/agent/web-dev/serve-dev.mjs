@@ -6,6 +6,9 @@
 //
 //   node projects/management-agent/agent/web-dev/serve-dev.mjs [port]     (default 8479; never 8470, the real console)
 //
+// Port 0 asks the system for a free ephemeral port (the test suites do this, so two runs never meet on one port); the ready
+// line "dev console on http://127.0.0.1:<port> …" always names the port really listened on, and the suites read it from there.
+//
 // The security headers are READ from agent/src/ui.ts at start (the SECURITY_HEADERS literal), so this server cannot
 // drift from production. No login: every /api request is answered as if signed in. Binds to loopback only.
 // Final review E3 (TST-2): the static files are the agent's CLOSED list too: the STATIC regex is read from ui.ts the same way,
@@ -23,8 +26,9 @@ import { MOCK_RESTORE_SHOT } from "./fixtures.js";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
-const PORT = Number(process.argv[2] ?? 8479);
-if (PORT === 8470) throw new Error("8470 is the real console's port");
+const PORT_WANTED = Number(process.argv[2] ?? 8479);
+let PORT = PORT_WANTED; // the port really listened on (differs from PORT_WANTED only for 0), set once listening
+if (PORT_WANTED === 8470) throw new Error("8470 is the real console's port");
 
 // Pull the production headers out of ui.ts: the object literal assigned to SECURITY_HEADERS.
 const uiTs = readFileSync(join(DEV, "../src/ui.ts"), "utf8");
@@ -38,7 +42,7 @@ const STATIC = new RegExp(staticSrc); // (our own source's regex literal, rebuil
 const fileFor = (p) => p === "/" || p === "/index.html" ? "index.html" : p === "/passkeys" ? "passkeys.html" : STATIC.test(p) ? p.slice(1) : null;
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".ttf": "font/ttf", ".svg": "image/svg+xml" };
 
-createServer(async (req, res) => {
+const server = createServer(async (req, res) => {
 	const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
 	const p = url.pathname;
 	if (p.startsWith("/api/")) {
@@ -94,4 +98,5 @@ createServer(async (req, res) => {
 	if (rel === null || rel.startsWith("..") || !file.startsWith(WEB) || !existsSync(file) || !statSync(file).isFile()) { res.writeHead(404, SECURITY_HEADERS); res.end("not found"); return; }
 	res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-cache", ...SECURITY_HEADERS });
 	res.end(readFileSync(file));
-}).listen(PORT, "127.0.0.1", () => console.log(`dev console on http://127.0.0.1:${PORT} (fixtures, production CSP)`));
+});
+server.listen(PORT_WANTED, "127.0.0.1", () => { PORT = server.address().port; console.log(`dev console on http://127.0.0.1:${PORT} (fixtures, production CSP)`); });

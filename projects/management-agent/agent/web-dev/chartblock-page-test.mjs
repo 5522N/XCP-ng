@@ -1,7 +1,7 @@
 // chartblock-page-test.mjs: DEV ONLY. Browser test of the chart blocks (Atlas phase 2, Task 14) in headless Chrome over the
 // DevTools protocol, against the REAL modules (web/core.js, metrics.js, chartblock.js) served under the production CSP.
 //
-//   node projects/management-agent/agent/web-dev/chartblock-page-test.mjs [port]     (default 8492, Task 14's port)
+//   node projects/management-agent/agent/web-dev/chartblock-page-test.mjs [port]     (default: an ephemeral port)
 //
 // It starts its own loopback server: web/ as the agent serves it, plus the dev harness (chartblock-harness.html/.js/.css,
 // chart-fixtures.js) from web-dev/ (the chart block CSS is web/shell.css's since Atlas Task 3, app.css's before), and /api answered IN PROCESS by mock-api.js's mockApi, so the test
@@ -29,8 +29,10 @@ const storeOf = (name, now) => ON.get(name) ?? [[now - 4 * 86400e3, now]];
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
-const PORT = Number(process.argv[2] ?? 8492);
-if (PORT === 8470) throw new Error("8470 is the real console's port");
+// An ephemeral loopback port unless argv[2] names one (two runs never meet on a fixed port); PORT is the port really used.
+const PORT_WANTED = Number(process.argv[2] ?? 0);
+let PORT = PORT_WANTED;
+if (PORT_WANTED === 8470) throw new Error("8470 is the real console's port");
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -63,7 +65,8 @@ const server = createServer(async (req, res) => {
 	res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store", ...SECURITY_HEADERS });
 	res.end(readFileSync(file));
 });
-await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
+await new Promise((r, j) => { server.once("error", j); server.listen(PORT_WANTED, "127.0.0.1", r); });
+PORT = server.address().port;
 
 // ---- a minimal CDP client (as ui-test.mjs) --------------------------------------------------------------------------------
 // The Chrome profile is a fresh folder per run: under T14_SCRATCH when set (a builder's scratch area), else the system's temporary

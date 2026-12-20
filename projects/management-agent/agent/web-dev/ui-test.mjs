@@ -7209,9 +7209,15 @@ check("mock-up: no exceptions or console errors", problems.length === 0, problem
 
 // ==== part 2: the real modules under the production CSP ===============================================================
 problems.length = 0;
-const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), "8479"], { stdio: ["ignore", "pipe", "inherit"] });
-await new Promise((r) => server.stdout.once("data", r));
-await go("http://127.0.0.1:8479/", 2500);
+// The dev server listens on an ephemeral loopback port (port 0) unless UI_TEST_SERVE_PORT names one, so two runs (two worktrees, two
+// shards) never meet on a fixed port; its ready line names the port it got.
+const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), process.env.UI_TEST_SERVE_PORT ?? "0"], { stdio: ["ignore", "pipe", "inherit"] });
+const SERVED = await new Promise((res, rej) => {
+	let buf = "";
+	server.stdout.on("data", (d) => { buf += d; const m = buf.match(/dev console on (http:\/\/127\.0\.0\.1:\d+)/); if (m) res(m[1]); });
+	server.once("exit", (c) => rej(new Error(`serve-dev exited (${c}) before it was ready`)));
+});
+await go(`${SERVED}/`, 2500);
 check("served: the fleet loads 29 rows", (await rowNames()).length === 29);
 check("served: the transcript arrived over the real EventSource", (await ev(`document.querySelectorAll("#transcript .msg").length`)) >= 4);
 await ev(`document.querySelector('tr.vrow[data-vm="web-03"]').click(), true`); await wait(700);
@@ -7284,21 +7290,21 @@ check("served: sparklines and the trends chart draw under the CSP (SVG with clas
 const fontsLoaded = () => ev(`document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/"/g, "")).sort().join(","))`);
 check("style: served: Instrument Sans and JetBrains Mono load from the console's own /fonts/", /Instrument Sans/.test(await fontsLoaded()) && /JetBrains Mono/.test(await fontsLoaded()), await fontsLoaded());
 // Roadmap 3.2: the passkeys page links to the broker's own passkey page (new tab, no opener, no referrer).
-await go("http://127.0.0.1:8479/passkeys", 1500); // (the agent serves passkeys.html at /passkeys only: final review E3, TST-2)
+await go(`${SERVED}/passkeys`, 1500); // (the agent serves passkeys.html at /passkeys only: final review E3, TST-2)
 check("served: passkeys.html links to the broker's passkey page (http://localhost:8471/approve/passkeys), target _blank, rel noopener noreferrer",
 	(await ev(`(() => { const a = document.querySelector("#broker-passkeys-link"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/passkeys" && a.target === "_blank" && a.rel === "noopener noreferrer"; })()`)) === true);
 check("served (3.2 stage 2): the console's passkeys page registers and tests nothing: no register or test button, no label field, only the read-only list",
 	(await ev(`!document.querySelector("#register") && !document.querySelector("#test") && !document.querySelector("#label") && !!document.querySelector("#list") && [...document.querySelectorAll("button")].length === 0`)) === true,
 	await ev(`[...document.querySelectorAll("button, input")].map((x) => x.id || x.textContent).join("|")`));
 for (const pg of ["login.html", "passkeys.html"]) {
-	await go(`http://127.0.0.1:8479/${pg === "passkeys.html" ? "passkeys" : pg}`, 1500); // (passkeys.html is served at /passkeys only)
+	await go(`${SERVED}/${pg === "passkeys.html" ? "passkeys" : pg}`, 1500); // (passkeys.html is served at /passkeys only)
 	await ev(STYLE_AUDIT);
 	const bad = [];
 	for (const r of STYLE_RULES) { const list = await ev(`window.__style.${r}()`); if (r === "accent" ? list.length > 1 : list.length) bad.push(`${r}: ${list.slice(0, 4).join(", ")}`); }
 	const fl = await fontsLoaded();
 	check(`style: served: ${pg} passes the style audit and loads both fonts`, !bad.length && /Instrument Sans/.test(fl) && /JetBrains Mono/.test(fl), [...bad, `fonts: ${fl}`].join(" | "));
 }
-await go("http://127.0.0.1:8479/", 2500);
+await go(`${SERVED}/`, 2500);
 // Atlas Task 6: the palette on the real modules under the CSP (palette.js served as a root module): ⌘K opens it, a view runs.
 await blur(); await keyMod("k", 4); await wait(200);
 await send("Input.insertText", { text: "watch" }); await wait(200);
@@ -7348,7 +7354,7 @@ check("chart (served): a paragraph claiming the console's provenance gets no cha
 {
 	// (asked from Node, not the page: a 404 in the page would be logged as a console error)
 	const m = {};
-	for (const u of ["/", "/index.html", "/passkeys", "/app.js", "/shell.css", "/login.html", "/passkeys.html", "/passkeys.js.map", "/web-dev/ui-test.mjs", "/vendor/r185/three.core.min.js", "/intersect/tokens.css"]) m[u] = String((await fetch(`http://127.0.0.1:8479${u}`)).status);
+	for (const u of ["/", "/index.html", "/passkeys", "/app.js", "/shell.css", "/login.html", "/passkeys.html", "/passkeys.js.map", "/web-dev/ui-test.mjs", "/vendor/r185/three.core.min.js", "/intersect/tokens.css"]) m[u] = String((await fetch(`${SERVED}${u}`)).status);
 	check("served (TST-2): the dev server serves the agent's closed list only: pages and STATIC files 200; passkeys.html by its file name, other paths 404",
 		["/", "/index.html", "/passkeys", "/app.js", "/shell.css", "/login.html", "/vendor/r185/three.core.min.js", "/intersect/tokens.css"].every((u) => m[u] === "200") && ["/passkeys.html", "/passkeys.js.map", "/web-dev/ui-test.mjs"].every((u) => m[u] === "404"), JSON.stringify(m));
 }
@@ -7358,7 +7364,7 @@ check("chart (served): a paragraph claiming the console's provenance gets no cha
 {
 	const blockId = (await send("Page.addScriptToEvaluateOnNewDocument", { source: `Object.defineProperty(window, "localStorage", { configurable: true, get() { throw new DOMException("blocked", "SecurityError"); } });` })).result?.identifier;
 	const errs0 = problems.length;
-	await go("http://127.0.0.1:8479/", 3500);
+	await go(`${SERVED}/`, 3500);
 	const s = JSON.parse(await ev(`JSON.stringify({ theme: document.documentElement.dataset.theme, dock: document.body.dataset.dock, blocked: (() => { try { localStorage; return false; } catch { return true; } })(), title: document.querySelector("#conv-title")?.textContent ?? null })`));
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.focus(); p.value = "blocked storage send"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(900);
 	const dl = await ev(`(() => { const d = document.querySelector("#draft-line"); return d && !d.hidden ? d.textContent : null; })()`);
@@ -7366,14 +7372,14 @@ check("chart (served): a paragraph claiming the console's provenance gets no cha
 	const sent = await ev(`JSON.stringify({ send: document.querySelector("#composer").dataset.send ?? null, value: document.querySelector("#prompt").value })`);
 	if (blockId) await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: blockId });
 	const newErrs = problems.slice(errs0);
-	await go("http://127.0.0.1:8479/", 2500);
+	await go(`${SERVED}/`, 2500);
 	const S = JSON.parse(sent);
 	check("served (TST-4): with site data blocked from the start the console starts on its defaults (atlas, Agent dock, ops), says 'draft not saved', and a send is accepted; no exception",
 		s.blocked && s.theme === "atlas" && s.dock === "agent" && s.title === "ops" && dl === "draft not saved" && S.send === "accepted" && S.value === "" && newErrs.length === 0, JSON.stringify({ ...s, dl, ...S, errs: newErrs.slice(0, 3) }));
 }
 // Atlas Task 3: the account menu on the real page (the mock-up points Passkeys at "#"), and Sign out, last because it leaves the
 // page: the click POSTs /api/ui/logout (seen by the network domain) and the page goes to /.
-await go("http://127.0.0.1:8479/", 2500);
+await go(`${SERVED}/`, 2500);
 check("account menu: Passkeys links to /passkeys", (await ev(`document.querySelector("#account-menu a.acct-passkeys")?.getAttribute("href") ?? null`)) === "/passkeys", await ev(`document.querySelector("#account-menu a.acct-passkeys")?.getAttribute("href") ?? "no link"`));
 // Atlas Task 11: Sign out clears the drafts ("vmh-drafts") BEFORE it posts the logout (a wrapped fetch records the key at that moment).
 await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "a draft at sign-out"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(500);

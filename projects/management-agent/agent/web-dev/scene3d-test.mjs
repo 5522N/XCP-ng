@@ -14,7 +14,7 @@
 // the scene (a new sandbox grows in, a VM halts) without moving the camera, reduced motion draws no particles, and a
 // 60-VM fleet keeps a reasonable frame time (fps and the WebGL renderer string are printed: a software renderer's
 // figure is NOT the owner's Mac).
-// Part 2 serves the REAL modules under the production CSP (serve-dev.mjs on port 8481) and checks that three.js is NOT
+// Part 2 serves the REAL modules under the production CSP (serve-dev.mjs on an ephemeral port; SCENE3D_SERVE_PORT names a fixed one) and checks that three.js is NOT
 // requested on Fleet (and the other views), nor on Environment while its scene band is collapsed, then that showing the band
 // loads it from /vendor/ and draws with no exception, console error or CSP report. Atlas phase 3 Task 1: no add-on is asked for
 // on another view, with the band collapsed or by drawing; loadAddons(THREE_DIR) then loads the nine /vendor/r185a/addons/ files
@@ -1661,8 +1661,14 @@ check("mock-up: no exceptions or console errors", problems.length === 0, problem
 
 // ==== part 2: the real modules under the production CSP ===============================================================
 problems.length = 0; requests.length = 0;
-const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), "8481"], { stdio: ["ignore", "pipe", "inherit"] });
-await new Promise((r) => server.stdout.once("data", r));
+// The dev server listens on an ephemeral loopback port (port 0) unless SCENE3D_SERVE_PORT names one, so two runs (two worktrees, two
+// shards) never meet on a fixed port; its ready line names the port it got.
+const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), process.env.SCENE3D_SERVE_PORT ?? "0"], { stdio: ["ignore", "pipe", "inherit"] });
+const SERVED = await new Promise((res, rej) => {
+	let buf = "";
+	server.stdout.on("data", (d) => { buf += d; const m = buf.match(/dev console on (http:\/\/127\.0\.0\.1:\d+)/); if (m) res(m[1]); });
+	server.once("exit", (c) => rej(new Error(`serve-dev exited (${c}) before it was ready`)));
+});
 // The stored view is set on a page of the same origin that is not the console (login.html), so no console load has asked for
 // three.js before the checks (Environment, the default view, would).
 // (Atlas phase 3 Task 1: any versioned folder, r185a included, so the "not requested" checks cannot go vacuous when THREE_DIR moves;
@@ -1670,16 +1676,16 @@ await new Promise((r) => server.stdout.once("data", r));
 const three = () => requests.filter((u) => /\/vendor\/r\d+[a-z]?\/three\./.test(u));
 const addonReqs = () => requests.filter((u) => /\/vendor\/r\d+[a-z]?\/addons\//.test(u));
 let addonsSeen = [];
-await go("http://127.0.0.1:8481/login.html", 1500);
+await go(`${SERVED}/login.html`, 1500);
 await ev(`(localStorage.setItem("vmh-tab", "fleet"), localStorage.removeItem("vmh-env-band"), true)`);
-requests.length = 0; await go("http://127.0.0.1:8481/", 3000);
+requests.length = 0; await go(`${SERVED}/`, 3000);
 for (const k of ["n", "h", "b", "w", "f"]) { await key(k); await wait(500); }
 check("served: three.js is not requested on Fleet (or Network, Host, Backups, Watch)", three().length === 0, three().join(","));
 addonsSeen.push(...addonReqs());
 // A collapsed scene band: Environment shows the fleet and never asks for three.js until V brings the band back.
-await go("http://127.0.0.1:8481/login.html", 1500);
+await go(`${SERVED}/login.html`, 1500);
 await ev(`(localStorage.setItem("vmh-tab", "environment"), localStorage.setItem("vmh-env-band", JSON.stringify("collapsed")), true)`);
-requests.length = 0; await go("http://127.0.0.1:8481/", 3500);
+requests.length = 0; await go(`${SERVED}/`, 3500);
 check("served: three.js is not requested on Environment while the scene band is collapsed", three().length === 0 && (await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)) === "environment/collapsed" && (await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`)) === 29,
 	`${three().join(",")} · ${await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)}`);
 addonsSeen.push(...addonReqs());

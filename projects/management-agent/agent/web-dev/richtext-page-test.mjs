@@ -5,7 +5,7 @@
 //
 //   node projects/management-agent/agent/web-dev/richtext-page-test.mjs [shots-dir]     (exit 0 = all passed)
 //
-// It serves web/ and four web-dev/ files itself on 127.0.0.1:8491 (Task 12's port in the Atlas build; never the
+// It serves web/ and four web-dev/ files itself on an ephemeral 127.0.0.1 port (RICHTEXT_PORT names a fixed one; never the
 // agent's 8470) and runs Chrome with a throw-away profile. With a shots-dir it also saves a screenshot of each fixture.
 // The lead folds the console-level checks into ui-test.mjs once chat.js renders through richtext.js (Tasks 9 and 13).
 
@@ -18,7 +18,9 @@ import { fileURLToPath } from "node:url";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
-const PORT = Number(process.env.RICHTEXT_PORT ?? 8491);
+// The page is served on an ephemeral loopback port unless RICHTEXT_PORT names one (two runs never meet on a fixed port).
+const PORT_WANTED = Number(process.env.RICHTEXT_PORT ?? 0);
+let PORT = PORT_WANTED; // the port really listened on, set once the server is up
 const SHOTS = process.argv[2] ?? null;
 const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'";
@@ -52,7 +54,8 @@ const server = createServer((req, res) => {
 	res.writeHead(200, head(TYPES[file.slice(file.lastIndexOf("."))] ?? "application/octet-stream"));
 	res.end(readFileSync(file));
 });
-await new Promise((r, j) => { server.once("error", j); server.listen(PORT, "127.0.0.1", r); });
+await new Promise((r, j) => { server.once("error", j); server.listen(PORT_WANTED, "127.0.0.1", r); });
+PORT = server.address().port;
 
 // ---- a minimal CDP client (as ui-test.mjs) ----------------------------------------------------------------------------------
 const udd = mkdtempSync(join(tmpdir(), "t12-richtext-chrome-"));

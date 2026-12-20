@@ -3,9 +3,9 @@
 // the dev server (serve-dev.mjs) share. No Chrome: the EventSource look-alike, sends and scripted runs are driven
 // directly, on a fake clock (node:test's mock timers), with a recording sink in place of the console.
 //
-//   node projects/management-agent/agent/web-dev/mock-sim-test.mjs [--serve <port>]
+//   node projects/management-agent/agent/web-dev/mock-sim-test.mjs [--serve [<port>]]
 //
-// --serve <port> also starts serve-dev.mjs on that port (Task 8's own port is 8493; never 8470 or 8479) and reads the
+// --serve also starts serve-dev.mjs (on an ephemeral port, or on <port> when one is given; never 8470 or 8479) and reads the
 // real SSE stream and the entries routes over HTTP. Every check prints PASS/FAIL; the exit code is the number of
 // failures. It touches no host, agent, broker or Keychain.
 
@@ -255,12 +255,14 @@ mock.timers.reset();
 // ---- serve-dev (S): the real SSE stream and the entries routes over HTTP -------------------------------------------------------
 const si = process.argv.indexOf("--serve");
 if (si > 0) {
-	const port = Number(process.argv[si + 1]);
-	if (!Number.isInteger(port) || port === 8470 || port === 8479) throw new Error("--serve needs a free port of your own (not 8470 or 8479)");
+	// (a port after --serve is honoured; none, or 0, asks serve-dev for an ephemeral one, read back from its ready line)
+	const arg = process.argv[si + 1];
+	const port = arg === undefined || arg.startsWith("--") ? 0 : Number(arg);
+	if (!Number.isInteger(port) || port === 8470 || port === 8479) throw new Error("--serve needs a free port of your own (not 8470 or 8479), or none for an ephemeral one");
 	const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), String(port)], { stdio: ["ignore", "pipe", "inherit"] });
 	try {
-		await new Promise((res, rej) => { server.stdout.on("data", (d) => /dev console on/.test(String(d)) && res()); server.on("exit", () => rej(new Error("serve-dev exited"))); });
-		const base = `http://127.0.0.1:${port}`;
+		let buf = "";
+		const base = await new Promise((res, rej) => { server.stdout.on("data", (d) => { buf += d; const m = buf.match(/dev console on (http:\/\/127\.0\.0\.1:\d+)/); if (m) res(m[1]); }); server.on("exit", () => rej(new Error("serve-dev exited"))); });
 		const ac = new AbortController();
 		const r = await fetch(`${base}/api/conversations/long-run/stream?after=0`, { signal: ac.signal });
 		const reader = r.body.getReader(); let text = "";
