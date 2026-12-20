@@ -112,6 +112,7 @@ test("dock: a renamed guest keeps the selection; a removed one clears it with th
 	await con.go(START);
 	await ev(`document.querySelector('tr.vrow[data-vm="cache-01"]')?.click(), true`);
 	await expect.poll(inspTitle).toBe("cache-01");
+	await con.wait(400); // the runner's 400 ms: the click's own reads land before the rename (see the dev-01 case below)
 	const u0 = await ev(`window.__mock.selection?.()?.uuid ?? null`);
 	await ev(`window.__mock.renameVm("cache-01", "cache-01b")`);
 	await ev(`document.dispatchEvent(new Event("visibilitychange")), true`);
@@ -145,9 +146,14 @@ test("review fixes: the stop reason's Esc, a deleted VM, recent decisions", mock
 	await key("Escape");
 	await ev(`document.querySelector('tr.vrow[data-vm="dev-01"]').click(), true`);
 	await expect.poll(inspTitle).toBe("dev-01");
+	// The runner's 400 ms stays: the click starts reads of its own (the inspector's), and the wake below joins a read still in
+	// flight, which answers with dev-01 still there (measured: 6 of 16 runs without it kept the row). Nothing on the page shows that
+	// read landing, so the runner's settle is kept as it was.
+	await con.wait(400);
 	await ev(`window.__mock.removeVm("dev-01")`);
 	await ev(`document.dispatchEvent(new Event("visibilitychange")), true`);
-	await checkPoll("a VM deleted while open closes the drawer with a note", async () => (await inspTitle()) === null && /dev-01 is no longer/.test(await ev(`document.querySelector("#panel-notice").textContent`)) && !(await con.rowNames()).includes("dev-01"), true);
+	await checkPoll("a VM deleted while open closes the drawer with a note", async () => (await inspTitle()) === null && /dev-01 is no longer/.test(await ev(`document.querySelector("#panel-notice").textContent`)) && !(await con.rowNames()).includes("dev-01"), true,
+		{ detail: async () => JSON.stringify({ title: await inspTitle(), note: await ev(`document.querySelector("#panel-notice")?.textContent ?? null`), row: (await con.rowNames()).includes("dev-01"), runs: await ev(`window.__mock.pollRuns()`), vis: await ev(`document.visibilityState + "/" + document.hidden`) }) });
 	// (Roadmap 3.2 stage 2: the console's only decision is deny; approving happens on the broker's page.)
 	await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => b.textContent === "deny").click(), true`);
 	await checkPoll("the denied plan is listed under recent decisions", async () => {
