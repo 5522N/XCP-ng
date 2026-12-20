@@ -58,7 +58,8 @@ const newId = () => ++lastId;
 const json = (body, status = 200) => Promise.resolve({ status, body: structuredClone(body) });
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 /** Which hardware fixture GET /api/view/hardware serves: "ok", "critical", "between", "slotcold" (the ui-test flips it), and
- *  "error", "empty", "noctrl" (scene3d-test, Atlas phase 3 Task 3). */
+ *  "error", "empty", "noctrl" (scene3d-test, Atlas phase 3 Task 3), "off" (monitor switched off, a 2 h old reading) and "stale" (a
+ *  10 min old reading), "hot" (inlet at attention, CPU 1 at fault) (Task 3 fix round 1). */
 export const hwVariant = { v: "ok" };
 /** "ok" or "none": which firmware fixture GET /api/view/firmware serves ("none" = no check has run yet, latest null). */
 export const fwVariant = { v: "ok" };
@@ -72,6 +73,20 @@ export function addRunning(id, text) {
 	MOCK_JOB_OUTPUT[id] = text; return true;
 }
 export function setJob(id, text) { MOCK_JOB_OUTPUT[id] = text; return true; }
+/** The hardware fixture as the broker serves it with a frozen reading (Task 3 fix round 1): readings.at `ageMs` old, plus `extra`
+ *  ({ enabled: false } = the monitor switched off; the broker keeps and still returns its last reading). */
+function mockHardwareAged(ageMs, extra = {}) {
+	const hw = structuredClone(MOCK_MISC.hardware);
+	hw.readings.at = new Date(Date.now() - ageMs).toISOString();
+	return Object.assign(hw, extra);
+}
+/** Hot zones (Task 3 fix round 1): the inlet at 33 of 42 C (79 %: attention) and CPU 1 at 64 of 70 C (91 %: fault). */
+function mockHardwareHot() {
+	const hw = structuredClone(MOCK_MISC.hardware);
+	hw.readings.sensors.find((x) => x.name === "01-Inlet Ambient").c = 33;
+	hw.readings.sensors.find((x) => x.name === "02-CPU 1").c = 64;
+	return hw;
+}
 /** The hardware fixture with the controller's disks replaced (Atlas phase 3 Task 3): [] = a good read listing none; null = the
  *  controller not read (the broker sends readings.ctrl null when dom0's read is stale or pending). */
 function mockHardwareCtrl(disks) {
@@ -351,7 +366,7 @@ export async function mockApi(path, opts = {}) {
 			// (Atlas phase 3 Task 3, R9-E: "error" fails the read (502), "empty" is a good read whose controller lists no disks, "noctrl" a good
 			// answer whose controller was not read (dom0 stale: the broker sends ctrl null))
 			case "hardware": if (hwVariant.v === "error") return json({ error: "mock: hardware read failing on purpose (test)" }, 502);
-				return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : hwVariant.v === "empty" ? mockHardwareCtrl([]) : hwVariant.v === "noctrl" ? mockHardwareCtrl(null) : MOCK_MISC.hardware);
+				return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : hwVariant.v === "empty" ? mockHardwareCtrl([]) : hwVariant.v === "noctrl" ? mockHardwareCtrl(null) : hwVariant.v === "off" ? mockHardwareAged(2 * 3600_000, { enabled: false }) : hwVariant.v === "stale" ? mockHardwareAged(10 * 60_000) : hwVariant.v === "hot" ? mockHardwareHot() : MOCK_MISC.hardware);
 			case "metrics": if (metricsDelay.ms && url.searchParams.has("series")) await delay(metricsDelay.ms); return mockMetrics(url);
 			case "availability": case "outages": case "arc-gaps": {
 				availLog.push(`${verb}${url.search}`);

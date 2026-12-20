@@ -598,6 +598,32 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	await reread("noctrl");
 	hs = await until((v) => v.cage === "not-read" && v.look?.cage === "not-read");
 	check("P3 T3: a good answer whose controller was not read (ctrl null) is 'disks not read', never empty", hs?.look?.hatched === true && /disks not read/.test((await plate()) ?? ""), `${J3(hs?.look)} · ${await plate()}`);
+	// Task 3 fix round 1 (review Important 1): the broker still serves its last reading while the monitor is switched off or its tick
+	// stalls; a good FETCH of such a reading must not draw it as current.
+	await reread("off");
+	hs = await until((v) => v.cage === "not-read" && v.look?.cage === "not-read");
+	const pOff = (await plate()) ?? "";
+	check("P3 T3 fix 1: monitor switched off (an old reading still served): hatched cage, no slab, no tint, 'monitor switched off' in words",
+		hs?.look?.hatched === true && (hs.look.slabs ?? []).length === 0 && Object.values(hs.look.zones ?? {}).every((z) => z === null) && /monitor switched off/.test(pOff), `${J3(hs?.look)} · ${pOff}`);
+	await shot("p3t3-host-monitor-off");
+	await reread("stale");
+	hs = await until((v) => v.cage === "not-read" && v.look?.cage === "not-read" && /10 min/.test(v.plate ?? ""));
+	const pSt = (await plate()) ?? "";
+	check("P3 T3 fix 1: a reading 10 min old (good fetch): hatched cage, no tint, its age from the reading in words",
+		hs?.look?.hatched === true && Object.values(hs.look.zones ?? {}).every((z) => z === null) && /last read 10 min ago/.test(pSt), `${J3(hs?.look)} · ${pSt}`);
+	// (review Important 2) the fixture's CPU 1 (51 of 70 C) is under the watch line: no level mark; a zone level is never colour alone
+	await reread("ok"); hs = await until((v) => v.cage === "listed" && v.look?.cage === "listed");
+	check("P3 T3 fix 2: a normal zone carries no level mark; the card's zones row has the same words as the plate",
+		/CPU 1 51 °C/.test((await plate()) ?? "") && !/▲/.test((await plate()) ?? ""), String(await plate()));
+	await reread("hot"); hs = await until((v) => v.look?.zones?.cpu1 === "fault");
+	const pHot = (await plate()) ?? "", kinds = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#s3-host-plate .pp")].filter((e) => /^(inlet|CPU)/.test(e.textContent)).map((e) => [e.textContent, e.className]))`));
+	const card = await ev(`(document.querySelector('.s3-lbl[data-key="c:host"]').click(), new Promise((r) => setTimeout(() => r(document.querySelector("#s3-card")?.textContent ?? ""), 500)))`);
+	const summ = await ev(`document.querySelector("#s3-summary").textContent`);
+	check("P3 T3 fix 2: zone levels in words and a glyph with their own tone (inlet ▲ attention, CPU 1 ▲ fault), on the plate, the card and the summary, tints as built",
+		/inlet 33 °C ▲ attention/.test(pHot) && /CPU 1 64 °C ▲ fault/.test(pHot) && kinds.some(([t, c]) => /^inlet/.test(t) && /zone-attention/.test(c)) && kinds.some(([t, c]) => /^CPU 1/.test(t) && /zone-fault/.test(c))
+		&& /CPU 1 64 °C ▲ fault/.test(card) && /CPU 1 64 °C ▲ fault/.test(summ) && hs?.look?.zones?.inlet === "attention", `${pHot} · ${J3(kinds)} · ${J3(hs?.look?.zones)}`);
+	await shot("p3t3-host-hot");
+	await key("Escape");
 	await reread("ok"); await until((v) => v.cage === "listed" && v.look?.cage === "listed");
 }
 

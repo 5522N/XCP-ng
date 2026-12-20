@@ -236,6 +236,40 @@ if (HOST) {
 		check("plateParts: a missing zone sensor says \"no reading\", never a number", /inlet no reading/.test(txt(noInlet)) && /CPU 2 no reading/.test(txt(noInlet)), txt(noInlet));
 		check("plateParts: fans not read on a failed read (never \"no fans\")", /fans not read/.test(txt(never)) && !/no fans/.test(txt(never)), txt(never));
 	} else check("plateParts exists", false);
+	// ---- Task 3 fix round 1 (review Important 1): the reading's own time and the monitor's state ------------------------------------------
+	// The broker keeps its last reading (saved across restarts) and still serves it while the monitor is off or its tick stalls, so a
+	// good FETCH can carry an old READING: the age comes from readings.at (the fetch time only when it is missing); a monitor switched
+	// off (enabled false) or not running (running false) is not read, in words; past the stale limit nothing is drawn as current.
+	const at = (ms) => new Date(NOW - ms).toISOString();
+	const withAt = (ms, extra = {}) => { const x = hw([["1I:1:1", "OK"], ["1I:1:2", "Failed"]]); x.readings.at = at(ms); return Object.assign(x, extra); };
+	const off = hostModel(withAt(2 * 3600_000, { enabled: false }), true, NOW - 20_000, NOW);
+	check("fix 1: enabled:false with old readings is not read (no current disks, no tint, no fans), and says \"monitor switched off\"",
+		off?.cage === "not-read" && J(off.tint) === J({ inlet: null, cpu1: null, cpu2: null }) && J(off.fans) === "[]" && /monitor switched off/.test(plateParts(off).map((p) => p.text).join(" | ")), J(off));
+	const notRunning = hostModel(withAt(20_000, { running: false }), true, NOW - 20_000, NOW);
+	check("fix 1: running:false is not read, and says \"monitor not running\"", notRunning?.cage === "not-read" && notRunning.tint.inlet === null && /monitor not running/.test(plateParts(notRunning).map((p) => p.text).join(" | ")), J(notRunning));
+	const stale = hostModel(withAt(10 * 60_000), true, NOW - 20_000, NOW);
+	check("fix 1: a good fetch whose readings.at is 10 min old: not drawn as current (hatched cage, no tint), the reading's age in words",
+		stale?.cage === "not-read" && stale.tint.inlet === null && stale.readAtWords === "last read 10 min ago" && /10 min/.test(plateParts(stale).map((p) => p.text).join(" | ")), J(stale));
+	const aged = hostModel(withAt(4 * 60_000), true, NOW - 20_000, NOW);
+	check("fix 1: a reading 4 min old (past 3 min, inside the stale limit) is listed and says \"4 min old\" from readings.at",
+		aged?.cage === "listed" && aged.readAtWords === "4 min old" && aged.tint.inlet === 22, J(aged));
+	const noAt = hw([["1I:1:1", "OK"]]); delete noAt.readings.at;
+	const fb = hostModel(noAt, true, NOW - 4 * 60_000, NOW);
+	check("fix 1: readings.at missing: the fetch time is the fallback (4 min → \"4 min old\")", fb?.cage === "listed" && fb.readAtWords === "4 min old", J(fb));
+	const fresh = hostModel(withAt(30_000), true, NOW - 5_000, NOW);
+	check("fix 1: a fresh reading (30 s) stays current with no age words", fresh?.cage === "listed" && fresh.readAtWords === null && fresh.tint.inlet === 22, J(fresh));
+	// ---- Task 3 fix round 1 (review Important 2): a zone's level in words and a glyph, never colour alone; no limit is not "normal" -----
+	const { zoneLevel } = HOST;
+	check("fix 2: zoneLevel: normal under the watch line, attention at it, fault at the alert line", zoneLevel(50, 100) === "normal" && zoneLevel(75, 100) === "attention" && zoneLevel(85, 100) === "fault", J([zoneLevel(50, 100), zoneLevel(75, 100), zoneLevel(85, 100)]));
+	check("fix 2: zoneLevel: a reading with no critical limit is \"no-limit\", never \"normal\"", zoneLevel(50, null) === "no-limit" && zoneLevel(50, 0) === "no-limit", J([zoneLevel(50, null), zoneLevel(50, 0)]));
+	const lv = hostModel(hw([["1I:1:1", "OK"]], { sensors: [{ name: "01-Inlet Ambient", c: 22, critical: 42 }, { name: "02-CPU 1", c: 54, critical: 70 }, { name: "03-CPU 2", c: 66, critical: 70 }] }), true, NOW - 20_000, NOW);
+	const zt = (m) => plateParts(m).filter((p) => p.row === "zones");
+	const zz = zt(lv);
+	check("fix 2: plate words: a normal zone has no level mark; attention says \"▲ attention\"; fault says \"▲ fault\", each its own kind",
+		/^inlet 22 °C$/.test(zz[0]?.text) && zz[0].kind === "zone" && /CPU 1 54 °C ▲ attention/.test(zz[1]?.text) && zz[1].kind === "zone-attention" && /CPU 2 66 °C ▲ fault/.test(zz[2]?.text) && zz[2].kind === "zone-fault", J(zz));
+	const nl = hostModel(hw([["1I:1:1", "OK"]], { sensors: [{ name: "01-Inlet Ambient", c: 22 }] }), true, NOW - 20_000, NOW);
+	check("fix 2: a zone with no limit says \"no limit\" and is not tinted (level no-limit)", /inlet 22 °C · no limit/.test(zt(nl)[0]?.text) && zt(nl)[0].kind === "zone-nolimit" && nl.zones.inlet?.level === "no-limit" && HOST.towerSig(nl).zones.inlet === null, J([zt(nl)[0], nl.zones.inlet]));
+	check("fix 2: the plate sentence (card, summary) carries the level words", /CPU 2 66 °C ▲ fault/.test(HOST.plateSentence(lv)) && /CPU 1 54 °C ▲ attention/.test(HOST.plateSentence(lv)), HOST.plateSentence(lv));
 }
 
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
