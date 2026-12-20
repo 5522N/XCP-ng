@@ -802,6 +802,19 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	const openByT = await ev(`document.querySelector("#s3-list") ? !document.querySelector("#s3-list").hidden : null`);
 	await key("t"); await wait(200);
 	check("P3 T4: key T toggles the list on the map region; P and T typed in its search field only type", typed.value === "webtp" && typed.open === true && typed.preset === pre0 && closedByT === true && openByT === true, J4({ typed, pre0, closedByT, openByT }));
+	{ // (the lead's Esc ruling) one ordered chain, innermost first: with the list open and a card open, Esc closes the card only (the focus
+		// back on its label, in the stage); the next Esc closes the list; the camera matrix and the preset never change
+		await ev(`(document.querySelector("#s3-list-btn")?.getAttribute("aria-expanded") === "true" || document.querySelector("#s3-list-btn")?.click(), true)`); await wait(300);
+		await ev(`(${L("cache-01")}[0]?.click(), true)`); await wait(500);
+		const st = () => ev(`JSON.stringify({ card: !document.querySelector("#s3-card")?.hidden, list: document.querySelector("#s3-list") ? !document.querySelector("#s3-list").hidden : null, m: window.__mock.sceneStats?.()?.camera?.matrix ?? null, p: window.__mock.sceneStats?.()?.preset?.current ?? null })`).then(JSON.parse);
+		const e0 = await st(); await key("Escape"); await wait(300); const e1 = await st(); await key("Escape"); await wait(300); const e2 = await st();
+		check("P3 T4: Esc is one chain, innermost first: the card, then the list; the camera and the preset never move",
+			e0.card === true && e0.list === true && e1.card === false && e1.list === true && e2.card === false && e2.list === false && Array.isArray(e0.m) && J4(e0.m) === J4(e2.m) && e0.p === e2.p,
+			J4({ e0: { card: e0.card, list: e0.list, p: e0.p }, e1: { card: e1.card, list: e1.list }, e2: { card: e2.card, list: e2.list, p: e2.p, same: J4(e0.m) === J4(e2.m) } }));
+		if (e2.card) { await ev(`(document.querySelector("#s3-card-title")?.focus(), true)`); await key("Escape"); }
+		if (e2.list) await ev(`(document.querySelector("#s3-list-btn")?.click(), true)`);
+		await wait(200);
+	}
 	// -- (C-3, second form) a redraw never shows a hidden label, not even until the next frame: each draw re-set every label's class list,
 	// which dropped "hid" until the next frame put it back (a flicker on every data draw; Task 21's labels-off check once read the aged
 	// guest's label as shown). Labels off, then a redraw (the metric chooser) while a MutationObserver watches every label's class.
@@ -886,7 +899,15 @@ await shot("60-vms");
 	const want = JSON.parse(await ev(`JSON.stringify(Object.fromEntries([...document.querySelectorAll("#s3-labels .s3-lbl.vm")].map((b) => [b.dataset.key, b.querySelector(".m")?.textContent ?? ""])))`));
 	check("P3 T2: the group's list names each folded guest with every state word and age of its label",
 		Array.isArray(list) && list.length === fold.groups[0]?.keys.length && list.every((e) => want[e.key] && e.text.includes(want[e.key])), JSON.stringify((list ?? []).slice(0, 3)));
-	await key("Escape"); await wait(200);
+	{ // (Atlas phase 3 Task 4, the lead's Esc ruling) one ordered chain, innermost first: with the list open behind an open fold list, Esc
+		// closes the fold list only; the next Esc closes the list; the camera never moves
+		await ev(`(document.querySelector("#s3-list-btn")?.click(), document.querySelector("#s3-fold-list button")?.focus(), true)`); await wait(300);
+		const st = () => ev(`JSON.stringify({ fold: !document.querySelector("#s3-fold-list")?.hidden, list: document.querySelector("#s3-list") ? !document.querySelector("#s3-list").hidden : null, m: window.__mock.sceneStats?.()?.camera?.matrix ?? null })`).then(JSON.parse);
+		const e0 = await st(); await key("Escape"); await wait(300); const e1 = await st(); await key("Escape"); await wait(300); const e2 = await st();
+		check("P3 T4: Esc is one chain, innermost first: an open fold list, then the list; the camera never moves",
+			e0.fold === true && e0.list === true && e1.fold === false && e1.list === true && e2.fold === false && e2.list === false && JSON.stringify(e0.m) === JSON.stringify(e2.m) && Array.isArray(e0.m), JSON.stringify({ e0: { ...e0, m: !!e0.m }, e1: { fold: e1.fold, list: e1.list }, e2: { fold: e2.fold, list: e2.list, same: JSON.stringify(e0.m) === JSON.stringify(e2.m) } }));
+		if (e2.list || e2.fold) { await ev(`(document.querySelector("#s3-fold-list") && (document.querySelector("#s3-fold-list").hidden = true), document.querySelector("#s3-list") && !document.querySelector("#s3-list").hidden && document.querySelector("#s3-list-btn")?.click(), true)`); await wait(200); }
+	}
 	// Tab from the stage reaches a group button (bounded walk).
 	await ev(`document.querySelector("#s3-stage").focus(), true`);
 	let reached = false;
