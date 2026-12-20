@@ -7,7 +7,7 @@
 // Two tests, as the old block had two starting loads: the cold path (the band collapsed from the start) and the main chain (one page:
 // each step works on the focus, selection and faults the steps before it set). The chain's in-between waits are the runner's (a
 // re-read drawn, a tween, the locate ring's life under reduced motion: measured); the cold path's settles became polls.
-import { test, mockChecks } from "../../lib/s3.mjs";
+import { test, expect, mockChecks } from "../../lib/s3.mjs";
 import { waitReady } from "../../lib/con.mjs";
 import { L, p4s3 } from "./p4-helpers.mjs";
 
@@ -28,15 +28,20 @@ const inv = (n) => `window.__mock.inventory.vms.find((e) => e.vm === ${JSON.stri
 
 test("Atlas phase 3 Task 5 (review focus 3, the cold path): the band collapsed from the start with a stored search", mockChecks(
 	"P3 T5 (review focus 3, cold): band collapsed from the start with a stored search: no scene mounted, and the strip's chip reads '2 urgent outside focus'",
-	"P3 T5 (review focus 3, cold): choosing cache-01 mounts the scene, shows the band and locates it, in view and not dimmed"), async ({ s3, page, checkPoll }) => {
+	"P3 T5 (review focus 3, cold): choosing cache-01 mounts the scene, shows the band and locates it, in view and not dimmed"), async ({ s3, page, check, checkPoll }) => {
 	const { ev, wait } = s3;
 	// A fresh load with the band collapsed and a stored fleet search: the scene is never mounted, yet the strip's chip counts the
 	// fixture's urgent guests outside the filter (log-01 on lan and storage, cache-01 on backend); choosing one mounts and draws the
 	// scene, shows the band and locates that guest, in view and undimmed. (The mock-up's hash stores the band and the fleet search.)
+	const loadAt = Date.now();
 	await s3.go("#theme=dark&tab=environment&band=collapsed&q=dmz", 0, { frame: false }); await waitReady(page); // (no scene: the ready rule)
-	await checkPoll("P3 T5 (review focus 3, cold): band collapsed from the start with a stored search: no scene mounted, and the strip's chip reads '2 urgent outside focus'",
-		async () => { const c0 = await T5(ev); return { band: c0.band, chip: c0.chip, noStage: await ev(`!document.querySelector("#s3-stage")`) }; },
-		(v) => v.band === "collapsed" && v.noStage === true && v.chip?.inStrip === true && v.chip.hidden === false && v.chip.text === "2 urgent outside focus", { detail: (v) => J5(v) });
+	// Settle on the chip's count (an unnamed poll), then keep the runner's 4 s since the load ("no scene mounted" is a negative: a mount
+	// that would come must have had the time to), then read once.
+	await expect.poll(async () => (await T5(ev)).chip?.text ?? null, { timeout: 10_000 }).toBe("2 urgent outside focus").catch(() => {});
+	await wait(Math.max(0, 4000 - (Date.now() - loadAt)));
+	const c0 = await T5(ev);
+	check("P3 T5 (review focus 3, cold): band collapsed from the start with a stored search: no scene mounted, and the strip's chip reads '2 urgent outside focus'",
+		c0.band === "collapsed" && (await ev(`!document.querySelector("#s3-stage")`)) === true && c0.chip?.inStrip === true && c0.chip.hidden === false && c0.chip.text === "2 urgent outside focus", J5({ band: c0.band, chip: c0.chip }));
 	await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
 	await ev(`([...document.querySelectorAll("#env-urgent-list button[data-id]")].find((b) => /cache-01/.test(b.textContent))?.click(), true)`);
 	await checkPoll("P3 T5 (review focus 3, cold): choosing cache-01 mounts the scene, shows the band and locates it, in view and not dimmed", () => T5(ev),

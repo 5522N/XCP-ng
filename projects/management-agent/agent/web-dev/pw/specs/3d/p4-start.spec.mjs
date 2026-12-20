@@ -171,8 +171,13 @@ test("duplicate names, a failing source, a removed VM with its card open, and a 
 	}
 	await ev(`window.__mock.failView("vms", true)`);
 	const capFail = () => ev(`document.querySelector("#s3-caption").textContent`);
-	await checkPoll("a failing VM list: the scene stays, the caption says how old the data is",
-		async () => /data from \d\d:\d\d \(could not refresh\)/.test(await capFail()) && (await ev(`document.querySelectorAll(".s3-lbl.vm").length`)) === 30 && (await ev(`document.querySelector("#s3-msg").hidden`)) === true, true, { detail: capFail });
+	// "the scene stays": settle on the caption (an unnamed poll), then keep the runner's 2.5 s since the failure began (a scene that would
+	// fall over must have had the time to), then read the original expression once.
+	const failAt = Date.now();
+	await p.until21(async () => /could not refresh/.test(await capFail()), 8000, 150);
+	await wait(Math.max(0, 2500 - (Date.now() - failAt)));
+	const capF = await capFail();
+	check("a failing VM list: the scene stays, the caption says how old the data is", /data from \d\d:\d\d \(could not refresh\)/.test(capF) && (await ev(`document.querySelectorAll(".s3-lbl.vm").length`)) === 30 && (await ev(`document.querySelector("#s3-msg").hidden`)) === true, capF);
 	await ev(`window.__mock.failView("vms", false)`);
 	await checkPoll("…and recovers when the VM list answers again", async () => !/could not refresh/.test(await capFail()), true, { detail: capFail });
 	await ev(`${L("web-03")}[0].click(), true`);

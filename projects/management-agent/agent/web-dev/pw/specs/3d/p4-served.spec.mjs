@@ -45,12 +45,15 @@ test("served under the production CSP: three.js and the add-ons only when the sc
 	check("served: three.js is not requested on Environment while the scene band is collapsed", three().length === 0 && (await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)) === "environment/collapsed" && (await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`)) === 29,
 		`${three().join(",")} · ${await ev(`document.body.dataset.tab + "/" + document.body.dataset.band`)}`);
 	addonsSeen.push(...addonReqs());
-	await key("v");
+	await key("v"); const vAt = Date.now();
 	await checkPoll("served: opening the scene on Environment loads three.js from the versioned /vendor/r185a/ (Atlas P3 Task 1)", () => urls().some((u) => /\/vendor\/r185a\/three\.module\.min\.js$/.test(u)) && urls().some((u) => /\/vendor\/r185a\/three\.core\.min\.js$/.test(u)), true, { timeout: 10_000, detail: () => three().join(",") });
 	await checkPoll("served: the scene draws", () => ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`), true, { timeout: 10_000 });
 	// Atlas phase 3 Task 1: nothing asks for an add-on on another view, with the band collapsed, or (until a later task draws with them)
 	// by drawing the scene; then the page's own loadAddons(THREE_DIR) loads them under the production CSP with no report, and they share
 	// the scene's THREE (RoomEnvironment through PMREMGenerator.fromScene).
+	// (measures: "nor by drawing" is a negative, so the runner's full 4 s after V pass before the requests are read, however soon the
+	// scene drew: an add-on request the drawing would make must have had the time to)
+	await wait(Math.max(0, 4000 - (Date.now() - vAt)));
 	check("served (P3 Task 1): no add-on is requested on another view or with the band collapsed (nor by drawing today's scene)", addonsSeen.length === 0 && addonReqs().length === 0, [...addonsSeen, ...addonReqs()].join(","));
 	{
 		const before = problems.length;
