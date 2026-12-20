@@ -11,6 +11,16 @@
 //   check that later reads the snapshot keeps its original condition and fails with its own name if the state never came.
 // - t18storage / t18stored: Task 18 carry's helpers (ui-test.mjs 3866-3867), verbatim.
 
+// ---- Task 22's send-line reader (ui-test.mjs 5103-5110), used by p3-t22 and p3-pre005 (verbatim)
+/** The send line: its text, whether its first `n` characters are drawn inside its box (not under the ellipsis), and what has the focus.
+ *  (12: the outcome's opening words, "Not found: i", "Check failed", "Still queued". At the default 480 px dock the bar leaves the
+ *  line about 160 px beside Check, Retry and Send, some 20 characters; the whole text is its title and Check's description.) */
+export const T22_LEAD = (n = 12) => `(() => { const l = document.querySelector("#send-line"); if (!l || l.hidden || !l.firstChild) return { text: null };
+	const k = Math.min(${n}, l.firstChild.length), rg = document.createRange(); rg.setStart(l.firstChild, 0); rg.setEnd(l.firstChild, k);
+	const a = rg.getBoundingClientRect(), b = l.getBoundingClientRect();
+	return { text: l.textContent, title: l.title, leadShown: a.width > 0 && a.right <= b.right + 0.5 && a.left >= b.left - 0.5, lead: [Math.round(a.left), Math.round(a.right)], box: [Math.round(b.left), Math.round(b.right)], focus: document.activeElement?.id ?? null,
+		describes: document.querySelector("#send-check").getAttribute("aria-describedby") }; })()`;
+
 /** @param {any} con the `con` fixture  @param {any} h uiHelpers(con, …) */
 export function p3(con, h) {
 	const { ev, wait } = con;

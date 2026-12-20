@@ -9,7 +9,7 @@
 // first reads answer (apprdelay, delegfail: no ready wait there).
 import { test, mockChecks } from "../../lib/fixtures.mjs";
 import { uiHelpers } from "../../lib/ui-helpers.mjs";
-import { p3 } from "./p3-helpers.mjs";
+import { p3, T22_LEAD } from "./p3-helpers.mjs";
 
 /** The agent chip as the header shows it: its text, whether it is folded, and whether it lies wholly inside the header and the
  *  window, unclipped. */
@@ -17,14 +17,6 @@ const T22_AGENT = `(() => { const c = document.querySelector("#chip-agent"), r =
 	return { text: c.textContent, title: c.title, off: c.classList.contains("chip-off"), shown: c.getClientRects().length > 0 && r.width > 0,
 		inside: r.left >= hb.left - 0.5 && r.right <= hb.right + 0.5 && r.top >= hb.top - 0.5 && r.bottom <= hb.bottom + 0.5 && r.left >= -0.5 && r.right <= innerWidth + 0.5,
 		clipped: c.scrollWidth > c.clientWidth + 1, overflowList: [...document.querySelectorAll("#chip-overflow .ov-item")].map((e) => e.dataset.for), dock: document.body.dataset.dock }; })()`;
-/** The send line: its text, whether its first `n` characters are drawn inside its box (not under the ellipsis), and what has the focus.
- *  (12: the outcome's opening words, "Not found: i", "Check failed", "Still queued". At the default 480 px dock the bar leaves the
- *  line about 160 px beside Check, Retry and Send, some 20 characters; the whole text is its title and Check's description.) */
-const T22_LEAD = (n = 12) => `(() => { const l = document.querySelector("#send-line"); if (!l || l.hidden || !l.firstChild) return { text: null };
-	const k = Math.min(${n}, l.firstChild.length), rg = document.createRange(); rg.setStart(l.firstChild, 0); rg.setEnd(l.firstChild, k);
-	const a = rg.getBoundingClientRect(), b = l.getBoundingClientRect();
-	return { text: l.textContent, title: l.title, leadShown: a.width > 0 && a.right <= b.right + 0.5 && a.left >= b.left - 0.5, lead: [Math.round(a.left), Math.round(a.right)], box: [Math.round(b.left), Math.round(b.right)], focus: document.activeElement?.id ?? null,
-		describes: document.querySelector("#send-check").getAttribute("aria-describedby") }; })()`;
 const STATES = [
 	["idle", [{ at: 0, busy: false }], /^(agent · idle|idle)$/],
 	["working", [{ at: 0, busy: true, partial: "Working" }], /^(agent · working|working)$/],
