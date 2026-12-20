@@ -4,7 +4,7 @@
 // The waits here are placed against the mock's seams (delayGet holds a read for 1.5 s, reviewsRead/readShared are awaited): the
 // out-of-order cases depend on WHEN each read lands, so those waits are part of the scenario and stay.
 import { test, mockChecks } from "../../lib/fixtures.mjs";
-import { key120, chipsRead } from "./p2-helpers.mjs";
+import { key120, chipsRead, netQuiet } from "./p2-helpers.mjs";
 
 test("final review A1: a failed lock, windows or reviews read is never shown as current", mockChecks(
 	"final review A1: failed lock, windows and reviews reads say so (unknown; P5-E), never the last answer as current",
@@ -19,6 +19,7 @@ test("final review A1: a failed lock, windows or reviews read is never shown as 
 	// the chip (distinct from a failure). Then the out-of-order case (TRI-7): a newer failed read is not cleared by an older read.
 	await con.go("#theme=atlas&tab=environment&dock=agent");
 	await chipsRead(con); // (the old 4.5 s settle: the chips' first reads have landed before "before" is read)
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	const read = () => ev(`(() => { const t = (id) => { const c = document.querySelector("#" + id); return c ? { text: c.textContent, title: c.title, hidden: c.hidden, warn: c.classList.contains("warn") } : null; };
 		return { lock: t("chip-lock"), window: t("chip-window"), reviews: t("reviews-btn"), strip: document.querySelector("#review-strip")?.textContent ?? null, currency: document.querySelector("#reviews-tray .reviews-currency")?.textContent ?? null }; })()`);
 	const before = await read();

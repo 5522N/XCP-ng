@@ -82,3 +82,15 @@ export async function chipsRead(con, ids = ["chip-lock", "chip-window", "reviews
 	const { expect } = await import("@playwright/test");
 	await expect.poll(() => con.ev(`${JSON.stringify(ids)}.every((id) => { const c = document.querySelector("#" + id); return !!c && !!c.textContent && !/…$/.test(c.textContent); })`), { timeout: 15_000 }).toBe(true);
 }
+
+/**
+ * A precondition before the first wake (visibilitychange) or first-value read after a load: no API request has STARTED for
+ * `quietMs` (mock-api.js logs each call when it starts; the mock answers in well under that). poll.js counts a job's run when it
+ * starts and skips a wake for a job whose run is still in flight (ui-test.mjs 2933), so a wake straight after the ready rule could
+ * silently re-read nothing; the old runner's 2.5-4.5 s settle after go() had always let the first reads finish. This waits for that
+ * state instead of a fixed time. It never stands in for a check: the checks still read their values once, after it.
+ */
+export async function netQuiet(con, quietMs = 700) {
+	const { expect } = await import("@playwright/test");
+	await expect.poll(() => con.ev(`Date.now() - (window.__mock.calls.at(-1)?.at ?? 0) >= ${quietMs}`), { timeout: 15_000, intervals: [100, 200, 250] }).toBe(true);
+}

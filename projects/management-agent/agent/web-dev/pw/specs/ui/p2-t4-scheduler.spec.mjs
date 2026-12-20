@@ -5,7 +5,7 @@
 // path. Those windows are MEASURED waits and stay; parallel workers hide them. One test per old t3section.
 import { test, expect, mockChecks } from "../../lib/fixtures.mjs";
 import { uiHelpers } from "../../lib/ui-helpers.mjs";
-import { key120, t4 } from "./p2-helpers.mjs";
+import { key120, t4, netQuiet } from "./p2-helpers.mjs";
 
 test("budget: Environment, band shown", mockChecks(
 	"budget: idle and visible on Environment, at most 30 requests in a 60 s window",
@@ -175,6 +175,7 @@ test("chips: header room at 1440 px (ruling T3-a)", mockChecks(
 	const at = async (w, zero = false) => {
 		await page.setViewportSize({ width: w, height: 900 });
 		await con.go("#theme=atlas&tab=environment&dock=agent");
+		await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 		if (zero) await ev(`(window.__mock.misc.approvals.pending = [], true)`);
 		await ev(`(window.__mock.misc.lock = { held: true, info: { holder: ${JSON.stringify(LONG)} } }, document.dispatchEvent(new Event("visibilitychange")), true)`);
 		await wait(1500); // (kept: the wake re-reads every job, then the header relays out; the whole layout is read once below)
@@ -263,6 +264,7 @@ test("evidence", mockChecks(
 	// The runtime evidence: a disclosure under the stream and agent chips. Plans: one just executed (no inventory after it yet),
 	// one with no end time at all, and the fixture's older ones (the inventory was collected after them).
 	await con.go("#theme=atlas&tab=environment&dock=agent");
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	const nowIso = await ev(`new Date().toISOString()`);
 	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t4justdone01", verb: "vm_clean_reboot", status: "done", summary: "T4 reboot web-03", created: ${JSON.stringify(nowIso)}, decision: { at: ${JSON.stringify(nowIso)} }, final_at: ${JSON.stringify(nowIso)} },
 		{ id: "p-t4notime0001", verb: "snapshot_create", status: "done", summary: "T4 snapshot with no time", created: null }), document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2000);

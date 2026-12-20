@@ -7,7 +7,7 @@
 // out-of-order case depends on when each read lands, so they stay as the old runner had them.
 import { test, mockChecks } from "../../lib/fixtures.mjs";
 import { uiHelpers } from "../../lib/ui-helpers.mjs";
-import { key120, chipsRead } from "./p2-helpers.mjs";
+import { key120, chipsRead, netQuiet } from "./p2-helpers.mjs";
 
 const ENV0 = "#theme=atlas&tab=environment&dock=agent&running=0";
 
@@ -237,6 +237,7 @@ test("final review A4: +N shows the most severe state it hides, and keeps the ke
 	await con.go("#theme=atlas&tab=environment&dock=agent");
 	// (the old 4.5 s settle: the folded chips' first reads, the Watch problem among them, have landed)
 	await chipsRead(con, ["chip-lock", "chip-window", "reviews-btn", "chip-health", "chip-model", "watch-tag"]);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	// (pre-005, ruling P5-B: +N now names EVERY folded kind that is not plain status, worst first, not only the worst; `kinds` is
 	// each folded chip's kind, as runtime.js severity() judges it, and a4want() the label the rule gives for them: the words, or
 	// glyph and count only ("compact") when the words would push the header past its width)

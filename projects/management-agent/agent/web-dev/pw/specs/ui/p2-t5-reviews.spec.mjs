@@ -6,7 +6,7 @@
 // re-reads every job, and the reads below compare what the page shows after it.
 import { test, mockChecks } from "../../lib/fixtures.mjs";
 import { uiHelpers } from "../../lib/ui-helpers.mjs";
-import { key120 } from "./p2-helpers.mjs";
+import { key120, netQuiet } from "./p2-helpers.mjs";
 
 const ATLAS = "#theme=atlas&tab=environment&dock=agent";
 
@@ -15,6 +15,7 @@ test("reviews: header and tray", mockChecks(
 	"reviews: the button opens the tray (a non-modal popover holding #approvals with the cards on show); Esc closes it and focus returns to the button"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev, wait } = con, key = key120(con), T5_TRAY = h.T5_TRAY;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	const b0 = await ev(`(() => { const b = document.querySelector("#reviews-btn"); if (!b) return null; return { text: b.textContent, inRow: b.parentElement?.id === "status-tags", shown: b.getClientRects().length > 0 && !b.classList.contains("chip-off"), rank: b.dataset.rank, exp: b.getAttribute("aria-expanded"), ctl: b.getAttribute("aria-controls"), old: !!document.querySelector("#approval-tag") }; })()`);
 	// With nothing pending the button stays (the tray still holds Stop, revoke and withdraw), and says 0.
 	await ev(`(window.__t5pending = window.__mock.misc.approvals.pending, window.__mock.misc.approvals.pending = [], true)`); await h.t5wake();
@@ -36,6 +37,7 @@ test("reviews: header and tray", mockChecks(
 test("reviews: currency line", mockChecks("reviews: the tray says 'current broker record, read HH:MM:SS'; after a failed read it says when the last good read was"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev } = con;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	await h.t5open();
 	const c0 = await ev(`document.querySelector("#reviews-tray .reviews-currency")?.textContent ?? null`);
 	await ev(`window.__mock.failApprovals(true)`); await h.t5wake(2500);
@@ -50,6 +52,7 @@ test("reviews: currency line", mockChecks("reviews: the tray says 'current broke
 test("reviews: cards keyed by plan id + digest", mockChecks("reviews: a card is keyed by plan id + digest: a changed digest replaces the card with 'changed since this page first read it'"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev } = con;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	await h.t5open();
 	const card = `document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]')`;
 	await ev(`(${card}.__t5 = 1, true)`); await h.t5wake();
@@ -68,6 +71,7 @@ test("reviews: cards keyed by plan id + digest", mockChecks("reviews: a card is 
 test("reviews: decision, execution and verification", mockChecks("reviews: decision, execution and verification are separate lines; an executed plan reads 'executed · verification pending' until the inventory is newer"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev, wait } = con;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	const nowIso = await ev(`new Date().toISOString()`);
 	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t5justdone01", verb: "vm_clean_reboot", status: "done", summary: "T5 reboot web-03", created: ${JSON.stringify(nowIso)}, decision: { at: ${JSON.stringify(nowIso)} }, final_at: ${JSON.stringify(nowIso)} }), true)`);
 	await h.t5wake(); await h.t5open();
@@ -87,6 +91,7 @@ test("reviews: decision, execution and verification", mockChecks("reviews: decis
 test("reviews: dock strip", mockChecks("reviews: the dock strip reads '1 review waiting: <summary> → open' and the transcript's top does not move when it appears"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev, wait } = con, T5_TRAY = h.T5_TRAY;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	await ev(`(window.__t5pending = window.__mock.misc.approvals.pending, window.__mock.misc.approvals.pending = [], true)`); await h.t5wake();
 	const top0 = await ev(`document.querySelector("#transcript").getBoundingClientRect().top`);
 	const s0 = await ev(`document.querySelector("#review-strip")?.textContent ?? null`);
@@ -103,6 +108,7 @@ test("reviews: dock strip", mockChecks("reviews: the dock strip reads '1 review 
 test("reviews: the count pulses once", mockChecks("reviews: a sleeping tool pulses the count once (one animation, none after 10 s)"), async ({ con, check }) => {
 	const { ev, wait } = con;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	await ev(`(window.__t5anims = 0, document.querySelector("#reviews-btn").addEventListener("animationstart", () => { window.__t5anims++; }), true)`);
 	const conv = await ev(`document.querySelector("#conv-title")?.textContent ?? "ops"`);
 	const sleeping = { busy: true, tools: [{ name: "vm_clean_reboot", status: "sleeping" }] };
@@ -116,6 +122,7 @@ test("reviews: the count pulses once", mockChecks("reviews: a sleeping tool puls
 test("reviews: links", mockChecks("reviews: no approve button, the only link is the broker window for a PLAN_ID_RE id"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev } = con;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	await ev(`(window.__mock.misc.approvals.pending.push({ ...window.__mock.misc.approvals.pending[0], id: "p-T5 bad/shape", summary: "T5 plan id of another shape" }), true)`);
 	await h.t5wake(); await h.t5open();
 	const l = await ev(`(() => { const zones = [document.querySelector("#reviews-tray"), document.querySelector("#review-strip"), document.querySelector("#reviews-btn")];
@@ -131,6 +138,7 @@ test("reviews: links", mockChecks("reviews: no approve button, the only link is 
 test("reviews: openReview", mockChecks("reviews: openReview opens the tray at the card, or says the plan is no longer pending (with its status), or not in the current list"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev, wait } = con, T5_TRAY = h.T5_TRAY;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	// (openReview re-reads the list itself; the old runner's 1.5 s after each call is kept: it reads the tray once the call settled,
 	// and the calls run one after another on one tray)
 	await ev(`window.__mock.openReview("p-7f31aa00bb")`); await wait(1500);
@@ -156,6 +164,7 @@ test("reviews: openReview", mockChecks("reviews: openReview opens the tray at th
 test("reviews: deny with the tray open", mockChecks("reviews: with the tray open, deny keeps its busy card across a refresh, reports the outcome, and the plan moves to recent decisions"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev, wait } = con, T5_TRAY = h.T5_TRAY;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	await h.t5open();
 	const card = `document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]')`;
 	await ev(`(${card}.__t5 = 1, window.__mock.postDelay(1500), true)`);
@@ -180,6 +189,7 @@ test("reviews: a failed revoke or withdraw", mockChecks(
 	"reviews: a failed withdraw gives the button back and shows the error (also after a refresh that keeps the block)"), async ({ con, context, check }) => {
 	const h = uiHelpers(con, { context }), { ev, wait } = con;
 	await con.go(ATLAS);
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	await ev(`(window.__mock.misc.approvals.recent.unshift({ id: "p-t5approved01", verb: "vm_clean_reboot", status: "approved", summary: "T5 approved, not started", created: new Date().toISOString(), decision: { at: new Date().toISOString() } }), true)`);
 	await h.t5wake(); await h.t5open();
 	await ev(`window.__mock.failPost("/api/delegations/", true)`);

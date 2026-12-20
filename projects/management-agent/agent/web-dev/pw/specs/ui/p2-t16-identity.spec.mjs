@@ -4,7 +4,7 @@
 // uuids. One test per old t3section; each loads its own pages.
 import { test, expect, mockChecks } from "../../lib/fixtures.mjs";
 import { uiHelpers } from "../../lib/ui-helpers.mjs";
-import { key120, t4 } from "./p2-helpers.mjs";
+import { key120, t4, netQuiet } from "./p2-helpers.mjs";
 
 // The scheduler jobs view (the tabs' 60 s refresh), bios-run and inspector-stats read with the opt-in time limit (READ_TIMEOUT_MS):
 // mock-api.js logs `limited` for a call that came with core.js api()'s abort signal, which exists only when a limit was given.
@@ -18,6 +18,7 @@ test("Task 16 carry: the view, BIOS and inspector-stats jobs read with a time li
 	const views = {};
 	for (const v of ["host", "watch", "backups", "digest", "audit", "memory"]) {
 		await con.go(`#theme=atlas&tab=${v}&dock=agent`);
+		await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 		await ev(`(window.__mock.calls.length = 0, document.dispatchEvent(new Event("visibilitychange")), true)`); await wait(2500); // measures: every GET of one wake (the view job runs once), counted
 		views[v] = { runs: (await t4counts()), unlimited: await t16unlimited(ev) };
 	}
@@ -27,6 +28,7 @@ test("Task 16 carry: the view, BIOS and inspector-stats jobs read with a time li
 	// bios-run: the running card's job re-reads the BIOS block once REFRESH_MS (30 s) has passed since its last read (the clock shifted).
 	await ev(`(window.__mock.biosVariant.v = "cycle", true)`);
 	await con.go("#theme=atlas&tab=host&dock=agent");
+	await netQuiet(con); // (the first reads have finished before the first wake or read: see p2-helpers.mjs netQuiet)
 	const card = await ev(`!!document.querySelector("#bx-run")`);
 	// (a bare visibilitychange runs every active job once: the view job's renderHost reads the BIOS block, and bios-run reads it
 	// again; so at least 2 reads, the job's own included)
