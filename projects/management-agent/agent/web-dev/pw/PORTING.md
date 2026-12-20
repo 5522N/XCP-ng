@@ -144,6 +144,13 @@ package ranges below (the line numbers move). `--static` still compares against 
   8 and 15 about 20 %, with no loss seen; other agents' load rose from 2 to 30 during the runs. Each Chrome worker takes
   about 0.9 GB. Recommendation: keep 8 as the default (the owner's), use `--workers=12` for whole-port runs; measure again
   on the full port.
+- **UI flags, GPU on vs software rendering** (the owner's question; `PW_UI_GPU=1` launches the ui project with no rendering
+  flags). The ui trial specs x6 (84 tests, 378 checks) at 8 workers, interleaved: software 26.6 s and 24.6 s, GPU 25.3 s and
+  27.8 s (load averages 20-26 throughout, other agents running); every check passed in all four runs. Screenshots of five
+  views (fleet dark and Atlas, host, network, watch light), each mode twice: within a mode 59-169 px differ, all in the clock
+  and time texts; across the modes 586-1,954 px differ, spread over the whole page (text and edge rasterisation). So the GPU
+  launch is not faster and does not render identically: **the ui project keeps `--disable-gpu --enable-unsafe-swiftshader`**
+  (the old runner's flags). The 3d project stays on installed Chrome as decided.
 
 ## The four work packages
 

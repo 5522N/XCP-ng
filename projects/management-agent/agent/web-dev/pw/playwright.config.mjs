@@ -30,6 +30,9 @@ import { join } from "node:path";
 
 // The config is loaded again in every worker: the run folder is made once, in the runner, and inherited through the environment.
 process.env.PW_RUN_DIR ??= mkdtempSync(join(tmpdir(), "pw-run-"));
+// The ui project's flags: ui-test.mjs's software rendering (--disable-gpu --enable-unsafe-swiftshader) unless PW_UI_GPU=1, which
+// launches Chrome with no rendering flags (GPU on); measured against each other in stage 1 (PORTING.md "Baseline").
+const uiArgs = process.env.PW_UI_GPU === "1" ? [] : ["--disable-gpu", "--enable-unsafe-swiftshader"];
 const view = { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 };
 const reporter = [["./lib/check-reporter.mjs"]];
 if (process.env.PW_REPORT === "list") reporter.unshift(["list"]);
@@ -46,7 +49,7 @@ export default defineConfig({
 	reporter,
 	use: { ...view, trace: "off", video: "off", screenshot: "off" },
 	projects: [
-		{ name: "ui", testMatch: /specs\/ui\/.*\.spec\.mjs$/, use: { ...view, channel: "chrome", launchOptions: { args: ["--disable-gpu", "--enable-unsafe-swiftshader"] } } },
+		{ name: "ui", testMatch: /specs\/ui\/.*\.spec\.mjs$/, use: { ...view, channel: "chrome", launchOptions: { args: uiArgs } } },
 		{ name: "3d", testMatch: /specs\/3d\/.*\.spec\.mjs$/, use: { ...view, channel: "chrome", launchOptions: { args: ["--enable-unsafe-swiftshader", "--hide-scrollbars"] } } },
 	],
 });
