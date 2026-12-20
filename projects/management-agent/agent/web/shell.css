@@ -578,3 +578,29 @@ details.msg.compaction[open] > summary::before { content: "− "; }
 .act-tool { transition: color var(--motion-1) var(--motion-ease), background-color var(--motion-1) var(--motion-ease); }
 html[data-motion="off"] :is(.transcript > .enter, .chat-float.new-pill, .act-tool) { transition: none; }
 @media (prefers-reduced-motion: reduce) { :is(.transcript > .enter, .chat-float.new-pill, .act-tool) { transition: none; } }
+
+/* Atlas phase 3 Task 5 (design §15 R9-C): the urgent chip, "N urgent outside focus", in the band's header (the scene's toolbar slot
+   while the band is shown or full, the collapsed band's strip otherwise; shell.js placeUrgent). A real button: a coral dot and a coral
+   count in tabular figures (coral is the fault role, and every guest it counts is a fault), the words in ink. Its list hangs below it:
+   each entry the guest's name, then its fault glyph and word in coral. No motion of its own. */
+.env-urgent-wrap { position: relative; display: inline-flex; align-items: center; flex: none; min-width: 0; }
+.env-urgent { display: inline-flex; align-items: center; height: 24px; padding: 0 9px 0 8px; border: 1px solid color-mix(in srgb, var(--error) 55%, transparent); border-radius: var(--r-full, 999px);
+	background: color-mix(in srgb, var(--error) 12%, var(--canvas)); color: var(--ink); font-family: var(--font-mono); font-size: 11px; line-height: 1; letter-spacing: 0.02em; white-space: nowrap; cursor: pointer; }
+.env-urgent[hidden] { display: none; }
+.env-urgent::before { content: ""; flex: none; width: 6px; height: 6px; margin-right: 7px; border-radius: 50%; background: var(--error); }
+.env-urgent:hover { background: color-mix(in srgb, var(--error) 22%, var(--canvas)); }
+.env-urgent[aria-expanded="true"] { border-color: var(--error); }
+.env-urgent:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.env-urgent-n { font-weight: 700; font-variant-numeric: tabular-nums; color: var(--error); }
+.env-urgent-w { margin-left: 0.45em; } /* (the text's own leading space collapses at the start of a flex item; the accessible name keeps it) */
+.env-urgent-list { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; min-width: 240px; max-width: 380px; display: grid; gap: 1px; padding: var(--sp-2);
+	border: var(--rule); border-left: 2px solid var(--error); border-radius: var(--r-sm); background: var(--canvas); }
+.env-urgent-list[hidden] { display: none; }
+.env-urgent-head { padding: 0 6px 4px; }
+.env-urgent-item { display: flex; align-items: baseline; width: 100%; min-width: 0; padding: 5px 6px; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--ink);
+	font-family: var(--font-mono); font-size: 11px; text-align: left; white-space: nowrap; cursor: pointer; }
+.env-urgent-item:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); }
+.env-urgent-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.env-urgent-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.env-urgent-sep { color: var(--muted); white-space: pre; }
+.env-urgent-issue { color: var(--error); flex: none; }

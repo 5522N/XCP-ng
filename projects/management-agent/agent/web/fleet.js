@@ -139,6 +139,17 @@ function arrange() {
 }
 /** Guest identities (model.js guestId) in display order, skipping collapsed groups: the inspector's prev/next walks this list. */
 export function visibleOrder() { return ui.order; }
+/**
+ * The table's current filter as the set of guest identities it lets through (model.js guestId: the uuid), or null when no filter is
+ * applied (the search empty and every chip "all"). Read only (Atlas phase 3 Task 5: the map's filter-dim, scene3d-focus.js focusSet):
+ * built from the same `matches` rule as the table, over every row, so a guest in a COLLAPSED group still counts as passing the filter
+ * (ui.order skips collapsed groups). Sorting and grouping are not filters.
+ * @returns {Set<string> | null}
+ */
+export function currentFilterUuids() {
+	const on = fv.q.trim() !== "" || fv.issue !== null || fv.power !== "all" || fv.os !== "all" || fv.role !== "all" || fv.policy !== "all";
+	return on ? new Set(fleet.rows.filter(matches).map(guestId)) : null;
+}
 
 // ---- cells -------------------------------------------------------------------------------------------------------
 const mk = (text, cls, title) => h("span", { class: `mk${cls ? ` ${cls}` : ""}`, title, text });
@@ -435,6 +446,9 @@ export function paint() {
 	note.hidden = Boolean(inv && !fleet.error);
 	if (!note.hidden) note.className = "callout note inv-note"; // (a failed VM-list load turns it into an error callout: undo that)
 	if (!note.hidden) note.replaceChildren(h("span", { class: "label", text: "inventory" }), h("div", { text: fleet.error ? `The inventory did not load (${fleet.error}). Power, address and tags still come from Xen Orchestra; patch and unit columns show — until it does.` : "No inventory yet: patch and unit columns show — until the broker's first collection (every 6 h)." }));
+	// (Atlas phase 3 Task 5) tell the map and the band's urgent chip that the table's filter or rows may have changed: a notice only
+	// (no data in it); they read currentFilterUuids() themselves. Nothing in the table depends on it.
+	document.dispatchEvent(new Event("vmh:fleet-view"));
 }
 
 // ---- selection and cursor ----------------------------------------------------------------------------------------

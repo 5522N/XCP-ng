@@ -248,3 +248,25 @@ html[data-motion="off"] .s3-plate { transition: none; }
 
 @media (prefers-reduced-motion: reduce) { .s3-tip.vm, .s3-list { animation: none; } }
 html[data-motion="off"] .s3-tip.vm, html[data-motion="off"] .s3-list { animation: none; }
+
+/* Atlas phase 3 Task 5 (design §14 P3-3, §15 R9-C): a guest or a network OUT OF FOCUS (the fleet filter, Show connections). Its label
+   recedes with it, every word kept (a filter, not opacity, so it composes with the placement's .hid fade), over --motion-2 on the motion
+   easing; the hovered, focused or open label is shown whole. An urgent guest's label never takes the class (scene3d-focus.js). The
+   tokens are 0 under reduced motion and the motion switch, and the rules above stop the label transition there too. */
+.s3-lbl { transition: opacity var(--dur-1) var(--ease), filter var(--motion-2, 320ms) var(--motion-ease, ease-out); }
+.s3-lbl.dim { filter: opacity(0.4) saturate(0.6); }
+.s3-lbl.dim.on, .s3-lbl.dim:focus-visible { filter: none; }
+@media (prefers-reduced-motion: reduce) { .s3-lbl { transition: none; } }
+html[data-motion="off"] .s3-lbl { transition: none; }
+/* The toolbar's focus line: what dims the map, in words, with × to stop showing connections (Esc does the same on the map). */
+/* (both shrink when the toolbar is narrow: the caption faster, never under 16ch (its "could not refresh" words are an honesty signal), the
+   focus line never under 24ch, so "focus · connections of <guest>" stays readable while it dims the map) */
+.s3-bar > .s3-caption { flex: 0 4 auto; min-width: 16ch; }
+.s3-focus { display: inline-flex; align-items: center; gap: var(--sp-1); flex: 0 1 auto; min-width: 24ch; max-width: 46ch; padding: 0 2px 0 8px; height: 24px;
+	border-left: 2px solid var(--focus); font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.03em; color: var(--ink-2); white-space: nowrap; }
+.s3-focus[hidden] { display: none; }
+.s3-focus-t { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.s3-focus-x { height: 20px; width: 20px; padding: 0; font-size: 13px; line-height: 1; }
+.s3-focus-x[hidden] { display: none; }
+.s3-urgent-slot { display: inline-flex; flex: none; }
+.s3-urgent-slot:empty { display: none; }

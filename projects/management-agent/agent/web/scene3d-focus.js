@@ -1,0 +1,114 @@
+// scene3d-focus.js: the map's FOCUS MODES and the urgent disclosure (Atlas phase 3 Task 5; design section 14 P3-3, section 15 R9-C).
+// Pure: no THREE, no DOM, no timer, no storage at import, so web-dev/scene3d-p3-units-test.mjs checks it in Node. scene3d.js applies
+// what it decides (the dim on blocks, trays and labels) and shell.js shows the chip.
+//
+// The three focus modes (each its own dim rule; they STACK, the lead's default for Task 5: a guest is in focus only when it passes
+// every active mode, and dimmed when it fails any):
+//   filter       the fleet table's current filter (fleet.js currentFilterUuids: the identities of the rows it shows; null = no filter)
+//   connections  Show connections on one guest (its identity): that guest, its networks' trays, and every guest with a NIC on one of them
+//   lane         a pulled lane (Task 10, not built yet: accepted and unit-checked here only): the guests with a NIC on that lane
+// A lane (tray) is dimmed only by the modes that are about lanes (connections, lane): the fleet filter is about guests and leaves every
+// tray as it was.
+//
+// Urgent (ruling T2-U, binding): the FAULT level only (scene3d-look.js MARKS: unreachable, service down), never attention (security,
+// reboot, a failed patch) or a stale inventory. It is the same predicate as the label pin in scene3d.js (lvl-fault). An urgent guest is
+// never drawn dimmed whatever the modes say (R9-C: urgent markers and their labels are exempt from every dimming rule), and every urgent
+// guest outside focus is listed ONCE, by its identity (never its name), for the chip "N urgent outside focus".
+//
+// Identity: a guest is its console identity (model.js guestId: its uuid, or "name:<name>" for a row Xen Orchestra gave no uuid). A
+// lane is "net:<network uuid>" (scene3d-layout.js), or "net:none" for the guests with no network the map knows. No same-name
+// substitution anywhere: a connections target that no row carries any more is no focus at all (ruling T4-M4).
+
+import { guestId } from "./model.js";
+import { MARKS, blockState } from "./scene3d-look.js";
+
+/** Is a guest's composed block state (scene3d-look.js blockState) urgent? The fault level only (ruling T2-U). */
+export const isUrgent = (state) => state?.fault?.level === "fault";
+
+/** The fault-level marks ([key, glyph, word]) in MARKS order: what the chip's list says for an urgent guest. */
+const FAULT_MARKS = MARKS.filter((m) => m[3] === "fault").map(([k, glyph, word]) => ({ key: k, glyph, word }));
+
+/** The lane keys a guest is on: each of its networks that the map draws as a lane (bridge not "xenapi"), else "net:none". */
+function lanesOf(row, known) {
+	const out = [...new Set((row?.networks ?? []).map((n) => n.network_uuid).filter((u) => known.has(u)).map((u) => `net:${u}`))];
+	return out.length ? out : ["net:none"];
+}
+
+/**
+ * The focus now.
+ * @param {object} p
+ *   filter       Set of guest identities the fleet table shows, or null (no filter)
+ *   connections  the identity of the guest whose connections are shown, or null
+ *   lane         a lane key ("net:<uuid>") pulled forward (Task 10), or null
+ *   rows         the fleet rows (model.js buildRow): uuid, name, networks [{ network_uuid }]
+ *   networks     /api/view/networks entries (uuid, bridge): which networks are lanes
+ * @returns {{ active: boolean, modes: string[], conn: string|null, inFocus: Set<string>, dimmed: Set<string> }}
+ *   active    some mode is in force (a connections target no row carries any more does not count)
+ *   modes     the modes in force, in the order filter, connections, lane
+ *   inFocus   guest identities and lane keys in focus (with no mode: every guest and every lane)
+ *   dimmed    guest identities and lane keys out of focus (the complement; an urgent guest is still in it: see dimDrawn)
+ */
+export function focusSet({ filter = null, connections = null, lane = null, rows = [], networks = [] } = {}) {
+	const known = new Set((networks ?? []).filter((n) => n?.bridge !== "xenapi" && n?.uuid).map((n) => n.uuid));
+	const ids = [...new Set(rows.map(guestId))];
+	const laneMap = new Map(rows.map((r) => [guestId(r), lanesOf(r, known)]));
+	const allLanes = new Set([...known].map((u) => `net:${u}`).concat([...laneMap.values()].flat()));
+	const modes = [];
+	// Each active mode narrows: guestOk and laneOk are the intersection of what every active mode keeps.
+	let guestOk = (id) => true, laneOk = (k) => true;
+	if (filter instanceof Set) {
+		modes.push("filter");
+		const g0 = guestOk; guestOk = (id) => g0(id) && filter.has(id);
+	}
+	const target = connections ? rows.find((r) => guestId(r) === connections) : null;
+	if (target) {
+		modes.push("connections");
+		const tl = new Set(lanesOf(target, known).filter((k) => k !== "net:none")); // "no network" connects nothing
+		const g0 = guestOk, l0 = laneOk, tid = guestId(target);
+		guestOk = (id) => g0(id) && (id === tid || (laneMap.get(id) ?? []).some((k) => tl.has(k)));
+		laneOk = (k) => l0(k) && tl.has(k);
+	}
+	if (typeof lane === "string" && lane) {
+		modes.push("lane");
+		const g0 = guestOk, l0 = laneOk;
+		guestOk = (id) => g0(id) && (laneMap.get(id) ?? []).includes(lane);
+		laneOk = (k) => l0(k) && k === lane;
+	}
+	const inFocus = new Set(), dimmed = new Set();
+	for (const id of ids) (guestOk(id) ? inFocus : dimmed).add(id);
+	for (const k of allLanes) (laneOk(k) ? inFocus : dimmed).add(k);
+	return { active: modes.length > 0, modes, conn: target ? guestId(target) : null, inFocus, dimmed };
+}
+
+/**
+ * The urgent guests outside focus: one entry per guest identity (a row repeated, or a guest urgent on two counts, is listed once).
+ * @param rows     the fleet rows
+ * @param states   Map identity -> blockState (a row with no state is composed here with no sample: the fault needs none)
+ * @param inFocus  focusSet().inFocus
+ * @returns [{ uuid: string|null, id, name, issue }] sorted by name, then identity. `issue` names every fault-level mark the guest has
+ *          ("✕ unreachable · ▼ service down"); uuid is null for a row with no uuid (its id is "name:<name>").
+ */
+export function urgentOutside(rows, states, inFocus) {
+	const seen = new Set(), out = [];
+	for (const r of rows ?? []) {
+		const id = guestId(r);
+		if (seen.has(id) || inFocus?.has(id)) continue;
+		const st = states?.get?.(id) ?? blockState(r, null, 0);
+		if (!isUrgent(st)) continue;
+		seen.add(id);
+		const issues = r?.issues ?? [];
+		const words = FAULT_MARKS.filter((m) => issues.includes(m.key)).map((m) => `${m.glyph} ${m.word}`);
+		if (!words.length) words.push(`${st.fault.glyph} ${st.fault.word}`); // (the block's own fault, if issues say nothing more)
+		out.push({ uuid: typeof r.uuid === "string" && r.uuid ? r.uuid : null, id, name: String(r?.name ?? ""), issue: words.join(" · ") });
+	}
+	return out.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
+
+/** The dim actually drawn: focusSet().dimmed less every urgent guest (urgentOutside's ids). R9-C: no mode dims an urgent marker. */
+export function dimDrawn(dimmed, outside) {
+	const keep = new Set((outside ?? []).map((u) => u.id));
+	return new Set([...(dimmed ?? [])].filter((k) => !keep.has(k)));
+}
+
+/** The chip's words (R9-C: one disclosure covers every focus mode). */
+export const urgentWords = (n) => `${n} urgent outside focus`;

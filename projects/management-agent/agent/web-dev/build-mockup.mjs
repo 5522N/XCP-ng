@@ -54,11 +54,13 @@ const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir
 // serves them as the "rich", "charts" and "charts-seven" conversations.
 // Atlas phase 3 Task 1: scene3d-addons (the lazy add-on loader; imports nothing) right before scene3d, which will import it.
 // Atlas phase 3 Task 2: scene3d-look (the blocks' state composition and label rules; imports nothing) before scene3d-gfx and scene3d.
+// Atlas phase 3 Task 5: scene3d-focus (the focus modes and the urgent disclosure; imports model and scene3d-look) after scene3d-look,
+// before scene3d (and shell, which reads it through scene3d).
 // Atlas phase 3 Task 3: scene3d-host (the tower host's model, plate words and geometry builder; imports nothing) before
 // scene3d-layout (which takes the tower's size from it), scene3d-gfx and scene3d.
 // Atlas Task 19: authority (the one model of the ops lock and the plans waiting; imports nothing) right after core, before
 // approvals, reviews, runtime, activity and scene3d, which read it.
-const ORDER = [["core", WEB], ["authority", WEB], ["fixtures", DEV], ["richtext-fixtures", DEV], ["chart-fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["richtext", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-host", WEB], ["scene3d-layout", WEB], ["scene3d-look", WEB], ["scene3d-gfx", WEB], ["scene3d-addons", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
+const ORDER = [["core", WEB], ["authority", WEB], ["fixtures", DEV], ["richtext-fixtures", DEV], ["chart-fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["poll", WEB], ["dock", WEB], ["drafts", WEB], ["chat-logic", WEB], ["highlight", WEB], ["richtext", WEB], ["approvals", WEB], ["reviews", WEB], ["metrics", WEB], ["chartblock", WEB], ["bios", WEB], ["digest", WEB], ["audit", WEB], ["memory", WEB], ["timeline", WEB], ["explain", WEB], ["panels", WEB], ["runtime", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-host", WEB], ["scene3d-layout", WEB], ["scene3d-look", WEB], ["scene3d-focus", WEB], ["scene3d-gfx", WEB], ["scene3d-addons", WEB], ["scene3d", WEB], ["activity", WEB], ["chat", WEB], ["composer", WEB], ["palette", WEB], ["shell", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops

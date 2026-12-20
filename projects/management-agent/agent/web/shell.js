@@ -15,6 +15,11 @@
 // localStorage vmh-env-band and reflected on <body data-band>, which scene3d.js watches: it draws only while the view is
 // Environment, the band is not collapsed and the page is visible. While the band is collapsed the scene is never started, so
 // three.js is not even loaded until the band is shown.
+// The urgent chip (Atlas phase 3 Task 5, design §15 R9-C): while a focus mode dims the map (the fleet filter, Show connections, a pulled
+// lane), "N urgent outside focus" counts the urgent (fault) guests outside it. It is ONE real button, kept in the band's header so it
+// stays reachable in every band state: the scene's toolbar while the band is shown or full, the collapsed band's strip otherwise
+// (placeUrgent moves the one element; nothing is duplicated). Its list names each guest and its issue; choosing one shows that guest on
+// the map (scene3d.js showUrgentGuest: the band is shown again if collapsed, a locate ring) and changes nothing else.
 // The band's height (fix round 1, ruling T3-b; spec §4.2 "resizable"): the separator #env-handle under the band is dragged
 // (pointer capture) or moved by keys (↑/↓ 40 px, Home/End the limits); a double-click resets the default. The height is kept
 // in localStorage vmh-env-band-h (px; null = the default, 36 % of the workspace's height, 200-480 px, shell.css) and reaches the
@@ -32,12 +37,12 @@
 // modifier guard. It is not a KEYMAP row (KEYMAP rows are plain keys, and "k" is already the fleet's cursor up); while the palette
 // is open, its own capture-phase handler takes every key first, so none reaches this handler.
 
-import { $, $$, hooks, loadPref, savePref, setMotion, motionOn, clampPopover, unclampPopover } from "./core.js";
+import { $, $$, h, hooks, loadPref, savePref, setMotion, motionOn, clampPopover, unclampPopover } from "./core.js";
 import { setDockMode, toggleFocusMode, setFocusMode } from "./dock.js";
 import { renderFleet, fleetKey } from "./fleet.js";
 import { inspectorKey } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
-import { renderScene3d } from "./scene3d.js";
+import { renderScene3d, urgentFocus, showUrgentGuest } from "./scene3d.js";
 import { renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { renderDigest, digestOpened } from "./digest.js";
 import { renderAudit } from "./audit.js";
@@ -113,6 +118,7 @@ function applySections() {
 	for (const s of $$("#workspace > .tab-body, #workspace > .env-strip, #workspace > .env-handle")) s.hidden = !on.has(s.id);
 	document.body.dataset.tab = view;
 	document.body.dataset.band = band;
+	paintUrgent(); // (Atlas phase 3 Task 5: the chip follows the band into the strip or the toolbar)
 }
 
 // ---- the band's height (fix round 1) -------------------------------------------------------------------------------------------
@@ -179,7 +185,7 @@ export function showView(id) {
 export async function refreshView(opts = {}) {
 	const id = view, main = $(id === "environment" ? "#tab-fleet" : `#tab-${id}`);
 	if (!main.childElementCount) { const s = document.createElement("span"); s.className = "hint"; s.textContent = "loading…"; main.replaceChildren(s); }
-	try { await RENDER[id](opts); } catch (e) {
+	try { await RENDER[id](opts); paintUrgent(); /* (Task 5: the scene's toolbar exists once it is mounted) */ } catch (e) {
 		// The fleet keeps its skeleton (filters, scroll) on a failed refresh: the error goes above the table instead.
 		const note = $("#fleet-note");
 		if ((id === "fleet" || id === "environment") && note) {
@@ -204,7 +210,7 @@ export function setSceneBand(b) {
 	applySections();
 	const sh = $("#env-show"); if (b === "collapsed") sh?.setAttribute("aria-expanded", "false");
 	if (view !== "environment") return;
-	if (was === "collapsed") renderScene3d();
+	if (was === "collapsed") renderScene3d().then(paintUrgent, paintUrgent);
 	if (was === "full") renderFleet().catch(() => {});
 }
 /** V: collapse the band, or show it again (from "full" it collapses too). */
@@ -227,6 +233,65 @@ function disclosure(btn, menu) {
 	btn.addEventListener("keydown", esc); menu.addEventListener("keydown", esc);
 	document.addEventListener("pointerdown", (ev) => { if (!menu.hidden && !ev.target.closest?.(`#${btn.id}, #${menu.id}`)) set(false); });
 	return set;
+}
+
+// ---- the urgent chip (Atlas phase 3 Task 5, R9-C) -------------------------------------------------------------------------------
+let urgentSet = null; // the chip's disclosure setter (null until initUrgent)
+let urgentEls = null; // { wrap, btn, menu }: the one chip, kept here (it is moved between the strip and the toolbar, never rebuilt)
+/** Make the chip and its list once (a disclosure: click toggles, Esc closes and stays there, a pointer down outside closes). */
+function initUrgent() {
+	const btn = h("button", { type: "button", class: "btn env-urgent", id: "env-urgent", hidden: true, "aria-haspopup": "true", "aria-expanded": "false", "aria-controls": "env-urgent-list" });
+	const menu = h("div", { class: "env-urgent-list", id: "env-urgent-list", hidden: true, role: "group", "aria-label": "Urgent guests outside the focus" });
+	urgentEls = { wrap: h("span", { class: "env-urgent-wrap", id: "env-urgent-wrap" }, btn, menu), btn, menu };
+	urgentSet = disclosure(btn, menu);
+	// Choosing an entry: close the list (no refocus: the focus goes to the guest's label on the map) and show that guest.
+	menu.addEventListener("click", (ev) => { const b = ev.target.closest?.("button[data-id]"); if (!b) return; urgentSet(false); showUrgentGuest(b.dataset.id).catch(() => {}); });
+	// Arrow keys walk the entries; the map region's keys (P, T, O) are not taken here (scene3d.js mapKey skips the chip's wrap).
+	menu.addEventListener("keydown", (ev) => {
+		const items = [...menu.querySelectorAll("button[data-id]")], i = items.indexOf(document.activeElement);
+		const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[ev.key];
+		if (to === undefined || !items.length) return;
+		ev.preventDefault(); ev.stopPropagation(); items[(to + items.length) % items.length]?.focus();
+	});
+	document.addEventListener("vmh:focus", paintUrgent); // the scene applied a new focus or a new urgent list
+	document.addEventListener("vmh:fleet-view", paintUrgent); // the table repainted (filter or rows), the band collapsed included
+	paintUrgent();
+}
+/** Put the chip in the band's header: the scene's toolbar slot while the band is shown or full (once the scene is mounted), else the
+ *  collapsed band's strip. Moving it keeps its focus. */
+function placeUrgent() {
+	const wrap = urgentEls?.wrap; if (!wrap) return;
+	const target = band !== "collapsed" && $("#s3-urgent-slot") ? $("#s3-urgent-slot") : $("#env-strip");
+	if (!target || wrap.parentElement === target) return;
+	const had = wrap.contains(document.activeElement);
+	target.append(wrap);
+	if (had) urgentEls.btn.focus({ preventScroll: true });
+}
+/** Paint the chip from scene3d.js urgentFocus (computed from the fleet model, so it is right with the band collapsed): hidden on other
+ *  views and when no focus mode is on or nothing urgent lies outside it; otherwise "N urgent outside focus" and the list. */
+function paintUrgent() {
+	if (!urgentEls) return;
+	const { btn, menu } = urgentEls;
+	placeUrgent();
+	let u = { active: false, items: [] };
+	if (view === "environment") { try { u = urgentFocus(); } catch { /* (no fleet model yet) */ } }
+	const n = u.items.length, on = u.active && n > 0;
+	btn.hidden = !on;
+	if (!on) { if (!menu.hidden) urgentSet?.(false, menu.contains(document.activeElement)); return; }
+	// The count in its own span (tabular figures), then the words; textContent and the accessible name read "N urgent outside focus".
+	const sig = JSON.stringify(u.items.map((x) => [x.id, x.name, x.issue]));
+	if (btn.dataset.sig !== sig) {
+		btn.dataset.sig = sig;
+		btn.replaceChildren(h("span", { class: "env-urgent-n", text: String(n) }), h("span", { class: "env-urgent-w", text: " urgent outside focus" }));
+		btn.title = `Urgent guests the focus dims or filters out: ${u.items.map((x) => x.name).join(", ")}. Choose one to show it on the map (the focus and the selection stay).`;
+		// (ruling T5-C b) the accessible name says what the button does, not only the count
+		btn.setAttribute("aria-label", `${n} urgent outside focus: list them, to show one on the map`);
+		const fi = [...menu.querySelectorAll("button[data-id]")].findIndex((b) => b === document.activeElement);
+		menu.replaceChildren(h("div", { class: "label muted env-urgent-head", text: "urgent outside focus" }),
+			...u.items.map((x) => h("button", { type: "button", class: "env-urgent-item", "data-id": x.id, title: `Show ${x.name} on the map`, "aria-label": `Show ${x.name} on the map: ${x.issue}` },
+				h("span", { class: "env-urgent-name", text: x.name }), h("span", { class: "env-urgent-sep", text: " · " }), h("span", { class: "env-urgent-issue", text: x.issue }))));
+		if (fi >= 0) [...menu.querySelectorAll("button[data-id]")][Math.min(fi, n - 1)]?.focus({ preventScroll: true });
+	}
 }
 
 // ---- theme and density -------------------------------------------------------------------------------------------------------
@@ -349,6 +414,7 @@ export function initShell() {
 	hooks.fleetOnShow = fleetOnShow;
 	hooks.setSceneBand = setSceneBand;
 	initSkipLinks();
+	initUrgent(); // (Atlas phase 3 Task 5)
 }
 /** Pre-004 R6: the two skip links (index.html, the first Tab stops; shell.css shows each only while it has the focus). They are
  *  handled here rather than followed: the page's state lives in its #fragment, so following href="#…" would change it. "Skip to

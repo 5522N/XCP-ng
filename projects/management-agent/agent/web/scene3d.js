@@ -54,6 +54,16 @@
 // sits in the label column to the right of its block, in two lines (its name; the metric reading or "halted", the sample's age
 // past 3 minutes, the fault's glyph and word). Colliding labels never drop a word: they fold into a counted "+N" group button
 // (#s3-folds, after the labels in the Tab order) whose list (#s3-fold-list) names each folded guest with its line 2.
+//
+// Atlas phase 3 Task 5 (design §14 P3-3, §15 R9-C): FOCUS MODES dim the map, decided by scene3d-focus.js (pure). The fleet table's
+// filter (fleet.js currentFilterUuids) dims the guests it does not show; Show connections (a toggle button on a guest's card, or key O
+// on the selected guest while focus is on the map; ruling P3-K) keeps that guest, its networks' trays and every guest on them, and dims
+// the rest. The modes stack (in focus = passes every one). Esc on the map clears Show connections (a step of ESC_CHAIN, after the list);
+// it never touches the fleet table's filter, which is the table's own state. An URGENT guest (ruling T2-U: the fault level) is never
+// drawn dimmed and its label is never dimmed or folded; every urgent guest outside focus is counted on ONE chip, "N urgent outside
+// focus", which shell.js keeps in the band's header (the scene's toolbar, or the collapsed band's strip). Choosing an entry of its
+// list shows that guest (urgentFocus / showUrgentGuest below): the band is shown if it was collapsed and a locate ring closes in on
+// the guest's block; the focus, the selection and the camera are left as they were.
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
@@ -65,6 +75,9 @@ import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netM
 import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.js";
+// (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
+import { focusSet, urgentOutside, dimDrawn, urgentWords } from "./scene3d-focus.js";
+import { currentFilterUuids } from "./fleet.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
 // The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
@@ -108,6 +121,10 @@ const S = {
 	// never tried, true the latest read worked, false it failed; lastCtrl: { disks, at } of the last answer whose controller was read.
 	// plateSig: the host plate's last rendered words (re-rendered only when they change).
 	hw: { data: null, at: null, ok: null, lastCtrl: null }, plateSig: "",
+	// (Atlas phase 3 Task 5) conn: the identity (sceneId) of the guest whose connections are shown, or null; focus: the last applied
+	// focus (scene3d-focus.js focusSet, plus `outside`, the urgent guests outside it, and `drawn`, the keys drawn dimmed); focusSig: what
+	// was last told to shell.js's chip.
+	conn: null, focus: null, focusSig: "",
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
 // call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
@@ -192,7 +209,7 @@ function readPalette() {
 // ---- mount -------------------------------------------------------------------------------------------------------------
 function mount() {
 	const body = $("#tab-3d"); // the Environment view's band (shell.js)
-	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view, P cycles the camera presets (Front, Angle, Top), T opens the list of every guest; Tab walks the components.", "aria-describedby": "s3-summary" },
+	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view, P cycles the camera presets (Front, Angle, Top), T opens the list of every guest, O shows the selected guest's connections (Esc ends it); Tab walks the components.", "aria-describedby": "s3-summary" },
 		// (Atlas phase 3 Task 3: the host's "schematic" plate floats in the labels' layer; it is not a button: the host's own label
 		// button opens its card, and the plate's words are also in the text alternative)
 		h("div", { class: "s3-labels", id: "s3-labels" }, h("div", { class: "s3-plate hid", id: "s3-host-plate", role: "group", "aria-roledescription": "schematic plate" })),
@@ -202,6 +219,11 @@ function mount() {
 	const btn = (id, text, title, onclick) => h("button", { type: "button", class: "btn ghost s3-btn", id, title, onclick }, text);
 	const bar = h("div", { class: "s3-bar" },
 		h("span", { class: "label muted s3-caption", id: "s3-caption", text: "3d · environment" }),
+		// (Atlas phase 3 Task 5) the focus in force, in words (the fleet filter's count, whose connections), with a button that ends Show
+		// connections (as Esc on the map does); hidden with no focus. The urgent chip (shell.js) is placed after it.
+		h("span", { class: "s3-focus", id: "s3-focus", hidden: true, role: "status" }, h("span", { class: "s3-focus-t" }),
+			h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" })),
+		h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" }),
 		h("div", { class: "grow" }),
 		// Atlas phase 3 Task 4 (design §14 P3-3): the camera presets, one segmented group; Angle is the framed default (the old "reset
 		// view": key 0 still resets to it), P cycles them while focus is on the map (ruling P3-K). Each eases there over 620 ms.
@@ -263,6 +285,8 @@ function mount() {
 	document.addEventListener("vmh:refresh", () => { if (S.gfx && S.drawn && visible()) refresh(false, "all").catch(() => {}); });
 	// "vmh:shared" (Atlas Task 4): a shared read (runtime.js) or the fleet job (app.js) has new data: redraw from the copies, no request.
 	document.addEventListener("vmh:shared", () => { if (S.gfx && S.drawn && visible()) refresh(false, "none").catch(() => {}); });
+	// (Atlas phase 3 Task 5) the fleet table repainted (its filter or its rows may have changed): re-apply the focus, no request
+	document.addEventListener("vmh:fleet-view", () => { if (S.drawn) applyFocus(); });
 	// The scene's tick: a job of the console's one scheduler (poll.js). Its own sources when due and one guest's vm-stats; on
 	// becoming visible ({ wake }) its own sources at once.
 	every("scene", POLL_MS, (o) => refresh(false, o?.wake ? "own" : "due"), { when: () => Boolean(S.gfx) && visible(), defer: true });
@@ -285,6 +309,87 @@ function bandChanged() {
 	const lg = $("#s3-legend"); if (lg) lg.hidden = !legendOn();
 	$("#s3-legend-btn")?.setAttribute("aria-pressed", String(legendOn()));
 }
+// ---- focus modes (Atlas phase 3 Task 5) ------------------------------------------------------------------------------------------
+/**
+ * The focus now, from the fleet model alone (so it holds while the band is collapsed and the scene is not even mounted): the table's
+ * filter, Show connections and (Task 10) a pulled lane through scene3d-focus.js focusSet; each guest's urgency from its last drawn block
+ * state, or composed now with no sample (a fault needs none). → focusSet's result plus `outside` (urgentOutside: the urgent guests
+ * outside focus, each once) and `drawn` (the keys to draw dimmed: "vm:<id>" and lane keys, never an urgent guest).
+ */
+function focusNow() {
+	const rows = fleet.rows;
+	const f = focusSet({ filter: currentFilterUuids(), connections: S.conn, lane: null, rows, networks: fleet.networks ?? [] });
+	// Urgency from the ROW (blockState's fault needs no sample), never from the last drawn look: with the band collapsed nothing is
+	// drawn, so a guest that turned urgent since would still read as its old look (review focus 3).
+	const now = Date.now();
+	const states = new Map(rows.map((r) => [sceneId(r), blockState(r, null, now)]));
+	const outside = f.active ? urgentOutside(rows, states, f.inFocus) : [];
+	const drawn = new Set([...dimDrawn(f.dimmed, outside)].map((k) => (k.startsWith("net:") ? k : `vm:${k}`)));
+	return { ...f, outside, drawn };
+}
+/** Apply the focus: the dim on blocks and trays (scene3d-gfx.js setDim), on labels (class "dim"; an urgent guest's never), the
+ *  connections toggle's pressed state and the toolbar's focus line; and tell shell.js's chip when the urgent list changed. */
+function applyFocus() {
+	// A guest whose connections are shown and that a fleet read no longer holds ends the mode (the model keeps its last good rows on a
+	// failed read, so only a successful read removes it); a guest of the same name is never substituted (ruling T4-M4).
+	if (S.conn && fleet.loadedAt && !fleet.rows.some((r) => sceneId(r) === S.conn)) S.conn = null;
+	const f = focusNow();
+	S.focus = f;
+	S.gfx?.setDim(f.drawn);
+	for (const [k, b] of S.labels) if (k.startsWith("vm:") || k.startsWith("net:")) b.classList.toggle("dim", f.drawn.has(k));
+	// the open card's toggle and the toolbar's focus line
+	const cb = $("#s3-conn-btn"); if (cb) cb.setAttribute("aria-pressed", String(Boolean(S.conn) && cb.dataset.id === S.conn));
+	const line = $("#s3-focus");
+	if (line) {
+		const connRow = f.conn ? fleet.rows.find((r) => sceneId(r) === f.conn) : null;
+		const nIn = [...f.inFocus].filter((k) => !k.startsWith("net:")).length;
+		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
+		line.hidden = !f.active;
+		const t = line.querySelector(".s3-focus-t"); if (t && t.textContent !== `focus · ${words.join(" · ")}`) t.textContent = `focus · ${words.join(" · ")}`;
+		const x = line.querySelector("button"); if (x) x.hidden = !connRow;
+	}
+	const sig = JSON.stringify([f.active, f.outside.map((u) => [u.id, u.issue, u.name])]);
+	if (sig !== S.focusSig) { S.focusSig = sig; document.dispatchEvent(new Event("vmh:focus")); }
+}
+/** Show connections on a guest (its identity), or turn it off (null). The selection, the camera and the fleet filter are left alone. */
+function setConnections(id) {
+	S.conn = id ?? null;
+	applyFocus();
+	// the open card's toggle: its words do not change, so refill it explicitly
+	if (S.card) { delete $("#s3-card").dataset.sig; fillCard(S.card); }
+	const r = S.conn ? fleet.rows.find((x) => sceneId(x) === S.conn) : null;
+	const live = $("#s3-live"); if (live) live.textContent = r ? `Showing the connections of ${r.name}: other guests dimmed.` : "Connections no longer shown.";
+}
+/** Toggle Show connections on a guest (the card's button, key O). */
+const toggleConnections = (id) => setConnections(S.conn === id ? null : id);
+/**
+ * The urgent disclosure for shell.js's chip (R9-C): whether a focus mode is on, and the urgent guests outside it (distinct identities,
+ * each with its name and its fault words). Computed from the fleet model, so it is right while the band is collapsed.
+ * @returns {{ active: boolean, items: { uuid: string|null, id: string, name: string, issue: string }[], words: string }}
+ */
+export function urgentFocus() {
+	const f = focusNow(); // (fresh each time: the chip is painted on its own triggers, the band collapsed included)
+	return { active: f.active, items: f.outside, words: urgentWords(f.outside.length) };
+}
+/** Recompute the focus (the chip's own refresh, e.g. after a fleet read with the band collapsed): never draws a frame by itself. */
+export function refreshFocus() { applyFocus(); return urgentFocus(); }
+/**
+ * Show an urgent guest from the chip's list (R9-C): the band is shown if it was collapsed, and the locate ring closes in on the guest's
+ * block. Nothing else changes: not the focus, not the workspace selection (no Inspector, no Agent draft), not the camera.
+ * @param {string} id  the guest's identity (model.js guestId)
+ * @returns {Promise<boolean>} whether the guest was located on the map
+ */
+export async function showUrgentGuest(id) {
+	if (document.body.dataset.band === "collapsed") hooks.setSceneBand?.("shown");
+	await renderScene3d(); // mounts and draws when the band was collapsed (a no-op refresh otherwise)
+	const ok = Boolean(S.gfx?.locate(`vm:${id}`));
+	// the keyboard's place moves to the guest's label (it shows, with the hover outline, and a screen reader reads its state words)
+	if (ok) S.labels.get(`vm:${id}`)?.focus({ preventScroll: true });
+	const r = fleet.rows.find((x) => sceneId(x) === id);
+	const live = $("#s3-live"); if (live && r) live.textContent = ok ? `Located ${r.name} on the map.` : `${r.name} is not on the map.`;
+	return ok;
+}
+
 /** The scene key (vm:<uuid>) of the selected guest when it is in the scene, else null. */
 function selKey() {
 	const s = selection.get(); if (!s || !S.rowBySid) return null;
@@ -441,6 +546,10 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 	preset: S.gfx ? { current: S.gfx.presetNow(), last: S.gfx.presetInfo() } : null,
 	hover: S.gfx?.hoverLook?.() ?? null,
 	ring: S.gfx?.ringLook?.() ?? null,
+	// (Atlas phase 3 Task 5: the focus as last applied (modes, the connections guest, how many keys are drawn dimmed, the urgent guests
+	// outside it) and the locate ring's record; read only)
+	focus: S.focus ? { active: S.focus.active, modes: S.focus.modes, conn: S.focus.conn, dimmed: S.focus.drawn.size, outside: S.focus.outside.map((u) => u.name) } : null,
+	locate: S.gfx?.locateLook?.() ?? null,
 	drawn: S.gfx?.drawn?.() ?? null, // (frames drawn since the scene started: the tooltip-age check proves a window drew none)
 	// (Atlas phase 3 Task 3: the tower host: its model (scene3d-host.js hostModel) and its look as built (scene3d-gfx.js look("c:host"):
 	// kind, cage, hatched, slabs, slots, fans, zones), and the plate's words as rendered; read only)
@@ -643,6 +752,7 @@ function draw(initial) {
 	S.staleSig = staleSig();
 	announce(states);
 	syncLabels(layout, states);
+	applyFocus(); // (Atlas phase 3 Task 5: the dim on the rebuilt labels and the blocks' new states; the chip's count)
 	selectionChanged(); // a new or rebuilt label, or the selected guest's block after a redraw
 	describe(layout);
 	// The caption says how fresh the picture is; when the VM list could not be re-read, it says so with the time of the
@@ -823,7 +933,8 @@ function onFrame(g) {
 			if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; b._alts = null; }
 			const r = isLane ? { x0: p.x - b._w - 6, x1: p.x - 6, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : isVm ? { x0: p.x, x1: p.x + b._w, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : { x0: p.x - b._w / 2, x1: p.x + b._w / 2, y0: p.y - b._h, y1: p.y };
 			// Priority when labels collide: the hovered/focused/open one, components, lanes, guests with a fault, with attention, others.
-			const prio = special ? 0 : b.classList.contains("comp") ? 1 : isLane ? 2 : b.classList.contains("lvl-fault") ? 3 : b.classList.contains("lvl-attention") ? 3.5 : 4;
+			// (Atlas phase 3 Task 5: a dimmed guest's label gives way to every other; an urgent one is never dimmed)
+			const prio = special ? 0 : b.classList.contains("comp") ? 1 : isLane ? 2 : b.classList.contains("lvl-fault") ? 3 : b.classList.contains("dim") ? 4.5 : b.classList.contains("lvl-attention") ? 3.5 : 4;
 			// A guest's label may also take another slot in its column, always to the RIGHT of its block: above or below its middle (up to
 			// five label heights) and further right (up to 270 px), nearest first; a moved label gets a hairline leader to its block
 			// (Task 2 fix round 1: at the home zoom a label is several blocks wide, so the column needs room to stagger).
@@ -1121,7 +1232,9 @@ function vmCard(r, head, acts, go) {
 			traffic,
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
-		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([{ uuid: r.uuid, name: r.name }])) /* (Task 20: the chip is keyed by uuid) */),
+		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([{ uuid: r.uuid, name: r.name }])) /* (Task 20: the chip is keyed by uuid) */,
+			// (Atlas phase 3 Task 5) Show connections: a toggle (aria-pressed), the same as key O on the selected guest; Esc on the map ends it
+			h("button", { type: "button", class: "btn ghost", id: "s3-conn-btn", "data-id": sceneId(r), "aria-pressed": String(S.conn === sceneId(r)), title: "Keep this guest's networks and the guests on them, dim the rest (O; Esc ends it)", onclick: () => toggleConnections(sceneId(r)), text: "show connections" })),
 	];
 }
 function laneCard(k, head) {
@@ -1306,6 +1419,8 @@ const ESC_CHAIN = [
 	{ what: "fold list", open: () => Boolean(S.foldOpen), close: () => closeFold(true) },        // the "+N" group's list (Task 2)
 	{ what: "card", open: () => Boolean(S.card), close: () => closeCard() },                    // a component's or a guest's card
 	{ what: "list", open: () => $("#s3-list")?.hidden === false, close: () => toggleList(false, true) }, // the text equivalent (Task 4)
+	{ what: "connections", open: () => Boolean(S.conn), close: () => setConnections(null) },              // Show connections (Task 5)
+	// (the fleet table's filter is NOT a step: it is the table's own state, cleared there; Task 10 adds "lane" here)
 ];
 /** Run the chain for one Esc: true when a step was open and is now closed (the key is then the map's alone). */
 function escChain(ev) {
@@ -1319,10 +1434,16 @@ function mapKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey || typeof ev.key !== "string") return;
 	// Esc first, from anywhere in the region (the card, a fold list, the list's search field included): the one ordered chain
 	if (ev.key === "Escape") { escChain(ev); return; }
-	if (ev.target.closest?.("input, textarea, select, [contenteditable], #s3-card, #s3-fold-list")) return;
+	if (ev.target.closest?.("input, textarea, select, [contenteditable], #s3-card, #s3-fold-list, #env-urgent-wrap")) return; // (Task 5: the urgent chip and its list too)
 	const k = ev.key.toLowerCase();
 	if (k === "p") { ev.preventDefault(); ev.stopPropagation(); applyPreset(nextPreset(S.gfx?.presetNow?.() ?? null), PRESET_MS); }
 	else if (k === "t") { ev.preventDefault(); ev.stopPropagation(); toggleList(); }
+	else if (k === "o") { // (Atlas phase 3 Task 5) Show connections on the SELECTED guest; with none selected, say so
+		ev.preventDefault(); ev.stopPropagation();
+		const sk = selKey();
+		if (sk) toggleConnections(sk.slice(3));
+		else { const live = $("#s3-live"); if (live) live.textContent = "Select a guest first: O shows its connections."; }
+	}
 }
 
 // ---- keys ---------------------------------------------------------------------------------------------------------------------

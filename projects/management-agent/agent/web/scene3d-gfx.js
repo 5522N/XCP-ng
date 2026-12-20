@@ -173,6 +173,9 @@ export function createScene(THREE, mount, hooks) {
 	const flows = new Map();      // flow key → { def, line, pts, cum, len, parts: [t…], acc, arrows }
 	const fx = [];                // transient effects: { obj, t0, dur, update(k), done() }
 	let hoverKey = null, selKey = null;
+	// (Atlas phase 3 Task 5) the keys drawn dimmed by a focus mode ("vm:<id>", "net:<uuid>"): scene3d.js hands in scene3d-focus.js's
+	// dimDrawn, so an urgent guest is never in it
+	let dimKeys = new Set();
 	let staticHash = "";          // components rebuilt only when their inputs change
 
 	// ---- floor -------------------------------------------------------------------------------------------------------
@@ -246,6 +249,19 @@ export function createScene(THREE, mount, hooks) {
 	// (unlit: the bed is exactly the subdued mix, whatever the lights do; lighting and contact shadows are Task 8's)
 	const trayMat = (role, mix) => { const k = `${role}:${mix}`; if (!trayMats.has(k)) trayMats.set(k, reg(role, new THREE.MeshBasicMaterial({ fog: true }), "tray", mix)); return trayMats.get(k); };
 	const fenceMat = reg("lane-sandbox", new THREE.LineDashedMaterial({ dashSize: 0.28, gapSize: 0.2, fog: true }), "line", 0.6);
+	// (Atlas phase 3 Task 5, design §14 P3-3) A guest or a tray OUT OF FOCUS (a focus mode: the fleet filter, Show connections, a pulled
+	// lane) is drawn receded towards the canvas, never hidden: every channel keeps its form (the fill's height, the hatch, the dashed
+	// ghost, the marker's shape) and only its colour goes most of the way to the canvas. The colour is a mix with the canvas (the trays'
+	// "tray" kind: unlit, opaque, no sorting), not opacity on the transmission glass, so a dimmed block cannot read as an empty one; the
+	// shell is a faint fake-glass skin. Materials are shared per role (never one per guest) and registered, so a theme switch recolours
+	// them, and setGlass leaves them alone (they are not in glassMats). Urgent guests are never dimmed (R9-C: scene3d-focus.js).
+	const DIM = { fill: 0.24, hatch: 0.34, edge: 0.3, mark: 0.4, plate: 0.035, bus: 0.09, shellA: 0.06 };
+	const dimShell = (() => { const m = new THREE.MeshPhysicalMaterial({ transparent: true, opacity: DIM.shellA, roughness: 0.2, metalness: 0, depthWrite: false, fog: true }); m.userData.fake = true; return reg("muted", m, "glass"); })();
+	const dimFillMats = new Map();
+	const dimFillMat = (role) => { if (!dimFillMats.has(role)) dimFillMats.set(role, reg(role, new THREE.MeshBasicMaterial({ fog: true }), "tray", DIM.fill)); return dimFillMats.get(role); };
+	const dimHatchMat = reg("muted", new THREE.MeshBasicMaterial({ map: hatchTex, alphaTest: 0.5, side: THREE.DoubleSide, fog: true }), "tray", DIM.hatch);
+	const dimMarkMats = new Map();
+	const dimMarkMat = (role) => { if (!dimMarkMats.has(role)) dimMarkMats.set(role, reg(role, new THREE.MeshBasicMaterial({ fog: true }), "tray", DIM.mark)); return dimMarkMats.get(role); };
 	/** The colour role of a lane kind (scene3d.js readPalette reads --lane-<kind>). */
 	const laneRole = (kind) => `lane-${kind ?? "none"}`;
 	function comp(key, kind, group, labelY, picks) {
@@ -385,6 +401,12 @@ export function createScene(THREE, mount, hooks) {
 		return { group: g, plate, bus };
 	}
 	const DIMS = { pad: 1.1, row: 1.75 };
+	/** (Atlas phase 3 Task 5) A tray in or out of focus: its bed and front rim at their usual mix, or receded nearly to the canvas. */
+	function styleLane(rec) {
+		const role = laneRole(rec.lane?.kind), dim = dimKeys.has(rec.lane?.key);
+		rec.plate.material = trayMat(role, dim ? DIM.plate : 0.12); rec.bus.material = trayMat(role, dim ? DIM.bus : 0.3);
+		looks.set(rec.lane.key, { dim });
+	}
 
 	// ---- VMs ----------------------------------------------------------------------------------------------------------
 	function makeVm(p) {
@@ -422,10 +444,14 @@ export function createScene(THREE, mount, hooks) {
 		const halted = Boolean(lk.halted), running = s.power === "Running";
 		r.w = s.sandbox ? 0.9 : 1.1; r.d = r.w;
 		const lane = s.laneRole ?? "lane-none", fault = lk.faultLevel === "fault";
+		// (Atlas phase 3 Task 5) out of focus: receded towards the canvas (scene3d.js never dims an urgent guest; the fault check here
+		// is a second guard, so a fault's coral shell and edges can never be dimmed whatever the caller hands in)
+		const dim = dimKeys.has(`vm:${r.key}`) && !fault;
 		// The shell: the lane's glass; neutral (muted) when the metric has no sample; coral when the guest has a fault.
 		const shellRole = fault ? "error" : lk.missing ? "muted" : lane;
-		r.shell.material = glassMat(shellRole); r.shell.visible = !halted;
-		r.fillMesh.material = laneFillMat(lane);
+		r.shell.material = dim ? dimShell : glassMat(shellRole); r.shell.visible = !halted;
+		r.fillMesh.material = dim ? dimFillMat(lane) : laneFillMat(lane);
+		r.hatch.material = dim ? dimHatchMat : hatchMat;
 		r.fillTarget = !halted && typeof lk.fill === "number" ? lk.fill : 0;
 		if (hooks.reducedMotion() || r.fillNow === undefined) r.fillNow = r.fillTarget;
 		r.hatch.visible = !halted && Boolean(lk.missing);
@@ -435,6 +461,8 @@ export function createScene(THREE, mount, hooks) {
 		const edgeRole = sel ? "accent" : fault ? "error" : lane;
 		r.line.color.copy(col(edgeRole)); r.line.opacity = sel || fault ? 1 : 0.7; r.line.transparent = !(sel || fault); r.line.needsUpdate = true;
 		r.dash.color.copy(col(sel ? "accent" : fault ? "error" : "muted")); r.dash.transparent = false;
+		// dimmed: the edges and the ghost's dashes mixed most of the way to the canvas, opaque (the selection's mint stays: its own channel)
+		if (dim && !sel) { r.line.color.copy(col("canvas")).lerp(col(lane), DIM.edge); r.line.opacity = 1; r.line.transparent = false; r.dash.color.copy(col("canvas")).lerp(col("muted"), DIM.edge + 0.1); }
 		r.edge.visible = !halted || sel; r.dashed.visible = halted && !sel;
 		r.pause.visible = !running && !halted;
 		r.crown.visible = Boolean(s.xo);
@@ -442,13 +470,15 @@ export function createScene(THREE, mount, hooks) {
 		r.marker.clear();
 		const iss = s.issue;
 		if (iss) {
-			const mat = iss === "stale" ? M.markMuted : iss === "reboot" || iss === "failed" ? M.markWarn : M.markErr;
+			const role = iss === "stale" ? "muted" : iss === "reboot" || iss === "failed" ? "warning" : "error";
+			// (Task 5: a dimmed guest's marker keeps its shape, its colour receded; an urgent one is never dimmed, so markErr stays coral)
+			const mat = dim ? dimMarkMat(role) : role === "muted" ? M.markMuted : role === "warning" ? M.markWarn : M.markErr;
 			if (iss === "unreachable") { const a = new THREE.Mesh(CENTRED_BOX, mat), b = new THREE.Mesh(CENTRED_BOX, mat); a.scale.set(0.42, 0.08, 0.08); b.scale.set(0.42, 0.08, 0.08); a.rotation.z = Math.PI / 4; b.rotation.z = -Math.PI / 4; r.marker.add(a, b); }
 			else r.marker.add(new THREE.Mesh(MARK[iss] ?? MARK.failed, mat));
 		}
 		// What was built, for the dev test (look("vm:<key>")): the shell kind and its colour role, the edges' role, the fill's share of
 		// the inner height (the target), the hatch, and that the block is pickable.
-		looks.set(`vm:${r.key}`, { shell: halted ? "ghost" : "glass", shellRole: halted ? null : shellRole, edgeRole: halted && !sel ? (fault ? "error" : "muted") : edgeRole, fillH: r.fillTarget, hatch: r.hatch.visible, pickable: true, glass: glassKind });
+		looks.set(`vm:${r.key}`, { shell: halted ? "ghost" : "glass", shellRole: halted ? null : shellRole, edgeRole: halted && !sel ? (fault ? "error" : "muted") : edgeRole, fillH: r.fillTarget, hatch: r.hatch.visible, pickable: true, glass: glassKind, dim });
 		placeVmParts(r, r.fillNow);
 	}
 	/** Size and place a guest's parts for a fill share `f` (0..1 of the inner height; tweened by the frame loop). */
@@ -753,6 +783,15 @@ export function createScene(THREE, mount, hooks) {
 	// ---- highlight -------------------------------------------------------------------------------------------------------
 	function restyle(k) { const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null; if (r?.st) styleVm(r); const f = flows.get(k); if (f) { f.line.material = k === selKey ? M.selLine : k === hoverKey ? M.hover : flowMat(f.def.role, f.def.active); } }
 	function setHover(k) { if (k === hoverKey) return; const old = hoverKey; hoverKey = k; restyle(old); restyle(k); compHighlight(); kick(); }
+	/** (Atlas phase 3 Task 5) The keys drawn out of focus ("vm:<id>", "net:<uuid>"); restyles only what changed. */
+	function setDim(keys) {
+		const next = new Set(keys ?? []);
+		if (next.size === dimKeys.size && [...next].every((k) => dimKeys.has(k))) return;
+		const old = dimKeys; dimKeys = next;
+		for (const r of vms.values()) { const k = `vm:${r.key}`; if (r.st && old.has(k) !== next.has(k)) styleVm(r); }
+		for (const rec of lanes.values()) if (old.has(rec.lane?.key) !== next.has(rec.lane?.key)) styleLane(rec);
+		kick();
+	}
 	function setSelected(k) { if (k === selKey) return; const old = selKey; selKey = k; restyle(old); restyle(k); compHighlight(); ringFor(k); kick(); }
 	// Components and lanes: a lime ring under the selected one, ink edges on hover (their edge material is shared, so the
 	// highlight is a separate outline box sized to the component).
@@ -818,6 +857,22 @@ export function createScene(THREE, mount, hooks) {
 	// selection CHANGE: a component's or a lane's card takes the scene's accent while it is open, and closing it hands the accent back to
 	// the same guest, which must not play the ring a second time)
 	let ringAnim = null, ringPlays = 0, ringScale = 1, ringOpacity = 1, ringGuest = null;
+	// (Atlas phase 3 Task 5) Locate: the urgent chip's "show this guest". One ink ring (the hover's neutral colour role: it is neither the
+	// selection's mint nor the fault's coral, so it can never read as a selection or a new state) closes in onto the guest's block over
+	// --motion-4 (750 ms) on the motion easing, holds, and fades out over --motion-2 (320 ms). It never touches the selection, its ring,
+	// the camera or the focus. Reduced motion: the ring at rest at once for the same time, then gone (no animation).
+	const LOCATE = { inMs: 750, outMs: 320, from: 2.6 };
+	const locMat = reg("ink", new THREE.MeshBasicMaterial({ fog: false, side: THREE.DoubleSide, depthWrite: false }), "line"); locMat.userData.forceTransparent = true; locMat.transparent = true;
+	const locRing = new THREE.Mesh(SETTLE_RING, locMat); locRing.renderOrder = 2; locRing.position.y = 0.06;
+	const locFx = new THREE.Group(); locFx.add(locRing); locFx.visible = false; G.fx.add(locFx);
+	let locAnim = null, locPlays = 0, locKey = null;
+	/** Play the locate ring once on a guest's block ("vm:<id>"); false when that guest has no block. */
+	function locate(k) {
+		const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null;
+		if (!r || r.dying) return false;
+		locAnim = { t0: performance.now(), key: k }; locKey = k; locPlays++; kick();
+		return true;
+	}
 	/** The scene's selection changed (setSelected): a guest newly selected gets its ring, settling once unless motion is reduced. */
 	function ringFor(k) {
 		if (!k) { ringAnim = null; ringGuest = null; return; } // nothing selected: the next guest selected plays again
@@ -858,6 +913,18 @@ export function createScene(THREE, mount, hooks) {
 			selRing.scale.setScalar(rest * ringScale); ringMat.opacity = ringOpacity;
 			selPool.scale.setScalar(sr.w * 2.8); poolMat.opacity = 0.34 * ringOpacity;
 		}
+		// Locate (Task 5): closing in, holding, fading out; the loop runs only while it plays.
+		const lr = locAnim ? vms.get(locAnim.key.slice(3)) : null;
+		if (locAnim && (!lr || lr.dying || now - locAnim.t0 >= LOCATE.inMs + LOCATE.outMs)) locAnim = null;
+		locFx.visible = Boolean(locAnim);
+		if (locAnim) {
+			const t = now - locAnim.t0, kin = still ? 1 : ease4(Math.min(1, t / LOCATE.inMs)), kout = still ? 0 : Math.max(0, (t - LOCATE.inMs) / LOCATE.outMs);
+			const gp = lr.g.position;
+			locFx.position.set(gp.x, 0, gp.z);
+			locRing.scale.setScalar(lr.w * 1.32 * (1 + (LOCATE.from - 1) * (1 - kin)));
+			locMat.opacity = kin * (1 - ease4(kout));
+			moving = true;
+		}
 		return moving;
 	}
 
@@ -886,11 +953,11 @@ export function createScene(THREE, mount, hooks) {
 			const sig = JSON.stringify([l.x0, l.x1, l.rows, l.uplink, l.kind, L.trays?.find((t) => t.key === l.key) ?? null]);
 			if (rec && rec.sig !== sig) { G.lanes.remove(rec.group); disposeTree(rec.group); dropPicks(l.key); rec = null; }
 			if (!rec) { rec = { ...buildLane(l), sig, z: l.z }; lanes.set(l.key, rec); G.lanes.add(rec.group); if (!still) { rec.group.scale.set(0.001, 1, 1); fx.push({ t0: now, dur: 700, update: (k) => rec.group.scale.set(Math.max(0.001, ease(k)), 1, 1), done() {} }); } }
-			rec.lane = l;
+			rec.lane = l; styleLane(rec);
 			objects.set(l.key, { group: rec.group, kind: "lane", labelY: 0.3, pick: [rec.bus], anchor: () => new V3(l.x0 - 0.15, 0.1, rec.group.position.z) });
 			if (Math.abs(rec.group.position.z - l.z) > 0.001) { const z0 = rec.group.position.z; if (still) rec.group.position.z = l.z; else fx.push({ t0: now, dur: 800, update: (k) => { rec.group.position.z = z0 + (l.z - z0) * ease(k); }, done() {} }); }
 		}
-		for (const [k, rec] of lanes) if (!laneKeys.has(k)) { lanes.delete(k); objects.delete(k); dropPicks(k); const g = rec.group; if (still) { G.lanes.remove(g); disposeTree(g); } else fx.push({ t0: now, dur: 700, update: (q) => g.scale.set(Math.max(0.001, 1 - ease(q)), 1, 1), done() { G.lanes.remove(g); disposeTree(g); } }); }
+		for (const [k, rec] of lanes) if (!laneKeys.has(k)) { lanes.delete(k); objects.delete(k); looks.delete(k); dropPicks(k); const g = rec.group; if (still) { G.lanes.remove(g); disposeTree(g); } else fx.push({ t0: now, dur: 700, update: (q) => g.scale.set(Math.max(0.001, 1 - ease(q)), 1, 1), done() { G.lanes.remove(g); disposeTree(g); } }); }
 		// VMs: add (grow in), move (glide), restyle on change (pulse), remove (sink and fade).
 		const seen = new Set();
 		for (const p of L.vms) {
@@ -1027,6 +1094,8 @@ export function createScene(THREE, mount, hooks) {
 
 	const api = {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
+		setDim, locate, // (Atlas phase 3 Task 5)
+		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim) }),
 		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },
 		look: (k) => looks.get(k) ?? null, // (Atlas Task 21)
 		// (Atlas phase 3 Task 4: read-only views for the dev test and the toolbar) the camera's pose and its world matrix as last drawn (16
