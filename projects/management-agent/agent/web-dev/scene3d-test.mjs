@@ -549,10 +549,11 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	const plate = () => ev(`document.querySelector("#s3-host-plate")?.textContent ?? null`);
 	const plateShown = () => ev(`(() => { const p = document.querySelector("#s3-host-plate"); if (!p || p.hidden || p.classList.contains("hid")) return false; const r = p.getBoundingClientRect(), s = document.querySelector("#s3-stage").getBoundingClientRect(); return r.width > 0 && r.left >= s.left - 1 && r.right <= s.right + 1 && r.top >= s.top - 1 && r.bottom <= s.bottom + 1; })()`);
 	const reread = (v) => ev(`(window.__mock.hwVariant.v = ${JSON.stringify(v)}, document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	// (waits for the model AND the look as built: the tower is rebuilt on the draw after the read, a moment later)
 	const until = async (pred, ms = 8000) => { let v = null; for (const t0 = Date.now(); Date.now() - t0 < ms; await wait(250)) { v = await H(); if (v && pred(v)) return v; } return v; };
 	await ev(`(window.__mock.hwVariant.v = "ok", true)`);
 	await go(`${base}#theme=dark&tab=environment&focus=1`, 4000);
-	let hs = await until((v) => v.cage === "listed");
+	let hs = await until((v) => v.cage === "listed" && v.look?.cage === "listed");
 	const J3 = (x) => JSON.stringify(x);
 	console.log(`     host (ok): ${J3(hs)}`);
 	check("P3 T3: the host plate reads schematic (shown, inside the stage)", /schematic/i.test((await plate()) ?? "") && (await plateShown()), String(await plate()));
@@ -576,7 +577,7 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	check("P3 T3: the scene reads the hardware view at most once a minute (none in 12 s after a read)", n0 >= 1 && (await ev(`window.__mock.apiCount("/api/view/hardware")`)) === n0, `${n0}`);
 	// Review focus 5: the hardware read failing AFTER a good read: hatched cage, no slab, "disks not read" with the last-read time.
 	await reread("error");
-	hs = await until((v) => v.cage === "not-read");
+	hs = await until((v) => v.cage === "not-read" && v.look?.cage === "not-read");
 	console.log(`     host (error after ok): ${J3(hs)}`);
 	const pf = (await plate()) ?? "";
 	check("P3 T3: a failed hardware read shows a hatched cage and 'disks not read' (no slab drawn, never the stale disks as current)",
@@ -587,17 +588,17 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	check("P3 T3: the last-read time ages in words (5 min later)", /last read [56] min ago/.test((await plate()) ?? ""), String(await plate()));
 	await ev(`(window.__mock.shiftClock(-5 * 60_000), true)`);
 	await reread("ok");
-	hs = await until((v) => v.cage === "listed");
+	hs = await until((v) => v.cage === "listed" && v.look?.cage === "listed");
 	check("P3 T3: a good read after the failure lists the disks again", hs?.look?.cage === "listed" && hs.look.slabs.length === 4 && hs.look.hatched === false, J3(hs?.look));
 	await reread("empty");
-	hs = await until((v) => v.cage === "empty");
+	hs = await until((v) => v.cage === "empty" && v.look?.cage === "empty");
 	check("P3 T3: a good empty read says 'no disks reported' (a clear cage, no hatch, no slab)",
 		hs?.look?.cage === "empty" && hs.look.hatched === false && hs.look.slabs.length === 0 && /no disks reported/.test((await plate()) ?? "") && !/disks not read/.test((await plate()) ?? ""), `${J3(hs?.look)} · ${await plate()}`);
 	await shot("p3t3-host-empty");
 	await reread("noctrl");
-	hs = await until((v) => v.cage === "not-read");
+	hs = await until((v) => v.cage === "not-read" && v.look?.cage === "not-read");
 	check("P3 T3: a good answer whose controller was not read (ctrl null) is 'disks not read', never empty", hs?.look?.hatched === true && /disks not read/.test((await plate()) ?? ""), `${J3(hs?.look)} · ${await plate()}`);
-	await reread("ok"); await until((v) => v.cage === "listed");
+	await reread("ok"); await until((v) => v.cage === "listed" && v.look?.cage === "listed");
 }
 
 // Reduced motion: static flows, no particles.

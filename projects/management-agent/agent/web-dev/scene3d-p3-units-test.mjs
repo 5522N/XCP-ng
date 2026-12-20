@@ -166,6 +166,16 @@ if (LOOK) {
 		// bounds: an alternative slot outside the stage is never taken (the own place stays a candidate)
 		const r8 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 20, 0), alts: [{ dx: 0, dy: -40 }, { dx: 0, dy: 40 }] }], [], { x0: -100, y0: -10, x1: 400, y1: 100 });
 		check("placeLabels: an alternative slot outside the bounds is skipped for the next one inside", r8.shown.has("vm:b") && J(r8.offset.get("vm:b")) === J({ dx: 0, dy: 40 }), J({ offset: [...r8.offset] }));
+		// Atlas phase 3 Task 3: the block under the pointer is a HARD obstacle: no label lands on it (a label moving under the pointer
+		// would take the pointer off the canvas and drop the hover, so the tooltip vanished). The label takes another slot, else folds.
+		const hard = [{ key: "vm:x", x0: 190, y0: -20, x1: 260, y1: 20, hard: true }];
+		const r9 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 200, 0), alts: [{ dx: 0, dy: -30 }] }], hard);
+		check("placeLabels: a label never lands on the hovered block (hard obstacle): it takes another slot clear of it",
+			r9.shown.has("vm:b") && J(r9.offset.get("vm:b")) === J({ dx: 0, dy: -30 }), J({ shown: [...r9.shown], offset: [...r9.offset] }));
+		const r10 = placeLabels([lab("vm:a", 0, 0), lab("vm:b", 200, 0)], hard);
+		check("placeLabels: a label whose every slot covers the hovered block folds rather than cover it", !r10.shown.has("vm:b") && [...r10.groups.values()].flat().includes("vm:b"), J({ shown: [...r10.shown], groups: [...r10.groups] }));
+		const r11 = placeLabels([{ ...lab("vm:x", 200, 0), special: true }], hard);
+		check("placeLabels: the hovered guest's own label is never kept off its own block's rectangle", r11.shown.has("vm:x"), J([...r11.shown]));
 		// special (hovered, focused, the card's) always shows
 		const r4 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 10, 0), special: true, prio: 0 }], []);
 		check("placeLabels: a hovered, focused or open label always shows", r4.shown.has("vm:b"), J({ shown: [...r4.shown], groups: [...r4.groups] }));
