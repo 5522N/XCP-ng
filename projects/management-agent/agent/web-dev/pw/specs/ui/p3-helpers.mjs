@@ -26,6 +26,11 @@ export function p3(con, h) {
 			await wait([100, 150, 250][Math.min(i, 2)]);
 		}
 	};
+	/** A test's fresh page is about:blank, where localStorage and window.__mock are refused; the old runner always had the mock-up
+	 *  loaded from an earlier section. Load it once (no ready wait) before a step that touches storage or the mock before its go(). */
+	p.loaded = async () => { if (!con.page.url().startsWith("file:")) await con.go("#theme=atlas&tab=fleet&dock=agent", { ready: false }); };
+	/** A CDP command on the test's page (the runner's send(): Emulation.setTimezoneOverride and the like). */
+	p.cdp = async (method, params = {}) => { p._cdp ??= await con.page.context().newCDPSession(con.page); return p._cdp.send(method, params); };
 	// ---- Task 18 carry (ui-test.mjs 3866-3867)
 	p.t18storage = (raw) => ev(`(() => { const nv = ${raw === undefined ? `localStorage.getItem("vmh-drafts")` : JSON.stringify(raw)}; dispatchEvent(new StorageEvent("storage", { key: "vmh-drafts", newValue: nv, storageArea: localStorage })); return true; })()`);
 	p.t18stored = (text) => ev(`(localStorage.getItem("vmh-drafts") ?? "").includes(${JSON.stringify(text)})`);
