@@ -25,7 +25,8 @@
 // PLAYWRIGHT SIDE. Each test's checks are its annotations of type "check" (lib/fixtures.mjs checks(...)), read from
 // `playwright test --list --reporter=json`. At run time the fixture also enforces that exactly the declared names ran.
 // Names that start "pw self-test:" are the framework's own and are left out. The mock-up's "no exceptions or console errors"
-// is asserted per test in the port (it was once per run): it needs at least one, never "too many".
+// is asserted per test in the port (it was once per run): it needs at least one, never "too many", counts once towards the
+// port's total, and is never OUTSIDE a slice (every mock-up test of every package declares it).
 //
 // REPORT (baseline mode): MISSING (never declared), SHORT (declared fewer times than printed), OVER (more; only when the
 // slice's specs are selected with --pw, or no --range), EXTRA (a name the old run never printed), OUTSIDE (with --range and
@@ -199,6 +200,9 @@ if (useBaseline) {
 		for (const [n] of have) {
 			if (wantR.has(n)) continue;
 			if (!wantAll.has(n)) out.push(`   EXTRA   ${haveAt.get(n).join(", ")} · ${n} (the old run printed no such name)`);
+			// The framework's per-test check (PER_TEST) is declared by EVERY mock-up test, whatever its range: it is never
+			// "outside" a slice. In a whole-port run (no --range) it is in wantR and counted exactly once above (min(got, need)).
+			else if (PER_TEST.has(n)) continue;
 			else if (RANGES.length && PWF.length) out.push(`   OUTSIDE ${haveAt.get(n).join(", ")} · ${n} (an old check outside the selected range)`);
 		}
 		console.log(`== ${project} (${SUITES[project].join(", ")}) baseline ${B.head}${RANGES.length ? ` range ${RANGES.map((r) => `${r.file}:${r.from}-${r.to}`).join(" ")}` : ""}${PWF.length ? ` specs /${PWF.map((r) => r.source).join("|")}/` : ""}`);

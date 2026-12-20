@@ -8,6 +8,9 @@
 //   4. the whole port declared except the page tests                  → non-zero (MISSING)
 //   5. a slice's specs also declaring a check of another range        → non-zero (OUTSIDE)
 //   6. the whole port declared exactly                                → exit 0
+//   7. a slice's specs declaring the framework's per-test check (several tests, a range that does not hold its old line)
+//                                                                      → exit 0 (never OUTSIDE)
+//   8. the whole port with the per-test check declared by many tests  → exit 0, and it counts ONCE: ported = the baseline's total
 //   node tools/parity-selftest.mjs     (exit code = the number of cases that went the wrong way)
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -56,6 +59,21 @@ const allUi = names((e) => e.project === "ui"), all3d = names((e) => e.project =
 run("parity self-test: the whole port without the page tests fails", listOf({ ui: names((e) => e.project === "ui" && e.file === "ui-test.mjs"), "3d": all3d }), [], false);
 run("parity self-test: a check of another range in this slice's specs fails", listOf({ ui: [...exact, names((e) => e.project === "ui" && e.file === "ui-test.mjs" && e.line < 200)[0]] }), slice, false);
 run("parity self-test: the whole port declared exactly passes", listOf({ ui: allUi, "3d": all3d }), [], true);
+
+// The framework's per-test check: every mock-up test declares it (lib/fixtures.mjs mockChecks), so a slice's specs always carry
+// it even though its old line (ui-test.mjs 6923, scene3d-test.mjs 1118) lies outside every package range but P1's / P4's.
+const PER = "mock-up: no exceptions or console errors";
+run("parity self-test: the per-test check in a slice's specs is not OUTSIDE", listOf({ ui: [...exact, PER, PER, PER] }), slice, true);
+{
+	const list = listOf({ ui: [...allUi, PER, PER, PER, PER], "3d": [...all3d, PER, PER] });
+	let code = 0, out = "";
+	try { out = execFileSync(process.execPath, [join(PW, "tools", "parity.mjs"), "--list-json", list], { encoding: "utf8" }); } catch (e) { code = e.status; out = e.stdout ?? ""; }
+	const want = { ui: allUi.length, "3d": all3d.length };
+	const got = Object.fromEntries([...out.matchAll(/^== (\S+) [\s\S]*?old: (\d+) checks printed .*?; ported (\d+) /gm)].map((m) => [m[1], [+m[2], +m[3]]]));
+	const ok = code === 0 && ["ui", "3d"].every((p) => got[p]?.[0] === want[p] && got[p]?.[1] === want[p]);
+	if (!ok) wrong++;
+	console.log(`${ok ? "PASS" : "FAIL"} parity self-test: the whole port with the per-test check declared by many tests passes and counts it once · exit ${code} (ui ${got.ui}, 3d ${got["3d"]}; want ${want.ui}, ${want["3d"]})`);
+}
 
 rmSync(dir, { recursive: true, force: true });
 console.log(wrong ? `parity self-test: ${wrong} case(s) went the wrong way` : "parity self-test: all cases as expected");

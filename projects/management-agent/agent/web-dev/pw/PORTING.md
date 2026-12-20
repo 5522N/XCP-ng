@@ -108,7 +108,7 @@ Both projects drive the installed Google Chrome: no browser download is needed. 
 
 ```sh
 node tools/parity.mjs                                                      # the whole port against tools/baseline.json
-node tools/parity.mjs --range ui-test.mjs:3756-6126 --pw 'specs/ui/p3-'    # package 3's slice
+node tools/parity.mjs --range ui-test.mjs:3756-6126 --pw 'ui/p3-'          # package 3's slice
 node tools/parity-selftest.mjs                                             # the gate's own proof (no browser)
 ```
 
@@ -119,7 +119,11 @@ and a name printed twice must be declared twice. It prints `MISSING`, `SHORT` (d
 (more), `EXTRA` (a name the old run never printed) and `OUTSIDE` (a check of another range in this slice's specs); exit code
 = the number of differences. `--range` selects by the OLD line, so a package checks exactly its own slice. Three
 failure-only sites (a `t3section` that aborted, a page that never polled, the add-on load's catch) are never expected.
-`tools/parity-selftest.mjs` shows the gate failing on a dropped loop variant, a renamed check, missing page tests and a
+`--pw` is a regular expression over each spec's path RELATIVE TO `specs/` as Playwright lists it (`ui/p3-t20.spec.mjs`,
+`3d/p4-start.spec.mjs`): write `ui/p3-`, never `specs/ui/p3-`, which matches nothing and reports every check MISSING. A slice
+whose checks were partly ported in the trial needs the trial's specs too (`--pw ui/p1- --pw ui/t0-`). The framework's per-test
+check `mock-up: no exceptions or console errors` is never OUTSIDE (every mock-up test declares it) and counts once in the
+whole-port total. `tools/parity-selftest.mjs` shows the gate failing on a dropped loop variant, a renamed check, missing page tests and a
 check ported into the wrong package, and passing an exact port.
 
 **The baseline is pinned** to the old suites as last changed at 142db0a (this branch's base is dfd9347). Phase 3 builders
