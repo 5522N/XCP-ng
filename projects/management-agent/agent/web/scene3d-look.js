@@ -227,6 +227,24 @@ export function listEntry(row, state, sample, now, metric = state?.metric ?? "cp
 	const t = tipParts(row, state, sample, now, metric);
 	return { uuid: typeof row?.uuid === "string" ? row.uuid : null, name: t.name, power: t.power, reading: t.metric, issue: t.issue, level: t.level };
 }
+/**
+ * Is a list entry the selected guest? (Task 4 fix round 1, review M4: a name is never identity.) By uuid when the selection has one; a
+ * name-only selection marks an entry only when exactly ONE entry carries that name (as scene3d.js selKey and model.js resolveName do), so
+ * two guests of one name are never both, nor either, marked by a name.
+ * @param sel the workspace selection ({ uuid, name } or null); entry one list entry; entries all of them
+ */
+export function listSelected(sel, entry, entries) {
+	if (!sel || !entry) return false;
+	if (sel.uuid) return entry.uuid === sel.uuid;
+	return Boolean(sel.name) && entry.name === sel.name && entries.filter((e) => e.name === sel.name).length === 1;
+}
+/** What choosing a list row selects: its guest by uuid; a row with no uuid by its name only when no other entry shares that name; else
+ *  null (nothing: choosing it must never select another guest of the same name). */
+export function rowSelection(entry, entries) {
+	if (!entry?.name) return null;
+	if (entry.uuid) return { uuid: entry.uuid, name: entry.name };
+	return entries.filter((e) => e.name === entry.name).length === 1 ? { uuid: null, name: entry.name } : null;
+}
 /** The list's filter: case-insensitive; every word of the query must appear in one of the entry's columns (name, power, reading,
  *  issue), so "web halted" finds a halted web guest and "service down" a guest whose service is down. An empty query keeps all. */
 export function listFilter(entries, query) {

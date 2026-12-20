@@ -63,7 +63,7 @@ import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
-import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter } from "./scene3d-look.js";
+import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
@@ -1242,12 +1242,15 @@ function fillList(reorder = false) {
 			S.listRows.set(e.sid, tr);
 		}
 		tr.dataset.uuid = e.uuid ?? "";
-		tr._name = e.name;
+		tr._entry = e;
+		// (fix round 1, M4) a row with no uuid whose name another guest shares cannot be chosen: say so, never select by that name
+		const pick = rowSelection(e, all);
+		tr.title = pick ? "" : `cannot select: ${all.filter((x) => x.name === e.name).length} guests named ${e.name} and this one has no uuid`;
 		const texts = [e.name, e.power, e.reading, e.issue];
 		texts.forEach((t, i) => { if (tr.cells[i].textContent !== t) tr.cells[i].textContent = t; });
 		tr.cells[1].className = `pw ${e.power}`; tr.cells[3].className = `is ${e.level ? `lvl-${e.level}` : "none"}`;
 		tr.hidden = !keep.has(e.sid);
-		tr.setAttribute("aria-selected", sel && ((sel.uuid && sel.uuid === e.uuid) || (!sel.uuid && sel.name === e.name)) ? "true" : "false");
+		tr.setAttribute("aria-selected", listSelected(sel, e, all) ? "true" : "false"); // (fix round 1, M4: by uuid; a bare name only when unique)
 	}
 	const live = new Set(all.map((e) => e.sid));
 	for (const [sid, tr] of S.listRows) if (!live.has(sid)) { tr.remove(); S.listRows.delete(sid); }
@@ -1265,8 +1268,10 @@ function fillList(reorder = false) {
 /** A list row chosen (click, Enter or Space): select that guest by its uuid (the workspace selection: the map's ring, the Inspector in
  *  the dock's background), never by its name when it has a uuid. */
 function selectRow(tr) {
-	const name = tr._name ?? tr.cells[0].textContent;
-	selection.set({ uuid: tr.dataset.uuid || null, name }, "list");
+	// (fix round 1, M4) by the row's uuid; a row with no uuid only when its name is unique (rowSelection), else nothing at all
+	const pick = tr._entry ? rowSelection(tr._entry, listEntries()) : null;
+	if (!pick) return;
+	selection.set(pick, "list");
 	fillList();
 }
 /** Keys inside the list: arrows walk the shown rows, Enter or Space selects (Esc: ESC_CHAIN closes the list, focus back on its button). */
