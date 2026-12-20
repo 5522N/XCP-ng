@@ -1926,7 +1926,9 @@ async function t4window(ms = 60_000, during = null) {
 // watch, host and srs 120 s, the conversation list 30 s while the Agent shows, the fleet model 60 s, availability 300 s, backups
 // and patch status 60 s, vm-stats one per 10 s tick). A window can catch a job once more than its period gives (its phase).
 const T4_CEIL = { "/api/approvals": 7, "/api/delegations": 3, "/api/status": 2, "/api/view/lock": 3, "/api/view/health": 1, "/api/watch": 1, "/api/view/host": 1, "/api/view/srs": 1,
-	"/api/conversations/list": 3, "/api/view/vms": 2, "/api/view/inventory": 2, "/api/view/networks": 2, "/api/view/availability": 1, "/api/view/backups": 2, "/api/view/patch-status": 2, "/api/view/vm-stats": 7 };
+	"/api/conversations/list": 3, "/api/view/vms": 2, "/api/view/inventory": 2, "/api/view/networks": 2, "/api/view/availability": 1, "/api/view/backups": 2, "/api/view/patch-status": 2, "/api/view/vm-stats": 7,
+	// (Atlas phase 3 Task 3: the scene reads the hardware view for its tower host at most once a minute, as backups and patch-status)
+	"/api/view/hardware": 2 };
 const t4over = (c) => Object.entries(c).filter(([p, n]) => n > (T4_CEIL[p] ?? 0)).map(([p, n]) => `${p} ${n} > ${T4_CEIL[p] ?? 0}`);
 
 await t3section("budget: Environment, band shown", async () => {
@@ -1937,7 +1939,7 @@ await t3section("budget: Environment, band shown", async () => {
 	// press is watched for 1.5 s: every call in that time must belong to a scheduler job that ran in it (pollRuns), never to the
 	// press. (Comparing two windows' totals cannot show it: the 120 s jobs fall in every other window.)
 	const T4_JOB_PATHS = { approvals: ["/api/approvals"], delegations: ["/api/delegations"], conversations: ["/api/conversations/list"], fleet: ["/api/view/vms", "/api/view/inventory", "/api/view/networks"],
-		availability: ["/api/view/availability"], status: ["/api/status"], lock: ["/api/view/lock"], health: ["/api/view/health"], watch: ["/api/watch"], host: ["/api/view/host", "/api/view/srs"], scene: ["/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats"] };
+		availability: ["/api/view/availability"], status: ["/api/status"], lock: ["/api/view/lock"], health: ["/api/view/health"], watch: ["/api/watch"], host: ["/api/view/host", "/api/view/srs"], scene: ["/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats", "/api/view/hardware"] };
 	const unowned = [];
 	const press = async () => {
 		const r0 = JSON.parse(await ev(`JSON.stringify(window.__mock.pollRuns())`)), n0 = await ev(`window.__mock.calls.length`);
@@ -1960,7 +1962,7 @@ await t3section("budget: Environment, band shown", async () => {
 	await ev(`window.__mock.setHidden(false)`); await wait(6000);
 	const v = await t4counts();
 	// (Availability is the exception, ruling T4-c: at most once in 5 minutes, so it is read on wake only when its last read is that old.)
-	const want = ["/api/approvals", "/api/delegations", "/api/status", "/api/view/lock", "/api/view/health", "/api/watch", "/api/view/host", "/api/view/srs", "/api/conversations/list", "/api/view/vms", "/api/view/inventory", "/api/view/networks", "/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats"];
+	const want = ["/api/approvals", "/api/delegations", "/api/status", "/api/view/lock", "/api/view/health", "/api/watch", "/api/view/host", "/api/view/srs", "/api/conversations/list", "/api/view/vms", "/api/view/inventory", "/api/view/networks", "/api/view/backups", "/api/view/patch-status", "/api/view/vm-stats", "/api/view/hardware"];
 	const off = want.filter((p) => v[p] !== 1).map((p) => `${p} ${v[p] ?? 0}`).concat(Object.keys(v).filter((p) => !want.includes(p) && !(p === "/api/view/availability" && v[p] <= 1)).map((p) => `${p} (extra) ${v[p]}`));
 	check("budget: becoming visible re-reads each job exactly once", off.length === 0, off.length ? off.join(", ") : `${t4sum(v)} calls, one per path`);
 });
