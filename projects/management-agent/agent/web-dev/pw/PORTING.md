@@ -111,6 +111,18 @@ checks (`playwright test --list --reporter=json`), and prints `MISSING`, `SHORT`
 with `--log`) and `EXTRA` (a name no old check has); exit code = the number of differences. Three failure-only sites (a
 `t3section` that aborted, a page that never polled, the add-on load's catch) are listed apart.
 
+## Baseline (stage 1, 2026-12-20)
+
+- A full old run at this branch's base (the runners copied with their fixed ports moved, nothing else changed) passed:
+  `ui-test.mjs` printed **864** checks (806 sites; loops add 58) in 59 min, `scene3d-test.mjs` **161** (159 sites) in 11 min,
+  both with other agents' Chrome running. The page tests were not run (55 sites, counted statically).
+- `tools/parity.mjs --log ui=… --log 3d=…` matched every printed line to a site: no unknown line, no site that never ran.
+- So the port's target is **1,080 checks** (864 + 161 + 55). Done in stage 1: 61 (49 ui, 12 3D), plus the mock-up
+  problems check per test.
+- Speed of the ported sample (18 tests, 79 check lines) at 8 / 12 / 15 workers: 12.3-12.6 s / 11.6-12.2 s / 11.7-12.7 s.
+  The sample is bounded by its longest test (true idle, about 7 s), so more workers cannot show here; measure again when a
+  package's specs give a long queue (each Chrome worker takes about 0.9 GB; the Mac has 24 logical CPUs).
+
 ## The four work packages
 
 Sizes: check sites (static; loops add a few at run time), lines to port, and an effort score of lines + 2 x checks (3D lines
