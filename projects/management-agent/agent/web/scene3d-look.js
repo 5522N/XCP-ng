@@ -200,7 +200,10 @@ export function blockSummary(entries, metric) {
  * Always shown, whatever they overlap: a special label (hovered, focused, the open card's) and a pinned one (`pin`: an urgent guest's,
  * a fault; R9-C: urgent markers and their labels are exempt from label collisions). They still take their best free slot.
  * @param items     [{ key, x0, y0, x1, y1, prio, fold, special, pin, alts? }] screen rectangles (only the labels that want to show)
- * @param obstacles [{ key, x0, y0, x1, y1 }] the blocks' screen rectangles (avoided where a slot allows, never a reason to fold)
+ * @param obstacles [{ key, x0, y0, x1, y1, hard? }] the blocks' screen rectangles (avoided where a slot allows, never a reason to fold),
+ *                  except a `hard` one (Atlas phase 3 Task 3: the block under the pointer), which no other label may cover: a label
+ *                  that can only lie over it folds for as long as the pointer stays (a label moving under the pointer would end the
+ *                  hover that moved it)
  * @param bounds    { x0, y0, x1, y1 } or null: an alternative slot must lie wholly inside it (the stage under its toolbar); a label's
  *                  own place is always a candidate
  * @returns { shown: Set<key>, groups: Map<host key, key[]>, offset: Map<key, { dx, dy }>, placed: rect[] } (a group keyed by a hidden
@@ -212,10 +215,12 @@ export function placeLabels(items, obstacles = [], bounds = null) {
 	const placed = [], shown = new Set(), groups = new Map(), folded = [], offset = new Map();
 	const noLabel = (r) => !placed.some((q) => hit(r, q));
 	const noBlock = (r) => !obstacles.some((o) => o.key !== r.key && hit(r, o));
+	// (Atlas phase 3 Task 3) a HARD obstacle (the block under the pointer) is never covered by another label, not even as a fallback
+	const noHard = (r) => !obstacles.some((o) => o.hard && o.key !== r.key && hit(r, o));
 	for (const it of order) {
 		const inside = (r) => !bounds || (r.x0 >= bounds.x0 && r.x1 <= bounds.x1 && r.y0 >= bounds.y0 && r.y1 <= bounds.y1);
 		const slots = [it, ...(it.alts ?? []).map((a) => ({ ...it, x0: it.x0 + a.dx, x1: it.x1 + a.dx, y0: it.y0 + a.dy, y1: it.y1 + a.dy, a })).filter(inside)];
-		const slot = slots.find((r) => noLabel(r) && noBlock(r)) ?? slots.find(noLabel) ?? (it.special || it.pin ? it : null);
+		const slot = slots.find((r) => noLabel(r) && noBlock(r)) ?? slots.find((r) => noLabel(r) && noHard(r)) ?? (it.special || it.pin ? it : null);
 		if (slot) { placed.push(slot); shown.add(it.key); if (slot.a) offset.set(it.key, slot.a); continue; }
 		const byLabel = placed.find((q) => hit(it, q));
 		if (it.fold) folded.push({ it, host: byLabel && byLabel.fold ? byLabel.key : null });

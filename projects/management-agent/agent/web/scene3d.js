@@ -2,7 +2,7 @@
 // a live, interactive 3D view of the environment, generated from the console's model.
 //
 // What it shows (layout: scene3d-layout.js; drawing: scene3d-gfx.js):
-//   the host as a rack chassis at the back; each network as a lane with its VMs on it (multi-homed VMs arc across to
+//   the host as a schematic tower at the back (Atlas phase 3 Task 3: scene3d-host.js, with its "schematic" plate); each network as a lane with its VMs on it (multi-homed VMs arc across to
 //   their other lanes); sandbox networks fenced off behind the gateway; the Mac (agent container, broker, local model);
 //   Xen Orchestra; the storage repository as a tank filled to its physical use; backups as a vault.
 //   State: power (solid, ghost with dashed edges when halted, pause bars when paused), problems as a floating marker
@@ -64,6 +64,7 @@ import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels } from "./scene3d-look.js";
+import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
 // The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
@@ -78,7 +79,7 @@ const loadThree = () => (globalThis.__vmhLoadThree ? globalThis.__vmhLoadThree()
 const POLL_MS = 10_000;
 /** How often the scene's OWN sources are re-read (ms). The tick runs every POLL_MS; a source is fetched when its time is due. The
  *  fleet entry is the age past which the scene reads the fleet model itself (the scheduler's fleet job keeps it at 60 s). */
-const RATE = { fleet: 150_000, backups: 60_000, patch: 60_000 };
+const RATE = { fleet: 150_000, backups: 60_000, patch: 60_000, hardware: 60_000 }; // (hardware: Atlas phase 3 Task 3, the tower host)
 const FLEET_BACKOFF_MAX = 300_000; // a failing VM list is retried at 150 s, then doubling up to 5 min, not every tick
 const STATS_PER_TICK = 1; // Atlas Task 4 (the idle budget): one guest's vm-stats per 10 s tick
 /** A guest's figures are stale past this age while vm-stats reads fail, and never fresh for less (ms). */
@@ -102,6 +103,11 @@ const S = {
 	// draw's), and the fold groups' buttons by their host label's key.
 	metric: loadPref("atlas.scene.metric", "cpu", (v) => METRICS.includes(v)),
 	looks: new Map(), folds: new Map(), foldOpen: null,
+	// (Atlas phase 3 Task 3, R9-E) the hardware view for the tower host, kept APART from S.data: a failed read flips `ok` to false and
+	// keeps the last good answer only as "last read" words (never as current). data: the last good answer; at: when (ms); ok: null
+	// never tried, true the latest read worked, false it failed; lastCtrl: { disks, at } of the last answer whose controller was read.
+	// plateSig: the host plate's last rendered words (re-rendered only when they change).
+	hw: { data: null, at: null, ok: null, lastCtrl: null }, plateSig: "",
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
 // call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
@@ -187,7 +193,9 @@ function readPalette() {
 function mount() {
 	const body = $("#tab-3d"); // the Environment view's band (shell.js)
 	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view; Tab walks the components.", "aria-describedby": "s3-summary" },
-		h("div", { class: "s3-labels", id: "s3-labels" }),
+		// (Atlas phase 3 Task 3: the host's "schematic" plate floats in the labels' layer; it is not a button: the host's own label
+		// button opens its card, and the plate's words are also in the text alternative)
+		h("div", { class: "s3-labels", id: "s3-labels" }, h("div", { class: "s3-plate hid", id: "s3-host-plate", role: "group", "aria-roledescription": "schematic plate" })),
 		h("div", { class: "s3-tip", id: "s3-tip", hidden: true, "aria-hidden": "true" }),
 		h("section", { class: "s3-card", id: "s3-card", hidden: true, role: "dialog", "aria-modal": "false", "aria-labelledby": "s3-card-title" }),
 		h("div", { class: "s3-msg hint", id: "s3-msg", text: "loading the 3D view…" }));
@@ -317,12 +325,32 @@ async function gather(mode = "due") {
 		jobs.push(loadFleet().then(() => { S.fleetFails = 0; S.fleetError = null; }, (e) => { S.fleetFails = Math.min(8, (S.fleetFails ?? 0) + 1); S.fleetError = String(e?.message ?? e); }));
 	}
 	get("backups", () => view("backups", "", { timeoutMs: READ_TIMEOUT_MS })); get("patch", () => view("patch-status", "", { timeoutMs: READ_TIMEOUT_MS })); // (C1/ST-5)
+	// (Atlas phase 3 Task 3) the hardware view for the tower host: at most once a minute on the tick (and at once when the scene opens,
+	// becomes visible or is asked to refresh). NOT through get(): a failure must be recorded, not swallowed (see readHardware).
+	if (mode !== "none" && (own || due("hardware"))) { fetchedAt.hardware = Date.now(); jobs.push(readHardware()); }
 	// vmh:refresh re-reads the shared sources too (the mock-up's simulation changes the lock and the plans), through their owners.
 	if (mode === "all") jobs.push(Promise.resolve(hooks.refreshShared?.()).catch(() => {}), refreshReviews({ windows: false }).catch(() => {}));
 	await Promise.all(jobs);
 	takeShared();
 	if (mode === "due" || mode === "own" || mode === "first" || mode === "all") pollStats(); // in the background: the scene is redrawn when stats arrive
 }
+/**
+ * One read of the hardware view (Atlas phase 3 Task 3, R9-E). A good answer replaces the last one (and, when its controller was read,
+ * the last disk list); a failure (an error, a timeout, an answer that is not a hardware status) only sets `ok` false, so the tower
+ * shows "disks not read" with the last-read time, never the old disks as current.
+ */
+async function readHardware() {
+	try {
+		const v = await view("hardware", "", { timeoutMs: READ_TIMEOUT_MS });
+		if (!v || typeof v !== "object" || Array.isArray(v) || typeof v.error === "string") throw new Error("not a hardware status");
+		const at = Date.now();
+		S.hw.data = v; S.hw.at = at; S.hw.ok = true;
+		const c = v.readings?.ctrl;
+		if (c && typeof c === "object" && Array.isArray(c.disks)) S.hw.lastCtrl = { disks: c.disks, at };
+	} catch { S.hw.ok = false; }
+}
+/** The tower host's model now (scene3d-host.js hostModel over the kept hardware read). */
+const hostNow = () => hostModel(S.hw.data, S.hw.ok === true, S.hw.at, Date.now(), S.hw.lastCtrl);
 /** The shared reads' copies (runtime.js keeps them in panelCache). The ops lock and the plans waiting are NOT copied (Atlas Task
  *  19, Codex 004-01): every reader here asks authority.js's model (lockView, plansView), which says unknown after a failed or a
  *  first-load-failed read instead of keeping the last answer as if current. */
@@ -386,6 +414,9 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 	// (Atlas phase 3 Task 2: the chosen metric, and each guest's block: its composed state (scene3d-look.js), its look as built
 	// (scene3d-gfx.js look("vm:<key>")) and its centre on the stage (pixels), so the dev tests aim at blocks, not labels; read only)
 	metric: S.metric,
+	// (Atlas phase 3 Task 3: the tower host: its model (scene3d-host.js hostModel) and its look as built (scene3d-gfx.js look("c:host"):
+	// kind, cage, hatched, slabs, slots, fans, zones), and the plate's words as rendered; read only)
+	host: (() => { const m = hostNow(); return { cage: m.cage, disks: m.disks, fans: m.fans, tint: m.tint, readAtWords: m.readAtWords, read: S.hw.ok, look: S.gfx?.look?.("c:host") ?? null, plate: $("#s3-host-plate")?.textContent ?? null }; })(),
 	blocks: [...(S.rowBySid?.entries() ?? [])].map(([sid, r]) => {
 		const lk = S.looks.get(sid), br = S.gfx?.blockRect?.(`vm:${sid}`) ?? null;
 		return { name: r.name, uuid: r.uuid ?? null, key: sid, metric: lk?.metric ?? null, fill: lk?.fill ?? null, missing: Boolean(lk?.missing), halted: Boolean(lk?.halted), fault: lk?.fault?.word ?? null,
@@ -432,8 +463,29 @@ function motionDrawn(r) {
 const noSampleWords = (st) => `no sample ${new Date(st.at).toLocaleTimeString("en-GB").slice(0, 5)}`;
 /** Reads failing, and the newest figures past the limit: the caption's "flow data stale". */
 const flowDataStale = () => S.statsFailSince !== null && Date.now() - (S.statsOkAt || S.statsFailSince) > STATS_STALE_MIN;
+/**
+ * The host's schematic plate (Atlas phase 3 Task 3, R9-E): scene3d-host.js plateParts in rows (the word "schematic", the cage and its
+ * disks, the three zones, the fans by name), every part a span with textContent only (bay ids, statuses and fan names are broker
+ * text). Re-rendered only when its words change; the placement (onFrame) re-measures it then.
+ */
+function paintPlate() {
+	const el = $("#s3-host-plate"); if (!el) return;
+	const m = hostNow(), parts = plateParts(m), sig = JSON.stringify(parts);
+	if (sig === S.plateSig) return;
+	S.plateSig = sig;
+	const ROWS = [["head", null], ["disks", "disks"], ["zones", "zones"], ["fans", "fans"]];
+	el.replaceChildren(...ROWS.map(([row, head]) => {
+		const ps = parts.filter((p) => p.row === row);
+		const spans = ps.map((p) => h("span", { class: `pp ${p.kind}`, text: p.text }));
+		return head ? h("div", { class: `pr ${row}` }, h("span", { class: "ph", text: head }), h("span", { class: "pw" }, ...spans)) : h("div", { class: `pr ${row}` }, ...spans);
+	}));
+	el.dataset.cage = m.cage;
+	el.setAttribute("aria-label", plateSentence(m));
+	el._w = 0; // (measured again by the next frame)
+}
 /** Each VM label's "N min old" (empty while its figures are fresh) and the caption's stale note. No request, no redraw. */
 function paintAges() {
+	paintPlate(); // (Atlas phase 3 Task 3: the host plate's words, its last-read time included)
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
 		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(sceneId(r)) : null;
@@ -497,6 +549,9 @@ function compState() {
 		health: !checks ? "unknown" : checks.some((c) => c.result === "FAIL") ? "fail" : "ok",
 		memFrac: host?.memory_gib ? host.memory_gib.used / host.memory_gib.total : null,
 		srPct: sr?.physical_used_pct ?? null,
+		// (Atlas phase 3 Task 3) the tower's geometry inputs only (cage, reported disks, zone levels): no ticking words, so the static
+		// components are rebuilt only when what is drawn changes
+		tower: towerSig(hostNow()),
 		backup: backupRunning() ? "running" : !runs.length ? null : runs[0].status === "success" ? "ok" : "fail",
 		// (Task 19: from authority.js. lock: held now; lockState: held / free / unknown; plans: the count, null while unknown. The
 		// agent box's light shows the OPS LOCK, so its state says so: lock-held / lock-free / lock-unknown, never "busy".)
@@ -601,6 +656,7 @@ function describe(L) {
 	const host = S.data.host;
 	$("#s3-summary").textContent = [
 		`Host ${host?.name ?? "(not read)"}${host?.product ? `, ${host.product}` : ""}; health ${compState().health}.`,
+		plateSentence(hostNow()), // (Atlas phase 3 Task 3: the schematic plate's words)
 		`${plural(rows.length, "VM")}: ${run} running, ${halted} halted${other ? `, ${other} paused or suspended` : ""}.`,
 		`Networks: ${lanes || "none"}.`,
 		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `the sandbox gateway is ${L.gatewayNames.join(", ")}` : "no guest has the sandbox gateway's address"}.` : "",
@@ -734,13 +790,29 @@ function onFrame(g) {
 		cand.push({ b, k, want, p });
 		// Another guest's block is a soft obstacle (the middle of its projected box): a label takes a slot of its column clear of it when
 		// one is free, else lies over it; only a collision with another label folds it (Task 2 fix round 1).
-		if (isVm) { const br = g.blockRect(k); if (br) { const ix = (br.x1 - br.x0) * 0.18, iy = (br.y1 - br.y0) * 0.18; obstacles.push({ key: k, x0: br.x0 + ix, x1: br.x1 - ix, y0: br.y0 + iy, y1: br.y1 - iy }); } }
+		// (Atlas phase 3 Task 3: the block under the POINTER is a hard obstacle, its whole rectangle: no other label may land on it, or the
+		// pointer would leave the canvas for that label and the hover, its tooltip and the label it made special would all drop)
+		if (isVm) { const br = g.blockRect(k); if (br) { const hard = k === S.hoverKey && Boolean(S.hoverAt), ix = hard ? 0 : (br.x1 - br.x0) * 0.18, iy = hard ? 0 : (br.y1 - br.y0) * 0.18; obstacles.push({ key: k, x0: br.x0 + ix, x1: br.x1 - ix, y0: br.y0 + iy, y1: br.y1 - iy, hard }); } }
 	}
 	// Pass 2: place in priority order; a label that would cover a placed LABEL in each of its slots is hidden, and a guest's joins a
 	// counted group (scene3d-look.js placeLabels). The hovered, focused or open label, and an urgent (fault) guest's (R9-C), always show.
 	const top = $("#tab-3d .s3-bar")?.offsetHeight ?? 40; // (the toolbar floats over the stage's top edge)
-	const { shown, groups, offset, placed } = placeLabels(items, obstacles, { x0: 4, y0: top + 2, x1: W - 4, y1: H - 4 });
+	const bounds = { x0: 4, y0: top + 2, x1: W - 4, y1: H - 4 };
+	const plate = placePlateItem(g, items, bounds);
+	const { shown, groups, offset, placed } = placeLabels(items, obstacles, bounds);
 	let leaders = "";
+	if (plate) {
+		const on = shown.has(plate.key), o = offset.get(plate.key) ?? { dx: 0, dy: 0 }, x = plate.x0 + o.dx, y = plate.y0 + o.dy;
+		plate.el.classList.toggle("hid", !on);
+		if (on) {
+			plate.el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+			// Away from its place over the host's label, a hairline leader joins the plate's nearest edge point to the label's anchor.
+			if (Math.hypot(x - plate.home.x0, y - plate.home.y0) > 2) {
+				const lx = Math.max(x, Math.min(plate.hp.x, x + plate.w)), ly = Math.max(y, Math.min(plate.hp.y, y + plate.h));
+				leaders += `M${Math.round(plate.hp.x)} ${Math.round(plate.hp.y)}L${Math.round(lx)} ${Math.round(ly)}`;
+			}
+		}
+	} else $("#s3-host-plate")?.classList.add("hid");
 	for (const c of cand) {
 		const on = c.want && shown.has(c.k);
 		c.b.classList.toggle("hid", !on);
@@ -761,6 +833,54 @@ function onFrame(g) {
 	const tipText = S.hoverKey && S.hoverAt && S.hoverKey !== S.card?.key ? (S.hoverKey.startsWith("flow:") ? (S.flows.get(S.hoverKey) ? flowTitle(S.flows.get(S.hoverKey)) : null) : tipBase(S.hoverKey)) : null;
 	tip.hidden = !tipText;
 	if (tipText) { if (tip.textContent !== tipText) tip.textContent = tipText; tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`; }
+}
+
+/**
+ * The host plate's placement item (Atlas phase 3 Task 3). The plate takes part in the label placement (scene3d-look.js placeLabels) as a
+ * PINNED item: it carries R9-E's honesty words ("disks not read", a failed disk, "no reading"), so like an urgent guest's label (R9-C)
+ * it is never folded or hidden by another label. Priority 5: placed LAST, after every component, lane and guest label, so it never
+ * displaces one (the guests' label column and its fold groups are exactly what they would be without it); it takes the first of its
+ * places clear of the placed labels and of the blocks, else the first clear of the labels, else its own place. Its places,
+ * nearest first: stacked above the host's label (the floor behind the host is empty), beside the host's label on either side, higher
+ * up, then docked in the stage's top-left, top-right or bottom-right corner (a leader line joins it to the host then), and last beside
+ * the tower's body lower down. It takes the first place clear of labels and blocks, else the first clear of labels. Only
+ * places wholly inside the stage and clear of its panels are offered (the first of them is the item's own place); with none, it
+ * stays above the label.
+ * @returns { key, el, x0, y0 } (the chosen base corner; placeLabels' offset moves it) or null when the plate is not shown
+ */
+function placePlateItem(g, items, bounds) {
+	const el = $("#s3-host-plate"), hp = g.project("c:host");
+	if (!el || !hp || S.labelMode === "off" || !S.plateSig) return null;
+	if (!el._w) { el._w = el.offsetWidth; el._h = el.offsetHeight; }
+	const hl = S.labels.get("c:host"), lh = hl?._h || hl?.offsetHeight || 18, lw = hl?._w || hl?.offsetWidth || 60;
+	const pw = el._w, ph = el._h, side = pw / 2 + lw / 2 + 10;
+	// Candidate top-left corners (a short stage, such as the band above the fleet, has no room above the host: the docks then).
+	const rel = (list) => list.map(([dx, dy]) => ({ x0: hp.x - pw / 2 + dx, y0: hp.y + dy }));
+	const corners = [
+		...rel([[0, -lh - 4 - ph], [side, -ph], [-side, -ph], [side, -ph - ph / 2], [-side, -ph - ph / 2], [0, -lh - 4 - 2 * ph], [side, -2 * ph], [-side, -2 * ph]]),
+		// the docks: the stage's top-left, top-right and bottom-right corners (the Mac's corner and the far corners are where guests'
+		// labels are least likely; bottom-left holds the changes list)
+		{ x0: bounds.x0 + 4, y0: bounds.y0 + 4 }, { x0: bounds.x1 - pw - 4, y0: bounds.y0 + 4 }, { x0: bounds.x1 - pw - 4, y0: bounds.y1 - ph - 4 },
+		// last, beside the tower's body lower down, where the first lanes' guests stand
+		...rel([6, 30, 60, 90, 120, 160, 200].flatMap((dy) => [[-side, dy], [side, dy]])),
+	];
+	// The stage's own panels (the legend, the card, a fold list, the changes list) are not labels, so placeLabels cannot see them: a
+	// place under one of them is never offered (the plate would be hidden behind it).
+	// (Their rectangles are read at most every 400 ms: reading layout in every frame would force a style pass after the labels moved.)
+	const now = performance.now();
+	if (!el._panels || now - el._panelsAt > 400) {
+		const sr = $("#s3-stage").getBoundingClientRect();
+		el._panels = ["#s3-legend", "#s3-card", "#s3-fold-list", "#s3-changes"].map((q) => $(q)).filter((e) => e && !e.hidden && e.offsetWidth)
+			.map((e) => { const r = e.getBoundingClientRect(); return { x0: r.left - sr.left, y0: r.top - sr.top, x1: r.right - sr.left, y1: r.bottom - sr.top }; });
+		el._panelsAt = now;
+	}
+	const panels = el._panels;
+	const clearOfPanels = (c) => !panels.some((q) => c.x0 < q.x1 && c.x0 + pw > q.x0 && c.y0 < q.y1 && c.y0 + ph > q.y0);
+	const inside = (c) => c.x0 >= bounds.x0 && c.x0 + pw <= bounds.x1 && c.y0 >= bounds.y0 && c.y0 + ph <= bounds.y1 && clearOfPanels(c);
+	const ok = corners.filter(inside), base = ok[0] ?? corners[0];
+	items.push({ key: "c:hostplate", x0: base.x0, x1: base.x0 + pw, y0: base.y0, y1: base.y0 + ph, prio: 5, pin: true, fold: false,
+		alts: ok.slice(1).map((c) => ({ dx: c.x0 - base.x0, dy: c.y0 - base.y0 })) });
+	return { key: "c:hostplate", el, x0: base.x0, y0: base.y0, w: pw, h: ph, hp, home: corners[0] };
 }
 
 // ---- fold groups (Atlas phase 3 Task 2, R9-D label space) -------------------------------------------------------------------------
@@ -949,7 +1069,9 @@ function compCard(k, head, acts, go) {
 			dl([["product", host?.product], ["uptime", host?.up_since ? fmtDur(ageS(host.up_since)) : null], ["cpu", host?.cpu ? `${host.cpu.threads} threads${host.cpu.model ? ` · ${host.cpu.model}` : ""}` : null],
 				["memory", host?.memory_gib ? `${host.memory_gib.used} / ${host.memory_gib.total} GiB` : null], ["disk", sr ? `${sr.physical_used_gib} / ${sr.size_gib} GiB physically used` : null],
 				["health", checks.length ? `${checks.filter((c) => c.result === "PASS").length}/${checks.filter((c) => c.result !== "INFO").length} pass · ${fmtDate(d.health?.checked_at)}` : "not read"],
-				["vms", `${fleet.rows.filter((r) => r.running).length} running of ${fleet.rows.length}`], ["patch run", patchRunning() ? "in progress" : d.patch?.next_run_day ? `next ${fmtDate(d.patch.next_run_day).slice(0, 10)}` : null]]),
+				["vms", `${fleet.rows.filter((r) => r.running).length} running of ${fleet.rows.length}`], ["patch run", patchRunning() ? "in progress" : d.patch?.next_run_day ? `next ${fmtDate(d.patch.next_run_day).slice(0, 10)}` : null],
+				// (Atlas phase 3 Task 3: the schematic's words, the same as the plate's: the cage, the zones, the fans)
+				...(() => { const ps = plateParts(hostNow()), by = (row) => ps.filter((x) => x.row === row).map((x) => x.text).join(", "); return [["disks", by("disks")], ["zones", by("zones")], ["fans", by("fans")]]; })()]),
 			host?.memory_gib ? bar((host.memory_gib.used / host.memory_gib.total) * 100) : null,
 			fails.length ? h("div", { class: "callout error" }, h("span", { class: "label", text: "failing checks" }), h("div", { text: fails.map((c) => `${c.check}: ${c.detail}`).join("; ") })) : null,
 			acts(go("host tab", () => hooks.showTab("host")))];

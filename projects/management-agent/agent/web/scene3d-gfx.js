@@ -24,10 +24,17 @@
 // tray carries a dashed inset fence. Each guest's label anchor sits to the right of its block (the label column, scene3d-layout.js).
 // setGlass("phys" | "fake") swaps every shell to the cheaper transparent shell (Task 8's quality setting will call it).
 //
+// Atlas phase 3 Task 3 (§14 P3-2, §15 R9-E): the host is a schematic TOWER (scene3d-host.js buildTower), not a rack unit: a body on
+// feet, a front bezel with a grille, and a drive cage holding one slab per disk the controller reported, in reported order (hatched
+// and empty on a failed read); the inlet, CPU 1 and CPU 2 zones on its side panel are tinted only from their own readings. Fans are
+// named on the DOM plate (scene3d.js), never drawn.
+//
 // Battery: the loop runs only between start() and stop() (scene3d.js stops it when the tab or the page is hidden), at
 // full rate while the owner interacts or something moves, and at about 30 frames per second otherwise. With reduced
 // motion (prefers-reduced-motion, or the tab's motion switch) there are no particles, rings or tweens, and a frame is
 // drawn only when something changed: flows are then static lines with arrowheads.
+
+import { buildTower } from "./scene3d-host.js";
 
 const TAU = Math.PI * 2;
 const ease = (t) => (t < 0 ? 0 : t > 1 ? 1 : 1 - Math.pow(1 - t, 3)); // ease-out cubic: calm arrivals
@@ -248,30 +255,30 @@ export function createScene(THREE, mount, hooks) {
 		G.comps.add(group);
 		return group;
 	}
-	/** The host chassis: a rack server, front face towards the lanes, with drive bays, a bezel, LEDs and vents. */
+	/**
+	 * The host (Atlas phase 3 Task 3, R9-E): a schematic TOWER built by scene3d-host.js buildTower from the hardware model's geometry
+	 * part (st.tower = towerSig: the cage state, one slab per reported disk in reported order, each zone's level or null). No rack unit,
+	 * no slot grid, no fan geometry (fans are named on the DOM plate). The health light and the ▼ above the body keep the health checks.
+	 * Its look as built is recorded for the dev test (look("c:host")).
+	 */
 	function buildHost(st) {
-		const { w, h, d } = L.host, g = new THREE.Group(); g.position.set(L.host.x, 0, L.host.z);
-		const plinth = box(w + 0.5, 0.16, d + 0.5, M.plate); g.add(plinth, edges(w + 0.5, 0.16, d + 0.5, M.plateLine));
-		const body = box(w, h, d, M.chassis, 0, 0.16, 0); g.add(body, edges(w, h, d, M.chassisLine, 0, 0.16, 0));
-		// Front bezel: two rows of drive bays on the left two thirds, a control panel on the right.
-		const fz = d / 2 + 0.012;
-		for (let row = 0; row < 2; row++) for (let i = 0; i < 8; i++) {
-			const bx = -w / 2 + 0.45 + i * 0.47, by = 0.16 + 0.17 + row * 0.42;
-			g.add(box(0.4, 0.34, 0.03, M.bay, bx, by, fz), edges(0.4, 0.34, 0.03, M.plateLine, bx, by, fz));
-			g.add(box(0.05, 0.05, 0.02, i % 3 === 2 && row ? M.ledInfo : M.ledOk, bx + 0.13, by + 0.25, fz + 0.02));
-		}
-		g.add(box(1.7, 0.8, 0.03, M.bezel, w / 2 - 1.05, 0.33, fz), edges(1.7, 0.8, 0.03, M.plateLine, w / 2 - 1.05, 0.33, fz));
-		// Health LEDs: one per check family, the colour of the worst result (shape: the big LED becomes a ▼ on failure).
-		const led = st.health === "fail" ? M.ledBad : st.health === "ok" ? M.ledOk : M.ledInfo;
-		for (let i = 0; i < 4; i++) g.add(box(0.11, 0.11, 0.03, led, w / 2 - 1.7 + i * 0.25, 0.92, fz + 0.02));
-		// Rack ears and a groove across the top: reads as a rack-mounted unit.
-		g.add(box(0.12, h, 0.2, M.bezel, -w / 2 - 0.06, 0.16, d / 2 - 0.1), box(0.12, h, 0.2, M.bezel, w / 2 + 0.06, 0.16, d / 2 - 0.1));
-		const vents = []; for (let i = 0; i < 14; i++) { const x = -w / 2 + 0.6 + i * 0.37; vents.push(x, 0.16 + h + 0.002, -d / 2 + 0.3, x, 0.16 + h + 0.002, -d / 2 + 1.1); }
-		const vg = new THREE.BufferGeometry(); vg.setAttribute("position", new THREE.Float32BufferAttribute(vents, 3)); g.add(new THREE.LineSegments(vg, M.plateLine));
-		// Memory gauge on the top: a lit strip whose length is the share of host memory in use.
-		if (st.memFrac !== null) { const mw = (w - 1.2) * Math.min(1, st.memFrac); g.add(box(mw, 0.03, 0.12, st.memFrac > 0.9 ? M.ledWarn : M.ledInfo, -w / 2 + 0.6 + mw / 2, 0.16 + h, d / 2 - 0.35)); }
-		if (st.health === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, 0.16 + h + 0.7, 0); g.add(m); }
-		comp("c:host", "host", g, 0.16 + h + 0.5, [body]);
+		const tower = st.tower ?? { cage: "not-read", slabs: [], zones: { inlet: null, cpu1: null, cpu2: null } };
+		const t = buildTower(THREE, tower, { M, box, edges, hatchMat, zoneMat, health: st.health });
+		t.group.position.set(L.host.x, 0, L.host.z);
+		if (st.health === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, t.labelY + 0.35, 0); t.group.add(m); }
+		looks.set("c:host", t.look);
+		comp("c:host", "host", t.group, t.labelY, t.pick);
+		// The label (and the plate stacked on it) anchors over the tower's FRONT top edge, not its middle: the tower is deep, and its
+		// middle's top sits high on the stage, under the toolbar in the short band above the fleet.
+		objects.get("c:host").anchor = () => new V3(L.host.x, t.labelY, L.host.z + L.host.d / 2);
+	}
+	// The zones' tints: one shared unlit material per level, in that level's colour role (normal = the success tone, faint; attention
+	// = amber; fault = coral: the broker's own watch and alert lines decide the level), registered so a theme switch recolours them; a zone with no reading gets none at all.
+	const zoneMats = new Map();
+	const ZONE_ROLE = { normal: "success", attention: "warning", fault: "error" };
+	function zoneMat(level) {
+		if (!zoneMats.has(level)) zoneMats.set(level, reg(ZONE_ROLE[level] ?? "muted", new THREE.MeshBasicMaterial({ fog: true, side: THREE.DoubleSide }), "fill", level === "normal" ? 0.35 : 0.7));
+		return zoneMats.get(level);
 	}
 	/** Storage repository: a glass tank with its fill at the share physically used (warning colour above 85 %). */
 	function buildSr(st) {

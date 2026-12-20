@@ -5,7 +5,7 @@
 //
 // The picture, seen from above (x to the right, z towards the viewer):
 //
-//     [Mac: agent · broker]        [ HOST chassis ]   [SR] [backups]
+//     [Mac: agent · broker]          [HOST tower]     [SR] [backups]
 //                                         |  spine (the host's virtual switch)
 //     lane 1  management · lan  ==========+==========  uplink ▸ (physical interface)
 //              vm  vm  vm  vm             |             vm  vm  vm
@@ -37,6 +37,7 @@
 // Units are scene units (about a metre); y is up. Every position is the centre of the object's footprint on the floor.
 
 import { guestId } from "./model.js";
+import { TOWER } from "./scene3d-host.js";
 
 /** The scene key of a VM: model.js's guestId, the ONE identity rule (Atlas Task 17, Task 16 review minor 5): its uuid (two VMs
  *  may share a NAME, never a uuid), or "name:<name>" when no string uuid is known. Being the same function, the stats cache
@@ -135,8 +136,14 @@ export const DIM = {
 	MAX_PER_ROW: 14,     // VMs per row before a lane wraps to another row
 	LANE_PAD: 1.1,       // space in front of a lane's bus before its first row
 	LANE_TAIL: 0.9,      // space after a lane's last row
-	HOST: { w: 6.4, h: 1.15, d: 2.6 },
-	HOST_Z: -3.2,        // host centre z
+	// Atlas phase 3 Task 3 (R9-E): the host is a schematic TOWER (scene3d-host.js TOWER: narrow, tall, deep). Its centre sits so that
+	// its front is where the old rack's front was (the spine and the lanes start there, unchanged). The components beside it keep the
+	// old footprint's spacing (HOST_SLOT), so storage, backups, the Mac and Xen Orchestra stay where they were and the room either side
+	// of the narrow tower is free floor (the host's DOM plate floats above it).
+	HOST: { w: TOWER.w, h: TOWER.h + TOWER.foot, d: TOWER.d },
+	HOST_Z: -1.9 - TOWER.d / 2, // host centre z (its front at z = -1.9, as before)
+	HOST_SLOT: { w: 6.4, d: 2.6 },
+	COMP_Z: -3.2,        // the neighbouring components' centre z (storage, backups, the Mac)
 	VM: { w: 1.1, d: 1.1 },
 	// Atlas phase 3 Task 2 (P3-1): each guest's label column, to the right of its block: it starts GAP past the block's right edge
 	// and is W wide and D deep (scene units), so it fits between the block and the next one in its row (SP - VM.w = 0.65) and
@@ -200,7 +207,7 @@ export function layoutScene({ rows = [], networks = [] }) {
 	const perRowOf = (n) => Math.max(1, Math.ceil(n / rowsOf(n)));
 	const widest = Math.max(1, ...lanes.map((l) => perRowOf(l.members.length)));
 	const side = Math.ceil(widest / 2);
-	const halfW = Math.max(DIM.HOST.w / 2 + 3.5, DIM.GAP + (side - 0.5) * DIM.SP + 1.6);
+	const halfW = Math.max(DIM.HOST_SLOT.w / 2 + 3.5, DIM.GAP + (side - 0.5) * DIM.SP + 1.6);
 
 	// Lanes front to back; the gate row sits between the last non-sandbox lane and the first sandbox lane.
 	const gateways = vmInfo.filter((v) => v.gateway).sort((a, b) => a.r.name.localeCompare(b.r.name)); // every gateway (role)
@@ -251,7 +258,7 @@ export function layoutScene({ rows = [], networks = [] }) {
 	const trays = out.lanes.map((l) => ({ key: l.key, kind: l.kind, sandbox: l.sandbox, x0: l.x0, x1: l.x1, z0: l.z - DIM.TRAY.front, z1: l.z + DIM.LANE_PAD + (l.rows - 1) * DIM.ROW + DIM.VM.d / 2 + DIM.TRAY.back,
 		fence: l.sandbox ? { inset: DIM.TRAY.inset } : null }));
 
-	const hostZ = DIM.HOST_Z;
+	const hostZ = DIM.HOST_Z, compZ = DIM.COMP_Z;
 	// Exactly one guest marked "xo"; two claimants prove nothing (and neither is crowned).
 	const xoMarked = out.vms.filter((p) => p.xo);
 	if (xoMarked.length > 1) for (const p of xoMarked) p.xo = false;
@@ -260,17 +267,19 @@ export function layoutScene({ rows = [], networks = [] }) {
 	const result = {
 		...out, trays, halfW, fence: fence && sandboxLanes.length ? fence : null, gateways: gateways.map((v) => sceneId(v.r)), gatewayNames: gateways.map((v) => v.r.name),
 		host: { x: 0, z: hostZ, ...DIM.HOST },
-		sr: { x: DIM.HOST.w / 2 + 2.2, z: hostZ },
-		vault: { x: DIM.HOST.w / 2 + 5.6, z: hostZ },
+		sr: { x: DIM.HOST_SLOT.w / 2 + 2.2, z: compZ },
+		vault: { x: DIM.HOST_SLOT.w / 2 + 5.6, z: compZ },
 		// The Mac's slab spans x = mac.x ± 3.1: local model, agent container and broker from left to right (the broker,
 		// nearest the host, is where the control path leaves the Mac).
-		mac: { x: -(DIM.HOST.w / 2 + 6.2), z: hostZ, llm: { x: -(DIM.HOST.w / 2 + 8.4), z: hostZ }, agent: { x: -(DIM.HOST.w / 2 + 6.4), z: hostZ }, broker: { x: -(DIM.HOST.w / 2 + 4.2), z: hostZ } },
+		mac: { x: -(DIM.HOST_SLOT.w / 2 + 6.2), z: compZ, llm: { x: -(DIM.HOST_SLOT.w / 2 + 8.4), z: compZ }, agent: { x: -(DIM.HOST_SLOT.w / 2 + 6.4), z: compZ }, broker: { x: -(DIM.HOST_SLOT.w / 2 + 4.2), z: compZ } },
 		// Xen Orchestra: the guest the agent marks "xo", or a component of its own between the Mac and the host.
-		xo: xoVm ? { derived: true, vm: xoVm.key, name: xoVm.name, x: xoVm.x, z: xoVm.z } : { derived: false, vm: null, x: -(DIM.HOST.w / 2 + 1.6), z: hostZ + 2.0 },
+		xo: xoVm ? { derived: true, vm: xoVm.key, name: xoVm.name, x: xoVm.x, z: xoVm.z } : { derived: false, vm: null, x: -(DIM.HOST_SLOT.w / 2 + 1.6), z: compZ + 2.0 },
 		// The spine (the host's virtual switch) runs from the host's front to the last lane on the owner's side.
 		spine: { x: 0, z0: hostFront, z1: lastOwnerLaneZ ?? hostFront + 2.4 },
 	};
-	const xs = [result.mac.llm.x - 1.5, -halfW - 4 /* lane labels sit left of the lanes */, halfW + 3.2, result.vault.x + 1.5], zs = [hostZ - DIM.HOST.d, z];
+	const xs = [result.mac.llm.x - 1.5, -halfW - 4 /* lane labels sit left of the lanes */, halfW + 3.2, result.vault.x + 1.5], zs = [Math.min(compZ - DIM.HOST_SLOT.d, hostZ - DIM.HOST.d / 2 - 1.3, hostZ - DIM.HOST.h * 1.25), z];
+	// (Atlas phase 3 Task 3: the tower's height counts as depth at the back, about as the default view foreshortens it, so the framed
+	// view keeps the tower's top and its label on the stage)
 	result.bounds = { x0: Math.min(...xs), x1: Math.max(...xs), z0: Math.min(...zs), z1: Math.max(...zs) };
 	return result;
 }
