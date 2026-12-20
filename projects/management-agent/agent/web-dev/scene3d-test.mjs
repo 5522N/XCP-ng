@@ -908,8 +908,16 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	check("P3 T5 (review focus 3, cold): band collapsed from the start with a stored search: no scene mounted, and the strip's chip reads '2 urgent outside focus'",
 		c0.band === "collapsed" && (await ev(`!document.querySelector("#s3-stage")`)) === true && c0.chip?.inStrip === true && c0.chip.hidden === false && c0.chip.text === "2 urgent outside focus", J5({ band: c0.band, chip: c0.chip }));
 	await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
+	const callsC0 = await ev(`window.__mock.calls.length`);
 	await ev(`([...document.querySelectorAll("#env-urgent-list button[data-id]")].find((b) => /cache-01/.test(b.textContent))?.click(), true)`); await wait(5000);
 	const c1 = await T5();
+	{ // (fix round 1, M3) one chip choice from the collapsed band draws the scene ONCE: each of the scene's reads is asked for at most once
+		const paths = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.slice(${callsC0}).map((c) => c.path.split("?")[0]))`));
+		const SRC = ["/api/view/vms", "/api/view/inventory", "/api/view/networks", "/api/view/hardware", "/api/view/backups", "/api/view/patch-status"];
+		const twice = SRC.filter((p) => paths.filter((x) => x === p).length > 1);
+		check("P3 T5 fix 1 (M3): a chip choice with the band collapsed reads each of the scene's sources at most once (one render, not two)",
+			twice.length === 0 && paths.includes("/api/view/hardware"), J5({ twice, counts: Object.fromEntries(SRC.map((p) => [p, paths.filter((x) => x === p).length])) }));
+	}
 	check("P3 T5 (review focus 3, cold): choosing cache-01 mounts the scene, shows the band and locates it, in view and not dimmed",
 		c1.band === "shown" && c1.canvas && c1.locate?.plays === 1 && c1.locate?.key === `vm:${c1.blocks["cache-01"]?.key}` && c1.blocks["cache-01"]?.inView === true && c1.blocks["cache-01"]?.dim === false && c1.q === "dmz",
 		J5({ band: c1.band, canvas: c1.canvas, locate: c1.locate, cache: c1.blocks["cache-01"], q: c1.q }));
@@ -945,6 +953,15 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	check("P3 T5 (009-03): the urgent block outside focus is NOT dimmed (coral shell) and its label stays (not dimmed, hidden or folded)",
 		t2.blocks["db-01"]?.dim === false && t2.blocks["db-01"]?.shell === "error" && t2.labels["db-01"]?.dim === false && t2.labels["db-01"]?.hid === false && !t2.folded.includes(t2.labels["db-01"]?.key) && t2.blocks["mon-01"]?.dim === true,
 		J5({ db: t2.blocks["db-01"], lbl: t2.labels["db-01"], folded: t2.folded.includes(t2.labels["db-01"]?.key), mon: t2.blocks["mon-01"] }));
+	{ // (fix round 1) M5: a disclosure (aria-expanded + aria-controls, no aria-haspopup); M2: the focus line is not a live region (setConnections
+		// announces through #s3-live); M1 (ruling T5-M1): the focus line's rule is ink (--ink-2), never mint (mint is selection and keyboard focus)
+		const a = JSON.parse(await ev(`JSON.stringify((() => { const c = document.querySelector("#env-urgent"), f = document.querySelector("#s3-focus");
+			const probe = document.body.appendChild(document.createElement("span")); probe.style.color = "var(--ink-2)"; const ink2 = getComputedStyle(probe).color; probe.remove();
+			return { popup: c?.getAttribute("aria-haspopup") ?? null, controls: c?.getAttribute("aria-controls") ?? null, expanded: c?.getAttribute("aria-expanded") ?? null, role: f?.getAttribute("role") ?? null, live: f?.getAttribute("aria-live") ?? null,
+				rule: f ? getComputedStyle(f).borderLeftColor : null, ink2 }; })())`));
+		check("P3 T5 fix 1 (M5, M2, M1): the chip is a plain disclosure (no aria-haspopup), the focus line is no live region, and its rule is ink (--ink-2), not mint",
+			a.popup === null && a.controls === "env-urgent-list" && a.expanded === "false" && a.role === null && a.live === null && a.rule === a.ink2, J5(a));
+	}
 	check("P3 T5 (009-03): the chip reads '1 urgent outside focus', is a real button, in the band's header",
 		t2.chip?.tag === "BUTTON" && t2.chip.type === "button" && t2.chip.text === "1 urgent outside focus" && t2.chip.hidden === false && t2.chip.inBar === true && t2.chip.expanded === "false", J5(t2.chip));
 	{ // the band header keeps every toolbar button inside the bar while the focus line and the chip show (the chip in its own row)
@@ -1030,6 +1047,54 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	check("P3 T5: key O on the map shows the selected guest's connections, is ignored while typing in a field, and toggles off",
 		t10.focus?.active === true && t10.focus?.conn === t1.focus?.conn && t11.focus?.active === true && t12.focus?.active === false, J5([t10.focus, t11.focus, t12.focus]));
 	await ev(`(${inv("db-01")}.status = "ok", ${inv("db-02")}.status = "ok", true)`);
+	// -- (fix round 1, M4) a guest fully visible at the top LEFT, under the toolbar but beside the focus row (which hangs only under the
+	// toolbar's right end): choosing it leaves the camera exactly where it is. The camera is dragged (right button: pan) until db-01's
+	// block lies wholly below the toolbar, left of the focus row, with its centre above the row's bottom edge.
+	{
+		await go(`${base}#theme=dark&tab=environment&q=dmz`, 4000);
+		await ev(`(${inv("db-01")}.status = "unreachable", document.dispatchEvent(new Event("vmh:refresh")), true)`); await wait(3000);
+		const geo = async () => JSON.parse(await ev(`JSON.stringify((() => { const st = document.querySelector("#s3-stage").getBoundingClientRect();
+			const rel = (e) => { if (!e || e.hidden) return null; const r = e.getBoundingClientRect(); return { x0: r.left - st.left, x1: r.right - st.left, y0: r.top - st.top, y1: r.bottom - st.top }; };
+			const b = (window.__mock.sceneStats?.()?.blocks ?? []).find((x) => x.name === "db-01");
+			const c = document.querySelector("#s3-stage canvas"); let free = null;
+			for (let y = st.height - 12; y > st.height * 0.5 && !free; y -= 10) for (let x = st.width * 0.5; x < st.width - 10 && !free; x += 12) if (document.elementFromPoint(st.left + x, st.top + y) === c) free = { x: st.left + x, y: st.top + y };
+			return { rect: b?.rect ?? null, bar: rel(document.querySelector("#tab-3d .s3-bar")), row: rel(document.querySelector("#s3-focusrow")), free }; })())`));
+		const fits = (g) => g.rect && g.bar && g.row && g.rect.y0 > g.bar.y1 + 1 && g.rect.x1 < g.row.x0 - 2 && g.rect.x0 > 2 && (g.rect.y0 + g.rect.y1) / 2 < g.row.y1;
+		let g = await geo();
+		for (let i = 0; i < 12 && g.rect && !fits(g); i++) {
+			const h2 = (g.rect.y1 - g.rect.y0) / 2, tx = Math.min(g.row.x0 / 2, g.row.x0 - 8 - (g.rect.x1 - g.rect.x0) / 2), ty = g.bar.y1 + h2 + Math.max(2, (g.row.y1 - g.bar.y1 - h2) / 2);
+			const dx = tx - (g.rect.x0 + g.rect.x1) / 2, dy = ty - (g.rect.y0 + g.rect.y1) / 2, p = g.free;
+			if (!p) break;
+			await send("Input.dispatchMouseEvent", { type: "mousePressed", x: p.x, y: p.y, button: "right", clickCount: 1 });
+			for (const f of [0.5, 1]) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x + dx * f, y: p.y + dy * f, button: "right" });
+			await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: p.x + dx, y: p.y + dy, button: "right", clickCount: 1 });
+			await wait(900); g = await geo();
+		}
+		const m0 = (await T5()).camera;
+		await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
+		await ev(`([...document.querySelectorAll("#env-urgent-list button[data-id]")].find((b) => /db-01/.test(b.textContent))?.click(), true)`); await wait(1500);
+		const m1 = await T5();
+		check("P3 T5 fix 1 (M4): db-01 fully visible at the top left, beside the focus row: choosing it plays the ring and leaves the camera matrix as it was",
+			fits(g) && Array.isArray(m0) && J5(m1.camera) === J5(m0) && m1.locate?.key === `vm:${m1.blocks["db-01"]?.key}` && m1.locate?.plays >= 1, J5({ fits: fits(g), g, same: J5(m1.camera) === J5(m0), locate: m1.locate }));
+		await ev(`(${inv("db-01")}.status = "ok", true)`);
+	}
+	// -- (fix round 1, I1) the chip is reachable while the map cannot draw: a forced WebGL failure, then three.js still loading; both with a
+	// fleet search (q=dmz) whose filter leaves the fixture's urgent guests (log-01, cache-01) outside focus
+	for (const mode of ["webgl-failed", "loading"]) {
+		await go(`${base}#theme=dark&tab=fleet&q=dmz`, 2500);
+		if (mode === "webgl-failed") await ev(`(() => { const real = HTMLCanvasElement.prototype.getContext; globalThis.__realGetContext = real; HTMLCanvasElement.prototype.getContext = function (kind, ...rest) { return /webgl/i.test(String(kind)) ? null : real.call(this, kind, ...rest); }; return true; })()`);
+		else await ev(`(globalThis.__vmhLoadThree = () => new Promise(() => {}), true)`); // (never resolves: the loading window, held open)
+		const pB = problems.length;
+		await ev(`(document.activeElement?.blur(), true)`); await key("e"); await wait(3000);
+		const before = await T5();
+		await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
+		const after = await T5();
+		for (let i = problems.length - 1; i >= pB; i--) if (/WebGL/i.test(problems[i])) problems.splice(i, 1); // (the forced failure's own report)
+		check(`P3 T5 fix 1 (I1, ${mode}): with the map not drawn and a fleet search on, the chip is visible in the band header and its list reaches the urgent guests`,
+			before.band === "shown" && before.chip?.hidden === false && before.chip.text === "2 urgent outside focus" && after.list?.length === 2 && after.list.some((e) => /cache-01/.test(e.text) && /service down/.test(e.text)) && after.list.some((e) => /log-01/.test(e.text)),
+			J5({ band: before.band, chip: before.chip, list: after.list, canvas: before.canvas }));
+		if (mode === "webgl-failed") await ev(`(HTMLCanvasElement.prototype.getContext = globalThis.__realGetContext, true)`);
+	}
 }
 
 // Scale: 60 VMs, frame time.

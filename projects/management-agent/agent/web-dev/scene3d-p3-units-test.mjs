@@ -432,6 +432,14 @@ if (FOCUS && LOOK) {
 		const ln = focusSet({ filter: null, connections: null, lane: "net:n-backend", rows, networks });
 		check("T5 (Task 10's lane): lane = backend keeps only the guests with a NIC on it, and that lane, in focus",
 			ln.active && ids(ln.inFocus).join() === [...onNet("backend")].sort().join() && ln.inFocus.has("net:n-backend") && ln.dimmed.has("net:n-dmz") && ln.dimmed.has("u-mon-01"), J([...ln.inFocus].sort()));
+		// (fix round 1, M4) whether a block's centre is in view: inside the stage and under none of the covers (the toolbar, the focus row
+		// hanging under the toolbar's right end), tested against their real rectangles, never a full-width band
+		const { pointInView } = FOCUS;
+		const bar = { x0: 0, x1: 900, y0: 0, y1: 40 }, frow = { x0: 560, x1: 900, y0: 40, y1: 72 }, stage = { W: 900, H: 400 };
+		check("T5 fix 1 (M4): pointInView: a centre beside the focus row (left of it, above its bottom) is in view; under the row, under the toolbar or off the stage is not",
+			fn(pointInView) && pointInView({ x: 120, y: 60 }, stage, [bar, frow]) && !pointInView({ x: 700, y: 60 }, stage, [bar, frow]) && !pointInView({ x: 120, y: 20 }, stage, [bar, frow])
+			&& !pointInView({ x: -5, y: 200 }, stage, [bar, frow]) && !pointInView({ x: 300, y: 401 }, stage, [bar, frow]) && pointInView({ x: 300, y: 200 }, stage, [bar, null]) && !pointInView(null, stage, [bar]),
+			fn(pointInView) ? J([pointInView({ x: 120, y: 60 }, stage, [bar, frow]), pointInView({ x: 700, y: 60 }, stage, [bar, frow])]) : "missing");
 		check("T5: urgentWords: '1 urgent outside focus', '3 urgent outside focus'", urgentWords(1) === "1 urgent outside focus" && urgentWords(3) === "3 urgent outside focus", J([urgentWords(1), urgentWords(3)]));
 	}
 }
