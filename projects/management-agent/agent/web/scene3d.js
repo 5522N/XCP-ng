@@ -721,9 +721,17 @@ function labelButton(key) {
  * only: the reading or "halted" (.p), then the age (.age, kept live by paintAges with its own separator .sep-age), then the fault
  * (.p.fault). Rebuilt only when the name or the parts change.
  */
+/** Set a label's class list from its state, keeping the placement's own classes ("hid", "on": onFrame's, per frame). (Atlas phase 3
+ *  Task 4, C-3) A plain className write dropped them, so every data draw showed every hidden label until the next frame put "hid" back:
+ *  a flicker of hidden labels on each draw, which Task 21's labels-off check once read as the label being shown. */
+function setLabelClass(b, cls) {
+	const keep = ["hid", "on"].filter((c) => b.classList.contains(c));
+	const next = `s3-lbl ${cls.replace(/\s+/g, " ").trim()}${keep.length ? ` ${keep.join(" ")}` : ""}`;
+	b.className = next;
+}
 function vmLabelFor(key, name, parts, cls, aria) {
 	const b = labelButton(key);
-	b.className = `s3-lbl ${cls.replace(/\s+/g, " ").trim()}`;
+	setLabelClass(b, cls);
 	const sig = JSON.stringify([name, parts.filter((p) => p.kind !== "age")]);
 	if (b.dataset.text !== sig) {
 		const age = parts.find((p) => p.kind === "age")?.text ?? "";
@@ -744,7 +752,7 @@ function vmLabelFor(key, name, parts, cls, aria) {
 }
 function labelFor(key, text, cls, aria) {
 	const b = labelButton(key);
-	b.className = `s3-lbl ${cls}`;
+	setLabelClass(b, cls);
 	// Text: "name" or "name\0sub"; a sub starting with a marker glyph is split so the compact form can keep the glyph only.
 	if (b.dataset.text !== text) {
 		const [name, sub] = text.split("\u0000");
