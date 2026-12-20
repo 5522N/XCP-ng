@@ -11,7 +11,7 @@
 // Every check prints PASS/FAIL; the exit code is the number of failures. Chrome runs with its own scratch profile.
 
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
+import { launchChrome } from "./chrome-proc.mjs";
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, statSync, rmSync } from "node:fs";
 import { join, dirname, normalize, extname } from "node:path";
 import { tmpdir } from "node:os";
@@ -33,7 +33,6 @@ const WEB = join(DEV, "../web");
 const PORT_WANTED = Number(process.argv[2] ?? 0);
 let PORT = PORT_WANTED;
 if (PORT_WANTED === 8470) throw new Error("8470 is the real console's port");
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
@@ -73,11 +72,9 @@ PORT = server.address().port;
 // folder (final review E3, TST-8: no tracked default names one session's scratch path or one account's uid).
 const SCRATCH = process.env.T14_SCRATCH ?? tmpdir();
 mkdirSync(SCRATCH, { recursive: true });
-const udd = mkdtempSync(join(SCRATCH, "t14-chrome-"));
-const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1200,800", "about:blank"], { stdio: "ignore" });
-let cdpPort = null;
-for (let i = 0; i < 100 && !cdpPort; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) cdpPort = Number(readFileSync(f, "utf8").split("\n")[0]); }
-if (!cdpPort) throw new Error("Chrome did not start");
+// Chrome runs in its own process group with a fresh profile and an ephemeral debugging port (chrome-proc.mjs): however this run
+// ends (exit, an uncaught error, SIGINT/SIGTERM/SIGHUP), the whole group is killed and the profile removed.
+const { port: cdpPort, close: closeChrome } = await launchChrome({ tag: "t14", dir: SCRATCH, args: ["--headless=new", "--disable-gpu", "--window-size=1200,800"] });
 const target = (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()).find((t) => t.type === "page");
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((r) => ws.addEventListener("open", r));
@@ -198,10 +195,8 @@ try {
 	failures++; console.log(`FAIL the test itself threw · ${String(e?.message ?? e).slice(0, 300)}`);
 } finally {
 	try { ws.close(); } catch {}
-	chrome.kill();
 	server.close();
-	await wait(300);
-	try { rmSync(udd, { recursive: true, force: true }); } catch {}
+	await closeChrome();
 }
 console.log(`${failures ? "FAIL" : "PASS"} chartblock page: ${failures} failure(s)`);
 process.exit(failures);

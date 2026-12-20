@@ -23,7 +23,7 @@
 // The simulated activity runs only with #sim=1.)
 // Screenshots go to <screenshot-dir>/scene3d-*.png. Exit code = number of failures.
 
-import { spawn } from "node:child_process";
+import { launchChrome, spawnTracked } from "./chrome-proc.mjs";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, basename, normalize, extname } from "node:path";
@@ -35,17 +35,14 @@ const [MOCK, SHOTS] = process.argv.slice(2);
 const GPU = process.argv.includes("--gpu");
 if (!MOCK || !SHOTS) throw new Error("usage: scene3d-test.mjs <mockup-3d.html> <screenshot-dir> [--gpu]");
 mkdirSync(SHOTS, { recursive: true });
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
 
-const udd = mkdtempSync(join(tmpdir(), "scene3d-test-chrome-"));
-const flags = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1440,900", "--hide-scrollbars", ...(GPU ? ["--enable-gpu", "--use-angle=metal", "--ignore-gpu-blocklist"] : ["--enable-unsafe-swiftshader"]), "about:blank"];
-const chrome = spawn(CHROME, flags, { stdio: "ignore" });
-let port = null;
-for (let i = 0; i < 100 && !port; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) port = Number(readFileSync(f, "utf8").split("\n")[0]); }
-if (!port) throw new Error("Chrome did not start");
+// Chrome runs in its own process group with a fresh profile and an ephemeral debugging port (chrome-proc.mjs): however this run
+// ends (exit, an uncaught error, SIGINT/SIGTERM/SIGHUP), the whole group is killed and the profile removed.
+const flags = ["--headless=new", "--window-size=1440,900", "--hide-scrollbars", ...(GPU ? ["--enable-gpu", "--use-angle=metal", "--ignore-gpu-blocklist"] : ["--enable-unsafe-swiftshader"])];
+const { port, close: closeChrome } = await launchChrome({ tag: "scene3d-test", args: flags });
 const page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page");
 const ws = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((r) => ws.addEventListener("open", r));
@@ -1663,7 +1660,7 @@ check("mock-up: no exceptions or console errors", problems.length === 0, problem
 problems.length = 0; requests.length = 0;
 // The dev server listens on an ephemeral loopback port (port 0) unless SCENE3D_SERVE_PORT names one, so two runs (two worktrees, two
 // shards) never meet on a fixed port; its ready line names the port it got.
-const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), process.env.SCENE3D_SERVE_PORT ?? "0"], { stdio: ["ignore", "pipe", "inherit"] });
+const server = spawnTracked(process.execPath, [join(DEV, "serve-dev.mjs"), process.env.SCENE3D_SERVE_PORT ?? "0"], { stdio: ["ignore", "pipe", "inherit"] });
 const SERVED = await new Promise((res, rej) => {
 	let buf = "";
 	server.stdout.on("data", (d) => { buf += d; const m = buf.match(/dev console on (http:\/\/127\.0\.0\.1:\d+)/); if (m) res(m[1]); });
@@ -1719,6 +1716,6 @@ check("served under the production CSP: no exceptions, console errors or CSP rep
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);
 check("the CSP check is live (a planted inline style is reported)", problems.some((x) => /Content Security Policy|style-src/i.test(x)));
 
-server.kill(); folderServer?.close(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
+server.kill(); folderServer?.close(); ws.close(); await closeChrome();
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

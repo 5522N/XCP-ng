@@ -9,7 +9,7 @@
 // agent's 8470) and runs Chrome with a throw-away profile. With a shots-dir it also saves a screenshot of each fixture.
 // The lead folds the console-level checks into ui-test.mjs once chat.js renders through richtext.js (Tasks 9 and 13).
 
-import { spawn } from "node:child_process";
+import { launchChrome } from "./chrome-proc.mjs";
 import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +22,6 @@ const WEB = join(DEV, "../web");
 const PORT_WANTED = Number(process.env.RICHTEXT_PORT ?? 0);
 let PORT = PORT_WANTED; // the port really listened on, set once the server is up
 const SHOTS = process.argv[2] ?? null;
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -58,11 +57,9 @@ await new Promise((r, j) => { server.once("error", j); server.listen(PORT_WANTED
 PORT = server.address().port;
 
 // ---- a minimal CDP client (as ui-test.mjs) ----------------------------------------------------------------------------------
-const udd = mkdtempSync(join(tmpdir(), "t12-richtext-chrome-"));
-const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1100,900", "about:blank"], { stdio: "ignore" });
-let port = null;
-for (let i = 0; i < 100 && !port; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) port = Number(readFileSync(f, "utf8").split("\n")[0]); }
-if (!port) throw new Error("Chrome did not start");
+// Chrome runs in its own process group with a fresh profile and an ephemeral debugging port (chrome-proc.mjs): however this run
+// ends (exit, an uncaught error, SIGINT/SIGTERM/SIGHUP), the whole group is killed and the profile removed.
+const { port, close: closeChrome } = await launchChrome({ tag: "t12-richtext", args: ["--headless=new", "--disable-gpu", "--window-size=1100,900"] });
 const target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page");
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise((r) => ws.addEventListener("open", r));
@@ -259,7 +256,7 @@ try {
 
 	check("page: no exception, error log or dialog", problems.length === 0 && dialogs.length === 0, [...problems, ...dialogs].join(" | "));
 } finally {
-	ws.close(); chrome.kill(); server.close(); await wait(300); rmSync(udd, { recursive: true, force: true });
+	ws.close(); server.close(); await closeChrome();
 }
 console.log(`richtext page test: ${failures} failed`);
 process.exit(failures ? 1 : 0);

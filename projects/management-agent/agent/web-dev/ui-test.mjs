@@ -12,7 +12,7 @@
 // Every check prints PASS/FAIL; the exit code is the number of failures. Callbacks never return large objects (only
 // strings, numbers, booleans and small arrays).
 
-import { spawn } from "node:child_process";
+import { launchChrome, spawnTracked } from "./chrome-proc.mjs";
 import { mkdtempSync, readFileSync, rmSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -20,17 +20,14 @@ import { fileURLToPath } from "node:url";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const MOCK = process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // build-mockup.mjs's default output
-const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
 
 // ---- a minimal CDP client ------------------------------------------------------------------------------------------
-const udd = mkdtempSync(join(tmpdir(), "ui-test-chrome-"));
-const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1440,900", "about:blank"], { stdio: "ignore" });
-let port = null;
-for (let i = 0; i < 100 && !port; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) port = Number(readFileSync(f, "utf8").split("\n")[0]); }
-if (!port) throw new Error("Chrome did not start");
+// Chrome runs in its own process group with a fresh profile and an ephemeral debugging port (chrome-proc.mjs): however this run
+// ends (exit, an uncaught error, SIGINT/SIGTERM/SIGHUP), the whole group is killed and the profile removed.
+const { port, close: closeChrome } = await launchChrome({ tag: "ui-test", args: ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--window-size=1440,900"] });
 const page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page");
 const ws = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((r) => ws.addEventListener("open", r));
@@ -72,7 +69,7 @@ async function visibleOrStop() {
 	const v2 = await vis();
 	if (v2 === "visible") { console.log(`  note: the page reported '${v}' after a navigation; visible again once brought to the front`); return; }
 	console.log(`STOP: the browser reports the page '${v2}' after a navigation (not a console fault): its timers are throttled, so the remaining checks would fail for that reason alone; rerun the suite`);
-	try { ws.close(); chrome.kill(); } catch {} await wait(300); try { rmSync(udd, { recursive: true, force: true }); } catch {}
+	try { ws.close(); } catch {} await closeChrome();
 	process.exit(99);
 }
 const rowNames = () => ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm)`);
@@ -7211,7 +7208,7 @@ check("mock-up: no exceptions or console errors", problems.length === 0, problem
 problems.length = 0;
 // The dev server listens on an ephemeral loopback port (port 0) unless UI_TEST_SERVE_PORT names one, so two runs (two worktrees, two
 // shards) never meet on a fixed port; its ready line names the port it got.
-const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), process.env.UI_TEST_SERVE_PORT ?? "0"], { stdio: ["ignore", "pipe", "inherit"] });
+const server = spawnTracked(process.execPath, [join(DEV, "serve-dev.mjs"), process.env.UI_TEST_SERVE_PORT ?? "0"], { stdio: ["ignore", "pipe", "inherit"] });
 const SERVED = await new Promise((res, rej) => {
 	let buf = "";
 	server.stdout.on("data", (d) => { buf += d; const m = buf.match(/dev console on (http:\/\/127\.0\.0\.1:\d+)/); if (m) res(m[1]); });
@@ -7391,6 +7388,6 @@ await ev(`(history.replaceState(null, "", "/?t3=signed-in"), document.querySelec
 check("served: Sign out clears vmh-drafts before posting logout", t11hadDraft === true && at === "null" && now === null, JSON.stringify({ t11hadDraft, at, now })); }
 check("served: Sign out posts /api/ui/logout and returns to /", netLog.some((r) => r.method === "POST" && /\/api\/ui\/logout$/.test(r.url)) && (await ev(`location.pathname + location.search`)) === "/", `${JSON.stringify(netLog.filter((r) => /logout/.test(r.url)))} · ${await ev(`location.href`)}`);
 await send("Network.disable");
-server.kill(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
+server.kill(); ws.close(); await closeChrome();
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);
