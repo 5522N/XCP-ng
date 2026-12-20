@@ -148,3 +148,7 @@ html[data-theme="atlas"] { --lane-management: #70DEFF; --lane-external: var(--ca
 .s3-fold-item .m { color: var(--ink-2); font-size: 9.5px; font-variant-numeric: tabular-nums; }
 .s3-fold-item:hover { background: var(--chip); }
 .s3-fold-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+/* Task 2 fix round 1: hairline leaders from a block to its label when the label took another slot of its column (scene3d.js onFrame). */
+.s3-leaders { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.s3-leaders path { fill: none; stroke: var(--ink-2); stroke-width: 1; opacity: 0.75; }

@@ -213,6 +213,8 @@ function mount() {
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
 		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card)" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
+	// (Task 2 fix round 1: the leader lines of labels moved within their column, under the labels; drawn in one SVG path)
+	{ const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "s3-leaders"); svg.setAttribute("id", "s3-leaders"); svg.setAttribute("aria-hidden", "true"); svg.append(document.createElementNS(NS, "path")); stage.insertBefore(svg, stage.querySelector("#s3-labels")); }
 	// (Atlas phase 3 Task 2: the fold groups after the labels in the Tab order, and the one list a group opens)
 	stage.insertBefore(h("div", { class: "s3-folds", id: "s3-folds" }), stage.querySelector("#s3-tip"));
 	stage.insertBefore(h("section", { class: "s3-fold-list", id: "s3-fold-list", hidden: true, role: "dialog", "aria-modal": "false", "aria-label": "Labels folded here" }), stage.querySelector("#s3-card"));
@@ -719,26 +721,37 @@ function onFrame(g) {
 		b.classList.toggle("on", special);
 		if (p) b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
 		if (want) {
-			if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; }
+			if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; b._alts = null; }
 			const r = isLane ? { x0: p.x - b._w - 6, x1: p.x - 6, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : isVm ? { x0: p.x, x1: p.x + b._w, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : { x0: p.x - b._w / 2, x1: p.x + b._w / 2, y0: p.y - b._h, y1: p.y };
 			// Priority when labels collide: the hovered/focused/open one, components, lanes, guests with a fault, with attention, others.
 			const prio = special ? 0 : b.classList.contains("comp") ? 1 : isLane ? 2 : b.classList.contains("lvl-fault") ? 3 : b.classList.contains("lvl-attention") ? 3.5 : 4;
-			// (a guest's label may also sit a little above or below its block's middle, still in its column, before it folds)
-			items.push({ key: k, ...r, prio, special, fold: isVm && S.labelMode !== "off", alts: isVm ? [{ dx: 0, dy: -1.05 * b._h }, { dx: 0, dy: 1.05 * b._h }] : undefined });
+			// A guest's label may also take another slot in its column, always to the RIGHT of its block: above or below its middle (up to
+			// five label heights) and further right (up to 270 px), nearest first; a moved label gets a hairline leader to its block
+			// (Task 2 fix round 1: at the home zoom a label is several blocks wide, so the column needs room to stagger).
+			if (isVm && !b._alts) { const hh = b._h * 1.05; b._alts = [0, 36, 80, 140, 200, 270].flatMap((dx) => [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5].filter((k) => dx || k).map((k) => ({ dx, dy: k * hh }))).sort((a, c) => Math.hypot(a.dx, 1.4 * a.dy) - Math.hypot(c.dx, 1.4 * c.dy)); }
+			items.push({ key: k, ...r, prio, special, pin: isVm && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1) */, fold: isVm && S.labelMode !== "off", alts: isVm ? b._alts : undefined });
 		}
 		cand.push({ b, k, want, p });
-		// Another guest's block is an obstacle for a label (the middle of its projected box: the label column may brush a box's corner
-		// in a slanted view, never cover its body).
+		// Another guest's block is a soft obstacle (the middle of its projected box): a label takes a slot of its column clear of it when
+		// one is free, else lies over it; only a collision with another label folds it (Task 2 fix round 1).
 		if (isVm) { const br = g.blockRect(k); if (br) { const ix = (br.x1 - br.x0) * 0.18, iy = (br.y1 - br.y0) * 0.18; obstacles.push({ key: k, x0: br.x0 + ix, x1: br.x1 - ix, y0: br.y0 + iy, y1: br.y1 - iy }); } }
 	}
-	// Pass 2: place in priority order; a label that would cover a placed one or another guest's block is hidden, and a guest's
-	// joins a counted group (scene3d-look.js placeLabels). The hovered, focused or open label always shows.
-	const { shown, groups, offset, placed } = placeLabels(items, obstacles);
+	// Pass 2: place in priority order; a label that would cover a placed LABEL in each of its slots is hidden, and a guest's joins a
+	// counted group (scene3d-look.js placeLabels). The hovered, focused or open label, and an urgent (fault) guest's (R9-C), always show.
+	const top = $("#tab-3d .s3-bar")?.offsetHeight ?? 40; // (the toolbar floats over the stage's top edge)
+	const { shown, groups, offset, placed } = placeLabels(items, obstacles, { x0: 4, y0: top + 2, x1: W - 4, y1: H - 4 });
+	let leaders = "";
 	for (const c of cand) {
-		c.b.classList.toggle("hid", !(c.want && shown.has(c.k)));
+		const on = c.want && shown.has(c.k);
+		c.b.classList.toggle("hid", !on);
 		const o = offset.get(c.k);
-		if (o && c.p) c.b.style.transform = `translate(${Math.round(c.p.x + o.dx)}px, ${Math.round(c.p.y + o.dy)}px)`;
+		if (o && c.p) {
+			c.b.style.transform = `translate(${Math.round(c.p.x + o.dx)}px, ${Math.round(c.p.y + o.dy)}px)`;
+			// a hairline from the block's label anchor to the moved label's left edge
+			if (on) leaders += `M${Math.round(c.p.x)} ${Math.round(c.p.y)}L${Math.round(c.p.x + o.dx)} ${Math.round(c.p.y + o.dy)}`;
+		}
 	}
+	const lp = $("#s3-leaders path"); if (lp && lp.getAttribute("d") !== leaders) lp.setAttribute("d", leaders);
 	syncFolds(groups, items, placed, obstacles);
 	if (S.card) placeCard();
 	const tip = $("#s3-tip");
@@ -782,7 +795,8 @@ function syncFolds(groups, items, placed = [], obstacles = []) {
 		const standalone = keys.includes(host), r = rect.get(standalone ? keys[0] : host);
 		if (r) {
 			const w = gb.offsetWidth || 24, hh = gb.offsetHeight || 16;
-			const at = standalone ? [[r.x0, r.y0]] : [[r.x1 + 3, (r.y0 + r.y1 - hh) / 2], [r.x0, r.y1 + 1], [r.x0, r.y0 - hh - 1]];
+			// (fix round 1: more places beside the host label, so a group never covers another label's name when any place is free)
+			const at = standalone ? [[r.x0, r.y0], [r.x0 - w - 3, r.y0], [r.x0, r.y0 - hh - 1]] : [[r.x1 + 3, (r.y0 + r.y1 - hh) / 2], [r.x0, r.y1 + 1], [r.x0, r.y0 - hh - 1], [r.x1 - w, r.y1 + 1], [r.x1 - w, r.y0 - hh - 1], [r.x1 + w + 6, (r.y0 + r.y1 - hh) / 2], [r.x0 - w - 3, (r.y0 + r.y1 - hh) / 2]];
 			const [x, y] = at.find(([ax, ay]) => clear(ax, ay, w, hh)) ?? at[0];
 			gb.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
 		}
