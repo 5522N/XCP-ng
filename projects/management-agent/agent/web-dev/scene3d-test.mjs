@@ -537,6 +537,69 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	await ev(`(localStorage.removeItem("atlas.scene.metric"), true)`);
 }
 
+// ---- Atlas phase 3 Task 3 (P3-2, R9-E): the schematic tower host -----------------------------------------------------------------
+// The host is a procedural TOWER (no rack unit), labelled "schematic" on a DOM plate (#s3-host-plate). Its drive cage holds exactly
+// the disks the hardware view lists (one slab each, in reported order; no slot grid); a failed read draws a HATCHED cage and says
+// "disks not read" with the last-read time, a good read with no disks a clear cage and "no disks reported"; fans are listed by name on
+// the plate, never drawn; the inlet, CPU 1 and CPU 2 zones are tinted only from a reading (the fixture has no CPU 2 sensor). The
+// scene's read-only test view gives the model and the look as built (sceneStats().host). Variants: window.__mock.hwVariant.v "ok",
+// "error" (502), "empty" (disks []), "noctrl" (the controller not read: ctrl null on a good answer); vmh:refresh re-reads now.
+{
+	const H = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.host ?? null)`));
+	const plate = () => ev(`document.querySelector("#s3-host-plate")?.textContent ?? null`);
+	const plateShown = () => ev(`(() => { const p = document.querySelector("#s3-host-plate"); if (!p || p.hidden || p.classList.contains("hid")) return false; const r = p.getBoundingClientRect(), s = document.querySelector("#s3-stage").getBoundingClientRect(); return r.width > 0 && r.left >= s.left - 1 && r.right <= s.right + 1 && r.top >= s.top - 1 && r.bottom <= s.bottom + 1; })()`);
+	const reread = (v) => ev(`(window.__mock.hwVariant.v = ${JSON.stringify(v)}, document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	const until = async (pred, ms = 8000) => { let v = null; for (const t0 = Date.now(); Date.now() - t0 < ms; await wait(250)) { v = await H(); if (v && pred(v)) return v; } return v; };
+	await ev(`(window.__mock.hwVariant.v = "ok", true)`);
+	await go(`${base}#theme=dark&tab=environment&focus=1`, 4000);
+	let hs = await until((v) => v.cage === "listed");
+	const J3 = (x) => JSON.stringify(x);
+	console.log(`     host (ok): ${J3(hs)}`);
+	check("P3 T3: the host plate reads schematic (shown, inside the stage)", /schematic/i.test((await plate()) ?? "") && (await plateShown()), String(await plate()));
+	check("P3 T3: as built the host is a tower (no rack unit), its cage one slab per reported disk in reported order, no slot geometry",
+		hs?.look?.kind === "tower" && hs.look.cage === "listed" && hs.look.hatched === false && J3((hs.look.slabs ?? []).map((s) => s.bay)) === J3(["1I:1:1", "1I:1:2", "1I:1:3", "1I:1:4"]) && hs.look.slots === 0, J3(hs?.look));
+	check("P3 T3: a failed disk shows its bay id and 'Failed' in words (plate), and its slab is drawn failed",
+		/1I:1:4\s*✕?\s*Failed/.test((await plate()) ?? "") && hs?.look?.slabs?.[3]?.ok === false && hs.look.slabs.slice(0, 3).every((s) => s.ok === true), String(await plate()));
+	const pOk = (await plate()) ?? "";
+	check("P3 T3: fans are listed by name on the host plate, none drawn on the body",
+		["Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6"].every((f) => pOk.includes(f)) && hs?.look?.fans === 0, pOk);
+	check("P3 T3: zones tinted only from a reading: inlet and CPU 1 tinted, CPU 2 (no sensor in the fixture) untinted and 'no reading'",
+		typeof hs?.look?.zones?.inlet === "string" && typeof hs.look.zones.cpu1 === "string" && hs.look.zones.cpu2 === null && /CPU 2 no reading/.test((await plate()) ?? ""), J3(hs?.look?.zones));
+	const c3 = await labelCensus();
+	check("P3 T3: with the tower and its plate the default Angle view still shows most guests' labels (more than half of 29), no fault folded",
+		c3.total === 29 && c3.shown > 14 && c3.faultsFolded.length === 0 && c3.faultsHidden.length === 0, J3(c3));
+	await shot("p3t3-host-angle");
+	for (const pose of ["front", "top"]) { await ev(`(window.__mock.scenePreset?.(${J3(pose)}), true)`); await wait(1200); check(`P3 T3: at ${pose} the host plate is shown inside the stage`, await plateShown()); await shot(`p3t3-host-${pose}`); }
+	await ev(`(window.__mock.scenePreset?.("angle"), true)`); await wait(800);
+	// The budget: no second hardware read within 60 s of the last (the tick reads it at most once a minute).
+	const n0 = await ev(`window.__mock.apiCount("/api/view/hardware")`); await wait(12_000);
+	check("P3 T3: the scene reads the hardware view at most once a minute (none in 12 s after a read)", n0 >= 1 && (await ev(`window.__mock.apiCount("/api/view/hardware")`)) === n0, `${n0}`);
+	// Review focus 5: the hardware read failing AFTER a good read: hatched cage, no slab, "disks not read" with the last-read time.
+	await reread("error");
+	hs = await until((v) => v.cage === "not-read");
+	console.log(`     host (error after ok): ${J3(hs)}`);
+	const pf = (await plate()) ?? "";
+	check("P3 T3: a failed hardware read shows a hatched cage and 'disks not read' (no slab drawn, never the stale disks as current)",
+		hs?.cage === "not-read" && hs.look?.cage === "not-read" && hs.look.hatched === true && (hs.look.slabs ?? []).length === 0 && /disks not read/.test(pf) && /last read/.test(pf), `${J3(hs?.look)} · ${pf}`);
+	check("P3 T3: after a failed read no zone is tinted", hs?.look?.zones && Object.values(hs.look.zones).every((z) => z === null), J3(hs?.look?.zones));
+	await shot("p3t3-host-notread");
+	await ev(`(window.__mock.shiftClock(5 * 60_000), true)`); await wait(2200);
+	check("P3 T3: the last-read time ages in words (5 min later)", /last read [56] min ago/.test((await plate()) ?? ""), String(await plate()));
+	await ev(`(window.__mock.shiftClock(-5 * 60_000), true)`);
+	await reread("ok");
+	hs = await until((v) => v.cage === "listed");
+	check("P3 T3: a good read after the failure lists the disks again", hs?.look?.cage === "listed" && hs.look.slabs.length === 4 && hs.look.hatched === false, J3(hs?.look));
+	await reread("empty");
+	hs = await until((v) => v.cage === "empty");
+	check("P3 T3: a good empty read says 'no disks reported' (a clear cage, no hatch, no slab)",
+		hs?.look?.cage === "empty" && hs.look.hatched === false && hs.look.slabs.length === 0 && /no disks reported/.test((await plate()) ?? "") && !/disks not read/.test((await plate()) ?? ""), `${J3(hs?.look)} · ${await plate()}`);
+	await shot("p3t3-host-empty");
+	await reread("noctrl");
+	hs = await until((v) => v.cage === "not-read");
+	check("P3 T3: a good answer whose controller was not read (ctrl null) is 'disks not read', never empty", hs?.look?.hatched === true && /disks not read/.test((await plate()) ?? ""), `${J3(hs?.look)} · ${await plate()}`);
+	await reread("ok"); await until((v) => v.cage === "listed");
+}
+
 // Reduced motion: static flows, no particles.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
 await go(`${base}#theme=dark&tab=environment&focus=1`, 4500);

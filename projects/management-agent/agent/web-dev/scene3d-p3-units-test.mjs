@@ -2,6 +2,7 @@
 // Task 2 starts it with web/scene3d-look.js: how a guest's block state is composed from its row and its vm-stats sample (design
 // section 15, R9-D: every property its own channel, and the channels combine), the two label lines, the metric chooser's values on
 // their fixed domains, the scene summary's state words and the label column's fold rule (colliding labels fold into a counted group).
+// Task 3 adds web/scene3d-host.js: the tower host's model (cage, disks, fans, zone tints) and its plate's words (R9-E).
 // Later phase 3 tasks add their own pure modules here.
 //
 //   node projects/management-agent/agent/web-dev/scene3d-p3-units-test.mjs      (exit code = number of failures)
@@ -175,6 +176,56 @@ if (LOOK) {
 		check("placeLabels: 60 crowded labels: every one is shown or in exactly one group (nothing lost, nothing twice)",
 			many.every((m) => r5.shown.has(m.key) !== grouped.includes(m.key)) && new Set(grouped).size === grouped.length && r5.shown.has("c:host"), J({ shown: r5.shown.size, grouped: grouped.length }));
 	} else check("placeLabels exists", false);
+}
+
+// ---- Atlas phase 3 Task 3: the schematic tower host (R9-E), web/scene3d-host.js hostModel and plateParts ------------------------------
+// The cage tells a failed read from an empty one: a failed read is "not-read" (hatched, "disks not read", the last-read list kept only
+// as words with its time), a good read with no disks is "empty" ("no disks reported"); reported disks are listed members in reported
+// order (bay id and status), never a claimed position; a missing sensor gives no tint; fans are listed by name.
+let HOST = null;
+try { HOST = await import("../web/scene3d-host.js"); } catch (e) { check("scene3d-host.js loads in Node (pure: no THREE, no DOM at import)", false, String(e?.message ?? e).slice(0, 200)); }
+if (HOST) {
+	const { hostModel, plateParts } = HOST;
+	const hw = (disks, extra = {}) => ({ config: { pct: { watch: 75, alert: 85, critical: 90 } }, readings: { at: new Date(NOW - 20_000).toISOString(),
+		sensors: [{ name: "01-Inlet Ambient", c: 22, critical: 42 }, { name: "02-CPU 1", c: 51, critical: 70 }, { name: "03-CPU 2", c: 66, critical: 70 }],
+		fans: [{ name: "Fan 1", pct: 32, health: "OK" }, { name: "Fan 2", pct: null, health: "OK" }],
+		ctrl: disks === null ? null : { slot: 1, status: "OK", disks: disks.map(([bay, status]) => ({ bay, status })) }, ...extra } });
+	const good = hostModel(hw([["1I:1:1", "OK"], ["2I:1:3", "Failed"]]), true, NOW - 20_000, NOW);
+	check("hostModel: non-contiguous disks are listed members in reported order, the second not ok", good?.cage === "listed" && J(good.disks) === J([{ bay: "1I:1:1", status: "OK", ok: true }, { bay: "2I:1:3", status: "Failed", ok: false }]), J(good));
+	check("hostModel: fans are listed by name, in the iLO's order", J(good?.fans) === J(["Fan 1", "Fan 2"]), J(good?.fans));
+	check("hostModel: tints are the three zones' real readings (inlet, CPU 1, CPU 2)", J(good?.tint) === J({ inlet: 22, cpu1: 51, cpu2: 66 }), J(good?.tint));
+	check("hostModel: a fresh good read says no age (under 3 minutes)", good?.readAtWords === null, J(good?.readAtWords));
+	const empty = hostModel(hw([]), true, NOW - 20_000, NOW);
+	check("hostModel: disks [] on a good read is cage \"empty\" (never \"not-read\")", empty?.cage === "empty" && J(empty.disks) === "[]", J(empty));
+	const failed = hostModel(hw([["1I:1:1", "OK"], ["1I:1:2", "OK"]]), false, NOW - 12 * 60_000, NOW);
+	check("hostModel: a failed read is cage \"not-read\", the disks kept only as the last-read list, its time in words",
+		failed?.cage === "not-read" && J(failed.disks.map((d) => d.bay)) === J(["1I:1:1", "1I:1:2"]) && failed.readAtWords === "last read 12 min ago", J(failed));
+	check("hostModel: a failed read gives no tint (the readings are not current)", J(failed?.tint) === J({ inlet: null, cpu1: null, cpu2: null }), J(failed?.tint));
+	const failedSoon = hostModel(hw([["1I:1:1", "OK"]]), false, NOW - 70_000, NOW);
+	check("hostModel: a failed read says its last-read time even under 3 minutes", typeof failedSoon?.readAtWords === "string" && /last read/.test(failedSoon.readAtWords), J(failedSoon?.readAtWords));
+	const never = hostModel(null, false, null, NOW);
+	check("hostModel: never read: not-read, no disks, no time, no tint, no fans", never?.cage === "not-read" && J(never.disks) === "[]" && never.readAtWords === null && J(never.tint) === J({ inlet: null, cpu1: null, cpu2: null }) && J(never.fans) === "[]", J(never));
+	const noCtrl = hostModel(hw(null), true, NOW - 20_000, NOW);
+	check("hostModel: a good answer whose controller was not read (ctrl null: dom0 stale) is not-read, never empty", noCtrl?.cage === "not-read" && J(noCtrl.disks) === "[]", J(noCtrl));
+	const noCtrlKept = hostModel(hw(null), true, NOW - 20_000, NOW, { disks: [{ bay: "1I:1:1", status: "OK" }], at: NOW - 5 * 60_000 });
+	check("hostModel: ctrl null with an earlier disk read keeps that list as last read, with its own time", noCtrlKept?.cage === "not-read" && noCtrlKept.disks.length === 1 && noCtrlKept.readAtWords === "last read 5 min ago", J(noCtrlKept));
+	const noInlet = hostModel(hw([["1I:1:1", "OK"]], { sensors: [{ name: "02-CPU 1", c: 40, critical: 70 }, { name: "03-CPU 2", c: null, critical: 70 }] }), true, NOW - 20_000, NOW);
+	check("hostModel: a missing inlet sensor gives tint.inlet null; a sensor reading nothing (c null) gives null too", noInlet?.tint?.inlet === null && noInlet.tint.cpu1 === 40 && noInlet.tint.cpu2 === null, J(noInlet?.tint));
+	const old = hostModel(hw([["1I:1:1", "OK"]]), true, NOW - 4 * 60_000, NOW);
+	check("hostModel: a good read past 3 minutes says its age in words", old?.readAtWords === "4 min old", J(old?.readAtWords));
+	const noReadings = hostModel({ running: false, readings: null }, true, NOW - 20_000, NOW);
+	check("hostModel: an answer with no readings (monitor off) is not-read, no fans, no tint", noReadings?.cage === "not-read" && J(noReadings.fans) === "[]" && noReadings.tint.inlet === null, J(noReadings));
+	// The plate's words (plateParts): "schematic", the cage in words, each disk's bay and status, the zones, the fans by name.
+	if (typeof plateParts === "function") {
+		const txt = (m) => plateParts(m).map((p) => p.text).join(" | ");
+		check("plateParts: says schematic", /schematic/.test(txt(good)), txt(good));
+		check("plateParts: a failed disk shows its bay id and \"Failed\" in words", /2I:1:3[^|]*Failed/.test(txt(good)), txt(good));
+		check("plateParts: a failed read says \"disks not read\" with the last-read time; never \"no disks\"", /disks not read/.test(txt(failed)) && /last read 12 min ago/.test(txt(failed)) && !/no disks/.test(txt(failed)), txt(failed));
+		check("plateParts: a good empty read says \"no disks reported\"", /no disks reported/.test(txt(empty)) && !/not read/.test(txt(empty).split("|").find((s) => /disk/.test(s)) ?? ""), txt(empty));
+		check("plateParts: fans by name (a fan with no reading says so, never 0)", /Fan 1 32 %/.test(txt(good)) && /Fan 2 no reading/.test(txt(good)), txt(good));
+		check("plateParts: a missing zone sensor says \"no reading\", never a number", /inlet no reading/.test(txt(noInlet)) && /CPU 2 no reading/.test(txt(noInlet)), txt(noInlet));
+		check("plateParts: fans not read on a failed read (never \"no fans\")", /fans not read/.test(txt(never)) && !/no fans/.test(txt(never)), txt(never));
+	} else check("plateParts exists", false);
 }
 
 console.log(failures ? `${failures} FAILED` : "ALL PASS");

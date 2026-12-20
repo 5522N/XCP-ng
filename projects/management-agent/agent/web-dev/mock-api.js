@@ -57,7 +57,8 @@ const newId = () => ++lastId;
 
 const json = (body, status = 200) => Promise.resolve({ status, body: structuredClone(body) });
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
-/** "ok" or "critical": which hardware fixture GET /api/view/hardware serves (the ui-test flips it). */
+/** Which hardware fixture GET /api/view/hardware serves: "ok", "critical", "between", "slotcold" (the ui-test flips it), and
+ *  "error", "empty", "noctrl" (scene3d-test, Atlas phase 3 Task 3). */
 export const hwVariant = { v: "ok" };
 /** "ok" or "none": which firmware fixture GET /api/view/firmware serves ("none" = no check has run yet, latest null). */
 export const fwVariant = { v: "ok" };
@@ -71,6 +72,13 @@ export function addRunning(id, text) {
 	MOCK_JOB_OUTPUT[id] = text; return true;
 }
 export function setJob(id, text) { MOCK_JOB_OUTPUT[id] = text; return true; }
+/** The hardware fixture with the controller's disks replaced (Atlas phase 3 Task 3): [] = a good read listing none; null = the
+ *  controller not read (the broker sends readings.ctrl null when dom0's read is stale or pending). */
+function mockHardwareCtrl(disks) {
+	const hw = structuredClone(MOCK_MISC.hardware);
+	if (disks === null) hw.readings.ctrl = null; else hw.readings.ctrl.disks = disks;
+	return hw;
+}
 /** The hardware fixture with the controller's slot sensor (08-PCI 1) cool, so it falls out of the five hottest rows. */
 function mockHardwareSlotCold() {
 	const hw = structuredClone(MOCK_MISC.hardware);
@@ -340,7 +348,10 @@ export async function mockApi(path, opts = {}) {
 			case "vms": return json(MOCK_VMS);
 			case "inventory": return json({ ...MOCK_INVENTORY, running: Date.now() < refresh.runningUntil });
 			case "networks": return json(MOCK_NETWORKS);
-			case "hardware": return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : MOCK_MISC.hardware);
+			// (Atlas phase 3 Task 3, R9-E: "error" fails the read (502), "empty" is a good read whose controller lists no disks, "noctrl" a good
+			// answer whose controller was not read (dom0 stale: the broker sends ctrl null))
+			case "hardware": if (hwVariant.v === "error") return json({ error: "mock: hardware read failing on purpose (test)" }, 502);
+				return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : hwVariant.v === "empty" ? mockHardwareCtrl([]) : hwVariant.v === "noctrl" ? mockHardwareCtrl(null) : MOCK_MISC.hardware);
 			case "metrics": if (metricsDelay.ms && url.searchParams.has("series")) await delay(metricsDelay.ms); return mockMetrics(url);
 			case "availability": case "outages": case "arc-gaps": {
 				availLog.push(`${verb}${url.search}`);
