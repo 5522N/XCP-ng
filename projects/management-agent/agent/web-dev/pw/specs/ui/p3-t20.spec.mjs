@@ -46,9 +46,9 @@ test("Task 20: two guests of one name are two chips, each marked shared, both na
 	// Inspector Ask: select u1 (a click on its row; the Inspector follows the selection), "ask the agent" there: the chip carries u1.
 	h.t20log("inspector ask");
 	await ev(`${h.t16row(u1)}.click(), true`);
-	const inspOn = await p.until(h.t16insp, (v) => v === u1); // (the runner's 600 ms)
+	const inspOn = await p.read(600, h.t16insp, (v) => v === u1); // (the runner's 600 ms)
 	await ev(`([...document.querySelectorAll("#insp-dock #inspector .insp-actions button")].find((b) => b.textContent === "ask the agent")?.click(), true)`);
-	const insp = await p.until(h.t20chips, (c) => c.length === 1); // (the runner's 400 ms)
+	const insp = await p.read(400, h.t20chips, (c) => c.length === 1); // (the runner's 400 ms)
 	await con.clearComposer();
 	check("Task 20: Ask from the Inspector of the second web-01 carries its uuid", inspOn === u1 && insp.length === 1 && insp[0].uuid === u1 && insp[0].name === "web-01", JSON.stringify({ inspOn, insp, u1 }));
 	// Scene card Ask: the second web-01's label opens its card; "ask the agent" there carries its uuid.
@@ -57,9 +57,9 @@ test("Task 20: two guests of one name are two chips, each marked shared, both na
 	await con.clearComposer(); await wait(200);
 	await p.until(() => ev(`!!document.querySelector('.s3-lbl[data-key="vm:${u1}"]')`), (v) => v === true); // (part of the runner's 3000 ms: the scene's labels)
 	await ev(`(document.querySelector('.s3-lbl[data-key="vm:${u1}"]')?.click(), true)`);
-	const cardOpen = await p.until(() => ev(`!document.querySelector("#s3-card").hidden`), (v) => v === true); // (the runner's 400 ms)
+	const cardOpen = await p.read(400, () => ev(`!document.querySelector("#s3-card").hidden`), (v) => v === true); // (the runner's 400 ms)
 	await ev(`([...document.querySelectorAll("#s3-card .s3-acts button")].find((b) => b.textContent === "ask the agent")?.click(), true)`);
-	const scene = await p.until(h.t20chips, (c) => c.length === 1); // (the runner's 400 ms)
+	const scene = await p.read(400, h.t20chips, (c) => c.length === 1); // (the runner's 400 ms)
 	await con.clearComposer();
 	check("Task 20: Ask from the scene card of the second web-01 carries its uuid", cardOpen && scene.length === 1 && scene[0].uuid === u1, JSON.stringify({ cardOpen, scene, u1 }));
 });
@@ -78,7 +78,7 @@ test("Task 20: a chip whose guest was replaced says 'removed', is never re-point
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "is it patched?"; p.dispatchEvent(new Event("input")); return true; })()`); await wait(400); // (the runner's settle: the draft is saved)
 	const u2 = await ev(`window.__mock.replaceVm(${JSON.stringify(u1)})`);
 	const replaced = await h.t16wake(async () => (await h.t16rows()).some((r) => r.uuid === u2) && !(await h.t16rows()).some((r) => r.uuid === u1));
-	const chips = await p.until(h.t20chips, (c) => c.length === 1 && c[0].vis === "web-01 · removed"); // (the runner's 500 ms)
+	const chips = await p.read(500, h.t20chips, (c) => c.length === 1 && c[0].vis === "web-01 · removed"); // (the runner's 500 ms)
 	const st = JSON.parse(await ev(`JSON.stringify((() => { const l = document.querySelector("#send-line"); return { disabled: document.querySelector("#send").disabled, line: l.hidden ? null : l.textContent, cut: l.scrollWidth > l.clientWidth + 1, shown: l.getClientRects().length > 0 }; })())`));
 	check("Task 20: replacing the target while the draft is open marks its chip 'removed' (the old uuid; no chip for the new guest of that name)",
 		replaced && typeof u2 === "string" && chips.length === 1 && chips[0].uuid === u1 && chips[0].vis === "web-01 · removed" && !chips.some((c) => c.uuid === u2 || c.uuid === u0), JSON.stringify({ replaced, chips, u1, u2 }));

@@ -31,12 +31,12 @@ test("Task 25 (H1, R5-A): a Retry that answers 401 leaves the send unknown with 
 	await ev(`window.__mock.dropStream("ops", "transient", 6000)`); await wait(200); // (the runner's 200 ms: the stream drops before the send)
 	await ev(`window.__mock.sendMode("lost-reply")`);
 	await h.t11type("t25 h1 words"); await h.t11submit();
-	const u0 = await p.until(S, (x) => x.send === "unknown"); // (the runner's 700 ms)
+	const u0 = await p.read(700, S, (x) => x.send === "unknown"); // (the runner's 700 ms)
 	const rid0 = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
 	// The session ends before Retry: the Retry answers 401 (before the request store).
 	await ev(`window.__mock.sendMode("unauthorised")`);
 	await ev(`(document.querySelector("#send-retry").click(), true)`);
-	const u1 = await p.until(S, (x) => x.line === "Delivery unknown · sign in, then Check" && x.check && x.retry && x.sentState === "unknown"); // (the runner's 700 ms)
+	const u1 = await p.read(700, S, (x) => x.line === "Delivery unknown · sign in, then Check" && x.check && x.retry && x.sentState === "unknown"); // (the runner's 700 ms)
 	const st1 = await ev(`(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? {}; return { rid: o.pending?.request_id ?? null, kept: o.kept ?? null }; })()`);
 	check("Task 25 (H1): a Retry answering 401 after a lost reply leaves 'Delivery unknown · check status' with a sign-in note, Check and Retry on, the same stored request id and no kept message (never 'not sent')",
 		u0.send === "unknown" && u1.send === "unknown" && u1.line === "Delivery unknown · sign in, then Check" /* (final review 2, C3: the action leads after the outcome) */ && u1.check && u1.retry && u1.sentState === "unknown" && !u1.again
@@ -44,7 +44,7 @@ test("Task 25 (H1, R5-A): a Retry that answers 401 leaves the send unknown with 
 	// Signed in again: Check reads the send's own record and settles it (the first POST was recorded).
 	await ev(`window.__mock.sendMode("ok")`);
 	await ev(`(document.querySelector("#send-check").click(), true)`);
-	const u2 = await p.until(S, (x) => x.send === "accepted" && x.line === "Added to conversation"); // (the runner's 900 ms)
+	const u2 = await p.read(900, S, (x) => x.send === "accepted" && x.line === "Added to conversation"); // (the runner's 900 ms)
 	const sends = await h.t11sends("t25 h1 words");
 	check("Task 25 (H1): after sign-in Check settles it from the record ('Added to conversation'); the two attempts carried ONE request id and nothing was sent with a new one",
 		u2.send === "accepted" && u2.line === "Added to conversation" && sends.length === 2 && sends.every((x) => x.request_id === rid0) && sends[1].mode === "unauthorised", JSON.stringify({ u2, sends }));
@@ -57,14 +57,14 @@ test("Task 25 (H1, R5-A): a Retry that answers 401 leaves the send unknown with 
 	await p.until(S, (x) => x.send === "unknown" && x.retry); // (the runner's 700 ms)
 	await ev(`window.__mock.sendMode("bad-request")`);
 	await ev(`(document.querySelector("#send-retry").click(), true)`);
-	const b1 = await p.until(S, (x) => x.send === "refused" && x.line === "Not sent: text is required · draft kept" && x.again); // (the runner's 700 ms)
+	const b1 = await p.read(700, S, (x) => x.send === "refused" && x.line === "Not sent: text is required · draft kept" && x.again); // (the runner's 700 ms)
 	check("Task 25 (H1): after a network failure, a Retry answering 400 is 'Not sent: text is required · draft kept' (kept, Restore to draft offered)",
 		b1.send === "refused" && b1.line === "Not sent: text is required · draft kept" && b1.sentState === "not sent" && b1.sent === "t25 h1 bad words" && b1.again && !b1.check && !b1.retry, JSON.stringify(b1));
 	await ev(`(document.querySelector("#sent-discard").click(), true)`); await wait(5500); await con.clearComposer(); // MEASURES: the held-off stream ends
 	// (c) A 401 on a FIRST attempt is still a refusal (definitely not recorded).
 	await ev(`window.__mock.sendMode("unauthorised")`);
 	await h.t11type("t25 h1 first words"); await h.t11submit();
-	const f1 = await p.until(S, (x) => x.send === "refused" && /^Not sent: not signed in .* · draft kept$/.test(x.line ?? "")); // (the runner's 700 ms)
+	const f1 = await p.read(700, S, (x) => x.send === "refused" && /^Not sent: not signed in .* · draft kept$/.test(x.line ?? "")); // (the runner's 700 ms)
 	check("Task 25 (H1): a 401 on the first attempt is 'Not sent: … · draft kept'",
 		f1.send === "refused" && /^Not sent: not signed in .* · draft kept$/.test(f1.line ?? "") && f1.sent === "t25 h1 first words", JSON.stringify(f1));
 	await h.t25end(null);
@@ -88,7 +88,7 @@ test("Task 25 (005-05): withdrawal in tab A while tab B shows the same pending s
 		await h.t25front(null);
 		await ev(`window.__mock.withdrawQueued("ops")`);
 		await ev(`(document.querySelector("#send-check").click(), true)`);
-		const a1 = await p.until(S, (x) => x.send === "withdrawn"); // (the runner's 1200 ms)
+		const a1 = await p.read(1200, S, (x) => x.send === "withdrawn"); // (the runner's 1200 ms)
 		// (the runner's 400 ms for B's storage event: polled on B's state)
 		const b1 = await p.until(() => b.ev(h.T25_STATE), (x) => x.send === "withdrawn" && x.sentState === "withdrawn" && x.again && x.sendOff && x.sendWhy === h.T25_WHY);
 		check("Task 25 (005-05): tab B, open on A's pending send, shows A's withdrawal: the kept message ('withdrawn', its text), Restore to draft, Send off with its reason",
@@ -175,7 +175,7 @@ test("Task 25 (005-05): delayed acceptance in tab A reaches tab B ('Added to con
 		const b0 = await b.ev(h.T25_STATE);
 		await h.t25front(null);
 		await ev(`window.__mock.placeQueued("ops")`);
-		const a1 = await p.until(S, (x) => x.send === "accepted"); // (the runner's 1800 ms)
+		const a1 = await p.read(1800, S, (x) => x.send === "accepted"); // (the runner's 1800 ms)
 		// (the runner's 400 ms for B's storage event: polled on B's state)
 		const b1 = await p.until(() => b.ev(h.T25_STATE), (x) => x.send === "accepted" && x.line === "Added to conversation" && x.sent === null && !x.sendOff && x.sendWhy === "");
 		check("Task 25 (005-05): A's delayed acceptance shows in B as 'Added to conversation' (from storage), the submitted line gone, Send on",
@@ -246,7 +246,7 @@ test("Task 25 (005-05): two kept messages (one from each tab) show one at a time
 	await con.go(HASH); await h.t25ops(null);
 	const s0 = await S();
 	await ev(`(document.querySelector("#sent-discard").click(), true)`);
-	const s1 = await p.until(S, (x) => x.send === "refused" && x.sent === "t25 second kept"); // (the runner's 500 ms)
+	const s1 = await p.read(500, S, (x) => x.send === "refused" && x.sent === "t25 second kept"); // (the runner's 500 ms)
 	const kept1 = await p.until(() => ev(h.T25_KEPT), (k) => k.join() === "t25 second kept");
 	check("Task 25 (005-05): with two kept messages the oldest shows and the line says '1 more kept message'; Discard ends that one only, and the other shows next with Send still off",
 		s0.send === "withdrawn" && s0.sent === "t25 first kept" && s0.line === "Withdrawn before delivery · draft kept · 1 more kept message" && s0.sendOff
@@ -280,7 +280,7 @@ test("Task 25 (005-05, review): Restore to draft ends the kept id in storage at 
 	await con.go(HASH); await h.t25ops(null);
 	const d0 = await S();
 	await ev(`window.__mock.post("ops", "t25 delivered words", "${rid}")`);
-	const d1 = await p.until(S, (x) => x.send === "accepted" && x.sent === null && !x.again && !x.sendOff); // (the runner's 1500 ms)
+	const d1 = await p.read(1500, S, (x) => x.send === "accepted" && x.sent === null && !x.again && !x.sendOff); // (the runner's 1500 ms)
 	const st = await p.until(() => ev(`(() => { const o = JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops ?? {}; return { kept: (o.kept ?? []).map((k) => k.id), ended: o.ended ?? [] }; })()`),
 		(x) => x.kept.length === 0 && x.ended.includes(rid));
 	check("Task 25 (review): once the send of request R is delivered, a kept copy of R ends (ended in storage), so it is never offered to send again",

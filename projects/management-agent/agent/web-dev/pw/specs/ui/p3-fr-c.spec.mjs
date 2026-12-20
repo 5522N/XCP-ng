@@ -19,7 +19,7 @@ test("final review C1: no send stays 'sending' or 'checking' for good (client ti
 	await h.t11type("no floor read");
 	await ev(`(window.__mock.calls.length = 0, true)`);
 	await h.t11submit();
-	const f2 = await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 900 ms)
+	const f2 = await p.read(900, h.t11, (x) => x.send === "accepted"); // (the runner's 900 ms)
 	const floorReads = await ev(`window.__mock.calls.filter((c) => /\\/entries\\?before=/.test(c.path)).length`);
 	check("Task 18: a send makes no floor read before its POST (it settles by its own request id)", f2.send === "accepted" && floorReads === 0, JSON.stringify({ f2, floorReads }));
 	await con.clearComposer();
@@ -31,7 +31,7 @@ test("final review C1: no send stays 'sending' or 'checking' for good (client ti
 	await ev(`window.__mock.delayGet("/api/conversations/ops/requests", 25000)`);
 	await ev(`(document.querySelector("#send-check").click(), true)`);
 	const tCheck = Date.now();
-	const c1 = await p.until(h.t11, (x) => /^Checking this send's request record/.test(x.line ?? "")); // (the runner's 800 ms)
+	const c1 = await p.read(800, h.t11, (x) => /^Checking this send's request record/.test(x.line ?? "")); // (the runner's 800 ms)
 	// MEASURES the Check's 15 s client limit: the runner read c2 800 + 15500 ms after the click; so does this.
 	await wait(Math.max(0, 16300 - (Date.now() - tCheck)));
 	const c2 = await h.t11(), c2dis = await ev(`document.querySelector("#send-check").disabled`);
@@ -48,7 +48,7 @@ test("final review C1: no send stays 'sending' or 'checking' for good (client ti
 	await ev(`window.__mock.postDelay(60000)`);
 	await h.t11submit();
 	const tPost = Date.now();
-	const p1 = await p.until(h.t11, (x) => x.send === "sending"); // (the runner's 1500 ms)
+	const p1 = await p.read(1500, h.t11, (x) => x.send === "sending"); // (the runner's 1500 ms)
 	// MEASURES the POST's 30 s client limit: the runner read p2 1500 + 30000 ms after the submit; so does this.
 	await wait(Math.max(0, 31500 - (Date.now() - tPost)));
 	const p2 = await h.t11();
@@ -57,7 +57,7 @@ test("final review C1: no send stays 'sending' or 'checking' for good (client ti
 	check("final review C1: a POST that never answers ends after its limit as 'unknown' with Check and Retry, never a permanent 'sending'",
 		p1.send === "sending" && p2.send === "unknown" && p2.line === "Delivery unknown · check status" && p2.check && p2.retry, JSON.stringify({ p1, p2 }));
 	await ev(`(document.querySelector("#send-retry").click(), true)`);
-	const r = await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 2500 ms)
+	const r = await p.read(2500, h.t11, (x) => x.send === "accepted"); // (the runner's 2500 ms)
 	const ids = (await h.t11sends("post that hangs")).map((x) => x.request_id);
 	check("final review C1: after a timed-out POST, Retry sends the SAME request id and the send settles as accepted",
 		r.send === "accepted" && rid !== null && ids.length >= 1 && ids.every((x) => x === rid), JSON.stringify({ r, ids, rid }));
@@ -73,10 +73,10 @@ test("final review C3: another tab's sign-out and accepted send reach this tab (
 	// (1) ST-9: this tab holds ops' send as unknown; the other tab's send was accepted and it stored ops without the pending send.
 	await ev(`window.__mock.sendMode("network")`);
 	await h.t11type("two tabs, one send"); await h.t11submit();
-	const u = await p.until(h.t11, (x) => x.send === "unknown" && x.check); // (the runner's 1200 ms)
+	const u = await p.read(1200, h.t11, (x) => x.send === "unknown" && x.check); // (the runner's 1200 ms)
 	await ev(`window.__mock.sendMode("ok")`);
 	const wrote = await ev(`(() => { const raw = localStorage.getItem("vmh-drafts"); const all = JSON.parse(raw); const map = all.drafts ?? all; const d = map.ops; delete d.pending; d.text = ""; const nv = JSON.stringify(all); localStorage.setItem("vmh-drafts", nv); dispatchEvent(new StorageEvent("storage", { key: "vmh-drafts", oldValue: raw, newValue: nv, storageArea: localStorage })); return true; })()`);
-	const after = await p.until(h.t11, (x) => x.send === "idle" && !x.check && x.value === "" && x.sent === null); // (the runner's 300 ms)
+	const after = await p.read(300, h.t11, (x) => x.send === "idle" && !x.check && x.value === "" && x.sent === null); // (the runner's 300 ms)
 	await h.t9open("triage"); await h.t9open("ops");
 	const stored = await ev(`(() => { const all = JSON.parse(localStorage.getItem("vmh-drafts") ?? "null"); const map = all?.drafts ?? all ?? {}; return map.ops ? { pending: !!map.ops.pending } : null; })()`);
 	check("final review C3 (ST-9): another tab's accepted send clears this tab's stale pending send, and this tab never writes it back",
@@ -103,7 +103,7 @@ test("Task 18 carry: a pending send that lives only in memory survives other tab
 		// Open conversation: the send is lost (unknown) and could not be stored ("draft not saved"); another tab then writes drafts.
 		await ev(`window.__mock.sendMode("network")`);
 		await h.t11type("memory only, open"); await h.t11submit();
-		const u1 = await p.until(h.t11, (x) => x.send === "unknown" && x.draft === "draft not saved"); // (the runner's 800 ms)
+		const u1 = await p.read(800, h.t11, (x) => x.send === "unknown" && x.draft === "draft not saved"); // (the runner's 800 ms)
 		// MEASURES "keeps": the storage event has had the runner's 300 ms to undo the send before it is read once.
 		await p.t18storage(JSON.stringify({ "other-tab": { text: "theirs", ctx: [], at: Date.now() } })); await wait(300);
 		const u2 = await h.t11(), u2dis = await ev(`document.querySelector("#send").disabled`);
@@ -120,10 +120,10 @@ test("Task 18 carry: a pending send that lives only in memory survives other tab
 			&& a2.conv === "triage" && a2.send === "unknown" && a2.check && a2.retry && a2.sent === "memory only, away", JSON.stringify({ u1, u2, u2dis, a2 }));
 	} finally { await ev(`window.__mock.storageFail(false)`); await ev(`window.__mock.sendMode("ok")`); }
 	await ev(`(document.querySelector("#send-retry").click(), true)`);
-	const t = await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
+	const t = await p.read(1200, h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
 	const tsends = await h.t11sends("memory only, away");
 	await h.t9open("ops"); await ev(`(document.querySelector("#send-retry").click(), true)`);
-	const o = await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
+	const o = await p.read(1200, h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
 	const osends = await h.t11sends("memory only, open");
 	check("Task 18 carry: once storage works again, each Retry uses the send's ORIGINAL request id and settles it",
 		t.send === "accepted" && o.send === "accepted" && tsends.length === 2 && tsends[0].request_id === tsends[1].request_id && osends.length === 2 && osends[0].request_id === osends[1].request_id,
@@ -146,10 +146,10 @@ test("Task 18 carry: a junk or stale sign-out marker never stops drafts or wipes
 	await ev(`(localStorage.setItem("vmh-signed-out", "junk"), dispatchEvent(new StorageEvent("storage", { key: "vmh-signed-out", newValue: "junk", storageArea: localStorage })), true)`); await wait(200);
 	const j = await h.t11();
 	await h.t9open("triage"); await h.t11type("written after junk");
-	const jStored = await p.until(() => p.t18stored("written after junk"), (v) => v === true); // (the runner's 600 ms)
+	const jStored = await p.read(600, () => p.t18stored("written after junk"), (v) => v === true); // (the runner's 600 ms)
 	await h.t9open("ops");
 	await ev(`(document.querySelector("#send-retry").click(), true)`);
-	const j2 = await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
+	const j2 = await p.read(1200, h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
 	check("Task 18 carry: a junk sign-out marker leaves the unknown send's Check and Retry, and drafts are still written",
 		j.send === "unknown" && j.check && j.retry && j.sent === "junk marker send" && jStored === true && j2.send === "accepted", JSON.stringify({ j, jStored, j2 }));
 	await h.t9open("triage"); await con.clearComposer(); await h.t9open("ops");

@@ -110,10 +110,10 @@ test("Task 24 (005-04, rename): Edit and Restore to draft are off while the draf
 		await press(sel);
 		const g1 = await h.t24state();
 		await h.t11type("t24 typed");
-		const tg = await p.until(h.t24state, (x) => x.edit.desc === T24_WHY("text and guests")); // (the runner's 400 ms)
+		const tg = await p.read(400, h.t24state, (x) => x.edit.desc === T24_WHY("text and guests")); // (the runner's 400 ms)
 		await h.t24empty();
 		await ev(`(document.querySelector("${sel}").focus(), true)`); await p.key("Enter");
-		res[name] = { e0, g, g1, tg, r: await p.until(h.t24state, (x) => x.value === "t24 reboot it tonight" && x.sent === null) }; // (the runner's 400 ms)
+		res[name] = { e0, g, g1, tg, r: await p.read(400, h.t24state, (x) => x.value === "t24 reboot it tonight" && x.sent === null) }; // (the runner's 400 ms)
 		await h.t24empty();
 	}
 	for (const [name, x] of Object.entries(res)) {
@@ -142,7 +142,7 @@ test("Task 24 (005-04, rename): Edit and Restore to draft are off while the draf
 		JSON.stringify({ f0: { n: f0.chips.length, edit: f0.edit, again: f0.again }, f1: { n: f1.chips.length, more: f1.more, sent: f1.sent } }));
 	await h.t24empty();
 	await ev(`(document.querySelector("#send-again").focus(), true)`); await p.key("Enter");
-	const f2 = await p.until(h.t24state, (x) => x.value === "t24 reboot it tonight"); // (the runner's 400 ms)
+	const f2 = await p.read(400, h.t24state, (x) => x.value === "t24 reboot it tonight"); // (the runner's 400 ms)
 	check("Task 24 (005-04, 20 chips): cleared, Restore to draft brings back the kept guest alone (one chip, nothing left out)",
 		f2.value === "t24 reboot it tonight" && f2.chips.length === 1 && f2.chips[0].uuid === u && f2.more === null, JSON.stringify(f2));
 	await con.clearComposer();
@@ -186,7 +186,7 @@ test("Task 24 (hypothesis 2): a stored guest draft on a view that reads no fleet
 	check("Task 24 (H2): with the read failed the send line says 'guests not checked: the fleet read failed', and Send's description names the failed read",
 		/guests not checked: the fleet read failed/.test(f.line ?? "") && /\(the fleet read failed\)/.test(f.sendWhy), JSON.stringify({ line: f.line, why: f.sendWhy }));
 	await h.t24enter();
-	const sentF = await p.until(h.t24last, (t) => t === `About: "web-01" (uuid ${rnd})\nt24 h2 words`); // (the runner's 300 ms after t24enter's 700)
+	const sentF = await p.read(300, h.t24last, (t) => t === `About: "web-01" (uuid ${rnd})\nt24 h2 words`); // (the runner's 300 ms after t24enter's 700)
 	check("Task 24 (H2): sent unchecked, the guest's uuid still travels in the About line", sentF === `About: "web-01" (uuid ${rnd})\nt24 h2 words`, JSON.stringify(sentF));
 	await ev(`window.__mock.failGet("/api/view/vms", 0)`);
 	await con.clearComposer();

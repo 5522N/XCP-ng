@@ -147,7 +147,7 @@ test("chart: seven in one view", mockChecks(
 	const first0 = await ev(`document.querySelector("#transcript figure.chartblock")?.dataset.chart ?? null`);
 	await T.open("ops", 1200); await T.open("charts-seven", 1200);
 	await ev(`(document.querySelector("#transcript figure.chartblock").scrollIntoView({ block: "center" }), true)`);
-	const first1 = await p.until(() => ev(`document.querySelector("#transcript figure.chartblock")?.dataset.chart ?? null`), (v) => v === "drawn"); // (the runner's 1800 ms)
+	const first1 = await p.read(1800, () => ev(`document.querySelector("#transcript figure.chartblock")?.dataset.chart ?? null`), (v) => v === "drawn"); // (the runner's 1800 ms)
 	check("chart: a kept view's waiting block still draws after switching away and back", first0 === "waiting" && first1 === "drawn", `${first0} → ${first1}`);
 	for (let i = 0; i < 7; i++) { await ev(`([...document.querySelectorAll("#transcript figure.chartblock")][${i}]?.scrollIntoView({ block: "center" }), true)`); await wait(450); } // (the runner's scroll steps: each block seen)
 	// (the runner's 1200 ms: the six reads have landed and the 7th is capped)
@@ -266,7 +266,7 @@ test("parity table", mockChecks(
 	await ev(`document.querySelector("#more-btn").click(), true`); await wait(200); // (the runner's settle: the menu opens)
 	const more = await ev(`[...document.querySelectorAll("#more-menu button.nav-item")].map((b) => b.dataset.tab).join()`);
 	await ev(`document.querySelector('#more-menu button[data-tab="backups"]').click(), true`);
-	const viaMore = await p.until(h.viewNow, (v) => v === "backups"); await h.blur(); await p.key("m"); // (the runner's 500 ms)
+	const viaMore = await p.read(500, h.viewNow, (v) => v === "backups"); await h.blur(); await p.key("m"); // (the runner's 500 ms)
 	await checkPoll("parity table: tabs keep their keys; N B L D A M sit under More, which opens them too", async () => more === "network,backups,log,digest,audit,memory" && viaMore === "backups" && (await h.viewNow()) === "memory", true,
 		{ detail: () => `${more} · ${viaMore}` }); // (the runner's 400 ms after M)
 	// The conversation rail's actions in the switcher: list, archived list, select, new conversation; opening a row switches.
@@ -278,7 +278,7 @@ test("parity table", mockChecks(
 	// Approvals: the reviews tray holds the same cards and actions (deny on the card, approval only on the broker's page).
 	await ev(`document.querySelector("#reviews-btn").click(), true`);
 	const TRAY = `(() => { const c = document.querySelector('#reviews-tray #approvals .plan[data-plan="p-7f31aa00bb"]'); return { card: !!c, deny: !!c && [...c.querySelectorAll("button")].some((b) => b.textContent === "deny"), broker: !!c && [...c.querySelectorAll("a")].some((a) => /^http:\\/\\/localhost:8471\\/approve\\/p-7f31aa00bb$/.test(a.getAttribute("href") ?? "")), strip: !!document.querySelector("#review-strip") }; })()`;
-	const tray = await p.until(() => ev(TRAY), (x) => x.card && x.deny && x.broker && x.strip); // (the runner's 400 ms)
+	const tray = await p.read(400, () => ev(TRAY), (x) => x.card && x.deny && x.broker && x.strip); // (the runner's 400 ms)
 	await p.key("Escape"); await wait(200); // (the runner's settle: the tray shuts)
 	check("parity table: approvals are cards in the reviews tray (deny on the card, approval on the broker page) plus the dock's one-line strip", tray.card && tray.deny && tray.broker && tray.strip, JSON.stringify(tray));
 	// The inspector: in the dock, the same sections, keys 1-8 and [ ].
@@ -291,11 +291,11 @@ test("parity table", mockChecks(
 	const secs = await ev(`document.querySelectorAll("#insp-dock [role=tab][id^=itab-]").length`);
 	await p.key("3");
 	const thirdWant = await ev(`document.querySelectorAll("#insp-dock [role=tab]")[2]?.id ?? "none"`); // (final review E3, T15 M5)
-	const third = await p.until(() => ev(`document.querySelector("#insp-dock [role=tab][aria-selected=true]")?.id ?? null`), (v) => v === thirdWant); // (the runner's 300 ms)
+	const third = await p.read(300, () => ev(`document.querySelector("#insp-dock [role=tab][aria-selected=true]")?.id ?? null`), (v) => v === thirdWant); // (the runner's 300 ms)
 	const order = await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm)`);
 	const nextWant = order[order.indexOf("db-01") + 1] ?? null; // (T15 M5: the row after db-01 in the fleet's own order)
 	await p.key("]");
-	const next = await p.until(con.inspTitle, (v) => v === nextWant); // (the runner's 400 ms)
+	const next = await p.read(400, con.inspTitle, (v) => v === nextWant); // (the runner's 400 ms)
 	check("parity table: the inspector sits in the dock with its eight sections; 3 picks the third, ] the next guest", secs === 8 && third === thirdWant && thirdWant !== "none" && !!nextWant && next === nextWant && (await con.dockMode()) === "inspector", `${secs} ${third}/${thirdWant} ${next}/${nextWant}`);
 	// Focus mode: Z hides the dock.
 	await h.blur(); await p.key("z"); const zOff = await con.paneShown("dock"); await p.key("z");
@@ -342,7 +342,7 @@ test("chart: detached while loading", mockChecks("chart: a block whose data land
 	const s0 = await T.states();
 	await T.open("ops", 400); await wait(2000); await T.open("charts", 1200);
 	for (const id of [2, 3]) { await ev(`(${t15entry(id)}?.scrollIntoView({ block: "center" }), true)`); await wait(300); } // (the runner's scroll steps: each block seen)
-	const s1 = await p.until(T.states, (s) => s.slice(0, 2).every((x) => x === "drawn")); // (the runner's 2200 ms)
+	const s1 = await p.read(2200, T.states, (s) => s.slice(0, 2).every((x) => x === "drawn")); // (the runner's 2200 ms)
 	await ev(`window.__mock.metricsDelay(0)`);
 	check("chart: a block whose data lands while its conversation is switched away draws once it is on show again", s0.includes("loading") && s1.slice(0, 2).every((x) => x === "drawn"), `${s0.join()} → ${s1.join()}`);
 });

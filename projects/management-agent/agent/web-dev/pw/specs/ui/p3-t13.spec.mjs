@@ -38,11 +38,11 @@ test("chips: plan chips", mockChecks(
 	check("chips: the entry's ids are chip buttons (code spans excluded)", chips === `BUTTON:plan:p-7f31aa00bb,BUTTON:plan:${T13_DONE},BUTTON:memory:m4`, chips);
 	const A = `(() => { const t = ${h.T5_TRAY}; const c = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); return { open: !t.hidden, focused: !!c && document.activeElement === c, note: t.querySelector(".reviews-note")?.textContent ?? "" }; })()`;
 	await ev(`${t13body(id)}.querySelector('.rt-chip[data-kind="plan"]').click(), true`);
-	const a = await p.until(() => ev(A), (x) => x.open && x.focused); // (the runner's 1500 ms)
+	const a = await p.read(1500, () => ev(A), (x) => x.open && x.focused); // (the runner's 1500 ms)
 	await p.key("Escape"); await con.wait(150);
 	await p.until(() => ev(`${h.T5_TRAY}.hidden`), (v) => v === true);
 	await ev(`[...${t13body(id)}.querySelectorAll('.rt-chip[data-kind="plan"]')][1].click(), true`);
-	const b = await p.until(() => ev(`(() => { const t = ${h.T5_TRAY}; return { open: !t.hidden, note: t.querySelector(".reviews-note")?.textContent ?? "" }; })()`), (x) => x.open && x.note !== ""); // (the runner's 1500 ms)
+	const b = await p.read(1500, () => ev(`(() => { const t = ${h.T5_TRAY}; return { open: !t.hidden, note: t.querySelector(".reviews-note")?.textContent ?? "" }; })()`), (x) => x.open && x.note !== ""); // (the runner's 1500 ms)
 	check("chips: a pending plan chip opens the tray on its card; a finished plan's chip says it is no longer pending with its status",
 		a.open && a.focused && a.note === "" && b.open && b.note === `${T13_DONE} is no longer pending (done)`, JSON.stringify({ a, b }));
 	await p.key("Escape"); await con.wait(150);
@@ -81,7 +81,7 @@ test("find: the fleet search", mockChecks(
 	const finds = await ev(`[...${t13body(id)}.querySelectorAll(".rt-find")].map((b) => b.textContent + "|" + b.getAttribute("aria-label")).join()`);
 	await ev(`${t13body(id)}.querySelector('.rt-find[data-name="db-01"]').click(), true`);
 	const AFTER = `({ sel: window.__mock.selection()?.name ?? null, dock: document.body.dataset.dockMode, ticks: [...document.querySelectorAll("#fleet-body tr.vrow[aria-selected=true]")].map((r) => r.dataset.vm).join(), open: document.querySelector("#fleet-body tr.vrow.is-open")?.dataset.vm ?? null, tab: document.body.dataset.tab, q: document.querySelector("#fleet-q")?.value ?? null, rows: [...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm).join() })`;
-	const after = await p.until(() => ev(AFTER), (x) => x.q === "db-01" && /^db-01(,|$)/.test(x.rows) && (x.tab === "fleet" || x.tab === "environment")); // (the runner's 1200 ms)
+	const after = await p.read(1200, () => ev(AFTER), (x) => x.q === "db-01" && /^db-01(,|$)/.test(x.rows) && (x.tab === "fleet" || x.tab === "environment")); // (the runner's 1200 ms)
 	check("find: one labelled button per fleet name per entry ('find db-01', 'find web-03'), none for the second db-01",
 		finds === "find db-01|find db-01 in the fleet search,find web-03|find web-03 in the fleet search", finds);
 	// (ticks and the open row are read again once the search is cleared: the filtered table does not show web-01 or web-02)

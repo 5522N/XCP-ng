@@ -118,7 +118,7 @@ test("pre-004 R4a: a refresh that re-folds the header chips keeps the keyboard f
 	await page.setViewportSize({ width: 1440, height: 920 });
 	await con.go("#theme=atlas&tab=environment&dock=agent");
 	await ev(`(window.__mock.misc.lock = { held: true, info: { holder: "broker-plan:p-c004demo vm_clean_reboot web-02" } }, document.dispatchEvent(new Event("visibilitychange")), true)`);
-	r.moreBefore = await p.until(() => ev(`document.querySelector("#chip-more")?.textContent ?? null`), (v) => !!v); // (the runner's 1500 ms)
+	r.moreBefore = await p.read(1500, () => ev(`document.querySelector("#chip-more")?.textContent ?? null`), (v) => !!v); // (the runner's 1500 ms)
 	await p.until(() => ev(`document.querySelector("#chip-lock")?.textContent ?? ""`), (t) => /c004demo|web-02|held|reboot/.test(t), 3000);
 	await ev(`(document.querySelector("#chip-more").focus(), true)`);
 	r.before = await focusId();
@@ -128,8 +128,8 @@ test("pre-004 R4a: a refresh that re-folds the header chips keeps the keyboard f
 	// A focused chip that folds into +N on a narrower window: the focus goes to +N.
 	await ev(`(document.querySelector("#watch-tag").focus(), true)`); r.chipBefore = await focusId();
 	await page.setViewportSize({ width: 1000, height: 920 });
-	r.chipFolded = await p.until(() => ev(`document.querySelector("#watch-tag").classList.contains("chip-off")`), (v) => v === true); // (the runner's 800 ms)
-	r.chipAfter = await p.until(focusId, (v) => v === "chip-more");
+	r.chipFolded = await p.read(800, () => ev(`document.querySelector("#watch-tag").classList.contains("chip-off")`), (v) => v === true); // (the runner's 800 ms)
+	r.chipAfter = await p.read(800, focusId, (v) => v === "chip-more"); // (the runner read it 800 ms after the resize)
 	check("pre-004 R4a: +N keeps the focus when a refresh re-folds the chips (it still exists)", r.before === "chip-more" && r.after === "chip-more" && !!r.moreAfter, JSON.stringify(r));
 	check("pre-004 R4a: a focused chip that moves into +N hands the focus to +N, never to <body>", r.chipBefore === "watch-tag" && r.chipFolded === true && r.chipAfter === "chip-more", JSON.stringify(r));
 });
@@ -150,21 +150,21 @@ test("pre-004 R4b and R5: removal keeps the focus and the notice names the selec
 	// (a) The Inspector on show, the second web-01 open (focus on its title), then replaced by a new guest of the same name.
 	await con.go("#theme=atlas&tab=fleet&dock=inspector&dup=web-01");
 	await ev(`(() => { const rows = [...document.querySelectorAll('tr.vrow[data-vm="web-01"]')]; rows.at(-1).click(); return true; })()`);
-	const u1 = await p.until(() => ev(`window.__mock.selection()?.uuid ?? null`), (v) => !!v); // (the runner's 400 ms)
+	const u1 = await p.read(400, () => ev(`window.__mock.selection()?.uuid ?? null`), (v) => !!v); // (the runner's 400 ms)
 	await p.key("Enter");
-	r.aBefore = await p.until(act, (a) => a.id === "insp-title"); // (the runner's 400 ms)
+	r.aBefore = await p.read(400, act, (a) => a.id === "insp-title"); // (the runner's 400 ms)
 	await ev(`window.__mock.replaceVm(${JSON.stringify(u1)})`); await wake();
-	r.aAfter = await p.until(act, (a) => a.tabindex === "-1" && /no longer in Xen Orchestra|removed/.test(a.text)); // (the runner's 2500 ms)
+	r.aAfter = await p.read(2500, act, (a) => a.tabindex === "-1" && /no longer in Xen Orchestra|removed/.test(a.text)); // (the runner's 2500 ms)
 	r.aNotice = await p.until(notice, (t) => /still listed/.test(t), 3000);
 	// The operator selects another guest: the stale notice goes.
 	await ev(`(() => { const rows = [...document.querySelectorAll('tr.vrow[data-vm="db-01"]')]; rows[0].click(); return true; })()`);
-	r.aNoticeAfterSelect = await p.until(notice, (t) => !/no longer in Xen Orchestra/.test(t)); // (the runner's 400 ms)
+	r.aNoticeAfterSelect = await p.read(400, notice, (t) => !/no longer in Xen Orchestra/.test(t)); // (the runner's 400 ms)
 	// (b) The Agent on show: a selected row with the focus, then its guest removed → the fleet search.
 	await con.go("#theme=atlas&tab=fleet&dock=agent");
 	await ev(`(() => { const row = document.querySelector('tr.vrow[data-vm="cache-01"]'); row.click(); row.focus(); return true; })()`); await wait(400); // (the runner's settle: selected and focused)
 	r.bBefore = await act();
 	await ev(`window.__mock.removeVm("cache-01")`); await wake();
-	r.bAfter = await p.until(act, (a) => a.id === "fleet-q"); // (the runner's 2500 ms)
+	r.bAfter = await p.read(2500, act, (a) => a.id === "fleet-q"); // (the runner's 2500 ms)
 	r.bNotice = await p.until(notice, (t) => /no longer in Xen Orchestra/.test(t), 3000);
 	// (c) Focus in the composer: a removal never takes it away.
 	await con.go("#theme=atlas&tab=fleet&dock=agent");
@@ -196,9 +196,9 @@ test("pre-004 R6: a skip link is the first Tab stop", mockChecks(
 	await p.key("Tab"); const second = await act();
 	// Enter on the first: the dock shows the Agent and the focus is in it.
 	await ev(`(document.querySelector(".skip-link").focus(), true)`); await p.key("Enter");
-	const afterAgent = await p.until(async () => ({ mode: await con.dockMode(), inAgent: await ev(`!!document.activeElement?.closest("#agent-dock")`), id: await ev(`document.activeElement?.id || null`) }), (x) => x.mode === "agent" && x.inAgent); // (the runner's 300 ms)
+	const afterAgent = await p.read(300, async () => ({ mode: await con.dockMode(), inAgent: await ev(`!!document.activeElement?.closest("#agent-dock")`), id: await ev(`document.activeElement?.id || null`) }), (x) => x.mode === "agent" && x.inAgent); // (the runner's 300 ms)
 	await ev(`(document.querySelectorAll(".skip-link")[1]?.focus(), true)`); await p.key("Enter");
-	const afterSearch = await p.until(() => ev(`document.activeElement?.id || null`), (v) => v === "fleet-q"); // (the runner's 300 ms)
+	const afterSearch = await p.read(300, () => ev(`document.activeElement?.id || null`), (v) => v === "fleet-q"); // (the runner's 300 ms)
 	check("pre-004 R6: the first Tab stop is a 'Skip to agent' link, hidden until it has the focus and then on show; the second is 'Skip to fleet search'",
 		hiddenBefore === true && first.tag === "A" && /^skip to agent$/i.test(first.text) && first.inView && first.w > 20 && /^skip to fleet search$/i.test(second.text), JSON.stringify({ hiddenBefore, first, second }));
 	check("pre-004 R6: 'Skip to agent' shows the Agent and puts the focus in it; 'Skip to fleet search' focuses the search", afterAgent.mode === "agent" && afterAgent.inAgent && afterSearch === "fleet-q", JSON.stringify({ afterAgent, afterSearch }));
@@ -210,9 +210,9 @@ test("pre-004 R7: a pending tool is not shown as running", mockChecks(
 	const ROWS = `[...document.querySelectorAll("#act-tools .act-tool")].map((e) => e.textContent)`;
 	await h.t11page();
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "", tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "pending" }] }])`);
-	const rows = await p.until(() => ev(ROWS), (r) => r.some((t) => t.startsWith("vm_inventory")) && r.some((t) => t.startsWith("backup_status"))); // (the runner's 900 ms)
+	const rows = await p.read(900, () => ev(ROWS), (r) => r.some((t) => t.startsWith("vm_inventory")) && r.some((t) => t.startsWith("backup_status"))); // (the runner's 900 ms)
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "", tools: [{ name: "backup_status", status: "running" }, { name: "vm_inventory", status: "running" }] }])`);
-	const later = await p.until(() => ev(ROWS), (r) => /running/.test(r.find((t) => t.startsWith("vm_inventory")) ?? "")); // (the runner's 900 ms)
+	const later = await p.read(900, () => ev(ROWS), (r) => /running/.test(r.find((t) => t.startsWith("vm_inventory")) ?? "")); // (the runner's 900 ms)
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`);
 	const inv = rows.find((t) => t.startsWith("vm_inventory")) ?? "", inv2 = later.find((t) => t.startsWith("vm_inventory")) ?? "";
 	check("pre-004 R7: a tool with status 'pending' reads 'waiting to start', never 'running'; once it runs it reads 'running'",
@@ -231,7 +231,7 @@ test("pre-004 follow-up: a vanished focused row that is not the selected guest h
 	const before = await ev(`(() => { const rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; const i = rows.findIndex((r) => r.dataset.vm === "cache-01"); rows[i].focus(); return { i, next: rows[i + 1]?.dataset.vm ?? null, sel: window.__mock.selection(), focus: document.activeElement.dataset.vm ?? null }; })()`);
 	await ev(`window.__mock.removeVm("cache-01")`); await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`);
 	const AFTER = `(() => { const a = document.activeElement, rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; return { id: a?.id || null, vm: a?.dataset?.vm ?? null, at: rows.indexOf(a), cursor: a?.classList?.contains("is-cursor") ?? false, tabindex: a?.tabIndex ?? null }; })()`;
-	const after = await p.until(() => ev(AFTER), (x) => x.vm === before.next && x.cursor); // (the runner's 2500 ms)
+	const after = await p.read(2500, () => ev(AFTER), (x) => x.vm === before.next && x.cursor); // (the runner's 2500 ms)
 	check("pre-004 follow-up: a focused, unselected row removed by a refresh hands the focus to the row now at its position (not the fleet search), and the cursor follows",
 		before.focus === "cache-01" && before.sel === null && after.vm === before.next && after.at === before.i && after.cursor && after.tabindex === 0 && after.id !== "fleet-q", JSON.stringify({ before, after }));
 	// Fix round 1 (review Minor 2): the last row removed → the new last row; the only row left removed → the search.
@@ -245,7 +245,7 @@ test("pre-004 follow-up: a vanished focused row that is not the selected guest h
 	await p.until(con.rowNames, (r) => r.length === 1); // (the runner's 300 ms: the search applied)
 	const oneBefore = await ev(`(() => { const rows = [...document.querySelectorAll("#fleet-body tr.vrow")]; rows[0]?.focus(); return { n: rows.length, vm: rows[0]?.dataset.vm ?? null, focus: document.activeElement?.dataset?.vm ?? null }; })()`);
 	await ev(`window.__mock.removeVm("dns-01")`); await ev(`(document.dispatchEvent(new Event("visibilitychange")), true)`);
-	const oneAfter = await p.until(() => ev(`({ id: document.activeElement?.id || null, n: document.querySelectorAll("#fleet-body tr.vrow").length })`), (x) => x.n === 0 && x.id === "fleet-q"); // (the runner's 2500 ms)
+	const oneAfter = await p.read(2500, () => ev(`({ id: document.activeElement?.id || null, n: document.querySelectorAll("#fleet-body tr.vrow").length })`), (x) => x.n === 0 && x.id === "fleet-q"); // (the runner's 2500 ms)
 	await ev(`(() => { const q = document.querySelector("#fleet-q"); q.value = ""; q.dispatchEvent(new Event("input")); q.blur(); return true; })()`);
 	check("pre-004 follow-up: the only row on show removed (the list now empty) hands the focus to the fleet search",
 		oneBefore.n === 1 && oneBefore.focus === "dns-01" && oneAfter.n === 0 && oneAfter.id === "fleet-q", JSON.stringify({ oneBefore, oneAfter }));

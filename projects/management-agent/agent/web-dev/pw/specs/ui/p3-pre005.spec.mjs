@@ -174,7 +174,7 @@ test("pre-005 P5-F: a chip whose source has not answered says '<name> · …' (w
 		await p.until(q.chips, (c) => c.window?.text === "window · …" && c.reviews?.text === "reviews · …", 4000); await wait(300);
 		const c = await q.chips();
 		await ev(`(document.querySelector("#chip-window")?.click(), true)`);
-		const detail = await p.until(() => ev(`(() => { const d = document.querySelector("#window-detail"); return d && !d.hidden ? d.textContent : null; })()`), (d) => d !== null, 2000); // (the runner's 200 ms)
+		const detail = await p.read(200, () => ev(`(() => { const d = document.querySelector("#window-detail"); return d && !d.hidden ? d.textContent : null; })()`), (d) => d !== null, 2000); // (the runner's 200 ms)
 		await p.key("Escape"); await wait(150);
 		res[name] = { window: c.window, reviews: c.reviews, detail };
 		await ev(`(window.__mock.delayGet("/api/approvals", 0), true)`);
@@ -316,7 +316,7 @@ test("pre-005 P5-C: 'Restore to draft' (Send again until Task 24) is off while t
 	check("pre-005 P5-C: Enter and a click on the disabled Restore to draft change nothing: the field keeps only the draft, the message stays kept, nothing is sent",
 		a1.value === "p5c a new draft" && a1.sent === "p5c the kept words" && a1.n === n0, JSON.stringify({ a1, n0 }));
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`);
-	const e0 = await p.until(again, (a) => !a.off); // (the runner's 400 ms)
+	const e0 = await p.read(400, again, (a) => !a.off); // (the runner's 400 ms)
 	await ev(`(document.querySelector("#send-again").focus(), true)`); await p.key("Enter");
 	await p.until(h.t11, (x) => x.value === "p5c the kept words"); await wait(200); // (the runner's 400 ms; then "nothing sent" read)
 	const e1 = { ...(await h.t11()), n: await ev(`window.__mock.sendLog.length`) };
@@ -364,7 +364,7 @@ test("pre-005 5d, 5e: a failed Check leads with the outcome; Send disabled by a 
 	await ev(`window.__mock.sendMode("ok")`);
 	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 502)`);
 	await ev(`(document.querySelector("#send-check").focus(), true)`); await p.key("Enter");
-	const f = await p.until(() => ev(T22_LEAD(16)), (x) => /Check failed: /.test(x.text ?? "")); // (the runner's 1000 ms)
+	const f = await p.read(1000, () => ev(T22_LEAD(16)), (x) => /Check failed: /.test(x.text ?? "")); // (the runner's 1000 ms)
 	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 0)`);
 	check("pre-005 5d: a failed Check: the line leads with 'Delivery unknown · check status' (its start drawn), the raw error follows and is in Check's description",
 		/^Delivery unknown · check status · Check failed: /.test(f.text ?? "") && /failing on purpose/.test(f.text ?? "") && f.leadShown && f.describes === "send-line" && f.focus === "send-check", JSON.stringify(f));
@@ -380,7 +380,7 @@ test("pre-005 5d, 5e: a failed Check leads with the outcome; Send disabled by a 
 	const u2 = await ev(`window.__mock.replaceVm(${JSON.stringify(u1)})`);
 	await h.t16wake(async () => (await h.t16rows()).some((r) => r.uuid === u2));
 	const SEND = `(() => { const b = document.querySelector("#send"), ids = (b.getAttribute("aria-describedby") ?? "").split(/\\s+/).filter(Boolean); return { disabled: b.disabled, desc: ids.map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim() }; })()`;
-	const s = await p.until(() => ev(SEND), (x) => x.disabled === true && /remove the chip marked removed/.test(x.desc)); // (the runner's 500 ms)
+	const s = await p.read(500, () => ev(SEND), (x) => x.disabled === true && /remove the chip marked removed/.test(x.desc)); // (the runner's 500 ms)
 	check("pre-005 5e: Send disabled by a removed chip carries an accessible description saying why", s.disabled === true && /remove the chip marked removed/.test(s.desc), JSON.stringify(s));
 	await con.clearComposer(); await h.t20untickAll();
 });

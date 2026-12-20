@@ -146,25 +146,25 @@ test("final review D5 (A11Y-5): focus goes to a sensible control when the focuse
 	await ev(`window.__mock.appendEntries("ops", 40)`); await wait(700); // (the runner's settle: the 40 entries land before the scroll)
 	await ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = t.scrollHeight - t.clientHeight - 400; t.dispatchEvent(new Event("scroll")); return true; })()`); await wait(250); // (the runner's settle after the scroll)
 	await ev(`window.__mock.appendEntries("ops", 3)`);
-	r.pillShown = await p.until(() => ev(`!document.querySelector("#new-pill").hidden`), (v) => v === true); // (the runner's 700 ms)
+	r.pillShown = await p.read(700, () => ev(`!document.querySelector("#new-pill").hidden`), (v) => v === true); // (the runner's 700 ms)
 	await ev(`(document.querySelector("#new-pill").focus(), true)`); r.pillFocus = await act();
 	await ev(`(document.querySelector("#new-pill").click(), true)`);
-	r.pill = await p.until(act, (v) => v === "#transcript"); // (the runner's 300 ms)
+	r.pill = await p.read(300, act, (v) => v === "#transcript"); // (the runner's 300 ms)
 	await ev(`(document.querySelector("#return-point").focus(), document.querySelector("#return-point").click(), true)`);
-	r.ret = await p.until(act, (v) => v === "#transcript"); // (the runner's 300 ms)
+	r.ret = await p.read(300, act, (v) => v === "#transcript"); // (the runner's 300 ms)
 	// A conversation picked in the switcher: the composer's field.
 	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(200); // (the runner's settle: the switcher opens)
 	await ev(`(() => { const b = document.querySelector('#conv-list button.conv[data-conv="rich"]'); b.focus(); b.click(); return true; })()`);
-	r.pick = await p.until(act, (v) => v === "#prompt"); // (the runner's 900 ms)
+	r.pick = await p.read(900, act, (v) => v === "#prompt"); // (the runner's 900 ms)
 	await p.until(() => ev(`document.querySelector("#conv-title").textContent`), (v) => v === "rich");
 	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(200);
 	await ev(`(() => { const b = document.querySelector('#conv-list button.conv[data-conv="ops"]'); b.focus(); b.click(); return true; })()`); await wait(900); // (the runner's settle: ops is drawn again)
 	// The dock switched to the Inspector (I) with the transcript focused: the focus goes into the shown pane, never the body.
 	await ev(`(document.querySelector("#transcript").focus(), true)`); await p.key("i");
-	r.dockI = await p.until(act, (v) => v === "#insp-title" || v === "#dock-insp-btn"); // (the runner's 400 ms)
+	r.dockI = await p.read(400, act, (v) => v === "#insp-title" || v === "#dock-insp-btn"); // (the runner's 400 ms)
 	await ev(`(document.querySelector("#dock-agent-btn").click(), true)`); await wait(300); // (the runner's settle: the Agent pane shows again)
 	await ev(`(document.querySelector("#transcript").focus(), true)`); await p.key("z");
-	r.dockZ = await p.until(act, (v) => v === "#focus-toggle"); // (the runner's 400 ms)
+	r.dockZ = await p.read(400, act, (v) => v === "#focus-toggle"); // (the runner's 400 ms)
 	await p.key("z"); await wait(300); // (the runner's settle: the dock shows again)
 	// Retry pressed from the keyboard and the send accepted: Check and Retry hide; the field takes the focus.
 	await ev(`window.__mock.sendMode("lost-reply")`);
@@ -176,7 +176,7 @@ test("final review D5 (A11Y-5): focus goes to a sensible control when the focuse
 	await ev(`window.__mock.sendMode("ok")`);
 	await ev(`(document.querySelector("#send-retry").focus(), document.querySelector("#send-retry").click(), true)`);
 	await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms: the Retry is accepted)
-	r.retry = await p.until(act, (v) => v === "#prompt");
+	r.retry = await p.read(1200, act, (v) => v === "#prompt"); // (the runner read it 1200 ms after the click)
 	check("final review D5 (A11Y-5): the pill and the return point give the focus to the transcript, a switcher pick to the field, I to the Inspector, Z to the focus button, an accepted Retry to the field; never the body",
 		r.pill === "#transcript" && r.ret === "#transcript" && r.pick === "#prompt" && (r.dockI === "#insp-title" || r.dockI === "#dock-insp-btn") && r.dockZ === "#focus-toggle" && r.retry === "#prompt", JSON.stringify(r));
 	await con.clearComposer();
@@ -205,8 +205,8 @@ test("final review D5 (A11Y-5, A11Y-8): load earlier keeps its focus; bulk inser
 	await ev(`(document.querySelector("#conv-switch").click(), true)`); await wait(200);
 	await ev(`(document.querySelector('#conv-list button.conv[data-conv="ops"]').click(), true)`);
 	// (the runner's 1200 ms: a re-attached kept view, then aria-busy cleared)
-	const d5 = await p.until(async () => JSON.parse(await ev(`JSON.stringify(window.__d5)`)), (x) => x.bulk >= 3);
-	const after = await p.until(() => ev(`document.querySelector("#transcript").getAttribute("aria-busy")`), (v) => v === null);
+	const d5 = await p.read(1200, async () => JSON.parse(await ev(`JSON.stringify(window.__d5)`)), (x) => x.bulk >= 3);
+	const after = await p.read(300, () => ev(`document.querySelector("#transcript").getAttribute("aria-busy")`), (v) => v === null);
 	check("final review D5 (A11Y-5): during an earlier read the button is aria-disabled (not disabled) and keeps the focus", JSON.parse(during).dis === false && JSON.parse(during).aria === "true" && JSON.parse(during).focus === "load-earlier", during);
 	check("final review D5 (A11Y-8): the backlog, the earlier page and the re-attached view are each inserted while the log is aria-busy, cleared afterwards",
 		d5.bulk >= 3 && d5.busy === d5.bulk && after === null, JSON.stringify({ ...d5, after }));
@@ -222,7 +222,7 @@ test("final review D5 (A11Y-7, A11Y-9, A11Y-10): head room, names and the palett
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false, failure: "max_turns: the run reached its limit of turns for this request" }])`);
 	const HEAD = `JSON.stringify((() => { const t = document.querySelector("#conv-switch").getBoundingClientRect(), s = document.querySelector("#run-state"), h = document.querySelector(".agent-dock .chat-head").getBoundingClientRect(); const r = s.getBoundingClientRect();
 		const ct = document.querySelector("#conv-title"); return { title: Math.round(t.width), titleCut: ct.scrollWidth > ct.clientWidth, state: Math.round(r.width), head: Math.round(h.width), inside: r.right <= h.right + 1, cut: s.scrollWidth > s.clientWidth, tip: s.title.length > 0 }; })())`;
-	const head = await p.until(() => ev(HEAD), (s) => { const x = JSON.parse(s); return x.cut && x.tip; }); // (the runner's 900 ms: the failure word is drawn)
+	const head = await p.read(900, () => ev(HEAD), (s) => { const x = JSON.parse(s); return x.cut && x.tip; }); // (the runner's 900 ms: the failure word is drawn)
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: false }])`); await wait(600); // (the runner's settle: the run state clears)
 	const hd = JSON.parse(head);
 	check("final review D5 (A11Y-7): a long state word takes at most 45 % of the dock head, is cut with its whole text in the title, and the conversation's name is not cut",
@@ -235,7 +235,7 @@ test("final review D5 (A11Y-7, A11Y-9, A11Y-10): head room, names and the palett
 	check("final review D5 (A11Y-7): the context chip's name and the Inspector segment carry their whole text as a title", titles === JSON.stringify({ ctx: "web-03", seg: true }), titles);
 	const t0 = await ev(`document.querySelector("#theme").getAttribute("aria-label")`);
 	await ev(`(document.querySelector("#theme").click(), true)`);
-	const t1 = await p.until(() => ev(`document.querySelector("#theme").getAttribute("aria-label")`), (v) => v !== t0); // (the runner's 200 ms)
+	const t1 = await p.read(200, () => ev(`document.querySelector("#theme").getAttribute("aria-label")`), (v) => v !== t0); // (the runner's 200 ms)
 	await ev(`(document.querySelector("#theme").click(), document.querySelector("#theme").click(), true)`); await wait(200); // (the runner's settle: two theme steps)
 	const fz = await ev(`document.querySelector("#focus-toggle").getAttribute("aria-label")`);
 	check("final review D5 (A11Y-9): the theme button names the theme on show and the next, and the focus button has a real name",
@@ -265,9 +265,9 @@ test("final review D6: the 'not following' cue, the header's host name, the BIOS
 	await ev(`window.__mock.appendEntries("ops", 30)`); await wait(700); // MEASURES "following shows no cue": read once after the runner's 700 ms
 	const c0 = await cue();
 	await ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = t.scrollHeight - t.clientHeight - 400; return true; })()`);
-	const c1 = await p.until(cue, (v) => v === "not following · End to resume"); // (the runner's 400 ms)
+	const c1 = await p.read(400, cue, (v) => v === "not following · End to resume"); // (the runner's 400 ms)
 	await ev(`window.__mock.appendEntries("ops", 2)`);
-	const c2 = await p.until(cue, (v) => v === null); // (the runner's 700 ms)
+	const c2 = await p.read(700, cue, (v) => v === null); // (the runner's 700 ms)
 	const pill = await p.until(() => ev(`!document.querySelector("#new-pill").hidden`), (v) => v === true);
 	await ev(`(() => { const t = document.querySelector("#transcript"); t.scrollTop = t.scrollHeight; return true; })()`); await wait(400); // MEASURES "it goes": read once after the runner's 400 ms
 	const c3 = await cue();
@@ -276,7 +276,7 @@ test("final review D6: the 'not following' cue, the header's host name, the BIOS
 	const hn = await ev(`JSON.stringify({ text: document.querySelector("#host-name").textContent, shown: document.querySelector("#host-name").getClientRects().length > 0 })`);
 	check("final review D6 (PAR-3): the header's host name is the broker's host read (as text), not the placeholder", hn === JSON.stringify({ text: "lab-host-01", shown: true }), hn);
 	await ev(`(window.__mock.biosVariant.v = "cycle", document.querySelector('.tabs [data-tab="host"]').click(), true)`);
-	const bx = await p.until(() => ev(`document.querySelector("#bx-run")?.textContent ?? ""`), (t) => t.length > 0); // (the runner's 1500 ms)
+	const bx = await p.read(1500, () => ev(`document.querySelector("#bx-run")?.textContent ?? ""`), (t) => t.length > 0); // (the runner's 1500 ms)
 	await ev(`(window.__mock.biosVariant.v = "ok", true)`);
 	check("final review D6 (PAR-4): the BIOS running card sends the owner to the reviews tray, never to '(approvals)'", /running card in the reviews tray/.test(bx) && !/\(approvals\)/.test(bx), bx.slice(0, 300));
 	// SEC-3: a pending plan whose summary carries U+202E and U+2066: the strip shows visible escapes, never the raw controls.
@@ -402,9 +402,9 @@ test("final review E3 (TST-3): a stored dock width the window cannot hold is cla
 	const stored = () => ev(`localStorage.getItem("vmh-dock-w-insp")`);
 	const a = { w: await w(), s: await stored() };
 	await page.setViewportSize({ width: 1500, height: 900 });
-	const b = { w: await p.until(w, (v) => v < 1100), s: await stored() }; // (the runner's 500 ms)
+	const b = { w: await p.read(500, w, (v) => v < 1100), s: await stored() }; // (the runner's 500 ms)
 	await page.setViewportSize({ width: 1900, height: 900 });
-	const c = { w: await p.until(w, (v) => Math.abs(v - 1100) <= 2), s: await stored() }; // (the runner's 500 ms)
+	const c = { w: await p.read(500, w, (v) => Math.abs(v - 1100) <= 2), s: await stored() }; // (the runner's 500 ms)
 	check("final review E3 (TST-3): stored 1100 is drawn 1100 at 1900 px, clamped (about 860) at 1500 px, 1100 again at 1900 px; storage says 1100 throughout",
 		Math.abs(a.w - 1100) <= 2 && b.w < 1100 && Math.abs(b.w - 860) <= 2 && Math.abs(c.w - 1100) <= 2 && [a.s, b.s, c.s].every((x) => x === "1100"), JSON.stringify({ a, b, c }));
 });

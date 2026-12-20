@@ -38,13 +38,13 @@ test("Task 22: the agent chip never folds into +N; at 720 x 460 with the Inspect
 	await p.until(() => ev(`document.querySelector("#chip-lock")?.title ?? document.querySelector("#chip-lock")?.textContent ?? ""`), (t) => /t4lockholder|host_maintenance/.test(t), 3000); await wait(300); // (the runner's 1500 ms: the long lock is drawn)
 	for (const [name, script, want] of STATES) {
 		await ev(`window.__mock.streamRun("ops", ${JSON.stringify(script)})`);
-		const a = await p.until(() => ev(T22_AGENT), (x) => want.test(x.text)); // (the runner's 800 ms)
+		const a = await p.read(800, () => ev(T22_AGENT), (x) => want.test(x.text)); // (the runner's 800 ms)
 		check(stateName(name),
 			a.dock === "inspector" && !a.off && a.shown && a.inside && !a.clipped && want.test(a.text) && !a.overflowList.includes("chip-agent"), JSON.stringify(a));
 	}
 	await ev(`window.__mock.streamRun("ops", [{ at: 0, busy: true, partial: "Working" }])`); await wait(500); // (the runner's settle: working)
 	await ev(`window.__mock.dropStream("ops", "transient", 2500)`);
-	const down = await p.until(() => ev(T22_AGENT), (x) => /^(agent · unknown|unknown)$/.test(x.text)); // (the runner's 500 ms, inside the 2.5 s drop)
+	const down = await p.read(500, () => ev(T22_AGENT), (x) => /^(agent · unknown|unknown)$/.test(x.text)); // (the runner's 500 ms, inside the 2.5 s drop)
 	check("Task 22: at 720 x 460 with the Inspector selected an unknown agent (stream reconnecting) is on the header",
 		!down.off && down.shown && down.inside && !down.clipped && /^(agent · unknown|unknown)$/.test(down.text), JSON.stringify(down));
 });
@@ -74,9 +74,9 @@ test("Task 22: on a short window the one-line activity strip discloses the tool 
 	await p.key("Tab");
 	const focusedBy = await ev(`document.activeElement?.id ?? null`);
 	await p.key("Enter");
-	const open = await p.until(st, (x) => x.exp === "true" && x.tools && x.saved); // (the runner's 300 ms)
+	const open = await p.read(300, st, (x) => x.exp === "true" && x.tools && x.saved); // (the runner's 300 ms)
 	await p.key("Escape");
-	const shut = await p.until(st, (x) => x.exp === "false" && !x.tools); // (the runner's 200 ms)
+	const shut = await p.read(200, st, (x) => x.exp === "false" && !x.tools); // (the runner's 200 ms)
 	check("Task 22: at 720 x 460 the strip is one line with a 'detail' button (aria-expanded false, aria-controls act-detail); the tool rows are not shown",
 		closed.btn && closed.exp === "false" && !closed.tools && closed.stripH <= 30, JSON.stringify(closed));
 	check("Task 22: Tab from the stop before it reaches the button, and Enter opens the detail: the tool rows and the last saved line are on screen; the strip's row keeps its height and the transcript does not move",
@@ -104,13 +104,13 @@ test("Task 22: a Check result leads the send line, visible, with Check keeping t
 	await ev(`window.__mock.sendMode("ok")`);
 	const u0 = await lead();
 	await ev(`(document.querySelector("#send-check").focus(), true)`); await p.key("Enter");
-	const u1 = await p.until(lead, (x) => /^Not found: it has not arrived/.test(x.text ?? "")); // (the runner's 1000 ms)
+	const u1 = await p.read(1000, lead, (x) => /^Not found: it has not arrived/.test(x.text ?? "")); // (the runner's 1000 ms)
 	check("Task 22: unknown → Check: 'Not found: …' leads the line, its start drawn (not under the ellipsis), Check still focused and described by the line",
 		u0.text === "Delivery unknown · check status" && /^Not found: it has not arrived/.test(u1.text ?? "") && u1.leadShown && u1.focus === "send-check" && u1.describes === "send-line" && u1.title === u1.text, JSON.stringify({ u0, u1 }));
 	// a Check whose request read fails (transport failure)
 	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 502)`);
 	await ev(`(document.querySelector("#send-check").focus(), true)`); await p.key("Enter");
-	const f1 = await p.until(lead, (x) => /^Delivery unknown · check status · Check failed: /.test(x.text ?? "")); // (the runner's 1000 ms)
+	const f1 = await p.read(1000, lead, (x) => /^Delivery unknown · check status · Check failed: /.test(x.text ?? "")); // (the runner's 1000 ms)
 	await ev(`window.__mock.failGet("/api/conversations/ops/requests", 0)`);
 	// (5d, pre-005: a FAILED Check no longer leads: the outcome does, and the raw error follows it)
 	check("Task 22: a failed Check: the line reads 'Delivery unknown · check status · Check failed: …' (replacing the earlier words), its start visible, Check still focused",
@@ -122,7 +122,7 @@ test("Task 22: a Check result leads the send line, visible, with Check keeping t
 	await p.until(h.t11, (x) => x.send === "queued"); // (the runner's 900 ms)
 	await ev(`window.__mock.sendMode("ok")`);
 	await ev(`(document.querySelector("#send-check").focus(), true)`); await p.key("Enter");
-	const q1 = await p.until(lead, (x) => x.text === "Still queued by agent · awaiting placement"); // (the runner's 1000 ms)
+	const q1 = await p.read(1000, lead, (x) => x.text === "Still queued by agent · awaiting placement"); // (the runner's 1000 ms)
 	check("Task 22: queued → Check: 'Still queued by agent · awaiting placement' leads the line, visible, Check still focused",
 		q1.text === "Still queued by agent · awaiting placement" && q1.leadShown && q1.focus === "send-check", JSON.stringify(q1));
 	await ev(`window.__mock.placeQueued("ops")`);
@@ -137,15 +137,15 @@ test("Task 22: the review's wording for the five send states, and Check's title"
 	await h.t11page();
 	const line = async () => (await h.t11()).line;
 	await ev(`window.__mock.sendMode("slow")`); await h.t11type("t22 words a"); await h.t11submit();
-	const sending = await p.until(line, (l) => l === "Sending…"); // (the runner's 500 ms)
-	const added = await p.until(line, (l) => l === "Added to conversation"); // (the runner's 3500 ms: the slow send lands)
+	const sending = await p.read(500, line, (l) => l === "Sending…"); // (the runner's 500 ms)
+	const added = await p.read(3500, line, (l) => l === "Added to conversation"); // (the runner's 3500 ms: the slow send lands)
 	await ev(`window.__mock.sendMode("queued")`); await h.t11type("t22 words b"); await h.t11submit();
-	const queued = await p.until(line, (l) => l === "Queued by agent · awaiting placement"); // (the runner's 900 ms)
+	const queued = await p.read(900, line, (l) => l === "Queued by agent · awaiting placement"); // (the runner's 900 ms)
 	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`);
-	const withdrawn = await p.until(line, (l) => l === "Withdrawn before delivery · draft kept"); // (the runner's 1000 ms)
+	const withdrawn = await p.read(1000, line, (l) => l === "Withdrawn before delivery · draft kept"); // (the runner's 1000 ms)
 	await ev(`(document.querySelector("#send-again").click(), true)`); await con.clearComposer();
 	await ev(`window.__mock.sendMode("network")`); await h.t11type("t22 words c"); await h.t11submit();
-	const unknown = await p.until(line, (l) => l === "Delivery unknown · check status"); // (the runner's 900 ms)
+	const unknown = await p.read(900, line, (l) => l === "Delivery unknown · check status"); // (the runner's 900 ms)
 	await ev(`window.__mock.sendMode("ok")`); await ev(`(document.querySelector("#send-retry").click(), true)`);
 	await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
 	const title = await ev(`document.querySelector("#send-check").title`);
@@ -164,7 +164,7 @@ test("Task 22: the field clears at Send; the submitted text is kept apart and Re
 	h.t22log("submitted text");
 	await h.t11page();
 	await ev(`window.__mock.sendMode("network")`); await h.t11type("t22 the submitted words"); await h.t11submit();
-	const a = await p.until(h.t11, (x) => x.send === "unknown" && x.sent === "t22 the submitted words" && x.sentState === "unknown"); // (the runner's 900 ms)
+	const a = await p.read(900, h.t11, (x) => x.send === "unknown" && x.sent === "t22 the submitted words" && x.sentState === "unknown"); // (the runner's 900 ms)
 	await ev(`window.__mock.sendMode("ok")`);
 	// The next draft, typed while the send is unknown; the stored pending send is what Retry must send.
 	await h.t11type("t22 a next draft, not sent yet");
@@ -172,7 +172,7 @@ test("Task 22: the field clears at Send; the submitted text is kept apart and Re
 	const stored = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending ?? null`);
 	const n0 = await ev(`window.__mock.sendLog.length`);
 	await ev(`(document.querySelector("#send-retry").click(), true)`);
-	const b = await p.until(h.t11, (x) => x.send === "accepted" && x.sent === null); // (the runner's 1200 ms)
+	const b = await p.read(1200, h.t11, (x) => x.send === "accepted" && x.sent === null); // (the runner's 1200 ms)
 	const last = await ev(`window.__mock.sendLog.at(-1)`), n1 = await ev(`window.__mock.sendLog.length`);
 	check("Task 22: at Send the field is empty and the submitted text shows read-only above it (state 'unknown')",
 		a.value === "" && a.sent === "t22 the submitted words" && a.sentState === "unknown" && (await ev(`document.querySelector("#sent-text").readOnly`)) === true, JSON.stringify(a));
@@ -188,7 +188,7 @@ test("Task 22: the field clears at Send; the submitted text is kept apart and Re
 	// (the field is SET to the next draft, as an owner who selected all and retyped it: a next draft that starts with the sent words)
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "restart nginx on web-01 and then web-02"; p.dispatchEvent(new Event("input")); return true; })()`); await con.wait(300); // (the runner's settle: the draft saved)
 	await ev(`window.__mock.placeQueued("ops")`);
-	const h4 = await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
+	const h4 = await p.read(1200, h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
 	const n2 = await ev(`window.__mock.sendLog.length`);
 	await h.t11submit();
 	await p.until(() => ev(`window.__mock.sendLog.length`), (n) => n > n2); await con.wait(300); // (the runner's 1000 ms)
@@ -209,7 +209,7 @@ test("Task 22: a withdrawn send offers 'Restore to draft' (Task 24's name for Se
 	await ev(`window.__mock.sendMode("ok")`);
 	const id1 = await ev(`JSON.parse(localStorage.getItem("vmh-drafts") ?? "{}").ops?.pending?.request_id ?? null`);
 	await ev(`window.__mock.withdrawQueued("ops")`); await ev(`(document.querySelector("#send-check").click(), true)`);
-	const w = await p.until(h.t11, (x) => x.send === "withdrawn" && x.again); // (the runner's 1000 ms)
+	const w = await p.read(1000, h.t11, (x) => x.send === "withdrawn" && x.again); // (the runner's 1000 ms)
 	await wait(400); // (outlasts the composer's 300 ms draft save before the reload, as the runner's 1000 ms did)
 	// A reload keeps the withdrawn message and its Send again. (The mock's send log restarts with the page.)
 	await con.go("#theme=atlas&tab=fleet&dock=agent"); await h.t9ops();
@@ -219,7 +219,7 @@ test("Task 22: a withdrawn send offers 'Restore to draft' (Task 24's name for Se
 	await wait(400);
 	const g = await h.t11(), n1 = await ev(`window.__mock.sendLog.length`), focus = await ev(`document.activeElement?.id ?? null`);
 	await h.t11submit();
-	const done = await p.until(h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
+	const done = await p.read(1200, h.t11, (x) => x.send === "accepted"); // (the runner's 1200 ms)
 	const last = await ev(`window.__mock.sendLog.at(-1)`);
 	check("Task 22: a withdrawn send is kept read-only ('withdrawn') with Restore to draft, also after a reload; the field stays empty until the click",
 		w.send === "withdrawn" && w.sent === "t22 withdrawn then again" && w.again && w.value === "" && w2.send === "withdrawn" && w2.sent === "t22 withdrawn then again" && w2.again, JSON.stringify({ w, w2 }));

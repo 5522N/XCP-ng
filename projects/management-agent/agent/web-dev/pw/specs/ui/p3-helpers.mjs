@@ -36,6 +36,11 @@ export function p3(con, h) {
 			await wait([100, 150, 250][Math.min(i, 2)]);
 		}
 	};
+	/** p.read(settleMs, fn, pred, ms): p.until, then the runner's own settle (`settleMs`, the fixed wait the runner had before this
+	 *  read), then ONE fresh read, which is what the check asserts on. For snapshots whose check also claims something a later repaint
+	 *  could undo (the focus "still" on a control, "never folded", "keeps its height", a note "not" written): the poll only finds the
+	 *  arrival; the asserted state is read no earlier after it than the runner read it (PORTING rule 5). */
+	p.read = async (settleMs, fn, pred, ms = 8000) => { await p.until(fn, pred, ms); await wait(settleMs); return fn(); };
 	/** A test's fresh page is about:blank, where localStorage and window.__mock are refused; the old runner always had the mock-up
 	 *  loaded from an earlier section. Load it once (no ready wait) before a step that touches storage or the mock before its go(). */
 	p.loaded = async () => { if (!con.page.url().startsWith("file:")) await con.go("#theme=atlas&tab=fleet&dock=agent", { ready: false }); };
