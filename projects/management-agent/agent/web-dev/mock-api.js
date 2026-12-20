@@ -126,6 +126,38 @@ export const auditLog = [];
 export const shotLog = [];
 export const availLog = [];
 
+/** Atlas phase 3 Task 6 (design §14 P3-4, §15 R9-A/R9-B): the Layers reads, i.e. /api/view/metrics asked for `vm.<uuid>.<metric>` of a
+ *  fleet guest (MOCK_VMS; the chart fixtures' own MOCK_METRIC_UUIDS keep their old answers). The broker's raw form: one sample a minute
+ *  at its real time, a null MARKER after the last sample before a gap. `v` (every guest) and `by[uuid]` (one guest) choose:
+ *  "staggered" (the default: the first uuid of the request sampled at :10 past each minute, any other at :40, so a reader that compares
+ *  array positions misplaces them), "gap10" (staggered, minus the ten samples 30 to 20 minutes before `to`, with the null marker),
+ *  "zero" (staggered times, every value a measured 0), "uncollected" (points: [], as for a guest the collector never saw) or "error"
+ *  (the whole read answers the broker's { error: "metrics store unavailable" }). */
+export const layersVariant = { v: "staggered", by: {} };
+/** The hold (ms) of each coming Layers read, taken in order at the START of each request (before the mock's jitter), so a test can
+ *  deliver an older pair's reply after a newer one's: layersDelay.queue = [2500, 0] holds the next read 2.5 s and the one after not. */
+export const layersDelay = { queue: [] };
+const LAYER_RE = /^vm\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(cpu|mem_used_mib|net_rx_bps|net_tx_bps|disk_read_bps|disk_write_bps)$/;
+/** Fleet guests the store has history for: every guest at load (a guest removed later keeps its history, as in the broker) and any
+ *  guest in the fleet now (a replacement's new uuid). */
+const LAYER_KNOWN = new Set(MOCK_VMS.map((v) => v.uuid));
+const layerUuid = (n) => { const m = LAYER_RE.exec(n); return m && !MOCK_METRIC_UUIDS.includes(m[1]) && (LAYER_KNOWN.has(m[1]) || MOCK_VMS.some((v) => v.uuid === m[1])) ? m[1] : null; };
+/** The asked names that are Layers series (in the order asked). */
+const layerNamesOf = (url) => (url.searchParams.get("series") ?? "").split(",").filter((n) => layerUuid(n) !== null);
+/** One Layers series over [from, to] for the uuid at position k among the request's uuids, per its variant. */
+function layerSeries(name, k, from, to) {
+	const uuid = layerUuid(name), metric = name.slice(name.lastIndexOf(".") + 1), v = layersVariant.by[uuid] ?? layersVariant.v, MIN = 60_000;
+	if (v === "uncollected") return { name, step: "raw", points: [] };
+	const off = k === 0 ? 10_000 : 40_000, base = { cpu: 9, mem_used_mib: 1600, net_rx_bps: 240_000, net_tx_bps: 120_000, disk_read_bps: 600_000, disk_write_bps: 1_100_000 }[metric];
+	const points = [];
+	for (let t = Math.ceil((from - off) / MIN) * MIN + off; t <= to; t += MIN) {
+		if (v === "gap10" && t >= to - 30 * MIN && t < to - 20 * MIN) { if (points.length && points.at(-1)[1] !== null) points.push([points.at(-1)[0] + MIN, null]); continue; }
+		const m = Math.floor(t / MIN);
+		points.push([t, v === "zero" ? 0 : +(base * (1 + 0.35 * Math.sin(m / 7 + k))).toFixed(metric === "cpu" ? 2 : 0)]);
+	}
+	return { name, step: "raw", points };
+}
+
 /** A placeholder answer for /api/view/metrics, shaped like the broker's /v1/metrics: hw.inlet has ONE gap (a null in the middle),
  *  every other series is whole; markers sit inside the asked range, with a label that carries markup to prove it stays text. */
 function mockMetrics(url) {
@@ -136,7 +168,11 @@ function mockMetrics(url) {
 	const n = Math.min(Number(url.searchParams.get("points")) || 120, 300);
 	// Only series the store knows are answered (as the broker does), so a console asking for a wrong name gets nothing back.
 	const names = (url.searchParams.get("series") ?? "").split(",").filter((n) => MOCK_METRIC_NAMES.includes(n));
-	const series = metricsVariant.v === "empty" ? [] : names.map((name, k) => ({ name, step: to - from > 48 * 3600_000 ? "1h" : to - from > 6 * 3600_000 ? "5m" : "raw",
+	// (Atlas phase 3 Task 6: the Layers series of fleet guests, per layersVariant; the uuids' order is the request's)
+	const lnames = layerNamesOf(url), luuids = [...new Set(lnames.map(layerUuid))];
+	if (lnames.length && (layersVariant.v === "error" || luuids.some((u) => layersVariant.by[u] === "error"))) return json({ error: "metrics store unavailable" });
+	const lseries = lnames.map((n) => layerSeries(n, luuids.indexOf(layerUuid(n)), from, to));
+	const series = metricsVariant.v === "empty" ? lseries : lseries.concat(names.map((name, k) => ({ name, step: to - from > 48 * 3600_000 ? "1h" : to - from > 6 * 3600_000 ? "5m" : "raw",
 		points: Array.from({ length: n }, (_, i) => {
 			if (name === "hw.inlet" && i >= Math.floor(n * 0.45) && i < Math.floor(n * 0.55)) return [Math.round(from + (i / (n - 1)) * (to - from)), null]; // the gap
 			if (name.startsWith("hw.fan.") && i >= Math.floor(n * 0.3) && i < Math.floor(n * 0.4)) return [Math.round(from + (i / (n - 1)) * (to - from)), null]; // every fan unread here: the average is null
@@ -144,7 +180,7 @@ function mockMetrics(url) {
 			// real level, so the mock card's history sits beside its watch readings. Every other query is unchanged.
 			const base = name === "hw.ctrl" && names.length === 1 ? 59 : name.startsWith("hw.fan.") ? 32 : name.endsWith(".mem_used_mib") ? 2048 : name.endsWith(".cpu") ? 12 : 30 + k * 3;
 			return [Math.round(from + (i / (n - 1)) * (to - from)), +(base + Math.sin(i / 9 + k) * (name.endsWith(".mem_used_mib") ? 200 : 3)).toFixed(2)];
-		}) }));
+		}) })));
 	// A VM with a third unit: net_rx_bps is returned beside cpu and memory for the last placeholder VM.
 	if (names.includes(`vm.${MOCK_METRIC_UUIDS[2]}.cpu`) && metricsVariant.v !== "empty") series.push({ name: `vm.${MOCK_METRIC_UUIDS[2]}.net_rx_bps`, step: "raw", points: Array.from({ length: n }, (_, i) => [Math.round(from + (i / (n - 1)) * (to - from)), 1500 + i * 40]) });
 	const at = (f) => Math.round(from + f * (to - from));
@@ -300,6 +336,8 @@ export async function mockApi(path, opts = {}) {
 	if (url.pathname === "/api/ui/client-error" || url.pathname === "/api/ui/logout") return json({ ok: true });
 	const p = url.pathname, method = opts.method ?? "GET", body = opts.body ? JSON.parse(opts.body) : {};
 	const name = url.searchParams.get("name");
+	// (Atlas phase 3 Task 6: a Layers read takes its hold NOW, at the start of the request, before the jitter below)
+	const layerHold = method === "GET" && url.pathname === "/api/view/metrics" && layersDelay.queue.length && layerNamesOf(url).length ? Math.max(0, Number(layersDelay.queue.shift()) || 0) : 0;
 	// Atlas Task 23 (Codex 005-02): a scripted GET takes its entry and its body NOW, when the request starts (before the jitter
 	// below), so two overlapping reads answer in the order the script says, each with the body of its own entry.
 	if (method === "GET") {
@@ -367,7 +405,7 @@ export async function mockApi(path, opts = {}) {
 			// answer whose controller was not read (dom0 stale: the broker sends ctrl null))
 			case "hardware": if (hwVariant.v === "error") return json({ error: "mock: hardware read failing on purpose (test)" }, 502);
 				return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : hwVariant.v === "empty" ? mockHardwareCtrl([]) : hwVariant.v === "noctrl" ? mockHardwareCtrl(null) : hwVariant.v === "off" ? mockHardwareAged(2 * 3600_000, { enabled: false }) : hwVariant.v === "stale" ? mockHardwareAged(10 * 60_000) : hwVariant.v === "hot" ? mockHardwareHot() : MOCK_MISC.hardware);
-			case "metrics": if (metricsDelay.ms && url.searchParams.has("series")) await delay(metricsDelay.ms); return mockMetrics(url);
+			case "metrics": if (metricsDelay.ms && url.searchParams.has("series")) await delay(metricsDelay.ms); if (layerHold) await delay(layerHold); return mockMetrics(url);
 			case "availability": case "outages": case "arc-gaps": {
 				availLog.push(`${verb}${url.search}`);
 				if (availVariant.v === "error") return json({ error: "availability unavailable" });

@@ -19,7 +19,7 @@
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC, MOCK_INVENTORY } from "./fixtures.js";
-import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm, simCollect, simCollectEnd } from "./mock-api.js";
+import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm, simCollect, simCollectEnd, layersVariant, layersDelay } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -101,6 +101,10 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	collectEnd: () => { simCollectEnd(); return true; }, // (Atlas Task 22: the collection ends now)
 	renameVmUuid, replaceVm, // (Task 16: a guest addressed by uuid; replaceVm builds a new guest under the old name, → the new uuid)
 	sceneStats: () => hooks.sceneStats?.() ?? null,
+	// (Atlas phase 3 Task 6: the scene's Layers reads, before Task 7's button and key Y: open on a pair { a: uuid, b: uuid | null }
+	// (a pair change reads at once), close, the read state (read only); the mock's Layers answers and the hold of each coming read)
+	layersOpen: (pair) => Boolean(hooks.sceneLayers?.open(pair)), layersClose: () => Boolean(hooks.sceneLayers?.close()), layersState: () => hooks.sceneLayers?.state() ?? null,
+	layersVariant, layersDelay: (list) => { layersDelay.queue = (Array.isArray(list) ? list : []).map((x) => Math.max(0, Number(x) || 0)); return true; },
 	scenePreset: (name) => Boolean(hooks.scenePreset?.(name)), // (Atlas phase 3 Task 2: a camera pose, front | angle | top, applied at once) // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)
 	readShared: () => Promise.resolve(hooks.refreshShared?.()), // (Atlas Task 19: runtime.js refreshChips: the lock and the other shared reads, awaited; each read has its time limit)

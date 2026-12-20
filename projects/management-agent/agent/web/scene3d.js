@@ -64,6 +64,12 @@
 // focus", which shell.js keeps in the band's header (the scene's toolbar, or the collapsed band's strip). Choosing an entry of its
 // list shows that guest (urgentFocus / showUrgentGuest below): the band is shown if it was collapsed and a locate ring closes in on
 // the guest's block; the focus, the selection and the camera are left as they were.
+//
+// Atlas phase 3 Task 6 (design §14 P3-4, §15 R9-A and R9-B): LAYERS' READS. layersOpen({ a, b }) opens Layers on a pair of uuids (the
+// primary and the comparison, or null) and reads the metrics view for both at once; the scheduler's "layers" job re-reads it once a
+// minute while Layers is open and the scene on show, never while the page is hidden. Each read is bound to its pair and window by a
+// token (scene3d-layers-data.js), and only the newest request's reply is kept. layersNow() is what Task 7's plates draw from; Task 7
+// adds the Layers button, key Y and "Compare with…" (until then the mock-up's tests open it through hooks.sceneLayers).
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
@@ -78,6 +84,7 @@ import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.j
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
 import { focusSet, urgentOutside, dimDrawn, urgentWords } from "./scene3d-focus.js";
 import { currentFilterUuids } from "./fleet.js";
+import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
 // The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
@@ -125,6 +132,11 @@ const S = {
 	// focus (scene3d-focus.js focusSet, plus `outside`, the urgent guests outside it, and `drawn`, the keys drawn dimmed); focusSig: what
 	// was last told to shell.js's chip.
 	conn: null, focus: null, focusSig: "",
+	// (Atlas phase 3 Task 6, R9-B) Layers' reads: open; pair { a, b } (uuids: the primary and the comparison, or null); token: the
+	// newest request's (scene3d-layers-data.js layersRequest), the only one whose reply is taken; data: the newest accepted reply
+	// (good or failed), lastGood: the newest good one (a failed read keeps it, with its read time, for "not read · try again"); at:
+	// when the newest accepted read was asked; reads: requests made; stale: replies refused because a newer request was made.
+	layers: { open: false, pair: null, token: null, data: null, lastGood: null, at: null, reads: 0, stale: 0 },
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
 // call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
@@ -292,6 +304,8 @@ function mount() {
 	// The scene's tick: a job of the console's one scheduler (poll.js). Its own sources when due and one guest's vm-stats; on
 	// becoming visible ({ wake }) its own sources at once.
 	every("scene", POLL_MS, (o) => refresh(false, o?.wake ? "own" : "due"), { when: () => Boolean(S.gfx) && visible(), defer: true });
+	// (Atlas phase 3 Task 6) Layers' minute re-read: a job of the same scheduler, only while Layers is open and the scene on show.
+	every("layers", LAYERS_REFRESH_MS, layersJob, { when: layersWhen, defer: true });
 	mq?.addEventListener?.("change", motionChanged);
 }
 const metricText = () => `metric · ${METRIC_WORDS[S.metric].name}`;
@@ -483,6 +497,71 @@ async function readHardware() {
 }
 /** The tower host's model now (scene3d-host.js hostModel over the kept hardware read). */
 const hostNow = () => hostModel(S.hw.data, S.hw.ok === true, S.hw.at, Date.now(), S.hw.lastCtrl);
+
+// ---- Layers' reads (Atlas phase 3 Task 6; design §14 P3-4, §15 R9-A and R9-B) ------------------------------------------------------
+// One metrics read for the pair (the primary's and the comparison's six series, scene3d-layers-data.js) when Layers opens or the pair
+// changes, then one a minute while Layers stays open and the scene is on show (the scheduler's "layers" job), none while the page is
+// hidden: within the idle budget (at most 30 requests a minute; ui-test "budget: Layers open on Environment"). Every read carries
+// the token of its pair and window; only the newest request's reply is taken, so a late reply for an older pair (or an older window)
+// never replaces a newer one, its failure included. Task 7 draws the plates from layersNow() and repaints on "vmh:layers"; until then
+// the mock-up's tests open Layers through hooks.sceneLayers. Identity is the uuid alone: a pair is refused unless both are uuids.
+const layersWhen = () => S.layers.open && Boolean(S.gfx) && visible();
+const layersJob = () => layersRead();
+/** Read the open pair now. The scheduler's "layers" period restarts from here, so a pair change's read is not followed by the
+ *  minute's read a moment later (one read per pair change, then one a minute). Nothing while the page is hidden. A pair change is
+ *  read at once even when it does not come through the scheduler (the job skips a run while its last one is in flight, which would
+ *  hold a new pair back behind an old pair's read); the two replies are then told apart by their tokens. */
+function layersRead() {
+	const L = S.layers;
+	if (!L.open || !L.pair || pageHidden()) return Promise.resolve();
+	const to = Date.now(), pair = L.pair;
+	let token;
+	try { token = layersRequest(pair, to).token; } catch { return Promise.resolve(); }
+	L.token = token; L.reads++;
+	every("layers", LAYERS_REFRESH_MS, layersJob, { when: layersWhen, defer: true });
+	return readLayers(view, pair, to).then((r) => {
+		if (!acceptAnswer(S.layers.token, r.token)) { S.layers.stale++; return; }
+		L.data = r; L.at = to;
+		if (r.ok) L.lastGood = r;
+		document.dispatchEvent(new Event("vmh:layers"));
+	}, () => {});
+}
+/**
+ * Open Layers on a pair, or change its pair (Task 7: the Layers button, key Y and "Compare with…"). A changed pair (or opening)
+ * drops the old pair's answers and reads at once; the same pair again changes nothing. → false (and nothing changes) unless `a` is a
+ * uuid and `b` is null or another uuid (a guest known only by name has no series; it is never matched by name).
+ * @param {{ a: string, b?: string | null }} pair
+ */
+export function layersOpen(pair) {
+	const a = pair?.a, b = pair?.b ?? null;
+	if (!isUuid(a) || (b !== null && (!isUuid(b) || b.toLowerCase() === a.toLowerCase()))) return false;
+	const L = S.layers;
+	if (L.open && L.pair?.a === a && L.pair?.b === b) return true;
+	Object.assign(L, { open: true, pair: { a, b }, token: null, data: null, lastGood: null, at: null });
+	layersRead();
+	return true;
+}
+/** Close Layers: no more reads, and any reply still on its way is refused (its token is no longer the active one). */
+export function layersClose() {
+	Object.assign(S.layers, { open: false, pair: null, token: null, data: null, lastGood: null, at: null });
+	document.dispatchEvent(new Event("vmh:layers"));
+	return true;
+}
+/**
+ * Layers' data now (read only, for Task 7's plates): open, pair, the newest accepted reply (`data`, scene3d-layers-data.js readLayers'
+ * shape; ok false = "not read · try again"), the newest good one (`lastGood`, kept across a failed read), when it was asked (`at`), and
+ * `ended`: pairEnded over the fleet model ("gone" only when the newest fleet read succeeded without the uuid; "unverified" when it failed).
+ */
+export function layersNow() {
+	const L = S.layers;
+	const ended = L.pair ? pairEnded(L.pair, fleet.loadedAt > 0 && fleet.vmsError === null, new Set(fleet.byUuid.keys())) : null;
+	return { open: L.open, pair: L.pair ? { ...L.pair } : null, data: L.data, lastGood: L.lastGood, at: L.at, ended };
+}
+// (the mock-up's window.__mock.layersOpen/layersClose/layersState: open, close and a small read-only summary of the state)
+hooks.sceneLayers = {
+	open: layersOpen, close: layersClose,
+	state: () => { const L = S.layers, n = layersNow(); return { open: L.open, pair: n.pair, token: L.token, ok: L.data ? L.data.ok : null, at: L.at, uuids: L.data ? Object.keys(L.data.guests) : [], lastGoodAt: L.lastGood?.to ?? null, ended: n.ended, reads: L.reads, stale: L.stale }; },
+};
 /** The shared reads' copies (runtime.js keeps them in panelCache). The ops lock and the plans waiting are NOT copied (Atlas Task
  *  19, Codex 004-01): every reader here asks authority.js's model (lockView, plansView), which says unknown after a failed or a
  *  first-load-failed read instead of keeping the last answer as if current. */
