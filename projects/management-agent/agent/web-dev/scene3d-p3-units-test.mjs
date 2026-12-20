@@ -324,6 +324,20 @@ if (LOOK) {
 		const twin = [buildRow(vm("web-09", { uuid: "u-a" }), null), buildRow(vm("web-09", { uuid: "u-b" }), null)].map((r) => listEntry(r, blockState(r, null, NOW, "cpu"), null, NOW, "cpu"));
 		check("T4: listEntry: two guests with one name are two entries, each with its own uuid (a name is never identity)", twin.length === 2 && twin[0].uuid === "u-a" && twin[1].uuid === "u-b", J(twin));
 	} else check("T4: listEntry and listFilter exist", false, "missing");
+	// (fix round 1, review M4, ruling T4-M4: no same-name substitution) a list row is marked selected by uuid; a name-only selection marks
+	// a row only when exactly one guest has that name; a row with no uuid selects its guest by name only when that name is unique
+	const { listSelected, rowSelection } = LOOK;
+	if (fn(listSelected) && fn(rowSelection)) {
+		const es = [{ uuid: "u-a", name: "web-09" }, { uuid: "u-b", name: "web-09" }, { uuid: null, name: "db-09" }, { uuid: null, name: "dup" }, { uuid: null, name: "dup" }];
+		check("T4 fix 1 (M4): listSelected: by uuid; a name-only selection with two guests of one name marks neither row",
+			listSelected({ uuid: "u-b", name: "web-09" }, es[1], es) && !listSelected({ uuid: "u-b", name: "web-09" }, es[0], es)
+			&& !listSelected({ uuid: null, name: "web-09" }, es[0], es) && !listSelected({ uuid: null, name: "web-09" }, es[1], es)
+			&& listSelected({ uuid: null, name: "db-09" }, es[2], es) && !listSelected(null, es[0], es) && !listSelected({ uuid: "u-x", name: "db-09" }, es[2], es),
+			J(es.map((e) => listSelected({ uuid: null, name: e.name }, e, es))));
+		check("T4 fix 1 (M4): rowSelection: a row's uuid when it has one; with none, its name only when no other guest shares it, else nothing",
+			J(rowSelection(es[0], es)) === J({ uuid: "u-a", name: "web-09" }) && J(rowSelection(es[2], es)) === J({ uuid: null, name: "db-09" }) && rowSelection(es[3], es) === null,
+			J(es.map((e) => rowSelection(e, es))));
+	} else check("T4 fix 1 (M4): listSelected and rowSelection exist", false, "missing");
 	// (C-3) the pointer's own spot: a hard obstacle with no owner, so even the hovered guest's own label (whose key matches its block's
 	// hard obstacle) never takes a slot over the pointer. Its own place lies over the pointer here, so it must take another slot.
 	const it = { key: "vm:a", x0: 100, y0: 90, x1: 180, y1: 110, prio: 0, special: true, fold: true, alts: [{ dx: 0, dy: 30 }, { dx: 0, dy: -30 }] };

@@ -815,6 +815,21 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 		if (e2.list) await ev(`(document.querySelector("#s3-list-btn")?.click(), true)`);
 		await wait(200);
 	}
+	{ // (Task 4 fix round 1, review I1, ruling T4-K) Esc from the map region itself (the stage, a toolbar button) with only the list open
+		// closes the list, and the event does not go on to the shell's Escape row: the workspace selection stays as it was
+		const out = [];
+		for (const where of ["#s3-stage", "#s3-metric"]) {
+			await ev(`(document.querySelector("#s3-list-btn")?.getAttribute("aria-expanded") === "true" || document.querySelector("#s3-list-btn")?.click(), true)`); await wait(300);
+			// (a selection to keep: a fleet row's click selects its guest by uuid)
+			await ev(`(document.querySelector("#fleet-body tr.vrow")?.click(), document.querySelector(${JSON.stringify(where)})?.focus(), true)`); await wait(200);
+			const sel0 = await ev(`JSON.stringify(window.__mock.selection?.() ?? null)`);
+			await key("Escape"); await wait(300);
+			out.push({ where, sel0, sel1: await ev(`JSON.stringify(window.__mock.selection?.() ?? null)`), list: await ev(`document.querySelector("#s3-list") ? !document.querySelector("#s3-list").hidden : null`) });
+			if (out.at(-1).list) await ev(`(document.querySelector("#s3-list-btn")?.click(), true)`);
+		}
+		check("P3 T4 fix 1 (I1): Esc from the stage and from a toolbar button closes the open list and leaves the selection as it was",
+			out.every((o) => o.list === false && o.sel0 !== "null" && o.sel1 === o.sel0), J4(out));
+	}
 	// -- (C-3, second form) a redraw never shows a hidden label, not even until the next frame: each draw re-set every label's class list,
 	// which dropped "hid" until the next frame put it back (a flicker on every data draw; Task 21's labels-off check once read the aged
 	// guest's label as shown). Labels off, then a redraw (the metric chooser) while a MutationObserver watches every label's class.
