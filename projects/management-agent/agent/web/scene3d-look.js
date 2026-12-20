@@ -164,6 +164,77 @@ export function labelLines(row, state, metric = state?.metric ?? "cpu") {
 	return [String(row?.name ?? ""), labelParts(row, state, metric).map((p) => p.text).join(" · ")];
 }
 
+// ---- Atlas phase 3 Task 4 (design §14 P3-3): presets, the motion easing, the tooltip's and the list's words --------------------------
+
+/** The camera presets in the toolbar's order (scene3d-gfx.js setPreset poses): Front, Angle (the framed default, home) and Top. */
+export const PRESETS = ["front", "angle", "top"];
+/** Key P's next preset: Front -> Angle -> Top -> Front. With no preset in force (the owner orbited, panned or zoomed away) it starts at
+ *  Front. */
+export function nextPreset(name) {
+	const i = PRESETS.indexOf(name);
+	return i < 0 ? PRESETS[0] : PRESETS[(i + 1) % PRESETS.length];
+}
+/**
+ * The console's motion easing, cubic-bezier(.2, 0, 0, 1) (atlas.css --motion-ease), as a function of time 0..1 (clamped): the x of the
+ * curve is solved for t by bisection (monotonic in s, so it always converges), then its y is the eased value. The camera's 620 ms preset
+ * tween and the 750 ms selection ring follow it, so the scene moves as the rest of the console does: a quick start and a long settle.
+ */
+export function motionEase(t) {
+	if (!(t > 0)) return 0;
+	if (t >= 1) return 1;
+	const X1 = 0.2, Y1 = 0, X2 = 0, Y2 = 1;
+	const bez = (s, a, b) => 3 * a * s * (1 - s) ** 2 + 3 * b * s * s * (1 - s) + s ** 3;
+	let lo = 0, hi = 1;
+	for (let i = 0; i < 40; i++) { const s = (lo + hi) / 2; if (bez(s, X1, X2) < t) lo = s; else hi = s; }
+	return bez((lo + hi) / 2, Y1, Y2);
+}
+/** Any sample's age in words: "40 s old" under a minute, then whole minutes ("4 min old"); null with no sample or an empty answer (it
+ *  carries no figure to date). The labels say an age only past 3 minutes (ageWords); the tooltip and the list always date a reading. */
+export function sampleAge(sample, now) {
+	if (!sample || sample.none || typeof sample.at !== "number") return null;
+	const s = Math.max(0, Math.floor((now - sample.at) / 1000));
+	return s < 60 ? `${s} s old` : `${Math.floor(s / 60)} min old`;
+}
+/**
+ * The hover tooltip's words for a guest (design §14 P3-3: name, power, the metric with its age, issue), each a plain string that
+ * scene3d.js renders with textContent in its own span.
+ *   name    the guest's name
+ *   power   its power word in lower case ("running", "halted", "paused", "suspended")
+ *   metric  the chosen metric's reading and the sample's age ("cpu 12 % · 40 s old"); "cpu no sample" (an empty answer, or no read
+ *           yet); "cpu no sample · last sample 15 min old" past the drawing limit; "no reading while halted"
+ *   issue   the block's issue glyph and word ("▼ service down"), or "no issue"
+ *   level   the issue's level (fault, attention, muted) or null: its text tone
+ * @param row the fleet row; state its blockState; sample its cached vm-stats sample or null; now the clock (ms); metric one of METRICS
+ */
+export function tipParts(row, state, sample, now, metric = state?.metric ?? "cpu") {
+	const w = METRIC_WORDS[metric] ?? METRIC_WORDS.cpu;
+	const power = String(row?.power ?? "unknown").toLowerCase();
+	const age = sampleAge(sample, now);
+	let reading;
+	if (state?.halted) reading = "no reading while halted";
+	else if (state?.missing) reading = `${w.short} no sample${age ? ` · last sample ${age}` : ""}`;
+	else {
+		reading = `${w.short} ${fmtValue(metric, state?.value)}`;
+		if (metric === "mem" && typeof state?.fill === "number") reading += ` · ${Math.round(state.fill * 100)} %`;
+		if (age) reading += ` · ${age}`;
+	}
+	const f = state?.fault ?? null;
+	return { name: String(row?.name ?? ""), power, metric: reading, issue: f ? `${f.glyph} ${f.word}` : "no issue", level: f?.level ?? null };
+}
+/** The list's entry for a guest (the map's text equivalent): its uuid (the row's identity: a name is never identity) and the tooltip's
+ *  words as the columns name, power, reading (the metric and its age) and issue. */
+export function listEntry(row, state, sample, now, metric = state?.metric ?? "cpu") {
+	const t = tipParts(row, state, sample, now, metric);
+	return { uuid: typeof row?.uuid === "string" ? row.uuid : null, name: t.name, power: t.power, reading: t.metric, issue: t.issue, level: t.level };
+}
+/** The list's filter: case-insensitive; every word of the query must appear in one of the entry's columns (name, power, reading,
+ *  issue), so "web halted" finds a halted web guest and "service down" a guest whose service is down. An empty query keeps all. */
+export function listFilter(entries, query) {
+	const words = String(query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+	if (!words.length) return entries.slice();
+	return entries.filter((e) => { const hay = [e.name, e.power, e.reading, e.issue].join("\u0001").toLowerCase(); return words.every((w) => hay.includes(w)); });
+}
+
 /**
  * The text alternative's sentence about the blocks: the metric and its domain, the lowest and highest readings, then every state by
  * name (no sample, halted, faults with glyph and word, samples past 3 minutes). Long lists are cut at 12 names with "and N more".

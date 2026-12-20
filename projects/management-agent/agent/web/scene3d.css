@@ -182,3 +182,69 @@ html[data-theme="atlas"] { --lane-management: #70DEFF; --lane-external: var(--ca
 .s3-plate .pp.zone-nolimit { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) { .s3-plate { transition: none; } }
 html[data-motion="off"] .s3-plate { transition: none; }
+
+/* ---- Atlas phase 3 Task 4 (design §14 P3-3): presets, the guest tooltip, the list, the failure callout ------------------------------ */
+/* The camera presets: one segmented group (Front | Angle | Top); the preset in force is pressed (none after a hand move). */
+.s3-seg { display: inline-flex; flex: none; }
+.s3-seg .s3-seg-btn { border-radius: 0; margin-left: -1px; min-width: 44px; justify-content: center; }
+.s3-seg .s3-seg-btn:first-child { border-radius: var(--r-xs) 0 0 var(--r-xs); margin-left: 0; }
+.s3-seg .s3-seg-btn:last-child { border-radius: 0 var(--r-xs) var(--r-xs) 0; }
+.s3-seg .s3-seg-btn[aria-pressed="true"] { position: relative; z-index: 1; color: var(--ink); background: var(--chip); border-color: var(--ink-2); }
+.s3-seg .s3-seg-btn:focus-visible { position: relative; z-index: 2; }
+#s3-list-btn[aria-expanded="true"] { color: var(--ink); background: var(--chip); border-color: var(--ink-2); }
+
+/* A guest's tooltip: a compact card (name; power and the reading with its age; issue; the traffic note). Names keep their case (a
+   guest's name is never re-cased); the power word carries a dot in its state's colour, the issue its level's text tone, so neither
+   rests on colour alone (both are words). It eases in over --motion-1 (0 under reduced motion: the tokens). */
+.s3-tip.vm { display: grid; gap: 1px; padding: 5px 8px 6px; min-width: 148px; text-transform: none; letter-spacing: 0.02em; white-space: nowrap;
+	background: color-mix(in srgb, var(--canvas) 94%, transparent); border: var(--rule); font-variant-numeric: tabular-nums;
+	animation: s3-tip-in var(--motion-1, 160ms) var(--motion-ease, ease-out) both; }
+.s3-tip.vm .tn { font-size: 11.5px; color: var(--ink); letter-spacing: 0.01em; padding-bottom: 2px; margin-bottom: 1px; border-bottom: var(--rule-soft); }
+.s3-tip.vm .tl { font-size: 10px; color: var(--ink-2); }
+.s3-tip.vm .tl .sep { color: var(--muted); }
+.s3-tip.vm .tp::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: var(--r-full); background: var(--muted); vertical-align: 1px; }
+.s3-tip.vm .tp.running::before { background: var(--success); }
+.s3-tip.vm .tp.paused::before, .s3-tip.vm .tp.suspended::before { background: var(--warning); }
+.s3-tip.vm .ti { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.s3-tip.vm .ti.lvl-fault { color: var(--error-text); } .s3-tip.vm .ti.lvl-attention { color: var(--warning-text); }
+.s3-tip.vm .tx { font-size: 9.5px; color: var(--muted); max-width: 300px; white-space: normal; }
+@keyframes s3-tip-in { from { opacity: 0; translate: 12px 17px; } to { opacity: 1; translate: 12px 12px; } }
+
+/* The list: the scene's text equivalent, a hairline panel over the stage's left edge under the toolbar, with its own scroll. Rows are
+   the guests (name, power, reading and age, issue) in tabular figures; the selected guest's row carries the selection's mint rule (mint
+   is selection and focus only). It unfurls over --motion-2 (at once under reduced motion: the tokens). */
+.s3-list { position: absolute; left: var(--sp-3); top: 44px; z-index: 4; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: var(--sp-2);
+	width: min(460px, calc(100% - 24px)); max-height: calc(100% - 56px); padding: var(--sp-2) var(--sp-3) var(--sp-3);
+	border: var(--rule); border-radius: var(--r-sm); background: color-mix(in srgb, var(--canvas) 92%, transparent); backdrop-filter: blur(8px);
+	animation: s3-unfurl var(--motion-2, 320ms) var(--motion-ease, ease-out) both; transform-origin: 0 0; }
+.s3-list[hidden] { display: none; }
+.s3-list-head { display: flex; align-items: center; gap: var(--sp-2); }
+.s3-list-count { flex: 1; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.s3-list-q { width: 100%; height: 28px; padding: 0 var(--sp-2); border: var(--rule); border-radius: var(--r-xs); background: var(--canvas); color: var(--ink);
+	font-family: var(--font-mono); font-size: 11px; }
+.s3-list-q:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.s3-list-scroll { overflow: auto; min-height: 0; border-top: var(--rule-soft); }
+.s3-list-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.s3-list-table th { position: sticky; top: 0; z-index: 1; padding: 4px 6px; text-align: left; font-size: 9px; font-weight: 400; text-transform: uppercase; letter-spacing: 0.08em;
+	color: var(--muted); background: var(--canvas); border-bottom: var(--rule-soft); }
+.s3-list-table td { padding: 3px 6px; border-bottom: var(--rule-soft); color: var(--ink-2); white-space: nowrap; }
+.s3-list-table td:first-child { color: var(--ink); border-left: 2px solid transparent; }
+.s3-list-table tr { cursor: pointer; }
+.s3-list-table tbody tr:hover td { background: var(--chip); }
+.s3-list-table tr[aria-selected="true"] td:first-child { border-left-color: var(--accent); }
+.s3-list-table tr[aria-selected="true"] td { color: var(--ink); }
+.s3-list-table tr:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.s3-list-table td.pw::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: var(--r-full); background: var(--muted); vertical-align: 1px; }
+.s3-list-table td.pw.running::before { background: var(--success); }
+.s3-list-table td.pw.paused::before, .s3-list-table td.pw.suspended::before { background: var(--warning); }
+.s3-list-table td.is { text-transform: uppercase; letter-spacing: 0.04em; font-size: 9.5px; }
+.s3-list-table td.is.none { color: var(--muted); }
+.s3-list-table td.is.lvl-fault { color: var(--error-text); } .s3-list-table td.is.lvl-attention { color: var(--warning-text); } .s3-list-table td.is.lvl-muted { color: var(--muted); }
+.s3-list-empty { margin: 0; }
+.s3-list-empty[hidden] { display: none; }
+
+/* The failure callout's sentence (map unavailable: <reason> · the table below has every guest). */
+.s3-msg .s3-msg-text { font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) { .s3-tip.vm, .s3-list { animation: none; } }
+html[data-motion="off"] .s3-tip.vm, html[data-motion="off"] .s3-list { animation: none; }

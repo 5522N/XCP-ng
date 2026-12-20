@@ -35,6 +35,8 @@
 // drawn only when something changed: flows are then static lines with arrowheads.
 
 import { buildTower } from "./scene3d-host.js";
+// (Atlas phase 3 Task 4) the console's motion easing, cubic-bezier(.2,0,0,1), for the preset tween, the hover fade and the ring
+import { motionEase as ease4 } from "./scene3d-look.js";
 
 const TAU = Math.PI * 2;
 const ease = (t) => (t < 0 ? 0 : t > 1 ? 1 : 1 - Math.pow(1 - t, 3)); // ease-out cubic: calm arrivals
@@ -126,7 +128,6 @@ export function createScene(THREE, mount, hooks) {
 		stale: new THREE.CylinderGeometry(0.18, 0.18, 0.06, 20),       // ◦ flat disc
 	};
 	const RING = new THREE.RingGeometry(0.92, 1, 64).rotateX(-Math.PI / 2);
-	const SEL_RING = new THREE.RingGeometry(0.86, 1, 48).rotateX(-Math.PI / 2);
 	// A soft round dot for particles: an ALPHA MASK (white texels whose alpha falls off with the radius), computed once into
 	// a DataTexture. The particles' colours come from their vertex colours (the palette); the mask only shapes them. Same
 	// profile as the former canvas gradient: alpha 1 at the centre, 0.9 at 45 % of the radius, 0 at the edge.
@@ -163,7 +164,7 @@ export function createScene(THREE, mount, hooks) {
 		for (let i = 0; i <= n; i++) { const t = i / n, u = 1 - t; out.push(new V3(u * u * a.x + 2 * u * t * mid.x + t * t * b.x, u * u * a.y + 2 * u * t * mid.y + t * t * b.y, u * u * a.z + 2 * u * t * mid.z + t * t * b.z)); }
 		return out;
 	}
-	const disposeTree = (o) => o.traverse((x) => { if (x.geometry && ![BOX, BOX_EDGES, CENTRED_BOX, RING, SEL_RING, ...Object.values(MARK)].includes(x.geometry)) x.geometry.dispose(); });
+	const disposeTree = (o) => o.traverse((x) => { if (x.geometry && ![BOX, BOX_EDGES, CENTRED_BOX, RING, ...Object.values(MARK)].includes(x.geometry)) x.geometry.dispose(); });
 
 	// ---- state --------------------------------------------------------------------------------------------------------
 	let L = null;                 // the current layout
@@ -400,9 +401,8 @@ export function createScene(THREE, mount, hooks) {
 		const pause = new THREE.Group(); pause.add(box(0.1, 0.06, 0.4, M.ledWarn, -0.12, 0, 0), box(0.1, 0.06, 0.4, M.ledWarn, 0.12, 0, 0));
 		const marker = new THREE.Group(); // static: markers never move on their own (no frames spent on idle motion)
 		const links = new THREE.Group();
-		const sel = new THREE.Mesh(SEL_RING, M.sel); sel.visible = false; sel.position.y = 0.06;
-		g.add(fill, hatch, shell, edge, dashed, hit, crown, pause, marker, links, sel);
-		const rec = { key: p.key, p, g, shell, fillMesh: fill, hatch, hit, edge, dashed, crown, pause, marker, links, sel, line, dash, st: null, w: 1.1, d: 1.1,
+		g.add(fill, hatch, shell, edge, dashed, hit, crown, pause, marker, links); // (the selection ring is one shared overlay: Task 4)
+		const rec = { key: p.key, p, g, shell, fillMesh: fill, hatch, hit, edge, dashed, crown, pause, marker, links, line, dash, st: null, w: 1.1, d: 1.1,
 			fillNow: 0, fillTarget: 0, from: null, t0: 0, born: performance.now(), dying: 0, linkSig: "" };
 		G.vms.add(g);
 		registerVm(rec);
@@ -429,12 +429,13 @@ export function createScene(THREE, mount, hooks) {
 		r.fillTarget = !halted && typeof lk.fill === "number" ? lk.fill : 0;
 		if (hooks.reducedMotion() || r.fillNow === undefined) r.fillNow = r.fillTarget;
 		r.hatch.visible = !halted && Boolean(lk.missing);
-		const sel = selKey === `vm:${r.key}`, hov = hoverKey === `vm:${r.key}`;
-		const edgeRole = sel ? "accent" : hov ? "ink" : fault ? "error" : lane;
-		r.line.color.copy(col(edgeRole)); r.line.opacity = sel || hov || fault ? 1 : 0.7; r.line.transparent = !(sel || hov || fault); r.line.needsUpdate = true;
-		r.dash.color.copy(col(sel ? "accent" : hov ? "ink" : fault ? "error" : "muted")); r.dash.transparent = false;
+		// (Atlas phase 3 Task 4: hover no longer recolours the block's own edges: it is the separate outline overlay below, so a fault keeps
+		// its coral edges under the pointer; the selection ring, too, is one shared overlay that settles once, not a per-guest ring)
+		const sel = selKey === `vm:${r.key}`;
+		const edgeRole = sel ? "accent" : fault ? "error" : lane;
+		r.line.color.copy(col(edgeRole)); r.line.opacity = sel || fault ? 1 : 0.7; r.line.transparent = !(sel || fault); r.line.needsUpdate = true;
+		r.dash.color.copy(col(sel ? "accent" : fault ? "error" : "muted")); r.dash.transparent = false;
 		r.edge.visible = !halted || sel; r.dashed.visible = halted && !sel;
-		r.sel.visible = sel; r.sel.scale.setScalar(r.w * 1.05);
 		r.pause.visible = !running && !halted;
 		r.crown.visible = Boolean(s.xo);
 		// Marker: the most important issue; shape and colour both carry the meaning (legend in the overlay; the label says the word).
@@ -631,38 +632,72 @@ export function createScene(THREE, mount, hooks) {
 	}
 	function resetView(instant = false) {
 		if (!home) return;
-		Object.assign(goal, { theta: home.theta, phi: home.phi, radius: home.radius }); goal.target.copy(home.target);
-		if (instant || hooks.reducedMotion()) { Object.assign(cam, { theta: goal.theta, phi: goal.phi, radius: goal.radius }); cam.target.copy(goal.target); }
-		kick();
+		// (Atlas phase 3 Task 4) the reset is the Angle preset: the framed default, on the same 620 ms tween as its button
+		setPreset("angle", instant ? 0 : 620);
 	}
 	/**
-	 * A camera pose (the interface Task 4 builds its Front / Angle / Top buttons and key P on): "angle" is home (the framed default),
-	 * "front" looks along the lanes from low in front, "top" is the plan view from above. Same target and distance as home, so the
-	 * whole environment stays framed. `ms` 0 (and always under reduced motion) applies it at once; otherwise the camera's own damping
-	 * eases there. Only the owner's actions call it: data never moves the camera.
+	 * The pose of a preset (Atlas phase 3 Task 2 defined the poses; Task 4 puts them on the toolbar and key P): "angle" is home (the
+	 * framed default), "front" looks along the lanes from low in front, "top" is the plan view from above. Same target and distance as
+	 * home, so the whole environment stays framed; Top backs off until the footprint's whole depth fits the view's height (home's
+	 * distance allows for the tilt), with a margin for the toolbar, and looks at the footprint's middle. null before the first frame.
 	 */
-	function setPreset(name, ms = 0) {
-		if (!home) return;
+	function presetPose(name) {
+		if (!home || !L) return null;
 		const pose = { angle: { theta: home.theta, phi: home.phi }, front: { theta: 0, phi: 1.2 }, top: { theta: 0, phi: 0.06 } }[name];
-		if (!pose) return;
-		// Top looks straight down, so the footprint's whole depth faces the camera (home's distance allows for the tilt): back off until
-		// the depth fits the view's height, with a margin for the toolbar; the target is the footprint's middle.
+		if (!pose) return null;
 		const b = L.bounds, half = Math.tan((camera.fov * Math.PI) / 360);
 		const topR = Math.max(home.radius, ((b.z1 - b.z0) * 0.62 + 2) / half);
-		Object.assign(goal, { theta: pose.theta, phi: pose.phi, radius: name === "top" ? topR : home.radius });
-		goal.target.copy(home.target); if (name === "top") goal.target.z = (b.z0 + b.z1) / 2 - 0.6;
-		if (!ms || hooks.reducedMotion()) { Object.assign(cam, { theta: goal.theta, phi: goal.phi, radius: goal.radius }); cam.target.copy(goal.target); }
-		lastInteract = performance.now(); kick();
+		const target = home.target.clone(); if (name === "top") target.z = (b.z0 + b.z1) / 2 - 0.6;
+		return { theta: pose.theta, phi: pose.phi, radius: name === "top" ? topR : home.radius, target };
+	}
+	// The preset in force (null once the owner orbits, pans or zooms away), the running tween (from, to, t0, ms) and the last preset's
+	// record for the dev test (name, ms, t0 and doneAt from performance.now(): when the tween started and the frame that ended it).
+	let presetNow = "angle", camTween = null, presetLast = null;
+	/**
+	 * gfx.setPreset(name, ms) (Atlas phase 3 Task 4, design §14 P3-3): move the camera to a preset over `ms` milliseconds on the console's
+	 * motion easing (cubic-bezier(.2,0,0,1), `ease4` below), ending EXACTLY on the pose. `ms` 0, and always under reduced motion, applies
+	 * it in one frame. The way round in theta is the short one. Only the owner's actions call it (a button, key P, the mock's instant
+	 * path): data never moves the camera. Orbit, pan or zoom during the tween cancel it from where the camera is.
+	 * @param name "front" | "angle" | "top"; @param ms the duration (620 from the toolbar and key P; 0 at once)
+	 */
+	function setPreset(name, ms = 0, quiet = false) {
+		const to = presetPose(name);
+		if (!to) return;
+		const now = performance.now();
+		// The short way round: the goal's theta is moved by whole turns to within half a turn of the camera's.
+		to.theta = cam.theta + Math.atan2(Math.sin(to.theta - cam.theta), Math.cos(to.theta - cam.theta));
+		Object.assign(goal, { theta: to.theta, phi: to.phi, radius: to.radius }); goal.target.copy(to.target);
+		presetNow = name;
+		const instant = !ms || hooks.reducedMotion();
+		if (!quiet) presetLast = { name, ms: instant ? 0 : ms, t0: now, doneAt: instant ? now : null }; // (quiet: a resize's re-apply)
+		if (instant) { camTween = null; Object.assign(cam, { theta: to.theta, phi: to.phi, radius: to.radius }); cam.target.copy(to.target); }
+		else camTween = { from: { theta: cam.theta, phi: cam.phi, radius: cam.radius, target: cam.target.clone() }, to, t0: now, ms };
+		lastInteract = now; kick();
+	}
+	/** The owner moved the camera by hand: no preset is in force, and a running tween stops where the camera is (the move then applies
+	 *  from there, so the camera never jumps to the end of the tween first). */
+	function handMove() {
+		presetNow = null;
+		if (camTween) { camTween = null; Object.assign(goal, { theta: cam.theta, phi: cam.phi, radius: cam.radius }); goal.target.copy(cam.target); }
 	}
 	const clampGoal = () => { goal.phi = Math.min(1.42, Math.max(0.05, goal.phi)); goal.radius = Math.min(320, Math.max(6, goal.radius)); }; // (phi down to 0.05: the Top pose, a plan view; Atlas phase 3 Task 2)
 	// Every camera move counts as interaction: the loop runs at full rate while the owner moves (keys included).
-	function orbit(dx, dy) { goal.theta -= dx; goal.phi -= dy; clampGoal(); lastInteract = performance.now(); kick(); }
-	function zoom(f) { goal.radius *= f; clampGoal(); lastInteract = performance.now(); kick(); }
+	function orbit(dx, dy) { handMove(); goal.theta -= dx; goal.phi -= dy; clampGoal(); lastInteract = performance.now(); kick(); }
+	function zoom(f) { handMove(); goal.radius *= f; clampGoal(); lastInteract = performance.now(); kick(); }
 	function pan(dx, dy) { // screen-space pan, scaled to the distance
+		handMove();
 		const s = goal.radius * 0.0016, right = new V3(Math.cos(cam.theta), 0, -Math.sin(cam.theta)), fwd = new V3(-Math.sin(cam.theta), 0, -Math.cos(cam.theta));
 		goal.target.addScaledVector(right, -dx * s).addScaledVector(fwd, dy * s); lastInteract = performance.now(); kick();
 	}
 	function stepCamera(dt) {
+		// A preset's tween: time-based on the motion easing, so it ends exactly on the pose after `ms` whatever the frame rate.
+		if (camTween) {
+			const now = performance.now(), k = Math.min(1, (now - camTween.t0) / camTween.ms), e = ease4(k), a = camTween.from, b = camTween.to;
+			cam.theta = a.theta + (b.theta - a.theta) * e; cam.phi = a.phi + (b.phi - a.phi) * e; cam.radius = a.radius + (b.radius - a.radius) * e;
+			cam.target.lerpVectors(a.target, b.target, e);
+			if (k >= 1) { camTween = null; if (presetLast) presetLast.doneAt = now; }
+			return true;
+		}
 		const still = hooks.reducedMotion(), k = still ? 1 : 1 - Math.exp(-dt * 9);
 		const d = Math.abs(goal.theta - cam.theta) + Math.abs(goal.phi - cam.phi) + Math.abs(goal.radius - cam.radius) / cam.radius + goal.target.distanceTo(cam.target) / cam.radius;
 		if (d < 1e-4) return false;
@@ -707,15 +742,18 @@ export function createScene(THREE, mount, hooks) {
 		if (drag && ptrs.size === 0) { if (drag.moved < 5 && e.type === "pointerup") hooks.onPick(pickAt(e.clientX, e.clientY), e); drag = null; }
 	};
 	canvas.addEventListener("pointerup", endPtr); canvas.addEventListener("pointercancel", endPtr);
-	canvas.addEventListener("pointerleave", () => { hoverAt = null; if (hoverKey) { setHover(null); hooks.onHover(null); } });
+	// (Atlas phase 3 Task 4, known flake C-3) The pointer's hover has its own record, ptrKey: what the pointer last picked on the canvas and
+	// reported through onHover. The shared hoverKey is also set by a label's focus or pointerenter (scene3d.js), so comparing the pick with
+	// hoverKey (as before) let a label's hover swallow the block's: the pick matched, onHover never ran and the block showed no tooltip.
+	canvas.addEventListener("pointerleave", () => { hoverAt = null; if (ptrKey !== null || hoverKey) { ptrKey = null; setHover(null); hooks.onHover(null); } });
 	// Wheel on the whole stage (labels sit above the canvas), except over the card, which scrolls itself.
 	mount.addEventListener("wheel", (e) => { if (e.target.closest?.(".s3-card")) return; e.preventDefault(); zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * 0.0022)); }, { passive: false });
-	let hoverAt = null;
+	let hoverAt = null, ptrKey = null;
 
 	// ---- highlight -------------------------------------------------------------------------------------------------------
 	function restyle(k) { const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null; if (r?.st) styleVm(r); const f = flows.get(k); if (f) { f.line.material = k === selKey ? M.selLine : k === hoverKey ? M.hover : flowMat(f.def.role, f.def.active); } }
 	function setHover(k) { if (k === hoverKey) return; const old = hoverKey; hoverKey = k; restyle(old); restyle(k); compHighlight(); kick(); }
-	function setSelected(k) { if (k === selKey) return; const old = selKey; selKey = k; restyle(old); restyle(k); compHighlight(); kick(); }
+	function setSelected(k) { if (k === selKey) return; const old = selKey; selKey = k; restyle(old); restyle(k); compHighlight(); ringFor(k); kick(); }
 	// Components and lanes: a lime ring under the selected one, ink edges on hover (their edge material is shared, so the
 	// highlight is a separate outline box sized to the component).
 	const outline = new THREE.LineSegments(BOX_EDGES, M.selLine); outline.visible = false; G.fx.add(outline);
@@ -729,6 +767,94 @@ export function createScene(THREE, mount, hooks) {
 			ol.scale.set(s.x + 0.24, Math.max(0.12, s.y + 0.18), s.z + 0.24); ol.position.set(c.x, bb.min.y - 0.09, c.z); ol.visible = true;
 		};
 		put(outline, selKey); put(hoverOutline, hoverKey !== selKey ? hoverKey : null);
+	}
+
+	// ---- Atlas phase 3 Task 4 (design §14 P3-3): the guests' hover outline and the settling selection ring ------------------------------
+	// Both are ONE shared overlay each (never a material per guest), placed on the guest's block every frame it is shown, so a gliding block
+	// keeps them. Their materials are registered by role, so a theme switch recolours them; their opacity is set every drawn frame (paint
+	// would reset it), after setPalette's kick.
+	// Hover: an outline, never a lift (the block's y and scale are untouched), in ink. Two parts: the block's own EdgesGeometry (BOX_EDGES)
+	// as a quiet full frame just outside the glass, and a reticle of corner brackets (three short strokes at each of the eight corners) a
+	// little further out at full strength. It reads on the glass, the fills, the hatch and the dashed ghost alike, and leaves a fault's own
+	// coral edges as they are. It fades in over --motion-1 (160 ms) while the brackets close in onto the block, and fades out again;
+	// reduced motion shows and hides it at once, the brackets already in place.
+	const HOVER = { gap: 0.035, bracket: 0.09, travel: 0.08, frameA: 0.5, fadeMs: 160 };
+	const BRACKETS = (() => { // a unit box (x, z in -0.5..0.5, y in 0..1): at each corner a stroke a quarter of each edge long, inwards
+		const f = 0.24, p = [];
+		for (const x of [-0.5, 0.5]) for (const y of [0, 1]) for (const z of [-0.5, 0.5]) {
+			const dx = x < 0 ? f : -f, dy = y < 0.5 ? f : -f, dz = z < 0 ? f : -f;
+			p.push(x, y, z, x + dx, y, z, x, y, z, x, y + dy, z, x, y, z, x, y, z + dz);
+		}
+		const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(p, 3)); return g;
+	})();
+	const hovLineMat = lineMat("ink"), hovBracketMat = lineMat("ink");
+	for (const m of [hovLineMat, hovBracketMat]) { m.userData.forceTransparent = true; m.transparent = true; m.depthWrite = false; }
+	const hovEdges = new THREE.LineSegments(BOX_EDGES, hovLineMat), hovBrackets = new THREE.LineSegments(BRACKETS, hovBracketMat);
+	hovEdges.renderOrder = hovBrackets.renderOrder = 3;
+	const hovFx = new THREE.Group(); hovFx.add(hovEdges, hovBrackets); hovFx.visible = false; G.fx.add(hovFx);
+	let hovA = 0, hovRec = null; // hovA: the fade's linear progress 0..1 (shown through ease4); hovRec: the guest it sits on
+	// Select: one settling mint ring (--motion-4, 750 ms) under the selected guest, from a wider, faint ring to its rest size, once per
+	// selection change (a data tick, a palette change or a glass swap never plays it again), on a soft mint pool that fades in with it.
+	// Reduced motion: the final ring and pool at once, no animation.
+	const RING_MS = 750;
+	const ringMat = reg("accent", new THREE.MeshBasicMaterial({ fog: false, side: THREE.DoubleSide, depthWrite: false }), "line"); ringMat.userData.forceTransparent = true;
+	// The pool: a radial alpha mask (white texels, alpha falling off smoothly to 0 at the edge), drawn once in the browser: no image file.
+	const poolTex = (() => {
+		const N = 64, px = new Uint8Array(N * N * 4);
+		for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+			const r = Math.min(1, Math.hypot(x + 0.5 - N / 2, y + 0.5 - N / 2) / (N / 2));
+			px.set([255, 255, 255, Math.round(255 * Math.exp(-4.2 * r * r) * (1 - r))], (y * N + x) * 4);
+		}
+		const t = new THREE.DataTexture(px, N, N); t.colorSpace = THREE.SRGBColorSpace;
+		t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.needsUpdate = true; return t;
+	})();
+	const poolMat = reg("accent", new THREE.MeshBasicMaterial({ map: poolTex, fog: false, depthWrite: false }), "line"); poolMat.userData.forceTransparent = true;
+	ringMat.transparent = poolMat.transparent = true;
+	const SETTLE_RING = new THREE.RingGeometry(0.94, 1, 96).rotateX(-Math.PI / 2); // a fine ring (the old per-guest one was 14 % wide)
+	const selRing = new THREE.Mesh(SETTLE_RING, ringMat), selPool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), poolMat);
+	selRing.renderOrder = 2; selPool.renderOrder = 1; selRing.position.y = 0.05; selPool.position.y = 0.02;
+	const ringFx = new THREE.Group(); ringFx.add(selPool, selRing); ringFx.visible = false; G.fx.add(ringFx);
+	let ringAnim = null, ringPlays = 0, ringScale = 1, ringOpacity = 1; // ringAnim: { t0 } while settling; ringPlays: animated plays so far
+	/** The selection changed (setSelected): a guest selected now gets its ring, settling once unless motion is reduced. */
+	function ringFor(k) {
+		ringAnim = null;
+		if (!k?.startsWith("vm:")) return;
+		if (!hooks.reducedMotion()) { ringAnim = { t0: performance.now() }; ringPlays++; }
+	}
+	/** Place and style both overlays for this frame (`now`: the frame's clock); true while either still moves (a fade or the settle). */
+	function stepOverlays(now, dt) {
+		let moving = false;
+		const still = hooks.reducedMotion();
+		// Hover outline: on a guest only (components keep their own outline box), and never on one that is being removed.
+		const hr = hoverKey?.startsWith("vm:") ? vms.get(hoverKey.slice(3)) : null;
+		const want = hr && !hr.dying ? 1 : 0;
+		if (want) hovRec = hr;
+		if (still) hovA = want;
+		else if (hovA !== want) { hovA = want ? Math.min(1, hovA + (dt * 1000) / HOVER.fadeMs) : Math.max(0, hovA - (dt * 1000) / HOVER.fadeMs); moving = true; }
+		if (hovA <= 0) hovRec = null;
+		hovFx.visible = Boolean(hovRec) && hovA > 0;
+		if (hovFx.visible) {
+			const r = hovRec, gp = r.g.position, a = ease4(hovA), b = HOVER.bracket + HOVER.travel * (1 - a);
+			hovFx.position.set(gp.x, 0, gp.z);
+			hovEdges.scale.set(r.w + 2 * HOVER.gap, BLOCK.h + HOVER.gap, r.d + 2 * HOVER.gap); hovEdges.position.y = -0.002;
+			hovBrackets.scale.set(r.w + 2 * b, BLOCK.h + b, r.d + 2 * b); hovBrackets.position.y = -0.004;
+			hovLineMat.opacity = HOVER.frameA * a; hovBracketMat.opacity = a;
+		}
+		// Selection ring: on the selected guest's block (it may glide), settling over RING_MS on the motion easing.
+		const sr = selKey?.startsWith("vm:") ? vms.get(selKey.slice(3)) : null;
+		ringFx.visible = Boolean(sr && !sr.dying);
+		if (ringAnim && still) ringAnim = null;
+		const k = ringAnim ? Math.min(1, (now - ringAnim.t0) / RING_MS) : 1, e = ease4(k);
+		if (ringAnim && k >= 1) ringAnim = null;
+		if (ringAnim) moving = true;
+		ringScale = 1 + 0.85 * (1 - e); ringOpacity = e;
+		if (ringFx.visible) {
+			const gp = sr.g.position, rest = sr.w * 1.05;
+			ringFx.position.set(gp.x, 0, gp.z);
+			selRing.scale.setScalar(rest * ringScale); ringMat.opacity = ringOpacity;
+			selPool.scale.setScalar(sr.w * 2.8); poolMat.opacity = 0.34 * ringOpacity;
+		}
+		return moving;
 	}
 
 	// ---- model update (diff) ------------------------------------------------------------------------------------------------
@@ -822,7 +948,9 @@ export function createScene(THREE, mount, hooks) {
 		if (fx.length) moving = true;
 		const nParts = stepParticles(dt);
 		// Hover picking once per frame at most.
-		if (hoverAt && !drag) { const k = pickAt(hoverAt.x, hoverAt.y); if (k !== hoverKey) { setHover(k); hooks.onHover(k, hoverAt); } }
+		if (hoverAt && !drag) { const k = pickAt(hoverAt.x, hoverAt.y); if (k !== ptrKey || k !== hoverKey) { ptrKey = k; setHover(k); hooks.onHover(k, hoverAt); } }
+		// (Atlas phase 3 Task 4) the hover outline and the selection ring follow their blocks; a fade or the ring's settle keeps the loop on
+		if (stepOverlays(now, dt)) moving = true;
 		// Draw: always when dirty, moving or interacting; about 30 fps while particles fly; otherwise NOTHING (true idle).
 		const interacting = now - lastInteract < 1500 || drag;
 		const animate = nParts > 0 || flowing || moving || interacting || fx.length;
@@ -843,7 +971,9 @@ export function createScene(THREE, mount, hooks) {
 		if (!w || !h) return;
 		renderer.setSize(w, h, false); canvas.style.width = `${w}px`; canvas.style.height = `${h}px`;
 		camera.aspect = w / h; camera.updateProjectionMatrix();
-		if (L) { const wasHome = home && Math.abs(goal.radius - home.radius) < 0.01; fitView(); if (wasHome) resetView(true); }
+		// (Atlas phase 3 Task 4) a new size re-frames home; the preset in force (if any) is re-applied at once on the new framing, so a
+		// resize (the band growing to full height, a dock opening) never turns Front or Top into Angle, nor moves a camera the owner placed
+		if (L) { fitView(); if (presetNow && !camTween) setPreset(presetNow, 0, true); else if (camTween) camTween.to = presetPose(presetNow) ?? camTween.to; }
 		kick();
 	});
 	ro.observe(mount);
@@ -894,6 +1024,15 @@ export function createScene(THREE, mount, hooks) {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
 		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },
 		look: (k) => looks.get(k) ?? null, // (Atlas Task 21)
+		// (Atlas phase 3 Task 4: read-only views for the dev test and the toolbar) the camera's pose and its world matrix as last drawn (16
+		// numbers, rounded), the preset in force (null after a hand move) and the last preset's record, the guests' hover outline as built,
+		// the selection ring (plays = animated settles so far) and a block's pose (its y and vertical scale: hover never lifts it)
+		cameraPose: () => ({ theta: cam.theta, phi: cam.phi, radius: cam.radius, target: cam.target.toArray(), matrix: camera.matrixWorld.elements.map((v) => Math.round(v * 1e5) / 1e5) }),
+		presetNow: () => presetNow,
+		presetInfo: () => (presetLast ? { ...presetLast } : null),
+		hoverLook: () => ({ key: hoverKey?.startsWith("vm:") ? hoverKey : null, outline: hovFx.visible && Boolean(hoverKey?.startsWith("vm:")), geometry: hovEdges.geometry.type, opacity: Math.round(hovBracketMat.opacity * 1000) / 1000 }),
+		ringLook: () => ({ key: selKey?.startsWith("vm:") ? selKey : null, visible: ringFx.visible, plays: ringPlays, animating: Boolean(ringAnim), scale: ringScale, opacity: ringOpacity }),
+		blockPose: (k) => { const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null; return r ? { y: r.g.position.y, sy: r.g.scale.y } : null; },
 		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: pGeo.drawRange.count, aged: agedN, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),
 		renderer: () => renderer.getContext().getParameter(renderer.getContext().getExtension("WEBGL_debug_renderer_info")?.UNMASKED_RENDERER_WEBGL ?? renderer.getContext().RENDERER),
 		get running() { return running; },

@@ -63,7 +63,7 @@ import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
-import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels } from "./scene3d-look.js";
+import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
@@ -192,7 +192,7 @@ function readPalette() {
 // ---- mount -------------------------------------------------------------------------------------------------------------
 function mount() {
 	const body = $("#tab-3d"); // the Environment view's band (shell.js)
-	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view; Tab walks the components.", "aria-describedby": "s3-summary" },
+	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view, P cycles the camera presets (Front, Angle, Top), T opens the list of every guest; Tab walks the components.", "aria-describedby": "s3-summary" },
 		// (Atlas phase 3 Task 3: the host's "schematic" plate floats in the labels' layer; it is not a button: the host's own label
 		// button opens its card, and the plate's words are also in the text alternative)
 		h("div", { class: "s3-labels", id: "s3-labels" }, h("div", { class: "s3-plate hid", id: "s3-host-plate", role: "group", "aria-roledescription": "schematic plate" })),
@@ -203,7 +203,12 @@ function mount() {
 	const bar = h("div", { class: "s3-bar" },
 		h("span", { class: "label muted s3-caption", id: "s3-caption", text: "3d · environment" }),
 		h("div", { class: "grow" }),
-		btn("s3-reset", "reset view", "Frame the whole environment again (0)", () => S.gfx?.resetView()),
+		// Atlas phase 3 Task 4 (design §14 P3-3): the camera presets, one segmented group; Angle is the framed default (the old "reset
+		// view": key 0 still resets to it), P cycles them while focus is on the map (ruling P3-K). Each eases there over 620 ms.
+		h("div", { class: "s3-seg", role: "group", "aria-label": "Camera preset (P cycles)" }, PRESETS.map((p) => h("button", { type: "button", class: "btn ghost s3-btn s3-seg-btn", id: `s3-preset-${p}`, "data-preset": p,
+			"aria-pressed": p === "angle" ? "true" : "false", title: PRESET_TITLES[p], onclick: () => applyPreset(p, PRESET_MS) }, PRESET_WORDS[p]))),
+		// The list: the scene's searchable text equivalent (T toggles it while focus is on the map).
+		h("button", { type: "button", class: "btn ghost s3-btn", id: "s3-list-btn", "aria-expanded": "false", "aria-controls": "s3-list", title: "Every guest as a searchable list: name, power, reading and its age, issue (T)", onclick: () => toggleList() }, "list"),
 		// Atlas Task 3: the band can take the whole workspace (the fleet steps aside) and give it back (shell.js keeps the state).
 		btn("s3-full", "full height", "Give the scene the whole workspace; again to bring the fleet table back", () => hooks.setSceneBand(document.body.dataset.band === "full" ? "shown" : "full")),
 		// Atlas phase 3 Task 2: the metric the fills show, cycling CPU, memory, net rx, disk write (remembered).
@@ -219,17 +224,30 @@ function mount() {
 		h("div", { class: "s3-leg-grid" }, LOOK_MARKS.map(([, g, w, level, why]) => h("div", { class: `s3-leg ${level === "muted" ? "muted" : level === "attention" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
-		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card)" }));
+		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · corner brackets = under the pointer · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card)" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	// (Task 2 fix round 1: the leader lines of labels moved within their column, under the labels; drawn in one SVG path)
 	{ const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "s3-leaders"); svg.setAttribute("id", "s3-leaders"); svg.setAttribute("aria-hidden", "true"); svg.append(document.createElementNS(NS, "path")); stage.insertBefore(svg, stage.querySelector("#s3-labels")); }
 	// (Atlas phase 3 Task 2: the fold groups after the labels in the Tab order, and the one list a group opens)
 	stage.insertBefore(h("div", { class: "s3-folds", id: "s3-folds" }), stage.querySelector("#s3-tip"));
 	stage.insertBefore(h("section", { class: "s3-fold-list", id: "s3-fold-list", hidden: true, role: "dialog", "aria-modal": "false", "aria-label": "Labels folded here" }), stage.querySelector("#s3-card"));
-	body.replaceChildren(stage, bar, legend, changes,
+	// (Atlas phase 3 Task 4) the list panel: a search field and a table with a row per guest (filled by fillList, never per frame)
+	const list = h("section", { class: "s3-list", id: "s3-list", hidden: true, role: "region", "aria-label": "Every guest on the map, as a list" },
+		h("div", { class: "s3-list-head" }, h("span", { class: "label muted", text: "list" }), h("span", { class: "s3-list-count", id: "s3-list-count", "aria-live": "polite" }),
+			h("button", { type: "button", class: "btn ghost icon s3-close", "aria-label": "Close the list (Esc)", onclick: () => toggleList(false, true), text: "×" })),
+		h("input", { type: "search", class: "s3-list-q", id: "s3-list-q", placeholder: "filter: name, power, reading, issue", "aria-label": "Filter the guests", "aria-controls": "s3-list-table", autocomplete: "off", spellcheck: "false" }),
+		h("div", { class: "s3-list-scroll" }, h("table", { class: "s3-list-table", id: "s3-list-table" },
+			h("caption", { class: "sr-only", text: "Every guest on the map: name, power, the chosen metric's reading and its age, issue. Enter selects a guest." }),
+			h("thead", {}, h("tr", {}, ["guest", "power", "reading", "issue"].map((t) => h("th", { scope: "col", text: t })))),
+			h("tbody", { id: "s3-list-body" }))),
+		h("p", { class: "hint s3-list-empty", id: "s3-list-empty", hidden: true, text: "no guest matches the filter" }));
+	body.replaceChildren(stage, bar, legend, changes, list,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
 	stage.addEventListener("keydown", stageKey);
+	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
+	list.addEventListener("keydown", listKey);
+	list.querySelector("#s3-list-q").addEventListener("input", () => fillList(true));
 	S.mounted = true;
 	// Theme: recolour in place when the console switches theme.
 	new MutationObserver(() => S.gfx?.setPalette(readPalette())).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
@@ -280,6 +298,7 @@ function selectionChanged() {
 	const k = selKey();
 	for (const [key, b] of S.labels) if (key.startsWith("vm:")) b.setAttribute("aria-pressed", key === k ? "true" : "false");
 	if (!S.card) S.gfx?.setSelected(k);
+	fillList(); // (Atlas phase 3 Task 4: the list's selected row follows the workspace selection)
 }
 function syncRunning() {
 	if (!S.gfx) return;
@@ -416,18 +435,24 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 	// (Atlas phase 3 Task 2: the chosen metric, and each guest's block: its composed state (scene3d-look.js), its look as built
 	// (scene3d-gfx.js look("vm:<key>")) and its centre on the stage (pixels), so the dev tests aim at blocks, not labels; read only)
 	metric: S.metric,
+	// (Atlas phase 3 Task 4: the camera's pose and matrix, the preset in force and the last preset's record, the hover outline and the
+	// selection ring as built (scene3d-gfx.js); read only)
+	camera: S.gfx?.cameraPose?.() ?? null,
+	preset: S.gfx ? { current: S.gfx.presetNow(), last: S.gfx.presetInfo() } : null,
+	hover: S.gfx?.hoverLook?.() ?? null,
+	ring: S.gfx?.ringLook?.() ?? null,
 	// (Atlas phase 3 Task 3: the tower host: its model (scene3d-host.js hostModel) and its look as built (scene3d-gfx.js look("c:host"):
 	// kind, cage, hatched, slabs, slots, fans, zones), and the plate's words as rendered; read only)
 	host: (() => { const m = hostNow(); return { cage: m.cage, disks: m.disks, fans: m.fans, tint: m.tint, readAtWords: m.readAtWords, read: S.hw.ok, look: S.gfx?.look?.("c:host") ?? null, plate: $("#s3-host-plate")?.textContent ?? null }; })(),
 	blocks: [...(S.rowBySid?.entries() ?? [])].map(([sid, r]) => {
 		const lk = S.looks.get(sid), br = S.gfx?.blockRect?.(`vm:${sid}`) ?? null;
 		return { name: r.name, uuid: r.uuid ?? null, key: sid, metric: lk?.metric ?? null, fill: lk?.fill ?? null, missing: Boolean(lk?.missing), halted: Boolean(lk?.halted), fault: lk?.fault?.word ?? null,
-			ageWords: lk?.ageWords ?? null, look: S.gfx?.look?.(`vm:${sid}`) ?? null, at: br ? { x: Math.round(br.cx), y: Math.round(br.cy) } : null,
+			ageWords: lk?.ageWords ?? null, look: S.gfx?.look?.(`vm:${sid}`) ?? null, pose: S.gfx?.blockPose?.(`vm:${sid}`) ?? null, at: br ? { x: Math.round(br.cx), y: Math.round(br.cy) } : null,
 			rect: br ? { x0: Math.round(br.x0), y0: Math.round(br.y0), x1: Math.round(br.x1), y1: Math.round(br.y1) } : null };
 	}) });
-// (Atlas phase 3 Task 2) A camera pose applied at once (front | angle | top), for the dev tests through the mock-up's window.__mock
-// until Task 4 puts the poses on the toolbar. The owner's own action, never data.
-hooks.scenePreset = (name) => { if (!S.gfx) return false; S.gfx.setPreset(name, 0); return true; };
+// (Atlas phase 3 Task 2; Task 4) A camera preset applied at once (front | angle | top), for the dev tests through the mock-up's
+// window.__mock: the same path as the toolbar's buttons and key P (applyPreset, so the buttons' pressed state follows), with 0 ms.
+hooks.scenePreset = (name) => applyPreset(name, 0);
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
@@ -488,6 +513,7 @@ function paintPlate() {
 /** Each VM label's "N min old" (empty while its figures are fresh) and the caption's stale note. No request, no redraw. */
 function paintAges() {
 	paintPlate(); // (Atlas phase 3 Task 3: the host plate's words, its last-read time included)
+	fillList(); // (Atlas phase 3 Task 4: the open list's ages follow the clock; cells change only when their words do)
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
 		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(sceneId(r)) : null;
@@ -626,6 +652,7 @@ function draw(initial) {
 	cap.classList.toggle("stale", Boolean(stale)); cap.title = stale ? `The VM list could not be re-read: ${S.fleetError}` : "";
 	paintAges(); // the labels' ages and the caption's "flow data stale"
 	if (S.card) fillCard(S.card); // the open card shows the new figures
+	fillList(); // (Atlas phase 3 Task 4: the open list shows the new readings)
 }
 /** Changes since the last draw: announced to screen readers and listed briefly in the corner. */
 function announce(states) {
@@ -682,6 +709,9 @@ function labelButton(key) {
 		b.addEventListener("focus", () => { S.focusKey = key; S.gfx?.setHover(key); S.gfx?.kick(); });
 		b.addEventListener("blur", () => { if (S.focusKey === key) { S.focusKey = null; S.gfx?.setHover(null); } });
 		b.addEventListener("pointerenter", () => S.gfx?.setHover(key));
+		// (Atlas phase 3 Task 4) leaving a label hands the hover back: to the focused label if any, else to nothing (the canvas re-picks
+		// what lies under the pointer on its next move); before, the label's hover outline stayed after the pointer had left it
+		b.addEventListener("pointerleave", () => { if (S.focusKey !== key) S.gfx?.setHover(S.focusKey ?? null); });
 		S.labels.set(key, b);
 	}
 	return b;
@@ -764,6 +794,7 @@ function onFrame(g) {
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	// Frame statistics on the stage, once a second (read by the dev test web-dev/scene3d-test.mjs; harmless otherwise).
 	if (performance.now() - statsAt > 1000) { statsAt = performance.now(); stage.dataset.stats = JSON.stringify(g.stats()); }
+	syncPresetButtons(); // (Atlas phase 3 Task 4: a hand move clears the pressed preset)
 	const spacing = g.ppu() * 1.75; // pixels between neighbouring VMs at the target distance
 	// Pass 1: what each label WANTS (level of detail by zoom and mode), where it is and its screen rectangle. Atlas phase 3 Task 2: a
 	// guest's label always wants to show (except with labels off): it sits in the label column right of its block (CSS translate 0
@@ -796,6 +827,10 @@ function onFrame(g) {
 		// pointer would leave the canvas for that label and the hover, its tooltip and the label it made special would all drop)
 		if (isVm) { const br = g.blockRect(k); if (br) { const hard = k === S.hoverKey && Boolean(S.hoverAt), ix = hard ? 0 : (br.x1 - br.x0) * 0.18, iy = hard ? 0 : (br.y1 - br.y0) * 0.18; obstacles.push({ key: k, x0: br.x0 + ix, x1: br.x1 - ix, y0: br.y0 + iy, y1: br.y1 - iy, hard }); } }
 	}
+	// (Atlas phase 3 Task 4, known flake C-3) The pointer's own spot is a hard obstacle that belongs to no label, so NO label may take a slot
+	// over it: not even the hovered guest's own label, which its block's hard obstacle exempts. A label appearing under a still pointer
+	// took the pointer off the canvas, which ended the hover that had shown the label, and the tooltip with it.
+	if (S.hoverKey && S.hoverAt) obstacles.push({ key: "pointer", x0: S.hoverAt.x - 8, x1: S.hoverAt.x + 8, y0: S.hoverAt.y - 8, y1: S.hoverAt.y + 8, hard: true });
 	// Pass 2: place in priority order; a label that would cover a placed LABEL in each of its slots is hidden, and a guest's joins a
 	// counted group (scene3d-look.js placeLabels). The hovered, focused or open label, and an urgent (fault) guest's (R9-C), always show.
 	const top = $("#tab-3d .s3-bar")?.offsetHeight ?? 40; // (the toolbar floats over the stage's top edge)
@@ -832,9 +867,33 @@ function onFrame(g) {
 	// Tooltip under the pointer: a flow's title, or a component's one-line status (the same words as its button's name).
 	// (Task 21: a VM's tooltip adds its sample's age or "no sample", live: see statsNote)
 	const tipBase = (k) => { const d = S.desc.get(k); return d === undefined ? null : k.startsWith("vm:") ? `${d}${statsNote(S.rowBySid?.get(k.slice(3)))}` : d; };
-	const tipText = S.hoverKey && S.hoverAt && S.hoverKey !== S.card?.key ? (S.hoverKey.startsWith("flow:") ? (S.flows.get(S.hoverKey) ? flowTitle(S.flows.get(S.hoverKey)) : null) : tipBase(S.hoverKey)) : null;
+	const on = S.hoverKey && S.hoverAt && S.hoverKey !== S.card?.key;
+	// (Atlas phase 3 Task 4, design §14 P3-3) A guest's tooltip is a compact card: its name, then its power and the chosen metric's reading
+	// with the sample's age, then its issue (glyph and word, or "no issue"), then the traffic note (statsNote: an aged or stale sample's
+	// age, "no sample HH:MM"). Every part is text in its own element (textContent only); rebuilt only when a word changes.
+	const vr = on && S.hoverKey.startsWith("vm:") ? S.rowBySid?.get(S.hoverKey.slice(3)) ?? null : null;
+	if (vr) {
+		const sid = S.hoverKey.slice(3), smp = S.stats.get(sid) ?? null, lk = S.looks.get(sid) ?? blockState(vr, smp, Date.now(), S.metric, { limitMs: statsLimit() });
+		const t = tipParts(vr, lk, smp, Date.now(), S.metric), note = statsNote(vr).replace(/^ · /, "");
+		const sig = JSON.stringify([t, note]);
+		if (tip.dataset.sig !== sig) {
+			tip.className = "s3-tip vm";
+			tip.replaceChildren(h("div", { class: "tn", text: t.name }),
+				h("div", { class: "tl" }, h("span", { class: `tp ${t.power}`, text: t.power }), h("span", { class: "sep", text: " · " }), h("span", { class: "tm", text: t.metric })),
+				h("div", { class: `ti ${t.level ? `lvl-${t.level}` : "none"}`, text: t.issue }),
+				...(note ? [h("div", { class: "tx", text: note })] : []));
+			tip.dataset.sig = sig;
+		}
+		tip.hidden = false;
+		tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`;
+		return;
+	}
+	const tipText = on ? (S.hoverKey.startsWith("flow:") ? (S.flows.get(S.hoverKey) ? flowTitle(S.flows.get(S.hoverKey)) : null) : tipBase(S.hoverKey)) : null;
 	tip.hidden = !tipText;
-	if (tipText) { if (tip.textContent !== tipText) tip.textContent = tipText; tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`; }
+	if (tipText) {
+		if (tip.dataset.sig !== tipText) { tip.className = "s3-tip"; tip.textContent = tipText; tip.dataset.sig = tipText; }
+		tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`;
+	}
 }
 
 /**
@@ -1106,6 +1165,122 @@ function placeCard() {
 	c.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
 }
 
+// ---- Atlas phase 3 Task 4 (design §14 P3-3): presets, the list, the map region's keys ------------------------------------------------
+/** The presets' duration (--motion-3) and words. Reduced motion applies a preset in one frame (gfx.setPreset with 0 ms). */
+const PRESET_MS = 620;
+const PRESET_WORDS = { front: "Front", angle: "Angle", top: "Top" };
+const PRESET_TITLES = {
+	front: "Front: look along the networks from low in front (P cycles Front, Angle, Top)",
+	angle: "Angle: the framed default view (also 0; P cycles Front, Angle, Top)",
+	top: "Top: the plan view from above (P cycles Front, Angle, Top)",
+};
+/** The owner's preset choice (a button, key P, the mock's instant path): the camera eases there over `ms` (0 under reduced motion). */
+function applyPreset(name, ms) {
+	if (!S.gfx || !PRESETS.includes(name)) return false;
+	S.gfx.setPreset(name, reduced() ? 0 : ms);
+	syncPresetButtons();
+	return true;
+}
+/** The preset buttons' pressed state follows the preset in force (none once the owner orbits, pans or zooms away). Cheap: called
+ *  every frame, it touches the DOM only when the preset changes. */
+function syncPresetButtons() {
+	const cur = S.gfx?.presetNow?.() ?? null;
+	if (cur === S.presetShown) return;
+	S.presetShown = cur;
+	for (const b of document.querySelectorAll("#tab-3d [data-preset]")) b.setAttribute("aria-pressed", b.dataset.preset === cur ? "true" : "false");
+}
+/** Open or close the list (`on` absent: toggle). Closing with `refocus` (Esc, its × button) gives the focus back to the toolbar's button. */
+function toggleList(on, refocus = false) {
+	const l = $("#s3-list"); if (!l) return;
+	const open = on ?? l.hidden;
+	l.hidden = !open;
+	$("#s3-list-btn")?.setAttribute("aria-expanded", String(open));
+	if (open) fillList(true);
+	else if (refocus) $("#s3-list-btn")?.focus({ preventScroll: true });
+}
+/** The list's entries: one per guest of the fleet model (keyed by its scene id, the uuid), with the tooltip's words. No request: the
+ *  rows, the composed block states of the last draw and the cached samples only. Sorted by name, then by uuid (two guests may share a
+ *  name; each keeps its own row). */
+function listEntries() {
+	const now = Date.now();
+	return fleet.rows.map((r) => {
+		const sid = sceneId(r), smp = S.stats.get(sid) ?? null;
+		const st = S.looks.get(sid) ?? blockState(r, smp, now, S.metric, { limitMs: statsLimit() });
+		return { ...listEntry(r, st, smp, now, S.metric), sid };
+	}).sort((a, b) => a.name.localeCompare(b.name) || String(a.uuid).localeCompare(String(b.uuid)));
+}
+/**
+ * Fill the list (when it is open): each guest's row is made once and kept by scene id, its cells' text updated in place (the ages tick
+ * with the 1 s clock: paintAges calls this), so the filter, the focused row and the scroll position survive every refresh. The filter
+ * hides rows (listFilter); the count says how many match. `reorder` re-appends the rows in order (only when it changed).
+ */
+function fillList(reorder = false) {
+	const l = $("#s3-list"); if (!l || l.hidden) return;
+	const tb = $("#s3-list-body"), q = $("#s3-list-q").value, all = listEntries(), keep = new Set(listFilter(all, q).map((e) => e.sid));
+	S.listRows ??= new Map();
+	const sel = selection.get();
+	for (const e of all) {
+		let tr = S.listRows.get(e.sid);
+		if (!tr) {
+			tr = h("tr", { tabindex: "-1", "data-sid": e.sid }, ...[0, 1, 2, 3].map(() => h("td", {})));
+			tr.addEventListener("click", () => selectRow(tr));
+			S.listRows.set(e.sid, tr);
+		}
+		tr.dataset.uuid = e.uuid ?? "";
+		tr._name = e.name;
+		const texts = [e.name, e.power, e.reading, e.issue];
+		texts.forEach((t, i) => { if (tr.cells[i].textContent !== t) tr.cells[i].textContent = t; });
+		tr.cells[1].className = `pw ${e.power}`; tr.cells[3].className = `is ${e.level ? `lvl-${e.level}` : "none"}`;
+		tr.hidden = !keep.has(e.sid);
+		tr.setAttribute("aria-selected", sel && ((sel.uuid && sel.uuid === e.uuid) || (!sel.uuid && sel.name === e.name)) ? "true" : "false");
+	}
+	const live = new Set(all.map((e) => e.sid));
+	for (const [sid, tr] of S.listRows) if (!live.has(sid)) { tr.remove(); S.listRows.delete(sid); }
+	const order = all.map((e) => e.sid).join("|");
+	if (reorder || order !== S.listOrder) { const f = document.activeElement; all.forEach((e) => tb.append(S.listRows.get(e.sid))); if (f && tb.contains(f)) f.focus({ preventScroll: true }); S.listOrder = order; }
+	// A roving tab stop: the selected row if shown, else the first shown row.
+	const shown = all.filter((e) => keep.has(e.sid)).map((e) => S.listRows.get(e.sid));
+	const stop = shown.find((tr) => tr.getAttribute("aria-selected") === "true") ?? shown[0];
+	for (const tr of S.listRows.values()) tr.tabIndex = tr === stop ? 0 : -1;
+	const n = all.length, m = shown.length;
+	const cnt = q.trim() ? `${m} of ${plural(n, "guest")}` : plural(n, "guest");
+	if ($("#s3-list-count").textContent !== cnt) $("#s3-list-count").textContent = cnt;
+	$("#s3-list-empty").hidden = m > 0;
+}
+/** A list row chosen (click, Enter or Space): select that guest by its uuid (the workspace selection: the map's ring, the Inspector in
+ *  the dock's background), never by its name when it has a uuid. */
+function selectRow(tr) {
+	const name = tr._name ?? tr.cells[0].textContent;
+	selection.set({ uuid: tr.dataset.uuid || null, name }, "list");
+	fillList();
+}
+/** Keys inside the list: arrows walk the shown rows, Enter or Space selects, Esc closes it (focus back on the toolbar's button). */
+function listKey(ev) {
+	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+	const stop = () => { ev.preventDefault(); ev.stopPropagation(); };
+	if (ev.key === "Escape") { stop(); toggleList(false, true); return; }
+	const tr = ev.target.closest?.("tr[data-sid]");
+	const rows = [...($("#s3-list-body")?.rows ?? [])].filter((r) => !r.hidden);
+	if (ev.target.id === "s3-list-q" && ev.key === "ArrowDown" && rows.length) { stop(); rows[0].focus(); return; }
+	if (!tr) return;
+	if (ev.key === "Enter" || ev.key === " ") { stop(); selectRow(tr); return; }
+	const i = rows.indexOf(tr), to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: rows.length - 1 }[ev.key];
+	if (to === undefined) return;
+	stop();
+	if (to < 0) { $("#s3-list-q")?.focus(); return; }
+	rows[Math.min(rows.length - 1, to)]?.focus();
+}
+/** The map region's own keys (ruling P3-K: never in the shell's KEYMAP): P cycles the presets Front -> Angle -> Top, T toggles the list.
+ *  Anywhere inside the Environment's scene band (the stage, its labels and the toolbar), except while typing in a field and inside the
+ *  card or a fold list, whose keys are their own. */
+function mapKey(ev) {
+	if (ev.metaKey || ev.ctrlKey || ev.altKey || typeof ev.key !== "string") return;
+	if (ev.target.closest?.("input, textarea, select, [contenteditable], #s3-card, #s3-fold-list")) return;
+	const k = ev.key.toLowerCase();
+	if (k === "p") { ev.preventDefault(); ev.stopPropagation(); applyPreset(nextPreset(S.gfx?.presetNow?.() ?? null), PRESET_MS); }
+	else if (k === "t") { ev.preventDefault(); ev.stopPropagation(); toggleList(); }
+}
+
 // ---- keys ---------------------------------------------------------------------------------------------------------------------
 function stageKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -1139,11 +1314,16 @@ async function boot() {
 		// Say WHICH step failed: loading the engine (network, blocked import, server not serving /vendor/) or starting
 		// WebGL. Nothing is cached: "try again" (or the next opening of the tab) starts from scratch.
 		S.loading = null; S.THREE = S.THREE ?? null;
-		const step = S.THREE ? "WebGL could not start (it may be switched off or unavailable in this browser)" : "the 3D engine (three.js, from /vendor/) could not be loaded";
+		// (Atlas phase 3 Task 4, design §14 P3-3: "WebGL failure keeps the table, with a callout naming the failure") The callout reads
+		// "map unavailable: <reason> · the table below has every guest". So that "below" is true, a scene band at full height gives the
+		// fleet table its place back. The list (T) still works: it needs no WebGL.
+		const why = String(e?.message ?? e).replace(/\s+/g, " ").replace(/[.\s]+$/, "").slice(0, 160);
+		const step = S.THREE ? `WebGL could not start (${why})` : `the 3D engine (three.js, from /vendor/) could not be loaded (${why})`;
+		if (document.body.dataset.band === "full") hooks.setSceneBand?.("shown");
 		msg.hidden = false;
 		msg.className = "callout note s3-msg";
-		msg.replaceChildren(h("span", { class: "label", text: "3d unavailable" }),
-			h("div", { text: `${step[0].toUpperCase()}${step.slice(1)}: ${String(e?.message ?? e).slice(0, 160)}. The fleet and network tabs show the same data.` }),
+		msg.setAttribute("role", "status");
+		msg.replaceChildren(h("div", { class: "s3-msg-text", text: `map unavailable: ${step} · the table below has every guest` }),
 			h("div", { class: "row tight" }, h("button", { type: "button", class: "btn ghost", onclick: () => { msg.replaceChildren(h("span", { class: "hint", text: "loading the 3D view…" })); renderScene3d(); }, text: "try again" })));
 		return false;
 	}
