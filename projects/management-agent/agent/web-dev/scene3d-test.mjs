@@ -900,6 +900,19 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 			blocks, labels, folded }; })())`));
 	const inv = (n) => `window.__mock.inventory.vms.find((e) => e.vm === ${JSON.stringify(n)})`;
 	const reread = async (ms = 2500) => { await ev(`(document.dispatchEvent(new Event("vmh:refresh")), true)`); await wait(ms); };
+	// -- (review focus 3, the cold path) a fresh load with the band collapsed and a stored fleet search: the scene is never mounted, yet the
+	// strip's chip counts the fixture's urgent guests outside the filter (log-01 on lan and storage, cache-01 on backend); choosing one
+	// mounts and draws the scene, shows the band and locates that guest, in view and undimmed
+	await go(`${base}#theme=dark&tab=environment&band=collapsed&q=dmz`, 4000); // (the mock-up's hash stores the band and the fleet search)
+	const c0 = await T5();
+	check("P3 T5 (review focus 3, cold): band collapsed from the start with a stored search: no scene mounted, and the strip's chip reads '2 urgent outside focus'",
+		c0.band === "collapsed" && (await ev(`!document.querySelector("#s3-stage")`)) === true && c0.chip?.inStrip === true && c0.chip.hidden === false && c0.chip.text === "2 urgent outside focus", J5({ band: c0.band, chip: c0.chip }));
+	await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
+	await ev(`([...document.querySelectorAll("#env-urgent-list button[data-id]")].find((b) => /cache-01/.test(b.textContent))?.click(), true)`); await wait(5000);
+	const c1 = await T5();
+	check("P3 T5 (review focus 3, cold): choosing cache-01 mounts the scene, shows the band and locates it, in view and not dimmed",
+		c1.band === "shown" && c1.canvas && c1.locate?.plays === 1 && c1.locate?.key === `vm:${c1.blocks["cache-01"]?.key}` && c1.blocks["cache-01"]?.inView === true && c1.blocks["cache-01"]?.dim === false && c1.q === "dmz",
+		J5({ band: c1.band, canvas: c1.canvas, locate: c1.locate, cache: c1.blocks["cache-01"], q: c1.q }));
 	await ev(`(localStorage.removeItem("vmh-fleet"), localStorage.removeItem("vmh-env-band"), localStorage.setItem("vmh-3d-labels", JSON.stringify("auto")), true)`);
 	await go(`${base}#theme=dark&tab=environment`, 4000);
 	// a clean baseline: log-01 read fine again, cache-01's watched unit active again
@@ -934,6 +947,14 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		J5({ db: t2.blocks["db-01"], lbl: t2.labels["db-01"], folded: t2.folded.includes(t2.labels["db-01"]?.key), mon: t2.blocks["mon-01"] }));
 	check("P3 T5 (009-03): the chip reads '1 urgent outside focus', is a real button, in the band's header",
 		t2.chip?.tag === "BUTTON" && t2.chip.type === "button" && t2.chip.text === "1 urgent outside focus" && t2.chip.hidden === false && t2.chip.inBar === true && t2.chip.expanded === "false", J5(t2.chip));
+	{ // the band header keeps every toolbar button inside the bar while the focus line and the chip show (the chip in its own row)
+		const fit = JSON.parse(await ev(`JSON.stringify((() => { const bar = document.querySelector("#tab-3d .s3-bar"), br = bar.getBoundingClientRect();
+			const out = [...bar.querySelectorAll("button")].filter((b) => !b.hidden && b.offsetParent && !b.closest(".s3-focusrow")).map((b) => { const r = b.getBoundingClientRect(); return { id: b.id || b.textContent, ok: r.right <= br.right + 0.5 && r.left >= br.left - 0.5 && r.width > 0 }; });
+			const chip = document.querySelector("#env-urgent").getBoundingClientRect(), stage = document.querySelector("#s3-stage").getBoundingClientRect();
+			return { n: out.length, bad: out.filter((x) => !x.ok).map((x) => x.id), chipIn: chip.right <= stage.right && chip.left >= stage.left && chip.width > 0, legend: !!document.querySelector("#s3-legend-btn")?.offsetParent }; })())`));
+		check("P3 T5: with the focus line and the chip showing, every toolbar button (legend included) stays inside the bar, and the chip inside the stage",
+			fit.n >= 9 && fit.bad.length === 0 && fit.chipIn && fit.legend, J5(fit));
+	}
 	await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
 	const t3 = await T5();
 	const names5 = JSON.parse(await ev(`JSON.stringify({ chip: document.querySelector("#env-urgent")?.getAttribute("aria-label") ?? null, item: document.querySelector("#env-urgent-list button[data-id]")?.getAttribute("aria-label") ?? null, title: document.querySelector("#env-urgent-list button[data-id]")?.title ?? null })`));
@@ -948,6 +969,25 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		typeof loc0 === "number" && t4.locate?.plays === loc0 + 1 && t4.blocks["db-01"]?.inView === true && t4.locate?.key === `vm:${t2.blocks["db-01"]?.key}` && t4.focus?.active === true && t4.focus?.conn === t1.focus?.conn && t4.q === "dmz"
 		&& J5(t4.sel) === J5(sel1) && t4.ring?.plays === ringPlays1 && J5(t4.camera) === J5(cam1) && t4.list === null,
 		J5({ loc0, locate: t4.locate, focus: t4.focus, q: t4.q, sel: [t4.sel, sel1], ring: [t4.ring?.plays, ringPlays1], cam: J5(t4.camera) === J5(cam1), list: t4.list }));
+	// -- (ruling T5-C a) a guest off the stage after the owner moved the camera: choosing it eases to the framed Angle preset, so it is in view
+	await ev(`(document.querySelector("#s3-stage")?.focus(), true)`);
+	for (let i = 0; i < 24 && (await T5()).blocks["db-01"]?.inView; i++) { await key("ArrowLeft", 8); await wait(120); } // (Shift: pan)
+	const off = await T5();
+	await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
+	await ev(`(document.querySelector("#env-urgent-list button[data-id]")?.click(), true)`); await wait(1600);
+	const back = await T5();
+	check("P3 T5 (ruling T5-C a): db-01 panned off the stage; choosing it brings the camera to Angle and db-01 into view, focus and selection unchanged",
+		off.blocks["db-01"]?.inView === false && back.blocks["db-01"]?.inView === true && back.preset === "angle" && back.locate?.key === `vm:${t2.blocks["db-01"]?.key}` && back.focus?.active === true && J5(back.sel) === J5(sel1),
+		J5({ offView: off.blocks["db-01"]?.inView, inView: back.blocks["db-01"]?.inView, preset: back.preset, locate: back.locate, sel: back.sel }));
+	// -- under reduced motion the locate ring shows at rest and is gone from the drawn picture once it ends
+	await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(300);
+	await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
+	await ev(`(document.querySelector("#env-urgent-list button[data-id]")?.click(), true)`); await wait(300);
+	const rm1 = (await T5()).locate; await wait(2200);
+	const rm2 = (await T5()).locate;
+	check("P3 T5: reduced motion: the locate ring is drawn at once, and the last drawn frame no longer shows it after it ends",
+		rm1?.playing === true && rm1?.drawnVisible === true && rm2?.playing === false && rm2?.drawnVisible === false, J5({ rm1, rm2 }));
+	await send("Emulation.setEmulatedMedia", { features: [] }); await wait(300);
 	// -- the band collapsed (V): the chip moves to the strip; a SECOND fault appears while collapsed and the chip counts it ------------------
 	await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("v"); await wait(800);
 	await ev(`(${inv("db-02")}.status = "unreachable", true)`);
