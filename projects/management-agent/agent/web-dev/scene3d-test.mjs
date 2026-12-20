@@ -736,7 +736,33 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	const cKey = `vm:${blk(await T4(), "cache-01")?.key}`;
 	check("P3 T4: under reduced motion the ring has no animation (the final ring at once, no play)", rr?.key === cKey && rr.animating === false && rr.visible === true && Math.abs(rr.scale - 1) < 1e-6 && rr.plays === last?.plays, J4({ rr, last }));
 	await key("Escape"); await wait(300);
+	// (review of the build) the tooltip's age follows the clock with no frame drawn: under reduced motion nothing else draws, and a
+	// still tooltip must not keep saying "4 s old" (the 1 s clock repaints it; no frame is drawn for it, so true idle holds)
+	const ct = (await blockAt("cache-01")) ?? { x: -1, y: -1 };
+	await mv(ct.x, ct.y, 900);
+	// A window counts only if NO frame was drawn in it (the scene's frame counter, sceneStats().drawn, is unchanged): a vm-stats read
+	// lands every 10 s and redraws, which would repaint the tooltip anyway; up to four windows of 1.3 s are tried.
+	const ta = JSON.parse(await ev(`(async () => { const tm = () => document.querySelector("#s3-tip:not([hidden]) .tm")?.textContent ?? null; let r = null;
+		for (let i = 0; i < 4; i++) {
+			const n0 = window.__mock.sceneStats?.()?.drawn;
+			const a = tm(); window.__mock.shiftClock(20_000); await new Promise((res) => setTimeout(res, 1300)); const b = tm(); window.__mock.shiftClock(-20_000);
+			const n1 = window.__mock.sceneStats?.()?.drawn, drew = typeof n0 !== "number" || n1 !== n0;
+			r = { tmA: a, tmB: b, drew, frames: [n0 ?? null, n1 ?? null], attempt: i + 1 };
+			if (!drew) break;
+			await new Promise((res) => setTimeout(res, 300));
+		}
+		return JSON.stringify(r); })()`));
+	const ageOf = (t) => { const m = /· (\d+) (s|min) old$/.exec(t ?? ""); return m ? Number(m[1]) * (m[2] === "min" ? 60 : 1) : null; };
+	check("P3 T4: under reduced motion a still tooltip's age follows the clock with no frame drawn (20 s later it says so)", ta?.drew === false && ageOf(ta.tmA) !== null && ageOf(ta.tmB) !== null && ageOf(ta.tmB) - ageOf(ta.tmA) >= 19, J4(ta));
+	await mv(5, 5, 300);
 	await send("Emulation.setEmulatedMedia", { features: [] }); await wait(400);
+	// (review of the build) the ring plays once per selection CHANGE: a component's card (it takes the scene's accent while open) and
+	// closing it again leave the selected guest as it was, so no second play
+	const pr0 = (await T4())?.ring ?? null;
+	await ev(`(document.querySelector('.s3-lbl[data-key="c:host"]')?.click(), true)`); await wait(500);
+	await ev(`(document.querySelector("#s3-card-title")?.focus(), true)`); await key("Escape"); await wait(900);
+	const pr1 = (await T4())?.ring ?? null;
+	check("P3 T4: a component's card opened and closed over a selected guest does not play the ring again (motion on)", pr0?.key === cKey && pr1?.key === cKey && pr1.plays === pr0.plays && pr1.visible === true, J4({ pr0, pr1 }));
 	// -- the list: a searchable text equivalent; every guest with its state words; Enter on a row selects that uuid in the table ----------
 	await ev(`(document.querySelector("#s3-list-btn")?.click(), true)`); await wait(500);
 	const listNow = () => ev(`JSON.stringify((() => { const l = document.querySelector("#s3-list"); if (!l || l.hidden) return null; return { search: !!l.querySelector("input[type=search]"), table: !!l.querySelector("table"),
@@ -799,11 +825,15 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	const wf = JSON.parse(await ev(`JSON.stringify({ msg: document.querySelector("#s3-msg")?.hidden ? null : document.querySelector("#s3-msg .s3-msg-text")?.textContent ?? document.querySelector("#s3-msg")?.textContent ?? null, band: document.body.dataset.band ?? null,
 		rows: document.querySelectorAll("#fleet-body tr.vrow").length, fleetShown: (() => { const e = document.querySelector("#fleet-body"); return !!e && e.getClientRects().length > 0; })() })`));
 	await shot("p3t4-webgl-callout");
+	// the list needs no WebGL: T's panel still lists every guest of the table (no figures are read without the map: "no sample")
+	await ev(`(document.querySelector("#s3-list-btn")?.click(), true)`); await wait(500);
+	const wl = JSON.parse(await ev(`JSON.stringify({ open: document.querySelector("#s3-list") ? !document.querySelector("#s3-list").hidden : null, rows: document.querySelectorAll("#s3-list tbody tr[data-uuid]").length, table: document.querySelectorAll("#fleet-body tr.vrow").length })`));
 	// three.js reports the failed context with console.error before it throws: those lines are the forced failure itself, not a fault
 	for (let i = problems.length - 1; i >= pBefore; i--) if (/WebGL/i.test(problems[i])) problems.splice(i, 1);
 	await ev(`(HTMLCanvasElement.prototype.getContext = globalThis.__realGetContext, localStorage.removeItem("vmh-env-band"), true)`);
 	check("P3 T4: a forced WebGL failure shows the callout 'map unavailable: <reason> · the table below has every guest'",
 		/^map unavailable: .*WebGL.* · the table below has every guest$/.test(wf.msg ?? "") && wf.band !== "full" && wf.rows > 0 && wf.fleetShown === true, J4(wf));
+	check("P3 T4: after a WebGL failure the list still holds every guest the table has", wl.open === true && wl.rows > 0 && wl.rows === wl.table, J4(wl));
 }
 
 // Reduced motion: static flows, no particles.
