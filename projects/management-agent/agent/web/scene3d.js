@@ -82,7 +82,7 @@ import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
-import { focusSet, urgentOutside, dimDrawn, urgentWords } from "./scene3d-focus.js";
+import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
 import { currentFilterUuids } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 
@@ -252,7 +252,8 @@ function mount() {
 		// as it was: the focus in force in words (what dims the map, how many guests are in focus) with × to end Show connections (as Esc
 		// on the map does), and the slot where shell.js puts the urgent chip.
 		h("div", { class: "s3-focusrow", id: "s3-focusrow", hidden: true },
-			h("span", { class: "s3-focus", id: "s3-focus", role: "status" }, h("span", { class: "s3-focus-t" }),
+			// (fix round 1, M2: not a live region; it changes on every fleet-search keystroke, and setConnections announces through #s3-live)
+			h("span", { class: "s3-focus", id: "s3-focus" }, h("span", { class: "s3-focus-t" }),
 				h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" })),
 			h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" })));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !legendOn(), "aria-label": "Legend" },
@@ -285,6 +286,9 @@ function mount() {
 	list.addEventListener("keydown", listKey);
 	list.querySelector("#s3-list-q").addEventListener("input", () => fillList(true));
 	S.mounted = true;
+	// (fix round 1, I1) the focus row and the urgent chip do not wait for a draw: three.js may still be loading, or WebGL may have failed,
+	// while the fleet filter already hides an urgent guest; the chip must be on show from the mount on
+	applyFocus();
 	// Theme: recolour in place when the console switches theme.
 	new MutationObserver(() => S.gfx?.setPalette(readPalette())).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 	// Motion: the global switch changed (the header's "." key or this tab's button): relabel, and drop or allow particles.
@@ -300,7 +304,7 @@ function mount() {
 	// "vmh:shared" (Atlas Task 4): a shared read (runtime.js) or the fleet job (app.js) has new data: redraw from the copies, no request.
 	document.addEventListener("vmh:shared", () => { if (S.gfx && S.drawn && visible()) refresh(false, "none").catch(() => {}); });
 	// (Atlas phase 3 Task 5) the fleet table repainted (its filter or its rows may have changed): re-apply the focus, no request
-	document.addEventListener("vmh:fleet-view", () => { if (S.drawn) applyFocus(); });
+	document.addEventListener("vmh:fleet-view", () => { if (S.mounted) applyFocus(); }); // (fix round 1, I1: not only once drawn)
 	// The scene's tick: a job of the console's one scheduler (poll.js). Its own sources when due and one guest's vm-stats; on
 	// becoming visible ({ wake }) its own sources at once.
 	every("scene", POLL_MS, (o) => refresh(false, o?.wake ? "own" : "due"), { when: () => Boolean(S.gfx) && visible(), defer: true });
@@ -394,13 +398,21 @@ export function urgentFocus() {
  * @returns {Promise<boolean>} whether the guest was located on the map
  */
 export async function showUrgentGuest(id) {
-	if (document.body.dataset.band === "collapsed") hooks.setSceneBand?.("shown");
-	await renderScene3d(); // mounts and draws when the band was collapsed (a no-op refresh otherwise)
+	// (fix round 1, M3) ONE render: showing the collapsed band starts it (shell.js setSceneBand returns that render's promise); with the
+	// band already shown, only a scene that has not drawn yet is asked to
+	if (document.body.dataset.band === "collapsed") await hooks.setSceneBand?.("shown");
+	else if (!S.drawn) await renderScene3d();
 	// (ruling T5-C a) the guest must be in view after the owner's click. When its block is off the stage (the owner orbited, panned or
 	// zoomed away), the camera eases to the framed Angle preset, which holds every guest, as the Angle button does (the owner's own
 	// action: data never moves the camera). A guest already on screen leaves the camera exactly where it is.
-	const k = `vm:${id}`, st = $("#s3-stage"), frow = $("#s3-focusrow"), top = ($("#tab-3d .s3-bar")?.offsetHeight ?? 0) + (frow && !frow.hidden ? frow.offsetHeight : 0);
-	const onStage = () => { const b = S.gfx?.blockRect(k); return Boolean(b && st && b.cx > 0 && b.cx < st.clientWidth && b.cy > top && b.cy < st.clientHeight); };
+	// (fix round 1, M4) in view = the block's centre on the stage and under neither the toolbar nor the focus row, by their real rectangles
+	// (the row hangs only under the toolbar's right end), as onFrame keeps labels from under them
+	const k = `vm:${id}`, st = $("#s3-stage");
+	const onStage = () => {
+		const b = S.gfx?.blockRect(k); if (!b || !st) return false;
+		const o = st.getBoundingClientRect(), rel = (e) => { if (!e || e.hidden) return null; const r = e.getBoundingClientRect(); return { x0: r.left - o.left, x1: r.right - o.left, y0: r.top - o.top, y1: r.bottom - o.top }; };
+		return pointInView({ x: b.cx, y: b.cy }, { W: st.clientWidth, H: st.clientHeight }, [rel($("#tab-3d .s3-bar")), rel($("#s3-focusrow"))]);
+	};
 	if (S.gfx && S.rowBySid?.has(id) && !onStage()) { applyPreset("angle", PRESET_MS); await new Promise((r) => setTimeout(r, reduced() ? 60 : PRESET_MS + 80)); }
 	const ok = Boolean(S.gfx?.locate(k));
 	// the keyboard's place moves to the guest's label (it shows, with the hover outline, and a screen reader reads its state words)

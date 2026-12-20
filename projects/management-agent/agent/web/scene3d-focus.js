@@ -110,5 +110,15 @@ export function dimDrawn(dimmed, outside) {
 	return new Set([...(dimmed ?? [])].filter((k) => !keep.has(k)));
 }
 
+/**
+ * Is a point (a block's centre, stage pixels) in view: inside the stage and under none of the covers (the toolbar, the focus row), each a
+ * rectangle { x0, x1, y0, y1 } in stage pixels or null (not shown)? (Task 5 fix round 1, M4: the covers' REAL rectangles, never a
+ * full-width band: the focus row hangs only under the toolbar's right end.)
+ */
+export function pointInView(p, stage, covers = []) {
+	if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !(p.x > 0 && p.x < stage.W && p.y > 0 && p.y < stage.H)) return false;
+	return !covers.some((c) => c && p.x >= c.x0 && p.x <= c.x1 && p.y >= c.y0 && p.y <= c.y1);
+}
+
 /** The chip's words (R9-C: one disclosure covers every focus mode). */
 export const urgentWords = (n) => `${n} urgent outside focus`;

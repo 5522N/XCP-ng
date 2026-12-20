@@ -202,16 +202,19 @@ export async function refreshView(opts = {}) {
 	}
 }
 
-/** Set the scene band. Showing a collapsed band starts (or resumes) the scene; leaving "full" repaints the fleet in place. */
+/** Set the scene band. Showing a collapsed band starts (or resumes) the scene; leaving "full" repaints the fleet in place. → the
+ *  scene's render when this call started one (Atlas phase 3 Task 5 fix round 1, M3: the urgent chip awaits that one render instead of
+ *  starting a second), else undefined. */
 export function setSceneBand(b) {
-	if (!BANDS.includes(b) || b === band) return;
+	if (!BANDS.includes(b) || b === band) return undefined;
 	const was = band;
 	band = b; savePref("vmh-env-band", b);
 	applySections();
 	const sh = $("#env-show"); if (b === "collapsed") sh?.setAttribute("aria-expanded", "false");
-	if (view !== "environment") return;
-	if (was === "collapsed") renderScene3d().then(paintUrgent, paintUrgent);
+	if (view !== "environment") return undefined;
 	if (was === "full") renderFleet().catch(() => {});
+	if (was === "collapsed") return renderScene3d().then(paintUrgent, paintUrgent);
+	return undefined;
 }
 /** V: collapse the band, or show it again (from "full" it collapses too). */
 const toggleBand = () => setSceneBand(band === "collapsed" ? "shown" : "collapsed");
@@ -240,7 +243,7 @@ let urgentSet = null; // the chip's disclosure setter (null until initUrgent)
 let urgentEls = null; // { wrap, btn, menu }: the one chip, kept here (it is moved between the strip and the toolbar, never rebuilt)
 /** Make the chip and its list once (a disclosure: click toggles, Esc closes and stays there, a pointer down outside closes). */
 function initUrgent() {
-	const btn = h("button", { type: "button", class: "btn env-urgent", id: "env-urgent", hidden: true, "aria-haspopup": "true", "aria-expanded": "false", "aria-controls": "env-urgent-list" });
+	const btn = h("button", { type: "button", class: "btn env-urgent", id: "env-urgent", hidden: true, "aria-expanded": "false", "aria-controls": "env-urgent-list" });
 	const menu = h("div", { class: "env-urgent-list", id: "env-urgent-list", hidden: true, role: "group", "aria-label": "Urgent guests outside the focus" });
 	urgentEls = { wrap: h("span", { class: "env-urgent-wrap", id: "env-urgent-wrap" }, btn, menu), btn, menu };
 	urgentSet = disclosure(btn, menu);
