@@ -436,5 +436,137 @@ if (FOCUS && LOOK) {
 	}
 }
 
+// ---- Atlas phase 3 Task 6 (design §14 P3-4, §15 R9-A and R9-B data): Layers data, web/scene3d-layers-data.js --------------------------
+// The 009-01 and 009-02 retests at data level. R9-A: both guests' series go on ONE time grid (each sample in the slot of its own
+// timestamp, never by array position), an empty slot stays a gap (null), coverage is counted per series, a measured 0 stays 0, an
+// empty series is "history not collected" and a failed read "not read". R9-B: every request carries its pair and window in a token,
+// a reply whose token is no longer the active one is refused, and a comparison ends only on a GOOD fleet read without the uuid (a
+// failed fleet read leaves it "unverified"; a rename with the same uuid is "ok"; a same-name replacement is "gone" for the old uuid).
+// Ruling P4-A: alignSeries is general (any slot width and count: phase 4 uses 5-minute and hourly grids) and gives per-slot sample
+// counts beside the means, with the raw-sample count "unknown" (null) unless the caller says the points are raw samples.
+let LD = null;
+try { LD = await import("../web/scene3d-layers-data.js"); } catch (e) { check("T6: scene3d-layers-data.js loads in Node (pure: no DOM, no timer at import)", false, String(e?.message ?? e).slice(0, 200)); }
+if (LD) {
+	const { alignSeries, seriesState, layersRequest, acceptAnswer, pairEnded, readLayers, LAYER_SERIES } = LD;
+	const MIN = 60_000, TO = Date.parse("2026-12-19T14:00:00Z"), FROM = TO - 60 * MIN;
+	// One sample a minute at `off` ms past each minute, over the hour before TO; `skip(m)` leaves minute m (0 = the oldest) out.
+	const perMinute = (off, val = (m) => 10 + m, skip = () => false, mins = 60) => Array.from({ length: mins }, (_, m) => m).filter((m) => !skip(m)).map((m) => [FROM + m * MIN + off, val(m)]);
+
+	// ---- alignSeries (R9-A; P4-A) ---------------------------------------------------------------------------------------------------
+	check("T6: alignSeries, LAYER_SERIES, seriesState, layersRequest, acceptAnswer, pairEnded and readLayers are exported",
+		[alignSeries, seriesState, layersRequest, acceptAnswer, pairEnded, readLayers].every(fn) && J(LAYER_SERIES) === J(["cpu", "mem_used_mib", "net_rx_bps", "net_tx_bps", "disk_read_bps", "disk_write_bps"]), J(LAYER_SERIES ?? null));
+	if ([alignSeries, seriesState, layersRequest, acceptAnswer, pairEnded, readLayers].every(fn)) {
+		// Two series sampled at :10 and :40 past each minute, with DIFFERENT lengths (the second starts 5 minutes later), so an
+		// implementation that compares array positions puts them 5 slots apart, and one that keys by timestamp lines them up.
+		const a = alignSeries(perMinute(10_000, (m) => m), { to: TO });
+		const b = alignSeries(perMinute(40_000, (m) => 100 + m, (m) => m < 5), { to: TO });
+		check("T6 (009-01): two series sampled at :10 and :40 past each minute align to the same slots (by timestamp, not array position)",
+			a.slots.length === 60 && b.slots.length === 60 && a.slots[7] === 7 && b.slots[7] === 107 && a.slots[59] === 59 && b.slots[59] === 159 && b.slots[4] === null && a.slots[4] === 4,
+			J({ a7: a.slots?.[7], b7: b.slots?.[7], a59: a.slots?.[59], b59: b.slots?.[59], b4: b.slots?.[4] }));
+		check("T6: slot i covers [to - (60 - i) min, to - (59 - i) min): a sample 1 ms before a slot's end is in that slot, one AT its start in the next",
+			alignSeries([[FROM + 3 * MIN - 1, 5], [FROM + 3 * MIN, 6]], { to: TO }).slots.slice(2, 4).join() === "5,6", J(alignSeries([[FROM + 3 * MIN - 1, 5], [FROM + 3 * MIN, 6]], { to: TO }).slots.slice(1, 5)));
+		const gap = alignSeries([...perMinute(10_000, () => 3, (m) => m >= 30 && m < 40)].concat([[FROM + 29 * MIN + 70_000, null]]), { to: TO });
+		check("T6 (009-01): a 10-minute gap gives 10 nulls (the broker's null gap marker is not a sample) and coverage 50 of 60",
+			gap.coverage === 50 && gap.slots.slice(30, 40).every((v) => v === null) && gap.slots.filter((v) => v === null).length === 10 && gap.counts.slice(30, 40).every((c) => c === 0) && gap.counts[29] === 1,
+			J({ coverage: gap.coverage, nulls: gap.slots.filter((v) => v === null).length, c29: gap.counts[29] }));
+		const zero = alignSeries(perMinute(10_000, () => 0), { to: TO });
+		check("T6 (009-01): a true 0 gives value 0, not null (and the newest reading is 0, not missing)",
+			zero.slots.every((v) => v === 0) && zero.coverage === 60 && zero.newest?.value === 0 && zero.newest.at === FROM + 59 * MIN + 10_000, J({ s0: zero.slots[0], newest: zero.newest }));
+		const two = alignSeries([[FROM + 10_000, 4], [FROM + 40_000, 8], [FROM + MIN + 5_000, 1]], { to: TO });
+		check("T6 (P4-A): two samples in one slot give their mean and a count of 2; slot counts sit beside the means",
+			two.slots[0] === 6 && two.counts[0] === 2 && two.counts[1] === 1 && two.counts[2] === 0 && two.coverage === 2, J({ s: two.slots.slice(0, 3), c: two.counts?.slice(0, 3) }));
+		const edge = alignSeries([[TO, 9], [FROM - 1, 99], [TO + 1, 99], [FROM, 2]], { to: TO });
+		check("T6: a sample stamped exactly at the read time belongs to the newest slot; samples outside the window are left out",
+			edge.slots[59] === 9 && edge.slots[0] === 2 && edge.coverage === 2 && edge.newest?.value === 9 && edge.newest.at === TO, J({ s0: edge.slots[0], s59: edge.slots[59], cov: edge.coverage, newest: edge.newest }));
+		const empty = alignSeries([], { to: TO });
+		check("T6: no points gives 60 nulls, coverage 0 and newest null (never 0)", empty.slots.length === 60 && empty.slots.every((v) => v === null) && empty.coverage === 0 && empty.newest === null, J({ cov: empty.coverage, newest: empty.newest }));
+		const junk = alignSeries([[FROM + 10_000, "7"], [NaN, 3], null, [FROM + 20_000], [FROM + 30_000, Infinity], [FROM + MIN, 5]], { to: TO });
+		check("T6: malformed points (a string value, a NaN time, null, a missing value, Infinity) are not samples", junk.coverage === 1 && junk.slots[1] === 5 && junk.slots[0] === null, J({ cov: junk.coverage, s: junk.slots.slice(0, 2) }));
+		// P4-A: the counts of RETURNED points are always known; the raw-sample count only when the caller says the points are raw
+		// samples (the broker's capped answer still says step "raw", so the answer alone cannot tell).
+		check("T6 (P4-A): rawCounts is null (unknown) unless the caller passes raw: true; then it equals the counts",
+			two.rawCounts === null && J(alignSeries([[FROM + 10_000, 4], [FROM + 40_000, 8]], { to: TO, raw: true }).rawCounts.slice(0, 2)) === J([2, 0]), J({ unknown: two.rawCounts, raw: alignSeries([[FROM + 10_000, 4], [FROM + 40_000, 8]], { to: TO, raw: true }).rawCounts?.slice(0, 2) }));
+		// P4-A grids: 5-minute slots over 6 hours (72 slots) and hourly slots over a week (168), from a given start.
+		const H = 60 * MIN, F5 = Date.parse("2026-12-19T08:00:00Z");
+		const g5 = alignSeries([[F5 + 2 * MIN, 1], [F5 + 4 * MIN, 3], [F5 + 5 * MIN, 10], [F5 + 6 * H - 1, 7]], { from: F5, slotMs: 5 * MIN, slots: 72 });
+		check("T6 (P4-A): a 5-minute grid (72 slots from a start): the first slot holds the mean of the two samples in its five minutes, the next slot the third, the last slot the sample 1 ms before the end",
+			g5.slots.length === 72 && g5.slots[0] === 2 && g5.counts[0] === 2 && g5.slots[1] === 10 && g5.slots[71] === 7 && g5.coverage === 3 && g5.from === F5 && g5.to === F5 + 6 * H,
+			J({ n: g5.slots.length, s0: g5.slots[0], s1: g5.slots[1], s71: g5.slots[71], cov: g5.coverage, from: g5.from, to: g5.to }));
+		const FW = Date.parse("2026-12-12T00:00:00Z");
+		const gh = alignSeries([[FW + 30 * MIN, 50], [FW + 167 * H + 59 * MIN, 60], [FW + 24 * H, 70]], { from: FW, slotMs: H, slots: 168 });
+		check("T6 (P4-A): an hourly grid (168 slots, a week): samples land in hours 0, 24 and 167; the rest are gaps",
+			gh.slots.length === 168 && gh.slots[0] === 50 && gh.slots[24] === 70 && gh.slots[167] === 60 && gh.coverage === 3 && gh.slots.filter((v) => v === null).length === 165,
+			J({ n: gh.slots.length, s0: gh.slots[0], s24: gh.slots[24], s167: gh.slots[167], cov: gh.coverage }));
+		check("T6 (P4-A): the default grid is 60 one-minute slots ending at `to`", empty.from === FROM && empty.to === TO && empty.slotMs === MIN, J({ from: empty.from, to: empty.to, slotMs: empty.slotMs }));
+		let threw = 0;
+		for (const bad of [{}, { from: FROM, to: TO + 1 }, { to: TO, slots: 0 }, { to: TO, slotMs: -1 }, { to: "x" }]) try { alignSeries([], bad); } catch { threw++; }
+		check("T6: alignSeries refuses a grid it cannot place (no from or to, from and to that disagree, no slots, a negative width, a time that is not a number)", threw === 5, `${threw} of 5 refused`);
+
+		// ---- seriesState (R9-A) ------------------------------------------------------------------------------------------------------
+		check("T6 (009-01): points: [] gives \"not-collected\" (history not collected, never 0 or not read)", seriesState({ name: "vm.x.cpu", step: "raw", points: [] }, true) === "not-collected");
+		check("T6 (009-01): a failed read gives \"not-read\", whatever the answer holds", seriesState({ name: "vm.x.cpu", step: "raw", points: [] }, false) === "not-read" && seriesState({ name: "vm.x.cpu", step: "raw", points: [[TO, 1]] }, false) === "not-read" && seriesState(undefined, false) === "not-read");
+		check("T6: a series with samples in a good read is \"ok\"; one with only zeros too", seriesState({ name: "vm.x.cpu", step: "raw", points: [[TO, 0]] }, true) === "ok");
+		check("T6: a good read that does not carry the series (or carries it malformed) is \"not-read\": the broker answers every asked name, so its absence is unknown, not empty",
+			seriesState(undefined, true) === "not-read" && seriesState({ name: "vm.x.cpu", points: "x" }, true) === "not-read" && seriesState(null, true) === "not-read");
+
+		// ---- layersRequest and acceptAnswer (R9-B) -----------------------------------------------------------------------------------
+		const UA = "00001000-0000-4000-8000-000000000200", UB = "00001001-0000-4000-8000-000000000201", UC = "00001002-0000-4000-8000-000000000202";
+		const r1 = layersRequest({ a: UA, b: UB }, TO);
+		const q = new URLSearchParams(r1.query.slice(1));
+		const want = [UA, UB].flatMap((u) => LAYER_SERIES.map((m) => `vm.${u}.${m}`));
+		check("T6: layersRequest's query is ?series=<six series per uuid, primary first>&from=<ISO>&to=<ISO>&points=120 over the hour before `to`",
+			r1.query.startsWith("?series=vm.") && q.get("series") === want.join(",") && q.get("from") === new Date(FROM).toISOString() && q.get("to") === new Date(TO).toISOString() && q.get("points") === "120" && r1.from === FROM && r1.to === TO,
+			r1.query.slice(0, 160));
+		const r0 = layersRequest({ a: UA, b: null }, TO);
+		check("T6: a pair with no comparison asks for the primary's six series only", new URLSearchParams(r0.query.slice(1)).get("series") === LAYER_SERIES.map((m) => `vm.${UA}.${m}`).join(","), r0.query.slice(0, 120));
+		const tokens = [r1, r0, layersRequest({ a: UA, b: UC }, TO), layersRequest({ a: UB, b: UA }, TO), layersRequest({ a: UA, b: UB }, TO + MIN)].map((r) => r.token);
+		check("T6 (009-02): the token binds the pair (order included) and the window: every other pair or window gives another token; the same pair and window the same one",
+			new Set(tokens).size === 5 && layersRequest({ a: UA, b: UB }, TO).token === r1.token && tokens.every((t) => typeof t === "string" && t.length > 0), J(tokens));
+		check("T6 (009-02): a stale token is refused; the active one is accepted; an empty or missing token never is",
+			acceptAnswer(tokens[0], tokens[2]) === false && acceptAnswer(tokens[4], tokens[0]) === false && acceptAnswer(tokens[0], tokens[0]) === true && acceptAnswer(null, null) === false && acceptAnswer("", "") === false && acceptAnswer(tokens[0], undefined) === false);
+		let refused = 0;
+		for (const bad of [{ a: "name:web-01", b: null }, { a: UA, b: "name:db-01" }, { a: UA, b: UA }, { a: null, b: null }, { a: `${UA},vm.x`, b: null }]) try { layersRequest(bad, TO); } catch { refused++; }
+		check("T6 (T4-M4): layersRequest refuses a name identity (name:<name>: no series and no name substitution), a pair compared with itself, no primary and anything that is not a uuid",
+			refused === 5, `${refused} of 5 refused`);
+
+		// ---- pairEnded (R9-B) --------------------------------------------------------------------------------------------------------
+		const fleetAB = new Set([UA, UB]);
+		check("T6 (009-02): a rename with the same uuid gives \"ok\" (identity is the uuid; the name is not looked at)", pairEnded({ a: UA, b: UB }, true, fleetAB) === "ok");
+		check("T6 (009-02): a failed fleet read gives \"unverified\" (even when the uuid is missing from the last good copy)", pairEnded({ a: UA, b: UB }, false, new Set()) === "unverified" && pairEnded({ a: UA, b: UB }, false, fleetAB) === "unverified");
+		check("T6 (009-02): a uuid missing from a GOOD read gives \"gone\" (the comparison or the primary)", pairEnded({ a: UA, b: UC }, true, fleetAB) === "gone" && pairEnded({ a: UC, b: null }, true, fleetAB) === "gone");
+		// A same-name replacement: the old guest's uuid left the inventory and a new uuid carries its name. Only uuids are compared.
+		check("T6 (009-02): a same-name replacement with a new uuid gives \"gone\" for the old uuid, never a substitution",
+			pairEnded({ a: UA, b: UB }, true, new Set([UA, UC])) === "gone" && pairEnded({ a: UA, b: null }, true, new Set([UA, UC])) === "ok");
+		check("T6: pairEnded with no fleet set (not a Set) is \"unverified\", never \"gone\"", pairEnded({ a: UA, b: null }, true, null) === "unverified" && pairEnded({ a: UA, b: null }, true, [UA]) === "unverified");
+
+		// ---- readLayers (the one fetch helper; `view` is a parameter) ----------------------------------------------------------------
+		const series = (u, m, pts, step = "raw") => ({ name: `vm.${u}.${m}`, step, points: pts });
+		const goodAnswer = { series: [...LAYER_SERIES.map((m) => series(UA, m, perMinute(10_000, () => (m === "cpu" ? 0 : 5)))), ...LAYER_SERIES.map((m) => series(UB, m, m === "cpu" ? [] : perMinute(40_000, () => 2, (k) => k >= 20 && k < 30)))], markers: [] };
+		const asked = [];
+		const fake = (ans) => async (verb, q, o) => { asked.push({ verb, q, o }); if (ans instanceof Error) throw ans; return structuredClone(ans); };
+		const got = await readLayers(fake(goodAnswer), { a: UA, b: UB }, TO);
+		check("T6: readLayers asks the metrics view once with layersRequest's query and a time limit, and returns its token",
+			asked.length === 1 && asked[0].verb === "metrics" && asked[0].q === r1.query && Number(asked[0].o?.timeoutMs) > 0 && got.token === r1.token && got.ok === true && got.from === FROM && got.to === TO, J({ n: asked.length, verb: asked[0]?.verb, tok: got.token === r1.token, ok: got.ok }));
+		const ga = got.guests?.[UA], gb = got.guests?.[UB];
+		check("T6: readLayers keeps each guest's six series by uuid: a measured 0 is ok with newest 0; an empty series not-collected; a gap leaves 10 empty slots",
+			ga?.cpu?.state === "ok" && ga.cpu.newest?.value === 0 && ga.cpu.coverage === 60 && gb?.cpu?.state === "not-collected" && gb.cpu.slots === null && gb?.mem_used_mib?.state === "ok" && gb.mem_used_mib.coverage === 50 && gb.mem_used_mib.slots.slice(20, 30).every((v) => v === null),
+			J({ a: ga?.cpu && { state: ga.cpu.state, newest: ga.cpu.newest }, b: gb?.cpu?.state, bm: gb?.mem_used_mib?.coverage }));
+		check("T6: readLayers aligns both guests on the request's window (the same slots), and passes raw only for a raw step",
+			ga?.disk_write_bps?.from === FROM && gb?.disk_write_bps?.from === FROM && Array.isArray(ga.cpu.rawCounts) && ga.cpu.step === "raw", J({ fa: ga?.disk_write_bps?.from, fb: gb?.disk_write_bps?.from, raw: Array.isArray(ga?.cpu?.rawCounts) }));
+		const failA = await readLayers(fake({ error: "metrics store unavailable" }), { a: UA, b: null }, TO);
+		const failB = await readLayers(fake(Object.assign(new Error("timed out"), { timeout: true })), { a: UA, b: null }, TO);
+		const failC = await readLayers(fake({ off: true }), { a: UA, b: null }, TO);
+		check("T6 (009-01): a failed read (a 200 with { error }, a thrown error or time-out, metrics off) is ok false with every series \"not-read\", never empty or 0, and still carries its token",
+			[failA, failB, failC].every((f) => f.ok === false && f.token === r0.token && LAYER_SERIES.every((m) => f.guests?.[UA]?.[m]?.state === "not-read" && f.guests[UA][m].slots === null)),
+			J([failA, failB, failC].map((f) => ({ ok: f.ok, cpu: f.guests?.[UA]?.cpu?.state }))));
+		const odd = await readLayers(fake({ series: [series(UA, "cpu", perMinute(0, () => 1)), { name: `vm.${UA}.cpu`, step: "raw", points: [] }, series(UC, "cpu", perMinute(0, () => 50))] }), { a: UA, b: null }, TO);
+		check("T6: readLayers takes the FIRST entry of a series named twice, ignores series it did not ask for, and calls a series missing from a good answer not-read",
+			odd.ok === true && odd.guests[UA].cpu.state === "ok" && odd.guests[UA].cpu.coverage === 60 && odd.guests[UA].mem_used_mib.state === "not-read" && !(UC in odd.guests), J({ cpu: odd.guests?.[UA]?.cpu?.state, mem: odd.guests?.[UA]?.mem_used_mib?.state, keys: Object.keys(odd.guests ?? {}) }));
+		let rlThrew = false;
+		try { await readLayers(fake(goodAnswer), { a: "name:web-01", b: null }, TO); } catch { rlThrew = true; }
+		check("T6: readLayers refuses (throws) a pair layersRequest refuses, before asking anything", rlThrew === true);
+	}
+}
+
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

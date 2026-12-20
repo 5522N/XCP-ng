@@ -1995,6 +1995,54 @@ await t3section("budget: 60 guests", async () => {
 	check("budget: with #vms=60 still at most 30 (and at least 15: the page polls)", (await rowNames()).length === 60 && t4sum(s) <= 30 && t4sum(s) >= 15 && t4over(s).length === 0, `${(await rowNames()).length} rows · ${t4sum(s)} a minute: ${t4show(s)}`);
 });
 
+// ---- Atlas phase 3 Task 6 (design §14 P3-4, §15 R9-B; global constraint "Budget"): the Layers reads inside the idle budget ------------
+// Layers reads the metrics view for the pair (primary and comparison) once when it opens or the pair changes, then once a minute while
+// it stays open on show; nothing while the page is hidden. Task 6 builds the reads (scene3d-layers-data.js and the scene's controller);
+// Task 7 adds the button, key Y and the plates, so these checks open Layers through the scene's test hook (window.__mock.layersOpen).
+// Two REAL 60 s windows (120 s) as the other budget checks: a pair change 20 s into the first, none in the second; then 65 s hidden.
+// A last part delivers an old pair's reply AFTER the new pair's (the mock's layersDelay holds Layers reads in the order given, from
+// the start of each request) and checks the late reply is refused: the controller keeps the newer pair's answer.
+await t3section("budget: Layers open on Environment", async () => {
+	const META = "/api/view/metrics";
+	const lstate = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.layersState?.() ?? null)`));
+	await t4load("theme=atlas&tab=environment&dock=agent&running=0");
+	const ids = JSON.parse(await ev(`JSON.stringify((window.__mock.sceneStats()?.candidates ?? []).map((c) => c.id).filter((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)))`));
+	const [A, B, C] = ids;
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	const opened = await ev(`Boolean(window.__mock.layersOpen?.(${JSON.stringify({ a: A ?? null, b: null })}))`);
+	await wait(2000);
+	const s0 = await lstate(), atOpen = await t4counts();
+	const q0 = new URLSearchParams(String((await ev(`window.__mock.metricsLog.at(-1) ?? ""`)) ?? "").slice(1));
+	const six = ["cpu", "mem_used_mib", "net_rx_bps", "net_tx_bps", "disk_read_bps", "disk_write_bps"].map((m) => `vm.${A}.${m}`).join(",");
+	check("layers: Layers opens on a guest's uuid and reads the metrics view at once (one read), with the six series of that uuid and points=120",
+		opened && ids.length >= 3 && (atOpen[META] ?? 0) === 1 && q0.get("series") === six && q0.get("points") === "120" && s0?.open === true && s0.pair?.a === A && s0.ok === true && s0.uuids?.join() === A,
+		`opened ${opened} · ${ids.length} uuids · metrics at open ${atOpen[META] ?? 0} · query ${q0.toString().slice(0, 80)} · state ${JSON.stringify(s0)?.slice(0, 200)}`);
+	if (!opened) return;
+	const w1 = await t4window(60_000, async () => { await wait(20_000); await ev(`window.__mock.layersOpen(${JSON.stringify({ a: A, b: B })})`); });
+	const s1 = await lstate();
+	const w2 = await t4window();
+	const rest = (c) => t4over(Object.fromEntries(Object.entries(c).filter(([p]) => p !== META)));
+	check("layers: open on Environment for 120 s: at most 30 requests in each minute, metrics reads at most 1 a minute plus one per pair change (1 change in the first minute, none in the second), and the refresh does run",
+		t4sum(w1) <= 30 && t4sum(w2) <= 30 && t4sum(w1) >= 15 && t4sum(w2) >= 15 && (w1[META] ?? 0) >= 1 && (w1[META] ?? 0) <= 2 && (w2[META] ?? 0) === 1 && rest(w1).length === 0 && rest(w2).length === 0,
+		`minute 1: ${t4sum(w1)} (metrics ${w1[META] ?? 0}) · minute 2: ${t4sum(w2)} (metrics ${w2[META] ?? 0})${rest(w1).length || rest(w2).length ? ` · over: ${[...rest(w1), ...rest(w2)].join(", ")}` : ""} · ${t4show(w2)}`);
+	check("layers: after the pair change the controller holds the new pair's answer (both uuids, twelve series)", s1?.ok === true && s1.pair?.a === A && s1.pair?.b === B && s1.uuids?.join() === `${A},${B}`, JSON.stringify(s1)?.slice(0, 200));
+	await ev(`window.__mock.setHidden(true)`); await wait(3000);
+	const h = await t4window(65_000);
+	check("layers: 0 requests while hidden for 65 s with Layers open (the minute's refresh included)", t4sum(h) === 0, `${t4sum(h)} calls: ${t4show(h)}`);
+	await ev(`window.__mock.setHidden(false)`); await wait(3000);
+	// Reverse-order delivery (review focus 2 at data level): the reply for {A, C} is held 2.5 s, the one for {A, B} asked right after
+	// it comes at once; the late {A, C} reply must be refused.
+	await ev(`window.__mock.layersDelay?.([2500, 0]) ?? false`);
+	await ev(`(window.__mock.layersOpen(${JSON.stringify({ a: A, b: C })}), window.__mock.layersOpen(${JSON.stringify({ a: A, b: B })}), true)`);
+	await wait(4000);
+	const s2 = await lstate();
+	check("layers: an older pair's reply delivered after the newer pair's is refused: the controller keeps {A, B}'s answer and counts one stale reply",
+		s2?.ok === true && s2.pair?.b === B && s2.uuids?.join() === `${A},${B}` && (s2.stale ?? 0) >= 1, JSON.stringify(s2)?.slice(0, 240));
+	await ev(`window.__mock.layersClose?.() ?? false`);
+	const s3 = await lstate();
+	check("layers: closing Layers stops its reads (state open false)", s3?.open === false, JSON.stringify(s3)?.slice(0, 120));
+});
+
 await t3section("chips", async () => {
 	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
 	const txt = (id) => ev(`document.querySelector("#${id}")?.textContent ?? null`);
