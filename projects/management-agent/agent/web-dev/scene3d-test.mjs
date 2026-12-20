@@ -601,7 +601,8 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	// Task 3 fix round 1 (review Important 1): the broker still serves its last reading while the monitor is switched off or its tick
 	// stalls; a good FETCH of such a reading must not draw it as current.
 	await reread("off");
-	hs = await until((v) => v.cage === "not-read" && v.look?.cage === "not-read");
+	// (the step before, noctrl, is not-read too: wait for this variant's own words and an untinted look)
+	hs = await until((v) => v.cage === "not-read" && v.look?.cage === "not-read" && /monitor switched off/.test(v.plate ?? "") && Object.values(v.look?.zones ?? {}).every((z) => z === null));
 	const pOff = (await plate()) ?? "";
 	check("P3 T3 fix 1: monitor switched off (an old reading still served): hatched cage, no slab, no tint, 'monitor switched off' in words",
 		hs?.look?.hatched === true && (hs.look.slabs ?? []).length === 0 && Object.values(hs.look.zones ?? {}).every((z) => z === null) && /monitor switched off/.test(pOff), `${J3(hs?.look)} · ${pOff}`);

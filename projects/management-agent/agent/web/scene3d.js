@@ -346,7 +346,9 @@ async function readHardware() {
 		const at = Date.now();
 		S.hw.data = v; S.hw.at = at; S.hw.ok = true;
 		const c = v.readings?.ctrl;
-		if (c && typeof c === "object" && Array.isArray(c.disks)) S.hw.lastCtrl = { disks: c.disks, at };
+		// (Task 3 fix round 1: the list's time is its READING's, readings.at, no later than this fetch; the fetch time only without one)
+		const rt = Date.parse(v.readings?.at ?? "");
+		if (c && typeof c === "object" && Array.isArray(c.disks)) S.hw.lastCtrl = { disks: c.disks, at: Number.isFinite(rt) ? Math.min(rt, at) : at };
 	} catch { S.hw.ok = false; }
 }
 /** The tower host's model now (scene3d-host.js hostModel over the kept hardware read). */

@@ -15,10 +15,18 @@
 //   - After a failure the last-read disks are kept ONLY as words on the plate ("last read 12 min ago"), never drawn as current.
 //   - Fans are listed by name on the plate, never placed on the body (the iLO names them; it does not say where they are).
 //   - The inlet, CPU 1 and CPU 2 zones are tinted only from a reading of their own sensor; a missing sensor (or one reading nothing)
-//     gives no tint and no normal state, and a failed read tints nothing (its readings are not current).
+//     gives no tint and no normal state, and a failed read tints nothing (its readings are not current). A zone's level is never colour
+//     alone: attention and fault carry "▲ attention" / "▲ fault" in their own tone; a sensor with no limit says "no limit", untinted.
+//   - "Current" is the READING's, not the fetch's (Task 3 fix round 1): the broker keeps its last reading across restarts and still
+//     serves it while the monitor is switched off or its tick has stalled. So the age comes from readings.at; a monitor switched off or
+//     not running, and a reading past STALE_MS, are not read: hatched cage, no tint, no fans, the reason or the age in words.
 
 /** Past this age (ms) a good read's age is said in words (the console's three-minute rule, as scene3d-look.js AGE_WORDS_MS). */
 const AGE_WORDS_MS = 180_000;
+/** Past this age (ms) a reading is STALE: not drawn as current (no tint, no current disks or fans). The broker's monitor reads every
+ *  30 s and the scene fetches every 60 s, so a live reading is at most about 90 s old; 5 minutes is ten monitor periods (Task 3 fix
+ *  round 1: the broker keeps serving its last reading while the monitor is off or its tick has stalled). */
+export const STALE_MS = 300_000;
 /** The three tinted zones: their key, their words on the plate, and the iLO sensor name each reads ("01-Inlet Ambient", "02-CPU 1",
  *  "03-CPU 2": the broker's metrics.ts takes the same three for hw.inlet, hw.cpu1, hw.cpu2; the number prefix may differ). */
 export const ZONES = [["inlet", "inlet", /^(\d+-)?Inlet Ambient$/i], ["cpu1", "CPU 1", /^(\d+-)?CPU 1$/i], ["cpu2", "CPU 2", /^(\d+-)?CPU 2$/i]];
@@ -42,11 +50,12 @@ const cleanDisks = (list) => (Array.isArray(list) ? list : []).filter((d) => d &
 
 /**
  * The level of a zone's reading against its own critical limit, on the broker's percentage lines: "fault" at or past the alert line,
- * "attention" at or past the watch line, else "normal". With no limit the reading is "normal" (it is still a reading).
+ * "attention" at or past the watch line, else "normal". With no critical limit there is nothing to judge the reading against: "no-limit"
+ * (Task 3 fix round 1: never "normal"; the plate says "no limit" and the zone is outlined only, never tinted).
  */
 export function zoneLevel(c, critical, pct = PCT) {
 	if (temp(c) === null) return null;
-	if (!(typeof critical === "number" && critical > 0)) return "normal";
+	if (!(typeof critical === "number" && critical > 0)) return "no-limit";
 	const p = (c / critical) * 100;
 	return p >= (pct?.alert ?? PCT.alert) ? "fault" : p >= (pct?.watch ?? PCT.watch) ? "attention" : "normal";
 }
@@ -55,32 +64,43 @@ export function zoneLevel(c, critical, pct = PCT) {
  * What the tower shows, from the hardware view.
  * @param hardware  the scene's latest good hardware answer (or null: never read)
  * @param readOk    whether the latest attempt to read it succeeded (false after a failed read: `hardware` is then the last good one)
- * @param readAt    when `hardware` was read (ms), or null
+ * @param readAt    when `hardware` was FETCHED (ms), or null. The reading's own time is `hardware.readings.at` (the broker's tick); the
+ *                  reading is taken to be as old as the older of the two (the fetch time alone only when readings.at is missing)
  * @param now       the time to age against (ms; the caller's clock, so the mock-up's shifted clock works)
  * @param last      optional { disks, at }: the last answer whose controller WAS read (the scene keeps it), used for the last-read
  *                  list when the current state is not-read; without it a failed read takes `hardware`'s own list and `readAt`
- * @returns { cage, disks, fans, tint, readAtWords, zones, fanReadings }
+ * @returns { cage, disks, fans, tint, readAtWords, zones, fanReadings, why }
  *   cage        "listed" | "empty" | "not-read"
+ *   why         why it is not read now: null (read), "never", "failed" (the fetch failed), "off" (monitor switched off: enabled false),
+ *               "not-running" (running false: the monitor's loop is not running, so nothing it serves is fresh), "stale" (the reading is
+ *               past STALE_MS), "no-ctrl" (the controller was not read on this tick)
  *   disks       [{ bay, status, ok }] in reported order: the current list (listed), or the LAST-READ list (not-read; words only)
  *   fans        the iLO's fan names in its order ([] when not read)
  *   tint        { inlet, cpu1, cpu2 }: degrees C, or null (no reading, or a failed read)
- *   readAtWords a good read past 3 minutes: "N min old"; not-read with a last-read list: "last read N min ago"; else null
+ *   readAtWords a current reading past 3 minutes: "N min old"; not-read with a last-read list: "last read N min ago"; else null
  *   zones       { inlet, cpu1, cpu2 }: { c, critical, level } or null (what the tint's colour is decided from)
  *   fanReadings [{ name, pct }] (pct null = the fan reads nothing)
  */
 export function hostModel(hardware, readOk, readAt, now, last = null) {
 	const r = hardware && typeof hardware === "object" && hardware.readings && typeof hardware.readings === "object" ? hardware.readings : null;
 	const ctrl = r?.ctrl && typeof r.ctrl === "object" && Array.isArray(r.ctrl.disks) ? r.ctrl : null;
-	const current = Boolean(readOk && r);
+	// The reading's time (Task 3 fix round 1): the broker's readings.at, no later than the fetch that carried it; the fetch time alone
+	// only when readings.at is missing or unreadable.
+	const parsed = Date.parse(r?.at ?? ""), fetched = typeof readAt === "number" ? readAt : null;
+	const rAt = Number.isFinite(parsed) ? (fetched !== null ? Math.min(parsed, fetched) : parsed) : fetched;
+	const why = !hardware ? "never" : !readOk ? "failed" : hardware.enabled === false ? "off" : hardware.running === false ? "not-running" : !r ? "never"
+		: rAt !== null && now - rAt > STALE_MS ? "stale" : null;
+	const current = why === null;
 	const nullZones = { inlet: null, cpu1: null, cpu2: null };
 	let cage, disks, readAtWords = null;
 	if (current && ctrl) {
 		disks = cleanDisks(ctrl.disks);
 		cage = disks.length ? "listed" : "empty";
-		if (typeof readAt === "number" && now - readAt > AGE_WORDS_MS) readAtWords = `${ageText(now - readAt)} old`;
+		if (rAt !== null && now - rAt > AGE_WORDS_MS) readAtWords = `${ageText(now - rAt)} old`;
 	} else {
-		// Not read now: the last list that WAS read is kept for the plate's words only (never drawn), with its own time.
-		const kept = last && Array.isArray(last.disks) ? { disks: last.disks, at: last.at } : !readOk && ctrl ? { disks: ctrl.disks, at: readAt } : null;
+		// Not read now: the last list that WAS read is kept for the plate's words only (never drawn), with its own time: this answer's own
+		// list when it carries one (a failed fetch's last good answer, a monitor switched off, a stale reading), else the scene's last one.
+		const kept = ctrl ? { disks: ctrl.disks, at: rAt } : last && Array.isArray(last.disks) ? { disks: last.disks, at: last.at } : null;
 		cage = "not-read";
 		disks = kept ? cleanDisks(kept.disks) : [];
 		if (kept && typeof kept.at === "number") readAtWords = `last read ${ageText(now - kept.at)} ago`;
@@ -97,13 +117,14 @@ export function hostModel(hardware, readOk, readAt, now, last = null) {
 	return {
 		cage, disks, fans: fanReadings.map((f) => f.name),
 		tint: { inlet: zones.inlet?.c ?? null, cpu1: zones.cpu1?.c ?? null, cpu2: zones.cpu2?.c ?? null },
-		readAtWords, zones, fanReadings,
+		readAtWords, zones, fanReadings, why: why ?? (ctrl ? null : "no-ctrl"),
 	};
 }
 
 /**
  * The plate's words, in rows: [{ row, kind, text }]. Rows: "head" (the word "schematic"), "disks", "zones", "fans". Kinds pick the
- * style only (the words carry every state): tag, title, age, disk, disk-bad, cage, cage-bad, last, zone, zone-none, fan, fan-none, none.
+ * style only (the words carry every state): tag, title, age, disk, disk-bad, cage, cage-bad, last, zone, zone-attention, zone-fault,
+ * zone-nolimit, zone-none, fan, fan-none, none.
  */
 export function plateParts(m) {
 	const out = [{ row: "head", kind: "tag", text: "schematic" }, { row: "head", kind: "title", text: "tower, not to scale" }];
@@ -113,17 +134,27 @@ export function plateParts(m) {
 		else for (const d of m.disks) out.push({ row: "disks", kind: d.ok ? "disk" : "disk-bad", text: d.ok ? `${d.bay} ${d.status}` : `${d.bay} ✕ ${d.status}` });
 	} else {
 		out.push({ row: "disks", kind: "cage-bad", text: "disks not read" });
+		// (Task 3 fix round 1: the monitor's own state, in the host tab's words)
+		if (m?.why === "off") out.push({ row: "disks", kind: "cage-bad", text: "monitor switched off" });
+		else if (m?.why === "not-running") out.push({ row: "disks", kind: "cage-bad", text: "monitor not running" });
 		if (m?.readAtWords) out.push({ row: "disks", kind: "age", text: m.readAtWords });
 		if (m?.disks?.length) out.push({ row: "disks", kind: "last", text: `then: ${m.disks.map((d) => `${d.bay} ${d.status}`).join(", ")}` });
 	}
 	for (const [k, words] of ZONES) {
 		const z = m?.zones?.[k];
-		out.push(z ? { row: "zones", kind: "zone", text: `${words} ${Math.round(z.c)} °C` } : { row: "zones", kind: "zone-none", text: `${words} no reading` });
+		// (Task 3 fix round 1: a level is never colour alone: attention and fault carry a glyph and a word, and their own text tone; a
+		// reading with no limit says so and is not tinted)
+		const mark = z ? ZONE_MARK[z.level] ?? null : null;
+		out.push(!z ? { row: "zones", kind: "zone-none", text: `${words} no reading` }
+			: { row: "zones", kind: mark ? mark.kind : "zone", text: `${words} ${Math.round(z.c)} °C${mark ? mark.text : ""}` });
 	}
 	if (m?.fanReadings?.length) for (const f of m.fanReadings) out.push(f.pct === null ? { row: "fans", kind: "fan-none", text: `${f.name} no reading` } : { row: "fans", kind: "fan", text: `${f.name} ${Math.round(f.pct)} %` });
 	else out.push({ row: "fans", kind: "none", text: "fans not read" });
 	return out;
 }
+
+/** A zone level's mark on the plate (glyph and word, and the kind that picks its text tone); "normal" has none. */
+const ZONE_MARK = { attention: { kind: "zone-attention", text: " ▲ attention" }, fault: { kind: "zone-fault", text: " ▲ fault" }, "no-limit": { kind: "zone-nolimit", text: " · no limit" } };
 
 /** The plate as one sentence (the text alternative and the plate's accessible name). */
 export function plateSentence(m) {
@@ -132,7 +163,7 @@ export function plateSentence(m) {
 }
 
 /** The part of the model the geometry depends on (scene3d-gfx.js rebuilds the tower only when it changes; no ticking words). */
-export const towerSig = (m) => ({ cage: m.cage, slabs: m.cage === "listed" ? m.disks.map((d) => [d.bay, d.ok]) : [], zones: Object.fromEntries(ZONES.map(([k]) => [k, m.zones[k]?.level ?? null])) });
+export const towerSig = (m) => ({ cage: m.cage, slabs: m.cage === "listed" ? m.disks.map((d) => [d.bay, d.ok]) : [], zones: Object.fromEntries(ZONES.map(([k]) => [k, m.zones[k] && m.zones[k].level !== "no-limit" ? m.zones[k].level : null])) });
 
 // ---- geometry ---------------------------------------------------------------------------------------------------------------
 /** The tower's size in scene units (scene3d-layout.js DIM.HOST takes it from here): narrow, tall and deep, as a tower server. */

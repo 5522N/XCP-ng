@@ -176,5 +176,9 @@ html[data-theme="atlas"] { --lane-management: #70DEFF; --lane-external: var(--ca
 	background: repeating-linear-gradient(135deg, currentColor 0 1.5px, transparent 1.5px 4px); }
 .s3-plate .pp.last, .s3-plate .pp.zone-none, .s3-plate .pp.fan-none, .s3-plate .pp.none { color: var(--muted); }
 .s3-plate .pp.zone, .s3-plate .pp.fan { color: var(--ink-2); }
+/* (Task 3 fix round 1) a zone's level in its own text tone, beside its glyph and word: attention amber, fault coral; no limit muted */
+.s3-plate .pp.zone-attention { color: var(--warning-text); }
+.s3-plate .pp.zone-fault { color: var(--error-text); }
+.s3-plate .pp.zone-nolimit { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) { .s3-plate { transition: none; } }
 html[data-motion="off"] .s3-plate { transition: none; }
