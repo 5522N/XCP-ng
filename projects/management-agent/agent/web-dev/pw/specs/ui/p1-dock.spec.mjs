@@ -151,8 +151,9 @@ test("review fixes: the stop reason's Esc, a deleted VM, recent decisions", mock
 	// (Roadmap 3.2 stage 2: the console's only decision is deny; approving happens on the broker's page.)
 	await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => b.textContent === "deny").click(), true`);
 	await checkPoll("the denied plan is listed under recent decisions", async () => {
-		await ev(`(() => { const d = document.querySelector("#approvals .recent-plans"); if (d) d.open = true; return true; })()`);
-		return /Reboot db-01/.test(await ev(`document.querySelector("#approvals .recent-plans")?.textContent ?? ""`));
+		// (the runner's expressions, unchanged: before the decision lands they throw, and the poll tries again)
+		await ev(`(() => { const d = document.querySelector("#approvals .recent-plans"); d.open = true; return true; })()`);
+		return /Reboot db-01/.test(await ev(`document.querySelector("#approvals .recent-plans").textContent`));
 	}, true, { timeout: 8000 });
 });
 
