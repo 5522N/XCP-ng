@@ -1269,11 +1269,11 @@ function selectRow(tr) {
 	selection.set({ uuid: tr.dataset.uuid || null, name }, "list");
 	fillList();
 }
-/** Keys inside the list: arrows walk the shown rows, Enter or Space selects, Esc closes it (focus back on the toolbar's button). */
+/** Keys inside the list: arrows walk the shown rows, Enter or Space selects (Esc: ESC_CHAIN closes the list, focus back on its button). */
 function listKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 	const stop = () => { ev.preventDefault(); ev.stopPropagation(); };
-	if (ev.key === "Escape") { stop(); toggleList(false, true); return; }
+	// (Esc is not handled here: it bubbles to mapKey's one ordered chain, ESC_CHAIN)
 	const tr = ev.target.closest?.("tr[data-sid]");
 	const rows = [...($("#s3-list-body")?.rows ?? [])].filter((r) => !r.hidden);
 	if (ev.target.id === "s3-list-q" && ev.key === "ArrowDown" && rows.length) { stop(); rows[0].focus(); return; }
@@ -1288,8 +1288,32 @@ function listKey(ev) {
 /** The map region's own keys (ruling P3-K: never in the shell's KEYMAP): P cycles the presets Front -> Angle -> Top, T toggles the list.
  *  Anywhere inside the Environment's scene band (the stage, its labels and the toolbar), except while typing in a field and inside the
  *  card or a fold list, whose keys are their own. */
+/**
+ * Esc on the map region: ONE ordered chain (the lead's ruling for Atlas phase 3 Task 4), the innermost open thing first; one Esc closes
+ * one step, and only when no step is open does Esc go on to the shell (which clears the selection). Esc never moves the camera: the
+ * design's "Esc resets" means undoing a focus mode, never the view (key 0 resets the view, through the Angle preset).
+ * Later tasks add their steps HERE, in order, after the list and before nothing else, never in a second keydown handler:
+ *   { what: "connections", open: () => …Show connections is on…, close: () => …turn it off… },
+ *   { what: "lane", open: () => …a lane is pulled…, close: () => …put it back… },
+ * Each step: `open()` says whether it is open now; `close()` closes it and puts the focus somewhere sensible.
+ */
+const ESC_CHAIN = [
+	{ what: "fold list", open: () => Boolean(S.foldOpen), close: () => closeFold(true) },        // the "+N" group's list (Task 2)
+	{ what: "card", open: () => Boolean(S.card), close: () => closeCard() },                    // a component's or a guest's card
+	{ what: "list", open: () => $("#s3-list")?.hidden === false, close: () => toggleList(false, true) }, // the text equivalent (Task 4)
+];
+/** Run the chain for one Esc: true when a step was open and is now closed (the key is then the map's alone). */
+function escChain(ev) {
+	const step = ESC_CHAIN.find((s) => s.open());
+	if (!step) return false;
+	ev.preventDefault(); ev.stopPropagation();
+	step.close();
+	return true;
+}
 function mapKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey || typeof ev.key !== "string") return;
+	// Esc first, from anywhere in the region (the card, a fold list, the list's search field included): the one ordered chain
+	if (ev.key === "Escape") { escChain(ev); return; }
 	if (ev.target.closest?.("input, textarea, select, [contenteditable], #s3-card, #s3-fold-list")) return;
 	const k = ev.key.toLowerCase();
 	if (k === "p") { ev.preventDefault(); ev.stopPropagation(); applyPreset(nextPreset(S.gfx?.presetNow?.() ?? null), PRESET_MS); }
@@ -1299,8 +1323,7 @@ function mapKey(ev) {
 // ---- keys ---------------------------------------------------------------------------------------------------------------------
 function stageKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-	if (ev.key === "Escape" && S.foldOpen) { ev.stopPropagation(); ev.preventDefault(); closeFold(true); return; } // (Atlas phase 3 Task 2)
-	if (ev.key === "Escape" && S.card) { ev.stopPropagation(); ev.preventDefault(); closeCard(); return; }
+	// (Esc for the fold list and the card: mapKey's one ordered chain, ESC_CHAIN, since Atlas phase 3 Task 4)
 	if (ev.target.closest("#s3-card") || ev.target.closest("#s3-fold-list")) return; // keys inside the card (or a fold list) stay with its buttons
 	const g = S.gfx; if (!g) return;
 	const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
