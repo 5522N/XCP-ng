@@ -773,6 +773,21 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	const openByT = await ev(`document.querySelector("#s3-list") ? !document.querySelector("#s3-list").hidden : null`);
 	await key("t"); await wait(200);
 	check("P3 T4: key T toggles the list on the map region; P and T typed in its search field only type", typed.value === "webtp" && typed.open === true && typed.preset === pre0 && closedByT === true && openByT === true, J4({ typed, pre0, closedByT, openByT }));
+	// -- (C-3, second form) a redraw never shows a hidden label, not even until the next frame: each draw re-set every label's class list,
+	// which dropped "hid" until the next frame put it back (a flicker on every data draw; Task 21's labels-off check once read the aged
+	// guest's label as shown). Labels off, then a redraw (the metric chooser) while a MutationObserver watches every label's class.
+	for (let i = 0; i < 3 && !/off/.test(await ev(`document.querySelector("#s3-labels-btn")?.textContent ?? "off"`)); i++) await ev(`(document.querySelector("#s3-labels-btn")?.click(), true)`);
+	await ev(`(document.activeElement?.blur(), true)`); await wait(600);
+	const flick = JSON.parse(await ev(`(async () => { const lost = new Set(); let n = 0;
+		const mo = new MutationObserver((ms) => { for (const m of ms) { n++; if ((m.oldValue ?? "").split(" ").includes("hid") && !m.target.classList.contains("hid")) lost.add(m.target.dataset.key); } });
+		mo.observe(document.querySelector("#s3-labels"), { subtree: true, attributes: true, attributeFilter: ["class"], attributeOldValue: true });
+		const hidden = document.querySelectorAll("#s3-labels .s3-lbl.hid").length;
+		document.querySelector("#s3-metric")?.click();
+		await new Promise((r) => setTimeout(r, 1500)); mo.disconnect();
+		return JSON.stringify({ hidden, mutations: n, lost: [...lost].slice(0, 6), lostN: lost.size }); })()`));
+	for (let i = 0; i < 3; i++) await ev(`(document.querySelector("#s3-metric")?.click(), true)`); // (memory, net rx, disk write, back to CPU)
+	await ev(`(document.querySelector("#s3-labels-btn")?.click(), true)`); await wait(400); // (off -> auto)
+	check("P3 T4 (C-3): a redraw never un-hides a hidden label, even for a frame (labels off, a metric change)", flick.hidden > 0 && flick.mutations > 0 && flick.lostN === 0, J4(flick));
 	// -- a forced WebGL failure (getContext answers null for webgl and webgl2; the 2D canvases still work): the callout, and the table ---
 	// (with the band at full height the fleet table has stepped aside: the failure gives it back, so "the table below" is true)
 	await go(`${base}#theme=dark&tab=fleet`, 2500);
