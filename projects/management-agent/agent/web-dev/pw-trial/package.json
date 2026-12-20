@@ -1,9 +1,0 @@
-{
-  "name": "pw-trial",
-  "private": true,
-  "type": "module",
-  "description": "Time-boxed trial: can Playwright Test replace the hand-written CDP browser suites? Not used by the real tests.",
-  "devDependencies": {
-    "@playwright/test": "1.66.1"
-  }
-}

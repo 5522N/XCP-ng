@@ -1,0 +1,14 @@
+{
+  "name": "console-pw",
+  "private": true,
+  "type": "module",
+  "description": "DEV ONLY: Playwright Test port of the console's browser checks (ui-test.mjs, scene3d-test.mjs). See PORTING.md.",
+  "scripts": {
+    "test": "playwright test",
+    "list": "playwright test --list",
+    "parity": "node tools/parity.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
