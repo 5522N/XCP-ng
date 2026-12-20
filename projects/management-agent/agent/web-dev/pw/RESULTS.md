@@ -1,3 +1,6 @@
+> **Historical record of the trial (branch `trial/playwright`).** The folder is now `web-dev/pw/`; the trial's specs named below
+> were replaced in stage 1 of the port by `specs/ui/t0-*` and `specs/3d/t0-*` with named checks. See PORTING.md.
+
 # Playwright trial: results (2026-12-20)
 
 A time-boxed trial on branch `trial/playwright`. The question was whether Playwright Test can replace the hand-written CDP suites

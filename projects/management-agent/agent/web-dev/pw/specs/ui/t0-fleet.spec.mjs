@@ -1,5 +1,5 @@
 // t0-fleet.spec.mjs: ui-test.mjs part 1, its first fleet checks (rows, keyboard cursor and inspector, search, the security
-// counter): lines ~115-133 of ui-test.mjs at c26604b+. Ported in the trial, retrofitted to named checks in stage 1.
+// counter): lines ~115-133 of ui-test.mjs (as last changed at 142db0a). Ported in the trial, retrofitted to named checks in stage 1.
 // Each chain of checks that needs the previous one's state is ONE test on its own fresh page; each original check keeps its
 // exact name and condition; fixed waits after a key became checkPoll.
 import { test, mockChecks } from "../../lib/fixtures.mjs";

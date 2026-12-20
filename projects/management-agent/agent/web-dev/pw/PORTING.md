@@ -75,6 +75,12 @@ test("Task 20: two guests of one name are two chips …", mockChecks(
   `h.keyMod`; `Page.bringToFront` → `page.bringToFront()`; anything else → `await page.context().newCDPSession(page)`.
 - A second tab: `const b = await h.t25tab()` (a page of the same context: same storage as one Chrome profile). Its
   exceptions and console errors land in `problems` labelled `tab B`.
+- **Ruling (stage 1): under Playwright every page reads `document.visibilityState === "visible"`, the one in front or not**
+  (measured: A and B both visible, both schedulers running, after `t25front` either way). The old runner's background tab
+  was probably hidden and throttled; `t25front` existed to give a tab full-rate timers (the 300 ms draft save), and no check
+  in lines 5849-6924 asserts a hidden background tab. So `t25front` stays (it also gives the tab focus), and nothing more is
+  needed. A check that needs a HIDDEN page (the mock seams that dispatch `visibilitychange` do this themselves) emulates it
+  explicitly and says so.
 - The served console (part 2 of each suite): the `served` fixture starts `serve-dev.mjs` once per WORKER on a free loopback
   port (`served.url("/")`). mock-api.js keeps state (sends, transcripts, archive, explanations), so it is never shared
   between workers; within one worker the state carries from test to test, exactly as it did through the old part 2. Put a
@@ -101,41 +107,60 @@ Both projects drive the installed Google Chrome: no browser download is needed. 
 ### The parity tool
 
 ```sh
-node tools/parity.mjs                                             # whole port, one count per check site
-node tools/parity.mjs --range ui-test.mjs:3756-6126 --pw 'specs/ui/p3-'   # package 3's slice
-node tools/parity.mjs --log ui=<old ui log> --log 3d=<old 3d log>  # exact counts from a full old run
+node tools/parity.mjs                                                      # the whole port against tools/baseline.json
+node tools/parity.mjs --range ui-test.mjs:3756-6126 --pw 'specs/ui/p3-'    # package 3's slice
+node tools/parity-selftest.mjs                                             # the gate's own proof (no browser)
 ```
 
-It reads every `check(`/`styleCheck(` site of the old suites (template names become patterns) and every test's declared
-checks (`playwright test --list --reporter=json`), and prints `MISSING`, `SHORT` (fewer than the old count), `OVER` (more,
-with `--log`) and `EXTRA` (a name no old check has); exit code = the number of differences. Three failure-only sites (a
-`t3section` that aborted, a page that never polled, the add-on load's catch) are listed apart.
+`tools/baseline.json` holds, for every PASS/FAIL line of a full old run (1,082 lines), the EXACT printed name and the old
+site (file and line) it came from. The tool compares those names, as a multiset, with every test's declared checks
+(`playwright test --list --reporter=json`): a loop's variants count one by one ("memory (dark): …" and "memory (light): …"),
+and a name printed twice must be declared twice. It prints `MISSING`, `SHORT` (declared fewer times than printed), `OVER`
+(more), `EXTRA` (a name the old run never printed) and `OUTSIDE` (a check of another range in this slice's specs); exit code
+= the number of differences. `--range` selects by the OLD line, so a package checks exactly its own slice. Three
+failure-only sites (a `t3section` that aborted, a page that never polled, the add-on load's catch) are never expected.
+`tools/parity-selftest.mjs` shows the gate failing on a dropped loop variant, a renamed check, missing page tests and a
+check ported into the wrong package, and passing an exact port.
+
+**The baseline is pinned** to the old suites as last changed at 142db0a (this branch's base is dfd9347). Phase 3 builders
+are still adding checks to `scene3d-test.mjs` (and may to `ui-test.mjs`): after a rebase that changes the old suites, rerun
+them (copies with their fixed ports moved), regenerate with `node tools/parity.mjs --write-baseline --log ui=<ui log>
+--log ui:richtext-page-test.mjs=<log> --log ui:chartblock-page-test.mjs=<log> --log 3d=<3d log>`, and re-derive the
+package ranges below (the line numbers move). `--static` still compares against the sources alone (one count per site).
 
 ## Baseline (stage 1, 2026-12-20)
 
-- A full old run at this branch's base (the runners copied with their fixed ports moved, nothing else changed) passed:
-  `ui-test.mjs` printed **864** checks (806 sites; loops add 58) in 59 min, `scene3d-test.mjs` **161** (159 sites) in 11 min,
-  both with other agents' Chrome running. The page tests were not run (55 sites, counted statically).
-- `tools/parity.mjs --log ui=… --log 3d=…` matched every printed line to a site: no unknown line, no site that never ran.
-- So the port's target is **1,080 checks** (864 + 161 + 55). Done in stage 1: 61 (49 ui, 12 3D), plus the mock-up
+- A full old run at this branch's base (the runners copied with their fixed ports moved, nothing else changed):
+  `ui-test.mjs` printed **864** checks (806 sites; loops add 58), ALL PASS, in 59 min; `scene3d-test.mjs` **161** (159
+  sites), ALL PASS, in 11 min; `richtext-page-test.mjs` 35 (33 sites), all pass; `chartblock-page-test.mjs` 22, **3 FAIL
+  at the base, twice in a row** (a pre-existing failure, not the port's: the chart stays "empty", its axis tick is blank,
+  the legend check fails; the harness runs the browser in a non-UTC zone). Other agents' Chrome was running throughout.
+- Every printed line matched a site of its own suite; every site printed at least once. That is `tools/baseline.json`.
+- So the port's target is **1,082 checks** (864 + 161 + 35 + 22). Done in stage 1: 61 (49 ui, 12 3D), plus the mock-up
   problems check per test.
-- Speed of the ported sample (18 tests, 79 check lines) at 8 / 12 / 15 workers: 12.3-12.6 s / 11.6-12.2 s / 11.7-12.7 s.
-  The sample is bounded by its longest test (true idle, about 7 s), so more workers cannot show here; measure again when a
-  package's specs give a long queue (each Chrome worker takes about 0.9 GB; the Mac has 24 logical CPUs).
+- Speed of the ported sample repeated six times (108 tests, 474 check lines), interleaved 8, 12, 15, 8, 12, 15 workers:
+  45.8 / 38.7 / 36.6 s, then 46.3 / 39.9 / 37.0 s; 474 of 474 checks passed in every run. The 60-VM frame work stayed
+  3.5-4.4 ms at 8 workers, 3.6-5.0 ms at 12 and 3.8-4.7 ms at 15 (limit 16 ms). So 12 workers is about 15 % faster than
+  8 and 15 about 20 %, with no loss seen; other agents' load rose from 2 to 30 during the runs. Each Chrome worker takes
+  about 0.9 GB. Recommendation: keep 8 as the default (the owner's), use `--workers=12` for whole-port runs; measure again
+  on the full port.
 
 ## The four work packages
 
-Sizes: check sites (static; loops add a few at run time), lines to port, and an effort score of lines + 2 x checks (3D lines
-x 1.3: waits and pixels). The trial's checks already count as done. Estimated effort per package: about 3-5 hours of agent
+Sizes: printed checks (the baseline), lines to port, and an effort score of lines + 2 x checks (3D lines x 1.3: waits and
+pixels). The trial's checks already count as done. Estimated effort per package: about 3-5 hours of agent
 time with self-review, low confidence (the trial ported the easiest 61 checks at about 2 a minute; the later Atlas sections
 are denser: multi-tab, viewport changes, mock seams).
 
 | Package | Old lines | Check sites (left) | Effort score | Spec files |
 |---|---|---|---|---|
-| P1 | ui-test.mjs 94-1552 and 6922-7105 (part 2, served); richtext-page-test.mjs; chartblock-page-test.mjs | 397 (347) | ~2,560 | `specs/ui/p1-*.spec.mjs` |
-| P2 | ui-test.mjs 1553-3755 | 195 | ~2,640 | `specs/ui/p2-*.spec.mjs` |
-| P3 | ui-test.mjs 3756-6126 | 208 | ~2,800 | `specs/ui/p3-*.spec.mjs` |
-| P4 | ui-test.mjs 6127-6921; scene3d-test.mjs (all) | 61 + 159 (207) | ~2,590 | `specs/ui/p4-*.spec.mjs`, `specs/3d/p4-*.spec.mjs` |
+| P1 | ui-test.mjs 94-1552 and 6922-7105 (part 2, served); richtext-page-test.mjs | 355 + 35 (340 left) | ~2,340 | `specs/ui/p1-*.spec.mjs` |
+| P2 | ui-test.mjs 1553-3755; chartblock-page-test.mjs | 206 + 22 | ~2,860 | `specs/ui/p2-*.spec.mjs` |
+| P3 | ui-test.mjs 3756-6126 | 227 | ~2,830 | `specs/ui/p3-*.spec.mjs` |
+| P4 | ui-test.mjs 6127-6921; scene3d-test.mjs (all) | 76 + 161 (224 left) | ~2,620 | `specs/ui/p4-*.spec.mjs`, `specs/3d/p4-*.spec.mjs` |
+
+(Check counts are the lines the old run PRINTED, from the baseline. P1 has the most checks but the shortest code per check;
+its early sections are long chains with few loads, which is where its time goes.)
 
 Line 6923 (`mock-up: no exceptions or console errors`) is the framework's per-test check: nobody ports it. A package
 creates only its own spec files (and helper modules named `specs/<project>/<package>-*.mjs`); `lib/` and `tools/` change
@@ -145,10 +170,11 @@ two packages is reported to the lead, who adds it to `lib/ui-helpers.mjs`.
 Not ported (Node tests, no browser): `scene3d-layout-test.mjs` (pure layout), `mock-sim-test.mjs` (node:test fake timers),
 `units-test.mjs` and the other `*-units-test.mjs`. They stay as they are; Playwright would add start-up cost and nothing else.
 
-### P1: the classic sections, part 2, the page tests
+### P1: the classic sections, part 2, the richtext page test
 
 `specs/ui/p1-*`. Most sections here are LONG CHAINS on one page from the old runner's first years; cut them at their real
-preconditions. Done already (t0): lines ~115-211 except 162-166 (collect 409/429), 232-300, 322-330.
+preconditions. Some of lines 115-330 are done already (t0); the exact list of what is left is
+`node tools/parity.mjs --range ui-test.mjs:94-1552 --range ui-test.mjs:6922-7105 --range richtext-page-test.mjs:1-262`.
 
 | Lines | Checks | Section | Starts with |
 |---|---|---|---|
@@ -163,12 +189,12 @@ preconditions. Done already (t0): lines ~115-211 except 162-166 (collect 409/429
 | 1244-1371 | 21 | Atlas Task 1: theme, theme cycle, colour maths (`atlas categories: …(worst …)`: runtime values in the name) | continues from 1141; own load 1273 |
 | 1372-1552 | 10 | Task 7: the Intersect style audit (`styleCheck`), screenshots | continues; own load 1444 |
 | 6922-7105 | 40 | part 2: the real modules under the production CSP (`served`; serial in one file; the CSP pair, sign-out, seam imports) | `served.url("/")` |
-| richtext-page-test.mjs | 33 | its own page under the CSP (serves its own page: give it a free port, never a fixed one) | |
-| chartblock-page-test.mjs | 22 | the same | |
+| richtext-page-test.mjs | 35 | its own page under the CSP (it serves its own page: use a free port, never a fixed one) | |
 
 ### P2: Atlas phase 1 Tasks 3-6, phase 2 Tasks 9-11, final review A/B, Tasks 16, 18, 19, 23
 
-`specs/ui/p2-*`. Mostly `t3section` blocks: one test each.
+`specs/ui/p2-*`. Mostly `t3section` blocks: one test each. Also `chartblock-page-test.mjs` (22 checks, its own page under
+the CSP on a free port; three of its checks FAIL at the base, see Baseline: port them as they are and report).
 
 | Lines | Checks | Section | Starts with |
 |---|---|---|---|
@@ -227,4 +253,5 @@ preconditions. Done already (t0): lines ~115-211 except 162-166 (collect 409/429
 1. `node tools/parity.mjs --range <its ranges> --pw '<its spec prefix>'` prints `parity: OK for the selected slice`.
 2. `npx playwright test <its specs>` passes twice in a row at 8 workers, with no retries.
 3. The same specs pass with `--repeat-each=3` (flakes show up there, not in one run).
-4. The lead runs the whole-port parity against a full old run's logs (`--log ui=… --log 3d=…`) before merging.
+4. The lead runs the whole-port parity (`node tools/parity.mjs`, no range) before merging, after regenerating the baseline
+   if the old suites changed in a rebase.

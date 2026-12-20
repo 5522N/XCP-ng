@@ -2,29 +2,37 @@
 // parity.mjs: DEV ONLY. The port's gate: does every check of the old CDP suites exist in the Playwright specs, with nothing
 // dropped and nothing invented? It compares check NAMES (the exact string the old runner printed after "PASS ").
 //
-//   node tools/parity.mjs                                  static: every check( site of the old suites vs the specs' declared checks
-//   node tools/parity.mjs --log ui=old-ui.log --log 3d=old-3d.log   runtime: the names a full old run printed (PASS/FAIL lines),
-//                                                          each log named with the Playwright project its suite belongs to
-//   node tools/parity.mjs --range ui-test.mjs:1573-2400 --pw 'specs/ui/p2-'   one work package's slice
-//   node tools/parity.mjs --list-json list.json            read a saved `playwright test --list --reporter=json` instead of running it
-//   node tools/parity.mjs --verbose                        also print every matched key with its counts
+// THREE MODES
+//   node tools/parity.mjs                                   BASELINE (the gate; default when tools/baseline.json exists): the
+//                                                           EXACT names a full old run printed, as a multiset, against the
+//                                                           specs' declared checks. A loop's variants count one by one
+//                                                           ("memory (dark): …" and "memory (light): …" are two names).
+//   node tools/parity.mjs --range ui-test.mjs:3756-6126 --pw 'specs/ui/p3-'   one work package's slice of the baseline
+//   node tools/parity.mjs --static                          every check( site counted once (template names as patterns):
+//                                                           only a lower bound, for when no baseline fits the suites
+//   node tools/parity.mjs --log ui=<ui log> --log ui:richtext-page-test.mjs=<log> --log 3d=<3d log>   counts per site from logs
+//   node tools/parity.mjs --write-baseline --log …          (re)write tools/baseline.json from full old-run logs, one --log per
+//                                                           suite; refuses a log line that matches no check site
+//   --list-json <file>  read a saved `playwright test --list --reporter=json` instead of running it; --verbose (static/log modes)
 //
 // OLD SIDE. The old suites are parsed statically: every `check(` and `styleCheck(` call whose first argument is a string
-// literal ("…", '…' or a template `…${x}…`). A site is a KEY: an exact name ("=name"; the same literal at two sites is one key
-// counted twice) or, for a template, a pattern ("~file:line", each ${…} a wildcard). Sites whose second argument is the
-// literal `false` only report a failure (a section that aborted, a page that never polled, a failed add-on load) and are
-// listed apart, never as missing.
-// With --log, the expected COUNT of each key is how often a full old run printed it (each log line is matched to its site:
-// the longest exact name followed by end of line or " · detail", else the template whose pattern matches the shortest
-// prefix). Without --log, each site counts once (a check in a loop is a lower bound) and the Playwright side needs at least that.
+// literal ("…", '…' or a template `…${x}…`), with its line. Sites whose second argument is the literal `false` only report a
+// failure (a section that aborted, a page that never polled, a failed add-on load): never expected. A log line is matched to
+// a site of ITS OWN suite (the longest exact name followed by end of line or " · detail", else the template whose pattern
+// matches the shortest prefix); its exact printed name goes into the baseline with that site's file and line, so --range
+// selects by the old line.
 //
 // PLAYWRIGHT SIDE. Each test's checks are its annotations of type "check" (lib/fixtures.mjs checks(...)), read from
 // `playwright test --list --reporter=json`. At run time the fixture also enforces that exactly the declared names ran.
 // Names that start "pw self-test:" are the framework's own and are left out. The mock-up's "no exceptions or console errors"
-// is asserted per test in the port (it was once per run): it needs at least one, not an equal count.
+// is asserted per test in the port (it was once per run): it needs at least one, never "too many".
 //
-// Exit code: the number of missing plus extra keys (0 = parity for the selected slice).
-import { readFileSync, existsSync } from "node:fs";
+// REPORT (baseline mode): MISSING (never declared), SHORT (declared fewer times than printed), OVER (more; only when the
+// slice's specs are selected with --pw, or no --range), EXTRA (a name the old run never printed), OUTSIDE (with --range and
+// --pw: a name of another range declared in this slice's specs).
+// Exit code: the number of differences (0 = parity for the selected slice). tools/parity-selftest.mjs proves the gate fails
+// on a dropped loop variant, a renamed check, a missing page test and a check ported into the wrong package.
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,7 +46,9 @@ const SELF = /^pw self-test:/;
 
 const args = process.argv.slice(2);
 const opt = (k) => { const out = []; for (let i = 0; i < args.length; i++) if (args[i] === k) out.push(args[++i]); return out; };
-const LOGS = opt("--log").map((l) => { const m = /^(ui|3d)=(.+)$/.exec(l); if (!m) throw new Error(`--log <ui|3d>=<file> (got ${l})`); return { project: m[1], file: m[2] }; }), RANGES = opt("--range").map((r) => { const m = /^(.+):(\d+)-(\d+)$/.exec(r); if (!m) throw new Error(`--range file:from-to (got ${r})`); return { file: m[1], from: +m[2], to: +m[3] }; });
+// --log <project>[:<suite>]=<file>: the log of one old suite (default ui-test.mjs for ui, scene3d-test.mjs for 3d). Its lines are
+// matched against THAT suite's sites only: the page tests and ui-test share some names (Task 15 runs the richtext checks again).
+const LOGS = opt("--log").map((l) => { const m = /^(ui|3d)(?::([\w.-]+\.mjs))?=(.+)$/.exec(l); if (!m) throw new Error(`--log <ui|3d>[:<suite.mjs>]=<file> (got ${l})`); return { project: m[1], suite: m[2] ?? (m[1] === "ui" ? "ui-test.mjs" : "scene3d-test.mjs"), file: m[3] }; }), RANGES = opt("--range").map((r) => { const m = /^(.+):(\d+)-(\d+)$/.exec(r); if (!m) throw new Error(`--range file:from-to (got ${r})`); return { file: m[1], from: +m[2], to: +m[3] }; });
 const PWF = opt("--pw").map((s) => new RegExp(s)), LIST = opt("--list-json")[0], VERBOSE = args.includes("--verbose");
 
 // ---- old side: a small scanner for the first argument of check( -----------------------------------------------------------
@@ -126,9 +136,79 @@ function pwChecks() {
 	return out;
 }
 
+// ---- baseline: the exact names a full old run printed, with their sites ------------------------------------------------------
+const BASELINE = join(PW, "tools", "baseline.json");
+/** The exact printed name of a log line's rest: the site's literal, or for a template the shortest prefix its pattern matches. */
+function nameOf(sites, text) {
+	let best = null;
+	for (const s of sites) if (s.name !== null && (text === s.name || text.startsWith(`${s.name} · `))) if (!best || s.name.length > best.name.length) best = s;
+	if (best) return { site: best, name: best.name };
+	const cands = [text]; let k = -1; while ((k = text.indexOf(" · ", k + 1)) !== -1) cands.push(text.slice(0, k)); cands.sort((a, b) => a.length - b.length);
+	for (const t of cands) for (const s of sites) if (s.re && s.re.test(t)) return { site: s, name: t };
+	return null;
+}
+if (args.includes("--write-baseline")) {
+	// One entry per PASS/FAIL line of the given logs: { project, file, line, name }. Refuses a line that matches no site.
+	const entries = [], unknown = [], printed = new Set();
+	for (const { project, suite, file } of LOGS) {
+		const sites = sitesOf(suite);
+		for (const line of readFileSync(file, "utf8").split("\n")) {
+			const m = /^(PASS|FAIL) (.*)$/.exec(line); if (!m) continue;
+			if (/^\S.*: \d+ failure\(s\)$/.test(m[2])) continue; // a runner's summary line ("chartblock page: 3 failure(s)"), not a check
+			const r = nameOf(sites, m[2]);
+			if (!r) { unknown.push(`${project}: ${m[2].slice(0, 160)}`); continue; }
+			if (r.site.failureOnly) continue;
+			entries.push({ project, file: r.site.file, line: r.site.line, name: r.name }); printed.add(`${r.site.file}:${r.site.line}`);
+		}
+	}
+	for (const u of unknown) console.log(`unknown log line: ${u}`);
+	for (const [project, files] of Object.entries(SUITES)) for (const s of files.filter((f) => existsSync(join(DEV, f))).flatMap(sitesOf)) if (!s.failureOnly && !printed.has(`${s.file}:${s.line}`)) console.log(`note: never printed by the logs: ${s.file}:${s.line} · ${s.display.slice(0, 120)}`);
+	if (unknown.length) { console.log("baseline NOT written: unknown lines"); process.exit(1); }
+	// The commit that last changed the old suites: the ranges and names are pinned to it (a rebase that changes them needs a new baseline).
+	const base = execFileSync("git", ["log", "-1", "--format=%h", "--", ...Object.values(SUITES).flat().map((f) => join(DEV, f))], { cwd: PW, encoding: "utf8" }).trim();
+	writeFileSync(BASELINE, JSON.stringify({ note: "The names a full old run printed (tools/parity.mjs --write-baseline); regenerate after the old suites change (a rebase).", head: base, logs: LOGS.map((l) => `${l.project}:${l.suite}=${basename(l.file)}`), counts: Object.fromEntries(Object.keys(SUITES).map((p) => [p, entries.filter((e) => e.project === p).length])), entries }, null, 0).replace(/\},\{/g, "},\n{") + "\n");
+	console.log(`baseline written: ${entries.length} entries (${Object.keys(SUITES).map((p) => `${p} ${entries.filter((e) => e.project === p).length}`).join(", ")}) → ${BASELINE}`);
+	process.exit(0);
+}
+
 // ---- compare, per project -----------------------------------------------------------------------------------------------
-const pw = pwChecks();
+const pw = args.includes("--write-baseline") ? [] : pwChecks();
 let bad = 0;
+const useBaseline = !args.includes("--static") && !LOGS.length && existsSync(BASELINE);
+const bump = (m, k, n = 1) => m.set(k, (m.get(k) ?? 0) + n);
+if (useBaseline) {
+	// EXACT names as a multiset: each printed name must be declared as often as the old run printed it (loop variants included).
+	const B = JSON.parse(readFileSync(BASELINE, "utf8"));
+	for (const project of Object.keys(SUITES)) {
+		const ents = B.entries.filter((e) => e.project === project);
+		const inR = (e) => !RANGES.length || RANGES.some((r) => basename(r.file) === e.file && e.line >= r.from && e.line <= r.to);
+		const wantAll = new Map(), wantR = new Map(), where = new Map();
+		for (const e of ents) { bump(wantAll, e.name); if (inR(e)) { bump(wantR, e.name); if (!where.has(e.name)) where.set(e.name, new Set()); where.get(e.name).add(`${e.file}:${e.line}`); } }
+		const have = new Map(), haveAt = new Map();
+		for (const c of pw.filter((x) => x.project === project && !SELF.test(x.name))) { bump(have, c.name); if (!haveAt.has(c.name)) haveAt.set(c.name, []); haveAt.get(c.name).push(c.where); }
+		const strict = !RANGES.length || PWF.length > 0; // with a range but no --pw filter, other packages' specs are in `have`
+		const out = []; let wantN = 0, ported = 0;
+		for (const [n, need] of wantR) {
+			const got = have.get(n) ?? 0, perTest = PER_TEST.has(n);
+			wantN += need; ported += Math.min(got, need);
+			const at = [...where.get(n)].join(", ");
+			if (got === 0) out.push(`   MISSING ${at} · ${n}${need > 1 ? ` (printed ${need}x)` : ""}`);
+			else if (got < need && !perTest) out.push(`   SHORT   ${at} · ${n} · declared ${got}, printed ${need}`);
+			else if (strict && got > need && !perTest) out.push(`   OVER    ${at} · ${n} · declared ${got}, printed ${need} (${haveAt.get(n).join(", ")})`);
+		}
+		for (const [n] of have) {
+			if (wantR.has(n)) continue;
+			if (!wantAll.has(n)) out.push(`   EXTRA   ${haveAt.get(n).join(", ")} · ${n} (the old run printed no such name)`);
+			else if (RANGES.length && PWF.length) out.push(`   OUTSIDE ${haveAt.get(n).join(", ")} · ${n} (an old check outside the selected range)`);
+		}
+		console.log(`== ${project} (${SUITES[project].join(", ")}) baseline ${B.head}${RANGES.length ? ` range ${RANGES.map((r) => `${r.file}:${r.from}-${r.to}`).join(" ")}` : ""}${PWF.length ? ` specs /${PWF.map((r) => r.source).join("|")}/` : ""}`);
+		console.log(`   old: ${wantN} checks printed (${wantR.size} names); ported ${ported} (${wantN ? ((100 * ported) / wantN).toFixed(1) : "0"} %)`);
+		for (const l of out) console.log(l);
+		bad += out.length;
+	}
+	console.log(bad ? `parity: ${bad} differences` : "parity: OK for the selected slice");
+	process.exit(Math.min(bad, 255));
+}
 for (const [project, files] of Object.entries(SUITES)) {
 	const all = files.filter((f) => existsSync(join(DEV, f))).flatMap(sitesOf);
 	const sites = all.filter((s) => !s.failureOnly);
@@ -138,9 +218,10 @@ for (const [project, files] of Object.entries(SUITES)) {
 	const logs = LOGS.filter((l) => l.project === project);
 	if (logs.length) {
 		const unknown = new Map();
-		for (const { file } of logs) for (const line of readFileSync(file, "utf8").split("\n")) {
+		for (const { file, suite } of logs) for (const line of readFileSync(file, "utf8").split("\n")) {
 			const m = /^(PASS|FAIL) (.*)$/.exec(line); if (!m) continue;
-			const k = resolve(all, m[2], true);
+			if (/^\S.*: \d+ failure\(s\)$/.test(m[2])) continue;
+			const k = resolve(all.filter((x) => x.file === suite), m[2], true);
 			if (!k) { unknown.set(m[2], (unknown.get(m[2]) ?? 0) + 1); continue; }
 			if (!keyed.has(k)) continue; // a failure-only site (listed below)
 			const w = want.get(k) ?? { count: 0, sites: keyed.get(k) }; w.count++; want.set(k, w);

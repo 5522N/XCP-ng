@@ -6,7 +6,7 @@
 //   const h = uiHelpers(con, { context });       con from the `con` fixture, context from Playwright's `context` fixture
 //   h.viewNow(), h.blur(), h.keyMod("k", 4) …
 //
-// Families and their lines in ui-test.mjs (at c26604b+, this branch's base): dockW (351), t3 (1556-1573), t5 (2169-2171),
+// Families and their lines in ui-test.mjs (as last changed at 142db0a; this branch's base is dfd9347): dockW (351), t3 (1556-1573), t5 (2169-2171),
 // t9 (2495-2508), t23 (3038-3063), t16 (3358-3362), t11 (3489-3498), t20 (4872-4887), t22 (5029-5031), t24 (5676-5697),
 // t25 (5857-5904). Not here: helpers used inside one package only (port them in that package's spec files), and
 // t3section(name, fn), which becomes a test of its own (its "<name>: aborted" line only ever reported a failure: in the port

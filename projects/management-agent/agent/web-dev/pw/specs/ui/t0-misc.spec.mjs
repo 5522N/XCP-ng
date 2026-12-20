@@ -24,8 +24,10 @@ test("a view change keeps the selection; a network chip opens the inspector", mo
 	await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`);
 	await expect.poll(inspTitle).toBe("db-01"); // (the runner's 400 ms settle)
 	await ev(`document.querySelector('.tabs [data-tab="network"]').click(), true`);
-	// A "keeps" check (trial RESULTS.md: settle first, then assert once): wait until the network view is on show, then read both.
+	// A "keeps" check (PORTING.md rule 5: settle first, then assert once): wait until the network view is on show, then keep the
+	// runner's 800 ms so that a late repaint which would drop the selection has had its chance, then read both once.
 	await expect.poll(() => ev(`(() => { const r = document.querySelector("#tab-network").getBoundingClientRect(); return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + 60)?.closest("#tab-network")); })()`)).toBe(true);
+	await con.wait(800); // measures: the old runner's settle after the view change
 	check("switching view keeps the inspector in the dock", (await inspTitle()) === "db-01" && (await ev(`(() => { const r = document.querySelector("#tab-network").getBoundingClientRect(); return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + 60)?.closest("#tab-network")); })()`)) === true);
 	await ev(`[...document.querySelectorAll("#tab-network .vm-chip")].find((b) => b.textContent.startsWith("web-02")).click(), true`);
 	await checkPoll("a network chip opens the inspector (an explicit open: the dock switches to Inspector)", async () => (await inspTitle()) === "web-02" && /\d+ \/ 29/.test(await ev(`document.querySelector(".insp-nav .label").textContent`)) && (await con.dockMode()) === "inspector" && (await con.paneShown("insp-dock")) === true, true);
