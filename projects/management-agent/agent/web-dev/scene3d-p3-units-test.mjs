@@ -272,5 +272,64 @@ if (HOST) {
 	check("fix 2: the plate sentence (card, summary) carries the level words", /CPU 2 66 °C ▲ fault/.test(HOST.plateSentence(lv)) && /CPU 1 54 °C ▲ attention/.test(HOST.plateSentence(lv)), HOST.plateSentence(lv));
 }
 
+// ---- Atlas phase 3 Task 4 (P3-3): presets, the motion easing, the hover tooltip's words, the list's rows and filter ------------------
+// The pure parts of the interaction live in scene3d-look.js: the preset cycle of key P (Front -> Angle -> Top), the console's motion
+// easing cubic-bezier(.2,0,0,1) that the camera's 620 ms tween and the 750 ms ring follow, the tooltip's parts (name, power, the metric
+// with its age, issue) and the list's rows and filter. The pointer's own spot is a hard obstacle for EVERY label (the hovered guest's
+// own label included), so no label can appear under the pointer and end the hover that showed it (known flake C-3).
+if (LOOK) {
+	const { PRESETS, nextPreset, motionEase, tipParts, listEntry, listFilter } = LOOK;
+	check("T4: PRESETS are front, angle, top in the buttons' order", J(PRESETS) === J(["front", "angle", "top"]), J(PRESETS));
+	check("T4: nextPreset cycles Front -> Angle -> Top -> Front (key P); from no preset (the owner orbited away) it starts at Front",
+		fn(nextPreset) && nextPreset("front") === "angle" && nextPreset("angle") === "top" && nextPreset("top") === "front" && nextPreset(null) === "front" && nextPreset("bogus") === "front",
+		fn(nextPreset) ? J(["front", "angle", "top", null].map(nextPreset)) : "missing");
+	if (fn(motionEase)) {
+		const xs = Array.from({ length: 101 }, (_, i) => motionEase(i / 100));
+		check("T4: motionEase is cubic-bezier(.2,0,0,1): 0 at 0, 1 at 1, never decreasing, clamped outside 0..1",
+			motionEase(0) === 0 && motionEase(1) === 1 && xs.every((v, i) => i === 0 || v >= xs[i - 1] - 1e-9) && motionEase(-1) === 0 && motionEase(2) === 1, J(xs.filter((_, i) => i % 10 === 0).map((v) => v.toFixed(3))));
+		// The curve's reference values (solved independently: x(s) = 0.6 s (1-s)^2 + s^3 ... at s where x = t, y(s) = 3 s^2 (1-s) + s^3).
+		const ref = (t) => { let lo = 0, hi = 1; for (let i = 0; i < 60; i++) { const s = (lo + hi) / 2, x = 3 * 0.2 * s * (1 - s) ** 2 + s ** 3; if (x < t) lo = s; else hi = s; } const s = (lo + hi) / 2; return 3 * s * s * (1 - s) + s ** 3; };
+		check("T4: motionEase matches the curve within 0.001 (a fast start, a long settle: 0.25 -> about 0.61)", [0.1, 0.25, 0.5, 0.75, 0.9].every((t) => Math.abs(motionEase(t) - ref(t)) < 1e-3) && motionEase(0.25) > 0.6,
+			J([0.1, 0.25, 0.5, 0.75, 0.9].map((t) => [motionEase(t).toFixed(4), ref(t).toFixed(4)])));
+	} else check("T4: motionEase exists", false, "missing");
+	if (fn(tipParts)) {
+		const r1 = row("cache-01", {}, { units: { watched: [{ unit: "redis.service", active: "failed" }], failed: [] } });
+		const s1 = sample({ cpu: 24 }, 40_000), st1 = blockState(r1, s1, NOW, "cpu");
+		const t1 = tipParts(r1, st1, s1, NOW, "cpu");
+		check("T4: tipParts: name, power word, the metric with its age (under a minute in seconds), the issue's glyph and word",
+			t1?.name === "cache-01" && t1.power === "running" && t1.metric === "cpu 12 % · 40 s old" && t1.issue === "▼ service down" && t1.level === "fault", J(t1));
+		const s2 = sample({ cpu: 4 }, 250_000), t2 = tipParts(row("web-01"), blockState(row("web-01"), s2, NOW, "cpu"), s2, NOW, "cpu");
+		check("T4: tipParts: an age past a minute in whole minutes (4 min old), and no issue says \"no issue\"", t2?.metric === "cpu 2.0 % · 4 min old" && t2.issue === "no issue" && t2.level === null, J(t2));
+		const t3 = tipParts(row("dns-01"), blockState(row("dns-01"), null, NOW, "cpu"), null, NOW, "cpu");
+		check("T4: tipParts: no sample is \"no sample\" (never 0, never an age it does not have)", t3?.metric === "cpu no sample", J(t3));
+		const sOld = sample({ cpu: 4 }, 900_000), t4 = tipParts(row("web-02"), blockState(row("web-02"), sOld, NOW, "cpu", { limitMs: 600_000 }), sOld, NOW, "cpu");
+		check("T4: tipParts: a sample past the drawing limit is \"no sample\" with the last sample's age", t4?.metric === "cpu no sample · last sample 15 min old", J(t4));
+		const rh = row("legacy-01", { power_state: "Halted" }), t5 = tipParts(rh, blockState(rh, null, NOW, "cpu"), null, NOW, "cpu");
+		check("T4: tipParts: a halted guest says halted and no reading", t5?.power === "halted" && t5.metric === "no reading while halted", J(t5));
+		const sm = sample({ free: 1024 }, 20_000), rm = row("web-04"), t6 = tipParts(rm, blockState(rm, sm, NOW, "mem"), sm, NOW, "mem");
+		check("T4: tipParts: memory carries its share (mem 3072 MiB · 75 % · 20 s old)", t6?.metric === "mem 3072 MiB · 75 % · 20 s old", J(t6));
+		const sn = { at: NOW - 30_000, none: true }, t7 = tipParts(row("web-05"), blockState(row("web-05"), sn, NOW, "cpu"), sn, NOW, "cpu");
+		check("T4: tipParts: an empty answer is \"no sample\" (no age: it carries no figure)", t7?.metric === "cpu no sample", J(t7));
+	} else check("T4: tipParts exists", false, "missing");
+	if (fn(listEntry) && fn(listFilter)) {
+		const rows = [row("web-01"), row("web-04"), row("cache-01", {}, { units: { watched: [{ unit: "redis.service", active: "failed" }], failed: [] } }), row("legacy-01", { power_state: "Halted" })];
+		const ss = [sample({ cpu: 0 }), sample({ cpu: 200 }), sample({ cpu: 24 }), null];
+		const es = rows.map((r, i) => listEntry(r, blockState(r, ss[i], NOW, "cpu"), ss[i], NOW, "cpu"));
+		check("T4: listEntry: one entry per guest keyed by uuid, with name, power, the reading and its age, the issue",
+			es.every((e, i) => e.uuid === rows[i].uuid) && es[0].reading === "cpu 0 % · 30 s old" && es[1].reading === "cpu 100 % · 30 s old" && es[2].issue === "▼ service down" && es[3].power === "halted" && es[3].reading === "no reading while halted",
+			J(es));
+		check("T4: listFilter: case-insensitive, every word must match a field (name, power, reading or issue); empty query keeps all",
+			listFilter(es, "").length === 4 && J(listFilter(es, "WEB").map((e) => e.name)) === J(["web-01", "web-04"]) && J(listFilter(es, "halted").map((e) => e.name)) === J(["legacy-01"])
+			&& J(listFilter(es, "service down").map((e) => e.name)) === J(["cache-01"]) && listFilter(es, "web halted").length === 0, J(listFilter(es, "WEB")));
+		const twin = [buildRow(vm("web-09", { uuid: "u-a" }), null), buildRow(vm("web-09", { uuid: "u-b" }), null)].map((r) => listEntry(r, blockState(r, null, NOW, "cpu"), null, NOW, "cpu"));
+		check("T4: listEntry: two guests with one name are two entries, each with its own uuid (a name is never identity)", twin.length === 2 && twin[0].uuid === "u-a" && twin[1].uuid === "u-b", J(twin));
+	} else check("T4: listEntry and listFilter exist", false, "missing");
+	// (C-3) the pointer's own spot: a hard obstacle with no owner, so even the hovered guest's own label (whose key matches its block's
+	// hard obstacle) never takes a slot over the pointer. Its own place lies over the pointer here, so it must take another slot.
+	const it = { key: "vm:a", x0: 100, y0: 90, x1: 180, y1: 110, prio: 0, special: true, fold: true, alts: [{ dx: 0, dy: 30 }, { dx: 0, dy: -30 }] };
+	const pr = placeLabels([it], [{ key: "vm:a", x0: 60, y0: 60, x1: 140, y1: 140, hard: true }, { key: "pointer", x0: 116, y0: 94, x1: 128, y1: 106, hard: true }], { x0: 0, y0: 0, x1: 800, y1: 600 });
+	check("T4 (C-3): the pointer's spot is hard for every label: the hovered guest's own label moves off the pointer", pr.shown.has("vm:a") && J(pr.offset.get("vm:a")) === J({ dx: 0, dy: 30 }), J({ shown: [...pr.shown], off: pr.offset.get("vm:a") ?? null }));
+}
+
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);
