@@ -146,13 +146,25 @@ if (LOOK) {
 		// priority: a fault label (prio 3) wins over an ordinary one that comes first in the list
 		const r2 = placeLabels([lab("vm:plain", 0, 0, 4), lab("vm:fault", 10, 0, 3)], []);
 		check("placeLabels: a priority label wins the collision", r2.shown.has("vm:fault") && !r2.shown.has("vm:plain") && J(r2.groups.get("vm:fault")) === J(["vm:plain"]), J({ shown: [...r2.shown], groups: [...r2.groups] }));
-		// a label over ANOTHER block's rectangle folds (never drawn over a block); its own block does not count
-		const r3 = placeLabels([lab("vm:a", 0, 0), lab("vm:b", 200, 0)], [{ key: "vm:a", x0: -40, y0: -20, x1: -2, y1: 20 }, { key: "vm:x", x0: 230, y0: -20, x1: 260, y1: 20 }]);
-		check("placeLabels: a label over another block folds; its own block never blocks it", r3.shown.has("vm:a") && !r3.shown.has("vm:b") && [...r3.groups.values()].flat().includes("vm:b"), J({ shown: [...r3.shown], groups: [...r3.groups] }));
+		// Fix round 1 (review Important 1): a label folds ONLY on a collision with another label. Over another guest's block it still
+		// shows: in a free slot of its own column (an alt clear of blocks) when there is one, else where it is. Its own block never counts.
+		const blk = [{ key: "vm:a", x0: -40, y0: -20, x1: -2, y1: 20 }, { key: "vm:x", x0: 230, y0: -20, x1: 260, y1: 20 }];
+		const r3 = placeLabels([lab("vm:a", 0, 0), lab("vm:b", 200, 0)], blk);
+		check("placeLabels: a label over another guest's block is still shown (folding is for label collisions only)", r3.shown.has("vm:a") && r3.shown.has("vm:b") && r3.groups.size === 0, J({ shown: [...r3.shown], groups: [...r3.groups] }));
+		const r3b = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 200, 0), alts: [{ dx: 0, dy: -30 }] }], blk);
+		check("placeLabels: a label over another block prefers a slot of its column clear of blocks", r3b.shown.has("vm:b") && J(r3b.offset.get("vm:b")) === J({ dx: 0, dy: -30 }), J({ offset: [...r3b.offset] }));
+		// Fix round 1 (review Important 2, R9-C): an urgent (fault) label is exempt from label collisions: two colliding faults both show,
+		// and a fault never folds behind a component, a lane or an ordinary label placed before it.
+		const r7 = placeLabels([{ key: "c:host", x0: 0, y0: -8, x1: 90, y1: 8, prio: 1, fold: false }, { ...lab("vm:f1", 10, 0, 3), pin: true }, { ...lab("vm:f2", 20, 0, 3), pin: true }, lab("vm:p", 30, 0)], []);
+		check("placeLabels: urgent (pinned) labels always show, two colliding faults included; the ordinary one folds",
+			r7.shown.has("vm:f1") && r7.shown.has("vm:f2") && !r7.shown.has("vm:p") && ![...r7.groups.values()].flat().some((k) => k === "vm:f1" || k === "vm:f2"), J({ shown: [...r7.shown], groups: [...r7.groups] }));
 		// a label that collides at its middle may take another slot to its block's right (above or below) before folding
 		const r6 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 20, 0), alts: [{ dx: 0, dy: -20 }, { dx: 0, dy: 20 }] }], []);
 		check("placeLabels: a colliding label takes its first free other slot (reported in offset) instead of folding",
 			r6.shown.has("vm:b") && J(r6.offset.get("vm:b")) === J({ dx: 0, dy: -20 }) && !r6.groups.size, J({ shown: [...r6.shown], offset: [...r6.offset], groups: [...r6.groups] }));
+		// bounds: an alternative slot outside the stage is never taken (the own place stays a candidate)
+		const r8 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 20, 0), alts: [{ dx: 0, dy: -40 }, { dx: 0, dy: 40 }] }], [], { x0: -100, y0: -10, x1: 400, y1: 100 });
+		check("placeLabels: an alternative slot outside the bounds is skipped for the next one inside", r8.shown.has("vm:b") && J(r8.offset.get("vm:b")) === J({ dx: 0, dy: 40 }), J({ offset: [...r8.offset] }));
 		// special (hovered, focused, the card's) always shows
 		const r4 = placeLabels([lab("vm:a", 0, 0), { ...lab("vm:b", 10, 0), special: true, prio: 0 }], []);
 		check("placeLabels: a hovered, focused or open label always shows", r4.shown.has("vm:b"), J({ shown: [...r4.shown], groups: [...r4.groups] }));

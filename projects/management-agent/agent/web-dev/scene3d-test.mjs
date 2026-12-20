@@ -128,6 +128,21 @@ await go(`${base}#theme=dark&tab=environment`, 0);
 { const early = await statsOnce(), polled = await stats(); console.log(`     [data-stats] straight after navigation: ${JSON.stringify(early)} (a single read; the old helper's)`); check("[data-stats] is read after the first rendered frame (bounded poll), not straight after navigation", polled !== null, JSON.stringify({ early, polled })); }
 await go(`${base}#theme=dark&tab=environment&sim=1`, 4500);
 await shot("dark-normal");
+// Task 2 fix round 1 (review Important 1 and 2): measured on the rendered labels at the default Angle view (29 guests, the band with
+// the dock open): the label column must hold most labels, folding only real label collisions, and no urgent (fault) guest may be folded.
+// Threshold: more than half the guests' labels shown (c26d1b9 showed 7 of 29). Faults: the guests whose label is lvl-fault.
+const labelCensus = () => ev(`JSON.stringify((() => {
+	const vm = [...document.querySelectorAll("#s3-labels .s3-lbl.vm")];
+	const folded = [...document.querySelectorAll("#s3-stage .s3-fold")].filter((g) => !g.hidden).flatMap((g) => (g.dataset.keys ?? "").split(" ").filter(Boolean));
+	const faults = vm.filter((b) => b.classList.contains("lvl-fault")).map((b) => b.dataset.key);
+	return { total: vm.length, shown: vm.filter((b) => !b.classList.contains("hid")).length, folded: folded.length, faults: faults.length, faultsFolded: faults.filter((k) => folded.includes(k)), faultsHidden: faults.filter((k) => document.querySelector(\`.s3-lbl[data-key="\${k}"]\`)?.classList.contains("hid")) };
+})())`).then(JSON.parse);
+{
+	const c = await labelCensus();
+	console.log(`     label census at the default Angle view: ${JSON.stringify(c)}`);
+	check("P3 T2 fix 1: at the default Angle view most guests' labels show in the label column (more than half of 29)", c.total === 29 && c.shown > 14, JSON.stringify(c));
+	check("P3 T2 fix 1 (R9-C): no fault guest's label is folded or hidden at the default view", c.faults > 0 && c.faultsFolded.length === 0 && c.faultsHidden.length === 0, JSON.stringify(c));
+}
 const camBefore = await ev(`document.querySelector('.s3-lbl[data-key="c:host"]').style.transform`);
 
 // Unfurl a card from a label, then open the inspector from it.
@@ -172,12 +187,14 @@ async function drag(x0, y0, x1, y1, modifiers = 0) {
 const R = JSON.parse(await ev(`JSON.stringify(document.querySelector("#s3-stage").getBoundingClientRect())`));
 // Empty floor under the toolbar: the first point of a short scan where the canvas itself is under the pointer (Atlas phase 3 Task 2:
 // labels and "+N" groups now sit beside the blocks, and one may be at the stage's middle).
-const [ex, ey] = JSON.parse(await ev(`(() => { const c = document.querySelector("#s3-stage canvas"), R = ${JSON.stringify(R)};
-	for (const dy of [70, 60, 80, 50, 90]) for (const fx of [0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7]) { const x = R.left + R.width * fx, y = R.top + dy; if (document.elementFromPoint(x, y) === c) return JSON.stringify([x, y]); }
+// (fix round 1: read again before each drag: the previous drag moved the labels, and one may now cover the old point)
+const canvasPt = async () => JSON.parse(await ev(`(() => { const c = document.querySelector("#s3-stage canvas"), R = ${JSON.stringify(R)};
+	for (const dy of [70, 60, 80, 50, 90, 110, 130, 150]) for (const fx of [0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9, 0.05, 0.95]) { const x = R.left + R.width * fx, y = R.top + dy; if (document.elementFromPoint(x, y) === c) return JSON.stringify([x, y]); }
 	return JSON.stringify([R.left + R.width * 0.5, R.top + 70]); })()`));
+let [ex, ey] = await canvasPt();
 let before = await hostT(); await drag(ex, ey, ex + 120, ey + 30);
 check("a mouse drag orbits", (await hostT()) !== before);
-before = await hostT(); await drag(ex, ey, ex - 80, ey + 10, 8);
+[ex, ey] = await canvasPt(); before = await hostT(); await drag(ex, ey, ex - 80, ey + 10, 8);
 check("a shift-drag pans", (await hostT()) !== before);
 before = await hostT(); await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: ex, y: ey, deltaX: 0, deltaY: 240 }); await wait(900);
 check("the wheel zooms", (await hostT()) !== before);
@@ -501,6 +518,10 @@ const card21 = async (n) => { await ev(`(${L(n)}[0]?.click(), true)`); await wai
 	}
 	await ev(`(window.__mock.scenePreset?.("angle"), true)`); await wait(800);
 	await shot("p3t2-states-angle");
+	{ // (Task 2 fix round 1: with only six guests every label fits its column: none folded at Angle)
+		const c = await labelCensus();
+		check("P3 T2 fix 1: the six-guest states fixture at Angle shows all six labels, none folded", c.total === 6 && c.shown === 6 && c.folded === 0, JSON.stringify(c));
+	}
 	// The metric chooser: memory fills differ from CPU fills (web-01's CPU is 0 but its memory is in use); it is remembered.
 	const btnText = () => ev(`document.querySelector("#s3-metric")?.textContent ?? null`);
 	const cpuFill = s("web-01").fill;
@@ -552,6 +573,11 @@ await shot("60-vms");
 	check("P3 T2: 60 guests at Top: colliding labels fold into counted group buttons (\"+N\" = the number folded)",
 		fold.groups.length > 0 && fold.groups.every((g) => g.tag === "BUTTON" && g.text === `+${g.keys.length}`), JSON.stringify(fold.groups.map((g) => [g.text, g.keys.length])));
 	check("P3 T2: 60 guests at Top: every guest is shown or folded, none twice", all.size === 60 && inGroups.length + fold.shown.length === 60, JSON.stringify({ shown: fold.shown.length, folded: inGroups.length }));
+	{ // (Task 2 fix round 1, R9-C: crowded as it is, no fault guest is folded or hidden)
+		const c = await labelCensus();
+		console.log(`     label census at Top, 60 guests: ${JSON.stringify(c)}`);
+		check("P3 T2 fix 1 (R9-C): 60 guests at Top: no fault guest's label is folded or hidden", c.faults > 0 && c.faultsFolded.length === 0 && c.faultsHidden.length === 0, JSON.stringify(c));
+	}
 	// The list of the first group: one entry per folded guest, each with its name and its state words (the label's own line 2).
 	await ev(`(document.querySelector("#s3-stage .s3-fold:not([hidden])")?.click(), true)`); await wait(400);
 	const list = JSON.parse(await ev(`JSON.stringify((() => { const l = document.querySelector("#s3-fold-list"); return l && !l.hidden ? [...l.querySelectorAll("button[data-key]")].map((b) => ({ key: b.dataset.key, text: b.textContent })) : null; })())`));
