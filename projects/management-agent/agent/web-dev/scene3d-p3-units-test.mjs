@@ -345,5 +345,96 @@ if (LOOK) {
 	check("T4 (C-3): the pointer's spot is hard for every label: the hovered guest's own label moves off the pointer", pr.shown.has("vm:a") && J(pr.offset.get("vm:a")) === J({ dx: 0, dy: 30 }), J({ shown: [...pr.shown], off: pr.offset.get("vm:a") ?? null }));
 }
 
+// ---- Atlas phase 3 Task 5 (design §14 P3-3, §15 R9-C): focus modes and the urgent disclosure, web/scene3d-focus.js --------------------
+// Three focus modes dim the map: the fleet table's filter, Show connections and (Task 10) a pulled lane. Each is its own dim rule and they
+// stack: a guest is in focus only when it passes every active mode. An urgent guest (ruling T2-U: the fault level only, unreachable or
+// service down, the same predicate as the label pin) is never drawn dimmed, and every urgent guest outside focus is listed once (by its
+// identity, never its name) for the "N urgent outside focus" chip.
+let FOCUS = null;
+try { FOCUS = await import("../web/scene3d-focus.js"); } catch (e) { check("T5: scene3d-focus.js loads in Node (pure: no THREE, no DOM at import)", false, String(e?.message ?? e).slice(0, 200)); }
+if (FOCUS && LOOK) {
+	const { focusSet, urgentOutside, isUrgent, dimDrawn, urgentWords } = FOCUS;
+	const NET = (k) => ({ name: k, uuid: `n-${k}`, bridge: `xapi-${k}`, pifs: [], private: true });
+	const networks = ["lan", "dmz", "backend", "storage"].map(NET).concat([{ name: "Host internal management network", uuid: "n-int", bridge: "xenapi", pifs: [], private: false }]);
+	const on = (...ks) => ({ networks: ks.map((k, d) => ({ device: d, network: k, network_uuid: `n-${k}` })) });
+	const unreach = { status: "unreachable", units: { watched: [], failed: [] } };
+	const rows = [
+		row("web-01", on("dmz", "backend")), row("mail-01", on("dmz")), row("vpn-01", on("dmz", "lan")),
+		row("cache-01", on("backend"), downInv),                       // a fault (service down) on backend only
+		row("mon-01", on("lan")), row("db-01", on("backend", "storage")),
+		row("both-01", on("storage"), { status: "unreachable", last_ok: okInv("both-01", downInv) }), // urgent on two counts: unreachable now AND its last good read had a watched unit down
+	];
+	const states = new Map(rows.map((r) => [r.uuid, blockState(r, null, NOW)]));
+	const ids = (s) => [...s].filter((k) => !k.startsWith("net:")).sort();
+	const onNet = (k) => new Set(rows.filter((r) => r.networks.some((n) => n.network === k)).map((r) => r.uuid));
+	const fn5 = [focusSet, urgentOutside, isUrgent, dimDrawn, urgentWords].every(fn);
+	check("T5: focusSet, urgentOutside, isUrgent, dimDrawn and urgentWords exist", fn5);
+	if (fn5) {
+		// the urgent predicate is the fault level only (ruling T2-U): attention (security, reboot) and muted (stale) are not urgent
+		const sec = row("sec-01", on("lan"), { patch: { pending: 3, security: 2, reboot_needed: false } });
+		check("T5: isUrgent: a fault (service down, unreachable) is urgent; attention and no issue are not (ruling T2-U)",
+			isUrgent(states.get("u-cache-01")) && isUrgent(states.get("u-both-01")) && !isUrgent(blockState(sec, null, NOW)) && !isUrgent(states.get("u-web-01")) && !isUrgent(null),
+			J([isUrgent(states.get("u-cache-01")), isUrgent(blockState(sec, null, NOW))]));
+		// (brief Step 1, bullet 4) no focus at all: everything in focus, nothing dimmed, nothing listed
+		const none = focusSet({ filter: null, connections: null, lane: null, rows, networks });
+		check("T5: no focus: dimmed is empty, every guest is in focus, and urgentOutside is empty",
+			none.active === false && none.dimmed.size === 0 && rows.every((r) => none.inFocus.has(r.uuid)) && urgentOutside(rows, states, none.inFocus).length === 0,
+			J({ active: none.active, dimmed: [...none.dimmed], out: urgentOutside(rows, states, none.inFocus) }));
+		// (brief Step 1, bullet 1) filter = the guests on net A (dmz); a fault on net B (backend only) is outside focus and listed
+		const fA = focusSet({ filter: onNet("dmz"), connections: null, lane: null, rows, networks });
+		const outA = urgentOutside(rows, states, fA.inFocus);
+		check("T5: filter = net dmz: a fault on net backend (cache-01) is in urgentOutside, with its name and issue words",
+			fA.active && outA.some((u) => u.uuid === "u-cache-01" && u.name === "cache-01" && /service down/.test(u.issue)) && !fA.inFocus.has("u-cache-01") && fA.dimmed.has("u-cache-01"),
+			J(outA));
+		check("T5: the filter alone dims guests, never a lane (a lane dims only under Show connections or a pulled lane)",
+			[...fA.dimmed].every((k) => !k.startsWith("net:")) && ids(fA.inFocus).join() === [...onNet("dmz")].sort().join(), J({ inFocus: [...fA.inFocus], dimmed: [...fA.dimmed] }));
+		// (brief Step 1, bullet 2) Show connections on a multi-NIC guest puts BOTH of its networks (and every guest on either) in focus
+		const cW = focusSet({ filter: null, connections: "u-web-01", lane: null, rows, networks });
+		check("T5: connections on a multi-NIC guest (web-01: dmz and backend) put both of its networks in focus, and the guests on either",
+			cW.active && cW.inFocus.has("net:n-dmz") && cW.inFocus.has("net:n-backend") && !cW.inFocus.has("net:n-lan") && cW.dimmed.has("net:n-lan") && cW.dimmed.has("net:n-storage")
+			&& ["u-web-01", "u-mail-01", "u-vpn-01", "u-cache-01", "u-db-01"].every((u) => cW.inFocus.has(u)) && cW.dimmed.has("u-mon-01") && cW.dimmed.has("u-both-01"),
+			J({ inFocus: [...cW.inFocus].sort(), dimmed: [...cW.dimmed].sort() }));
+		// the 009-03 retest in units: filter = dmz, connections on vpn-01 (dmz and lan); the modes stack (in focus = passes every one)
+		const st = focusSet({ filter: onNet("dmz"), connections: "u-vpn-01", lane: null, rows, networks });
+		check("T5: the modes stack: filter dmz + connections on vpn-01 (dmz, lan): in focus = on the filter AND connected (mon-01 is connected but filtered out)",
+			ids(st.inFocus).join() === ["u-mail-01", "u-vpn-01", "u-web-01"].join() && st.dimmed.has("u-mon-01") && st.inFocus.has("net:n-lan") && st.inFocus.has("net:n-dmz") && st.dimmed.has("net:n-backend"),
+			J({ inFocus: [...st.inFocus].sort() }));
+		// (ruling T5-F) both active and the intersection narrower than either: filter = backend (web-01, cache-01, db-01), connections on
+		// mail-01 (dmz: web-01, mail-01, vpn-01): only web-01 passes both
+		const nar = focusSet({ filter: onNet("backend"), connections: "u-mail-01", lane: null, rows, networks });
+		const fOnly = focusSet({ filter: onNet("backend"), rows, networks }), cOnly = focusSet({ connections: "u-mail-01", rows, networks });
+		check("T5 (ruling T5-F): filter backend + connections on mail-01: in focus = web-01 alone, narrower than either mode on its own",
+			ids(nar.inFocus).join() === "u-web-01" && ids(fOnly.inFocus).length > 1 && ids(cOnly.inFocus).length > 1 && nar.dimmed.has("u-mail-01") && nar.dimmed.has("u-db-01"),
+			J({ both: ids(nar.inFocus), filter: ids(fOnly.inFocus), conn: ids(cOnly.inFocus) }));
+		// (brief Step 1, bullet 3) a guest urgent on two counts is listed once, with both of its fault words; a duplicated row too
+		const outS = urgentOutside([...rows, rows[6]], states, st.inFocus);
+		const both = outS.filter((u) => u.uuid === "u-both-01");
+		check("T5: urgentOutside: a guest urgent on two counts (unreachable and service down) is listed once, naming both, and a repeated row counts once",
+			both.length === 1 && /unreachable/.test(both[0].issue) && /service down/.test(both[0].issue) && new Set(outS.map((u) => u.id)).size === outS.length
+			&& J(outS.map((u) => u.name)) === J(["both-01", "cache-01"]), J(outS));
+		check("T5: urgentOutside: attention-level guests are never listed (only the fault level is urgent)", !outS.some((u) => u.name === "sec-01"), J(outS));
+		// the applied dim: never an urgent guest (R9-C: urgent markers are exempt from every dimming rule)
+		const shown = dimDrawn(st.dimmed, outS);
+		check("T5: dimDrawn: the dim actually drawn leaves every urgent guest out, and keeps the rest (lanes included)",
+			!shown.has("u-both-01") && !shown.has("u-cache-01") && shown.has("u-mon-01") && shown.has("u-db-01") && shown.has("net:n-backend"), J([...shown].sort()));
+		// a guest named for connections that is no longer in the list: that mode does not apply (never a same-name substitute)
+		const gone = focusSet({ filter: null, connections: "u-gone", lane: null, rows, networks });
+		const twin = [buildRow(vm("web-09", { uuid: "u-a", ...on("dmz") }), null), buildRow(vm("web-09", { uuid: "u-b", ...on("lan") }), null)];
+		const tw = focusSet({ filter: null, connections: "u-a", lane: null, rows: twin, networks });
+		check("T5: connections on a uuid no longer present is no focus; two guests with one name are matched by uuid only",
+			gone.active === false && gone.dimmed.size === 0 && tw.inFocus.has("u-a") && tw.dimmed.has("u-b"), J({ gone: gone.active, tw: [...tw.dimmed] }));
+		// a row with no uuid has the console's identity (model.js guestId: name:<name>), never matched by a bare name elsewhere
+		const nou = buildRow({ name: "orphan-01", power_state: "Running", vcpus: 1, memory_gib: 1, tags: [], ...on("lan") }, { ...unreach, vm: "orphan-01" });
+		const nouOut = urgentOutside([nou], new Map([["name:orphan-01", blockState(nou, null, NOW)]]), focusSet({ filter: new Set(["u-x"]), rows: [nou], networks }).inFocus);
+		check("T5: a row with no uuid is keyed name:<name> (uuid null in the list), and still listed when urgent outside focus",
+			nouOut.length === 1 && nouOut[0].uuid === null && nouOut[0].id === "name:orphan-01", J(nouOut));
+		// (Task 10's pulled lane: accepted and unit-checked now, no UI) lane = backend: only guests with a NIC on it, and only that lane
+		const ln = focusSet({ filter: null, connections: null, lane: "net:n-backend", rows, networks });
+		check("T5 (Task 10's lane): lane = backend keeps only the guests with a NIC on it, and that lane, in focus",
+			ln.active && ids(ln.inFocus).join() === [...onNet("backend")].sort().join() && ln.inFocus.has("net:n-backend") && ln.dimmed.has("net:n-dmz") && ln.dimmed.has("u-mon-01"), J([...ln.inFocus].sort()));
+		check("T5: urgentWords: '1 urgent outside focus', '3 urgent outside focus'", urgentWords(1) === "1 urgent outside focus" && urgentWords(3) === "3 urgent outside focus", J([urgentWords(1), urgentWords(3)]));
+	}
+}
+
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);
