@@ -148,7 +148,7 @@ for (const [project, files] of Object.entries(SUITES)) {
 		for (const [u, n] of unknown) console.log(`   note: a log line matches no check site (${n}x): ${u.slice(0, 160)}`);
 		for (const [k, ss] of keyed) if (!want.has(k)) want.set(k, { count: 0, sites: ss, neverRan: true });
 	} else {
-		for (const [k, ss] of keyed) want.set(k, { count: ss.length, sites: ss });
+		for (const [k, ss] of keyed) want.set(k, { count: ss.filter(inRange).length || ss.length, sites: ss });
 	}
 	for (const [k, w] of [...want]) if (!w.sites.some(inRange)) want.delete(k);
 	const have = new Map(); const extra = [];
