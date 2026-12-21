@@ -2054,8 +2054,11 @@ await t3section("budget: Layers open on Environment", async () => {
 	// it comes at once; the late {A, C} reply must be refused.
 	const staleBefore = (await lstate())?.stale ?? 0;
 	await ev(`window.__mock.layersDelay?.([2500, 0]) ?? false`);
-	await ev(`(window.__mock.layersOpen(${JSON.stringify({ a: A, b: C })}), window.__mock.layersOpen(${JSON.stringify({ a: A, b: B })}), true)`);
-	await wait(4000);
+	// (Atlas phase 3 Task 7 fix round 1, I2: a change of an open pair is read by ONE trailing read 400 ms after it, pair-change reads
+	// at most one every 10 s; so {A, C}'s read is let leave first (600 ms), {A, B} follows, and its read comes 10 s after {A, C}'s)
+	await ev(`(window.__mock.layersOpen(${JSON.stringify({ a: A, b: C })}), true)`); await wait(600);
+	await ev(`(window.__mock.layersOpen(${JSON.stringify({ a: A, b: B })}), true)`);
+	await wait(12_500);
 	const s2 = await lstate();
 	check("layers: an older pair's reply delivered after the newer pair's is refused: the controller keeps {A, B}'s answer and counts one stale reply",
 		s2?.ok === true && s2.pair?.b === B && s2.uuids?.join() === `${A},${B}` && (s2.stale ?? 0) - staleBefore === 1, `stale ${staleBefore} → ${s2?.stale} · ${JSON.stringify(s2)?.slice(0, 200)}`);
