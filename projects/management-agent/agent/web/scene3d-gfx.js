@@ -49,7 +49,7 @@
 // flow whose route passes a fault guest, are drawn off it. After the scene is drawn, an EffectComposer renders the layer alone into its
 // half-float targets (RenderPass 1: every layer-0 object in one black override material, fog off, so the glowing things stay hidden
 // behind what stands in front of them; RenderPass 2: the layer's objects in their own materials; then UnrealBloomPass), and ONE
-// full-screen quad adds the bloom's blur over the canvas (additive; no OutputPass: the canvas is already tone-mapped, and the quad's
+// full-screen quad adds the bloom's blur over the canvas (a true add, blend one, one; no OutputPass: the canvas is already tone-mapped, and the quad's
 // basic material converts the linear blur to the canvas's sRGB). The shadow map is frozen during it (never redrawn by the bloom pass).
 // The pass is skipped while nothing on the layer is drawn (no ring, no particles), so bloom never keeps the loop running. setBloomKit
 // hands in the add-on classes; the composer exists only while the level wants bloom (leaving High disposes it).
@@ -1288,7 +1288,12 @@ export function createScene(THREE, mount, hooks) {
 		composer.addPass(occ); composer.addPass(glow); composer.addPass(pass);
 		// The glow's quad: the bloom's own blur (the pass's first mip after its composite step: the glow alone, without the sharp objects,
 		// which the canvas already shows), added over the canvas. A basic material: three converts its linear colour to the canvas's sRGB.
-		const qm = new THREE.MeshBasicMaterial({ map: pass.renderTargetsHorizontal[0].texture, blending: THREE.AdditiveBlending, transparent: true, depthTest: false, depthWrite: false, fog: false });
+		// (Fix round 1, task-9-review Important 1) The blend is ONE, ONE on colour: a true add. three's AdditiveBlending on a material that
+		// is not premultiplied is SRC_ALPHA, ONE, and the pass's composite writes alpha = max(r, g, b), so each pixel's glow was scaled by
+		// its own peak and the halo's tail came out about ten times too weak. (premultipliedAlpha is NOT set: on a built-in material it
+		// also multiplies the colour by alpha in the shader.) Alpha: ZERO, ONE keeps the canvas's own alpha.
+		const qm = new THREE.MeshBasicMaterial({ map: pass.renderTargetsHorizontal[0].texture, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+			blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor, transparent: true, depthTest: false, depthWrite: false, fog: false });
 		qm.toneMapped = false;
 		const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), qm); quad.frustumCulled = false;
 		const quadScene = new THREE.Scene(); quadScene.add(quad);
