@@ -6,7 +6,7 @@
 
 const listeners = [];
 globalThis.document = { hidden: false, addEventListener: (t, f) => { if (t === "visibilitychange") listeners.push(f); } };
-const { every, pollRuns, pollTick, runNow, WAKE_FLOOR_MS } = await import("../web/poll.js");
+const { every, pollRuns, pollTick, runNow, WAKE_FLOOR_MS, pollStamp, pollDue } = await import("../web/poll.js");
 let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
 const settle = () => new Promise((r) => setTimeout(r, 0));
@@ -78,6 +78,41 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 	release(); await settle(); await settle();
 	check("poll (ST-4): runNow runs nothing while hidden, runs once when visible, not on top of its run in flight, and is counted",
 		!hid && vis && !again && n === 1 && pollRuns()["t-now"] === 1 && runNow("no-such-job") === false, JSON.stringify({ hid, vis, again, n }));
+}
+// Atlas phase 3 Task 6 fix round 2: pollStamp (a job read on its own outside the scheduler) and pollDue (make a job due now).
+{
+	const fnOk = typeof pollStamp === "function" && typeof pollDue === "function";
+	check("poll (T6): pollStamp and pollDue are exported", fnOk);
+	if (fnOk) {
+		let s = 0, d = 0, o = 0;
+		const sync = async () => { await settle(); await settle(); };
+		every("t6-stamp", 60_000, () => { s++; });
+		every("t6-due", 60_000, () => { d++; });
+		every("t6-other", 60_000, () => { o++; });
+		pollTick(); await sync(); // all three run once (registered without defer): each ranAt is now
+		const hideShow = async () => { document.hidden = true; listeners.forEach((f) => f()); document.hidden = false; listeners.forEach((f) => f()); await sync(); };
+		const st = pollStamp("t6-stamp"), du = pollDue("t6-due");
+		await hideShow(); // a REAL wake within the floor: none of the three has a ranAt older than the floor
+		const wake = { s, d, o };
+		check("poll (T6): after pollStamp and pollDue, a hide and show within the floor runs neither (pollDue leaves ranAt as it was)",
+			st === true && du === true && wake.s === 1 && wake.d === 1 && wake.o === 1, JSON.stringify(wake));
+		pollTick(); await sync();
+		check("poll (T6): pollDue makes only that job due at the next tick; the stamped job and the other job keep their periods",
+			d === 2 && s === 1 && o === 1, JSON.stringify({ s, d, o }));
+		pollTick(); await sync();
+		check("poll (T6): after its due run the job keeps its period again (no run at the following tick)", d === 2, `runs ${d}`);
+		listeners.forEach((f) => f()); await sync(); // a bare refresh (no hide between) has no floor: every active job runs
+		check("poll (T6): after pollStamp a bare refresh still runs the stamped job (the stamp only sets its times)", s === 2, `runs ${s}`);
+		// The stamp is what skips the wake: two jobs that have never run (ranAt far in the past); only the stamped one is skipped.
+		let ps = 0, pp = 0;
+		every("t6-old-stamped", 60_000, () => { ps++; }, { defer: true });
+		every("t6-old-plain", 60_000, () => { pp++; }, { defer: true });
+		pollStamp("t6-old-stamped");
+		await hideShow();
+		check("poll (T6): a real wake within the floor skips a job stamped just now but runs an identical job that has never run",
+			ps === 0 && pp === 1, JSON.stringify({ stamped: ps, plain: pp }));
+		check("poll (T6): an unknown name does nothing (false)", pollStamp("t6-none") === false && pollDue("t6-none") === false);
+	}
 }
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

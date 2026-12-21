@@ -519,7 +519,10 @@ if (LD) {
 		check("T6: alignSeries refuses a grid it cannot place (no from or to, from and to that disagree, no slots, a negative width, a time that is not a number)", threw === 5, `${threw} of 5 refused`);
 
 		// ---- seriesState (R9-A) ------------------------------------------------------------------------------------------------------
-		check("T6 (009-01): points: [] gives \"not-collected\" (history not collected, never 0 or not read)", seriesState({ name: "vm.x.cpu", step: "raw", points: [] }, true) === "not-collected");
+		// (fix round 1, ruling T6-N) points: [] means only "no rows in this window": the broker gives the same answer for a series it never
+		// saw and for a known series with no samples in the hour, so the data layer calls it "empty"; whether the collector skips the guest
+		// at all is collectorExcludes(row) below (Task 7 words "history not collected" only then, else "no samples in this window").
+		check("T6 (009-01; T6-N): points: [] gives \"empty\" (never 0, never not read, never \"not-collected\")", seriesState({ name: "vm.x.cpu", step: "raw", points: [] }, true) === "empty", String(seriesState({ name: "vm.x.cpu", step: "raw", points: [] }, true)));
 		check("T6 (009-01): a failed read gives \"not-read\", whatever the answer holds", seriesState({ name: "vm.x.cpu", step: "raw", points: [] }, false) === "not-read" && seriesState({ name: "vm.x.cpu", step: "raw", points: [[TO, 1]] }, false) === "not-read" && seriesState(undefined, false) === "not-read");
 		check("T6: a series with samples in a good read is \"ok\"; one with only zeros too", seriesState({ name: "vm.x.cpu", step: "raw", points: [[TO, 0]] }, true) === "ok");
 		check("T6: a good read that does not carry the series (or carries it malformed) is \"not-read\": the broker answers every asked name, so its absence is unknown, not empty",
@@ -564,8 +567,8 @@ if (LD) {
 		check("T6: readLayers asks the metrics view once with layersRequest's query and a time limit, and returns its token",
 			asked.length === 1 && asked[0].verb === "metrics" && asked[0].q === r1.query && Number(asked[0].o?.timeoutMs) > 0 && got.token === r1.token && got.ok === true && got.from === FROM && got.to === TO, J({ n: asked.length, verb: asked[0]?.verb, tok: got.token === r1.token, ok: got.ok }));
 		const ga = got.guests?.[UA], gb = got.guests?.[UB];
-		check("T6: readLayers keeps each guest's six series by uuid: a measured 0 is ok with newest 0; an empty series not-collected; a gap leaves 10 empty slots",
-			ga?.cpu?.state === "ok" && ga.cpu.newest?.value === 0 && ga.cpu.coverage === 60 && gb?.cpu?.state === "not-collected" && gb.cpu.slots === null && gb?.mem_used_mib?.state === "ok" && gb.mem_used_mib.coverage === 50 && gb.mem_used_mib.slots.slice(20, 30).every((v) => v === null),
+		check("T6: readLayers keeps each guest's six series by uuid: a measured 0 is ok with newest 0; an empty series \"empty\" (T6-N); a gap leaves 10 empty slots",
+			ga?.cpu?.state === "ok" && ga.cpu.newest?.value === 0 && ga.cpu.coverage === 60 && gb?.cpu?.state === "empty" && gb.cpu.slots === null && gb?.mem_used_mib?.state === "ok" && gb.mem_used_mib.coverage === 50 && gb.mem_used_mib.slots.slice(20, 30).every((v) => v === null),
 			J({ a: ga?.cpu && { state: ga.cpu.state, newest: ga.cpu.newest }, b: gb?.cpu?.state, bm: gb?.mem_used_mib?.coverage }));
 		check("T6: readLayers aligns both guests on the request's window (the same slots), and passes raw only for a raw step",
 			ga?.disk_write_bps?.from === FROM && gb?.disk_write_bps?.from === FROM && Array.isArray(ga.cpu.rawCounts) && ga.cpu.step === "raw", J({ fa: ga?.disk_write_bps?.from, fb: gb?.disk_write_bps?.from, raw: Array.isArray(ga?.cpu?.rawCounts) }));
@@ -578,6 +581,42 @@ if (LD) {
 		const odd = await readLayers(fake({ series: [series(UA, "cpu", perMinute(0, () => 1)), { name: `vm.${UA}.cpu`, step: "raw", points: [] }, series(UC, "cpu", perMinute(0, () => 50))] }), { a: UA, b: null }, TO);
 		check("T6: readLayers takes the FIRST entry of a series named twice, ignores series it did not ask for, and calls a series missing from a good answer not-read",
 			odd.ok === true && odd.guests[UA].cpu.state === "ok" && odd.guests[UA].cpu.coverage === 60 && odd.guests[UA].mem_used_mib.state === "not-read" && !(UC in odd.guests), J({ cpu: odd.guests?.[UA]?.cpu?.state, mem: odd.guests?.[UA]?.mem_used_mib?.state, keys: Object.keys(odd.guests ?? {}) }));
+		// (fix round 1, T6-N) "ok" with coverage 0: the series has points, but none inside the window (only an older sample): ok, every slot
+		// a gap, newest null; never "empty" and never 0.
+		const old = await readLayers(fake({ series: LAYER_SERIES.map((m) => series(UA, m, [[FROM - 5 * MIN, 4]])) }), { a: UA, b: null }, TO);
+		check("T6 (T6-N): a series whose only sample is older than the window is \"ok\" with coverage 0 and newest null (not empty, not 0)",
+			old.guests?.[UA]?.cpu?.state === "ok" && old.guests[UA].cpu.coverage === 0 && old.guests[UA].cpu.newest === null && old.guests[UA].cpu.slots.every((v) => v === null), J(old.guests?.[UA]?.cpu && { state: old.guests[UA].cpu.state, cov: old.guests[UA].cpu.coverage }));
+		// (fix round 1, M3) uuids are compared case-insensitively: an upper-case uuid pasted in is the same guest
+		// (a uuid with hex letters, so case matters; the other fixtures' uuids are all digits)
+		const UH = "0000abcd-00ef-4000-8000-00000000beef", UH2 = "0000abce-00ef-4000-8000-00000000cafe", UP = UH.toUpperCase();
+		const rLow = layersRequest({ a: UH, b: null }, TO), rUp = layersRequest({ a: UP, b: null }, TO);
+		check("T6 (M3): layersRequest lower-cases the uuids: the query and the token of an upper-case uuid equal the lower-case ones",
+			rUp.query === rLow.query && rUp.token === rLow.token && rUp.pair.a === UH, rUp.query.slice(0, 60));
+		const fleetH = new Set([UH, UH2]);
+		check("T6 (M3): pairEnded on a good fleet read with an upper-case uuid in the pair (or in the fleet) is ok, not gone",
+			pairEnded({ a: UP, b: null }, true, fleetH) === "ok" && pairEnded({ a: UH, b: null }, true, new Set([UP])) === "ok" && pairEnded({ a: UP, b: UH2.toUpperCase() }, true, fleetH) === "ok");
+		let selfUp = false; try { layersRequest({ a: UH, b: UP }, TO); } catch { selfUp = true; }
+		check("T6 (M3): a guest is not compared with itself in another case either", selfUp);
+
+		// ---- collectorExcludes (fix round 1, ruling T6-N) --------------------------------------------------------------------------
+		// The broker's collector records per-VM load only for RUNNING non-sandbox guests; a restore-test copy is never a guest. So an empty
+		// series means "history not collected" only for such a guest; for a running monitored guest it means "no samples in this window".
+		const { collectorExcludes } = LD;
+		check("T6 (T6-N): collectorExcludes is exported", fn(collectorExcludes));
+		if (fn(collectorExcludes)) {
+			const runningRow = row("web-01"), halted = row("web-02", { power_state: "Halted" }), paused = row("web-03", { power_state: "Paused" });
+			const sbx = row("sbx-01", { tags: ["sandbox"] });
+			const copy = row("[restore test] db-01 (2026-12-16 11:00)", { tags: ["restore-test"] });
+			const tagOnly = row("db-01", { tags: ["restore-test"] }), prefixOnly = row("[restore test] db-02", { tags: [] });
+			check("T6 (T6-N): a running monitored guest is NOT excluded (its empty series reads \"no samples in this window\")", collectorExcludes(runningRow) === false);
+			check("T6 (T6-N): a guest that is not running (halted, paused) is excluded", collectorExcludes(halted) === true && collectorExcludes(paused) === true);
+			check("T6 (T6-N): a sandbox (tag sandbox) is excluded, running or not", collectorExcludes(sbx) === true);
+			// (fix round 2, ruling T6-N2: the collector's own rule, broker/metrics-wire.ts via vmtags.ts isRestoreCopy, is the tag ALONE)
+			check("T6 (T6-N2): a restore copy (tag restore-test) is excluded, with or without the \"[restore test] \" name prefix", collectorExcludes(copy) === true && collectorExcludes(tagOnly) === true);
+			check("T6 (T6-N2): the name prefix without the tag is not a restore copy (the collector looks at the tag only)", collectorExcludes(prefixOnly) === false);
+			check("T6 (T6-N2): a tag that only starts with restore-test (restore-test-old) is not the tag", collectorExcludes(row("db-03", { tags: ["restore-test-old"] })) === false);
+			check("T6 (T6-N): no row (a guest the fleet does not know) is excluded: nothing is claimed about its collection", collectorExcludes(null) === true && collectorExcludes(undefined) === true);
+		}
 		let rlThrew = false;
 		try { await readLayers(fake(goodAnswer), { a: "name:web-01", b: null }, TO); } catch { rlThrew = true; }
 		check("T6: readLayers refuses (throws) a pair layersRequest refuses, before asking anything", rlThrew === true);

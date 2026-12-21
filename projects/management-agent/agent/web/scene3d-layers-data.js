@@ -7,18 +7,21 @@
 // { name, step: "raw" | "5m" | "1h", points: [[ms, value | null], …] }. Within the last 48 h it is raw samples at their real collection
 // times (one per VM a minute). An uncapped answer marks a gap with a null point wherever two stored samples are more than 3x the
 // median interval apart: that null is a MARKER at a made-up time, never a sample and never 0. A series the store holds nothing for
-// in the window comes back as points: []. Only when the rows exceed `points` is the answer bucketed in SQLite, and it still says
+// in the window comes back as points: [], whether the store never saw it or merely has no row in this hour. Only when the rows exceed `points` is the answer bucketed in SQLite, and it still says
 // step "raw" then, so the answer alone cannot say whether a point is one sample or a mean of several (hence alignSeries' `raw`).
 //
 // R9-A, one time grid: both guests' series go on ONE grid (the same window, cut into equal slots); each sample lands in the slot of
 // its own timestamp, never by its position in the array; a slot with no sample stays null (a gap: lines never join across it); the
-// coverage counts the slots that hold a sample. A measured 0 is 0; an empty series is "not-collected" ("history not collected"); a
-// failed read is "not-read" ("not read · try again").
+// coverage counts the slots that hold a sample. A measured 0 is 0; an empty series is "empty"; a failed read is "not-read" ("not read ·
+// try again"). Ruling T6-N (fix round 1): "empty" says only that the window holds no rows. Task 7 words it "history not collected" only
+// when collectorExcludes(row) says the collector skips the guest (not running, a sandbox, a restore copy), and "no samples in this
+// window" otherwise (a running monitored guest whose collection has a gap, or one newer than the collector's last sample).
 // R9-B, bound responses: every Layers request carries a token naming its pair (order included) and its window; scene3d.js keeps the
 // token of the newest request and refuses any reply whose token is not that one, so a late reply for an older pair (or an older
 // window of the same pair) never fills the current plates. A comparison ends only when a GOOD fleet read no longer holds the uuid.
 // Identity is the uuid alone (ruling T4-M4): a name is never looked at, and a guest known only by name (model.js guestId's
-// `name:<name>`) has no series, so no request is made for it.
+// `name:<name>`) has no series, so no request is made for it. Uuids are lower-cased before use and compared without case (fix round 1,
+// M3): a uuid pasted in capitals is the same guest.
 
 /** The six series read per guest (the broker's `vm.<uuid>.<metric>` suffixes), in the order they are asked for. */
 export const LAYER_SERIES = ["cpu", "mem_used_mib", "net_rx_bps", "net_tx_bps", "disk_read_bps", "disk_write_bps"];
@@ -78,17 +81,32 @@ export function alignSeries(points, opts = {}) {
 }
 
 /**
+ * Does the broker's metrics collector skip this guest (rulings T6-N, T6-N2)? It records per-VM load every 60 s only for RUNNING guests
+ * that are not sandboxes and not restore-test copies; the collector (broker/metrics-wire.ts) knows a copy by the tag "restore-test"
+ * ALONE (broker/vmtags.ts isRestoreCopy: an exact tag match, so "restore-test-old" is not it; the "[restore test] " name prefix plays no
+ * part there), and so does this function. True also for no row: nothing is claimed about a guest the fleet does not know.
+ * @param {{ running?: boolean, sandbox?: boolean, tags?: string[], name?: string } | null | undefined} row  a fleet row (model.js buildRow)
+ * @returns {boolean}  true: an empty series reads "history not collected"; false: it reads "no samples in this window"
+ */
+export function collectorExcludes(row) {
+	if (!row || typeof row !== "object") return true;
+	if (row.running !== true || row.sandbox === true) return true;
+	return Array.isArray(row.tags) && row.tags.includes("restore-test");
+}
+
+/**
  * One series' state in a Layers read (R9-A: the three are worded apart and never stand in for one another).
  * @param {{ name?: string, step?: string, points?: unknown } | null | undefined} answer  the series' entry in the metrics answer
  * @param {boolean} ok  whether the read itself succeeded (a 200 that is a metrics answer, not { error } or { off })
- * @returns {"ok" | "not-collected" | "not-read"}  "not-read" when the read failed, and also when a good answer does not carry the
- *   series (or carries it malformed): the broker answers every name it is asked, so an absent entry is unknown, never empty;
- *   "not-collected" when the series came back with no points at all; "ok" when it has points (its slots may still all be gaps).
+ * @returns {"ok" | "empty" | "not-read"}  "not-read" when the read failed, and also when a good answer does not carry the series (or
+ *   carries it malformed): the broker answers every name it is asked, so an absent entry is unknown, never empty; "empty" when the
+ *   series came back with no points at all (no rows in the window: see collectorExcludes for how it is worded); "ok" when it has points
+ *   (its slots may still all be gaps: coverage 0).
  */
 export function seriesState(answer, ok) {
 	if (ok !== true) return "not-read";
 	if (!answer || typeof answer !== "object" || !Array.isArray(answer.points)) return "not-read";
-	return answer.points.length === 0 ? "not-collected" : "ok";
+	return answer.points.length === 0 ? "empty" : "ok";
 }
 
 /**
@@ -97,15 +115,16 @@ export function seriesState(answer, ok) {
  * @param {number} to  the read time (ms): the window is the hour before it
  * @returns {{ token: string, query: string, from: number, to: number, pair: { a: string, b: string | null } }}  `query` is
  *   `?series=vm.<a>.cpu,…&from=<ISO>&to=<ISO>&points=120` with the six series per uuid, the primary's first; `token` names the pair
- *   (order included) and the window, so any other pair or window has another token and the same pair and window the same one.
+ *   (order included) and the window, so any other pair or window has another token and the same pair and window the same one. The
+ *   uuids are lower-cased first (M3), in the query, the token and the returned pair.
  * @throws {TypeError} for a primary or comparison that is not a uuid (a `name:<name>` identity has no series and is never
  *   substituted), a pair compared with itself, or a read time that is not a number.
  */
 export function layersRequest(pair, to) {
-	const a = pair?.a, b = pair?.b ?? null;
+	const a = typeof pair?.a === "string" ? pair.a.toLowerCase() : pair?.a, b0 = pair?.b ?? null, b = typeof b0 === "string" ? b0.toLowerCase() : b0;
 	if (!isUuid(a)) throw new TypeError("layersRequest: the primary must be a VM uuid");
 	if (b !== null && !isUuid(b)) throw new TypeError("layersRequest: the comparison must be a VM uuid or null");
-	if (b !== null && b.toLowerCase() === a.toLowerCase()) throw new TypeError("layersRequest: a guest is not compared with itself");
+	if (b !== null && b === a) throw new TypeError("layersRequest: a guest is not compared with itself");
 	if (typeof to !== "number" || !Number.isFinite(to)) throw new TypeError("layersRequest: the read time must be a time in ms");
 	const end = Math.trunc(to), from = end - LAYERS_WINDOW_MS;
 	const names = [a, b].filter(Boolean).flatMap((u) => LAYER_SERIES.map((m) => `vm.${u}.${m}`));
@@ -137,9 +156,11 @@ export function acceptAnswer(activeToken, token) {
  */
 export function pairEnded(pair, fleetReadOk, fleetUuids) {
 	if (fleetReadOk !== true || !(fleetUuids instanceof Set)) return "unverified";
-	const a = pair?.a ?? null, b = pair?.b ?? null;
-	if (!fleetUuids.has(a)) return "gone";
-	if (b !== null && !fleetUuids.has(b)) return "gone";
+	// (M3: compared without case on both sides)
+	const low = (x) => (typeof x === "string" ? x.toLowerCase() : x), have = new Set([...fleetUuids].map(low));
+	const a = low(pair?.a ?? null), b = low(pair?.b ?? null);
+	if (!have.has(a)) return "gone";
+	if (b !== null && !have.has(b)) return "gone";
 	return "ok";
 }
 
@@ -152,7 +173,7 @@ export function pairEnded(pair, fleetReadOk, fleetUuids) {
  * @param {number} to  the read time (ms); the window and the token come from layersRequest(pair, to)
  * @param {{ timeoutMs?: number }} [opts]
  * @returns {Promise<{ token: string, pair: { a: string, b: string | null }, from: number, to: number, ok: boolean,
- *   guests: Record<string, Record<string, { state: "ok" | "not-collected" | "not-read", step: string | null } & ({ from: number,
+ *   guests: Record<string, Record<string, { state: "ok" | "empty" | "not-read", step: string | null } & ({ from: number,
  *   to: number, slotMs: number, slots: (number | null)[], counts: number[], rawCounts: number[] | null, coverage: number,
  *   newest: { at: number, value: number } | null } | { slots: null, coverage: null, newest: null })>> }>}  `guests` is keyed by uuid,
  *   then by the series suffix (LAYER_SERIES); both guests' series are aligned on the request's window (one grid).
