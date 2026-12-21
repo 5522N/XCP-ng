@@ -2118,6 +2118,46 @@ await t3section("budget: Layers open on Environment", async () => {
 	check("layers: closing Layers stops its reads (state open false)", s3?.open === false, JSON.stringify(s3)?.slice(0, 120));
 });
 
+// ---- Atlas phase 3 Task 6 fix round 2: Layers opened before the scene has ever mounted, and while the page is hidden ------------------
+// The mock-up loads with the band collapsed, so the scene does not mount (no canvas, no "layers" job yet). Opening Layers then marks it
+// pending; showing the band mounts the scene, and the pending read must come at the first tick after the job is registered (one read
+// within seconds), not a minute later. Then, with the scene on show, Layers opened while the page is hidden is pending too and reads
+// once on becoming visible.
+await t3section("layers: pending before mount and while hidden", async () => {
+	const META = "/api/view/metrics";
+	const lstate = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.layersState?.() ?? null)`));
+	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent&running=0&band=collapsed`, 3000);
+	const uu = JSON.parse(await ev(`JSON.stringify(window.__mock.inventory.vms.map((v) => v.uuid).filter(Boolean))`));
+	const canvas0 = await ev(`Boolean(document.querySelector("#s3-stage canvas"))`), band0 = await ev(`document.body.dataset.band ?? null`);
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	const opened = await ev(`Boolean(window.__mock.layersOpen?.(${JSON.stringify({ a: uu[0] ?? null, b: null })}))`);
+	await wait(3000);
+	const sA = await lstate(), nA = (await t4counts())[META] ?? 0;
+	await blur(); await key("v");
+	let canvasAt = 0, readAt = 0;
+	const t0 = Date.now();
+	while (Date.now() - t0 < 20_000 && !readAt) {
+		if (!canvasAt && await ev(`Boolean(document.querySelector("#s3-stage canvas"))`)) canvasAt = Date.now();
+		if (((await t4counts())[META] ?? 0) > 0) readAt = Date.now();
+		await wait(250);
+	}
+	await wait(1500);
+	const sB = await lstate(), nB = (await t4counts())[META] ?? 0;
+	check("layers (round 2): opened before the scene ever mounted (band collapsed): pending with no read; shown, the scene mounts and the pending read comes within seconds (exactly one), answer taken",
+		band0 === "collapsed" && !canvas0 && opened && sA?.pending === true && nA === 0 && readAt > 0 && readAt - t0 <= 12_000 && nB === 1 && sB?.ok === true && sB.pending === false,
+		`band ${band0} · canvas at load ${canvas0} · pending ${sA?.pending}, reads ${nA} · shown: canvas after ${canvasAt ? Math.round((canvasAt - t0) / 100) / 10 : "—"} s, read after ${readAt ? Math.round((readAt - t0) / 100) / 10 : "—"} s, reads ${nB}, ok ${sB?.ok}`);
+	// hidden: open a new pair while the page is hidden
+	await ev(`window.__mock.setHidden(true)`); await wait(1000);
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	await ev(`window.__mock.layersOpen(${JSON.stringify({ a: uu[0] ?? null, b: uu[1] ?? null })})`); await wait(2000);
+	const sH = await lstate(), nH = (await t4counts())[META] ?? 0;
+	await ev(`window.__mock.setHidden(false)`); await wait(3000);
+	const sV = await lstate(), nV = (await t4counts())[META] ?? 0;
+	check("layers (round 2): opened while the page is hidden: pending with no read; visible again: exactly one read and the new pair's answer taken",
+		sH?.pending === true && nH === 0 && nV === 1 && sV?.ok === true && sV.pending === false && sV.uuids?.length === 2,
+		`hidden: pending ${sH?.pending}, reads ${nH} · visible: reads ${nV}, ok ${sV?.ok}, pending ${sV?.pending}, uuids ${sV?.uuids?.length}`);
+	await ev(`window.__mock.layersClose?.() ?? false`);
+});
 await t3section("chips", async () => {
 	await go(`file://${MOCK}#theme=atlas&tab=environment&dock=agent`, 4500);
 	const txt = (id) => ev(`document.querySelector("#${id}")?.textContent ?? null`);

@@ -603,8 +603,10 @@ if (LD) {
 			check("T6 (T6-N): a running monitored guest is NOT excluded (its empty series reads \"no samples in this window\")", collectorExcludes(runningRow) === false);
 			check("T6 (T6-N): a guest that is not running (halted, paused) is excluded", collectorExcludes(halted) === true && collectorExcludes(paused) === true);
 			check("T6 (T6-N): a sandbox (tag sandbox) is excluded, running or not", collectorExcludes(sbx) === true);
-			check("T6 (T6-N): a restore copy (tag restore-test AND the name prefix \"[restore test] \") is excluded", collectorExcludes(copy) === true);
-			check("T6 (T6-N): the tag alone or the prefix alone is not a restore copy (both are needed, as the broker's rule)", collectorExcludes(tagOnly) === false && collectorExcludes(prefixOnly) === false);
+			// (fix round 2, ruling T6-N2: the collector's own rule, broker/metrics-wire.ts via vmtags.ts isRestoreCopy, is the tag ALONE)
+			check("T6 (T6-N2): a restore copy (tag restore-test) is excluded, with or without the \"[restore test] \" name prefix", collectorExcludes(copy) === true && collectorExcludes(tagOnly) === true);
+			check("T6 (T6-N2): the name prefix without the tag is not a restore copy (the collector looks at the tag only)", collectorExcludes(prefixOnly) === false);
+			check("T6 (T6-N2): a tag that only starts with restore-test (restore-test-old) is not the tag", collectorExcludes(row("db-03", { tags: ["restore-test-old"] })) === false);
 			check("T6 (T6-N): no row (a guest the fleet does not know) is excluded: nothing is claimed about its collection", collectorExcludes(null) === true && collectorExcludes(undefined) === true);
 		}
 		let rlThrew = false;
