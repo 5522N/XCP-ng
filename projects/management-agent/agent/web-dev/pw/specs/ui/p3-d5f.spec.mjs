@@ -9,8 +9,8 @@
 // then Enter), waits for "accepted", and reads the focus then and again 1,200 ms later (the original's settle). The precondition is part of the check's condition, so a run
 // in which the send was never unknown cannot pass it.
 //
-// Marked test.fail: it is expected to fail on the console as it stands (ruling D5-F, fix queued). When the console is fixed the
-// test passes, test.fail turns that into a failure, and test.fail must then be removed.
+// It was marked test.fail while the console dropped the focus to <body> (ruling D5-F). The D5 focus fix (master 2027a76 and 8ccaa29,
+// cherry-picked into integration 1) makes it pass, so since catch-up 2 it is an ordinary test: a failure here is a regression.
 import { test, mockChecks } from "../../lib/fixtures.mjs";
 import { uiHelpers } from "../../lib/ui-helpers.mjs";
 import { p3 } from "./p3-helpers.mjs";
@@ -18,8 +18,6 @@ import { p3 } from "./p3-helpers.mjs";
 const NAME = "final review D5 (A11Y-5), strengthened: with the stream held, Retry pressed from the keyboard while the send is really unknown, the send accepted: the field has the focus, never the body";
 
 test("final review D5 (A11Y-5), strengthened: an accepted Retry gives the focus to the field (stream held)", mockChecks(NAME), async ({ con, context, page, check }) => {
-	test.fail(true, "known console defect, ruling D5-F, fix queued");
-	test.info().annotations.push({ type: "known defect", description: "known console defect, ruling D5-F, fix queued" });
 	const { ev } = con, h = uiHelpers(con, { context }), p = p3(con, h);
 	const act = () => ev(`(() => { const a = document.activeElement; return a === document.body || !a ? "body" : a.id ? "#" + a.id : a.className; })()`);
 	await con.go("#theme=atlas&tab=fleet&dock=agent&conv=ops");

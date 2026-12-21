@@ -108,11 +108,28 @@ runs prints `FAIL <name> · not reached`.
 
 ## Catch-up 1 (phase 3 head 3d14cd2)
 
-- `specs/ui/c1-layers.spec.mjs`: "budget: Layers open on Environment", 9 checks (Task 6). It runs about 3.5 minutes of real time.
+- `specs/ui/c1-layers.spec.mjs` (removed by catch-up 2, replaced by `c2-layers.spec.mjs`): "budget: Layers open on Environment", 9 checks (Task 6).
 - `specs/3d/c1-p3t5-fix1.spec.mjs`: Task 5 fix round 1, 5 checks (M3; M5/M2/M1; M4; I1 for webgl-failed and for loading).
 - **They need the phase 3 console.** All 14 checks pass on an export of 3d14cd2 (20 lines, with each test's mock-up problems
   check). On this branch's own `agent/web` (the port's base dfd9347) all 14 fail, because the Layers controller and the fix round are missing. That is expected until this branch meets
   `feat/atlas-p3`. They are deliberately neither skipped nor marked `test.fail`.
+
+## Catch-up 2 (integration 1, integ/p3-1)
+
+The phase 3 head with Task 6's fix rounds, Task 7 and its fix rounds, and master's D5 focus fix (old checks added or changed after
+3d14cd2):
+
+- `specs/ui/c2-layers.spec.mjs` REPLACES `c1-layers.spec.mjs`: "budget: Layers open on Environment" as it now stands (13 checks:
+  ruling T6-B's sliding 60 s window over 180 s, the coalesced pair-change reads, the 12 s held reverse-order reply, Task 6's M1, M2
+  and M4) and "layers: pending before mount and while hidden" (2 checks, Task 6 fix round 2).
+- `specs/ui/c2-d5-held.spec.mjs`: "final review D5 (A11Y-5), held stream" (10 checks, the Minor 1 loop's two variants included).
+- `specs/3d/c2-p3t7.spec.mjs`: scene3d-test.mjs's Task 7 block, Layers and Compare (54 checks: the main chain as one test, 52 with
+  the narrow loop's 15 variants; the WebGL-failure table; the T6-B budget with a pick burst, 180 s).
+- `specs/ui/p3-d5f.spec.mjs` is no longer `test.fail`: the console's D5 fix is in, so it must pass.
+- Not ported, by design: `scene3d-p3-units-test.mjs` and the other pure Node suites (`units-test.mjs` runs them); the port covers
+  the browser suites only.
+- Generated verbatim from the old sections (the generators' substitutions are listed in each spec's header); every wait is the
+  old runner's.
 
 ## Known failures and tight checks
 
@@ -120,13 +137,10 @@ runs prints `FAIL <name> · not reached`.
   the axis is in UTC …", "chart: the legend names the VM …". They fail at the base in the old runner too: the block is drawn empty,
   probably because the fixture's absolute window (2026-12-14) now lies outside the mock store's 4 days. When the cause is fixed the
   test passes, `test.fail` turns that into a failure, and `test.fail` must be removed.
-- **D5-F, 1 port-only check, `test.fail`** (`specs/ui/p3-d5f.spec.mjs`, annotation "known console defect, ruling D5-F, fix queued"):
-  "final review D5 (A11Y-5), strengthened: …". The original D5 check (`p3-fr-de.spec.mjs`, kept as it was) presses Retry 800 ms after
-  a lost-reply send, and by then the send has probably settled already, so it passes without testing the hand-off. The
-  strengthened check holds the stream for 6 s, waits until the send is really unknown with Retry shown, presses Retry from the
-  keyboard, and waits for "accepted". The focus then falls to the body, both at once and 1.2 s later, in every run so far (13 of
-  13 on the base console, and in both full runs at the phase 3 head), so the defect is real.
-- **Tight: the Layers budget** (`c1-layers`): at the phase 3 head the second minute read 29 requests against a limit of 30 in all
+- **D5-F, 1 port-only check** (`specs/ui/p3-d5f.spec.mjs`): no longer a known failure. It was `test.fail` while the console dropped
+  the focus to the body after an accepted Retry (ruling D5-F); the D5 focus fix (master 2027a76, 8ccaa29) is in since integration 1,
+  and ui-test.mjs's own held-stream section (`c2-d5-held.spec.mjs`) now checks the same hand-off.
+- **Tight: the Layers budget** (`c2-layers`): at the phase 3 head the second minute read 29 requests against a limit of 30 in all
   three runs (alone at 8 workers, and in full runs at 12 and 15), so the margin is the console's own and not the load's (the
   builder's ruling T6-B: the base console already reaches 30 in some windows). If it fails, rerun it alone before blaming load,
   and never raise the limit.

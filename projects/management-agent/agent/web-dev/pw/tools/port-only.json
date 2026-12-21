@@ -3,6 +3,6 @@
   "entries": [
     { "project": "ui", "spec": "ui/p3-d5f.spec.mjs", "count": 1,
       "name": "final review D5 (A11Y-5), strengthened: with the stream held, Retry pressed from the keyboard while the send is really unknown, the send accepted: the field has the focus, never the body",
-      "why": "the original D5 check (ui-test.mjs 4058) is probably vacuous: Retry is already hidden when it is pressed; marked test.fail (known console defect, ruling D5-F, fix queued)" }
+      "why": "the original D5 check (ui-test.mjs 4058) is probably vacuous: Retry is already hidden when it is pressed; an ordinary test since catch-up 2 (the D5 focus fix is in; it was test.fail under ruling D5-F); ui-test.mjs's own held-stream section now covers the same hand-off (c2-d5-held.spec.mjs)" }
   ]
 }
