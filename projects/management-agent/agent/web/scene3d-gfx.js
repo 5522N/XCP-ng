@@ -1484,7 +1484,11 @@ export function createScene(THREE, mount, hooks) {
 		holdFrames: (ms) => { held = Number.isFinite(ms) && ms >= 0 ? ms : null; },
 		qualityLook: () => ({ toneMapping: renderer.toneMapping === THREE.ACESFilmicToneMapping ? "aces" : renderer.toneMapping === THREE.NoToneMapping ? "none" : String(renderer.toneMapping),
 			envSet: scene.environment !== null, envIntensity: scene.environmentIntensity, glass: glassKind, drawnSince: drawnSinceQ,
-			shadows: { enabled: renderer.shadowMap.enabled, cast: contact.castShadow, map: Boolean(contact.shadow.map), catcher: catcher.visible, redraws: shadowDraws,
+			// (Task 8 fix round 1) the draw order of the shadow catcher against every floor overlay in G.fx (the pulse rings and the guard
+			// sweep: RING meshes; the selection pool and ring; the locate ring; the hover brackets), read only
+			floorOrder: (() => { const overlays = []; let rings = 0; G.fx.traverse((o) => { if (o.isMesh || o.isLineSegments) { overlays.push({ order: o.renderOrder, y: Math.round(o.position.y * 1000) / 1000 }); if (o.geometry === RING) rings++; } });
+				return { catcher: catcher.renderOrder, catcherVisible: catcher.visible, rings, overlays }; })(),
+			shadows: { enabled: renderer.shadowMap.enabled, cast: contact.castShadow, map: Boolean(contact.shadow.map), mapPass: Boolean(contact.shadow.mapPass), catcher: catcher.visible, redraws: shadowDraws,
 				casters: Q.shadows ? [G.comps, G.vms].reduce((n, g) => { g.traverse((o) => { if (o.castShadow) n++; }); return n; }, 0) : 0 },
 			// (Task 9) the bloom as built: the composer now, composers built and passes drawn so far, whether it is in use, every object on the
 			// bloom layer (a traverse of the whole scene), the guests with any object on it (always none), the ring on it, the particles drawn

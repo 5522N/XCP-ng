@@ -114,12 +114,12 @@ test("P3 T8: Low draws no shadow map (a fresh Low, and Low reached by stepping d
 	const fresh = await loadAt(s3, "low");
 	// from High, two steps down (High → Balanced → Low): the shadow map High drew must be gone, not only switched off
 	const hi = await loadAt(s3, "high");
-	const hadMap = hi?.gfx?.shadows?.map === true;
+	const hadMap = hi?.gfx?.shadows?.map === true && hi.gfx.shadows.mapPass === true; // (fix round 1: VSM's blur target too)
 	await ev(`window.__mock.sceneQuality.inject(Array(60).fill(30))`); await drive(ev, 75);
 	await until(wait, async () => (await look(ev))?.level === "balanced", 5000);
 	await ev(`window.__mock.sceneQuality.inject(Array(60).fill(30))`); await drive(ev, 75);
 	const down = await until(wait, async () => { const q = await look(ev); return q?.level === "low" && q.gfx?.drawnSince >= 1 ? q : null; }, 5000);
-	const none = (q) => q?.gfx?.shadows?.enabled === false && q.gfx.shadows.cast === false && q.gfx.shadows.map === false && q.gfx.shadows.catcher === false;
+	const none = (q) => q?.gfx?.shadows?.enabled === false && q.gfx.shadows.cast === false && q.gfx.shadows.map === false && q.gfx.shadows.mapPass === false && q.gfx.shadows.catcher === false;
 	check("P3 T8: Low draws no shadow map",
 		fresh?.level === "low" && none(fresh) && fresh.env === "off" && fresh.gfx.envSet === false && fresh.gfx.toneMapping === "none" && fresh.gfx.glass === "fake"
 		&& hadMap && down?.level === "low" && none(down) && down.gfx.envSet === false && down.gfx.toneMapping === "none",
