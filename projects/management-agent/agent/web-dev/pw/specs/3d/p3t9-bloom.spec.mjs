@@ -171,7 +171,9 @@ test("P3 T9: reduced motion takes bloom away at High and gives it back", mockChe
 // coloured occluder or fog would bloom the whole stage there), so the name is declared twice.
 test("P3 T9: the glow reaches the screen round the selected ring and nowhere else", mockChecks(
 	"P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
-	"P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)"), async ({ s3, check }) => {
+	"P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
+	"P3 T9 fix 1: the glow is added at full strength (the quad blends one, one; not scaled by the bloom's own alpha): round the selected ring the summed brightening is at least 100,000 levels and the halo's tail (lifted 2-8 levels) covers at least 5,000 pixels",
+	"P3 T9 fix 1: the glow is added at full strength (the quad blends one, one; not scaled by the bloom's own alpha): round the selected ring the summed brightening is at least 100,000 levels and the halo's tail (lifted 2-8 levels) covers at least 5,000 pixels"), async ({ s3, check }) => {
 	test.setTimeout(90_000);
 	const { ev, wait, page } = s3;
 	for (const theme of ["dark", "light"]) {
@@ -183,6 +185,7 @@ test("P3 T9: the glow reaches the screen round the selected ring and nowhere els
 	const at = await s3.blockAt("web-04");
 	const box = at ? { x: Math.round(at.x - 120) - stage.x, y: Math.round(at.y - 70) - stage.y, w: 240, h: 160 } : null;
 	const shotHi = (await page.screenshot({ clip: stage })).toString("base64");
+	const blend = (await bloom(ev))?.blend ?? null; // (fix round 1: the quad's blend as built)
 	await ev(`(document.querySelector("#s3-quality")?.click(), true)`);
 	const bal = await until(wait, async () => { const q = await look(ev); return q?.level === "balanced" && q.gfx?.drawnSince >= 2 ? q : null; }, 8000);
 	await wait(500);
@@ -192,13 +195,23 @@ test("P3 T9: the glow reaches the screen round the selected ring and nowhere els
 			const c = new OffscreenCanvas(im.width, im.height), g = c.getContext("2d"); g.drawImage(im, 0, 0); const d = g.getImageData(0, 0, im.width, im.height).data;
 			const L = new Float32Array(im.width * im.height); for (let i = 0; i < L.length; i++) L[i] = 0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]; return { L, w: im.width, h: im.height }; };
 		const A = await lum(a), B = await lum(b);
-		let brighter = 0, sumAbs = 0, far = 0;
+		let brighter = 0, sumAbs = 0, far = 0, glowSum = 0, tail = 0, peak = 0;
 		for (let y = 0; y < A.h; y++) for (let x = 0; x < A.w; x++) { const i = y * A.w + x, dv = A.L[i] - B.L[i]; sumAbs += Math.abs(dv);
-			const inBox = x >= bx.x && x < bx.x + bx.w && y >= bx.y && y < bx.y + bx.h; if (inBox && dv > 8) brighter++; if (!inBox && Math.abs(dv) > 40) far++; }
-		return { brighter, meanAbs: Math.round((sumAbs / (A.w * A.h)) * 100) / 100, far, w: A.w, h: A.h, same: A.w === B.w && A.h === B.h };
+			const inBox = x >= bx.x && x < bx.x + bx.w && y >= bx.y && y < bx.y + bx.h; if (inBox && dv > 8) brighter++; if (!inBox && Math.abs(dv) > 40) far++;
+			// (fix round 1) the glow's own figures in the box: its summed brightening, its tail (pixels lifted by 2 to 8 levels: the soft
+			// halo round the sharp ring) and its peak
+			if (inBox && dv > 0) { glowSum += dv; if (dv > 2 && dv <= 8) tail++; if (dv > peak) peak = dv; } }
+		return { brighter, glowSum: Math.round(glowSum), tail, peak: Math.round(peak), meanAbs: Math.round((sumAbs / (A.w * A.h)) * 100) / 100, far, w: A.w, h: A.h, same: A.w === B.w && A.h === B.h };
 	}, [shotHi, shotBal, box]) : null;
 	check("P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
 		hi?.level === "high" && !!sel && bal?.level === "balanced" && cmp?.same === true && cmp.brighter >= 40 && cmp.meanAbs < 3 && cmp.far < 0.01 * cmp.w * cmp.h,
 		J({ theme, sel, box, cmp }));
+	// Fix round 1 (task-9-review Important 1): UnrealBloomPass writes alpha = max(rgb), so a quad blended SRC_ALPHA, ONE (three's plain
+	// AdditiveBlending) scaled every pixel's glow by its own peak and left the halo's tail about ten times too weak. The glow must be ADDED:
+	// the blend as built is one, one, and the measured halo is that of a true add (at the review's commit: summed 17,763 and 17,977, tail
+	// 1,167 and 1,129 pixels; with one, one: about 400,000-480,000 and 14,000-15,000).
+	check("P3 T9 fix 1: the glow is added at full strength (the quad blends one, one; not scaled by the bloom's own alpha): round the selected ring the summed brightening is at least 100,000 levels and the halo's tail (lifted 2-8 levels) covers at least 5,000 pixels",
+		hi?.level === "high" && blend?.blending === "custom" && blend.src === "one" && blend.dst === "one" && cmp?.glowSum >= 100_000 && cmp.tail >= 5000,
+		J({ theme, blend, glowSum: cmp?.glowSum, tail: cmp?.tail, peak: cmp?.peak }));
 	}
 });

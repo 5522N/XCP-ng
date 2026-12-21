@@ -1467,13 +1467,21 @@ export function createScene(THREE, mount, hooks) {
 		kick();
 	}
 
+	/** (Task 9 fix round 1) A material's blend in words, for the dev test: "custom" with its factors, else the preset's name. */
+	function blendWords(m) {
+		const F = new Map([[THREE.OneFactor, "one"], [THREE.ZeroFactor, "zero"], [THREE.SrcAlphaFactor, "src-alpha"], [THREE.OneMinusSrcAlphaFactor, "one-minus-src-alpha"]]);
+		const P = new Map([[THREE.AdditiveBlending, "additive"], [THREE.NormalBlending, "normal"], [THREE.CustomBlending, "custom"], [THREE.NoBlending, "none"]]);
+		return { blending: P.get(m.blending) ?? String(m.blending), src: m.blending === THREE.CustomBlending ? F.get(m.blendSrc) ?? String(m.blendSrc) : null, dst: m.blending === THREE.CustomBlending ? F.get(m.blendDst) ?? String(m.blendDst) : null };
+	}
 	/** (Task 9) The bloom as built, for the dev test (read only). */
 	function bloomLook() {
 		const layer = [], vmKeys = new Set();
 		scene.traverse((o) => { if (o !== scene && o.layers.isEnabled(BLOOM_LAYER)) layer.push({ name: o.name || o.type, type: o.type }); });
 		for (const [k, r] of vms) r.g.traverse((o) => { if (o.layers.isEnabled(BLOOM_LAYER)) vmKeys.add(`vm:${k}`); });
 		return { composer: Boolean(bloom), composers: bloomComposers, passes: bloomPasses, active: bloomOn, layer, vms: [...vmKeys], ring: selRing.layers.isEnabled(BLOOM_LAYER),
-			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count } };
+			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count },
+			// (fix round 1) the glow quad's blend as built: { blending, src, dst } in words (null with no composer)
+			blend: bloom ? blendWords(bloom.quad.material) : null };
 	}
 	const api = {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
