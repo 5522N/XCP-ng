@@ -1295,8 +1295,13 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	check("P3 T7 (009-06): before the narrow checks, at 1440x900 full height, Layers is in plates mode (so the fallback below is a change of mode) and a click on a shown plate picks it (the control for the hidden-plate check)",
 		wide.L?.open === true && wide.L.mode === "plates" && wide.L.look?.shown === true && wide.panel?.platesHidden === false && wideHits.length === 4 && wideHits.every((k) => /^layers:/.test(k ?? "")),
 		J7({ mode: wide.L?.mode, rects: wide.L?.rects?.map((r) => r && r.x1 - r.x0), wideHits }));
-	for (const [w, hh, dsf, what] of [[1120, 768, 1, "1120x768 with the dock open"], [720, 450, 2, "200 % zoom (1440x900 at a device scale of 2)"]]) {
-		await send("Emulation.setDeviceMetricsOverride", { width: w, height: hh, deviceScaleFactor: dsf, mobile: false }); await wait(2000);
+	// Each size twice: at full height (where the wide window drew plates, so the table is a change of mode) and in the shown band (the
+	// default view, where the stage is shortest): every row of the table, focused in turn, lies whole inside the box and the stage (the
+	// box scrolls; a row taken by Tab is scrolled into view)
+	for (const band of ["full", "shown"]) for (const [w0, hh, dsf, what0] of [[1120, 768, 1, "1120x768 with the dock open"], [720, 450, 2, "200 % zoom (1440x900 at a device scale of 2)"], ...(band === "shown" ? [[1440, 900, 1, "1440x900"]] : [])]) {
+		const w = `${w0}-${band}`, what = `${what0} (${band === "full" ? "full height" : "the band shown"})`;
+		if (band === "shown") await ev(`(document.body.dataset.band === "full" && document.querySelector("#s3-full")?.click(), true)`);
+		await send("Emulation.setDeviceMetricsOverride", { width: w0, height: hh, deviceScaleFactor: dsf, mobile: false }); await wait(2000);
 		const t1 = await LS();
 		const same = t1.plates.length === t1.table.length && t1.plates.every((r) => t1.table.some((q) => q.plate === r.plate && q.uuid === r.uuid && q.text === r.text));
 		let reached = false;
@@ -1305,6 +1310,11 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		check(`P3 T7 (009-06): at ${what} the plates give way to the text table, with the same readings, keyboard-reachable (the dock on show)`,
 			t1.L?.mode === "table" && t1.panel?.tableHidden === false && t1.panel.platesHidden === true && t1.L.look?.shown === false && t1.table.length >= 4 && same && reached && (await ev(`document.body.dataset.dock ?? ""`)) !== "",
 			J7({ mode: t1.L?.mode, table: t1.table.length, same, reached, rects: t1.L?.rects?.map((r) => r && r.x1 - r.x0) }));
+		const inView = JSON.parse(await ev(`JSON.stringify((() => { const st = document.querySelector("#s3-stage")?.getBoundingClientRect(), bx = document.querySelector("#s3-layers .s3-lbox");
+			return [...document.querySelectorAll("#s3-layers-table tr[data-plate]")].map((r) => { r.focus(); const q = r.getBoundingClientRect(), b = bx.getBoundingClientRect();
+				return q.height > 0 && q.top >= b.top - 1 && q.bottom <= b.bottom + 1 && q.top >= st.top - 1 && q.bottom <= st.bottom + 1; }); })())`));
+		check(`P3 T7 (009-06): at ${what} each of the table's four rows, focused, is whole on screen inside the Layers box and the stage`,
+			(await ev(`document.body.dataset.band`)) === band && inView.length === 4 && inView.every(Boolean), J7({ band: await ev(`document.body.dataset.band`), inView }));
 		// hidden plates take no click: nothing at the centre of a plate's (final) screen rectangle picks a "layers:" key
 		const hits = [];
 		for (const r of t1.L?.rects ?? []) if (r) hits.push(await pickC(r));
