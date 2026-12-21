@@ -181,6 +181,11 @@ twelve phases. Load is the 1-minute `uptime` average at start and end (other age
 - Phase A's floor is its longest test, "budget: Environment, band shown" (3.4 min of real 60 s windows); phase B's is the 3D
   simulation and Codex 004-04 tests (about 1.4 min each). More workers cannot go below them.
 
+Catch-up 1 (README.md): the phase 3 head 3d14cd2 adds 14 check lines (ui-test 9; scene3d-test 5, from 4 sites, as the
+I1 loop prints twice), so the baseline has 1,096 entries; whole-port parity at that head is 1,096 of 1,096. Full runs at that head, from an export of its console
+code: 405 s (12 workers) and 340 s (15) for both projects, 149 s and 145 s for the folder build; only the four `test.fail` checks
+failed (chartblock x3, D5-F).
+
 ## The four work packages
 
 Sizes: printed checks (the baseline), lines to port, and an effort score of lines + 2 x checks (3D lines x 1.3: waits and
