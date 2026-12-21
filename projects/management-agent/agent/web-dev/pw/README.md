@@ -31,7 +31,7 @@ PW_REPORT=list npx playwright test …            # add Playwright's list output
 
 ## Workers
 
-The default is **8** (`playwright.config.mjs`); `--workers=N` or `PW_WORKERS=N` overrides it. Measured on the whole port (PORTING.md
+The default is **12** (`playwright.config.mjs`, since integration 1); `--workers=N` or `PW_WORKERS=N` overrides it. Measured on the whole port (PORTING.md
 "Stage 3", six runs one after another, other agents running Chrome throughout, load 6-30):
 
 | Workers | Both projects, single-file build | 3d on the folder build | Unexpected failures |
@@ -47,7 +47,7 @@ ms, and under its 150 ms limits 96.3-103.4 ms (the 150 ms reading rises a little
 not). A run cannot go below its longest test ("budget: Environment, band shown", 3.4
 minutes of real 60 s windows). About 0.9 GB of memory per worker.
 
-**Recommendation: 12 workers as the default** (the config still says 8 until the lead changes it). Accuracy was the same at 8,
+**12 workers is the default** (set in integration 1). Accuracy was the same at 8,
 12 and 15, and 12 is 25 % faster than 8. 15 saved only another 60 s, at 25 % more memory and more load on a machine other
 agents share; the richtext 150 ms readings were highest there. On the phase
 3 head the Layers budget check reads 29 requests in a minute against its limit of 30; see "Known failures and tight checks".

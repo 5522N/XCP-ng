@@ -3,7 +3,7 @@
 // mock-up (file://), its --folder build and web-dev/serve-dev.mjs on ephemeral loopback ports.
 //
 //   cd projects/management-agent/agent/web-dev/pw
-//   npx playwright test                         (both projects, 8 workers)
+//   npx playwright test                         (both projects, 12 workers)
 //   npx playwright test --project=ui            (the console checks)
 //   npx playwright test --project=3d            (the 3D checks on the single-file build)
 //   PW_3D_BUILD=folder npx playwright test --project=3d   (the 3D checks on the --folder build, served over http)
@@ -22,7 +22,7 @@
 // - ui: ui-test.mjs's flags (--disable-gpu --enable-unsafe-swiftshader). 3d: scene3d-test.mjs's default path
 //   (--enable-unsafe-swiftshader --hide-scrollbars) on installed Chrome, which draws through ANGLE Metal exactly as the runner
 //   does (the trial's RESULTS.md: pixel-identical still view). Never the bundled headless shell for 3D (SwiftShader).
-// - workers: 8 by default (the trial's measured knee; about 0.9 GB per Chrome worker). PW_WORKERS or --workers overrides.
+// - workers: 12 by default (README "Workers": 25 % faster than 8 with the same results; about 0.9 GB per Chrome worker). PW_WORKERS or --workers overrides.
 import { defineConfig } from "@playwright/test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,7 +42,7 @@ export default defineConfig({
 	globalSetup: "./global-setup.mjs",
 	outputDir: join(process.env.PW_RUN_DIR, "results"),
 	fullyParallel: true,
-	workers: Number(process.env.PW_WORKERS ?? 8),
+	workers: Number(process.env.PW_WORKERS ?? 12),
 	retries: 0,
 	timeout: 90_000,
 	expect: { timeout: 8_000 },
