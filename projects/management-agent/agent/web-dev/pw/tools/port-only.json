@@ -27,6 +27,9 @@
       "why": "Task 8: the new control must not push a button off the bar (Task 5's rule) nor wrap the bar (the Layers plates and the labels measure its one-row height)" },
     { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
       "name": "P3 T8: at High the shadow map is redrawn when the model is redrawn, never for a camera move alone",
-      "why": "Task 8: the contact shadows cost a shadow pass only when something on the floor changed (the contact light is fixed in the world), so orbiting at High costs what Balanced costs" }
+      "why": "Task 8: the contact shadows cost a shadow pass only when something on the floor changed (the contact light is fixed in the world), so orbiting at High costs what Balanced costs" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8: one frame per display frame: a step-down during an orbit leaves no second animation loop (no two recorded frames share a time)",
+      "why": "Task 8 (advisor finding): a kick() from inside a frame (the step-down's level change, the base's in-frame hover) plus the end-of-frame request started a second requestAnimationFrame chain; the frame log would then hold frames of half the real time and the GPU draw twice per display frame" }
   ]
 }

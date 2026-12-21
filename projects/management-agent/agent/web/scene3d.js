@@ -279,9 +279,11 @@ function mount() {
 		// Atlas phase 3 Task 2: the metric the fills show, cycling CPU, memory, net rx, disk write (remembered).
 		btn("s3-metric", metricText(), metricTitle(), () => { S.metric = METRICS[(METRICS.indexOf(S.metric) + 1) % METRICS.length]; savePref("atlas.scene.metric", S.metric); const b = $("#s3-metric"); b.textContent = metricText(); b.title = metricTitle(); if (S.gfx && S.drawn) draw(false); }),
 		// (Atlas phase 3 Task 8, P3-5) the quality: High, Balanced, Low in turn (the owner's choice, remembered); after an automatic
-		// step-down the note beside it says why, until the owner chooses again.
-		btn("s3-quality", qualityText(), qualityTitle(), () => chooseQuality(QUALITIES[(QUALITIES.indexOf(S.quality) + 1) % QUALITIES.length])),
-		h("span", { class: "hint s3-quality-note", id: "s3-quality-note", hidden: true }),
+		// step-down the note hanging under it says why, until the owner chooses again (under the button itself: the host's plate holds
+		// the stage's top-left corner and the focus row its top-right end).
+		h("span", { class: "s3-quality-wrap" },
+			btn("s3-quality", qualityText(), qualityTitle(), () => chooseQuality(QUALITIES[(QUALITIES.indexOf(S.quality) + 1) % QUALITIES.length])),
+			h("span", { class: "hint s3-quality-note", id: "s3-quality-note", hidden: true })),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
 		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
 		btn("s3-legend-btn", "legend", "Show or hide the legend", () => {
@@ -393,8 +395,8 @@ function applyQuality() {
 	g.setQuality(spec);
 	if (spec.env && (S.env === "none" || S.env === "failed")) {
 		S.env = "loading";
-		loadAddons(THREE_DIR).then((A) => { if (S.gfx !== g) return; g.setEnvironment(A.RoomEnvironment); S.env = "ready"; },
-			() => { S.env = "failed"; });
+		// (a failed load, or a bake that throws, leaves "failed": the next level change tries again; never an unhandled rejection)
+		loadAddons(THREE_DIR).then((A) => { if (S.gfx !== g) return; g.setEnvironment(A.RoomEnvironment); S.env = "ready"; }).catch(() => { S.env = "failed"; });
 	}
 	const st = $("#s3-stage"); if (st) st.dataset.quality = S.quality;
 }

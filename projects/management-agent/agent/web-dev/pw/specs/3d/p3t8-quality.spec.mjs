@@ -90,6 +90,22 @@ test("P3 T8: injected slow frames step quality down; the toolbar says so", mockC
 		JSON.stringify({ hi: hi?.level, st, note }).slice(0, 900));
 });
 
+test("P3 T8: a step-down during an orbit leaves one animation loop", mockChecks(
+	"P3 T8: one frame per display frame: a step-down during an orbit leaves no second animation loop (no two recorded frames share a time)"), async ({ s3, check }) => {
+	const { ev, wait } = s3;
+	const hi = await loadAt(s3, "high");
+	// Orbit (the loop then draws every display frame) while 60 injected slow frames bring the step-down, and keep orbiting a second after
+	// it: the level change asks for a frame from inside a frame; a second requestAnimationFrame chain would draw twice per display frame.
+	await ev(`(document.querySelector("#s3-stage").focus(), window.__mock.sceneQuality.inject(Array(60).fill(30)), true)`);
+	let stepped = null;
+	for (let i = 0; i < 40 && !stepped; i++) { await s3.key(i % 2 ? "ArrowLeft" : "ArrowRight"); await wait(120); const q = await look(ev); if (q?.level === "balanced") stepped = q; }
+	for (let i = 0; i < 8; i++) { await s3.key(i % 2 ? "ArrowLeft" : "ArrowRight"); await wait(120); }
+	const log = await ev(`window.__mock.sceneQuality.log()`);
+	const ats = log.map((f) => f.at), dup = ats.length - new Set(ats).size;
+	check("P3 T8: one frame per display frame: a step-down during an orbit leaves no second animation loop (no two recorded frames share a time)",
+		hi?.level === "high" && stepped?.level === "balanced" && log.length >= 30 && dup === 0, JSON.stringify({ stepped: stepped?.level ?? null, frames: log.length, dup }));
+});
+
 test("P3 T8: Low draws no shadow map (a fresh Low, and Low reached by stepping down from High)", mockChecks(
 	"P3 T8: Low draws no shadow map"), async ({ s3, check }) => {
 	const { ev, wait } = s3;

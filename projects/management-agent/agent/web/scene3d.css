@@ -26,9 +26,11 @@
 .s3-caption.stale::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--warning); vertical-align: 1px; }
 .s3-caption { font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* (Atlas phase 3 Task 8) After an automatic step-down: an amber dot (attention) and the words, until the owner chooses a level. It
-   HANGS under the toolbar's left end (the focus row hangs under its right end), so it takes no width from a row that is already full
-   in a 960 px band, and never changes the bar's height (the Layers plates and the labels measure the bar). */
-.s3-quality-note { position: absolute; left: var(--sp-3); top: 100%; white-space: nowrap; font-size: 11px; color: var(--ink); padding: var(--sp-1) var(--sp-2);
+   HANGS under the quality button (the host's plate holds the stage's top-left corner, the focus row hangs under the bar's right end),
+   so it takes no width from a row that is already full in a 960 px band, and never changes the bar's height (the Layers plates and
+   the labels measure the bar). */
+.s3-quality-wrap { position: relative; display: inline-flex; flex: none; }
+.s3-quality-note { position: absolute; left: 0; top: calc(100% + var(--sp-2)); white-space: nowrap; font-size: 11px; color: var(--ink); padding: var(--sp-1) var(--sp-2);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-radius: 0 0 var(--r-xs) var(--r-xs); }
 .s3-quality-note::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--warning); vertical-align: 1px; }
 .s3-quality-note[hidden] { display: none; }

@@ -1173,8 +1173,7 @@ export function createScene(THREE, mount, hooks) {
 			o.castShadow = !Array.isArray(m) && Boolean(m) && m.visible !== false && !m.transparent && m.colorWrite !== false;
 		});
 	}
-	/** Did any guest's own tween run this frame (a glide, a grow-in, a fill easing, a sinking)? Asked only while the camera also moves,
-	 *  when `moving` cannot tell the two apart. */
+	/** Is any guest's own tween running (a glide, a grow-in, a fill easing, a sinking)? Asked once per frame, before the tweens step. */
 	function floorTweens() { for (const r of vms.values()) if (r.from || r.growing || r.dying || Math.abs(r.fillNow - r.fillTarget) > 0.002) return true; return false; }
 	/** The environment light, when the level wants it and it has been baked. */
 	function applyEnv() { scene.environment = Q.env && envTex ? envTex : null; scene.environmentIntensity = ENV_INTENSITY; }
@@ -1226,7 +1225,10 @@ export function createScene(THREE, mount, hooks) {
 		const dt = Math.min(0.1, (now - (last || now)) / 1000); last = now;
 		const t0 = performance.now();
 		let moving = stepCamera(dt);
-		const camMoving = moving; // (Task 8: a camera move alone never redraws the shadow map: the contact light is fixed in the world)
+		// (Task 8) a guest's own tween runs this frame (read BEFORE the tweens step, so the frame that ends one still counts): the shadow
+		// map is redrawn. Only guests and components cast, and the components never tween; the camera, the rings and the lanes' tweens
+		// (fx) move no caster, so they never redraw it.
+		if (floorTweens()) shadowDirty = true;
 		// Tweens: VM glides, grow-ins, deaths; fx.
 		for (const [k, r] of vms) {
 			if (r.from) { const q = ease((now - r.t0) / 800); r.g.position.lerpVectors(r.from, new V3(r.p.x, 0, r.p.z), q); if (q >= 1) r.from = null; moving = true; }
@@ -1239,9 +1241,6 @@ export function createScene(THREE, mount, hooks) {
 		}
 		for (let i = fx.length - 1; i >= 0; i--) { const e = fx[i], k = Math.min(1, (now - e.t0) / e.dur); e.update(k); if (k >= 1) { e.done(); fx.splice(i, 1); } }
 		if (fx.length) moving = true;
-		// (Task 8) something on the floor moved (a glide, a grow-in, a fill easing, a sinking guest, a lane's or ring's tween): the shadow
-		// map is redrawn. Read here, before the overlays and the Layers plates (which cast nothing) can set `moving`.
-		if ((moving && !camMoving) || fx.length || (camMoving && floorTweens())) shadowDirty = true;
 		const nParts = stepParticles(dt);
 		// Hover picking once per frame at most.
 		if (hoverAt && !drag) { const k = pickAt(hoverAt.x, hoverAt.y); if (k !== ptrKey || k !== hoverKey) { ptrKey = k; setHover(k); hooks.onHover(k, hoverAt); } }
@@ -1269,8 +1268,11 @@ export function createScene(THREE, mount, hooks) {
 		frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
 		// Keep looping only while something can change on screen: the camera or a tween moves, the owner interacts, a ring
 		// spreads, or a MEASURED flow has particles in flight. Otherwise the loop ends; kick() (input, data, resize) restarts it.
-		if (hooks.reducedMotion() ? moving || interacting : animate) raf = requestAnimationFrame(frame);
-		else prevCb = null; // (Task 8) the loop rests: the next frame starts a new run, its time never the gap
+		// (Task 8) ONE chain: a kick() made inside this frame (the quality step's level change, an in-frame hover change) has already
+		// asked for the next frame (raf was cleared at the top); asking again here would start a second requestAnimationFrame chain that
+		// draws twice per display frame.
+		if (hooks.reducedMotion() ? moving || interacting : animate) { if (!raf) raf = requestAnimationFrame(frame); }
+		else if (!raf) prevCb = null; // the loop rests: the next frame starts a new run, its time never the gap
 	}
 	function start() { if (running) return; running = true; last = 0; fpsT0 = performance.now(); frames = 0; prevCb = null; kick(); }
 	function stop() { running = false; if (raf) cancelAnimationFrame(raf); raf = 0; prevCb = null; }

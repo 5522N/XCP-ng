@@ -7,8 +7,10 @@
 //             shadows under the blocks, the physical (transmission) glass; Task 9's bloom will join here only.
 //   balanced  the same without shadows (P3-5: "shadows and bloom only at High").
 //   low       nothing from the add-ons (no environment light, so no add-on is ever requested), no tone mapping, no shadows, and the
-//             cheaper transparent glass. It is the scene as phase 3 drew it before this task, and the level headless test runs use
-//             (?quality=low): the design's headless suite runs at Low with software GL.
+//             cheaper transparent glass. Its lighting is the scene's before this task, but its glass is the lighter shell (before this
+//             task every level drew the physical glass). Headless test runs use it (?quality=low): the design's headless suite runs at
+//             Low with software GL, so the older 3D checks now see the lighter glass, and the physical glass is covered by Task 8's
+//             own High and Balanced checks.
 //
 // The automatic step-down (qualityStep) judges only frames drawn inside an ACTIVE period: the map draws on demand, so a frame that
 // follows a long idle gap carries the wake-up (and its measured time can carry the gap itself), and isolated frames (one every few
