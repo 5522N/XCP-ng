@@ -200,6 +200,53 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 	check("Task 17: the stats prune keeps every current guest (a non-string uuid too) and drops only guests that left", Boolean(prune) && cache.size === 2 && cache.has(LAY.sceneId(odd)) && cache.has(LAY.sceneId(plain)) && !cache.has("u-gone"), JSON.stringify([...cache.keys()]));
 }
 
+// ---- Atlas phase 3 Task 10 (design P3-7 and "pull a lane forward"): rate bands, trails, the pulled lane and the NIC note ----
+// Rulings: trails only on MEASURED flows (kind "net", the vm-stats send and receive figures), never on the job flows (their rates are
+// fixed, not measured); a sample past 3 min (Task 21's aged window) has no trail and no band (ruling T10-Q1: it still moves, dimmed and
+// slowed, as Task 21 ruled, and stops at the adaptive limit); three bands, each with a glyph and a word (never colour alone).
+{
+	const fnOk = ["rateBand", "flowTrail", "pulledLane", "nicNote"].every((k) => typeof LAY[k] === "function");
+	check("T10: rateBand, flowTrail, pulledLane, nicNote and RATE_BANDS exist", fnOk && Array.isArray(LAY.RATE_BANDS), Object.keys(LAY).join(","));
+	const B = Array.isArray(LAY.RATE_BANDS) ? LAY.RATE_BANDS : [];
+	const band = fnOk ? LAY.rateBand : () => undefined, trail = fnOk ? LAY.flowTrail : () => undefined;
+	check("T10: exactly three rate bands, each with its own glyph and word, rising in speed and trail length, the last unbounded",
+		B.length === 3 && new Set(B.map((b) => b.glyph)).size === 3 && new Set(B.map((b) => b.word)).size === 3 && B.every((b) => typeof b.glyph === "string" && b.glyph && typeof b.word === "string" && b.word)
+		&& B[0].speed < B[1].speed && B[1].speed < B[2].speed && B[0].trail < B[1].trail && B[1].trail < B[2].trail && B[0].upTo < B[1].upTo && B[2].upTo === Infinity, JSON.stringify(B));
+	const keyOf = (m) => band(m)?.key ?? null;
+	check("T10: a measured rate falls in exactly one band at its boundaries (upTo inclusive); nothing at or under the motion threshold, nothing for no sample",
+		B.length === 3 && keyOf(LAY.NET_MIN_MIB) === null && keyOf(0) === null && keyOf(null) === null && keyOf(NaN) === null && keyOf("3") === null
+		&& keyOf(LAY.NET_MIN_MIB + 0.001) === B[0].key && keyOf(B[0].upTo) === B[0].key && keyOf(B[0].upTo + 0.001) === B[1].key && keyOf(B[1].upTo) === B[1].key && keyOf(B[1].upTo + 0.001) === B[2].key && keyOf(1e6) === B[2].key,
+		JSON.stringify([LAY.NET_MIN_MIB, B[0]?.upTo, B[1]?.upTo].map((m) => [m, keyOf(m), keyOf(m + 0.001)])));
+	const fresh = trail({ kind: "net", mib: 5, aged: false }), aged = trail({ kind: "net", mib: 5, aged: true }), job = trail({ kind: "backup", mib: null, aged: false }),
+		ctl = trail({ kind: "control", aged: false }), still = trail({ kind: "net", mib: 0.01, aged: false });
+	check("T10: a trail only on a measured flow (kind net) with a band and a sample up to 3 min old; never on a job or control flow, an aged sample, or a rate under the threshold",
+		fresh?.trail > 0 && fresh.band?.key === keyOf(5) && aged?.trail === 0 && aged.band === null && job?.trail === 0 && job.band === null && ctl?.trail === 0 && still?.trail === 0 && still.band === null,
+		JSON.stringify({ fresh, aged, job, ctl, still }));
+
+	// The pulled lane: the guests STANDING on its tray (placed on it) rise with it; a multi-homed guest on another tray stays where it is
+	const ref = (k, d) => { const x = MOCK_NETWORKS.find((y) => y.name === k); return { device: d, network: x.name, network_uuid: x.uuid }; };
+	const vmsP = [
+		{ name: "p-a", uuid: "u-pa", power_state: "Running", tags: [], networks: [ref("backend", 0)] },
+		{ name: "p-b", uuid: "u-pb", power_state: "Running", tags: [], networks: [ref("lan", 0), ref("backend", 1)] },
+		{ name: "p-c", uuid: "u-pc", power_state: "Running", tags: [], networks: [ref("backend", 0), ref("dmz", 1)] },
+		{ name: "p-d", uuid: "u-pd", power_state: "Running", tags: [], networks: [ref("lan", 0)] },
+	];
+	const rP = vmsP.map((v) => buildRow(v, undefined)), LP = layoutScene({ rows: rP, networks: MOCK_NETWORKS });
+	const bk = `net:${MOCK_NETWORKS.find((y) => y.name === "backend").uuid}`;
+	const pl = fnOk ? LAY.pulledLane(LP, bk) : null;
+	check("T10: pulledLane raises ONE tray by 0.8 over 620 ms, with exactly the guests placed on it (a guest whose primary tray is another stays put)",
+		pl?.key === bk && pl.lift === 0.8 && pl.ms === 620 && JSON.stringify([...(pl.guests ?? [])].sort()) === JSON.stringify(["u-pa", "u-pc"]) && LAY.LANE_PULL?.lift === 0.8,
+		JSON.stringify(pl));
+	check("T10: pulledLane of a lane the layout does not hold (or none) is null: nothing rises", fnOk && LAY.pulledLane(LP, "net:gone") === null && LAY.pulledLane(LP, null) === null);
+	const note = (r) => (fnOk ? LAY.nicNote(r, MOCK_NETWORKS) : undefined);
+	check("T10: the NIC note of a multi-NIC guest: 'NIC <device+1> · <network name>' per NIC in device order, joined by ' / '; a one-NIC guest has none",
+		note(rP[1]) === "NIC 1 · lan / NIC 2 · backend" && note(rP[2]) === "NIC 1 · backend / NIC 2 · dmz" && note(rP[0]) === "" && note(buildRow({ name: "x", uuid: "u-x", power_state: "Running", tags: [], networks: [] }, undefined)) === "",
+		JSON.stringify(rP.map(note)));
+	const odd = buildRow({ name: "y", uuid: "u-y", power_state: "Running", tags: [], networks: [{ device: 3, network: "", network_uuid: MOCK_NETWORKS.find((y) => y.name === "dmz").uuid }, { device: 1, network_uuid: "u-unknown" }] }, undefined);
+	check("T10: the NIC note takes the device number and the network's name from data (the networks list when the NIC carries none), never invents one",
+		note(odd) === "NIC 2 · unnamed network / NIC 4 · dmz", JSON.stringify(note(odd)));
+}
+
 // ---- generated fleets: 5 to 60 VMs, one VM with no network ----
 const nets = MOCK_NETWORKS;
 for (const n of [5, 12, 29, 45, 60]) {

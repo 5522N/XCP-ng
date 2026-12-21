@@ -1,0 +1,198 @@
+// p3t10-trails.spec.mjs: Atlas phase 3 Task 10 (design P3-7 "measured flows" and "pull a lane forward", the stretch task). Written in
+// Playwright only (ruling S10: scene3d-test.mjs and ui-test.mjs are frozen); every check here is PORT-ONLY (tools/port-only.json),
+// written before the code and seen failing first.
+//
+// What is built:
+//   trails     the particles of a MEASURED flow (kind "net": a guest's vm-stats send or receive figure) carry a short trail behind them,
+//              and their speed comes from one of three rate bands (scene3d-layout.js RATE_BANDS: a glyph and a word each, in the
+//              legend). The job and control flows (fixed rates, not measured) have no trail and no band. A sample past 3 min (Task 21's
+//              aged window) has no trail and no band and still moves, dimmed and slowed (ruling T10-Q1); past the adaptive limit
+//              ("stale") nothing moves. Reduced motion draws no particle and no trail.
+//   pull       a lane (tray) is pulled forward by the owner (key U on its focused label, or the lane card's toggle): its tray and the
+//              guests standing on it rise 0.8 over 620 ms (at once under reduced motion); the rest of the map dims as a focus mode
+//              (scene3d-focus.js lane); multi-NIC guests in its focus carry the note "NIC 1 · <net> / NIC 2 · <net>"; the urgent chip
+//              counts the urgent guests outside it; Esc puts it back (one step of the map's Esc chain). The camera never moves.
+//
+// What the checks read (read-only hooks):
+//   window.__mock.sceneStats().flows[]   each flow of the last draw, now with `band` (a band key or null) and `trail` (points per particle)
+//   window.__mock.sceneStats().trails    scene3d-gfx.js trailLook(): { heads, trail, flows: [{ key, heads, trail }] } of the last step
+//   window.__mock.sceneStats().pull      scene3d-gfx.js pullLook(): { key, lift, trays: { <lane key>: y }, raised: { <vm key>: y } }
+// Headless loads are at ?quality=low (lib/s3.mjs).
+import { test, mockChecks } from "../../lib/s3.mjs";
+import { MOCK_VMS, MOCK_NETWORKS } from "../../../fixtures.js";
+
+const LOAD = "#theme=dark&tab=environment&focus=1";
+const J = (x) => JSON.stringify(x);
+/** Poll `fn` (async, returns truthy) every `step` ms for up to `ms`; returns the last value. */
+const until = async (wait, fn, ms, step = 200) => { let v; for (const t0 = Date.now(); !(v = await fn()) && Date.now() - t0 < ms; await wait(step)); return v; };
+const stats = async (ev) => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.() ?? null)`));
+const trails = async (ev) => (await stats(ev))?.trails ?? null;
+const pull = async (ev) => (await stats(ev))?.pull ?? null;
+const netOf = (name) => MOCK_NETWORKS.find((n) => n.name === name);
+/** The lane key of a fixture network, by name. */
+const laneKey = (name) => `net:${netOf(name).uuid}`;
+/** Focus a lane's label and press U (the map region's own key, ruling P3-K). */
+const pressU = async (s3, key) => { await s3.ev(`(document.querySelector('.s3-lbl[data-key="${key}"]')?.focus({ preventScroll: true }), true)`); await s3.key("u"); };
+/** The fixture guests with a NIC on a network (by name), from the FIXTURE (not the code under test). */
+const membersOf = (name) => MOCK_VMS.filter((v) => (v.networks ?? []).some((x) => (x.network ?? "") === name || x.network_uuid === netOf(name).uuid)).map((v) => v.name);
+
+test("P3 T10: trails only on measured flows, with a rate band each; job and control flows none", mockChecks(
+	"P3 T10: trails only on measured flows: a guest's measured send or receive draws trail points behind its particles, while the control flow (moving: the ops lock held) draws particles and no trail",
+	"P3 T10: each measured flow has one of the three rate bands (its speed), the job and control flows none"), async ({ s3, check }) => {
+	const { ev, wait } = s3;
+	await s3.go(LOAD);
+	await ev(`(window.__mock.statsVariant.v = "ok", window.__mock.statsVariant.by = {}, window.__mock.misc.lock = { held: true }, document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	// a measured flow with a fresh figure, and the control flow moving (the lock known held)
+	const flows = await until(wait, async () => { const f = (await s3.sceneFlows()) ?? []; return f.some((x) => x.kind === "net" && x.active && !x.aged) && f.some((x) => x.key === "flow:control" && x.active) ? f : null; }, 30_000, 500) ?? (await s3.sceneFlows());
+	// trail points drawn: a step in which a measured flow's particles carry a trail and the control flow's particles fly
+	const tl = await until(wait, async () => { const t = await trails(ev); const c = t?.flows?.find((f) => f.key === "flow:control"); return t && c?.heads > 0 && t.flows.some((f) => f.key.startsWith("flow:net-") && f.trail > 0) ? t : null; }, 15_000) ?? await trails(ev);
+	const byKey = new Map((tl?.flows ?? []).map((f) => [f.key, f]));
+	const trailed = (tl?.flows ?? []).filter((f) => f.trail > 0).map((f) => f.key);
+	check("P3 T10: trails only on measured flows: a guest's measured send or receive draws trail points behind its particles, while the control flow (moving: the ops lock held) draws particles and no trail",
+		Boolean(tl) && trailed.length > 0 && trailed.every((k) => k.startsWith("flow:net-")) && byKey.get("flow:control")?.heads > 0 && byKey.get("flow:control").trail === 0 && tl.trail > 0,
+		J({ trailed, control: byKey.get("flow:control") ?? null, total: tl ? { heads: tl.heads, trail: tl.trail } : null }));
+	const bands = new Set(["slow", "steady", "fast"]);
+	const net = (flows ?? []).filter((f) => f.kind === "net" && !f.aged), other = (flows ?? []).filter((f) => f.kind !== "net");
+	check("P3 T10: each measured flow has one of the three rate bands (its speed), the job and control flows none",
+		net.length > 0 && net.every((f) => bands.has(f.band) && f.trail > 0) && other.length > 0 && other.every((f) => f.band === null && f.trail === 0),
+		J({ net: net.map((f) => [f.key, f.mib, f.band, f.trail]), other: other.map((f) => [f.key, f.band, f.trail]) }));
+	await ev(`(window.__mock.misc.lock = { held: false }, true)`);
+});
+
+test("P3 T10: aged (past 3 min, within the adaptive limit): no trail, still moving; stale (past the limit): no trail and stopped", mockChecks(
+	"P3 T10: a sample past 3 min but within the adaptive limit has no trail and no band, and its flow still moves (dimmed and slowed, as Task 21 ruled; ruling T10-Q1)",
+	"P3 T10: a stale flow (its sample past the adaptive limit) has no trail and stops"), async ({ s3, check }) => {
+	test.setTimeout(150_000);
+	const { ev, wait } = s3;
+	// The whole fleet (29 guests): the vm-stats round is about 290 s, so a sample can be past 3 min and still within the adaptive limit
+	// (max(3 min, 2 x the round)), as in Task 21's check.
+	await s3.go(LOAD);
+	await ev(`(window.__mock.statsVariant.v = "ok", window.__mock.statsVariant.by = {}, window.__mock.misc.lock = { held: false }, true)`);
+	const net = async () => ((await s3.sceneFlows()) ?? []).filter((f) => f.kind === "net");
+	const first = await until(wait, async () => (await net()).find((f) => f.mib > 0.05 && !f.aged) ?? null, 25_000, 500);
+	const vm = first?.vm ?? null, mine = async () => (await net()).filter((f) => f.vm === vm);
+	// its trail is drawn while fresh (the positive half)
+	const freshT = await until(wait, async () => { const t = await trails(ev); return (t?.flows ?? []).some((f) => f.key === first?.key && f.trail > 0) ? t : null; }, 10_000);
+	await ev(`window.__mock.shiftClock(200_000)`);
+	const aged = await until(wait, async () => { const x = await mine(); return x.length && x.every((f) => f.aged) ? x : null; }, 8000, 300) ?? await mine();
+	// a few steps later: its particles fly (heads) with no trail point
+	const agedT = await until(wait, async () => { const t = await trails(ev); const f = (t?.flows ?? []).filter((y) => aged.some((a) => a.key === y.key)); return f.length && f.some((y) => y.heads > 0) ? f : null; }, 8000) ?? [];
+	check("P3 T10: a sample past 3 min but within the adaptive limit has no trail and no band, and its flow still moves (dimmed and slowed, as Task 21 ruled; ruling T10-Q1)",
+		Boolean(vm) && Boolean(freshT) && aged.length > 0 && aged.every((f) => f.aged && f.active && f.band === null && f.trail === 0) && agedT.length > 0 && agedT.every((f) => f.trail === 0) && agedT.some((f) => f.heads > 0),
+		J({ vm, first, aged: aged.map((f) => [f.key, f.band, f.trail, f.rate]), agedT }));
+	// past the adaptive limit (about 580 s for 29 guests): stale, the flow is gone and nothing of it is drawn
+	await ev(`window.__mock.shiftClock(420_000)`);
+	const gone = await until(wait, async () => ((await mine()).length === 0 ? [] : null), 8000, 300);
+	// and the renderer draws nothing of it: none of its flows is in the last step's record (no head, no trail point)
+	const keys = new Set(aged.map((f) => f.key));
+	const goneT = await until(wait, async () => { const t = await trails(ev); return t && !(t.flows ?? []).some((f) => keys.has(f.key)) ? t : null; }, 8000);
+	check("P3 T10: a stale flow (its sample past the adaptive limit) has no trail and stops",
+		Boolean(first) && keys.size > 0 && Array.isArray(gone) && Boolean(goneT),
+		J({ left: await mine(), drawn: (await trails(ev))?.flows?.filter((f) => keys.has(f.key)) ?? null }));
+	await ev(`window.__mock.shiftClock(-620_000)`);
+});
+
+test("P3 T10: reduced motion draws no particle and no trail; the legend gives the three bands in words and glyphs", mockChecks(
+	"P3 T10: reduced motion (the map's motion switch) draws no particle and no trail point; motion back on draws trails again",
+	"P3 T10: the legend lists the three rate bands, each with its own glyph and word (not colour alone)"), async ({ s3, check }) => {
+	const { ev, wait } = s3;
+	await s3.go(LOAD);
+	await ev(`(window.__mock.statsVariant.v = "ok", window.__mock.statsVariant.by = {}, true)`);
+	const on1 = await until(wait, async () => { const t = await trails(ev); return t?.trail > 0 ? t : null; }, 30_000, 500);
+	await ev(`(document.querySelector("#s3-motion").click(), true)`);
+	await wait(800);
+	const off = await trails(ev), offStats = await s3.statsOnce();
+	await ev(`(document.querySelector("#s3-motion").click(), true)`);
+	const on2 = await until(wait, async () => { const t = await trails(ev); return t?.trail > 0 ? t : null; }, 15_000, 300);
+	check("P3 T10: reduced motion (the map's motion switch) draws no particle and no trail point; motion back on draws trails again",
+		Boolean(on1) && off?.trail === 0 && off.heads === 0 && offStats?.particles === 0 && Boolean(on2),
+		J({ on1: on1 ? { heads: on1.heads, trail: on1.trail } : null, off: off ? { heads: off.heads, trail: off.trail } : null, offParticles: offStats?.particles ?? null, on2: Boolean(on2) }));
+	const leg = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#s3-legend .s3-leg.band")].map((e) => ({ glyph: e.querySelector(".s3-glyph")?.textContent ?? "", word: e.textContent.trim(), title: e.title })))`));
+	check("P3 T10: the legend lists the three rate bands, each with its own glyph and word (not colour alone)",
+		leg.length === 3 && new Set(leg.map((x) => x.glyph)).size === 3 && leg.every((x) => x.glyph && /slow|steady|fast/.test(x.word)) && /slow/.test(leg[0].word) && /steady/.test(leg[1].word) && /fast/.test(leg[2].word),
+		J(leg));
+});
+
+test("P3 T10: pull a lane forward: one tray rises, the NIC note, the urgent chip outside it, Esc puts it back, the camera stays", mockChecks(
+	"P3 T10: U on a lane's focused label pulls it forward: its tray and the guests standing on it rise 0.8, every other tray and guest stays on the floor",
+	"P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'NIC 1 · <net> / NIC 2 · <net>' (from data), and a one-NIC guest none",
+	"P3 T10: the urgent chip counts the urgent guests outside the pulled lane (distinct, by the fixture's membership), and its list names them",
+	"P3 T10: Esc puts the pulled lane back (one step of the map's Esc chain): every tray and guest on the floor, no note, the focus off",
+	"P3 T10: pulling a lane and putting it back never moves the camera"), async ({ s3, check }) => {
+	const { ev, wait } = s3;
+	await s3.go(LOAD);
+	const bk = laneKey("backend");
+	const cam0 = (await stats(ev))?.camera?.matrix ?? null;
+	await pressU(s3, bk);
+	const p = await until(wait, async () => { const x = await pull(ev); return x?.key === bk && Math.abs((x.trays?.[bk] ?? 0) - 0.8) < 0.01 ? x : null; }, 4000, 100) ?? await pull(ev);
+	// the guests placed on the backend tray, from the scene's own layout (sceneStats blocks) cross-checked with the fixture's primaries:
+	// db-01, db-02 and cache-01 stand on it (their first NIC is on backend); web-0x and gw-01 have their primary elsewhere
+	const st = await stats(ev), keyOf = (n) => st?.blocks?.find((b) => b.name === n)?.key;
+	const onTray = ["db-01", "db-02", "cache-01"].map(keyOf), stays = ["web-01", "gw-01", "orch-01", "log-01"].map(keyOf);
+	const others = Object.entries(p?.trays ?? {}).filter(([k]) => k !== bk);
+	check("P3 T10: U on a lane's focused label pulls it forward: its tray and the guests standing on it rise 0.8, every other tray and guest stays on the floor",
+		p?.key === bk && p.lift === 0.8 && others.length > 0 && others.every(([, y]) => Math.abs(y) < 0.001) && onTray.every((k) => k && Math.abs((p.raised?.[k] ?? 0) - 0.8) < 0.01)
+		&& stays.every((k) => k && !(k in (p.raised ?? {}))) && Object.keys(p.raised ?? {}).length === 3,
+		J({ p, onTray, stays }));
+	const notes = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll(".s3-lbl.vm")].map((b) => ({ n: b.querySelector(".n")?.textContent, nic: b.querySelector(".nic")?.textContent ?? null })).filter((x) => x.nic !== null))`));
+	const noteOf = (n) => notes.find((x) => x.n === n)?.nic ?? null;
+	check("P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'NIC 1 · <net> / NIC 2 · <net>' (from data), and a one-NIC guest none",
+		noteOf("web-01") === "NIC 1 · dmz / NIC 2 · backend" && noteOf("db-01") === "NIC 1 · backend / NIC 2 · storage" && noteOf("gw-01") === "NIC 1 · lan / NIC 2 · agents-alpha / NIC 3 · backend"
+		&& noteOf("cache-01") === null && noteOf("orch-01") === null && noteOf("log-01") === null,
+		J(notes));
+	// the chip: urgent guests (a fault-level block: coral shell) with no NIC on backend, from the fixture's membership
+	const urgent = (st?.blocks ?? []).filter((b) => b.look?.shellRole === "error").map((b) => b.name), inLane = new Set(membersOf("backend"));
+	const want = urgent.filter((n) => !inLane.has(n)).sort();
+	const chip = JSON.parse(await ev(`JSON.stringify((() => { const c = document.querySelector("#env-urgent"); return c ? { hidden: c.hidden, text: c.textContent.trim(), list: [...document.querySelectorAll("#env-urgent-list .env-urgent-name")].map((e) => e.textContent) } : null; })())`));
+	const chipN = Number((chip?.text ?? "").match(/^(\d+)/)?.[1] ?? NaN);
+	check("P3 T10: the urgent chip counts the urgent guests outside the pulled lane (distinct, by the fixture's membership), and its list names them",
+		urgent.length >= 2 && want.length >= 1 && want.length < urgent.length && chip?.hidden === false && chipN === want.length && /urgent outside focus/.test(chip.text)
+		&& J([...(chip.list ?? [])].sort()) === J(want),
+		J({ urgent, want, chip }));
+	// Esc from the map (the stage focused): the chain's lane step puts it back
+	await ev(`(document.querySelector("#s3-stage").focus({ preventScroll: true }), true)`);
+	await s3.key("Escape");
+	const back = await until(wait, async () => { const x = await pull(ev); return x && x.key === null && Object.values(x.trays ?? {}).every((y) => Math.abs(y) < 0.001) && Object.keys(x.raised ?? {}).length === 0 ? x : null; }, 4000, 100) ?? await pull(ev);
+	const after = await stats(ev);
+	const nicLeft = await ev(`document.querySelectorAll(".s3-lbl.vm .nic").length`);
+	check("P3 T10: Esc puts the pulled lane back (one step of the map's Esc chain): every tray and guest on the floor, no note, the focus off",
+		Boolean(back) && back.key === null && nicLeft === 0 && after?.focus?.active === false && !(after.focus.modes ?? []).includes("lane"),
+		J({ back, nicLeft, focus: after?.focus ?? null }));
+	check("P3 T10: pulling a lane and putting it back never moves the camera", Array.isArray(cam0) && J(cam0) === J(after?.camera?.matrix ?? null), J({ cam0, cam1: after?.camera?.matrix ?? null }));
+});
+
+test("P3 T10: the rise takes 620 ms (motion on) and is at once under reduced motion; the lane card's toggle pulls and puts back", mockChecks(
+	"P3 T10: with motion on the tray is part-way up during the 620 ms rise and at 0.8 after it",
+	"P3 T10: under reduced motion the pulled tray stands at 0.8 on the first drawn frame (no rise played)",
+	"P3 T10: the lane card's 'Pull forward' toggle (aria-pressed) pulls the lane and, pressed again, puts it back"), async ({ s3, check }) => {
+	const { ev, wait } = s3;
+	await s3.go(LOAD);
+	const bk = laneKey("backend");
+	// sample the tray's height every animation frame for 900 ms from the key press (in the page, so the samples are frame-exact)
+	await ev(`(document.querySelector('.s3-lbl[data-key="${bk}"]')?.focus({ preventScroll: true }), true)`);
+	const samples = JSON.parse(await ev(`(async () => { const out = [], t0 = performance.now();
+		document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "u", bubbles: true, cancelable: true }));
+		while (performance.now() - t0 < 900) { await new Promise((r) => requestAnimationFrame(r)); const p = window.__mock.sceneStats?.()?.pull; out.push([Math.round(performance.now() - t0), p?.trays?.["${bk}"] ?? null]); }
+		return JSON.stringify(out); })()`));
+	const mid = samples.filter(([t, y]) => t > 80 && t < 520 && y !== null && y > 0.02 && y < 0.78), end = samples.filter(([t]) => t > 700);
+	check("P3 T10: with motion on the tray is part-way up during the 620 ms rise and at 0.8 after it",
+		mid.length >= 3 && end.length > 0 && end.every(([, y]) => Math.abs(y - 0.8) < 0.01), J({ mid: mid.length, first: samples.slice(0, 4), end: end.slice(-2) }));
+	await s3.key("Escape"); await wait(800);
+	// reduced motion: the map's motion switch off, then U: the first drawn frame already shows the final height
+	await ev(`(document.querySelector("#s3-motion").click(), true)`); await wait(300);
+	await ev(`(document.querySelector('.s3-lbl[data-key="${bk}"]')?.focus({ preventScroll: true }), true)`);
+	const rm = JSON.parse(await ev(`(async () => { document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "u", bubbles: true, cancelable: true }));
+		await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return JSON.stringify(window.__mock.sceneStats?.()?.pull ?? null); })()`));
+	check("P3 T10: under reduced motion the pulled tray stands at 0.8 on the first drawn frame (no rise played)", rm?.key === bk && Math.abs((rm.trays?.[bk] ?? 0) - 0.8) < 0.01, J(rm));
+	await s3.key("Escape"); await wait(300);
+	await ev(`(document.querySelector("#s3-motion").click(), true)`); await wait(300);
+	// the lane card's toggle
+	await ev(`(document.querySelector('.s3-lbl[data-key="${bk}"]')?.click(), true)`); await wait(400);
+	const b1 = await ev(`(() => { const b = document.querySelector("#s3-pull-btn"); if (!b) return null; const was = b.getAttribute("aria-pressed"); b.click(); return was; })()`);
+	const on = await until(wait, async () => { const x = await pull(ev); return x?.key === bk ? x : null; }, 3000, 100);
+	const pressed = await ev(`document.querySelector("#s3-pull-btn")?.getAttribute("aria-pressed") ?? null`);
+	await ev(`(document.querySelector("#s3-pull-btn")?.click(), true)`);
+	const offP = await until(wait, async () => { const x = await pull(ev); return x && x.key === null ? x : null; }, 3000, 100);
+	check("P3 T10: the lane card's 'Pull forward' toggle (aria-pressed) pulls the lane and, pressed again, puts it back",
+		b1 === "false" && Boolean(on) && pressed === "true" && Boolean(offP), J({ b1, on: on?.key ?? null, pressed, off: offP?.key ?? "still" }));
+});
