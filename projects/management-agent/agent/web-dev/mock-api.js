@@ -131,7 +131,8 @@ export const availLog = [];
  *  at its real time, a null MARKER after the last sample before a gap. `v` (every guest) and `by[uuid]` (one guest) choose:
  *  "staggered" (the default: the first uuid of the request sampled at :10 past each minute, any other at :40, so a reader that compares
  *  array positions misplaces them), "gap10" (staggered, minus the ten samples 30 to 20 minutes before `to`, with the null marker),
- *  "zero" (staggered times, every value a measured 0), "uncollected" (points: [], as for a guest the collector never saw) or "error"
+ *  "zero" (staggered times, every value a measured 0), "uncollected" (points: [], the broker's answer for a series with no rows in the window, whether never collected or
+ *  only not in this hour; the console reads it as "empty", ruling T6-N) or "error"
  *  (the whole read answers the broker's { error: "metrics store unavailable" }). */
 export const layersVariant = { v: "staggered", by: {} };
 /** The hold (ms) of each coming Layers read, taken in order at the START of each request (before the mock's jitter), so a test can

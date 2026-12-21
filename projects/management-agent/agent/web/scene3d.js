@@ -74,7 +74,7 @@
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
-import { every, pageHidden } from "./poll.js";
+import { every, pageHidden, pollStamp, pollDue } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
@@ -137,7 +137,9 @@ const S = {
 	// newest request's (scene3d-layers-data.js layersRequest), the only one whose reply is taken; data: the newest accepted reply
 	// (good or failed), lastGood: the newest good one (a failed read keeps it, with its read time, for "not read · try again"); at:
 	// when the newest accepted read was asked; reads: requests made; stale: replies refused because a newer request was made.
-	layers: { open: false, pair: null, token: null, data: null, lastGood: null, at: null, reads: 0, stale: 0 },
+	// (fix round 1) pending: Layers is open but has not read its pair yet, because the scene was not on show (M1: the job reads as soon as
+	// it is); inflight: reads on their way (M4: the minute's job never starts one while another is in flight).
+	layers: { open: false, pair: null, token: null, data: null, lastGood: null, at: null, reads: 0, stale: 0, pending: false, inflight: 0 },
 	// (Task 6, builder ruling T6-B) statsYield: a Layers read was just made, so the scene's next vm-stats batch is skipped (pollStats):
 	// Layers' read takes that tick's place in the idle budget instead of adding to it.
 	statsYield: false,
@@ -522,26 +524,36 @@ const hostNow = () => hostModel(S.hw.data, S.hw.ok === true, S.hw.at, Date.now()
 // never replaces a newer one, its failure included. Task 7 draws the plates from layersNow() and repaints on "vmh:layers"; until then
 // the mock-up's tests open Layers through hooks.sceneLayers. Identity is the uuid alone: a pair is refused unless both are uuids.
 const layersWhen = () => S.layers.open && Boolean(S.gfx) && visible();
-const layersJob = () => layersRead();
-/** Read the open pair now. The scheduler's "layers" period restarts from here, so a pair change's read is not followed by the
- *  minute's read a moment later (one read per pair change, then one a minute). Nothing while the page is hidden. A pair change is
- *  read at once even when it does not come through the scheduler (the job skips a run while its last one is in flight, which would
- *  hold a new pair back behind an old pair's read); the two replies are then told apart by their tokens. */
-function layersRead() {
+// (fix round 1, M4) the job (the minute's refresh, or a wake-up) starts no read while another is in flight: that read is the newest.
+const layersJob = () => (S.layers.inflight > 0 ? Promise.resolve() : layersRead(false));
+/**
+ * Read the open pair now. `direct`: opening, a pair change or a retry, outside the scheduler (a pair change cannot wait behind an
+ * old pair's read in flight, which the scheduler would skip it for); the two replies are then told apart by their tokens.
+ * - A direct read happens only while layersWhen() holds (fix round 1, M1): with the scene not on show (band collapsed, another view,
+ *   three.js still loading) Layers is marked pending and the job made due, so it reads at the first tick the scene is on show; the
+ *   state says pending meanwhile, never an old answer as if current.
+ * - A direct read stamps the scheduler's job (M4, poll.js pollStamp): its minute restarts from here, and a real wake-up within the
+ *   floor does not read again. A job run is stamped by the scheduler itself.
+ * - Every read sets S.statsYield (ruling T6-B): the scene's next vm-stats batch gives way to it.
+ * Nothing while the page is hidden.
+ * @param {boolean} direct
+ */
+function layersRead(direct = true) {
 	const L = S.layers;
 	if (!L.open || !L.pair || pageHidden()) return Promise.resolve();
+	if (direct && !layersWhen()) { L.pending = true; pollDue("layers"); return Promise.resolve(); }
 	const to = Date.now(), pair = L.pair;
 	let token;
 	try { token = layersRequest(pair, to).token; } catch { return Promise.resolve(); }
-	L.token = token; L.reads++;
-	S.statsYield = true; // (T6-B: the next vm-stats tick gives way; several reads before it still displace only that one batch)
-	every("layers", LAYERS_REFRESH_MS, layersJob, { when: layersWhen, defer: true });
+	L.token = token; L.reads++; L.pending = false; L.inflight++;
+	S.statsYield = true; // (T6-B: the next vm-stats batch gives way; several reads before it still displace only that one batch)
+	if (direct) pollStamp("layers");
 	return readLayers(view, pair, to).then((r) => {
 		if (!acceptAnswer(S.layers.token, r.token)) { S.layers.stale++; return; }
 		L.data = r; L.at = to;
 		if (r.ok) L.lastGood = r;
 		document.dispatchEvent(new Event("vmh:layers"));
-	}, () => {});
+	}, () => {}).finally(() => { L.inflight--; });
 }
 /**
  * Open Layers on a pair, or change its pair (Task 7: the Layers button, key Y and "Compare with…"). A changed pair (or opening)
@@ -550,11 +562,12 @@ function layersRead() {
  * @param {{ a: string, b?: string | null }} pair
  */
 export function layersOpen(pair) {
-	const a = pair?.a, b = pair?.b ?? null;
-	if (!isUuid(a) || (b !== null && (!isUuid(b) || b.toLowerCase() === a.toLowerCase()))) return false;
+	// (fix round 1, M3: uuids lower-cased, so a pasted capital uuid is the same guest and the same pair)
+	const low = (x) => (typeof x === "string" ? x.toLowerCase() : x), a = low(pair?.a), b = low(pair?.b ?? null);
+	if (!isUuid(a) || (b !== null && (!isUuid(b) || b === a))) return false;
 	const L = S.layers;
 	if (L.open && L.pair?.a === a && L.pair?.b === b) return true;
-	Object.assign(L, { open: true, pair: { a, b }, token: null, data: null, lastGood: null, at: null });
+	Object.assign(L, { open: true, pair: { a, b }, token: null, data: null, lastGood: null, at: null, pending: false });
 	layersRead();
 	return true;
 }
@@ -567,24 +580,26 @@ export function layersRetry() {
 }
 /** Close Layers: no more reads, and any reply still on its way is refused (its token is no longer the active one). */
 export function layersClose() {
-	Object.assign(S.layers, { open: false, pair: null, token: null, data: null, lastGood: null, at: null });
+	Object.assign(S.layers, { open: false, pair: null, token: null, data: null, lastGood: null, at: null, pending: false });
+	S.statsYield = false; // (fix round 1, M2: a closed Layers takes no vm-stats tick)
 	document.dispatchEvent(new Event("vmh:layers"));
 	return true;
 }
 /**
- * Layers' data now (read only, for Task 7's plates): open, pair, the newest accepted reply (`data`, scene3d-layers-data.js readLayers'
+ * Layers' data now (read only, for Task 7's plates): open, pair, pending (open but not read yet: the scene was not on show), the newest
+ * accepted reply (`data`, scene3d-layers-data.js readLayers'
  * shape; ok false = "not read · try again"), the newest good one (`lastGood`, kept across a failed read), when it was asked (`at`), and
  * `ended`: pairEnded over the fleet model ("gone" only when the newest fleet read succeeded without the uuid; "unverified" when it failed).
  */
 export function layersNow() {
 	const L = S.layers;
 	const ended = L.pair ? pairEnded(L.pair, fleet.loadedAt > 0 && fleet.vmsError === null, new Set(fleet.byUuid.keys())) : null;
-	return { open: L.open, pair: L.pair ? { ...L.pair } : null, data: L.data, lastGood: L.lastGood, at: L.at, ended };
+	return { open: L.open, pair: L.pair ? { ...L.pair } : null, data: L.data, lastGood: L.lastGood, at: L.at, pending: L.pending, ended };
 }
 // (the mock-up's window.__mock.layersOpen/layersClose/layersState: open, close and a small read-only summary of the state)
 hooks.sceneLayers = {
 	open: layersOpen, close: layersClose, retry: layersRetry,
-	state: () => { const L = S.layers, n = layersNow(); return { open: L.open, pair: n.pair, token: L.token, ok: L.data ? L.data.ok : null, at: L.at, uuids: L.data ? Object.keys(L.data.guests) : [], lastGoodAt: L.lastGood?.to ?? null, ended: n.ended, reads: L.reads, stale: L.stale }; },
+	state: () => { const L = S.layers, n = layersNow(); return { open: L.open, pair: n.pair, token: L.token, ok: L.data ? L.data.ok : null, at: L.at, pending: L.pending, uuids: L.data ? Object.keys(L.data.guests) : [], lastGoodAt: L.lastGood?.to ?? null, ended: n.ended, reads: L.reads, stale: L.stale }; },
 };
 /** The shared reads' copies (runtime.js keeps them in panelCache). The ops lock and the plans waiting are NOT copied (Atlas Task
  *  19, Codex 004-01): every reader here asks authority.js's model (lockView, plansView), which says unknown after a failed or a
@@ -599,16 +614,17 @@ const lockRow = (lv) => (lv.state === "held" ? `held${lv.rawHolder ? ` · ${lv.r
  *  current camera); switched off for 10 min when the route is missing. Never while the tab is hidden (the tick stops). */
 async function pollStats() {
 	if (S.statsBusy || Date.now() < S.statsOff || !S.gfx) return;
-	// (Atlas phase 3 Task 6, builder ruling T6-B) a Layers read was just made: this tick's vm-stats read gives way to it, so Layers
-	// open costs the idle minute nothing (the console already reaches 30 a minute in some windows without it). The figures on show
-	// age by one more tick (10 s); their staleness limit (statsLimit) is minutes.
-	if (S.statsYield) { S.statsYield = false; return; }
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
 	const running = statsCandidates(onScreen);
 	pruneStats(S.stats, fleet.rows); // (figures of guests that left the fleet: Task 16; by sceneId over the rows, the cache's own key: Task 17)
 	S.statsOn = running.length;
 	if (!running.length) return;
+	// (Atlas phase 3 Task 6, ruling T6-B) a Layers read was just made: this tick's vm-stats read gives way to it, so Layers open costs
+	// the idle minute nothing (the console already reaches 30 in some 60 s windows without it). Taken only by a tick that would have
+	// read (fix round 1, M2: a tick with no candidate leaves the yield for the next one that has). The figures on show age by one more
+	// tick (10 s); their staleness limit (statsLimit) is minutes.
+	if (S.statsYield) { S.statsYield = false; return; }
 	S.statsBusy = true;
 	const batch = [];
 	for (let i = 0; i < Math.min(STATS_PER_TICK, running.length); i++) batch.push(running[(S.statsCursor + i) % running.length]);

@@ -84,6 +84,31 @@ export function runNow(name) {
 }
 
 /**
+ * Record that the job `name` has just read on its own, outside the scheduler (Atlas phase 3 Task 6 fix round 1, M4: Layers' direct
+ * read on opening, a pair change or a retry): its period restarts from now, and a real wake-up within WAKE_FLOOR_MS does not run it
+ * again. Not counted in pollRuns (the scheduler did not run it). An unknown name does nothing. → whether the job exists.
+ * @param {string} name
+ */
+export function pollStamp(name) {
+	const j = jobs.get(name);
+	if (!j) return false;
+	j.last = j.ranAt = mono();
+	return true;
+}
+/**
+ * Make the job `name` due at once: the next tick runs it if its `when` holds then (and every tick after, until it runs). Task 6 fix
+ * round 1, M1: Layers opened while the scene is not on show reads as soon as it is. Its wake floor is left as it was. → whether the
+ * job exists.
+ * @param {string} name
+ */
+export function pollDue(name) {
+	const j = jobs.get(name);
+	if (!j) return false;
+	j.last = -Infinity;
+	return true;
+}
+
+/**
  * Register a periodic job. `ms` is its period; `fn` may return a promise (the next run waits for it to settle); `opts.when`, if
  * given, must return true for the job to run (checked at each tick); `opts.defer` starts the period now instead of running the
  * job at the next tick (and restarts it when the name is registered again). Registering a name again replaces that job's period,
