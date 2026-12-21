@@ -4224,6 +4224,9 @@ await t3section("final review D5 (A11Y-5): focus goes to a sensible control when
 	r.dockZ = await d5act();
 	await key("z"); await wait(300);
 	// Retry pressed from the keyboard and the send accepted: Check and Retry hide; the field takes the focus.
+	// SUPERSEDED (review Minor 3) by the section "final review D5 (A11Y-5), held stream" below: here the stream's lookup has usually
+	// settled the send within the 800 ms wait, so Retry is already hidden and the press proves nothing (it passed while the real
+	// keyboard press dropped the focus to <body>). Kept, name and assertion unchanged, as a check that nothing else moved the focus.
 	await ev(`window.__mock.sendMode("lost-reply")`);
 	await t11type("d5 retry"); await t11submit(); await wait(800);
 	await ev(`window.__mock.sendMode("ok")`);
@@ -4291,6 +4294,22 @@ await t3section("final review D5 (A11Y-5), held stream: Retry and Check pressed 
 	check("final review D5 (A11Y-5), held stream: typing in the field while a Retry is out keeps the focus in the field when the 401 comes back",
 		dAt === "#send-retry" && dState === "unknown" && dEnd === "#prompt" && dVal === "x" && dSeen.body === 0, JSON.stringify({ dAt, dState, dEnd, dVal, dSeen }));
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`);
+	// 2d. (review Minor 1) Clicking in the field, or moving in it with a key, while that Retry is out: the owner has taken the field,
+	// so the 401 leaves the focus there even though its text did not change. A real mouse click (CDP) and a real ArrowLeft.
+	for (const how of ["click", "key"]) {
+		const hAt = await d5press("#send-retry"); await wait(400);
+		if (how === "click") {
+			const r = JSON.parse(await ev(`JSON.stringify(document.querySelector("#prompt").getBoundingClientRect())`));
+			const x = r.x + r.width / 2, y = r.y + r.height / 2;
+			await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+			await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+		} else await key("ArrowLeft");
+		await wait(1600);
+		const hSeen = await d5read(), hEnd = await d5act(), hState = await ev(`document.querySelector("#composer").dataset.send`), hVal = await ev(`document.querySelector("#prompt").value`);
+		check(`final review D5 (A11Y-5, review Minor 1), held stream: a ${how === "click" ? "click" : "key press"} in the field while a Retry is out keeps the focus in the field when the 401 comes back`,
+			hAt === "#send-retry" && hState === "unknown" && hVal === "" && hEnd === "#prompt" && hSeen.body === 0, JSON.stringify({ how, hAt, hState, hVal, hEnd, hSeen }));
+		await ev(`(document.querySelector("#send-retry").focus(), true)`); // (each pass starts from Retry again)
+	}
 	await ev(`(window.__mock.postDelay(0), window.__mock.sendMode("ok"), true)`);
 	// 3. Check pressed from the keyboard (its own page and held stream, so the send is unknown at the press whatever the run's pace);
 	// its answer settles the send (accepted), so Check and Retry hide: the field, never the body.
