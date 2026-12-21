@@ -3,6 +3,24 @@
   "entries": [
     { "project": "ui", "spec": "ui/p3-d5f.spec.mjs", "count": 1,
       "name": "final review D5 (A11Y-5), strengthened: with the stream held, Retry pressed from the keyboard while the send is really unknown, the send accepted: the field has the focus, never the body",
-      "why": "the original D5 check (ui-test.mjs 4058) is probably vacuous: Retry is already hidden when it is pressed; an ordinary test since catch-up 2 (the D5 focus fix is in; it was test.fail under ruling D5-F); ui-test.mjs's own held-stream section now covers the same hand-off (c2-d5-held.spec.mjs)" }
+      "why": "the original D5 check (ui-test.mjs 4058) is probably vacuous: Retry is already hidden when it is pressed; an ordinary test since catch-up 2 (the D5 focus fix is in; it was test.fail under ruling D5-F); ui-test.mjs's own held-stream section now covers the same hand-off (c2-d5-held.spec.mjs)" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8: High and Balanced build and render one frame without errors",
+      "why": "Atlas phase 3 Task 8 (P3-5, plan Step 2): High and Balanced configure the renderer (environment light, ACES, shadows at High only) and draw without errors; new under ruling S10 (Playwright only)" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8: the injected slow frames step quality down and the toolbar says so",
+      "why": "Task 8: the automatic step-down, driven by frame times injected through the render loop's own recorder; the toolbar shows the level and 'quality lowered: slow frames'" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8: Low draws no shadow map",
+      "why": "Task 8: a fresh Low and a Low reached by stepping down from High hold no shadow map (disposed, not only switched off)" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8: idle 30 s then one frame: quality unchanged",
+      "why": "Task 8, review focus 4: 59 slow frames, a real 30 s idle, then one slow frame: no step-down (a rule counting the post-gap frame would step)" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8 (T1-M): served at High: no add-on is requested on another view or with the band collapsed; drawing the scene requests the add-ons from /vendor/r185a/addons/",
+      "why": "ruling T1-M (Task 1 review Minor 1): the first task whose drawing loads the add-ons keeps the other-views and collapsed-band guarantee, with the positive half so it cannot go vacuous" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8 (T1-M): served at High: no exceptions, console errors or CSP reports",
+      "why": "ruling T1-M: the served page at High (add-ons loaded under the production CSP) reports no problem" }
   ]
 }

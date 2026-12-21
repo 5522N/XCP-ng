@@ -27,11 +27,13 @@ export function makeCon(page) {
 	const ev = (expression) => page.evaluate(expression);
 	const wait = (ms) => page.waitForTimeout(ms);
 	const go = async (hash = "", { quietMs = 300, query = "", ready = true } = {}) => {
-		await page.goto(`file://${MOCK}?nav=${++navN}${query ? `&${query}` : ""}${hash}`);
+		// (Atlas phase 3 Task 8, P3-5: headless runs draw the scene at Low; a query that names its own quality keeps it)
+		await page.goto(`file://${MOCK}?nav=${++navN}${/(^|&)quality=/.test(query) ? "" : "&quality=low"}${query ? `&${query}` : ""}${hash}`);
 		if (ready) await waitReady(page, quietMs);
 	};
 	const goUrl = async (url, { quietMs = 300, ready = true } = {}) => {
 		const u = new URL(url); u.searchParams.set("nav", String(++navN));
+		if (!u.searchParams.has("quality")) u.searchParams.set("quality", "low"); // (Task 8: headless runs draw at Low)
 		await page.goto(u.href);
 		if (ready && await page.evaluate(() => !!window.__mock?.pollRuns)) await waitReady(page, quietMs);
 	};

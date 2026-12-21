@@ -29,7 +29,9 @@ test("served under the production CSP: three.js and the add-ons only when the sc
 	const three = () => urls().filter((u) => /\/vendor\/r\d+[a-z]?\/three\./.test(u));
 	const addonReqs = () => urls().filter((u) => /\/vendor\/r\d+[a-z]?\/addons\//.test(u));
 	const addonsSeen = [];
-	const goSettle = async (path, ms) => { await page.goto(served.url(path)); await wait(ms); };
+	// (Atlas phase 3 Task 8: the console's own loads run at ?quality=low, as every headless run does, so "nor by drawing today's scene"
+	// stays what it was; p3t8-quality.spec.mjs pins the same guarantee at High, where drawing does load the add-ons)
+	const goSettle = async (path, ms) => { await page.goto(path === "/" ? `${served.url(path)}?quality=low` : served.url(path)); await wait(ms); };
 	// The stored view is set on a page of the same origin that is not the console (login.html), so no console load has asked for three.js
 	// before the checks (Environment, the default view, would).
 	await goSettle("/login.html", 1500);

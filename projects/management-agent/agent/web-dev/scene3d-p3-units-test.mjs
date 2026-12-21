@@ -753,5 +753,66 @@ if (LY && LD) {
 	}
 }
 
+// ---- Atlas phase 3 Task 8 (design P3-5): the quality setting (web/scene3d-quality.js) ------------------------------------------
+// qualityStep(frames, current) -> { next, reason }: only frames drawn inside an ACTIVE period count (a gap of over 1000 ms since the
+// frame before starts a new period, and the frame after the gap is not counted: it carries the wake-up); it steps down ONE level when
+// the mean of the last 60 counted frames is over 22 ms, and never steps up by itself. Review focus 4: a long idle gap followed by one
+// slow frame must never step quality down.
+let QY = null;
+try { QY = await import("../web/scene3d-quality.js"); } catch (e) { check("T8: scene3d-quality.js loads in Node (pure: no THREE, DOM, timer or storage at import)", false, String(e?.message ?? e).slice(0, 200)); }
+if (QY) {
+	const { qualityStep, QUALITIES, QUALITY_LEVELS, parseQuality, QUALITY_REASON } = QY;
+	/** n frames of `ms` each, 16.7 ms apart (a 60 Hz run), starting at `at0`. */
+	const run = (n, ms, at0 = 0, step = 16.7) => Array.from({ length: n }, (_, i) => ({ ms, at: at0 + i * step }));
+	const slow = qualityStep(run(60, 25), "high");
+	check("T8: 60 frames at 25 ms step high to balanced with the reason \"quality lowered: slow frames\"",
+		slow?.next === "balanced" && slow.reason === "quality lowered: slow frames" && QUALITY_REASON === "quality lowered: slow frames", J(slow));
+	const b2 = qualityStep(run(60, 25), "balanced");
+	check("T8: 60 slow frames step balanced to low (one level per step)", b2?.next === "low" && b2.reason === "quality lowered: slow frames", J(b2));
+	// The brief's case, literally: 16 ms frames, a 30 s idle gap, then one 40 ms frame.
+	const lit = [...run(59, 16), { ms: 40, at: 58 * 16.7 + 30_000 }];
+	const litR = qualityStep(lit, "high");
+	check("T8: one 40 ms frame after a 30 s idle gap among 16 ms frames gives no change", litR?.next === "high" && litR.reason === null, J(litR));
+	// The discriminating case (review focus 4): 59 slow-ish frames in one active period, then a 30 s idle, then ONE slow frame that carries
+	// the gap. A plain mean of the last 60 frames would be over 22 ms (it steps down); counting active periods only leaves 59 counted
+	// frames, too few to judge, so nothing changes.
+	const gapLoaded = [...run(59, 23), { ms: 40, at: 58 * 16.7 + 30_000 }];
+	const naiveMean = gapLoaded.slice(-60).reduce((a, f) => a + f.ms, 0) / 60;
+	const gl = qualityStep(gapLoaded, "high");
+	check("T8 (review focus 4): 59 frames at 23 ms, a 30 s idle gap, then one 40 ms frame: no change (a plain mean of 60 would be over 22 ms)",
+		naiveMean > 22 && gl?.next === "high" && gl.reason === null, J({ naiveMean, gl }));
+	const gapMs = [...run(59, 23), { ms: 30_000, at: 58 * 16.7 + 30_000 }];
+	const gm = qualityStep(gapMs, "high");
+	check("T8: a frame whose own time carries the 30 s idle gap is not counted", gm?.next === "high" && gm.reason === null, J(gm));
+	// Isolated frames (render on demand: one frame every few seconds) never form an active period, however slow each is.
+	const isolated = Array.from({ length: 120 }, (_, i) => ({ ms: 80, at: i * 2500 }));
+	check("T8: isolated frames (each over 1000 ms after the last) never count, however slow", qualityStep(isolated, "high")?.next === "high");
+	// Active periods split by idle gaps still add up: two runs of 31 slow frames each (the first frame after the gap is not counted).
+	const two = [...run(31, 30), ...run(31, 30, 31 * 16.7 + 5000)];
+	const tw = qualityStep(two, "high");
+	check("T8: counted frames from several active periods add up to the 60 (61 counted of 62 drawn: steps down)", tw?.next === "balanced", J(tw));
+	check("T8: fewer than 60 counted frames never step down (59 at 40 ms)", qualityStep(run(59, 40), "high")?.next === "high");
+	check("T8: the mean must be OVER 22 ms: 60 frames at exactly 22 ms give no change", qualityStep(run(60, 22), "high")?.next === "high");
+	// Only the LAST 60 counted frames are judged: 100 slow frames followed by 60 fast ones give no change.
+	check("T8: only the last 60 counted frames are judged (100 slow, then 60 fast: no change)", qualityStep([...run(100, 40), ...run(60, 5, 100 * 16.7)], "high")?.next === "high");
+	const low = qualityStep(run(120, 60), "low");
+	check("T8: Low stays Low", low?.next === "low" && low.reason === null, J(low));
+	const up = qualityStep(run(120, 4), "balanced");
+	check("T8: never steps up by itself (fast frames at balanced stay balanced)", up?.next === "balanced" && up.reason === null, J(up));
+	check("T8: bad input changes nothing (an empty list, non-finite times, an unknown level)",
+		qualityStep([], "high")?.next === "high" && qualityStep(run(60, NaN), "high")?.next === "high" && qualityStep(null, "high")?.next === "high"
+		&& qualityStep(run(60, 25), "ultra")?.next === "ultra" && qualityStep(run(60, 25), "ultra")?.reason === null);
+	check("T8: the levels in order: high, balanced, low; parseQuality accepts only those (case as written)",
+		J(QUALITIES) === J(["high", "balanced", "low"]) && parseQuality("low") === "low" && parseQuality("High") === null && parseQuality("") === null && parseQuality(null) === null && parseQuality("ultra") === null);
+	// What each level draws (P3-5: shadows (and Task 9's bloom) only at High; Low loads no add-on at all, so a headless run at Low and the
+	// served "no add-on by drawing" check stay as they were).
+	const Lv = QUALITY_LEVELS ?? {};
+	check("T8: High = environment light, ACES tone mapping, contact shadows, physical glass",
+		Lv.high?.env === true && Lv.high.toneMap === "aces" && Lv.high.shadows === true && Lv.high.glass === "phys", J(Lv.high));
+	check("T8: Balanced = High without shadows", Lv.balanced?.env === true && Lv.balanced.toneMap === "aces" && Lv.balanced.shadows === false && Lv.balanced.glass === "phys", J(Lv.balanced));
+	check("T8: Low = no environment (no add-on), no tone mapping, no shadows, the cheaper glass",
+		Lv.low?.env === false && Lv.low.toneMap === "none" && Lv.low.shadows === false && Lv.low.glass === "fake", J(Lv.low));
+}
+
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

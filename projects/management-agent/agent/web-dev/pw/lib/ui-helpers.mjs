@@ -165,7 +165,7 @@ export function uiHelpers(con, { context } = {}) {
 		let n = 0;
 		return {
 			page: p, ev: (e) => p.evaluate(e),
-			async go(url, settle = 2500) { const u = new URL(url); u.searchParams.set("nav", `b${++n}`); await p.goto(u.href); await p.waitForTimeout(settle); },
+			async go(url, settle = 2500) { const u = new URL(url); u.searchParams.set("nav", `b${++n}`); if (!u.searchParams.has("quality")) u.searchParams.set("quality", "low"); /* (Task 8: Low) */ await p.goto(u.href); await p.waitForTimeout(settle); },
 			close: async () => { try { await p.close(); } catch {} },
 		};
 	};

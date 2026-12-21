@@ -6,7 +6,7 @@
 // final review E4). The AGENTS.md gate runs scene3d-test on BOTH builds: run the 3d project twice (see PORTING.md).
 //
 //   s3.base                the page URL without query or hash
-//   s3.go(hash, settleMs)  a real load (a fresh ?load= so a hash-only change is not a same-document navigation), then, by
+//   s3.go(hash, settleMs, { frame, quality })  a real load (Task 8: at ?quality=low unless `quality` says otherwise) (a fresh ?load= so a hash-only change is not a same-document navigation), then, by
 //                          default, waits until the render loop has written [data-stats] once (the first frame) instead of the
 //                          runner's fixed 3.5-4.5 s. settleMs > 0 adds a MEASURED wait after that (only where the check measures
 //                          time passing, e.g. particles that must have moved); settleMs = 0 and { frame: false } is a bare load.
@@ -44,8 +44,10 @@ export const test = base.extend({
 		const wait = (ms) => page.waitForTimeout(ms);
 		const statsOnce = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
 		const stats = async (maxMs = 8000) => { for (const t0 = Date.now(); ; await wait(200)) { const st = await statsOnce(); if (st !== null || Date.now() - t0 >= maxMs) return st; } };
-		const go = async (hash = "", settleMs = 0, { frame = true } = {}) => {
-			await page.goto(`${s3base}?load=${++loads}${hash}`);
+		// (Atlas phase 3 Task 8, P3-5) Headless runs draw at Low (`quality=low`: no add-on, no tone mapping, no shadows), as the design's
+		// headless suite does; a check that needs High or Balanced passes { quality } explicitly. The URL value is never stored.
+		const go = async (hash = "", settleMs = 0, { frame = true, quality = "low" } = {}) => {
+			await page.goto(`${s3base}?load=${++loads}&quality=${quality}${hash}`);
 			// The first frame: [data-stats] is written by the render loop (Task 16). A scene that cannot start never writes it: such
 			// tests pass { frame: false } (otherwise the wait ends after 15 s and the test's own checks report the failure).
 			if (frame) await page.waitForFunction(() => !!document.querySelector("#s3-stage")?.dataset.stats, null, { timeout: 15_000 }).catch(() => {});
