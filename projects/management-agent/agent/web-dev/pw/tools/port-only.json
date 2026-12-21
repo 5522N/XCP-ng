@@ -1,0 +1,8 @@
+{
+  "note": "Checks the port adds that no line of the old suites prints (tools/parity.mjs: never EXTRA; in a whole-port check each must be declared exactly `count` times). Each entry names its spec and why it exists.",
+  "entries": [
+    { "project": "ui", "spec": "ui/p3-d5f.spec.mjs", "count": 1,
+      "name": "final review D5 (A11Y-5), strengthened: with the stream held, Retry pressed from the keyboard while the send is really unknown, the send accepted: the field has the focus, never the body",
+      "why": "the original D5 check (ui-test.mjs 4058) is probably vacuous: Retry is already hidden when it is pressed; marked test.fail (known console defect, ruling D5-F, fix queued)" }
+  ]
+}
