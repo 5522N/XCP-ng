@@ -916,7 +916,7 @@ export function createScene(THREE, mount, hooks) {
 				const mesh = new THREE.Mesh(CENTRED_BOX, [plateSideMat, plateSideMat, face, plateSideMat, plateSideMat, plateSideMat]);
 				mesh.scale.set(PLATE.w, PLATE.t, PLATE.d); mesh.rotation.x = PLATE.tilt;
 				const edge = new THREE.LineSegments(CENTRED_EDGES, plateEdgeMat); edge.scale.copy(mesh.scale); edge.rotation.x = PLATE.tilt;
-				layersG.add(mesh, edge); addPick(`layers:${s.key}`, mesh);
+				layersG.add(mesh, edge); if (layShown) addPick(`layers:${s.key}`, mesh);
 				return { key: s.key, canvas: s.canvas, mesh, edge, tex, face };
 			});
 			lay = { plates, t0: performance.now(), k: still ? 1 : 0, anim: !still };
@@ -932,7 +932,13 @@ export function createScene(THREE, mount, hooks) {
 		lay.plates.forEach((p, i) => { const q = platePos(i, n, e); p.mesh.position.set(q.x, q.y, q.z); p.edge.position.copy(p.mesh.position); });
 	}
 	/** Show or hide the plates (hidden while the text table stands in for them; their rectangles are still measured). */
-	function setLayersShown(on) { if (layShown === Boolean(on)) return; layShown = Boolean(on); layersG.visible = Boolean(lay) && layShown; kick(); }
+	function setLayersShown(on) {
+		if (layShown === Boolean(on)) return;
+		layShown = Boolean(on); layersG.visible = Boolean(lay) && layShown;
+		// (raycasting ignores `visible`: hidden plates must not take the canvas's clicks and hover from what lies under them)
+		if (lay) for (const p of lay.plates) { dropPicks(`layers:${p.key}`); if (layShown) addPick(`layers:${p.key}`, p.mesh); }
+		kick();
+	}
 	/** This frame's step of the separation; true while it runs (the loop keeps going only then). */
 	function stepLayers(now) {
 		if (!lay?.anim) return false;
@@ -1190,6 +1196,7 @@ export function createScene(THREE, mount, hooks) {
 		// (Atlas phase 3 Task 7) the Layers plates: open / refresh / close, shown or standing aside for the table, their faces on screen,
 		// and a read-only record for the dev test (the separation's progress, plays and last duration; whether they are drawn)
 		setLayers, setLayersShown, plateRects,
+		pickKey: (cx, cy) => pickAt(cx, cy), // (read only: what a click at these page coordinates would pick, for the dev test)
 		layersLook: () => ({ open: Boolean(lay), shown: Boolean(lay) && layShown && layersG.visible, k: lay ? Math.round(lay.k * 1000) / 1000 : null, animating: Boolean(lay?.anim), plays: layPlays, lastMs: layLastMs, keys: lay ? lay.plates.map((p) => p.key) : [] }),
 		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim), drawnVisible: locDrawn }),
 		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },

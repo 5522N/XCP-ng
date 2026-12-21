@@ -105,6 +105,7 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	// (a pair change reads at once), close, the read state (read only); the mock's Layers answers and the hold of each coming read)
 	layersOpen: (pair) => Boolean(hooks.sceneLayers?.open(pair)), layersClose: () => Boolean(hooks.sceneLayers?.close()), layersRetry: () => Boolean(hooks.sceneLayers?.retry?.()), layersState: () => hooks.sceneLayers?.state() ?? null,
 	layersVariant, layersDelay: (list) => { layersDelay.queue = (Array.isArray(list) ? list : []).map((x) => Math.max(0, Number(x) || 0)); return true; },
+	scenePickAt: (x, y) => hooks.scenePickAt?.(x, y) ?? null, // (Atlas phase 3 Task 7: what a canvas click there would pick; read only)
 	scenePreset: (name) => Boolean(hooks.scenePreset?.(name)), // (Atlas phase 3 Task 2: a camera pose, front | angle | top, applied at once) // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)
 	readShared: () => Promise.resolve(hooks.refreshShared?.()), // (Atlas Task 19: runtime.js refreshChips: the lock and the other shared reads, awaited; each read has its time limit)

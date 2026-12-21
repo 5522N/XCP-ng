@@ -324,7 +324,9 @@ function mount() {
 	// Motion: the global switch changed (the header's "." key or this tab's button): relabel, and drop or allow particles.
 	new MutationObserver(motionChanged).observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion"] });
 	// Run only while the scene is on show (the Environment view, its band not collapsed) and the page is visible (battery).
-	new MutationObserver(() => { bandChanged(); syncRunning(); }).observe(document.body, { attributes: true, attributeFilter: ["data-tab", "data-band"] });
+	// (Atlas phase 3 Task 7: a pending "Compare with…" pick ends when the scene leaves the screen: its capture-phase listeners must not
+	// outlive the map they serve)
+	new MutationObserver(() => { bandChanged(); syncRunning(); if (S.lp.pick && !visible()) endPick(false); }).observe(document.body, { attributes: true, attributeFilter: ["data-tab", "data-band"] });
 	// The workspace selection (a row click in the fleet table, a pick here, Esc): pressed label and accent block follow it.
 	selection.on(selectionChanged);
 	document.addEventListener("visibilitychange", syncRunning);
@@ -698,8 +700,11 @@ function pickCapture(ev) {
 function pickKeyCapture(ev) {
 	if (!S.lp.pick || ev.metaKey || ev.ctrlKey || ev.altKey) return;
 	if (ev.key === "Escape") { escChain(ev); return; }
-	const tr = ev.target?.closest?.("#fleet-body tr.vrow");
-	if (tr && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); ev.stopImmediatePropagation(); pickCompare(tr.dataset.uuid || null, tr.dataset.vm ?? null); }
+	if (ev.key !== "Enter" && ev.key !== " ") return;
+	// the row the key is on, or (as the shell's Enter acts on the fleet's cursor row from the table or the bare page) the cursor row
+	const t = ev.target, bare = t === document.body || t === document.documentElement || Boolean(t?.closest?.("#fleet-body"));
+	const tr = t?.closest?.("#fleet-body tr.vrow") ?? (bare ? document.querySelector("#fleet-body tr.vrow.is-cursor") : null);
+	if (tr) { ev.preventDefault(); ev.stopImmediatePropagation(); pickCompare(tr.dataset.uuid || null, tr.dataset.vm ?? null); }
 }
 /** The workspace selection changed while Layers is open: the primary follows it (by uuid); no selection, or one with no uuid, closes. */
 function layersSelection() {
@@ -918,6 +923,9 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 // (Atlas phase 3 Task 2; Task 4) A camera preset applied at once (front | angle | top), for the dev tests through the mock-up's
 // window.__mock: the same path as the toolbar's buttons and key P (applyPreset, so the buttons' pressed state follows), with 0 ms.
 hooks.scenePreset = (name) => applyPreset(name, 0);
+// (Atlas phase 3 Task 7) What a canvas click at page coordinates (x, y) would pick, for the dev tests through the mock-up's window.__mock:
+// read only (no pick happens); null with no map
+hooks.scenePickAt = (x, y) => S.gfx?.pickKey?.(x, y) ?? null;
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */

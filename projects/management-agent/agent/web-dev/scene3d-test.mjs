@@ -1230,6 +1230,26 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		const k1 = await LS();
 		check("P3 T7 (R9-B): Esc cancels the pick (the chain's first step) even from the fleet table: no pick, the pair and the selection kept", k1.L?.pick === false && k1.L.open === true && J7(k1.L.pair) === J7(c1.L.pair) && J7(k1.sel) === J7(c0.sel), J7({ pick: k1.L?.pick, pair: k1.L?.pair, sel: k1.sel }));
 	}
+	{ // a pick by keyboard: with a pick pending, j moves the fleet table's cursor and Enter picks that row; nothing else changes
+		const q0 = await LS(), ins0 = await inspT();
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), document.activeElement?.blur?.(), true)`); await wait(250);
+		let cur = null;
+		for (let i = 0; i < 8; i++) { await key("j"); await wait(150); cur = await ev(`document.querySelector("#fleet-body tr.vrow.is-cursor")?.dataset.uuid ?? null`); if (cur && cur !== A && cur !== q0.L?.pair?.b) break; }
+		await ev(`(document.activeElement?.blur?.(), true)`); await key("Enter"); await wait(1500);
+		const q1 = await LS();
+		check("P3 T7 (009-02): with a pick pending, j then Enter picks the fleet table's cursor row by keyboard (by uuid); the selection and the Inspector unchanged",
+			q1.L?.pick === false && q1.L.pair?.a === A && q1.L.pair.b === cur && cur !== null && J7(q1.sel) === J7(q0.sel) && (await inspT()) === ins0, J7({ cur, pair: q1.L?.pair, sel: [q0.sel, q1.sel] }));
+	}
+	{ // a pending pick ends when the band collapses (V): the pick is meaningless with no map; the pair stays
+		const v0 = await LS();
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), document.activeElement?.blur?.(), true)`); await wait(250);
+		const v1 = await LS();
+		await key("v"); await wait(800);
+		const v2 = { L: (await LS()).L, band: await ev(`document.body.dataset.band ?? null`), attr: await ev(`document.body.hasAttribute("data-compare-pick")`) };
+		await key("v"); await wait(2500);
+		check("P3 T7 (R9-B): a pending pick ends when the band collapses (no pick mode left on the page), the pair kept",
+			v1.L?.pick === true && v2.band === "collapsed" && v2.attr === false && (await LS()).L?.pick === false && J7((await LS()).L?.pair) === J7(v0.L?.pair), J7({ pick: v1.L?.pick, band: v2.band, attr: v2.attr }));
+	}
 	// -- replies for an older pair delivered after the new pair's are ignored (review focus 2) ------------------------------------------
 	{
 		const stale0 = (await LS()).st?.stale ?? 0;
@@ -1267,6 +1287,14 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	} else check("P3 T7: a comparison guest was picked for the identity checks", false);
 	// -- the narrow fallback (R9-F, 009-06): 1120x768 with the dock open, and 200 % zoom ----------------------------------------------------
 	if (X) { await pickRow([A]); await wait(1500); }
+	// (first at full height on the wide window, where the plates are drawn, so the narrow checks below see a real change of mode)
+	await ev(`(document.body.dataset.band === "full" || document.querySelector("#s3-full")?.click(), true)`); await wait(2000);
+	const wide = await LS();
+	const pickC = async (r) => ev(`(() => { const c = document.querySelector("#s3-stage canvas")?.getBoundingClientRect(); return c ? window.__mock.scenePickAt(c.left + ${(r.x0 + r.x1) / 2}, c.top + ${(r.y0 + r.y1) / 2}) : "no canvas"; })()`);
+	const wideHits = []; for (const r of wide.L?.rects ?? []) if (r) wideHits.push(await pickC(r));
+	check("P3 T7 (009-06): before the narrow checks, at 1440x900 full height, Layers is in plates mode (so the fallback below is a change of mode) and a click on a shown plate picks it (the control for the hidden-plate check)",
+		wide.L?.open === true && wide.L.mode === "plates" && wide.L.look?.shown === true && wide.panel?.platesHidden === false && wideHits.length === 4 && wideHits.every((k) => /^layers:/.test(k ?? "")),
+		J7({ mode: wide.L?.mode, rects: wide.L?.rects?.map((r) => r && r.x1 - r.x0), wideHits }));
 	for (const [w, hh, dsf, what] of [[1120, 768, 1, "1120x768 with the dock open"], [720, 450, 2, "200 % zoom (1440x900 at a device scale of 2)"]]) {
 		await send("Emulation.setDeviceMetricsOverride", { width: w, height: hh, deviceScaleFactor: dsf, mobile: false }); await wait(2000);
 		const t1 = await LS();
@@ -1277,6 +1305,11 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		check(`P3 T7 (009-06): at ${what} the plates give way to the text table, with the same readings, keyboard-reachable (the dock on show)`,
 			t1.L?.mode === "table" && t1.panel?.tableHidden === false && t1.panel.platesHidden === true && t1.L.look?.shown === false && t1.table.length >= 4 && same && reached && (await ev(`document.body.dataset.dock ?? ""`)) !== "",
 			J7({ mode: t1.L?.mode, table: t1.table.length, same, reached, rects: t1.L?.rects?.map((r) => r && r.x1 - r.x0) }));
+		// hidden plates take no click: nothing at the centre of a plate's (final) screen rectangle picks a "layers:" key
+		const hits = [];
+		for (const r of t1.L?.rects ?? []) if (r) hits.push(await pickC(r));
+		check(`P3 T7 (R9-F): at ${what} the hidden plates take no click or hover (no pick lands on a "layers:" key)`,
+			(t1.L?.rects ?? []).length === 4 && !hits.some((k) => /^layers:|^no canvas$/.test(k ?? "")), J7(hits));
 		await shot(`p3t7-narrow-${w}`);
 	}
 	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(1500);
