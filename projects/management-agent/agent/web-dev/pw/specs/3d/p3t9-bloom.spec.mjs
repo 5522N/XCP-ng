@@ -1,0 +1,121 @@
+// p3t9-bloom.spec.mjs: Atlas phase 3 Task 9 (design P3-5, plan Task 9): SELECTIVE BLOOM, the first thing to cut. Written in Playwright
+// only (ruling S10: scene3d-test.mjs is frozen); every check here is PORT-ONLY (tools/port-only.json), written before the code and seen
+// failing first.
+//
+// What is built (web/scene3d-gfx.js): at High only, after the scene is drawn as before, a second render of the BLOOM LAYER (three.js
+// layer 1) through EffectComposer + RenderPass + UnrealBloomPass into half-float targets, every other object drawn black so it still
+// hides what is behind it, then one full-screen quad adds the glow over the canvas. Only the selection ring and the active flow
+// particles are on that layer, and nothing of a fault ever is. Balanced and Low never build the composer.
+//
+// What the checks read: window.__mock.sceneQuality.look().gfx.bloom (scene3d-gfx.js qualityLook().bloom, read only):
+//   composer   a composer exists now
+//   composers  how many composers were built since the scene started (Balanced and Low: 0)
+//   passes     how many bloom passes were rendered since the scene started (the positive half: High really draws them)
+//   layer      every object of the scene on the bloom layer, from a traverse of the whole scene ({ name, type }), never a kept list
+//   vms        the keys ("vm:<id>") of the guests with any object on the bloom layer (always empty)
+//   ring       whether the selection ring is on the bloom layer now
+//   parts      { bloom, plain }: the flow particles drawn last frame on the bloom layer and off it (a fault guest's own flows)
+// Headless loads are at ?quality=low (lib/s3.mjs); every check here names its level explicitly.
+import { test, mockChecks } from "../../lib/s3.mjs";
+
+const LOOK = `JSON.stringify(window.__mock?.sceneQuality?.look?.() ?? null)`;
+/** The quality record, parsed (null before the hook exists). */
+const look = async (ev) => JSON.parse(await ev(LOOK));
+/** The bloom part of it (null when missing, so a missing hook FAILS a check, never throws). */
+const bloom = async (ev) => (await look(ev))?.gfx?.bloom ?? null;
+/** Poll `fn` (async, returns truthy) every 100 ms for up to `ms`; returns the last value. */
+const until = async (wait, fn, ms) => { let v; for (const t0 = Date.now(); !(v = await fn()) && Date.now() - t0 < ms; await wait(100)); return v; };
+/** Draw `n` frames, one at a time (kick, then two animation frames), in the page: one active period. */
+const drive = (ev, n) => ev(`(async () => { for (let i = 0; i < ${n}; i++) { window.__mock.sceneQuality.kick(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); } return true; })()`);
+/** Loaded at `quality` with the add-ons ready (High and Balanced) or the scene drawn (Low). */
+const loadAt = async (s3, quality, hash = "#theme=dark&tab=environment") => {
+	await s3.go(hash, 0, { quality });
+	return until(s3.wait, async () => { const q = await look(s3.ev); return q && q.level === quality && (quality === "low" || q.env === "ready") && q.gfx?.drawnSince >= 1 ? q : null; }, 15_000);
+};
+/** Select a guest by a real click on its block's centre; returns its scene key ("vm:<id>") once the ring sits on it, else null. */
+const select = async (s3, name) => {
+	const at = await s3.blockAt(name);
+	if (!at) return null;
+	await s3.click(at.x, at.y);
+	return until(s3.wait, async () => { const s = JSON.parse(await s3.ev(`JSON.stringify(window.__mock.sceneStats?.() ?? null)`)); const b = (s?.blocks ?? []).find((x) => x.name === name);
+		return b && s?.ring?.key === `vm:${b.key}` && s.ring.visible ? s.ring.key : null; }, 5000);
+};
+const names = (b) => (b?.layer ?? []).map((o) => o.name).sort();
+const J = (x) => JSON.stringify(x);
+
+test("P3 T9: at High the bloom layer holds only the ring and flow particles", mockChecks(
+	"P3 T9: at High the bloom layer holds only the ring and flow particles"), async ({ s3, check }) => {
+	const { ev, wait } = s3;
+	const hi = await loadAt(s3, "high");
+	const sel = await select(s3, "web-04");
+	const p0 = (await bloom(ev))?.passes ?? null;
+	await drive(ev, 10);
+	const b = await bloom(ev);
+	await s3.shot("p3t9-high-selected");
+	// Exactly the two: the selection ring and the flow particles; no guest, component, lane or plate; the pass really runs.
+	check("P3 T9: at High the bloom layer holds only the ring and flow particles",
+		hi?.level === "high" && !!sel && b?.composer === true && b.composers === 1 && J(names(b)) === J(["flow particles", "selection ring"]) && b.ring === true
+		&& Array.isArray(b.vms) && b.vms.length === 0 && Number.isInteger(p0) && b.passes > p0,
+		J({ sel, p0, b }).slice(0, 900));
+});
+
+test("P3 T9: a fault block is never on the bloom layer", mockChecks(
+	"P3 T9: a fault block is never on the bloom layer"), async ({ s3, check }) => {
+	test.setTimeout(180_000); // (the states fixture's guests with figures are read within about a minute, one vm-stats read per 10 s tick)
+	const { ev, wait } = s3;
+	// #states=1 (mock-sim.js): six guests, cache-01 a fault with a figure and web-03 no sample AND a fault.
+	const hi = await loadAt(s3, "high", "#theme=dark&tab=environment&states=1");
+	// wait for cache-01's own net flows (they come with its first vm-stats read), so the particles' half of the rule is not vacuous
+	const faultFlows = async () => JSON.parse(await ev(`JSON.stringify((window.__mock.sceneStats?.()?.flows ?? []).filter((f) => f.vm === "cache-01" && f.kind === "net" && f.rate > 0).map((f) => f.key))`));
+	const ff = await until(wait, async () => { const f = await faultFlows(); return f.length ? f : null; }, 90_000);
+	const blocks = JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.blocks ?? [])`));
+	const faultKeys = blocks.filter((x) => x.look?.shellRole === "error").map((x) => `vm:${x.key}`);
+	// the fault guest selected: its ring is drawn (mint, as ever) but NOT on the bloom layer; its own particles are drawn off the layer
+	const selF = await select(s3, "cache-01");
+	await drive(ev, 20);
+	const bf = await bloom(ev);
+	await s3.shot("p3t9-fault-selected");
+	// then a healthy guest selected: the ring is back on the layer (so the fault half above cannot be vacuous)
+	await s3.key("Escape"); await wait(300); // (close cache-01's card: it can cover the next block)
+	const selOk = await select(s3, "web-04");
+	await drive(ev, 5);
+	const bo = await bloom(ev);
+	check("P3 T9: a fault block is never on the bloom layer",
+		hi?.level === "high" && faultKeys.length === 2 && !!ff && !!selF && !!selOk
+		&& bf?.composer === true && Array.isArray(bf.vms) && bf.vms.length === 0 && bf.ring === false && bf.parts?.plain > 0 && names(bf).every((n) => n === "flow particles" || n === "selection ring")
+		&& bo?.ring === true && Array.isArray(bo.vms) && bo.vms.length === 0,
+		J({ faultKeys, ff, selF, bf, selOk, bo: { ring: bo?.ring, vms: bo?.vms } }).slice(0, 900));
+});
+
+test("P3 T9: Balanced and Low create no composer", mockChecks(
+	"P3 T9: Balanced and Low create no composer"), async ({ s3, check }) => {
+	const { ev, wait } = s3;
+	const out = {};
+	for (const q of ["balanced", "low"]) {
+		const l = await loadAt(s3, q);
+		await select(s3, "web-04");
+		await drive(ev, 20);
+		out[q] = { level: l?.level, b: await bloom(ev) };
+	}
+	// the positive half: High builds one and draws its passes; stepped down (injected slow frames, as Task 8's check) to Balanced and
+	// then Low, the composer is gone and no further pass is drawn
+	const hi = await loadAt(s3, "high");
+	await select(s3, "web-04"); await drive(ev, 10);
+	const bh = await bloom(ev);
+	await ev(`window.__mock.sceneQuality.inject(Array(60).fill(30))`); await drive(ev, 75);
+	const bal = await until(wait, async () => { const q = await look(ev); return q?.level === "balanced" && q.gfx?.drawnSince >= 1 ? q : null; }, 5000);
+	const bb = await bloom(ev);
+	await drive(ev, 10);
+	const bb2 = await bloom(ev); // (10 frames drawn at Balanced: not one more bloom pass)
+	await ev(`window.__mock.sceneQuality.inject(Array(60).fill(30))`); await drive(ev, 75);
+	const low = await until(wait, async () => { const q = await look(ev); return q?.level === "low" && q.gfx?.drawnSince >= 1 ? q : null; }, 5000);
+	await drive(ev, 10);
+	const bl = await bloom(ev);
+	const none = (b) => b?.composer === false && b.composers === 0 && b.passes === 0;
+	check("P3 T9: Balanced and Low create no composer",
+		out.balanced?.level === "balanced" && none(out.balanced.b) && out.low?.level === "low" && none(out.low.b)
+		&& hi?.level === "high" && bh?.composer === true && bh.composers === 1 && bh.passes > 0
+		&& bal?.level === "balanced" && bb?.composer === false && bb.passes >= bh.passes && bb2?.composer === false && bb2.passes === bb.passes
+		&& low?.level === "low" && bl?.composer === false && bl.composers === 1 && bl.passes === bb2.passes,
+		J({ out, bh, bb, bb2, bl }).slice(0, 900));
+});

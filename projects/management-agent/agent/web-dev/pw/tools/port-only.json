@@ -30,6 +30,15 @@
       "why": "Task 8: the contact shadows cost a shadow pass only when something on the floor changed (the contact light is fixed in the world), so orbiting at High costs what Balanced costs" },
     { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
       "name": "P3 T8: one frame per display frame: a step-down during an orbit leaves no second animation loop (no two recorded frames share a time)",
-      "why": "Task 8 (advisor finding): a kick() from inside a frame (the step-down's level change, the base's in-frame hover) plus the end-of-frame request started a second requestAnimationFrame chain; the frame log would then hold frames of half the real time and the GPU draw twice per display frame" }
+      "why": "Task 8 (advisor finding): a kick() from inside a frame (the step-down's level change, the base's in-frame hover) plus the end-of-frame request started a second requestAnimationFrame chain; the frame log would then hold frames of half the real time and the GPU draw twice per display frame" },
+    { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 1,
+      "name": "P3 T9: at High the bloom layer holds only the ring and flow particles",
+      "why": "Atlas phase 3 Task 9 (P3-5, plan Step 1): selective bloom at High; the bloom layer (a traverse of the whole scene) holds exactly the selection ring and the flow particles, no guest, and the bloom pass really runs; new under ruling S10 (Playwright only)" },
+    { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 1,
+      "name": "P3 T9: a fault block is never on the bloom layer",
+      "why": "Task 9 (global constraint: bloom never touches a fault): with the states fixture, no guest object is on the bloom layer; a selected fault guest's ring and its own flow particles are drawn off it, and a healthy guest's ring is back on it" },
+    { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 1,
+      "name": "P3 T9: Balanced and Low create no composer",
+      "why": "Task 9 (P3-5: bloom only at High): fresh Balanced and Low build no EffectComposer and draw no bloom pass; High builds one, and a step-down to Balanced and Low disposes it and draws no further pass" }
   ]
 }

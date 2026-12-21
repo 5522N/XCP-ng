@@ -812,6 +812,10 @@ if (QY) {
 	check("T8: Balanced = High without shadows", Lv.balanced?.env === true && Lv.balanced.toneMap === "aces" && Lv.balanced.shadows === false && Lv.balanced.glass === "phys", J(Lv.balanced));
 	check("T8: Low = no environment (no add-on), no tone mapping, no shadows, the cheaper glass",
 		Lv.low?.env === false && Lv.low.toneMap === "none" && Lv.low.shadows === false && Lv.low.glass === "fake", J(Lv.low));
+	// (Atlas phase 3 Task 9, P3-5: "shadows and bloom only at High") the selective bloom is a High-only flag; Balanced and Low never build
+	// its composer (scene3d-gfx.js reads this flag, the browser check counts the composers)
+	check("T9: bloom only at High (QUALITY_LEVELS: high.bloom true, balanced.bloom and low.bloom false)",
+		Lv.high?.bloom === true && Lv.balanced?.bloom === false && Lv.low?.bloom === false, J(Lv));
 }
 
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
