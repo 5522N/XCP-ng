@@ -150,6 +150,16 @@ if (LOOK) {
 			check("placeLabels (Task 7 fix round 1, I4): an urgent label under a hard panel is shown OUTSIDE it, moved by an offset (a leader joins it to its block), never left under it",
 				ru.shown.has("vm:u") && Boolean(o) && !(at.x0 < box.x1 && at.x1 > box.x0 && at.y0 < box.y1 && at.y1 > box.y0), J({ shown: [...ru.shown], o }));
 		}
+		{ // (final fix wave item 1) the same, with a second hard obstacle level with the label right beside the panel (the focus row, which
+			// shows while Layers is open) and the space above, below and right of the panel out of bounds: the label escapes beside the panel a label height down
+			const urgent = { key: "vm:u", x0: 400, y0: 60, x1: 480, y1: 76, prio: 3, pin: true, fold: true };
+			const box = { key: "layers-box", x0: 380, x1: 700, y0: 50, y1: 400, hard: true }, row = { key: "focusrow", x0: 0, x1: 380, y0: 40, y1: 78, hard: true };
+			const ru = placeLabels([urgent], [box, row], { x0: 0, y0: 40, x1: 720, y1: 400 }), o = ru.offset.get("vm:u");
+			const at = o && { x0: urgent.x0 + o.dx, x1: urgent.x1 + o.dx, y0: urgent.y0 + o.dy, y1: urgent.y1 + o.dy };
+			const hit = (a, b) => a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+			check("placeLabels (final fix wave item 1): an urgent label under a hard panel, with another hard obstacle level with it beside the panel, escapes beside the panel a label height up or down, under neither",
+				ru.shown.has("vm:u") && Boolean(o) && !hit(at, box) && !hit(at, row), J({ o, at }));
+		}
 		check("placeLabels: colliding VM labels fold into the first placed label's group; a clear one shows",
 			r1.shown.has("vm:a") && r1.shown.has("vm:d") && !r1.shown.has("vm:b") && J(r1.groups.get("vm:a")) === J(["vm:b", "vm:c"]), J({ shown: [...r1.shown], groups: [...r1.groups] }));
 		// priority: a fault label (prio 3) wins over an ordinary one that comes first in the list
@@ -440,6 +450,18 @@ if (FOCUS && LOOK) {
 		const ln = focusSet({ filter: null, connections: null, lane: "net:n-backend", rows, networks });
 		check("T5 (Task 10's lane): lane = backend keeps only the guests with a NIC on it, and that lane, in focus",
 			ln.active && ids(ln.inFocus).join() === [...onNet("backend")].sort().join() && ln.inFocus.has("net:n-backend") && ln.dimmed.has("net:n-dmz") && ln.dimmed.has("u-mon-01"), J([...ln.inFocus].sort()));
+		{ // (final fix wave item 1, Codex 010-01) Layers open on a pair is a focus for the urgent accounting: only the pair is in focus (case
+			// aside), lanes are untouched, it stacks with the other modes, and an urgent guest outside the pair is listed once
+			const ly = focusSet({ layers: ["U-WEB-01", null], rows, networks });
+			const lyOut = urgentOutside(rows, states, ly.inFocus).map((u) => u.id);
+			const both = focusSet({ filter: onNet("dmz"), layers: ["u-web-01"], rows, networks });
+			const shut = focusSet({ layers: [], rows, networks });
+			check("final fix wave item 1: focusSet's layers mode keeps only Layers' pair in focus (case aside), leaves every lane in focus, stacks with the filter, and the urgent guests outside the pair are listed once each",
+				ly.active && J(ly.modes) === J(["layers"]) && J(ids(ly.inFocus)) === J(["u-web-01"]) && [...ly.inFocus].filter((k) => k.startsWith("net:")).length === [...none.inFocus].filter((k) => k.startsWith("net:")).length
+				&& J(both.modes) === J(["filter", "layers"]) && J(ids(both.inFocus)) === J(["u-web-01"]) && !shut.active
+				&& lyOut.length > 0 && !lyOut.includes("u-web-01") && new Set(lyOut).size === lyOut.length && lyOut.every((id) => isUrgent(states.get(id))),
+				J({ modes: ly.modes, inF: ids(ly.inFocus), out: lyOut, both: both.modes, shut: shut.active }));
+		}
 		// (fix round 1, M4) whether a block's centre is in view: inside the stage and under none of the covers (the toolbar, the focus row
 		// hanging under the toolbar's right end), tested against their real rectangles, never a full-width band
 		const { pointInView } = FOCUS;

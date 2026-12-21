@@ -102,6 +102,21 @@
       "why": "Atlas phase 3 Task 10 (design P3-7 measured flows and the pulled lane, the stretch task): new under ruling S10 (Playwright only); rulings T10-Q1 (aged: no trail, still moving; stale: stops) and P3-K (key U in the map region only)" },
     { "project": "3d", "spec": "3d/p3t10-trails.spec.mjs", "count": 1,
       "name": "P3 T10: the lane card's 'Pull forward' toggle (aria-pressed) pulls the lane and, pressed again, puts it back",
-      "why": "Atlas phase 3 Task 10 (design P3-7 measured flows and the pulled lane, the stretch task): new under ruling S10 (Playwright only); rulings T10-Q1 (aged: no trail, still moving; stale: stops) and P3-K (key U in the map region only)" }
+      "why": "Atlas phase 3 Task 10 (design P3-7 measured flows and the pulled lane, the stretch task): new under ruling S10 (Playwright only); rulings T10-Q1 (aged: no trail, still moving; stale: stops) and P3-K (key U in the map region only)" },
+    { "project": "3d", "spec": "3d/fw-01-urgent.spec.mjs", "count": 1,
+      "name": "FW 1 (010-01, R9-C): Layers open alone (1440 x 900 dock open): a new unrelated fault raises the urgent chip by one; the chip and its list entry are on top at their centres (no Layers box, plate, table or legend over them) and in the window; the entry is the fault guest's uuid and choosing it focuses that guest's label",
+      "why": "Atlas phase 3 final fix wave item 1 (Codex 010-01, R9-C): Layers covered the chip and was not counted in the urgent accounting; checked with real keys and pointer clicks, at 1440 with the dock open" },
+    { "project": "3d", "spec": "3d/fw-01-urgent.spec.mjs", "count": 1,
+      "name": "FW 1 (010-01, R9-C): Layers open alone (720 x 450 @2 (200 %)): a new unrelated fault raises the urgent chip by one; the chip and its list entry are on top at their centres (no Layers box, plate, table or legend over them) and in the window; the entry is the fault guest's uuid and choosing it focuses that guest's label",
+      "why": "fix wave item 1 (010-01): the same at the constrained size (200 %), where the Layers box took the chip's place" },
+    { "project": "3d", "spec": "3d/fw-01-urgent.spec.mjs", "count": 1,
+      "name": "FW 1 (010-01, R9-C): Layers with Show connections, the fleet filter and a pulled lane (1440 x 900 dock open): a second new fault raises the count by one more, every urgent guest listed once by uuid, the chip on top, and its entry reaches the new guest",
+      "why": "fix wave item 1 (010-01 retest): Layers combined with the three focus modes; counts deduplicated by uuid" },
+    { "project": "3d", "spec": "3d/fw-01-urgent.spec.mjs", "count": 1,
+      "name": "FW 1 (010-01, R9-C): Layers with Show connections, the fleet filter and a pulled lane (720 x 450 @2 (200 %)): a second new fault raises the count by one more, every urgent guest listed once by uuid, the chip on top, and its entry reaches the new guest",
+      "why": "fix wave item 1 (010-01 retest): the combined modes at the constrained size" },
+    { "project": "3d", "spec": "3d/fw-01-urgent.spec.mjs", "count": 1,
+      "name": "FW 1 (010-01, R9-C): with Layers open and the map collapsed, the chip in the band header counts a new fault",
+      "why": "fix wave item 1 (010-01 retest, 'with the map collapsed'): Layers' accounting comes from the model, so it holds with nothing drawn" }
   ]
 }
