@@ -184,25 +184,38 @@ test("P3 T9: the glow reaches the screen round the selected ring and nowhere els
 	const stage = JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector("#s3-stage").getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top) + 40, width: Math.round(r.width), height: Math.round(r.height) - 40 }; })())`));
 	const at = await s3.blockAt("web-04");
 	const box = at ? { x: Math.round(at.x - 120) - stage.x, y: Math.round(at.y - 70) - stage.y, w: 240, h: 160 } : null;
+	// (fix round 2, re-review addition b) the fault guests' own pixels are taken OUT of the halo box: since fix round 2 no glow lands on
+	// them, so the halo's figures must stand on the healthy floor and blocks alone (each fault block's silhouette, the hull of its
+	// projected corners, widened by 2 px; mount coordinates to the screenshot's: y minus the 40 px cut off the top)
+	const faultHulls = JSON.parse(await ev(`JSON.stringify((window.__mock.sceneStats?.()?.blocks ?? []).filter((x) => x.look?.shellRole === "error" && x.corners).map((x) => x.corners.map((p) => [p.x, p.y - 40])))`));
 	const shotHi = (await page.screenshot({ clip: stage })).toString("base64");
 	const blend = (await bloom(ev))?.blend ?? null; // (fix round 1: the quad's blend as built)
 	await ev(`(document.querySelector("#s3-quality")?.click(), true)`);
 	const bal = await until(wait, async () => { const q = await look(ev); return q?.level === "balanced" && q.gfx?.drawnSince >= 2 ? q : null; }, 8000);
 	await wait(500);
 	const shotBal = (await page.screenshot({ clip: stage })).toString("base64");
-	const cmp = box ? await page.evaluate(async ([a, b, bx]) => {
+	const cmp = box ? await page.evaluate(async ([a, b, bx, fh]) => {
+		const hull = (pts) => { const P = [...pts].sort((p, q) => p[0] - q[0] || p[1] - q[1]); const cr = (o, p, q) => (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+			const lo = [], up = []; for (const p of P) { while (lo.length >= 2 && cr(lo.at(-2), lo.at(-1), p) <= 0) lo.pop(); lo.push(p); }
+			for (const p of P.reverse()) { while (up.length >= 2 && cr(up.at(-2), up.at(-1), p) <= 0) up.pop(); up.push(p); } return lo.slice(0, -1).concat(up.slice(0, -1)); };
+		const inside = (H, x, y) => { let m = Infinity; for (let i = 0; i < H.length; i++) { const [x1, y1] = H[i], [x2, y2] = H[(i + 1) % H.length], ex = x2 - x1, ey = y2 - y1, len = Math.hypot(ex, ey) || 1;
+			m = Math.min(m, (ex * (y - y1) - ey * (x - x1)) / len); } return m; };
+		const FH = fh.map(hull);
+		let faultPx = 0;
 		const lum = async (b64) => { const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)); const im = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
 			const c = new OffscreenCanvas(im.width, im.height), g = c.getContext("2d"); g.drawImage(im, 0, 0); const d = g.getImageData(0, 0, im.width, im.height).data;
 			const L = new Float32Array(im.width * im.height); for (let i = 0; i < L.length; i++) L[i] = 0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]; return { L, w: im.width, h: im.height }; };
 		const A = await lum(a), B = await lum(b);
 		let brighter = 0, sumAbs = 0, far = 0, glowSum = 0, tail = 0, peak = 0;
 		for (let y = 0; y < A.h; y++) for (let x = 0; x < A.w; x++) { const i = y * A.w + x, dv = A.L[i] - B.L[i]; sumAbs += Math.abs(dv);
-			const inBox = x >= bx.x && x < bx.x + bx.w && y >= bx.y && y < bx.y + bx.h; if (inBox && dv > 8) brighter++; if (!inBox && Math.abs(dv) > 40) far++;
+			const inBox0 = x >= bx.x && x < bx.x + bx.w && y >= bx.y && y < bx.y + bx.h;
+			const onFault = inBox0 && FH.some((H) => inside(H, x + 0.5, y + 0.5) > -2); if (onFault) faultPx++;
+			const inBox = inBox0 && !onFault; if (inBox && dv > 8) brighter++; if (!inBox0 && Math.abs(dv) > 40) far++; // (outside the box as drawn: the fault pixels taken out of the halo are still inside it)
 			// (fix round 1) the glow's own figures in the box: its summed brightening, its tail (pixels lifted by 2 to 8 levels: the soft
 			// halo round the sharp ring) and its peak
 			if (inBox && dv > 0) { glowSum += dv; if (dv > 2 && dv <= 8) tail++; if (dv > peak) peak = dv; } }
-		return { brighter, glowSum: Math.round(glowSum), tail, peak: Math.round(peak), meanAbs: Math.round((sumAbs / (A.w * A.h)) * 100) / 100, far, w: A.w, h: A.h, same: A.w === B.w && A.h === B.h };
-	}, [shotHi, shotBal, box]) : null;
+		return { faultPx, brighter, glowSum: Math.round(glowSum), tail, peak: Math.round(peak), meanAbs: Math.round((sumAbs / (A.w * A.h)) * 100) / 100, far, w: A.w, h: A.h, same: A.w === B.w && A.h === B.h };
+	}, [shotHi, shotBal, box, faultHulls]) : null;
 	check("P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
 		hi?.level === "high" && !!sel && bal?.level === "balanced" && cmp?.same === true && cmp.brighter >= 40 && cmp.meanAbs < 3 && cmp.far < 0.01 * cmp.w * cmp.h,
 		J({ theme, sel, box, cmp }));
