@@ -117,6 +117,15 @@
       "why": "fix wave item 1 (010-01 retest): the combined modes at the constrained size" },
     { "project": "3d", "spec": "3d/fw-01-urgent.spec.mjs", "count": 1,
       "name": "FW 1 (010-01, R9-C): with Layers open and the map collapsed, the chip in the band header counts a new fault",
-      "why": "fix wave item 1 (010-01 retest, 'with the map collapsed'): Layers' accounting comes from the model, so it holds with nothing drawn" }
+      "why": "fix wave item 1 (010-01 retest, 'with the map collapsed'): Layers' accounting comes from the model, so it holds with nothing drawn" },
+    { "project": "3d", "spec": "3d/fw-02-labels-off.spec.mjs", "count": 1,
+      "name": "FW 2 (I4, R9-C): with labels off, every urgent guest's label stays on the map with its fault glyph and word, and no other guest's label shows",
+      "why": "Atlas phase 3 final fix wave item 2 (final review I4, R9-C 'exempt from every dimming and label-suppression rule'): labels off hid the urgent guests' labels" },
+    { "project": "3d", "spec": "3d/fw-02-labels-off.spec.mjs", "count": 1,
+      "name": "FW 2 (T3 M2): a failed disk raises the host's label to lvl-fault; with labels off the host's label and its plate (the failed disk's bay id and 'Failed') stay on the map",
+      "why": "fix wave item 2 (Task 3 review M2): a failed disk did not make the host urgent, and labels off took the host's plate off the map" },
+    { "project": "3d", "spec": "3d/fw-02-labels-off.spec.mjs", "count": 1,
+      "name": "FW 2 (T3 M2): with labels off and the hardware read failing, the host's plate still says 'disks not read' on the map",
+      "why": "fix wave item 2 (Task 3 review M2): 'disks not read' left the map under labels off" }
   ]
 }

@@ -221,6 +221,14 @@ if (HOST) {
 	const good = hostModel(hw([["1I:1:1", "OK"], ["2I:1:3", "Failed"]]), true, NOW - 20_000, NOW);
 	check("hostModel: non-contiguous disks are listed members in reported order, the second not ok", good?.cage === "listed" && J(good.disks) === J([{ bay: "1I:1:1", status: "OK", ok: true }, { bay: "2I:1:3", status: "Failed", ok: false }]), J(good));
 	check("hostModel: fans are listed by name, in the iLO's order", J(good?.fans) === J(["Fan 1", "Fan 2"]), J(good?.fans));
+	{ // (final fix wave item 2, Task 3 review M2) a failed disk listed NOW is a fault; a failed read is "not read" (never a fault); a stale
+		// last-read list is not a current fault; every disk OK is neither
+		const { hostUrgency } = HOST;
+		const okAll = hostModel(hw([["1I:1:1", "OK"]]), true, NOW - 20_000, NOW), failedRead = hostModel(hw([["2I:1:3", "Failed"]]), false, NOW - 20_000, NOW);
+		const u = typeof hostUrgency === "function" ? [hostUrgency(good), hostUrgency(okAll), hostUrgency(failedRead)] : null;
+		check("final fix wave item 2: hostUrgency: a disk listed now and not OK is a fault (its bay named); a failed read is notRead and no fault, even when the last list held a failed disk; all OK is neither",
+			Boolean(u) && u[0].fault === true && J(u[0].failed) === J(["2I:1:3"]) && u[0].notRead === false && u[1].fault === false && u[1].notRead === false && u[2].fault === false && u[2].notRead === true, J(u));
+	}
 	check("hostModel: tints are the three zones' real readings (inlet, CPU 1, CPU 2)", J(good?.tint) === J({ inlet: 22, cpu1: 51, cpu2: 66 }), J(good?.tint));
 	check("hostModel: a fresh good read says no age (under 3 minutes)", good?.readAtWords === null, J(good?.readAtWords));
 	const empty = hostModel(hw([]), true, NOW - 20_000, NOW);
