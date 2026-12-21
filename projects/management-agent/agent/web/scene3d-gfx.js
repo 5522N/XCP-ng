@@ -29,6 +29,10 @@
 // and empty on a failed read); the inlet, CPU 1 and CPU 2 zones on its side panel are tinted only from their own readings. Fans are
 // named on the DOM plate (scene3d.js), never drawn.
 //
+// Atlas phase 3 Task 7 (§14 P3-4, §15 R9-F): the LAYERS plates (setLayers): four thin plates above the host whose faces are canvases
+// scene3d.js paints (scene3d-layers.js: traces only, words in the DOM); they separate over 620 ms (at once under reduced motion) and
+// move nothing else. plateRects() says where their faces stand once separated, so scene3d.js can choose the plates or the text table.
+//
 // Battery: the loop runs only between start() and stop() (scene3d.js stops it when the tab or the page is hidden), at
 // full rate while the owner interacts or something moves, and at about 30 frames per second otherwise. With reduced
 // motion (prefers-reduced-motion, or the tab's motion switch) there are no particles, rings or tweens, and a frame is
@@ -873,6 +877,92 @@ export function createScene(THREE, mount, hooks) {
 		locAnim = { t0: performance.now(), key: k }; locKey = k; locPlays++; kick();
 		return true;
 	}
+	// ---- Atlas phase 3 Task 7 (design §14 P3-4, §15 R9-F): the Layers plates ---------------------------------------------------------
+	// Four thin plates (CPU, memory, network, disk) above the host tower, each face a canvas that scene3d.js paints with the sparklines
+	// (scene3d-layers.js paintPlateCanvas: words stay in the DOM). Opening them SEPARATES the plates over --motion-3 (620 ms) on the
+	// motion easing: from a stack on the tower's top to a row above it, tilted toward the front so their faces read from the presets.
+	// Reduced motion puts them in the row at once. Nothing else moves: no guest, no lane and never the camera (the plates are a group
+	// of their own; the camera's framing ignores them). The plates' face material is unlit (MeshBasicMaterial with the canvas as its
+	// map), so a trace's colour is the palette's own; their sides and edges take the plate and ink roles (recoloured by setPalette).
+	const PLATE = { w: 5.2, d: 3.1, t: 0.07, gap: 0.55, lift: 0.9, fwd: 1.2, tilt: 0.62, sepMs: 620 };
+	const CENTRED_EDGES = new THREE.EdgesGeometry(CENTRED_BOX);
+	const plateSideMat = fillMat("plate"), plateEdgeMat = lineMat("ink", 0.6);
+	const layersG = new THREE.Group(); layersG.visible = false; root.add(layersG);
+	// lay: { plates: [{ key, mesh, edge, tex, face }], t0, k (the separation's linear progress 0..1), anim } while Layers is open;
+	// layPlays: animated separations so far; layLastMs: how long the last one took, from the call to its last frame (0 = at once);
+	// layShown: false while the plates give way to the text table (they still exist, so their rectangles are still measured).
+	let lay = null, layPlays = 0, layLastMs = null, layShown = true;
+	/** The plates' row positions: separated (k = 1) or stacked on the tower's top (k = 0), for plate i of n. */
+	function platePos(i, n, k) {
+		const H = L?.host ?? { x: 0, z: 0, h: 2.7 }, top = (H.h ?? 2.7) + 0.12;
+		const sx = H.x + (i - (n - 1) / 2) * (PLATE.w + PLATE.gap), sy = top + PLATE.lift;
+		return { x: H.x + (sx - H.x) * k, y: top + i * 0.1 + (sy - top - i * 0.1) * k, z: H.z + PLATE.fwd * k };
+	}
+	/**
+	 * Open, refresh or close the plates. `spec` = { plates: [{ key, canvas }] } (the canvases are scene3d.js's; a refresh repaints them
+	 * and calls this again, which marks the textures for upload), or null to remove them at once.
+	 */
+	function setLayers(spec) {
+		if (!spec) {
+			if (lay) { for (const p of lay.plates) { dropPicks(`layers:${p.key}`); layersG.remove(p.mesh, p.edge); p.tex.dispose(); p.face.dispose(); } lay = null; }
+			layersG.visible = false; kick(); return;
+		}
+		if (!lay) {
+			const still = hooks.reducedMotion();
+			const plates = spec.plates.map((s) => {
+				const tex = new THREE.CanvasTexture(s.canvas); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+				const face = new THREE.MeshBasicMaterial({ map: tex, fog: false });
+				// BoxGeometry's groups: +x, -x, +y (the face), -y, +z, -z
+				const mesh = new THREE.Mesh(CENTRED_BOX, [plateSideMat, plateSideMat, face, plateSideMat, plateSideMat, plateSideMat]);
+				mesh.scale.set(PLATE.w, PLATE.t, PLATE.d); mesh.rotation.x = PLATE.tilt;
+				const edge = new THREE.LineSegments(CENTRED_EDGES, plateEdgeMat); edge.scale.copy(mesh.scale); edge.rotation.x = PLATE.tilt;
+				layersG.add(mesh, edge); addPick(`layers:${s.key}`, mesh);
+				return { key: s.key, canvas: s.canvas, mesh, edge, tex, face };
+			});
+			lay = { plates, t0: performance.now(), k: still ? 1 : 0, anim: !still };
+			if (still) layLastMs = 0; else layPlays++;
+			placePlates();
+		} else for (const p of lay.plates) p.tex.needsUpdate = true;
+		layersG.visible = layShown;
+		kick();
+	}
+	function placePlates() {
+		if (!lay) return;
+		const n = lay.plates.length, e = ease4(lay.k);
+		lay.plates.forEach((p, i) => { const q = platePos(i, n, e); p.mesh.position.set(q.x, q.y, q.z); p.edge.position.copy(p.mesh.position); });
+	}
+	/** Show or hide the plates (hidden while the text table stands in for them; their rectangles are still measured). */
+	function setLayersShown(on) { if (layShown === Boolean(on)) return; layShown = Boolean(on); layersG.visible = Boolean(lay) && layShown; kick(); }
+	/** This frame's step of the separation; true while it runs (the loop keeps going only then). */
+	function stepLayers(now) {
+		if (!lay?.anim) return false;
+		lay.k = Math.min(1, (now - lay.t0) / PLATE.sepMs);
+		placePlates();
+		if (lay.k >= 1) { lay.anim = false; layLastMs = Math.round(now - lay.t0); }
+		return true;
+	}
+	/** Each plate's FACE on screen where the separation puts it (CSS px within the mount; the same during the 620 ms, so the choice of
+	 *  plates or table and the readings' places never jump while the plates move): its bounding rectangle, or null when a corner is
+	 *  behind the camera. (The group sits at the scene's origin with no transform of its own: root is never moved.) */
+	const plateM = new THREE.Matrix4(), plateQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(PLATE.tilt, 0, 0)), plateS = new V3(PLATE.w, PLATE.t, PLATE.d), plateP = new V3();
+	function plateRects() {
+		if (!lay) return null;
+		camera.updateMatrixWorld();
+		const W = mount.clientWidth, Hh = mount.clientHeight, c = new V3(), n = lay.plates.length;
+		return lay.plates.map((p, i) => {
+			const q = platePos(i, n, 1);
+			plateM.compose(plateP.set(q.x, q.y, q.z), plateQ, plateS);
+			let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+			for (const dx of [-0.5, 0.5]) for (const dz of [-0.5, 0.5]) {
+				c.set(dx, 0.5, dz).applyMatrix4(plateM).project(camera);
+				if (c.z > 1) return null;
+				const sx = (c.x * 0.5 + 0.5) * W, sy = (-c.y * 0.5 + 0.5) * Hh;
+				x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, sy); y1 = Math.max(y1, sy);
+			}
+			return { key: p.key, x0, y0, x1, y1 };
+		});
+	}
+
 	/** The scene's selection changed (setSelected): a guest newly selected gets its ring, settling once unless motion is reduced. */
 	function ringFor(k) {
 		if (!k) { ringAnim = null; ringGuest = null; return; } // nothing selected: the next guest selected plays again
@@ -1024,6 +1114,7 @@ export function createScene(THREE, mount, hooks) {
 		if (hoverAt && !drag) { const k = pickAt(hoverAt.x, hoverAt.y); if (k !== ptrKey || k !== hoverKey) { ptrKey = k; setHover(k); hooks.onHover(k, hoverAt); } }
 		// (Atlas phase 3 Task 4) the hover outline and the selection ring follow their blocks; a fade or the ring's settle keeps the loop on
 		if (stepOverlays(now, dt)) moving = true;
+		if (stepLayers(now)) moving = true; // (Atlas phase 3 Task 7: the plates' 620 ms separation, and only that, keeps the loop on)
 		// Draw: always when dirty, moving or interacting; about 30 fps while particles fly; otherwise NOTHING (true idle).
 		const interacting = now - lastInteract < 1500 || drag;
 		const animate = nParts > 0 || flowing || moving || interacting || fx.length;
@@ -1096,6 +1187,10 @@ export function createScene(THREE, mount, hooks) {
 	const api = {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
 		setDim, locate, // (Atlas phase 3 Task 5)
+		// (Atlas phase 3 Task 7) the Layers plates: open / refresh / close, shown or standing aside for the table, their faces on screen,
+		// and a read-only record for the dev test (the separation's progress, plays and last duration; whether they are drawn)
+		setLayers, setLayersShown, plateRects,
+		layersLook: () => ({ open: Boolean(lay), shown: Boolean(lay) && layShown && layersG.visible, k: lay ? Math.round(lay.k * 1000) / 1000 : null, animating: Boolean(lay?.anim), plays: layPlays, lastMs: layLastMs, keys: lay ? lay.plates.map((p) => p.key) : [] }),
 		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim), drawnVisible: locDrawn }),
 		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },
 		look: (k) => looks.get(k) ?? null, // (Atlas Task 21)

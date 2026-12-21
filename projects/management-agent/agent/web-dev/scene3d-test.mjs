@@ -1161,6 +1161,11 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		await ev(`window.__mock.shiftClock(-125000)`); await retry();
 	}
 	check("P3 T7 (R9-F): opening Layers moved no guest and not the camera (block positions and the camera matrix equal)", J7(before.blocks) === J7(o1.blocks) && J7(before.camera) === J7(o1.camera) && Array.isArray(o1.camera), J7({ blocks: J7(before.blocks) === J7(o1.blocks), cam: J7(before.camera) === J7(o1.camera) }));
+	{ // (R9-C) Layers dims nothing and hides no urgent guest: with the plates and their readings on the stage, every fault guest's label shows
+		const c = await labelCensus();
+		check("P3 T7 (R9-C): with Layers open no block is dimmed and no fault guest's label is folded or hidden", c.faults > 0 && c.faultsFolded.length === 0 && c.faultsHidden.length === 0
+			&& (await ev(`(window.__mock.sceneStats()?.blocks ?? []).every((b) => !b.look?.dim)`)) === true, J7(c));
+	}
 	await shot("p3t7-layers-plates");
 	{ // at rest: the separation done, the plates draw no frame of their own: the 1 s clock that refreshes their ages draws nothing (under
 		// reduced motion, no particles; the map's own data redraws, a vm-stats answer or a guard sweep, may add one or two in 5 s)

@@ -71,6 +71,13 @@
 // token (scene3d-layers-data.js), and only the newest request's reply is kept. layersNow() is what Task 7's plates draw from; Task 7
 // adds the Layers button, key Y and "Compare with…" (until then the mock-up's tests open it through hooks.sceneLayers). Each Layers
 // read takes the place of the scene's next vm-stats read (builder ruling T6-B), so Layers open adds nothing to the idle budget.
+//
+// Atlas phase 3 Task 7 (design §14 P3-4, §15 R9-A, R9-B, R9-F): LAYERS' VIEW. The toolbar's "layers" toggle, a guest card's "layers" and
+// key Y (scene-local, ruling P3-K) open Layers on the WORKSPACE SELECTION by its uuid; four plates (scene3d-gfx.js setLayers, faces
+// painted by scene3d-layers.js) separate above the host over 620 ms, each with its reading in the DOM under it, or the compact paired
+// text table (#s3-layers-table) when a plate would be narrower than 140 CSS px, and always on the WebGL-failure path. "Compare
+// with…" starts a pick whose choice (map, fleet table, list) becomes the comparison and changes nothing else; Esc cancels it (the
+// first step of ESC_CHAIN), and a further Esc closes Layers (its step after Show connections). Nothing moves a guest or the camera.
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
@@ -86,6 +93,8 @@ import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.j
 import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
 import { currentFilterUuids } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
+// (Atlas phase 3 Task 7: the plates' words and traces, the panel and the text table)
+import { plateModel, plateMode, paintPlateCanvas, ensurePanel, fillPanel, PLATES } from "./scene3d-layers.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
 // The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
@@ -141,6 +150,11 @@ const S = {
 	// (Task 6, builder ruling T6-B) statsYield: a Layers read was just made, so the scene's next vm-stats batch is skipped (pollStats):
 	// Layers' read takes that tick's place in the idle budget instead of adding to it.
 	statsYield: false,
+	// (Atlas phase 3 Task 7, R9-B and R9-F) Layers' view: pick (a "Compare with…" pick is pending), note (a comparison that ended
+	// because a GOOD fleet read no longer holds its guest: { uuid, name }), names (the last name known per uuid, for a guest that left),
+	// mode ("plates" or "table": the last applied), model (the last plateModel), canvases (one per plate, painted by
+	// scene3d-layers.js paintPlateCanvas) and paintSig (what they were last painted from, so a texture is uploaded only on a change).
+	lp: { pick: false, note: null, names: new Map(), mode: null, model: null, canvases: null, paintSig: "", traces: [] },
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
 // call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
@@ -242,6 +256,9 @@ function mount() {
 			"aria-pressed": p === "angle" ? "true" : "false", title: PRESET_TITLES[p], onclick: () => applyPreset(p, PRESET_MS) }, PRESET_WORDS[p]))),
 		// The list: the scene's searchable text equivalent (T toggles it while focus is on the map).
 		h("button", { type: "button", class: "btn ghost s3-btn", id: "s3-list-btn", "aria-expanded": "false", "aria-controls": "s3-list", title: "Every guest as a searchable list: name, power, reading and its age, issue (T)", onclick: () => toggleList() }, "list"),
+		// (Atlas phase 3 Task 7, design §14 P3-4) Layers: the selected guest's four plates above the host (Y toggles it while focus is on
+		// the map). A toggle; with nothing selected it says so in the live region instead.
+		h("button", { type: "button", class: "btn ghost s3-btn", id: "s3-layers-btn", "aria-pressed": "false", "aria-controls": "s3-layers", title: "Layers: the selected guest's CPU, memory, network and disk over the last hour on four plates above the host; Compare with… adds a second guest (Y)", onclick: () => toggleLayers() }, "layers"),
 		// Atlas Task 3: the band can take the whole workspace (the fleet steps aside) and give it back (shell.js keeps the state).
 		btn("s3-full", "full height", "Give the scene the whole workspace; again to bring the fleet table back", () => hooks.setSceneBand(document.body.dataset.band === "full" ? "shown" : "full")),
 		// Atlas phase 3 Task 2: the metric the fills show, cycling CPU, memory, net rx, disk write (remembered).
@@ -289,12 +306,21 @@ function mount() {
 	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
 	list.addEventListener("keydown", listKey);
 	list.querySelector("#s3-list-q").addEventListener("input", () => fillList(true));
+	// (Atlas phase 3 Task 7) the Layers panel (absolutely placed inside the stage: the stage never changes size, so the camera never
+	// refits), and what repaints it: a Layers read taken, a fleet read (good or failed: the endings, R9-B), the workspace selection
+	// (selectionChanged). A pending "Compare with…" pick takes a click on the fleet table's rows in the capture phase (pickCapture).
+	ensurePanel(stage, { compare: () => (S.lp.pick ? endPick(true) : startPick()), uncompare: () => setCompare(null), retry: () => { layersRetry(); renderLayers(); }, close: () => closeLayers(true) });
+	document.addEventListener("vmh:layers", () => renderLayers());
+	for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, () => { layersFleetChanged(); });
+	document.addEventListener("click", pickCapture, true);
+	document.addEventListener("keydown", pickKeyCapture, true);
 	S.mounted = true;
 	// (fix round 1, I1) the focus row and the urgent chip do not wait for a draw: three.js may still be loading, or WebGL may have failed,
 	// while the fleet filter already hides an urgent guest; the chip must be on show from the mount on
 	applyFocus();
 	// Theme: recolour in place when the console switches theme.
-	new MutationObserver(() => S.gfx?.setPalette(readPalette())).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+	// (Atlas phase 3 Task 7: and the Layers plates' faces are repainted in the new colours)
+	new MutationObserver(() => { S.gfx?.setPalette(readPalette()); S.palV = (S.palV ?? 0) + 1; renderLayers(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 	// Motion: the global switch changed (the header's "." key or this tab's button): relabel, and drop or allow particles.
 	new MutationObserver(motionChanged).observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion"] });
 	// Run only while the scene is on show (the Environment view, its band not collapsed) and the page is visible (battery).
@@ -440,6 +466,7 @@ function selectionChanged() {
 	for (const [key, b] of S.labels) if (key.startsWith("vm:")) b.setAttribute("aria-pressed", key === k ? "true" : "false");
 	if (!S.card) S.gfx?.setSelected(k);
 	fillList(); // (Atlas phase 3 Task 4: the list's selected row follows the workspace selection)
+	layersSelection(); // (Atlas phase 3 Task 7: Layers' primary follows the selection)
 }
 function syncRunning() {
 	if (!S.gfx) return;
@@ -521,7 +548,9 @@ const hostNow = () => hostModel(S.hw.data, S.hw.ok === true, S.hw.at, Date.now()
 // the token of its pair and window; only the newest request's reply is taken, so a late reply for an older pair (or an older window)
 // never replaces a newer one, its failure included. Task 7 draws the plates from layersNow() and repaints on "vmh:layers"; until then
 // the mock-up's tests open Layers through hooks.sceneLayers. Identity is the uuid alone: a pair is refused unless both are uuids.
-const layersWhen = () => S.layers.open && Boolean(S.gfx) && visible();
+// (Atlas phase 3 Task 7: the scene mounted, not only drawn: on the WebGL-failure path the text table stands in for the plates and must
+// refresh too; with no map there is no vm-stats read either, so the budget only shrinks)
+const layersWhen = () => S.layers.open && S.mounted && visible();
 const layersJob = () => layersRead();
 /** Read the open pair now. The scheduler's "layers" period restarts from here, so a pair change's read is not followed by the
  *  minute's read a moment later (one read per pair change, then one a minute). Nothing while the page is hidden. A pair change is
@@ -586,6 +615,209 @@ hooks.sceneLayers = {
 	open: layersOpen, close: layersClose, retry: layersRetry,
 	state: () => { const L = S.layers, n = layersNow(); return { open: L.open, pair: n.pair, token: L.token, ok: L.data ? L.data.ok : null, at: L.at, uuids: L.data ? Object.keys(L.data.guests) : [], lastGoodAt: L.lastGood?.to ?? null, ended: n.ended, reads: L.reads, stale: L.stale }; },
 };
+// ---- Layers' view (Atlas phase 3 Task 7; design §14 P3-4, §15 R9-A, R9-B and R9-F) ---------------------------------------------------
+// The Layers button and key Y open Layers on the WORKSPACE SELECTION (the primary, by its uuid alone: a guest known only by name has no
+// series and is never matched by name). While it is open the primary follows the selection (a new primary that is the comparison
+// guest drops the comparison); clearing the selection closes it. "Compare with…" starts a PICK: the next guest chosen on the map, in
+// the fleet table or in the list becomes the comparison, and that pick changes nothing else (not the selection, the Inspector, the
+// camera, the table's scroll or the Agent draft: the pick takes the click before the table's own handler, and the map's card and the
+// list's row choice divert to it). Esc cancels the pick (the first step of ESC_CHAIN; while a pick is pending the chain is also run
+// from the document's capture phase, so Esc in the fleet table cancels the pick instead of clearing the selection). A comparison
+// ends only when a GOOD fleet read no longer holds its uuid ("Guest no longer in current inventory"); a failed fleet read keeps the
+// plates and says "inventory not read · comparison unverified". The words come from scene3d-layers.js plateModel; the plates show
+// them under each plate, or the compact paired table stands in when a plate would be narrower than 140 CSS px (and always on the
+// WebGL-failure path, which has no plates). Opening or closing Layers or Compare never moves a guest or the camera.
+/** Say something in the scene's polite live region. */
+const say = (t) => { const l = $("#s3-live"); if (l) l.textContent = t; };
+/** Layers' primary: the workspace selection's uuid, or why there is none. */
+function layersPrimary() {
+	const s = selection.get();
+	if (!s) return { why: "Select a guest first: Y opens its Layers." };
+	if (!isUuid(s.uuid)) return { why: `${s.name} has no uuid: Layers reads a guest's history by its uuid only.` };
+	return { uuid: s.uuid, name: s.name };
+}
+/** The Layers button and key Y: open Layers on the selected guest, or close it. */
+function toggleLayers() { if (S.layers.open) closeLayers(true); else openLayersOnSelection(); }
+function openLayersOnSelection() {
+	const p = layersPrimary();
+	if (!p.uuid) { say(p.why); return false; }
+	S.lp.note = null; S.lp.mode = null;
+	layersOpen({ a: p.uuid, b: null });
+	renderLayers();
+	say(`Layers open on ${p.name}: four plates above the host (an abstraction, not physical placement).`);
+	return true;
+}
+/** Close Layers (the plates go at once; any reply on its way is refused by its token). */
+function closeLayers(refocus = false) {
+	if (S.lp.pick) { S.lp.pick = false; delete document.body.dataset.comparePick; }
+	S.lp.note = null;
+	if (S.layers.open) layersClose(); // (it announces "vmh:layers", which repaints)
+	renderLayers();
+	if (refocus) $("#s3-layers-btn")?.focus({ preventScroll: true });
+}
+/** Compare with another guest (its uuid), or show the primary alone (null). */
+function setCompare(uuid) {
+	const L = S.layers; if (!L.open || !L.pair) return false;
+	S.lp.note = null;
+	layersOpen({ a: L.pair.a, b: uuid ?? null });
+	renderLayers();
+	return true;
+}
+function startPick() {
+	if (!S.layers.open) return;
+	S.lp.pick = true; document.body.dataset.comparePick = "1";
+	renderLayers();
+	say("Pick a guest to compare with: on the map, in the fleet table or in the list. Esc cancels.");
+}
+function endPick(announce) {
+	if (!S.lp.pick) return;
+	S.lp.pick = false; delete document.body.dataset.comparePick;
+	renderLayers();
+	if (announce) say("Compare pick cancelled.");
+}
+/** The pick's choice (by uuid only). A guest with no uuid, or the primary itself, is refused with words, and the pick stays. → true
+ *  when the pick took the choice (the caller then does nothing else with it). */
+function pickCompare(uuid, name) {
+	if (!S.lp.pick) return false;
+	if (!isUuid(uuid)) { say(`${name ?? "This guest"} has no uuid: a guest is compared by its uuid only. Pick another guest.`); return true; }
+	if (uuid === S.layers.pair?.a) { say(`${name ?? "This guest"} is the primary guest already: pick another guest.`); return true; }
+	S.lp.pick = false; delete document.body.dataset.comparePick;
+	setCompare(uuid);
+	say(`Comparing ${S.lp.names.get(S.layers.pair?.a) ?? "the primary guest"} with ${name ?? "the chosen guest"}.`);
+	return true;
+}
+/** While a pick is pending, a click on a fleet table row is the pick's (capture phase: the row's own handler, which selects, never runs). */
+function pickCapture(ev) {
+	if (!S.lp.pick) return;
+	const tr = ev.target?.closest?.("#fleet-body tr.vrow"); if (!tr) return;
+	ev.preventDefault(); ev.stopImmediatePropagation();
+	pickCompare(tr.dataset.uuid || null, tr.dataset.vm ?? null);
+}
+/** While a pick is pending: Esc runs the one ESC_CHAIN from anywhere (its first step cancels the pick), and Enter or Space on a fleet
+ *  table row picks that row's guest. Nothing at all while no pick is pending. */
+function pickKeyCapture(ev) {
+	if (!S.lp.pick || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+	if (ev.key === "Escape") { escChain(ev); return; }
+	const tr = ev.target?.closest?.("#fleet-body tr.vrow");
+	if (tr && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); ev.stopImmediatePropagation(); pickCompare(tr.dataset.uuid || null, tr.dataset.vm ?? null); }
+}
+/** The workspace selection changed while Layers is open: the primary follows it (by uuid); no selection, or one with no uuid, closes. */
+function layersSelection() {
+	if (!S.layers.open || !S.layers.pair) return;
+	const p = layersPrimary();
+	if (!p.uuid) { closeLayers(false); say(`Layers closed: ${p.why}`); return; }
+	if (p.uuid === S.layers.pair.a) return;
+	const b = S.layers.pair.b === p.uuid ? null : S.layers.pair.b;
+	S.lp.note = null;
+	layersOpen({ a: p.uuid, b });
+	renderLayers();
+}
+/** A fleet read came (good or failed): the endings (R9-B). Only a GOOD read that no longer holds a uuid ends: the primary closes
+ *  Layers, the comparison is dropped with "Guest no longer in current inventory"; a failed read changes nothing but the words. */
+function layersFleetChanged() {
+	const L = S.layers;
+	if (L.open && L.pair) {
+		const ok = fleet.loadedAt > 0 && fleet.vmsError === null, have = new Set(fleet.byUuid.keys());
+		const nameOf = (u) => fleet.byUuid.get(u)?.name ?? S.lp.names.get(u) ?? u.slice(0, 8);
+		if (pairEnded({ a: L.pair.a, b: null }, ok, have) === "gone") { const n = nameOf(L.pair.a); closeLayers(false); say(`Layers closed: ${n}: Guest no longer in current inventory.`); return; }
+		const b = L.pair.b;
+		if (b && pairEnded({ a: b, b: null }, ok, have) === "gone") {
+			const n = nameOf(b);
+			layersOpen({ a: L.pair.a, b: null });
+			S.lp.note = { uuid: b, name: n };
+			say(`Comparison ended: ${n}: Guest no longer in current inventory.`);
+		}
+	}
+	renderLayers();
+}
+/** The plates' words now (scene3d-layers.js plateModel over the controller's state and the fleet model). */
+function layersModelNow() {
+	const L = S.layers;
+	return plateModel({
+		pair: L.open ? L.pair : null, data: L.data, lastGood: L.lastGood,
+		rowOf: (u) => fleet.byUuid.get(u) ?? null,
+		nameOf: (u) => fleet.byUuid.get(u)?.name ?? S.lp.names.get(u) ?? u.slice(0, 8),
+		shared: (u) => { const r = fleet.byUuid.get(u); return r ? resolveName(r.name).count > 1 : false; },
+		mapSampleOf: (u) => S.stats.get(u) ?? null,
+		fleetOk: fleet.loadedAt > 0 && fleet.vmsError === null, note: S.lp.note, pick: S.lp.pick, now: Date.now(),
+	});
+}
+/** Plates or the table now: the table unless the map is drawn and every plate's face (where the separation puts it) is wide enough
+ *  and inside the stage under the toolbar, leaving room under it for its reading. */
+function layersMode() {
+	if (!S.gfx || !S.drawn || !S.layers.open) return "table";
+	const st = $("#s3-stage"), top = $("#tab-3d .s3-bar")?.offsetHeight ?? 40;
+	return plateMode(S.gfx.plateRects(), { x0: 0, y0: top, x1: st.clientWidth, y1: st.clientHeight - LAYER_READ_ROOM });
+}
+/** Room (px) kept under a plate's face for its reading. */
+const LAYER_READ_ROOM = 96;
+/** The plates' CSS colours for the canvas (resolved by the browser, so color-mix() tokens work): the plate, its frame, the domain's
+ *  quarter lines, the primary's trace (ink) and the comparison's (the comparison blue, --compare: its own role, shared with no lane). */
+function plateColours() {
+	const cs = getComputedStyle(document.documentElement), c = (n, a = 1) => { const x = cssColour(cs.getPropertyValue(n), mutedCss, n); return `${x.css}${hex2(255 * a * x.a)}`; };
+	return { plate: c("--surface"), edge: c("--ink-2", 0.7), grid: c("--ink", 0.12), primary: c("--ink"), compare: c("--compare") };
+}
+/** Paint the plates' canvases and hand them to the scene (a new plate set opens with the 620 ms separation; a repaint only marks the
+ *  textures for upload). Only when the traces or the palette changed: the 1 s clock repaints nothing. */
+function paintLayers(m) {
+	if (!S.gfx) return;
+	if (!m.open) { if (S.lp.canvases) { S.gfx.setLayers(null); S.lp.canvases = null; S.lp.paintSig = ""; S.lp.traces = []; } return; }
+	const sig = JSON.stringify([S.palV ?? 0, m.plates.map((p) => p.readings.map((r) => [r.role, r.frac]))]);
+	const fresh = !S.lp.canvases;
+	if (fresh) S.lp.canvases = PLATES.map((p) => { const c = document.createElement("canvas"); c.width = 512; c.height = 305; return { key: p.key, canvas: c }; });
+	if (!fresh && sig === S.lp.paintSig) return;
+	const col = plateColours();
+	S.lp.traces = m.plates.map((p, i) => paintPlateCanvas(S.lp.canvases[i].canvas.getContext("2d"), 512, 305, p, col));
+	S.lp.paintSig = sig;
+	S.gfx.setLayers({ plates: S.lp.canvases });
+}
+/** Repaint Layers: its words (panel, plate readings, table), the toolbar's pressed state and the plates' faces. No request. */
+function renderLayers() {
+	if (!S.mounted) return;
+	const p = $("#s3-layers"); if (!p) return;
+	const L = S.layers;
+	if (L.open && L.pair) for (const u of [L.pair.a, L.pair.b]) { const r = u ? fleet.byUuid.get(u) : null; if (r) S.lp.names.set(u, r.name); }
+	const m = layersModelNow();
+	S.lp.model = m;
+	paintLayers(m);
+	S.lp.mode = m.open ? layersMode() : null;
+	S.gfx?.setLayersShown(S.lp.mode === "plates");
+	fillPanel(p, m, S.lp.mode ?? "table");
+	$("#s3-layers-btn")?.setAttribute("aria-pressed", String(m.open));
+	// With no map drawn (three.js loading, WebGL failed) the scene's 1 s clock does not run, so the table's ages are kept honest by a
+	// clock of their own (words only, no request), while Layers is open and only then.
+	const ownClock = m.open && !(S.gfx && S.drawn);
+	if (ownClock && !S.lp.ageTimer) S.lp.ageTimer = setInterval(() => { if (visible()) renderLayers(); }, 5000);
+	else if (!ownClock && S.lp.ageTimer) { clearInterval(S.lp.ageTimer); S.lp.ageTimer = 0; }
+	// (no kick here: the 1 s clock calls this, and Layers at rest must draw no frame; opening or a new face kicks in setLayers, a mode
+	// change in setLayersShown, and the readings are placed by the frame those draw)
+}
+/**
+ * Each drawn frame while Layers is open (onFrame): the plates or the table by the plates' size and place now (the camera may have
+ * moved), the plate readings under their faces, and the panel's box and the readings as hard obstacles for the labels (so no label
+ * hides under them; an urgent guest's label is pinned and still shows, R9-C).
+ */
+function placeLayers(g, obstacles) {
+	const p = $("#s3-layers"); if (!p || p.hidden) return;
+	const mode = layersMode();
+	if (mode !== S.lp.mode) { S.lp.mode = mode; g.setLayersShown(mode === "plates"); if (S.lp.model) fillPanel(p, S.lp.model, mode); }
+	const o = $("#s3-stage").getBoundingClientRect();
+	const rel = (e) => { const r = e.getBoundingClientRect(); return { x0: r.left - o.left, x1: r.right - o.left, y0: r.top - o.top, y1: r.bottom - o.top }; };
+	const box = p.querySelector(".s3-lbox"); if (box) obstacles.push({ key: "layers-box", ...rel(box), hard: true });
+	if (mode !== "plates") return;
+	const rects = new Map((g.plateRects() ?? []).filter(Boolean).map((r) => [r.key, r]));
+	// the plates' faces are SOFT obstacles (as other guests' blocks are): a label takes a slot clear of them when one is free
+	for (const r of rects.values()) obstacles.push({ key: `layers-face-${r.key}`, x0: r.x0, x1: r.x1, y0: r.y0, y1: r.y1, hard: false });
+	for (const el of p.querySelectorAll(".s3-lp")) {
+		const r = rects.get(el.dataset.plate); if (!r) continue;
+		const w = Math.max(r.x1 - r.x0, 140), t = `translate(${Math.round(r.x0)}px, ${Math.round(r.y1 + 4)}px)`;
+		if (el.style.transform !== t) el.style.transform = t;
+		if (el.style.width !== `${Math.round(w)}px`) el.style.width = `${Math.round(w)}px`;
+		obstacles.push({ key: `layers-${el.dataset.plate}`, x0: r.x0, x1: r.x0 + w, y0: r.y1 + 4, y1: r.y1 + 4 + (el.offsetHeight || 60), hard: true });
+	}
+}
+/** A click on a plate (its face on the map): the keyboard's place moves to that plate's reading. */
+function focusPlate(key) { $(`#s3-layers .s3-lp[data-plate="${key}"]`)?.focus({ preventScroll: true }); }
 /** The shared reads' copies (runtime.js keeps them in panelCache). The ops lock and the plans waiting are NOT copied (Atlas Task
  *  19, Codex 004-01): every reader here asks authority.js's model (lockView, plansView), which says unknown after a failed or a
  *  first-load-failed read instead of keeping the last answer as if current. */
@@ -663,6 +895,11 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 	// outside it) and the locate ring's record; read only)
 	focus: S.focus ? { active: S.focus.active, modes: S.focus.modes, conn: S.focus.conn, dimmed: S.focus.drawn.size, outside: S.focus.outside.map((u) => u.name) } : null,
 	locate: S.gfx?.locateLook?.() ?? null,
+	// (Atlas phase 3 Task 7: Layers as built: open, the pair, a pending pick, plates or table, the plates' look (separation, plays, last
+	// duration), each plate's face on screen, each trace's dash and segments as painted, the status lines and an ended comparison)
+	layers: { open: S.layers.open, pair: S.layers.pair ? { ...S.layers.pair } : null, pick: S.lp.pick, mode: S.layers.open ? S.lp.mode : null, look: S.gfx?.layersLook?.() ?? null,
+		rects: (S.gfx?.plateRects?.() ?? null)?.map((r) => (r ? { key: r.key, x0: Math.round(r.x0), y0: Math.round(r.y0), x1: Math.round(r.x1), y1: Math.round(r.y1) } : null)) ?? null,
+		traces: S.lp.traces, status: S.layers.open ? S.lp.model?.status ?? [] : [], note: S.lp.note },
 	drawn: S.gfx?.drawn?.() ?? null, // (frames drawn since the scene started: the tooltip-age check proves a window drew none)
 	// (Atlas phase 3 Task 3: the tower host: its model (scene3d-host.js hostModel) and its look as built (scene3d-gfx.js look("c:host"):
 	// kind, cage, hatched, slabs, slots, fans, zones), and the plate's words as rendered; read only)
@@ -738,6 +975,7 @@ function paintAges() {
 	paintPlate(); // (Atlas phase 3 Task 3: the host plate's words, its last-read time included)
 	fillList(); // (Atlas phase 3 Task 4: the open list's ages follow the clock; cells change only when their words do)
 	paintTip(); // (and a guest's tooltip, whose reading carries its age)
+	if (S.layers.open) renderLayers(); // (Atlas phase 3 Task 7: the plates' ages; words change in place, the faces only on new data)
 	for (const [key, b] of S.labels) {
 		if (!key.startsWith("vm:")) continue;
 		const r = S.rowBySid?.get(key.slice(3)), st = r ? S.stats.get(sceneId(r)) : null;
@@ -1071,6 +1309,7 @@ function onFrame(g) {
 	// (Atlas phase 3 Task 5) the focus row hangs under the toolbar's right end while a focus mode is on: a hard obstacle, as the pointer's
 	// spot, so no label (the host's plate included) lands under it, and the rest of the stage's top keeps its labels where they were
 	{ const fr = $("#s3-focusrow"); if (fr && !fr.hidden) { const a = fr.getBoundingClientRect(), o = stage.getBoundingClientRect(); obstacles.push({ key: "focusrow", x0: a.left - o.left, x1: a.right - o.left, y0: a.top - o.top, y1: a.bottom - o.top, hard: true }); } }
+	if (S.layers.open) placeLayers(g, obstacles); // (Atlas phase 3 Task 7: the plates' readings and the Layers box)
 	const bounds = { x0: 4, y0: top + 2, x1: W - 4, y1: H - 4 };
 	const plate = placePlateItem(g, items, bounds);
 	const { shown, groups, offset, placed } = placeLabels(items, obstacles, bounds);
@@ -1173,11 +1412,12 @@ function placePlateItem(g, items, bounds) {
 	const now = performance.now();
 	if (!el._panels || now - el._panelsAt > 400) {
 		const sr = $("#s3-stage").getBoundingClientRect();
-		el._panels = ["#s3-legend", "#s3-card", "#s3-fold-list", "#s3-changes"].map((q) => $(q)).filter((e) => e && !e.hidden && e.offsetWidth)
+		el._panels = ["#s3-legend", "#s3-card", "#s3-fold-list", "#s3-changes", "#s3-layers .s3-lbox"].map((q) => $(q)).filter((e) => e && !e.hidden && e.offsetWidth)
 			.map((e) => { const r = e.getBoundingClientRect(); return { x0: r.left - sr.left, y0: r.top - sr.top, x1: r.right - sr.left, y1: r.bottom - sr.top }; });
 		el._panelsAt = now;
 	}
-	const panels = el._panels;
+	// (Atlas phase 3 Task 7) the Layers plates' faces count as panels too while they show: the host's plate never covers one
+	const panels = S.layers.open && S.lp.mode === "plates" ? [...el._panels, ...(g.plateRects() ?? []).filter(Boolean)] : el._panels;
 	const clearOfPanels = (c) => !panels.some((q) => c.x0 < q.x1 && c.x0 + pw > q.x0 && c.y0 < q.y1 && c.y0 + ph > q.y0);
 	const inside = (c) => c.x0 >= bounds.x0 && c.x0 + pw <= bounds.x1 && c.y0 >= bounds.y0 && c.y0 + ph <= bounds.y1 && clearOfPanels(c);
 	const ok = corners.filter(inside), base = ok[0] ?? corners[0];
@@ -1259,6 +1499,9 @@ const dl = (rows) => h("dl", { class: "s3-dl" }, rows.filter(Boolean).map(([k, v
 const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}${f.aged ? ` · sample ${f.age}${reduced() ? "" : ": dimmed and slowed"}` : ""}`; // (aged: Task 21; Task 22: the motion words only while motion is on)
 function openCard(key) {
 	if (!key) { closeCard(); return; }
+	// (Atlas phase 3 Task 7, R9-B) a pending "Compare with…" pick takes a guest chosen on the map (its block, its label, a fold list's
+	// entry, a lane card's chip): the comparison, and nothing else (no card, no selection)
+	if (S.lp.pick && key.startsWith("vm:")) { const r = S.rowBySid?.get(key.slice(3)); pickCompare(r?.uuid ?? null, r?.name ?? null); return; }
 	// Atlas Task 2: picking a VM (its label, a click on its block, a chip in a lane's card) SELECTS it: the Inspector follows in
 	// the dock's background and the dock never switches; the card's "open in inspector" is the explicit open. Components,
 	// lanes and flows leave the selection alone.
@@ -1350,7 +1593,10 @@ function vmCard(r, head, acts, go) {
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
 		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([{ uuid: r.uuid, name: r.name }])) /* (Task 20: the chip is keyed by uuid) */,
 			// (Atlas phase 3 Task 5) Show connections: a toggle (aria-pressed), the same as key O on the selected guest; Esc on the map ends it
-			h("button", { type: "button", class: "btn ghost", id: "s3-conn-btn", "data-id": sceneId(r), "aria-pressed": String(S.conn === sceneId(r)), title: "Keep this guest's networks and the guests on them, dim the rest (O; Esc ends it)", onclick: () => toggleConnections(sceneId(r)), text: "show connections" })),
+			h("button", { type: "button", class: "btn ghost", id: "s3-conn-btn", "data-id": sceneId(r), "aria-pressed": String(S.conn === sceneId(r)), title: "Keep this guest's networks and the guests on them, dim the rest (O; Esc ends it)", onclick: () => toggleConnections(sceneId(r)), text: "show connections" }),
+			// (Atlas phase 3 Task 7) Layers on this guest (the card's open selected it): the same as the toolbar's button and key Y
+			r.uuid ? h("button", { type: "button", class: "btn ghost", id: "s3-card-layers", "aria-pressed": String(S.layers.open && S.layers.pair?.a === r.uuid), title: "This guest's CPU, memory, network and disk over the last hour on four plates above the host (Y)",
+				onclick: () => { closeCard(); if (!(S.layers.open && S.layers.pair?.a === r.uuid)) { if (S.layers.open) closeLayers(false); openLayersOnSelection(); } else closeLayers(true); }, text: "layers" }) : null),
 	];
 }
 function laneCard(k, head) {
@@ -1497,6 +1743,7 @@ function fillList(reorder = false) {
 /** A list row chosen (click, Enter or Space): select that guest by its uuid (the workspace selection: the map's ring, the Inspector in
  *  the dock's background), never by its name when it has a uuid. */
 function selectRow(tr) {
+	if (S.lp.pick) { pickCompare(tr._entry?.uuid ?? null, tr._entry?.name ?? null); return; } // (Atlas phase 3 Task 7: the pick's, not the selection's)
 	// (fix round 1, M4) by the row's uuid; a row with no uuid only when its name is unique (rowSelection), else nothing at all
 	const pick = tr._entry ? rowSelection(tr._entry, listEntries()) : null;
 	if (!pick) return;
@@ -1532,10 +1779,12 @@ function listKey(ev) {
  * Each step: `open()` says whether it is open now; `close()` closes it and puts the focus somewhere sensible.
  */
 const ESC_CHAIN = [
+	{ what: "compare pick", open: () => S.lp.pick, close: () => endPick(true) },                // a pending "Compare with…" pick (Task 7)
 	{ what: "fold list", open: () => Boolean(S.foldOpen), close: () => closeFold(true) },        // the "+N" group's list (Task 2)
 	{ what: "card", open: () => Boolean(S.card), close: () => closeCard() },                    // a component's or a guest's card
 	{ what: "list", open: () => $("#s3-list")?.hidden === false, close: () => toggleList(false, true) }, // the text equivalent (Task 4)
 	{ what: "connections", open: () => Boolean(S.conn), close: () => setConnections(null) },              // Show connections (Task 5)
+	{ what: "layers", open: () => S.layers.open, close: () => closeLayers(true) },                       // Layers (Task 7)
 	// (the fleet table's filter is NOT a step: it is the table's own state, cleared there; Task 10 adds "lane" here)
 ];
 /** Run the chain for one Esc: true when a step was open and is now closed (the key is then the map's alone). */
@@ -1560,6 +1809,7 @@ function mapKey(ev) {
 		if (sk) toggleConnections(sk.slice(3));
 		else { const live = $("#s3-live"); if (live) live.textContent = "Select a guest first: O shows its connections."; }
 	}
+	else if (k === "y") { ev.preventDefault(); ev.stopPropagation(); toggleLayers(); } // (Atlas phase 3 Task 7: Layers on the selected guest)
 }
 
 // ---- keys ---------------------------------------------------------------------------------------------------------------------
@@ -1583,7 +1833,7 @@ async function boot() {
 		S.THREE = await loadThree();
 		S.gfx = createScene(S.THREE, $("#s3-stage"), {
 			onFrame, reducedMotion: reduced,
-			onPick: (k) => (k ? openCard(k) : closeCard()),
+			onPick: (k) => (k?.startsWith("layers:") ? focusPlate(k.slice(7)) : k ? openCard(k) : closeCard()), // (Task 7: a plate's face focuses its reading)
 			onHover: (k, at) => { S.hoverKey = k; S.hoverAt = at ? { x: at.x - $("#s3-stage").getBoundingClientRect().left, y: at.y - $("#s3-stage").getBoundingClientRect().top } : null; $("#s3-stage").classList.toggle("pointing", Boolean(k)); },
 		});
 		S.gfx.setPalette(readPalette());
