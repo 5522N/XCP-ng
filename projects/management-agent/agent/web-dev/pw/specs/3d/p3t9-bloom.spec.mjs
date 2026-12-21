@@ -249,14 +249,20 @@ test("P3 T9 fix 2: no glow on a fault guest's block", mockChecks(FIX2, FIX2), as
 		await setLevel("high");
 		await select(s3, name);
 		await s3.key("Escape"); await page.mouse.move(5, 5); await wait(1200);
+		// Balanced, then High, then Balanced again: a pixel counts as glow only where High is brighter than BOTH Balanced shots, so a
+		// guest's fill easing to a new reading between the shots (the mock's data moves) is not taken for glow (a first run of this
+		// check failed once on cache-01's own fill, 906 pixels, the glow mask in place)
 		const st = await stageRect(), bs = await blocks();
+		await setLevel("balanced"); await wait(500);
+		const lo = (await page.screenshot({ clip: st })).toString("base64");
+		await setLevel("high"); await drive(ev, 5); await wait(500);
 		const hi = (await page.screenshot({ clip: st })).toString("base64");
 		const b = await bloom(ev);
 		await setLevel("balanced"); await wait(500);
-		const lo = (await page.screenshot({ clip: st })).toString("base64");
+		const lo2 = (await page.screenshot({ clip: st })).toString("base64");
 		const faults = bs.filter((x) => x.look?.shellRole === "error" && x.corners).map((x) => ({ name: x.name, pts: x.corners.map((p) => [p.x + st.ox - st.x, p.y + st.oy - st.y]) }));
 		const others = bs.filter((x) => x.look?.shellRole !== "error" && x.corners).map((x) => x.corners.map((p) => [p.x + st.ox - st.x, p.y + st.oy - st.y]));
-		const r = await page.evaluate(async ([a, c, fs, os]) => {
+		const r = await page.evaluate(async ([a, c, c2, fs, os]) => {
 			const lum = async (b64) => { const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)); const im = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
 				const cv = new OffscreenCanvas(im.width, im.height), g = cv.getContext("2d"); g.drawImage(im, 0, 0); const d = g.getImageData(0, 0, im.width, im.height).data;
 				const L = new Float32Array(im.width * im.height); for (let i = 0; i < L.length; i++) L[i] = 0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]; return { L, w: im.width, h: im.height }; };
@@ -267,19 +273,19 @@ test("P3 T9 fix 2: no glow on a fault guest's block", mockChecks(FIX2, FIX2), as
 			/** Signed distance inside a convex polygon (positive inside): the smallest distance to its edges. */
 			const inside = (H, x, y) => { let m = Infinity; for (let i = 0; i < H.length; i++) { const [x1, y1] = H[i], [x2, y2] = H[(i + 1) % H.length], ex = x2 - x1, ey = y2 - y1, len = Math.hypot(ex, ey) || 1;
 				m = Math.min(m, (ex * (y - y1) - ey * (x - x1)) / len); } return m; };
-			const A = await lum(a), B = await lum(c);
+			const A = await lum(a), B = await lum(c), B2 = await lum(c2);
 			const OH = os.map(hull), out = [];
 			for (const f of fs) {
 				const H = hull(f.pts); let n = 0, over = 0, max = 0, sum = 0;
 				const xs = H.map((p) => p[0]), ys = H.map((p) => p[1]);
 				for (let y = Math.max(0, Math.floor(Math.min(...ys))); y < Math.min(A.h, Math.ceil(Math.max(...ys))); y++) for (let x = Math.max(0, Math.floor(Math.min(...xs))); x < Math.min(A.w, Math.ceil(Math.max(...xs))); x++) {
 					if (inside(H, x + 0.5, y + 0.5) < 3 || OH.some((o) => inside(o, x + 0.5, y + 0.5) > -3)) continue;
-					const i = y * A.w + x, dv = A.L[i] - B.L[i]; n++; if (dv > 6) over++; if (dv > max) max = dv; if (dv > 0) sum += dv; }
+					const i = y * A.w + x, dv = A.L[i] - Math.max(B.L[i], B2.L[i]); n++; if (dv > 6) over++; if (dv > max) max = dv; if (dv > 0) sum += dv; }
 				out.push({ name: f.name, n, over, max: Math.round(max), sum: Math.round(sum) });
 			}
 			return out;
-		}, [hi, lo, faults, others]);
-		return { sel: name, passes: b?.passes ?? null, parts: b?.parts ?? null, faults: r };
+		}, [hi, lo, lo2, faults, others]);
+		return { sel: name, passes: b?.passes ?? null, parts: b?.parts ?? null, masked: b?.masked ?? null, active: b?.active ?? null, faults: r };
 	};
 	for (const theme of ["dark", "light"]) {
 		await loadAt(s3, "high", `#theme=${theme}&tab=environment&states=1`);
