@@ -348,7 +348,9 @@ function mount() {
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
 	// (Task 8 fix round 1) the band's width decides whether the caption is cut short: the freshness line follows it
-	new ResizeObserver(() => syncFresh()).observe(bar);
+	// (final fix wave item 1) and the panels docked under the toolbar keep clear of it and of the focus row (syncCover)
+	new ResizeObserver(() => { syncFresh(); syncCover(); }).observe(bar);
+	new ResizeObserver(() => syncCover()).observe(bar.querySelector("#s3-focusrow"));
 	stage.addEventListener("keydown", stageKey);
 	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
 	list.addEventListener("keydown", listKey);
@@ -457,6 +459,23 @@ const visible = () => document.body.dataset.tab === "environment" && document.bo
 const fullBand = () => document.body.dataset.band === "full";
 /** Is the legend open in the scene's current size (its own preference in the band and at full height)? */
 const legendOn = () => (fullBand() ? S.legend : S.legendBand);
+/**
+ * (final fix wave item 1, Codex 010-01) The height the toolbar covers at the stage's top, focus row included when it shows, as the CSS
+ * variable --s3-top on the tab body (CSSOM, which the CSP allows): the Layers box and the legend bound their height by it, so their
+ * headers (and the Layers box's ×) never sit under the toolbar, which is drawn above every panel (scene3d.css .s3-bar z-index).
+ */
+function syncCover() {
+	const bar = $("#tab-3d .s3-bar"), row = $("#s3-focusrow"), host = bar?.parentElement; if (!bar || !host) return;
+	const top = host.getBoundingClientRect().top, b = bar.getBoundingClientRect().bottom;
+	// The focus row counts only where it lies over the Layers box's column (the box is docked right): while Layers is open the row moves
+	// to the box's left (scene3d.css [data-layers]) when the stage is wide enough, and then the box may reach up to the toolbar itself
+	// (a short band at 200 % needs every pixel: Task 7's rows must stay whole inside the box).
+	const box = $("#s3-layers .s3-lbox"), rr = row && !row.hidden && row.offsetParent ? row.getBoundingClientRect() : null;
+	const br = box && box.offsetParent ? box.getBoundingClientRect() : null;
+	const over = rr && (!br || (rr.right > br.left && rr.left < br.right));
+	const px = `${Math.ceil(Math.max(b, over ? rr.bottom : b) - top)}px`;
+	if (host.style.getPropertyValue("--s3-top") !== px) host.style.setProperty("--s3-top", px);
+}
 /** The band changed (or the legend button was pressed): the "full height" button and the legend follow. */
 function bandChanged() {
 	$("#s3-full")?.setAttribute("aria-pressed", fullBand() ? "true" : "false");
@@ -472,14 +491,19 @@ function bandChanged() {
  */
 function focusNow() {
 	const rows = fleet.rows;
-	const f = focusSet({ filter: currentFilterUuids(), connections: S.conn, lane: S.lane, rows, networks: fleet.networks ?? [] });
+	const base = { filter: currentFilterUuids(), connections: S.conn, lane: S.lane, rows, networks: fleet.networks ?? [] };
+	// (final fix wave item 1, Codex 010-01) Layers open is a focus for the urgent accounting only: its pair is in focus, so the chip
+	// counts every other urgent guest. It dims nothing (R9-F), so the drawn dim comes from the other modes alone (`fd`).
+	const pair = S.layers.open && S.layers.pair ? [S.layers.pair.a, S.layers.pair.b].filter(Boolean) : null;
+	const fd = focusSet(base);
+	const f = pair ? focusSet({ ...base, layers: pair }) : fd;
 	// Urgency from the ROW (blockState's fault needs no sample), never from the last drawn look: with the band collapsed nothing is
 	// drawn, so a guest that turned urgent since would still read as its old look (review focus 3).
 	const now = Date.now();
 	const states = new Map(rows.map((r) => [sceneId(r), blockState(r, null, now)]));
 	const outside = f.active ? urgentOutside(rows, states, f.inFocus) : [];
-	const drawn = new Set([...dimDrawn(f.dimmed, outside)].map((k) => (k.startsWith("net:") ? k : `vm:${k}`)));
-	return { ...f, outside, drawn };
+	const drawn = new Set([...dimDrawn(fd.dimmed, outside)].map((k) => (k.startsWith("net:") ? k : `vm:${k}`)));
+	return { ...f, dimmed: fd.dimmed, outside, drawn };
 }
 /** Apply the focus: the dim on blocks and trays (scene3d-gfx.js setDim), on labels (class "dim"; an urgent guest's never), the
  *  connections toggle's pressed state and the toolbar's focus line; and tell shell.js's chip when the urgent list changed. */
@@ -501,7 +525,9 @@ function applyFocus() {
 		const connRow = f.conn ? fleet.rows.find((r) => sceneId(r) === f.conn) : null;
 		const nIn = [...f.inFocus].filter((k) => !k.startsWith("net:")).length;
 		const laneName = f.modes.includes("lane") ? laneNameOf(S.lane) : null;
-		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", laneName !== null ? `lane ${laneName} pulled forward` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
+		// (final fix wave item 1) Layers in words: the guest it is open on (the row's name, else the last name Layers knew)
+		const layersName = f.modes.includes("layers") ? (fleet.byUuid.get(S.layers.pair?.a)?.name ?? S.lp.names.get(S.layers.pair?.a) ?? "a guest") : null;
+		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", laneName !== null ? `lane ${laneName} pulled forward` : "", layersName !== null ? `layers on ${layersName}` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
 		const row = $("#s3-focusrow"); if (row && row.hidden !== !f.active) { row.hidden = !f.active; S.gfx?.kick(); } // (the labels' top bound moves)
 		const t = line.querySelector(".s3-focus-t"); if (t && t.textContent !== `focus · ${words.join(" · ")}`) t.textContent = `focus · ${words.join(" · ")}`;
 		const x = line.querySelector("button"); if (x) x.hidden = !connRow;
@@ -774,6 +800,7 @@ export function layersOpen(pair) {
 	const change = L.open; // (opening reads at once; a change of an open pair is coalesced: Task 7 fix round 1, I2)
 	Object.assign(L, { open: true, pair: { a, b }, token: null, data: null, lastGood: null, at: null, pending: false });
 	if (change) schedulePairRead(); else layersRead();
+	if (S.mounted) applyFocus(); // (final fix wave item 1: the urgent chip counts guests outside the new pair)
 	return true;
 }
 /** Pair changes while Layers is open (a pick, "stop comparing", the primary following the selection) within the T6-B budget (Task 7
@@ -806,6 +833,7 @@ export function layersClose() {
 	if (S.layers.pairTimer) { clearTimeout(S.layers.pairTimer); S.layers.pairTimer = null; }
 	Object.assign(S.layers, { open: false, pair: null, token: null, data: null, lastGood: null, at: null, pending: false });
 	S.statsYield = 0; // (Task 6 fix round 1, M2: a closed Layers takes no vm-stats tick)
+	if (S.mounted) applyFocus(); // (final fix wave item 1: Layers no longer counts in the urgent accounting)
 	document.dispatchEvent(new Event("vmh:layers"));
 	return true;
 }
@@ -1020,6 +1048,8 @@ function renderLayers() {
 	if (L.open && L.pair) for (const u of [L.pair.a, L.pair.b]) { const r = u ? fleet.byUuid.get(u) : null; if (r) S.lp.names.set(u, r.name); }
 	const m = layersModelNow();
 	S.lp.model = m;
+	// (final fix wave item 1) Layers open or closed: the focus row moves beside the box or back (scene3d.css), and the box's bound follows
+	const host = p.closest(".tab-body"); if (host && (host.dataset.layers === "open") !== m.open) { if (m.open) host.dataset.layers = "open"; else delete host.dataset.layers; syncCover(); }
 	paintLayers(m);
 	const was = S.lp.mode;
 	S.lp.mode = m.open ? layersMode() : null;

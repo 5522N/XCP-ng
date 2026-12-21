@@ -317,7 +317,10 @@ export function placeLabels(items, obstacles = [], bounds = null) {
 			const esc = [];
 			for (const o of obstacles) {
 				if (!o.hard || o.key === it.key || !hit(it, o)) continue;
-				for (const [dx, dy] of [[o.x0 - 4 - it.x1, 0], [0, o.y0 - 4 - it.y1], [0, o.y1 + 4 - it.y0], [o.x1 + 4 - it.x0, 0]]) {
+				// (final fix wave item 1) and beside the obstacle a label height or two up or down: another hard obstacle (the focus row,
+				// which now shows while Layers is open) can sit level with the label right beside the panel
+				const hh = it.y1 - it.y0 + 4, sides = [o.x0 - 4 - it.x1, o.x1 + 4 - it.x0];
+				for (const [dx, dy] of [[sides[0], 0], [0, o.y0 - 4 - it.y1], [0, o.y1 + 4 - it.y0], [sides[1], 0], ...[1, -1, 2, -2].flatMap((k) => sides.map((x) => [x, k * hh]))]) {
 					const r = { ...it, x0: it.x0 + dx, x1: it.x1 + dx, y0: it.y0 + dy, y1: it.y1 + dy, a: { dx, dy } };
 					if (inside(r)) esc.push(r);
 				}

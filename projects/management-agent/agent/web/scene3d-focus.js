@@ -7,6 +7,11 @@
 //   filter       the fleet table's current filter (fleet.js currentFilterUuids: the identities of the rows it shows; null = no filter)
 //   connections  Show connections on one guest (its identity): that guest, its networks' trays, and every guest with a NIC on one of them
 //   lane         a pulled lane (Task 10: key U or the lane card's toggle, scene3d.js setLane): the guests with a NIC on that lane
+//   layers       (final fix wave item 1, Codex 010-01) Layers open on a guest (and its comparison guest): only those two are in focus.
+//                Layers DIMS NOTHING (R9-F: opening it changes nothing on the map), so scene3d.js draws the dim of the other modes
+//                alone; this mode only decides which urgent guests the chip counts as outside focus, so a fault anywhere else on the
+//                map is disclosed while the analytical view holds the owner's attention (the Layers box and its plates cover part of
+//                the stage). It is a mode of the MODEL (the open pair's uuids), so it holds with the band collapsed too.
 // A lane (tray) is dimmed only by the modes that are about lanes (connections, lane): the fleet filter is about guests and leaves every
 // tray as it was.
 //
@@ -40,15 +45,17 @@ function lanesOf(row, known) {
  *   filter       Set of guest identities the fleet table shows, or null (no filter)
  *   connections  the identity of the guest whose connections are shown, or null
  *   lane         a lane key ("net:<uuid>") pulled forward (Task 10), or null
+ *   layers       the uuids Layers is open on (its primary and comparison guest), or null (closed); a guest is in this mode's focus when
+ *                its identity is one of them, case aside (XO's uuids are lowercase; Layers keeps them lowercased). Lanes are untouched.
  *   rows         the fleet rows (model.js buildRow): uuid, name, networks [{ network_uuid }]
  *   networks     /api/view/networks entries (uuid, bridge): which networks are lanes
  * @returns {{ active: boolean, modes: string[], conn: string|null, inFocus: Set<string>, dimmed: Set<string> }}
  *   active    some mode is in force (a connections target no row carries any more does not count)
- *   modes     the modes in force, in the order filter, connections, lane
+ *   modes     the modes in force, in the order filter, connections, lane, layers
  *   inFocus   guest identities and lane keys in focus (with no mode: every guest and every lane)
  *   dimmed    guest identities and lane keys out of focus (the complement; an urgent guest is still in it: see dimDrawn)
  */
-export function focusSet({ filter = null, connections = null, lane = null, rows = [], networks = [] } = {}) {
+export function focusSet({ filter = null, connections = null, lane = null, layers = null, rows = [], networks = [] } = {}) {
 	const known = new Set((networks ?? []).filter((n) => n?.bridge !== "xenapi" && n?.uuid).map((n) => n.uuid));
 	const ids = [...new Set(rows.map(guestId))];
 	const laneMap = new Map(rows.map((r) => [guestId(r), lanesOf(r, known)]));
@@ -73,6 +80,12 @@ export function focusSet({ filter = null, connections = null, lane = null, rows 
 		const g0 = guestOk, l0 = laneOk;
 		guestOk = (id) => g0(id) && (laneMap.get(id) ?? []).includes(lane);
 		laneOk = (k) => l0(k) && k === lane;
+	}
+	const pair = Array.isArray(layers) ? new Set(layers.filter((u) => typeof u === "string" && u).map((u) => u.toLowerCase())) : null;
+	if (pair?.size) {
+		modes.push("layers");
+		const g0 = guestOk;
+		guestOk = (id) => g0(id) && pair.has(String(id).toLowerCase());
 	}
 	const inFocus = new Set(), dimmed = new Set();
 	for (const id of ids) (guestOk(id) ? inFocus : dimmed).add(id);
