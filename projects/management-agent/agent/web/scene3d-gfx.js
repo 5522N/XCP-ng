@@ -488,7 +488,7 @@ export function createScene(THREE, mount, hooks) {
 
 	// ---- VMs ----------------------------------------------------------------------------------------------------------
 	function makeVm(p) {
-		const g = new THREE.Group(); g.position.set(p.x, 0, p.z);
+		const g = new THREE.Group(); g.position.set(p.x, liftOfVm(p), p.z);
 		// Per guest: only its edge materials (their colour follows selection, hover and fault); shells, fills and the hatch share
 		// materials per colour role.
 		const line = flat(new THREE.LineBasicMaterial({ fog: true })), dash = flat(new THREE.LineDashedMaterial({ dashSize: 0.12, gapSize: 0.1, fog: true }));
@@ -513,7 +513,7 @@ export function createScene(THREE, mount, hooks) {
 	function registerVm(rec) {
 		const k = `vm:${rec.key}`;
 		dropPicks(k); addPick(k, rec.hit);
-		objects.set(k, { group: rec.g, kind: "vm", labelY: BLOCK.h * 0.55, pick: [rec.hit], anchor: () => new V3(rec.g.position.x + rec.w / 2 + BLOCK.labelGap, BLOCK.h * 0.55, rec.g.position.z) });
+		objects.set(k, { group: rec.g, kind: "vm", labelY: BLOCK.h * 0.55, pick: [rec.hit], anchor: () => new V3(rec.g.position.x + rec.w / 2 + BLOCK.labelGap, BLOCK.h * 0.55 + rec.g.position.y, rec.g.position.z) });
 	}
 	/** Apply a guest's state to its block (Atlas phase 3 Task 2): shell, fill, hatch, ghost, edges, pause bars, crown, marker. The state's
 	 *  `look` is scene3d-look.js's blockState (fill, missing, halted, fault level); `laneRole` the colour role of its lane. */
@@ -588,7 +588,9 @@ export function createScene(THREE, mount, hooks) {
 	}
 
 	// ---- flows: particles along paths --------------------------------------------------------------------------------
-	const MAX_PARTS = 2400;
+	// (Atlas phase 3 Task 10) room for the trails too: a measured flow's particle draws up to 6 trail points behind it (scene3d-layout.js
+	// RATE_BANDS), so the buffers hold the heads AND their trails; past the cap a point is simply not drawn (as before)
+	const MAX_PARTS = 8000;
 	const pGeo = new THREE.BufferGeometry();
 	const pPos = new Float32Array(MAX_PARTS * 3), pCol = new Float32Array(MAX_PARTS * 3);
 	pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3)); pGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 3));
@@ -675,6 +677,9 @@ export function createScene(THREE, mount, hooks) {
 			const sig = pts.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)}`).join(";");
 			if (!f) { f = { parts: [], acc: Math.random(), line: null, arrows: null, sig: "" }; flows.set(d.key, f); }
 			f.def = d; f.vms = pts.vms; // (Task 9: the guests the route passes, re-read at every update)
+			// (Atlas phase 3 Task 10) a guest's own flow (every stop its block or its bus: a measured send or receive) rises with the guest when
+			// its lane is pulled forward: the particles are drawn at the guest's current lift (read per step, so they follow the 620 ms rise)
+			{ const own = d.route.map((x) => x.split(/:(.*)/s)); f.liftOf = own.length && own.every(([k, n]) => (k === "vm" || k === "bus") && n === own[0][1]) ? own[0][1] : null; }
 			if (f.sig !== sig || f.lineRole !== `${d.role}:${d.active}`) {
 				if (f.line) { G.flows.remove(f.line); dropPicks(d.key); f.line.geometry.dispose(); }
 				f.pts = pts; f.cum = cumulative(pts); f.len = f.cum[f.cum.length - 1] || 1; f.sig = sig; f.lineRole = `${d.role}:${d.active}`;
@@ -704,16 +709,25 @@ export function createScene(THREE, mount, hooks) {
 	}
 	const tmp = new V3();
 	let agedN = 0; // (Atlas Task 21) particles drawn from aged flows in the last step, for stats()
+	let headN = 0, trailN = 0; // (Atlas phase 3 Task 10) heads in the bloom layer's buffers (stats().particles, as before) and trail points drawn, last step
+	const trailRec = []; // (Task 10) per flow that drew anything last step: { key, heads, trail } (read only, for the dev test)
+	// (Task 10) the trail's spacing: each trail point sits where its particle was this many seconds earlier, so a faster band's trail is
+	// longer on screen (its speed times the spacing times its points); its brightness falls off towards the tail
+	const TRAIL_STEP_S = 0.035, TRAIL_FADE = 0.7;
 	let qWas = 0;  // (Task 9) plain particles in the last step (their buffers are uploaded only while there are or were some)
 	/** (Atlas phase 3 Task 9) Does this flow's route pass a fault guest (scene3d-look.js's fault level): one of its guest stops, the XO
 	 *  guest or the gateway serving a sandbox (routePoints records them)? Its particles then stay off the bloom layer. */
 	function flowTouchesFault(f) { if (f.vms) for (const n of f.vms) if (isFaultVm(n)) return true; return false; }
 	function stepParticles(dt) {
-		let n = 0, nq = 0; agedN = 0;
+		let n = 0, nq = 0; agedN = 0; headN = 0; trailN = 0; trailRec.length = 0;
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
 			const d = f.def;
 			if (still || !d.rate) { f.parts.length = 0; continue; }
+			// (Task 10) trail points per particle (0 = none: only a fresh MEASURED flow has a trail, scene3d-layout.js flowTrail) and the
+			// guest's current lift (a pulled lane)
+			const nTrail = d.trail > 0 ? d.trail | 0 : 0, lift = f.liftOf ? vms.get(f.liftOf)?.g.position.y ?? 0 : 0;
+			let fHeads = 0, fTrail = 0;
 			// (Task 9) a fault's flow writes into the plain buffers (never bloomed)
 			const plain = flowTouchesFault(f), P = plain ? qPos : pPos, C = plain ? qCol : pCol;
 			const speed = (d.speed ?? 4.5) / f.len;
@@ -727,12 +741,26 @@ export function createScene(THREE, mount, hooks) {
 				if (n + nq >= MAX_PARTS) continue;
 				along(f, d.reverse ? 1 - t : t, tmp);
 				const j = plain ? nq : n;
-				P[j * 3] = tmp.x; P[j * 3 + 1] = tmp.y; P[j * 3 + 2] = tmp.z;
+				P[j * 3] = tmp.x; P[j * 3 + 1] = tmp.y + lift; P[j * 3 + 2] = tmp.z;
 				const e = Math.min(1, Math.min(t, 1 - t) * 8) * fade; // fade in and out at the ends
 				C[j * 3] = c.r * e; C[j * 3 + 1] = c.g * e; C[j * 3 + 2] = c.b * e;
-				if (plain) nq++; else n++;
+				if (plain) nq++; else { n++; headN++; }
+				fHeads++;
 				if (d.aged) agedN++;
+				// (Task 10) the trail: where this particle was 1..nTrail steps ago along the same path (never before the path's start), each
+				// dimmer; into the SAME buffers as its head, so the fault rule (plain, never bloomed) holds for the trail too
+				for (let s = 1; s <= nTrail; s++) {
+					const tt = t - s * TRAIL_STEP_S * speed;
+					if (tt <= 0 || n + nq >= MAX_PARTS) break;
+					along(f, d.reverse ? 1 - tt : tt, tmp);
+					const q = plain ? nq : n, et = Math.min(1, Math.min(tt, 1 - tt) * 8) * fade * TRAIL_FADE * (1 - s / (nTrail + 1));
+					P[q * 3] = tmp.x; P[q * 3 + 1] = tmp.y + lift; P[q * 3 + 2] = tmp.z;
+					C[q * 3] = c.r * et; C[q * 3 + 1] = c.g * et; C[q * 3 + 2] = c.b * et;
+					if (plain) nq++; else n++;
+					fTrail++; trailN++;
+				}
 			}
+			if (fHeads || fTrail) trailRec.push({ key: d.key, heads: fHeads, trail: fTrail });
 		}
 		pGeo.setDrawRange(0, n);
 		pGeo.attributes.position.needsUpdate = true; pGeo.attributes.color.needsUpdate = true;
@@ -1102,7 +1130,7 @@ export function createScene(THREE, mount, hooks) {
 		hovFx.visible = Boolean(hovRec) && hovA > 0;
 		if (hovFx.visible) {
 			const r = hovRec, gp = r.g.position, a = ease4(hovA), b = HOVER.bracket + HOVER.travel * (1 - a);
-			hovFx.position.set(gp.x, 0, gp.z);
+			hovFx.position.set(gp.x, gp.y, gp.z); // (Task 10: gp.y is a pulled tray's lift, else 0)
 			hovEdges.scale.set(r.w + 2 * HOVER.gap, BLOCK.h + HOVER.gap, r.d + 2 * HOVER.gap); hovEdges.position.y = -0.002;
 			hovBrackets.scale.set(r.w + 2 * b, BLOCK.h + b, r.d + 2 * b); hovBrackets.position.y = -0.004;
 			hovLineMat.opacity = HOVER.frameA * a; hovBracketMat.opacity = a;
@@ -1117,7 +1145,7 @@ export function createScene(THREE, mount, hooks) {
 		ringScale = 1 + 0.85 * (1 - e); ringOpacity = e;
 		if (ringFx.visible) {
 			const gp = sr.g.position, rest = sr.w * 1.05;
-			ringFx.position.set(gp.x, 0, gp.z);
+			ringFx.position.set(gp.x, gp.y, gp.z);
 			selRing.scale.setScalar(rest * ringScale); ringMat.opacity = ringOpacity;
 			selPool.scale.setScalar(sr.w * 2.8); poolMat.opacity = 0.34 * ringOpacity;
 		}
@@ -1129,12 +1157,57 @@ export function createScene(THREE, mount, hooks) {
 		if (locAnim) {
 			const t = now - locAnim.t0, kin = still ? 1 : ease4(Math.min(1, t / LOCATE.inMs)), kout = still ? 0 : Math.max(0, (t - LOCATE.inMs) / LOCATE.outMs);
 			const gp = lr.g.position;
-			locFx.position.set(gp.x, 0, gp.z);
+			locFx.position.set(gp.x, gp.y, gp.z);
 			locRing.scale.setScalar(lr.w * 1.32 * (1 + (LOCATE.from - 1) * (1 - kin)));
 			locMat.opacity = kin * (1 - ease4(kout));
 			moving = true;
 		}
 		return moving;
+	}
+
+	// ---- Atlas phase 3 Task 10: a lane pulled forward ---------------------------------------------------------------------------
+	// The OWNER's action only (scene3d.js: key U, the lane card's toggle; Esc puts it back): data never pulls a lane, and the camera never
+	// moves for it. The pulled lane's tray and the guests standing on it (placed on it: scene3d-layout.js pulledLane) rise by `lift` over
+	// `ms` on the console's motion easing (cubic-bezier(.2,0,0,1)); under reduced motion at once. A lane let go sinks back the same way.
+	// A raised guest's links to its OTHER lanes still end at those lanes' height, 0.8 below it (a known limit: they show the lane it bridges).
+	let pullSpec = null; // { key, lift, ms } in force, or null
+	/** A lane's lift record as it should START (a lane built while it is pulled stands raised at once: nothing to play). */
+	const liftAt = (key) => { const y = pullSpec?.key === key ? pullSpec.lift : 0; return { lift: y, liftTo: y, liftFrom: y, liftT0: 0, liftMs: 0 }; };
+	/** The current lift of the tray a guest stands on (0 for a guest in the gate row: it stands before the fence, not on its tray). */
+	const liftOfVm = (p) => (p && !p.gate ? lanes.get(p.lane)?.lift ?? 0 : 0);
+	/** Pull a lane forward ({ key, lift, ms }: scene3d-layout.js pulledLane), or let every lane down (null). */
+	function setPull(spec) {
+		const was = pullSpec;
+		pullSpec = spec && typeof spec.key === "string" ? { key: spec.key, lift: Number(spec.lift) || 0, ms: Math.max(0, Number(spec.ms) || 0) } : null;
+		const now = performance.now(), still = hooks.reducedMotion();
+		for (const [k, rec] of lanes) {
+			const to = pullSpec?.key === k ? pullSpec.lift : 0;
+			if (to === rec.liftTo) continue;
+			// (a lane let down sinks over the time it rose in)
+			rec.liftTo = to; rec.liftFrom = rec.lift; rec.liftT0 = now; rec.liftMs = still ? 0 : (pullSpec ?? was)?.ms ?? 0;
+			if (!rec.liftMs) { rec.lift = to; rec.group.position.y = to; }
+		}
+		for (const r of vms.values()) r.g.position.y = liftOfVm(r.p); // (an instant change is drawn on the next frame; a tween follows in the loop)
+		shadowDirty = true; kick();
+	}
+	/** Step every tray's rise or fall; true while one is still moving. */
+	function stepLifts(now) {
+		let busy = false;
+		for (const rec of lanes.values()) {
+			if (rec.lift === rec.liftTo) continue;
+			const k = rec.liftMs > 0 && !hooks.reducedMotion() ? Math.min(1, (now - rec.liftT0) / rec.liftMs) : 1;
+			rec.lift = k >= 1 ? rec.liftTo : rec.liftFrom + (rec.liftTo - rec.liftFrom) * ease4(k);
+			rec.group.position.y = rec.lift;
+			busy = true;
+		}
+		return busy;
+	}
+	/** (read only, for the dev test) the lane pulled now, each tray's height and every guest standing raised (by its key). */
+	function pullLook() {
+		const trays = {}, raised = {};
+		for (const [k, rec] of lanes) trays[k] = Math.round(rec.group.position.y * 1000) / 1000;
+		for (const [k, r] of vms) if (!r.dying && r.g.position.y > 0.001) raised[k] = Math.round(r.g.position.y * 1000) / 1000;
+		return { key: pullSpec?.key ?? null, lift: pullSpec?.lift ?? 0, trays, raised };
 	}
 
 	// ---- model update (diff) ------------------------------------------------------------------------------------------------
@@ -1161,9 +1234,9 @@ export function createScene(THREE, mount, hooks) {
 			let rec = lanes.get(l.key);
 			const sig = JSON.stringify([l.x0, l.x1, l.rows, l.uplink, l.kind, L.trays?.find((t) => t.key === l.key) ?? null]);
 			if (rec && rec.sig !== sig) { G.lanes.remove(rec.group); disposeTree(rec.group); dropPicks(l.key); rec = null; }
-			if (!rec) { rec = { ...buildLane(l), sig, z: l.z }; lanes.set(l.key, rec); G.lanes.add(rec.group); if (!still) { rec.group.scale.set(0.001, 1, 1); fx.push({ t0: now, dur: 700, update: (k) => rec.group.scale.set(Math.max(0.001, ease(k)), 1, 1), done() {} }); } }
+			if (!rec) { rec = { ...buildLane(l), sig, z: l.z, ...liftAt(l.key) }; rec.group.position.y = rec.lift; lanes.set(l.key, rec); G.lanes.add(rec.group); if (!still) { rec.group.scale.set(0.001, 1, 1); fx.push({ t0: now, dur: 700, update: (k) => rec.group.scale.set(Math.max(0.001, ease(k)), 1, 1), done() {} }); } }
 			rec.lane = l; styleLane(rec);
-			objects.set(l.key, { group: rec.group, kind: "lane", labelY: 0.3, pick: [rec.bus], anchor: () => new V3(l.x0 - 0.15, 0.1, rec.group.position.z) });
+			objects.set(l.key, { group: rec.group, kind: "lane", labelY: 0.3, pick: [rec.bus], anchor: () => new V3(l.x0 - 0.15, 0.1 + rec.group.position.y, rec.group.position.z) }); // (Task 10: the label rises with a pulled tray)
 			if (Math.abs(rec.group.position.z - l.z) > 0.001) { const z0 = rec.group.position.z; if (still) rec.group.position.z = l.z; else fx.push({ t0: now, dur: 800, update: (k) => { rec.group.position.z = z0 + (l.z - z0) * ease(k); }, done() {} }); }
 		}
 		for (const [k, rec] of lanes) if (!laneKeys.has(k)) { lanes.delete(k); objects.delete(k); looks.delete(k); dropPicks(k); const g = rec.group; if (still) { G.lanes.remove(g); disposeTree(g); } else fx.push({ t0: now, dur: 700, update: (q) => g.scale.set(Math.max(0.001, 1 - ease(q)), 1, 1), done() { G.lanes.remove(g); disposeTree(g); } }); }
@@ -1180,7 +1253,7 @@ export function createScene(THREE, mount, hooks) {
 				// Back while it was still sinking (removed, then present again before the fade ended): revive it in place.
 				if (r.dying) { r.dying = 0; r.dieT0 = 0; r.g.scale.y = 1; registerVm(r); r.st = null; }
 				const moved = Math.abs(r.p.x - p.x) > 0.001 || Math.abs(r.p.z - p.z) > 0.001;
-				if (moved) { if (still) r.g.position.set(p.x, 0, p.z); else { r.from = r.g.position.clone(); r.t0 = now; } }
+				if (moved) { if (still) r.g.position.set(p.x, liftOfVm(p), p.z); else { r.from = r.g.position.clone(); r.t0 = now; } }
 				if (r.st?.sig !== s.sig) {
 					const worse = s.issue && s.issue !== r.st?.issue, off = r.st?.power === "Running" && s.power !== "Running";
 					// A pulse only for a change of power or issue; load figures (cpu, memory) just reshape the block quietly.
@@ -1404,9 +1477,12 @@ export function createScene(THREE, mount, hooks) {
 		// map is redrawn. Only guests and components cast, and the components never tween; the camera, the rings and the lanes' tweens
 		// (fx) move no caster, so they never redraw it.
 		if (floorTweens()) shadowDirty = true;
+		// (Atlas phase 3 Task 10) a pulled lane's rise or fall: its tray and the guests standing on it move, so the shadow map is redrawn
+		if (stepLifts(now)) { moving = true; shadowDirty = true; }
 		// Tweens: VM glides, grow-ins, deaths; fx.
 		for (const [k, r] of vms) {
 			if (r.from) { const q = ease((now - r.t0) / 800); r.g.position.lerpVectors(r.from, new V3(r.p.x, 0, r.p.z), q); if (q >= 1) r.from = null; moving = true; }
+			r.g.position.y = liftOfVm(r.p); // (Atlas phase 3 Task 10: a guest standing on a pulled tray rides its lift; every other guest stays at 0)
 			if (r.growing) { const q = ease((now - r.growing) / 900); r.g.scale.y = Math.max(0.001, q); if (q >= 1) r.growing = 0; moving = true; }
 			// (Atlas phase 3 Task 2: a new reading eases the fill to its height, about 320 ms; reduced motion puts it there at once)
 			if (Math.abs(r.fillNow - r.fillTarget) > 0.002) { placeVmParts(r, hooks.reducedMotion() ? r.fillTarget : r.fillNow + (r.fillTarget - r.fillNow) * (1 - Math.exp(-dt * 9))); moving = true; }
@@ -1485,12 +1561,12 @@ export function createScene(THREE, mount, hooks) {
 		let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
 		const W = mount.clientWidth, Hh = mount.clientHeight, gp = r.g.position;
 		for (const dx of [-r.w / 2, r.w / 2]) for (const y of [0, BLOCK.h]) for (const dz of [-r.d / 2, r.d / 2]) {
-			pv.set(gp.x + dx, y, gp.z + dz).project(camera);
+			pv.set(gp.x + dx, y + gp.y, gp.z + dz).project(camera);
 			if (pv.z > 1) return null;
 			const sx = (pv.x * 0.5 + 0.5) * W, sy = (-pv.y * 0.5 + 0.5) * Hh;
 			x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, sy); y1 = Math.max(y1, sy);
 		}
-		pv.set(gp.x, BLOCK.h / 2, gp.z).project(camera);
+		pv.set(gp.x, BLOCK.h / 2 + gp.y, gp.z).project(camera);
 		return { x0, y0, x1, y1, cx: (pv.x * 0.5 + 0.5) * W, cy: (-pv.y * 0.5 + 0.5) * Hh };
 	}
 	/** (Atlas phase 3 Task 9 fix round 2, for the dev test) A guest's block as its eight projected corners (CSS pixels within the mount),
@@ -1500,7 +1576,7 @@ export function createScene(THREE, mount, hooks) {
 		if (!r || r.dying) return null;
 		const out = [], W = mount.clientWidth, Hh = mount.clientHeight, gp = r.g.position;
 		for (const dx of [-r.w / 2, r.w / 2]) for (const y of [0, BLOCK.h]) for (const dz of [-r.d / 2, r.d / 2]) {
-			pv.set(gp.x + dx, y, gp.z + dz).project(camera);
+			pv.set(gp.x + dx, y + gp.y, gp.z + dz).project(camera);
 			if (pv.z > 1) return null;
 			out.push({ x: Math.round(((pv.x * 0.5 + 0.5) * W) * 10) / 10, y: Math.round(((-pv.y * 0.5 + 0.5) * Hh) * 10) / 10 });
 		}
@@ -1549,6 +1625,8 @@ export function createScene(THREE, mount, hooks) {
 		setQuality, setEnvironment,
 		setBloomKit, // (Atlas phase 3 Task 9)
 		blockCorners, // (Task 9 fix round 2: read only, for the dev test)
+		setPull, pullLook, // (Atlas phase 3 Task 10: pull a lane forward; its record, read only)
+		trailLook: () => ({ heads: headN, trail: trailN, flows: trailRec.map((x) => ({ ...x })) }), // (Task 10: the last step's heads and trails, read only)
 		frameLog: () => frameLog,
 		resetFrames: () => { frameLog.length = 0; },
 		injectFrames: (list) => { for (const v of Array.isArray(list) ? list : []) if (Number.isFinite(v) && v >= 0) injected.push(v); kick(); },
@@ -1582,7 +1660,7 @@ export function createScene(THREE, mount, hooks) {
 		hoverLook: () => ({ key: hoverKey?.startsWith("vm:") ? hoverKey : null, outline: hovFx.visible && Boolean(hoverKey?.startsWith("vm:")), geometry: hovEdges.geometry.type, opacity: Math.round(hovBracketMat.opacity * 1000) / 1000 }),
 		ringLook: () => ({ key: selKey?.startsWith("vm:") ? selKey : null, visible: ringFx.visible, plays: ringPlays, animating: Boolean(ringAnim), scale: ringScale, opacity: ringOpacity }),
 		blockPose: (k) => { const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null; return r ? { y: r.g.position.y, sy: r.g.scale.y } : null; },
-		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: pGeo.drawRange.count, aged: agedN, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),
+		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: headN, trails: trailN, aged: agedN, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),
 		renderer: () => renderer.getContext().getParameter(renderer.getContext().getExtension("WEBGL_debug_renderer_info")?.UNMASKED_RENDERER_WEBGL ?? renderer.getContext().RENDERER),
 		get running() { return running; },
 		keys: () => [...objects.keys()],

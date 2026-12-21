@@ -194,5 +194,5 @@ test("P3 T10: the rise takes 620 ms (motion on) and is at once under reduced mot
 	await ev(`(document.querySelector("#s3-pull-btn")?.click(), true)`);
 	const offP = await until(wait, async () => { const x = await pull(ev); return x && x.key === null ? x : null; }, 3000, 100);
 	check("P3 T10: the lane card's 'Pull forward' toggle (aria-pressed) pulls the lane and, pressed again, puts it back",
-		b1 === "false" && Boolean(on) && pressed === "true" && Boolean(offP), J({ b1, on: on?.key ?? null, pressed, off: offP?.key ?? "still" }));
+		b1 === "false" && Boolean(on) && pressed === "true" && Boolean(offP), J({ b1, on: on?.key ?? null, pressed, off: offP ? offP.key : "not put back" }));
 });

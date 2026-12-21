@@ -129,6 +129,67 @@ export function netMotion(ageMs) {
 	return ageMs > STATS_AGED_MS ? { aged: true, rateK: 0.5, speedK: 0.5, fade: 0.4 } : { aged: false, rateK: 1, speedK: 1, fade: 1 };
 }
 
+// ---- Atlas phase 3 Task 10 (design P3-7): rate bands and trails, only on MEASURED flows ------------------------------------------------
+/**
+ * The three rate bands of a measured flow (a guest's vm-stats send or receive figure, MiB/s). Each has its own glyph and word for the
+ * legend (never colour alone), the particles' speed along the path (world units a second) and the trail's length (points drawn behind
+ * each particle). `upTo` is the band's inclusive upper bound; the last band is unbounded. The thresholds and speeds are the BUILDER's
+ * values (no measured fleet figures exist to fit them to): a rate under 1 MiB/s is a trickle, up to 10 MiB/s steady work, more is a
+ * busy link. A sample past 3 min (Task 21's aged window) gets NO band: it moves dimmed and slowed at Task 21's speed (ruling T10-Q1).
+ */
+export const RATE_BANDS = Object.freeze([
+	Object.freeze({ key: "slow", glyph: "›", word: "slow", upTo: 1, speed: 1.8, trail: 3 }),
+	Object.freeze({ key: "steady", glyph: "››", word: "steady", upTo: 10, speed: 3, trail: 4 }),
+	Object.freeze({ key: "fast", glyph: "›››", word: "fast", upTo: Infinity, speed: 4.6, trail: 6 }),
+]);
+/** The band of a measured rate (MiB/s), or null: no band for a missing, non-numeric or non-finite figure, or one at or under the
+ *  motion threshold (NET_MIN_MIB: nothing moves there at all). */
+export function rateBand(mib) {
+	if (typeof mib !== "number" || !Number.isFinite(mib) || mib <= NET_MIN_MIB) return null;
+	return RATE_BANDS.find((b) => mib <= b.upTo) ?? null;
+}
+/**
+ * A flow's band and trail (trail points per particle; 0 = no trail). Only a MEASURED flow (kind "net") with a band and a sample up to 3
+ * minutes old has either: the job and control flows move at fixed rates that measure nothing, and an aged sample is not current.
+ * @param f { kind, mib, aged }
+ * @returns {{ band: object|null, trail: number }}
+ */
+export function flowTrail(f) {
+	const band = f?.kind === "net" && !f.aged ? rateBand(f.mib) : null;
+	return { band, trail: band ? band.trail : 0 };
+}
+
+// ---- Atlas phase 3 Task 10: pulling a lane forward -----------------------------------------------------------------------------------
+/** How far a pulled lane's tray rises (world units) and how long the rise takes (ms; at once under reduced motion). */
+export const LANE_PULL = Object.freeze({ lift: 0.8, ms: 620 });
+/**
+ * The pulled lane: its key, how far it rises, and the guests STANDING on its tray (placed on it by the layout: their primary lane, or
+ * never a gateway standing in the gate row before the fence, which is on no tray). A multi-homed guest whose primary tray is another stays where it is (the lane's
+ * focus mode shows it; spatial memory holds). null for a lane the layout does not hold, or none.
+ * @returns {{ key: string, lift: number, ms: number, guests: string[] } | null}
+ */
+export function pulledLane(layout, key) {
+	if (typeof key !== "string" || !layout?.lanes?.some((l) => l.key === key)) return null;
+	return { key, lift: LANE_PULL.lift, ms: LANE_PULL.ms, guests: (layout.vms ?? []).filter((p) => p.lane === key && !p.gate).map((p) => p.key) };
+}
+/**
+ * The NIC note of a multi-NIC guest: "NIC 1 · private / NIC 2 · sandbox", one part per NIC in device order, numbered device + 1 (XO's
+ * device numbers start at 0), each with its network's name from data (the NIC's own name, else the networks list's by uuid, else
+ * "unnamed network": never a guessed one). "" for a guest with fewer than two NICs. Rendered as text only (textContent).
+ * @param row       a fleet row (model.js buildRow): networks [{ device, network, network_uuid }]
+ * @param networks  /api/view/networks entries ({ uuid, name })
+ */
+export function nicNote(row, networks = []) {
+	const nics = (row?.networks ?? []).filter((n) => n && typeof n === "object");
+	if (nics.length < 2) return "";
+	const names = new Map((networks ?? []).filter((n) => n?.uuid).map((n) => [n.uuid, n.name]));
+	const dev = (n) => ((typeof n.device === "number" || (typeof n.device === "string" && n.device.trim() !== "")) && Number.isInteger(Number(n.device)) && Number(n.device) >= 0 ? Number(n.device) : null);
+	return nics.slice().sort((a, b) => (dev(a) ?? 1e9) - (dev(b) ?? 1e9)).map((n, i) => {
+		const name = (typeof n.network === "string" && n.network) || names.get(n.network_uuid) || "unnamed network";
+		return `NIC ${dev(n) !== null ? dev(n) + 1 : i + 1} · ${name}`;
+	}).join(" / ");
+}
+
 export const DIM = {
 	SP: 1.75,            // VM pitch along a lane (block width is 1.1)
 	GAP: 1.5,            // distance from the spine to the first VM on either side

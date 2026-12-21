@@ -85,7 +85,7 @@ import { every, pageHidden, pollStamp, pollDue } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
-import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS } from "./scene3d-layout.js";
+import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.js";
@@ -151,6 +151,9 @@ const S = {
 	// focus (scene3d-focus.js focusSet, plus `outside`, the urgent guests outside it, and `drawn`, the keys drawn dimmed); focusSig: what
 	// was last told to shell.js's chip.
 	conn: null, focus: null, focusSig: "",
+	// (Atlas phase 3 Task 10) lane: the key ("net:<uuid>") of the lane the owner pulled forward, or null. Only the owner sets it (key U,
+	// the lane card's toggle); Esc, × or the toggle again puts it back; a SUCCESSFUL fleet read that no longer holds its network ends it.
+	lane: null,
 	// (Atlas phase 3 Task 6, R9-B) Layers' reads: open; pair { a, b } (uuids: the primary and the comparison, or null); token: the
 	// newest request's (scene3d-layers-data.js layersRequest), the only one whose reply is taken; data: the newest accepted reply
 	// (good or failed), lastGood: the newest good one (a failed read keeps it, with its read time, for "not read · try again"); at:
@@ -252,9 +255,14 @@ function readPalette() {
 }
 
 // ---- mount -------------------------------------------------------------------------------------------------------------
+/** (Atlas phase 3 Task 10) A rate band's range in words, from scene3d-layout.js RATE_BANDS: "up to 1 MiB/s", "1 to 10 MiB/s", "over 10 MiB/s". */
+function bandRange(i) {
+	const b = RATE_BANDS[i], lo = i > 0 ? RATE_BANDS[i - 1].upTo : null;
+	return b.upTo === Infinity ? `over ${lo} MiB/s` : lo === null ? `up to ${b.upTo} MiB/s` : `${lo} to ${b.upTo} MiB/s`;
+}
 function mount() {
 	const body = $("#tab-3d"); // the Environment view's band (shell.js)
-	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view, P cycles the camera presets (Front, Angle, Top), T opens the list of every guest, O shows the selected guest's connections (Esc ends it); Tab walks the components.", "aria-describedby": "s3-summary" },
+	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view, P cycles the camera presets (Front, Angle, Top), T opens the list of every guest, O shows the selected guest's connections (Esc ends it), U pulls the focused network's lane (or the selected guest's) forward (Esc puts it back); Tab walks the components.", "aria-describedby": "s3-summary" },
 		// (Atlas phase 3 Task 3: the host's "schematic" plate floats in the labels' layer; it is not a button: the host's own label
 		// button opens its card, and the plate's words are also in the text alternative)
 		h("div", { class: "s3-labels", id: "s3-labels" }, h("div", { class: "s3-plate hid", id: "s3-host-plate", role: "group", "aria-roledescription": "schematic plate" })),
@@ -299,14 +307,20 @@ function mount() {
 		h("div", { class: "s3-focusrow", id: "s3-focusrow", hidden: true },
 			// (fix round 1, M2: not a live region; it changes on every fleet-search keystroke, and setConnections announces through #s3-live)
 			h("span", { class: "s3-focus", id: "s3-focus" }, h("span", { class: "s3-focus-t" }),
-				h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" })),
+				h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" }),
+				// (Atlas phase 3 Task 10) and one to put a pulled lane back (as Esc on the map does)
+				h("button", { type: "button", class: "btn ghost icon s3-focus-x s3-lane-x", id: "s3-lane-x", hidden: true, "aria-label": "Put the lane back (Esc)", title: "Put the lane back (Esc)", onclick: () => setLane(null), text: "×" })),
 			h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" })));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !legendOn(), "aria-label": "Legend" },
 		h("div", { class: "label muted", text: "markers" }),
 		h("div", { class: "s3-leg-grid" }, LOOK_MARKS.map(([, g, w, level, why]) => h("div", { class: `s3-leg ${level === "muted" ? "muted" : level === "attention" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
-		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · corner brackets = under the pointer · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card)" }));
+		// (Atlas phase 3 Task 10, P3-7) a measured flow's speed: three rate bands, each a glyph and a word (never colour alone)
+		h("div", { class: "label muted", text: "measured traffic speed" }),
+		h("div", { class: "s3-leg-grid" }, RATE_BANDS.map((b, i) => h("div", { class: `s3-leg band b-${b.key}`, title: `A guest's measured send or receive ${bandRange(i)}: particles at the ${b.word} speed, with a short trail` },
+			h("span", { class: "s3-glyph", "aria-hidden": "true", text: b.glyph }), h("span", { text: `${b.word} · ${bandRange(i)}` })))),
+		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · corner brackets = under the pointer · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · a short trail = measured traffic from a sample up to 3 min old · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card; no trail) · job flows (backups, patching, inventory, the control path) move at a fixed pace: they say THAT a run is going, not how fast" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	// (Task 2 fix round 1: the leader lines of labels moved within their column, under the labels; drawn in one SVG path)
 	{ const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "s3-leaders"); svg.setAttribute("id", "s3-leaders"); svg.setAttribute("aria-hidden", "true"); svg.append(document.createElementNS(NS, "path")); stage.insertBefore(svg, stage.querySelector("#s3-labels")); }
@@ -451,7 +465,7 @@ function bandChanged() {
  */
 function focusNow() {
 	const rows = fleet.rows;
-	const f = focusSet({ filter: currentFilterUuids(), connections: S.conn, lane: null, rows, networks: fleet.networks ?? [] });
+	const f = focusSet({ filter: currentFilterUuids(), connections: S.conn, lane: S.lane, rows, networks: fleet.networks ?? [] });
 	// Urgency from the ROW (blockState's fault needs no sample), never from the last drawn look: with the band collapsed nothing is
 	// drawn, so a guest that turned urgent since would still read as its old look (review focus 3).
 	const now = Date.now();
@@ -466,6 +480,9 @@ function applyFocus() {
 	// A guest whose connections are shown and that a fleet read no longer holds ends the mode (the model keeps its last good rows on a
 	// failed read, so only a successful read removes it); a guest of the same name is never substituted (ruling T4-M4).
 	if (S.conn && fleet.loadedAt && !fleet.rows.some((r) => sceneId(r) === S.conn)) S.conn = null;
+	// (Atlas phase 3 Task 10) a pulled lane whose network a successful fleet read no longer holds is put back (the "no network" lane: once
+	// no guest is on it); a failed read keeps it (the model keeps its last good rows and networks)
+	if (S.lane && fleet.loadedAt && !laneHeld(S.lane)) { S.lane = null; S.gfx?.setPull(null); }
 	const f = focusNow();
 	S.focus = f;
 	S.gfx?.setDim(f.drawn);
@@ -476,11 +493,14 @@ function applyFocus() {
 	if (line) {
 		const connRow = f.conn ? fleet.rows.find((r) => sceneId(r) === f.conn) : null;
 		const nIn = [...f.inFocus].filter((k) => !k.startsWith("net:")).length;
-		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
+		const laneName = f.modes.includes("lane") ? laneNameOf(S.lane) : null;
+		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", laneName !== null ? `lane ${laneName} pulled forward` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
 		const row = $("#s3-focusrow"); if (row && row.hidden !== !f.active) { row.hidden = !f.active; S.gfx?.kick(); } // (the labels' top bound moves)
 		const t = line.querySelector(".s3-focus-t"); if (t && t.textContent !== `focus · ${words.join(" · ")}`) t.textContent = `focus · ${words.join(" · ")}`;
 		const x = line.querySelector("button"); if (x) x.hidden = !connRow;
+		const lx = $("#s3-lane-x"); if (lx) lx.hidden = laneName === null;
 	}
+	syncNicNotes(f);
 	const sig = JSON.stringify([f.active, f.outside.map((u) => [u.id, u.issue, u.name])]);
 	if (sig !== S.focusSig) { S.focusSig = sig; document.dispatchEvent(new Event("vmh:focus")); }
 }
@@ -495,6 +515,50 @@ function setConnections(id) {
 }
 /** Toggle Show connections on a guest (the card's button, key O). */
 const toggleConnections = (id) => setConnections(S.conn === id ? null : id);
+// ---- Atlas phase 3 Task 10: pull a lane forward ------------------------------------------------------------------------------------------
+/** Does the fleet model still hold a lane's network (a "no network" lane: some guest without one)? */
+function laneHeld(key) {
+	if (key === "net:none") return fleet.rows.some((r) => !(r.networks ?? []).length);
+	return (fleet.networks ?? []).some((n) => n?.uuid && `net:${n.uuid}` === key);
+}
+/** A lane's name from data (the networks list; "no network" for the guests on none). */
+function laneNameOf(key) {
+	if (key === "net:none") return "no network";
+	const n = (fleet.networks ?? []).find((x) => `net:${x.uuid}` === key);
+	return n ? String(n.name ?? "unnamed network") : "unnamed network";
+}
+/** The renderer's pull for the lane in force (scene3d-layout.js pulledLane over the layout drawn), or null. */
+const pullNow = () => (S.lane && S.layout ? pulledLane(S.layout, S.lane) : null);
+/**
+ * Pull a lane forward (its key), or put it back (null). The OWNER's action only (key U, the lane card's toggle; Esc and × put it back):
+ * its tray and the guests standing on it rise (scene3d-gfx.js setPull), and the lane becomes a focus mode (scene3d-focus.js lane: the
+ * guests with a NIC on it stay in focus, everything else dims; urgent guests never dim, and the chip counts those outside it). The
+ * selection, the camera and the fleet filter are left alone.
+ */
+function setLane(key) {
+	S.lane = typeof key === "string" && key ? key : null;
+	S.gfx?.setPull(pullNow());
+	applyFocus();
+	if (S.card) { delete $("#s3-card").dataset.sig; fillCard(S.card); } // (the lane card's toggle: its words change, refill it explicitly)
+	const live = $("#s3-live"); if (live) live.textContent = S.lane ? `Pulled the network ${laneNameOf(S.lane)} forward: guests not on it dimmed.` : "The network is back in its place.";
+}
+const toggleLane = (key) => setLane(S.lane === key ? null : key);
+/**
+ * The NIC notes (Task 10): while a lane is pulled, each multi-NIC guest in its focus carries a third label line "NIC 1 · <net> / NIC 2 ·
+ * <net>" (scene3d-layout.js nicNote, from data, set with textContent); no lane pulled, no note. Re-applied after every label rebuild
+ * (applyFocus runs after syncLabels in draw).
+ */
+function syncNicNotes(f) {
+	for (const [k, b] of S.labels) {
+		if (!k.startsWith("vm:")) continue;
+		const id = k.slice(3), r = S.lane && f?.modes?.includes("lane") && f.inFocus.has(id) ? S.rowBySid?.get(id) ?? fleet.rows.find((x) => sceneId(x) === id) : null;
+		const note = r ? nicNote(r, fleet.networks ?? []) : "";
+		let el = b.querySelector(":scope > .nic");
+		if (!note) { if (el) { el.remove(); S.gfx?.kick(); } continue; }
+		if (!el) { el = h("span", { class: "nic" }); b.append(el); S.gfx?.kick(); }
+		if (el.textContent !== note) el.textContent = note;
+	}
+}
 /**
  * The urgent disclosure for shell.js's chip (R9-C): whether a focus mode is on, and the urgent guests outside it (distinct identities,
  * each with its name and its fault words). Computed from the fleet model, so it is right while the band is collapsed.
@@ -1052,7 +1116,9 @@ function statsCandidates(onScreen = () => true) {
 // Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for scene3d-test.mjs.
 hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
 	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f),
-		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f) })), // (rows: Task 19; mib … title: Task 21)
+		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f), band: f.band ?? null, trail: f.trail ?? 0 })), // (rows: Task 19; mib … title: Task 21; band, trail: phase 3 Task 10)
+	// (Atlas phase 3 Task 10: the last particle step's heads and trail points per flow, and the pulled lane as built; read only)
+	trails: S.gfx?.trailLook?.() ?? null, pull: S.gfx?.pullLook?.() ?? null,
 	brokerLock: S.gfx?.look?.("c:broker") ?? null, // (Task 21: the padlock's look as built, from scene3d-gfx.js)
 	// (Task 22: each guest's memory strip as drawn, null = no strip, by guest name; read only)
 	mem: [...(S.vmStates?.entries() ?? [])].map(([k, v]) => ({ vm: S.rowBySid?.get(k)?.name ?? null, mem: v.memFrac })),
@@ -1287,7 +1353,11 @@ function flowDefs() {
 		const st = freshStats(r), age = st ? ageWords(st) : "", m = netMotion(st ? Date.now() - st.at : 0);
 		for (const n of netFlows(st)) {
 			const send = n.dir === "send";
-			out.push({ key: `flow:net-${send ? "tx" : "rx"}:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: n.rate * m.rateK, active: true, showLine: false, speed: 2.4 * m.speedK, fade: m.fade, aged: m.aged, reverse: !send, mib: n.mib, dir: n.dir, age });
+			// (Atlas phase 3 Task 10, P3-7) a fresh measured flow moves at its rate band's speed with a short trail; an aged one (past 3 min)
+			// has no band and no trail and keeps Task 21's slowed speed (ruling T10-Q1)
+			const tr = flowTrail({ kind: "net", mib: n.mib, aged: m.aged });
+			out.push({ key: `flow:net-${send ? "tx" : "rx"}:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: n.rate * m.rateK, active: true, showLine: false,
+				speed: tr.band ? tr.band.speed : 2.4 * m.speedK, band: tr.band?.key ?? null, trail: tr.trail, fade: m.fade, aged: m.aged, reverse: !send, mib: n.mib, dir: n.dir, age });
 		}
 	}
 	return out;
@@ -1306,6 +1376,7 @@ function draw(initial) {
 	const flows = flowDefs();
 	S.flows = new Map(flows.map((f) => [f.key, f]));
 	S.gfx.setModel(layout, { vms: states, comps: compState() }, flows, { initial });
+	S.gfx.setPull(pullNow()); // (Atlas phase 3 Task 10: the same lane stays pulled; a new layout's guests on it stand raised)
 	// Atlas Task 4: how many measured-traffic flows move now (the tests read it: a stale guest's flow stops), and the stale set
 	// this draw used (the 1 s clock redraws when it changes).
 	$("#s3-stage").dataset.netFlows = String(flows.filter((f) => f.kind === "net" && f.active).length);
@@ -1828,6 +1899,9 @@ function laneCard(k, head) {
 	return [head(`network · ${l.kind}`, l.name),
 		dl([["bridge", l.bridge], ["physical", l.pifs.map((p) => `${p.device}${p.ip ? ` ${p.ip}` : ""}`).join(", ") || "none"], ["vms", `${members.length} · ${members.filter((r) => r.running).length} running`],
 			["multi-homed", multi.length ? multi.map((r) => r.name).join(", ") : "none"]]),
+		// (Atlas phase 3 Task 10) Pull forward: a toggle, the same as key U on this lane's label; Esc on the map (or × in the focus row) puts it back
+		h("div", { class: "row tight s3-acts" }, h("button", { type: "button", class: "btn ghost", id: "s3-pull-btn", "data-key": k, "aria-pressed": String(S.lane === k),
+			title: "Raise this network's tray and the guests on it, and dim the guests with no NIC on it (U on its label; Esc puts it back)", onclick: () => toggleLane(k) }, S.lane === k ? "put back" : "pull forward")),
 		l.sandbox ? h("p", { class: "s3-p", text: gws.length ? `Fenced sandbox network. The sandbox gateway is ${S.layout.gatewayNames.join(", ")} (the guest with the gateway's address, from the agent's site settings).` : "Fenced sandbox network: no guest has the sandbox gateway's address at the moment." } ) : null,
 		h("div", { class: "s3-chips" }, members.slice(0, 40).map((r) => h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}`, onclick: () => openCard(`vm:${sceneId(r)}`), text: r.name })))];
 }
@@ -2004,8 +2078,9 @@ const ESC_CHAIN = [
 	{ what: "card", open: () => Boolean(S.card), close: () => closeCard() },                    // a component's or a guest's card
 	{ what: "list", open: () => $("#s3-list")?.hidden === false, close: () => toggleList(false, true) }, // the text equivalent (Task 4)
 	{ what: "connections", open: () => Boolean(S.conn), close: () => setConnections(null) },              // Show connections (Task 5)
+	{ what: "lane", open: () => Boolean(S.lane), close: () => setLane(null) },                           // a pulled lane (Task 10)
 	{ what: "layers", open: () => S.layers.open, close: () => closeLayers(true) },                       // Layers (Task 7)
-	// (the fleet table's filter is NOT a step: it is the table's own state, cleared there; Task 10 adds "lane" here)
+	// (the fleet table's filter is NOT a step: it is the table's own state, cleared there)
 ];
 /** Run the chain for one Esc: true when a step was open and is now closed (the key is then the map's alone). */
 function escChain(ev) {
@@ -2030,6 +2105,13 @@ function mapKey(ev) {
 		else { const live = $("#s3-live"); if (live) live.textContent = "Select a guest first: O shows its connections."; }
 	}
 	else if (k === "y") { ev.preventDefault(); ev.stopPropagation(); toggleLayers(); } // (Atlas phase 3 Task 7: Layers on the selected guest)
+	else if (k === "u") { // (Atlas phase 3 Task 10) pull forward the lane whose label has the focus, else the selected guest's own lane; again: back
+		ev.preventDefault(); ev.stopPropagation();
+		const sk = selKey(), target = S.focusKey?.startsWith("net:") ? S.focusKey : sk ? S.layout?.vms.find((p) => `vm:${p.key}` === sk)?.lane ?? null : null;
+		if (target) toggleLane(target);
+		else if (S.lane) setLane(null);
+		else { const live = $("#s3-live"); if (live) live.textContent = "Focus a network's label or select a guest first: U pulls its lane forward."; }
+	}
 }
 
 // ---- keys ---------------------------------------------------------------------------------------------------------------------

@@ -55,6 +55,8 @@
 .s3-leg-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 2px var(--sp-3); justify-content: start; }
 .s3-leg { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-2); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
 .s3-leg .s3-glyph { width: 1.1em; text-align: center; }
+/* (Atlas phase 3 Task 10) the rate bands' glyphs (one, two, three chevrons) need room for three characters; as the measured-traffic row (f-net) */
+.s3-leg.band { color: var(--ink-2); } .s3-leg.band .s3-glyph { width: 1.8em; }
 .s3-leg.bad .s3-glyph { color: var(--error); } .s3-leg.warn .s3-glyph { color: var(--warning); } .s3-leg.muted .s3-glyph { color: var(--muted); }
 .s3-swatch { width: 14px; height: 0; border-top: 2px dotted currentColor; }
 /* The flow kinds' own roles (app.css; a categorical palette in Atlas, fix round 1 of Atlas phase 1 Task 1). */
@@ -164,6 +166,8 @@ html[data-theme="atlas"] { --compare: #d43691; --lane-management: var(--cat-6); 
 .s3-lbl.vm.lvl-fault .m .fault { color: var(--error-text); }
 .s3-lbl.vm.lvl-muted .m .fault { color: var(--muted); }
 .s3-lbl.vm .m .age { margin-left: 0; }
+/* (Atlas phase 3 Task 10) a multi-NIC guest's NIC note while its lane is pulled forward: a third line, text only, in the label's own ink */
+.s3-lbl.vm .nic { display: block; font-size: 9px; letter-spacing: 0.03em; color: var(--ink-2); white-space: nowrap; }
 .s3-lbl.vm.off .m, .s3-lbl.vm.missing .m .metric { color: var(--muted); }
 
 /* Fold groups: a counted button ("+N") under the label that won the place, after every label in the Tab order; its list names each
