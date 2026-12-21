@@ -534,13 +534,13 @@ function paintState() {
 	// ellipsis at the default dock width it was seen only on hover)
 	line.classList.toggle("wrap", (out && Boolean(block || hold || unchecked || omit || keptWhy || head.wrap)) || (state === "unknown" && ck === LINES.signIn));
 	line.classList.toggle("bad", state === "unknown" || state === "withdrawn" || state === "refused" || (typeof ck === "string" && ck !== LINES.stillQueued) || Boolean((block || unchecked) && out) || (out && head.bad));
-	const had = document.activeElement === chk || document.activeElement === rty || document.activeElement === again;
+	// (final review D5, A11Y-5: the focused element is read BEFORE the hides: Chrome moves the focus of an element that is hidden to
+	// the body at once, so after the hide document.activeElement is already <body> and can no longer say which button had it.)
+	const was = document.activeElement, had = was === chk || was === rty || was === again;
 	chk.hidden = state !== "unknown" && state !== "queued";
 	rty.hidden = state !== "unknown"; // (queued: the agent has it; a Retry would only name the same submission)
 	again.hidden = ro || Boolean(d.pending) || !d.kept.length; // (Task 26: a parked draft is restored the same way)
-	// (final review D5, A11Y-5: Check and Retry hide when the send settles; a keyboard focus on one goes to the field, never to
-	// the page's body.)
-	if (had && document.activeElement?.hidden) $("#prompt")?.focus({ preventScroll: true });
+	sendRowFocus(was, had, state, [chk, rty]);
 	// (Task 22: while a Check is out Check and Retry are aria-disabled, not disabled: a disabled button drops the keyboard focus,
 	// and Check must keep it so its result is read where the owner is; a click meanwhile does nothing, check() refuses it.)
 	for (const b of [chk, rty]) { const v = ck === true ? "true" : "false"; if (b.getAttribute("aria-disabled") !== v) b.setAttribute("aria-disabled", v); }
@@ -569,6 +569,35 @@ function paintState() {
  * text scrollable with the arrow keys and read out whole; line breaks shown as ↵.
  */
 let boxShown = false;
+/**
+ * The send row's focus (final review D5, A11Y-5; fix/atlas-d5-retry-focus). A keyboard or screen-reader user who pressed Retry,
+ * Check or Restore to draft must never be left on the page's body when a state change hides the button they are on (Chrome drops
+ * the focus of a hidden element to <body> at once, and the owner loses their place). So when `was` (the element focused before the
+ * paint's hides; `had`: it was one of the row's buttons) is now hidden, the focus is moved deliberately:
+ *   - the send accepted: to the field (the next thing to do is write);
+ *   - otherwise to the next control still on show in the row (`acts`: Check, Retry), e.g. Check while the send is queued;
+ *   - none on show (a Retry's POST is out: "Sending…" hides both): to the field, and the place is remembered (`parkedAt`). When that
+ *     send comes back unknown or queued (a Retry's 401, ruling R5-A, or another lost reply), the focus goes back to the button it
+ *     came from (or the other one on show), but ONLY if it is still in the field, the field's text is unchanged and the
+ *     conversation is the same: an owner who started typing or moved elsewhere meanwhile is never pulled away.
+ * Wording, states and which buttons show are unchanged; this only decides where a dropped focus lands.
+ */
+let parkedAt = null; // { conv, id, value } while a Retry's POST is out with the focus parked in the field, else null
+function sendRowFocus(was, had, state, acts) {
+	const field = P ?? $("#prompt");
+	if (had && was.hidden) {
+		const next = state === "accepted" ? null : acts.find((b) => !b.hidden) ?? null;
+		if (next) { next.focus({ preventScroll: true }); return; }
+		field?.focus({ preventScroll: true });
+		parkedAt = state === "sending" && conv !== null && field ? { conv, id: was.id, value: field.value } : null;
+		return;
+	}
+	if (!parkedAt || state === "sending") return;
+	const p = parkedAt; parkedAt = null;
+	if (p.conv !== conv || !field || document.activeElement !== field || field.value !== p.value) return;
+	const back = [acts.find((b) => b.id === p.id), ...acts].find((b) => b && !b.hidden);
+	back?.focus({ preventScroll: true });
+}
 /** Task 25: the id of the kept message on show (its Edit, Restore to draft and Discard act on THIS one, even if a storage event
  *  changes the kept set between the paint and the click), or null. */
 let shownKept = null;
@@ -576,6 +605,9 @@ function paintSubmitted(p, state, d) {
 	const box = $("#sent-box"), word = $("#sent-state"), field = $("#sent-text");
 	if (!box || !word || !field) return;
 	const show = Boolean(p);
+	// (final review D5, A11Y-5: read where the focus is BEFORE Edit and Discard may be hidden below: Chrome drops a hidden element's
+	// focus to <body> at once, so a later read could no longer tell that it was in the box)
+	const was = document.activeElement, had = box.contains(was);
 	if (show) {
 		// (Task 26: a kept entry's word is its own kind, whatever the bar's state: a parked draft can be on show beside "accepted")
 		const w = d?.pending ? SENT_WORD[state] ?? state : SENT_WORD[p.why] ?? state;
@@ -608,9 +640,8 @@ function paintSubmitted(p, state, d) {
 	// (Task 26: the read-only line names a parked draft for what it is; its title has the words as before)
 	const lbl = parked ? "Unsent draft from another tab (read only)" : "Submitted message (read only)";
 	if (field.getAttribute("aria-label") !== lbl) field.setAttribute("aria-label", lbl);
-	const had = box.contains(document.activeElement);
 	if (box.hidden !== !show) box.hidden = !show;
-	if (had && (!show || document.activeElement?.hidden)) P.focus({ preventScroll: true });
+	if (had && (!show || was.hidden)) P.focus({ preventScroll: true });
 	if (boxShown !== show) { boxShown = show; grow(); }
 }
 
