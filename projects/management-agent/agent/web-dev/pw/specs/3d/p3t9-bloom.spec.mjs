@@ -119,3 +119,36 @@ test("P3 T9: Balanced and Low create no composer", mockChecks(
 		&& low?.level === "low" && bl?.composer === false && bl.composers === 1 && bl.passes === bb2.passes,
 		J({ out, bh, bb, bb2, bl }).slice(0, 900));
 });
+
+// Ruling T9-2 (the design, 6.1, is binding): bloom is OFF under reduced motion, from the map's own motion switch or from the system's
+// prefers-reduced-motion; the composer is not used while it is on, and turning motion back on brings the bloom back without a reload.
+test("P3 T9: reduced motion takes bloom away at High and gives it back", mockChecks(
+	"P3 T9: reduced motion (the map's switch, then prefers-reduced-motion) takes bloom away at High and motion back on restores it, without a reload"), async ({ s3, check }) => {
+	const { ev, wait, page } = s3;
+	const hi = await loadAt(s3, "high");
+	const sel = await select(s3, "web-04");
+	await drive(ev, 10);
+	const on0 = await bloom(ev);
+	// (the switch relabels itself from an observer: read its words after a moment)
+	const motionBtn = async () => { await ev(`(document.querySelector("#s3-motion")?.click(), true)`); await wait(200); return ev(`document.querySelector("#s3-motion")?.textContent ?? null`); };
+	const offWord = await motionBtn(); // (the switch: motion off)
+	await drive(ev, 3); const off0 = await bloom(ev);
+	await drive(ev, 20); const off1 = await bloom(ev);
+	const onWord = await motionBtn(); // (motion on again)
+	await drive(ev, 10); const on1 = await bloom(ev);
+	await page.emulateMedia({ reducedMotion: "reduce" }); await wait(300);
+	await drive(ev, 3); const sys0 = await bloom(ev);
+	await drive(ev, 20); const sys1 = await bloom(ev);
+	await page.emulateMedia({ reducedMotion: "no-preference" }); await wait(300);
+	await drive(ev, 10); const on2 = await bloom(ev);
+	const isOn = (b) => b?.active === true && b.ring === true;
+	const isOff = (b) => b?.active === false && b.ring === false && b.parts?.bloom === 0;
+	check("P3 T9: reduced motion (the map's switch, then prefers-reduced-motion) takes bloom away at High and motion back on restores it, without a reload",
+		hi?.level === "high" && !!sel && /off/.test(offWord ?? "") && /on/.test(onWord ?? "")
+		&& isOn(on0) && on0.passes > 0
+		&& isOff(off0) && isOff(off1) && off1.passes === off0.passes
+		&& isOn(on1) && on1.passes > off1.passes
+		&& isOff(sys0) && isOff(sys1) && sys1.passes === sys0.passes
+		&& isOn(on2) && on2.passes > sys1.passes,
+		J({ sel, offWord, onWord, on0, off0, off1, on1, sys0, sys1, on2 }).slice(0, 1200));
+});

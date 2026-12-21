@@ -39,6 +39,9 @@
       "why": "Task 9 (global constraint: bloom never touches a fault): with the states fixture, no guest object is on the bloom layer; a selected fault guest's ring and its own flow particles are drawn off it, and a healthy guest's ring is back on it" },
     { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 1,
       "name": "P3 T9: Balanced and Low create no composer",
-      "why": "Task 9 (P3-5: bloom only at High): fresh Balanced and Low build no EffectComposer and draw no bloom pass; High builds one, and a step-down to Balanced and Low disposes it and draws no further pass" }
+      "why": "Task 9 (P3-5: bloom only at High): fresh Balanced and Low build no EffectComposer and draw no bloom pass; High builds one, and a step-down to Balanced and Low disposes it and draws no further pass" },
+    { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 1,
+      "name": "P3 T9: reduced motion (the map's switch, then prefers-reduced-motion) takes bloom away at High and motion back on restores it, without a reload",
+      "why": "Task 9 ruling 2 (design 6.1 binding): bloom is off under reduced motion, from either source; no bloom pass is drawn while it is on, and motion back on restores it without a reload" }
   ]
 }
