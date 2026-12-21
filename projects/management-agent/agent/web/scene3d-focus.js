@@ -6,7 +6,7 @@
 // every active mode, and dimmed when it fails any):
 //   filter       the fleet table's current filter (fleet.js currentFilterUuids: the identities of the rows it shows; null = no filter)
 //   connections  Show connections on one guest (its identity): that guest, its networks' trays, and every guest with a NIC on one of them
-//   lane         a pulled lane (Task 10, not built yet: accepted and unit-checked here only): the guests with a NIC on that lane
+//   lane         a pulled lane (Task 10: key U or the lane card's toggle, scene3d.js setLane): the guests with a NIC on that lane
 // A lane (tray) is dimmed only by the modes that are about lanes (connections, lane): the fleet filter is about guests and leaves every
 // tray as it was.
 //

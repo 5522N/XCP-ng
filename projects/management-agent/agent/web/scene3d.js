@@ -55,6 +55,13 @@
 // past 3 minutes, the fault's glyph and word). Colliding labels never drop a word: they fold into a counted "+N" group button
 // (#s3-folds, after the labels in the Tab order) whose list (#s3-fold-list) names each folded guest with its line 2.
 //
+// Atlas phase 3 Task 10 (design P3-7, the stretch task): a MEASURED flow (a guest's vm-stats send or receive, up to 3 min old) moves at
+// one of three rate bands' speeds (scene3d-layout.js RATE_BANDS: a glyph and a word each, in the legend) with a short trail; the job and
+// control flows (fixed rates) and an aged sample (ruling T10-Q1) have neither. PULL A LANE FORWARD: key U on a focused lane label (or on
+// the selected guest's lane), or the lane card's toggle, raises that tray and the guests standing on it 0.8 over 620 ms (at once under
+// reduced motion) and makes the lane a focus mode (below); multi-NIC guests in it carry a NIC note; Esc (ESC_CHAIN's "lane" step) or
+// the focus row's × puts it back. Only the owner pulls a lane; the camera never moves for it.
+//
 // Atlas phase 3 Task 5 (design §14 P3-3, §15 R9-C): FOCUS MODES dim the map, decided by scene3d-focus.js (pure). The fleet table's
 // filter (fleet.js currentFilterUuids) dims the guests it does not show; Show connections (a toggle button on a guest's card, or key O
 // on the selected guest while focus is on the map; ruling P3-K) keeps that guest, its networks' trays and every guest on them, and dims
