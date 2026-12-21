@@ -2018,21 +2018,33 @@ await t3section("budget: Layers open on Environment", async () => {
 		opened && ids.length >= 3 && (atOpen[META] ?? 0) === 1 && q0.get("series") === six && q0.get("points") === "120" && s0?.open === true && s0.pair?.a === A && s0.ok === true && s0.uuids?.join() === A,
 		`opened ${opened} · ${ids.length} uuids · metrics at open ${atOpen[META] ?? 0} · query ${q0.toString().slice(0, 80)} · state ${JSON.stringify(s0)?.slice(0, 200)}`);
 	if (!opened) return;
-	const w1 = await t4window(60_000, async () => { await wait(20_000); await ev(`window.__mock.layersOpen(${JSON.stringify({ a: A, b: B })})`); });
+	// (ruling T6-B, the lead's: the cap of 30 holds for ANY sliding 60 s window, not only for fixed minutes) ONE 180 s window with a pair
+	// change 20 s in; every call's time is taken from the mock's log and the most calls in any 60 s window starting at any moment of the
+	// three minutes is asserted. The minute's Layers read stands in for the scene's next vm-stats read (T6-B), so Layers open adds
+	// nothing; the base console alone already reaches 30 in its worst sliding window (Task 3's minute hardware read).
+	await ev(`(window.__mock.calls.length = 0, true)`);
+	const tw0 = Date.now();
+	await wait(20_000); await ev(`window.__mock.layersOpen(${JSON.stringify({ a: A, b: B })})`);
+	await wait(Math.max(0, 180_000 - (Date.now() - tw0)));
 	const s1 = await lstate();
-	const w2 = await t4window();
-	// (the builder's ruling T6-B: the minute's Layers read DISPLACES the scene's next vm-stats read, so Layers adds nothing to the idle
-	// minute; the base console already reaches 30 in some 60 s windows) In minute 2 the two vm-stats reads around the metrics read
-	// are one skipped tick apart (about 20 s, never the usual 10 s).
-	const w2calls = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.map((c) => [c.at, c.path.split("?")[0]]))`));
-	const tm = w2calls.find(([, p]) => p === META)?.[0] ?? null, vs = w2calls.filter(([, p]) => p === "/api/view/vm-stats").map(([t]) => t);
-	const before = tm === null ? null : vs.filter((t) => t <= tm).at(-1) ?? null, after = tm === null ? null : vs.find((t) => t > tm) ?? null;
+	const wcalls = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.map((c) => [c.at, c.path.split("?")[0]]))`));
+	// The sliding maximum: windows [s, s + 60 s) for s every 250 ms from the window's start to 60 s before its end (each call's own
+	// time is also tried as a start, so no peak between steps is missed).
+	const tEnd = tw0 + 180_000, starts = [...Array.from({ length: Math.floor(120_000 / 250) + 1 }, (_, k) => tw0 + k * 250), ...wcalls.map(([t]) => t).filter((t) => t <= tEnd - 60_000)];
+	let slideMax = 0, slideAt = 0;
+	for (const s0 of starts) { const n = wcalls.filter(([t]) => t >= s0 && t < s0 + 60_000).length; if (n > slideMax) { slideMax = n; slideAt = s0 - tw0; } }
+	const minute = (k) => { const c = {}; for (const [t, p] of wcalls) if (t >= tw0 + k * 60_000 && t < tw0 + (k + 1) * 60_000) c[p] = (c[p] ?? 0) + 1; return c; };
+	const m = [0, 1, 2].map(minute);
 	const rest = (c) => t4over(Object.fromEntries(Object.entries(c).filter(([p]) => p !== META)));
-	check("layers: open on Environment for 120 s: at most 30 requests in each minute, metrics reads at most 1 a minute plus one per pair change (1 change in the first minute, none in the second), and the refresh does run",
-		t4sum(w1) <= 30 && t4sum(w2) <= 30 && t4sum(w1) >= 15 && t4sum(w2) >= 15 && (w1[META] ?? 0) >= 1 && (w1[META] ?? 0) <= 2 && (w2[META] ?? 0) === 1 && rest(w1).length === 0 && rest(w2).length === 0,
-		`minute 1: ${t4sum(w1)} (metrics ${w1[META] ?? 0}) · minute 2: ${t4sum(w2)} (metrics ${w2[META] ?? 0})${rest(w1).length || rest(w2).length ? ` · over: ${[...rest(w1), ...rest(w2)].join(", ")}` : ""} · ${t4show(w2)}`);
-	check("layers (T6-B): the minute's Layers read displaces the scene's next vm-stats read: the vm-stats reads either side of it are about 20 s apart (one tick skipped), not 10 s",
-		tm !== null && before !== null && after !== null && after - before >= 15_000, `metrics at ${tm === null ? "none" : "+" + Math.round((tm - w2calls[0][0]) / 1000) + " s"} · vm-stats either side ${before === null || after === null ? "missing" : Math.round((after - before) / 1000) + " s apart"} · vm-stats in minute 2: ${vs.length}`);
+	check("layers: open on Environment for 180 s: at most 30 requests in ANY sliding 60 s window (ruling T6-B), metrics reads at most 1 a minute plus one per pair change (1 change in the first minute), the refresh runs, every other path within its ceiling",
+		slideMax <= 30 && m.every((c) => t4sum(c) >= 15) && (m[0][META] ?? 0) >= 1 && (m[0][META] ?? 0) <= 2 && (m[1][META] ?? 0) <= 1 && (m[2][META] ?? 0) <= 1 && (m[1][META] ?? 0) + (m[2][META] ?? 0) >= 1 && m.every((c) => rest(c).length === 0),
+		`sliding 60 s maximum ${slideMax} (window from +${Math.round(slideAt / 1000)} s) · fixed minutes ${m.map((c) => `${t4sum(c)} (metrics ${c[META] ?? 0})`).join(", ")}${m.some((c) => rest(c).length) ? ` · over: ${m.flatMap(rest).join(", ")}` : ""}`);
+	// T6-B's mechanism: the vm-stats reads either side of each minute's Layers read after the pair change are one skipped tick apart
+	// (about 20 s, never the usual 10 s).
+	const tms = wcalls.filter(([t, p]) => p === META && t > tw0 + 25_000).map(([t]) => t), vs = wcalls.filter(([, p]) => p === "/api/view/vm-stats").map(([t]) => t);
+	const gaps = tms.map((tm) => { const before = vs.filter((t) => t <= tm).at(-1), after = vs.find((t) => t > tm); return before === undefined || after === undefined ? null : after - before; });
+	check("layers (T6-B): each minute's Layers read displaces the scene's next vm-stats read: the vm-stats reads either side of it are about 20 s apart (one tick skipped), not 10 s",
+		gaps.length >= 1 && gaps.every((g) => g !== null && g >= 15_000), `metrics refreshes at ${tms.map((t) => `+${Math.round((t - tw0) / 1000)} s`).join(", ") || "none"} · vm-stats either side ${gaps.map((g) => (g === null ? "missing" : `${Math.round(g / 1000)} s`)).join(", ")} apart`);
 	check("layers: after the pair change the controller holds the new pair's answer (both uuids, twelve series)", s1?.ok === true && s1.pair?.a === A && s1.pair?.b === B && s1.uuids?.join() === `${A},${B}`, JSON.stringify(s1)?.slice(0, 200));
 	await ev(`window.__mock.setHidden(true)`); await wait(3000);
 	const h = await t4window(65_000);
