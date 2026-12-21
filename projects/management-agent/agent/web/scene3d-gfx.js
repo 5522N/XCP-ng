@@ -939,13 +939,13 @@ export function createScene(THREE, mount, hooks) {
 		if (lay) for (const p of lay.plates) { dropPicks(`layers:${p.key}`); if (layShown) addPick(`layers:${p.key}`, p.mesh); }
 		kick();
 	}
-	/** This frame's step of the separation; true while it runs (the loop keeps going only then). */
 	/** (fix round 1, M5) End a running separation at once in its final state (reduced motion switched on mid-way). */
 	function finishLayers() {
 		if (!lay?.anim) return;
 		lay.k = 1; lay.anim = false; layLastMs = Math.round(performance.now() - lay.t0);
 		placePlates();
 	}
+	/** This frame's step of the separation; true while it runs (the loop keeps going only then). */
 	function stepLayers(now) {
 		if (!lay?.anim) return false;
 		lay.k = Math.min(1, (now - lay.t0) / PLATE.sepMs);

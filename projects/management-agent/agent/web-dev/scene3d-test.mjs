@@ -1425,7 +1425,11 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 			const r = e.getBoundingClientRect(), q = b.getBoundingClientRect(), hit = r.left < q.right && r.right > q.left && r.top < q.bottom && r.bottom > q.top;
 			const top = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
 			const coveredBefore = ${J7(u0?.before ?? [0, 0, 0, 0])}; const was = coveredBefore[0] < q.right && coveredBefore[2] > q.left && coveredBefore[1] < q.bottom && coveredBefore[3] > q.top;
-			return { hid: e.classList.contains("hid"), hit, onTop: Boolean(top && e.contains(top)), was, leader: (document.querySelector("#s3-leaders path")?.getAttribute("d") ?? "").length,
+			// (fix round 2: the leader must be THIS label's: a segment of the leaders path ending at the label, in stage px)
+			const st = document.querySelector("#s3-stage").getBoundingClientRect(), d = document.querySelector("#s3-leaders path")?.getAttribute("d") ?? "";
+			const ends = [...d.matchAll(/L(-?[0-9.]+) (-?[0-9.]+)/g)].map((m) => [Number(m[1]) + st.left, Number(m[2]) + st.top]);
+			const leader = ends.filter(([x, y]) => x >= r.left - 10 && x <= r.right + 10 && y >= r.top - 10 && y <= r.bottom + 10).length;
+			return { hid: e.classList.contains("hid"), hit, onTop: Boolean(top && e.contains(top)), was, leader,
 				label: [r.left, r.top, r.right, r.bottom].map(Math.round), box: [q.left, q.top, q.right, q.bottom].map(Math.round) }; })())`));
 		check("P3 T7 (fix round 1, I4, R9-C): with the Layers box over an urgent guest's label and block (default band), the label is placed outside the box, shown, on top at its centre, with a leader",
 			u0 !== null && u1 && u1.was === true && u1.hid === false && u1.hit === false && u1.onTop === true && u1.leader > 0, J7({ u0, u1 }));

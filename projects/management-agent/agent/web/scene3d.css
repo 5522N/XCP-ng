@@ -125,7 +125,8 @@ html[data-motion="off"] .s3-lbl { transition: none; }
    colour and every other lane (scene3d-test measures all of it from the computed styles).
    - No Intersect data colour can be the comparison: light and dark's blue (--data-4) IS --info and --flow-control, and Atlas's blue
      (#A8CFFF) sits 11 from its live cyan. The comparison is therefore a FIXED magenta, chosen by search for the largest separation:
-     light #d253ca, dark #f474ec, Atlas #d43691 (each with a contrast of at least 3:1 on its canvas and plate surface).
+     light #d253ca, dark #f474ec, Atlas #d43691 (each at least 3:1 on its plate surface, where the trace is drawn: light 3.1, dark 7.5,
+     Atlas 4.0; the light one is 2.9:1 on the light canvas, and the trace is dashed besides).
    - Light: management --data-3, external --data-2, private --data-1 (ink), internal --data-muted-3, sandbox --data-muted-1
      (Intersect tokens only). Dark: the greys sit too close to each other (under 20), so the external and sandbox lanes take fixed
      deep tints (#144623 green, #653161 plum). Atlas: management, external and private keep their categorical colours; internal (the

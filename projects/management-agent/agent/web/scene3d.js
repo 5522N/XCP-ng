@@ -568,7 +568,10 @@ function layersRead() {
 	let token;
 	try { token = layersRequest(pair, to).token; } catch { return Promise.resolve(); }
 	L.token = token; L.reads++;
-	S.statsYield++; // (T6-B: one vm-stats tick gives way per Layers read; fix round 1, I2: counted, so a second read displaces a second tick)
+	// (T6-B: one vm-stats tick gives way per Layers read; fix round 1, I2: counted, so a second read displaces a second tick; fix round
+	// 2: capped at STATS_YIELD_MAX, so a run of "try again" presses, or reads while pollStats is off or busy (it returns before
+	// spending a yield), cannot build a debt that keeps the map's figures stale for minutes)
+	S.statsYield = Math.min(STATS_YIELD_MAX, S.statsYield + 1);
 	if (L.pairTimer) { clearTimeout(L.pairTimer); L.pairTimer = null; } // (this read is of the newest pair: a pending trailing read is not needed)
 	every("layers", LAYERS_REFRESH_MS, layersJob, { when: layersWhen, defer: true });
 	return readLayers(view, pair, to).then((r) => {
@@ -599,6 +602,8 @@ export function layersOpen(pair) {
  *  read of the newest pair follows PAIR_SETTLE_MS after the last change, never sooner than PAIR_GAP_MS after the previous pair-change
  *  read. So a burst (pick, stop, pick, stop, pick) inside one tick costs one read, and that read displaces one vm-stats batch. */
 const PAIR_SETTLE_MS = 400, PAIR_GAP_MS = 10_000;
+/** The most vm-stats ticks that Layers reads may have waiting to give way (fix round 2, review Minor 3): 3 ticks = 30 s of figures. */
+const STATS_YIELD_MAX = 3;
 function schedulePairRead() {
 	const L = S.layers;
 	if (L.pairTimer) clearTimeout(L.pairTimer);
