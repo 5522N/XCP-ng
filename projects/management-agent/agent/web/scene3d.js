@@ -293,6 +293,9 @@ function mount() {
 		// (Atlas phase 3 Task 5) a second row of the band's header, shown only while a focus mode is on, so the toolbar's first row stays
 		// as it was: the focus in force in words (what dims the map, how many guests are in focus) with × to end Show connections (as Esc
 		// on the map does), and the slot where shell.js puts the urgent chip.
+		// (Atlas phase 3 Task 8 fix round 1) the picture's freshness in words, hanging under the bar's left end whenever the caption is
+		// cut short (a 960 px band leaves it a few pixels): "as of HH:MM:SS", "data from HH:MM (could not refresh)", "· flow data stale"
+		h("div", { class: "s3-fresh", id: "s3-fresh", hidden: true }),
 		h("div", { class: "s3-focusrow", id: "s3-focusrow", hidden: true },
 			// (fix round 1, M2: not a live region; it changes on every fleet-search keystroke, and setConnections announces through #s3-live)
 			h("span", { class: "s3-focus", id: "s3-focus" }, h("span", { class: "s3-focus-t" }),
@@ -323,6 +326,8 @@ function mount() {
 	body.replaceChildren(stage, bar, legend, changes, list,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
+	// (Task 8 fix round 1) the band's width decides whether the caption is cut short: the freshness line follows it
+	new ResizeObserver(() => syncFresh()).observe(bar);
 	stage.addEventListener("keydown", stageKey);
 	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
 	list.addEventListener("keydown", listKey);
@@ -394,13 +399,25 @@ function applyQuality() {
 	const spec = QUALITY_LEVELS[S.quality];
 	g.setQuality(spec);
 	if (spec.env && (S.env === "none" || S.env === "failed")) {
+		const retry = S.env === "failed"; // (fix round 1: a load after a failure says so when it works)
 		S.env = "loading";
 		// (a failed load, or a bake that throws, leaves "failed": the next level change tries again; never an unhandled rejection)
 		// (Atlas phase 3 Task 9) the same load hands the scene the bloom's classes; it builds the composer only at a level that wants it
-		loadAddons(THREE_DIR).then((A) => { if (S.gfx !== g) return; g.setEnvironment(A.RoomEnvironment); g.setBloomKit(A); S.env = "ready"; }).catch(() => { S.env = "failed"; });
+		loadAddons(THREE_DIR).then((A) => {
+			if (S.gfx !== g) return; g.setEnvironment(A.RoomEnvironment); g.setBloomKit(A); S.env = "ready"; envState();
+			if (retry) { const live = $("#s3-live"); if (live) live.textContent = "Map lighting restored."; }
+		}).catch(() => {
+			S.env = "failed"; envState();
+			// (fix round 1, review Minor 4) one line for the owner; the scene stays drawn with plain lighting (scene3d-gfx.js applyTone)
+			// (a retry refetches: measured in Chrome, a second import() after an aborted fetch requested the file again and succeeded)
+			const live = $("#s3-live"); if (live) live.textContent = "Map lighting unavailable: its add-ons could not be loaded, so the map is drawn with plain lighting. Choosing a quality tries again.";
+		});
 	}
 	const st = $("#s3-stage"); if (st) st.dataset.quality = S.quality;
+	envState();
 }
+/** The environment light's load state on the stage (data-env: none | loading | ready | failed), for the served dev test. */
+function envState() { const st = $("#s3-stage"); if (st) st.dataset.env = S.env; }
 /** After each drawn frame (scene3d-gfx.js onFrameTimed): step the quality down one level when the frames of the active periods stay
  *  slow (scene3d-quality.js qualityStep); never up. The step is not stored, and the frame log starts again at the new level. */
 function qualityTimed(log) {
@@ -507,7 +524,7 @@ export async function showUrgentGuest(id) {
 	const onStage = () => {
 		const b = S.gfx?.blockRect(k); if (!b || !st) return false;
 		const o = st.getBoundingClientRect(), rel = (e) => { if (!e || e.hidden) return null; const r = e.getBoundingClientRect(); return { x0: r.left - o.left, x1: r.right - o.left, y0: r.top - o.top, y1: r.bottom - o.top }; };
-		return pointInView({ x: b.cx, y: b.cy }, { W: st.clientWidth, H: st.clientHeight }, [rel($("#tab-3d .s3-bar")), rel($("#s3-focusrow"))]);
+		return pointInView({ x: b.cx, y: b.cy }, { W: st.clientWidth, H: st.clientHeight }, [rel($("#tab-3d .s3-bar")), rel($("#s3-focusrow")), rel($("#s3-fresh"))]);
 	};
 	if (S.gfx && S.rowBySid?.has(id) && !onStage()) { applyPreset("angle", PRESET_MS); await new Promise((r) => setTimeout(r, reduced() ? 60 : PRESET_MS + 80)); }
 	const ok = Boolean(S.gfx?.locate(k));
@@ -1176,6 +1193,20 @@ function paintAges() {
 		if (cap.textContent !== want) cap.textContent = want;
 		cap.classList.toggle("stale", Boolean(S.fleetError) || flowDataStale());
 	}
+	syncFresh();
+}
+/** (Atlas phase 3 Task 8 fix round 1) The freshness words must be on screen (design: ages in words). The caption holds them, but in a
+ *  960 px band the toolbar's one row leaves it a few pixels; then the same words hang under the bar's left end (#s3-fresh), a hard
+ *  obstacle for the labels and a panel for the host's plate. Shown only while the caption is cut short; a change of shown or hidden
+ *  asks for a frame, so the labels make room. No request. */
+function syncFresh() {
+	const cap = $("#s3-caption"), el = $("#s3-fresh");
+	if (!cap || !el) return;
+	const words = S.freshCore ? `${S.freshCore}${flowDataStale() ? " · flow data stale" : ""}` : "";
+	if (el.textContent !== words) el.textContent = words;
+	el.classList.toggle("stale", Boolean(S.fleetError) || flowDataStale());
+	const cut = Boolean(words) && cap.scrollWidth > cap.clientWidth + 1;
+	if (el.hidden === cut) { el.hidden = !cut; S.gfx?.kick(); }
 }
 
 // ---- derive the scene state from the data ---------------------------------------------------------------------------------
@@ -1287,7 +1318,9 @@ function draw(initial) {
 	// data on show (warning colour, and the reason in its tooltip).
 	const cap = $("#s3-caption"), hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
 	const stale = Boolean(S.fleetError); // the latest attempt to re-read the VM list failed: say how old the picture is
-	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB")}`
+	const when = stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB");
+	S.freshCore = stale ? when : `as of ${when}`; // (Task 8 fix round 1: the hanging freshness line's words, syncFresh)
+	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${when}`
 		+ ` · vm-stats: one guest every ${POLL_MS / 1000} s, ${statsRound()} s a round`; // (A2: the sampling round, ruling T-fresh)
 	cap.classList.toggle("stale", Boolean(stale)); cap.title = stale ? `The VM list could not be re-read: ${S.fleetError}` : "";
 	paintAges(); // the labels' ages and the caption's "flow data stale"
@@ -1486,6 +1519,8 @@ function onFrame(g) {
 	// (Atlas phase 3 Task 5) the focus row hangs under the toolbar's right end while a focus mode is on: a hard obstacle, as the pointer's
 	// spot, so no label (the host's plate included) lands under it, and the rest of the stage's top keeps its labels where they were
 	{ const fr = $("#s3-focusrow"); if (fr && !fr.hidden) { const a = fr.getBoundingClientRect(), o = stage.getBoundingClientRect(); obstacles.push({ key: "focusrow", x0: a.left - o.left, x1: a.right - o.left, y0: a.top - o.top, y1: a.bottom - o.top, hard: true }); } }
+	// (Task 8 fix round 1) the freshness line hangs under the bar's left end while the caption is cut short: a hard obstacle too
+	{ const fl = $("#s3-fresh"); if (fl && !fl.hidden) { const a = fl.getBoundingClientRect(), o = stage.getBoundingClientRect(); obstacles.push({ key: "fresh", x0: a.left - o.left, x1: a.right - o.left, y0: a.top - o.top, y1: a.bottom - o.top, hard: true }); } }
 	if (S.layers.open) placeLayers(g, obstacles); // (Atlas phase 3 Task 7: the plates' readings and the Layers box)
 	const bounds = { x0: 4, y0: top + 2, x1: W - 4, y1: H - 4 };
 	const plate = placePlateItem(g, items, bounds);
@@ -1567,6 +1602,12 @@ function paintTip() {
  * stays above the label.
  * @returns { key, el, x0, y0 } (the chosen base corner; placeLabels' offset moves it) or null when the plate is not shown
  */
+/** (Task 8 fix round 1) The bottom of the hanging freshness line on the stage (CSS px), or `y0` when it is hidden or higher. */
+function freshBottom(y0) {
+	const fl = $("#s3-fresh"), st = $("#s3-stage");
+	if (!fl || fl.hidden || !st) return y0;
+	return Math.max(y0, fl.getBoundingClientRect().bottom - st.getBoundingClientRect().top);
+}
 function placePlateItem(g, items, bounds) {
 	const el = $("#s3-host-plate"), hp = g.project("c:host");
 	if (!el || !hp || S.labelMode === "off" || !S.plateSig) return null;
@@ -1579,7 +1620,8 @@ function placePlateItem(g, items, bounds) {
 		...rel([[0, -lh - 4 - ph], [side, -ph], [-side, -ph], [side, -ph - ph / 2], [-side, -ph - ph / 2], [0, -lh - 4 - 2 * ph], [side, -2 * ph], [-side, -2 * ph]]),
 		// the docks: the stage's top-left, top-right and bottom-right corners (the Mac's corner and the far corners are where guests'
 		// labels are least likely; bottom-left holds the changes list)
-		{ x0: bounds.x0 + 4, y0: bounds.y0 + 4 }, { x0: bounds.x1 - pw - 4, y0: bounds.y0 + 4 }, { x0: bounds.x1 - pw - 4, y0: bounds.y1 - ph - 4 },
+		// (Task 8 fix round 1: the top-left dock starts under the freshness line while it hangs there, so the plate keeps its corner)
+		{ x0: bounds.x0 + 4, y0: freshBottom(bounds.y0) + 4 }, { x0: bounds.x1 - pw - 4, y0: bounds.y0 + 4 }, { x0: bounds.x1 - pw - 4, y0: bounds.y1 - ph - 4 },
 		// last, beside the tower's body lower down, where the first lanes' guests stand
 		...rel([6, 30, 60, 90, 120, 160, 200].flatMap((dy) => [[-side, dy], [side, dy]])),
 	];
@@ -1589,7 +1631,7 @@ function placePlateItem(g, items, bounds) {
 	const now = performance.now();
 	if (!el._panels || now - el._panelsAt > 400) {
 		const sr = $("#s3-stage").getBoundingClientRect();
-		el._panels = ["#s3-legend", "#s3-card", "#s3-fold-list", "#s3-changes", "#s3-layers .s3-lbox"].map((q) => $(q)).filter((e) => e && !e.hidden && e.offsetWidth)
+		el._panels = ["#s3-legend", "#s3-card", "#s3-fold-list", "#s3-changes", "#s3-layers .s3-lbox", "#s3-fresh"].map((q) => $(q)).filter((e) => e && !e.hidden && e.offsetWidth) // (#s3-fresh: Task 8 fix round 1)
 			.map((e) => { const r = e.getBoundingClientRect(); return { x0: r.left - sr.left, y0: r.top - sr.top, x1: r.right - sr.left, y1: r.bottom - sr.top }; });
 		el._panelsAt = now;
 	}

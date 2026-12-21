@@ -125,7 +125,10 @@ export function createScene(THREE, mount, hooks) {
 	const catcherMat = new THREE.ShadowMaterial({ opacity: 0.32, depthWrite: false });
 	catcherMat.toneMapped = false;
 	const catcher = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), catcherMat);
-	catcher.position.y = 0.042; catcher.receiveShadow = true; catcher.visible = false; catcher.renderOrder = 1;
+	// (fix round 1, review Minor 3) renderOrder -1: drawn BEFORE every floor overlay (the pulse rings and the guard sweep at 0, the
+	// selection pool at 1, the selection and locate rings at 2, the hover brackets at 3), so an overlay is composited over the shadow and
+	// keeps its colour role; the catcher sits above them in height (0.042) but writes no depth, so the order alone decides.
+	catcher.position.y = 0.042; catcher.receiveShadow = true; catcher.visible = false; catcher.renderOrder = -1;
 	scene.add(catcher);
 	let shadowDirty = true; // the shadow map is redrawn on the next drawn frame (something on the floor moved or changed)
 	let shadowDraws = 0;    // how many times it was redrawn (read by the dev test: a camera move alone redraws nothing)
@@ -1223,17 +1226,22 @@ export function createScene(THREE, mount, hooks) {
 	}
 	/** Is any guest's own tween running (a glide, a grow-in, a fill easing, a sinking)? Asked once per frame, before the tweens step. */
 	function floorTweens() { for (const r of vms.values()) if (r.from || r.growing || r.dying || Math.abs(r.fillNow - r.fillTarget) > 0.002) return true; return false; }
-	/** The environment light, when the level wants it and it has been baked. */
-	function applyEnv() { scene.environment = Q.env && envTex ? envTex : null; scene.environmentIntensity = ENV_INTENSITY; }
+	/** The environment light, when the level wants it and it has been baked; and the tone mapping that goes with it. */
+	function applyEnv() { scene.environment = Q.env && envTex ? envTex : null; scene.environmentIntensity = ENV_INTENSITY; applyTone(); }
+	/** (fix round 1, review Minor 4) ACES only WITH the environment light: while the light is still loading, or its add-ons failed, the
+	 *  scene draws with Low's tone mapping (none), never tone-mapped without the light it was chosen for. (A tone-mapping change
+	 *  recompiles the shaders by itself: it is part of three.js's program key.) */
+	function applyTone() { renderer.toneMapping = Q.toneMap === "aces" && scene.environment ? TONE.aces : TONE.none; }
 	/** Apply a level (scene3d-quality.js QUALITY_LEVELS[...]: { env, toneMap, shadows, glass }). Shadows off DISPOSE the map. Every
 	 *  material is marked for a rebuild (tone mapping and the shadow count are compiled into the shaders), and the frame log starts
 	 *  again (a level change's recompile and first shadow pass are one-off costs, never "slow frames"). */
 	function setQuality(spec) {
 		Q = { env: Boolean(spec?.env), toneMap: spec?.toneMap === "aces" ? "aces" : "none", shadows: Boolean(spec?.shadows), glass: spec?.glass === "fake" ? "fake" : "phys", bloom: Boolean(spec?.bloom) };
-		renderer.toneMapping = TONE[Q.toneMap];
+		applyTone();
 		setGlass(Q.glass);
 		renderer.shadowMap.enabled = Q.shadows; contact.castShadow = Q.shadows; catcher.visible = Q.shadows;
-		if (!Q.shadows && contact.shadow.map) { contact.shadow.map.dispose(); contact.shadow.map = null; }
+		// (fix round 1, review Minor 2) VSM keeps TWO targets, the map and its blur pass (mapPass): LightShadow.dispose() frees both
+		if (!Q.shadows) { contact.shadow.dispose(); contact.shadow.map = null; contact.shadow.mapPass = null; }
 		applyEnv();
 		syncBloom(); // (Task 9: built at a level with bloom once the kit is here; disposed at any other)
 		scene.traverse((o) => { for (const m of [].concat(o.material ?? [])) m.needsUpdate = true; });

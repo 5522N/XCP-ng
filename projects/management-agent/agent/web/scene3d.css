@@ -30,6 +30,13 @@
    so it takes no width from a row that is already full in a 960 px band, and never changes the bar's height (the Layers plates and
    the labels measure the bar). */
 .s3-quality-wrap { position: relative; display: inline-flex; flex: none; }
+/* (Atlas phase 3 Task 8 fix round 1) The freshness words, hanging under the bar's left end while the caption is cut short (a 960 px
+   band): the same chip style as the focus row (which hangs under the right end). Ink text, an amber dot when the picture is stale. */
+.s3-fresh { position: absolute; left: 0; top: 100%; max-width: calc(50% - 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	font-family: var(--font-mono); font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--ink); padding: var(--sp-1) var(--sp-3);
+	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-left: 0; border-bottom-right-radius: var(--r-sm); }
+.s3-fresh[hidden] { display: none; }
+.s3-fresh.stale::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--warning); vertical-align: 1px; }
 .s3-quality-note { position: absolute; left: 0; top: calc(100% + var(--sp-2)); white-space: nowrap; font-size: 11px; color: var(--ink); padding: var(--sp-1) var(--sp-2);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-radius: 0 0 var(--r-xs) var(--r-xs); }
 .s3-quality-note::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--warning); vertical-align: 1px; }
