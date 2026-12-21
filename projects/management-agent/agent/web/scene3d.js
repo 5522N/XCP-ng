@@ -154,7 +154,7 @@ const S = {
 	// because a GOOD fleet read no longer holds its guest: { uuid, name }), names (the last name known per uuid, for a guest that left),
 	// mode ("plates" or "table": the last applied), model (the last plateModel), canvases (one per plate, painted by
 	// scene3d-layers.js paintPlateCanvas) and paintSig (what they were last painted from, so a texture is uploaded only on a change).
-	lp: { pick: false, note: null, names: new Map(), mode: null, model: null, canvases: null, paintSig: "", traces: [] },
+	lp: { selKey: "", pick: false, note: null, names: new Map(), mode: null, model: null, canvases: null, paintSig: "", traces: [] },
 };
 // Motion: the console's global switch (html[data-motion], core.js) OR the system's prefers-reduced-motion, read fresh on every
 // call (Atlas phase 1 Task 1; the tab's own vmh-3d-motion switch migrated into it). `mq` is kept to relabel the button when
@@ -703,7 +703,12 @@ function pickKeyCapture(ev) {
 }
 /** The workspace selection changed while Layers is open: the primary follows it (by uuid); no selection, or one with no uuid, closes. */
 function layersSelection() {
-	if (!S.layers.open || !S.layers.pair) return;
+	// Only a real CHANGE of the selection moves the primary: selectionChanged also runs on every redraw, and Layers may have been
+	// opened on a uuid while nothing (or something else) was selected (the mock-up's hook; Task 6's checks)
+	const cur = selection.get(), key = cur ? `${cur.uuid ?? ""}|${cur.name}` : "";
+	const changed = key !== S.lp.selKey;
+	S.lp.selKey = key;
+	if (!changed || !S.layers.open || !S.layers.pair) return;
 	const p = layersPrimary();
 	if (!p.uuid) { closeLayers(false); say(`Layers closed: ${p.why}`); return; }
 	if (p.uuid === S.layers.pair.a) return;
