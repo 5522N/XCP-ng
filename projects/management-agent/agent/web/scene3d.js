@@ -95,7 +95,7 @@ import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection } from "./scene3d-look.js";
-import { hostModel, plateParts, plateSentence, towerSig } from "./scene3d-host.js";
+import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
 import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
 import { currentFilterUuids } from "./fleet.js";
@@ -1268,6 +1268,7 @@ function paintPlate() {
 	const m = hostNow(), parts = plateParts(m), sig = JSON.stringify(parts);
 	if (sig === S.plateSig) return;
 	S.plateSig = sig;
+	S.hostUrg = hostUrgency(m); // (final fix wave item 2: what keeps the host's label and plate on the map under "labels off")
 	const ROWS = [["head", null], ["disks", "disks"], ["zones", "zones"], ["fans", "fans"]];
 	el.replaceChildren(...ROWS.map(([row, head]) => {
 		const ps = parts.filter((p) => p.row === row);
@@ -1560,7 +1561,9 @@ function labelFor(key, text, cls, aria) {
 function syncLabels(L, states) {
 	const want = [];
 	const host = S.data.host, sr = srOf(), cs = compState();
-	want.push(labelFor("c:host", host?.name ?? "host", "comp", `Host ${host?.name ?? ""}: health ${cs.health}${cs.memFrac !== null ? `, memory ${Math.round(cs.memFrac * 100)} % used` : ""}`));
+	// (final fix wave item 2, Task 3 review M2) a failed disk makes the host urgent: its label is lvl-fault (pinned, kept under labels off)
+	{ const hu = hostUrgency(hostNow()); S.hostUrg = hu;
+		want.push(labelFor("c:host", host?.name ?? "host", `comp${hu.fault ? " lvl-fault" : ""}`, `Host ${host?.name ?? ""}: health ${cs.health}${cs.memFrac !== null ? `, memory ${Math.round(cs.memFrac * 100)} % used` : ""}${hu.fault ? `; failed disk ${hu.failed.join(", ")}` : ""}`)); }
 	want.push(labelFor("c:agent", "agent", "comp small", "Agent container on this Mac"));
 	{ const lv = lockView(), pv = plansView(); // (Task 19: the label says unknown as the cards and the header do)
 		want.push(labelFor("c:broker", `broker${lv.state === "held" ? " · lock" : lv.state === "unknown" ? " · lock ?" : ""}`, "comp small", `Broker on this Mac: ops lock ${lockWords(lv)}; plans waiting for your approval: ${plansWords(pv)}`)); }
@@ -1605,7 +1608,9 @@ function onFrame(g) {
 		const isVm = b.classList.contains("vm"), isLane = b.classList.contains("lane");
 		const special = k === S.hoverKey || k === S.focusKey || k === S.card?.key;
 		let want = Boolean(p && p.x > -40 && p.x < W + 40 && p.y > -20 && p.y < H + 20);
-		if (want && S.labelMode === "off") want = special;
+		// (final fix wave item 2, final review I4, R9-C: urgent labels are exempt from every label-suppression rule, "labels off" included:
+		// an urgent guest's, and the host's while a disk has failed)
+		if (want && S.labelMode === "off") want = special || b.classList.contains("lvl-fault");
 		else if (want && S.labelMode === "auto" && !isVm && b.classList.contains("small")) want = special || spacing > 36;
 		b.classList.toggle("on", special);
 		if (p) b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
@@ -1619,7 +1624,7 @@ function onFrame(g) {
 			// five label heights) and further right (up to 270 px), nearest first; a moved label gets a hairline leader to its block
 			// (Task 2 fix round 1: at the home zoom a label is several blocks wide, so the column needs room to stagger).
 			if (isVm && !b._alts) { const hh = b._h * 1.05; b._alts = [0, 36, 80, 140, 200, 270].flatMap((dx) => [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5].filter((k) => dx || k).map((k) => ({ dx, dy: k * hh }))).sort((a, c) => Math.hypot(a.dx, 1.4 * a.dy) - Math.hypot(c.dx, 1.4 * c.dy)); }
-			items.push({ key: k, ...r, prio, special, pin: isVm && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1) */, fold: isVm && S.labelMode !== "off", alts: isVm ? b._alts : undefined });
+			items.push({ key: k, ...r, prio, special, pin: (isVm || k === "c:host") && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1; the host's with a failed disk: final fix wave item 2) */, fold: isVm && S.labelMode !== "off", alts: isVm ? b._alts : undefined });
 		}
 		cand.push({ b, k, want, p });
 		// Another guest's block is a soft obstacle (the middle of its projected box): a label takes a slot of its column clear of it when
@@ -1729,7 +1734,9 @@ function freshBottom(y0) {
 }
 function placePlateItem(g, items, bounds) {
 	const el = $("#s3-host-plate"), hp = g.project("c:host");
-	if (!el || !hp || S.labelMode === "off" || !S.plateSig) return null;
+	// (final fix wave item 2, Task 3 review M2) under "labels off" the plate stays while it carries an urgent or not-read word: a failed
+	// disk, or "disks not read"
+	if (!el || !hp || !S.plateSig || (S.labelMode === "off" && !(S.hostUrg?.fault || S.hostUrg?.notRead))) return null;
 	if (!el._w) { el._w = el.offsetWidth; el._h = el.offsetHeight; }
 	const hl = S.labels.get("c:host"), lh = hl?._h || hl?.offsetHeight || 18, lw = hl?._w || hl?.offsetWidth || 60;
 	const pw = el._w, ph = el._h, side = pw / 2 + lw / 2 + 10;

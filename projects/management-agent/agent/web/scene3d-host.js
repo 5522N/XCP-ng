@@ -122,6 +122,19 @@ export function hostModel(hardware, readOk, readAt, now, last = null) {
 }
 
 /**
+ * (Atlas phase 3 final fix wave item 2; Task 3 review M2, R9-C) The host's urgency for the map's label rules: `fault` when a disk the
+ * controller lists NOW is not OK (a failed disk: the host's label is lvl-fault, pinned and kept under "labels off", as an urgent guest's
+ * is), `notRead` when the disks were not read (the plate's "disks not read" stays on the map under "labels off" too). A stale or
+ * last-read list is never a current fault: its words stay on the plate, marked as last read.
+ * @param m  hostModel's result
+ * @returns {{ fault: boolean, notRead: boolean, failed: string[] }}  failed: the failed disks' bay ids, in reported order
+ */
+export function hostUrgency(m) {
+	const failed = m?.cage === "listed" ? (m.disks ?? []).filter((d) => d && !d.ok).map((d) => String(d.bay)) : [];
+	return { fault: failed.length > 0, notRead: m?.cage === "not-read", failed };
+}
+
+/**
  * The plate's words, in rows: [{ row, kind, text }]. Rows: "head" (the word "schematic"), "disks", "zones", "fans". Kinds pick the
  * style only (the words carry every state): tag, title, age, disk, disk-bad, cage, cage-bad, last, zone, zone-attention, zone-fault,
  * zone-nolimit, zone-none, fan, fan-none, none.
