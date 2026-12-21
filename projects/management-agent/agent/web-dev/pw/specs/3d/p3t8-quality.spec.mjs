@@ -99,8 +99,10 @@ test("P3 T8: a step-down during an orbit leaves one animation loop", mockChecks(
 	await ev(`(document.querySelector("#s3-stage").focus(), window.__mock.sceneQuality.inject(Array(60).fill(30)), true)`);
 	let stepped = null;
 	for (let i = 0; i < 40 && !stepped; i++) { await s3.key(i % 2 ? "ArrowLeft" : "ArrowRight"); await wait(120); const q = await look(ev); if (q?.level === "balanced") stepped = q; }
-	for (let i = 0; i < 8; i++) { await s3.key(i % 2 ? "ArrowLeft" : "ArrowRight"); await wait(120); }
-	const log = await ev(`window.__mock.sceneQuality.log()`);
+	// keep orbiting until at least 30 frames are recorded at the new level (the level change's shader compiles come first and are not
+	// recorded; on a loaded machine they can take a second or more), for at most 15 s
+	let log = [];
+	for (const t0 = Date.now(); log.length < 30 && Date.now() - t0 < 15_000; log = await ev(`window.__mock.sceneQuality.log()`)) { await s3.key("ArrowLeft"); await wait(120); }
 	const ats = log.map((f) => f.at), dup = ats.length - new Set(ats).size;
 	check("P3 T8: one frame per display frame: a step-down during an orbit leaves no second animation loop (no two recorded frames share a time)",
 		hi?.level === "high" && stepped?.level === "balanced" && log.length >= 30 && dup === 0, JSON.stringify({ stepped: stepped?.level ?? null, frames: log.length, dup }));
