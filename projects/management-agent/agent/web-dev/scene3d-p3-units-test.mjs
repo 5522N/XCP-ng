@@ -626,6 +626,21 @@ if (LY && LD) {
 		check("T7 (ruling T6-N): 'history not collected' only for a guest the collector skips by rule (a sandbox, a halted guest); a renamed empty state is still empty",
 			onSbx.value === "history not collected" && onOff.value === "history not collected" && renamed.value === "history not collected" && emptyWords(null) === "no samples in this window", J([onSbx.value, onOff.value, renamed.value]));
 	}
+	{ // ruling T6-N as the lead worded it: the state "empty" (Task 6's fix round renames "not-collected"), an "ok" series with coverage 0,
+		// and collectorExcludes (not running, a sandbox, or a restore-test copy: the tag AND the name prefix)
+		const { collectorExcludes } = LY;
+		const emptyNew = { ...guest(), cpu: { state: "empty", step: "raw", slots: null, coverage: null, newest: null } };
+		const okNone = { ...guest(), cpu: { state: "ok", step: "raw", slots: Array(LD.LAYERS_SLOTS).fill(null), coverage: 0, newest: null } };
+		const rowCopy = row("[restore test] web-a (stamp)", { uuid: UB, tags: ["restore-test"] }, { uuid: UB });
+		const rowTagOnly = row("web-b", { uuid: UB, tags: ["restore-test"] }, { uuid: UB }), rowPrefixOnly = row("[restore test] web-c", { uuid: UB }, { uuid: UB });
+		const w = (g, r) => readingFor(cpu, read({ [UA]: g }), UA, r, null, NOW7);
+		check("T7 (ruling T6-N): 'empty' (the new name) and an 'ok' series with coverage 0 read 'no samples in this window' on a running guest; 'history not collected' on a skipped one",
+			w(emptyNew, rowRun).state === "empty" && w(emptyNew, rowRun).value === "no samples in this window" && w(okNone, rowRun).value === "no samples in this window"
+			&& w(emptyNew, rowSbx).value === "history not collected" && w(okNone, rowOff).value === "history not collected", J([w(emptyNew, rowRun).value, w(okNone, rowRun).value, w(emptyNew, rowSbx).value]));
+		check("T7 (ruling T6-N): collectorExcludes is true for a halted guest, a sandbox and a restore-test copy (tag AND name prefix), false for a running guest, either half alone, or no row",
+			typeof collectorExcludes === "function" && collectorExcludes(rowOff) && collectorExcludes(rowSbx) && collectorExcludes(rowCopy) && !collectorExcludes(rowRun) && !collectorExcludes(rowTagOnly) && !collectorExcludes(rowPrefixOnly) && !collectorExcludes(null)
+			&& w(emptyNew, rowCopy).value === "history not collected", J([rowOff, rowSbx, rowCopy, rowRun, rowTagOnly, rowPrefixOnly].map((r) => collectorExcludes?.(r))));
+	}
 	{ // not read, reading, last good kept
 		const nr = readingFor(cpu, null, UA, rowRun, null, NOW7), miss = readingFor(cpu, read({ [UA]: { ...guest(), cpu: { state: "not-read", slots: null, coverage: null, newest: null } } }), UA, rowRun, null, NOW7);
 		const rd = readingFor(cpu, null, UA, rowRun, null, NOW7, { reading: true });

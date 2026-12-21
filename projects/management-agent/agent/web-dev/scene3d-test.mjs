@@ -1108,6 +1108,24 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 // same readings as a keyboard-reachable table; Compare adds no request to the idle minute; the comparison blue is a role of its own.
 {
 	const J7 = (x) => JSON.stringify(x);
+	// CIEDE2000 between two sRGB colours (ruling T7-C's measure), and "rgb(r, g, b)" from getComputedStyle as [r, g, b]
+	const rgbOf = (str) => (String(str).match(/[0-9.]+/g) ?? []).slice(0, 3).map(Number);
+	const ciede2000 = (p, q) => {
+		const lab = ([R, G, B]) => { const li = (c) => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }; const [r, g, b] = [R, G, B].map(li);
+			const f = (t) => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116);
+			const X = f((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047), Y = f(0.2126 * r + 0.7152 * g + 0.0722 * b), Z = f((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883);
+			return [116 * Y - 16, 500 * (X - Y), 200 * (Y - Z)]; };
+		const [L1, a1, b1] = lab(p), [L2, a2, b2] = lab(q), rad = Math.PI / 180;
+		const Cm = (Math.hypot(a1, b1) + Math.hypot(a2, b2)) / 2, G = 0.5 * (1 - Math.sqrt(Cm ** 7 / (Cm ** 7 + 25 ** 7)));
+		const a1p = a1 * (1 + G), a2p = a2 * (1 + G), C1 = Math.hypot(a1p, b1), C2 = Math.hypot(a2p, b2);
+		const h1 = (Math.atan2(b1, a1p) / rad + 360) % 360, h2 = (Math.atan2(b2, a2p) / rad + 360) % 360;
+		let dh = h2 - h1; if (C1 * C2 === 0) dh = 0; else if (dh > 180) dh -= 360; else if (dh < -180) dh += 360;
+		const dL = L2 - L1, dC = C2 - C1, dH = 2 * Math.sqrt(C1 * C2) * Math.sin(dh * rad / 2), Lm = (L1 + L2) / 2, Cmp = (C1 + C2) / 2;
+		let hm = h1 + h2; if (C1 * C2 !== 0) hm = Math.abs(h1 - h2) <= 180 ? hm / 2 : h1 + h2 < 360 ? (hm + 360) / 2 : (hm - 360) / 2;
+		const T = 1 - 0.17 * Math.cos((hm - 30) * rad) + 0.24 * Math.cos(2 * hm * rad) + 0.32 * Math.cos((3 * hm + 6) * rad) - 0.2 * Math.cos((4 * hm - 63) * rad);
+		const SL = 1 + 0.015 * (Lm - 50) ** 2 / Math.sqrt(20 + (Lm - 50) ** 2), SC = 1 + 0.045 * Cmp, SH = 1 + 0.015 * Cmp * T;
+		const RT = -2 * Math.sqrt(Cmp ** 7 / (Cmp ** 7 + 25 ** 7)) * Math.sin(60 * Math.exp(-(((hm - 275) / 25) ** 2)) * rad);
+		return Math.sqrt((dL / SL) ** 2 + (dC / SC) ** 2 + (dH / SH) ** 2 + RT * (dC / SC) * (dH / SH)); };
 	const LS = async () => JSON.parse(await ev(`JSON.stringify((() => { const s = window.__mock.sceneStats?.() ?? {}, p = document.querySelector("#s3-layers");
 		const rd = (sel) => [...document.querySelectorAll(sel)].map((e) => ({ plate: e.closest("[data-plate]")?.dataset.plate ?? null, uuid: e.dataset.uuid, role: e.dataset.role, state: e.dataset.state, at: e.dataset.at, mapAt: e.dataset.mapAt, text: e.dataset.reading,
 			times: e.querySelector(".times") && !e.querySelector(".times").hidden ? e.querySelector(".times").textContent : "" }));
@@ -1323,6 +1341,17 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		await shot(`p3t7-narrow-${w}`);
 	}
 	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(1500);
+	{ // ruling T7-E: the capture-phase listeners live only while a pick is pending: after a pick is cancelled, a fleet row click is the
+		// row's own again (it selects that guest); then the selection goes back to the primary
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250);
+		const e0 = await LS();
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250);
+		const r = await rowAt([A]); if (r) await click(r.x, r.y); await wait(800);
+		const e1 = await LS();
+		check("P3 T7 (ruling T7-E): once a pick ends (Compare with… again), the capture listeners are gone: a fleet row click selects that guest as usual, no comparison taken",
+			e0.L?.pick === true && e1.L?.pick === false && r !== null && e1.sel?.uuid === r.uuid && e1.L?.pair?.b !== r.uuid, J7({ pick: [e0.L?.pick, e1.L?.pick], row: r?.uuid, sel: e1.sel, pair: e1.L?.pair }));
+		await ev(`(window.__mock.select({ uuid: ${J7(A)}, name: ${J7(nameA)} }), true)`); await wait(800);
+	}
 	// -- closing: Esc (the chain's Layers step) from the map; nothing moved -------------------------------------------------------------
 	{
 		await ev(`(document.querySelector("#s3-full")?.click(), true)`); await wait(1800);
@@ -1347,11 +1376,24 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	{
 		const roles = JSON.parse(await ev(`JSON.stringify((() => { const out = {}; const probe = document.body.appendChild(document.createElement("span")); const was = document.documentElement.dataset.theme;
 			for (const t of ["atlas", "dark", "light"]) { document.documentElement.dataset.theme = t; const c = (v) => { probe.style.color = "var(" + v + ")"; return getComputedStyle(probe).color; };
-				out[t] = { compare: c("--compare"), lanes: ["--lane-management", "--lane-external", "--lane-private", "--lane-internal", "--lane-sandbox"].map(c), roles: ["--accent", "--warning", "--error", "--live"].map(c) }; }
+				out[t] = { compare: c("--compare"), lanes: ["--lane-management", "--lane-external", "--lane-private", "--lane-internal", "--lane-sandbox"].map(c), roles: ["--accent", "--warning", "--error", "--live"].map(c), text: ["--ink", "--ink-2", "--muted"].map(c) }; }
 			document.documentElement.dataset.theme = was; probe.remove(); return out; })())`));
 		await wait(400);
 		check("P3 T7 (Task 2 M2): the comparison colour (--compare) is its own role in Atlas, dark and light: no lane, mint, amber, coral or live colour equals it; Atlas's is #A8CFFF",
 			Object.values(roles).every((r) => r.compare && !r.lanes.includes(r.compare) && !r.roles.includes(r.compare)) && roles.atlas.compare === "rgb(168, 207, 255)" && !roles.atlas.lanes.includes("rgb(112, 222, 255)"), J7(roles));
+		// ruling T7-C: in light and dark every lane colour is a CIEDE2000 of at least 20 from --compare and from every role colour, and no
+		// two lanes share a colour; the distances to the text colours (ink, ink-2, muted) are reported, never gated (the ruling's note)
+		const deOf = (a, b) => ciede2000(rgbOf(a), rgbOf(b));
+		const NAMES = ["management", "external", "private", "internal", "sandbox"], ROLE_N = ["accent", "warning", "error", "live"], TEXT_N = ["ink", "ink-2", "muted"];
+		const per = {};
+		for (const t of ["light", "dark"]) {
+			const r = roles[t];
+			per[t] = NAMES.map((n, i) => ({ lane: n, compare: +deOf(r.lanes[i], r.compare).toFixed(1), roleMin: +Math.min(...r.roles.map((x) => deOf(r.lanes[i], x))).toFixed(1),
+				nearestRole: ROLE_N[r.roles.map((x) => deOf(r.lanes[i], x)).reduce((m, v, k, a) => (v < a[m] ? k : m), 0)],
+				text: Object.fromEntries(TEXT_N.map((k, j) => [k, +deOf(r.lanes[i], r.text[j]).toFixed(1)])) }));
+		}
+		check("P3 T7 (ruling T7-C): in light and dark every lane colour is at least ΔE2000 20 from the comparison colour and from every role colour (accent, warning, error, live), and no two lanes share a colour",
+			["light", "dark"].every((t) => per[t].every((x) => x.compare >= 20 && x.roleMin >= 20) && new Set(roles[t].lanes).size === 5), J7(per));
 	}
 	// -- the WebGL-failure path offers the same table ---------------------------------------------------------------------------------
 	{

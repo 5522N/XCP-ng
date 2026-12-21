@@ -4,8 +4,8 @@
 //   - plateModel: every reading of the four plates (CPU, memory, network, disk) for the primary guest and the comparison guest, each
 //     with its value and unit, its coverage ("52 of 60 min"), its own time and age ("14:02, 1 min old"), "plate: HH:MM · map: HH:MM"
 //     when the map's own vm-stats reading is from another minute, and the states worded apart (R9-A): a measured 0 is "0" with its
-//     unit; an empty series is "history not collected" ONLY for a guest the collector skips by rule (not running, a sandbox; ruling
-//     T6-N), any other empty series is "no samples in this window"; a failed read is "not read · try again", keeping the last good
+//     unit; an empty series is "history not collected" ONLY for a guest the collector skips by rule (collectorExcludes: not
+//     running, a sandbox, a restore-test copy; ruling T6-N), any other empty series is "no samples in this window"; a failed read is "not read · try again", keeping the last good
 //     readings marked with their read time.
 //   - paintPlateCanvas: one plate's sparklines on a canvas (scene3d-gfx.js puts it on the plate's face as a texture): the primary
 //     trace SOLID, the comparison trace DASHED (they differ without colour, R9-F), both on the metric's one fixed domain; a gap slot
@@ -64,14 +64,31 @@ export function fmtRate(bps) {
 	return `${x < 10 ? x.toFixed(1) : Math.round(x).toString()} ${u[1]}`;
 }
 
+// -- SHIM (ruling T6-N, until Task 6's fix round is cherry-picked; then delete this block and import collectorExcludes from
+// ./scene3d-layers-data.js). That fix renames seriesState's "not-collected" to "empty" and adds a pure collectorExcludes(row) there;
+// this module codes against those names now, and seriesStateName maps the old name so it works on either side of the cherry-pick.
 /**
- * What an EMPTY series is called (ruling T6-N: an empty answer is not evidence of "never collected"). The collector skips guests by
- * rule (broker metrics-wire.ts: running non-sandbox VMs only; restore-test copies are never in the fleet model), so only such a guest
- * is "history not collected"; any other empty series is "no samples in this window".
+ * Whether the broker's collector skips this guest by rule (broker metrics-wire.ts): a guest that is not running, a sandbox, or a
+ * restore-test copy (the tag restore-test AND the name prefix "[restore test] ", the broker's own rule for a copy).
+ * @param row  the guest's fleet row (model.js), or null when the fleet model does not hold it (not known to be skipped: false)
+ */
+export function collectorExcludes(row) {
+	if (!row) return false;
+	const copy = Array.isArray(row.tags) && row.tags.includes("restore-test") && typeof row.name === "string" && row.name.startsWith("[restore test] ");
+	return row.running === false || row.sandbox === true || copy;
+}
+/** seriesState's word for an empty series, old ("not-collected") or new ("empty"), as the new name. */
+const seriesStateName = (state) => (state === "not-collected" ? "empty" : state);
+// -- end of the SHIM ------------------------------------------------------------------------------------------------------------
+
+/**
+ * What an EMPTY series is called (ruling T6-N: an empty answer is not evidence of "never collected"): "history not collected" only
+ * when the collector skips the guest by rule (collectorExcludes); any other empty series, and an "ok" series with no sample in the
+ * window (coverage 0), is "no samples in this window".
  * @param row  the guest's fleet row (model.js), or null when the fleet model does not hold it
  */
 export function emptyWords(row) {
-	return row && (row.sandbox === true || row.running === false) ? "history not collected" : "no samples in this window";
+	return collectorExcludes(row) ? "history not collected" : "no samples in this window";
 }
 
 /** One value of a plate's main or second series, as words with its unit. */
@@ -118,9 +135,11 @@ export function readingFor(plate, source, uuid, row, mapSample, now, ctx = {}) {
 	const done = (r) => ({ ...r, text: [r.value, r.second, r.coverage, r.age, r.times].filter(Boolean).join(" · ") });
 	if (ctx.reading && !source) return done({ ...base, state: "reading", value: "reading…" });
 	const s = source?.guests?.[uuid]?.[plate.series];
-	if (!source || !s || s.state === "not-read") return done({ ...base, state: "not-read", value: "not read · try again" });
-	// (keyed on "not ok and not not-read", so a renamed empty state still reads as empty; an ok series with no sample in the window too)
-	if (s.state !== "ok" || !s.newest) return done({ ...base, state: "empty", value: emptyWords(row) });
+	const st = seriesStateName(s?.state);
+	if (!source || !s || st === "not-read") return done({ ...base, state: "not-read", value: "not read · try again" });
+	// ("empty", or an "ok" series with no sample in the window (coverage 0); keyed on "not ok and not not-read", so any other name of an
+	// empty state reads as empty too)
+	if (st !== "ok" || !s.newest) return done({ ...base, state: "empty", value: emptyWords(row) });
 	const at = s.newest.at, mapAt = mapSample && fin(mapSample.at) && !mapSample.none ? mapSample.at : null;
 	let second = null;
 	if (plate.second) {

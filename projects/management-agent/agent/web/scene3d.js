@@ -308,12 +308,11 @@ function mount() {
 	list.querySelector("#s3-list-q").addEventListener("input", () => fillList(true));
 	// (Atlas phase 3 Task 7) the Layers panel (absolutely placed inside the stage: the stage never changes size, so the camera never
 	// refits), and what repaints it: a Layers read taken, a fleet read (good or failed: the endings, R9-B), the workspace selection
-	// (selectionChanged). A pending "Compare with…" pick takes a click on the fleet table's rows in the capture phase (pickCapture).
+	// (selectionChanged). A pending "Compare with…" pick takes a click on the fleet table's rows in the capture phase (pickCapture,
+	// listening only while a pick is pending: setPick).
 	ensurePanel(stage, { compare: () => (S.lp.pick ? endPick(true) : startPick()), uncompare: () => setCompare(null), retry: () => { layersRetry(); renderLayers(); }, close: () => closeLayers(true) });
 	document.addEventListener("vmh:layers", () => renderLayers());
 	for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, () => { layersFleetChanged(); });
-	document.addEventListener("click", pickCapture, true);
-	document.addEventListener("keydown", pickKeyCapture, true);
 	S.mounted = true;
 	// (fix round 1, I1) the focus row and the urgent chip do not wait for a draw: three.js may still be loading, or WebGL may have failed,
 	// while the fleet filter already hides an urgent guest; the chip must be on show from the mount on
@@ -651,7 +650,7 @@ function openLayersOnSelection() {
 }
 /** Close Layers (the plates go at once; any reply on its way is refused by its token). */
 function closeLayers(refocus = false) {
-	if (S.lp.pick) { S.lp.pick = false; delete document.body.dataset.comparePick; }
+	if (S.lp.pick) setPick(false);
 	S.lp.note = null;
 	if (S.layers.open) layersClose(); // (it announces "vmh:layers", which repaints)
 	renderLayers();
@@ -665,15 +664,25 @@ function setCompare(uuid) {
 	renderLayers();
 	return true;
 }
+/**
+ * The pick's one state change (ruling T7-E): S.lp.pick, the page's pick cursor (body[data-compare-pick]) and the document's two
+ * capture-phase listeners (pickCapture, pickKeyCapture), which exist WHILE AND ONLY WHILE a pick is pending: added when it starts,
+ * removed when it ends by any route (a choice, Esc, the button, Layers closing, the scene leaving view).
+ */
+function setPick(on) {
+	S.lp.pick = Boolean(on);
+	if (on) { document.body.dataset.comparePick = "1"; document.addEventListener("click", pickCapture, true); document.addEventListener("keydown", pickKeyCapture, true); }
+	else { delete document.body.dataset.comparePick; document.removeEventListener("click", pickCapture, true); document.removeEventListener("keydown", pickKeyCapture, true); }
+}
 function startPick() {
 	if (!S.layers.open) return;
-	S.lp.pick = true; document.body.dataset.comparePick = "1";
+	setPick(true);
 	renderLayers();
 	say("Pick a guest to compare with: on the map, in the fleet table or in the list. Esc cancels.");
 }
 function endPick(announce) {
 	if (!S.lp.pick) return;
-	S.lp.pick = false; delete document.body.dataset.comparePick;
+	setPick(false);
 	renderLayers();
 	if (announce) say("Compare pick cancelled.");
 }
@@ -683,7 +692,7 @@ function pickCompare(uuid, name) {
 	if (!S.lp.pick) return false;
 	if (!isUuid(uuid)) { say(`${name ?? "This guest"} has no uuid: a guest is compared by its uuid only. Pick another guest.`); return true; }
 	if (uuid === S.layers.pair?.a) { say(`${name ?? "This guest"} is the primary guest already: pick another guest.`); return true; }
-	S.lp.pick = false; delete document.body.dataset.comparePick;
+	setPick(false);
 	setCompare(uuid);
 	say(`Comparing ${S.lp.names.get(S.layers.pair?.a) ?? "the primary guest"} with ${name ?? "the chosen guest"}.`);
 	return true;
@@ -695,8 +704,10 @@ function pickCapture(ev) {
 	ev.preventDefault(); ev.stopImmediatePropagation();
 	pickCompare(tr.dataset.uuid || null, tr.dataset.vm ?? null);
 }
-/** While a pick is pending: Esc runs the one ESC_CHAIN from anywhere (its first step cancels the pick), and Enter or Space on a fleet
- *  table row picks that row's guest. Nothing at all while no pick is pending. */
+/** While a pick is pending (setPick adds this listener then, and removes it when the pick ends): Esc runs the SAME ESC_CHAIN from
+ *  anywhere (ruling T7-E; its first step, "compare pick", is the open one, so it consumes the key and only then stops it, and the
+ *  shell's Esc never clears the selection), and Enter or Space on a fleet table row (or on the bare page or table: the cursor row)
+ *  picks that row's guest. */
 function pickKeyCapture(ev) {
 	if (!S.lp.pick || ev.metaKey || ev.ctrlKey || ev.altKey) return;
 	if (ev.key === "Escape") { escChain(ev); return; }

@@ -124,7 +124,12 @@ html[data-motion="off"] .s3-lbl { transition: none; }
    cyan (#70DEFF) a CIEDE2000 2.6 from the live cyan and 13.5 from the comparison blue; it is the olive category now (--cat-6: at least
    22 from every role colour and 24 from the other lanes). In light and dark the external lane was --data-4 itself, the comparison's own
    colour: it takes the muted data grey instead (the trays are subdued fills; the lane's name and kind are also in its label). */
-:root { --compare: var(--data-4); --lane-management: var(--data-3); --lane-external: var(--data-muted-2); --lane-private: var(--data-5); --lane-internal: var(--data-1); --lane-sandbox: var(--data-muted-3); --lane-none: var(--muted); }
+/* (ruling T7-C) In light and dark the private lane was --data-5, purple, a CIEDE2000 15.6 (light) / 19.9 (dark) from the comparison
+   blue: it takes the ink data series (--data-1) and the internal lane the muted grey (--data-muted-3); the sandbox lane, which held
+   that grey, takes the lightest muted grey (--data-muted-1), so no two lanes share a colour. Every lane is at least 20 from --compare
+   and from every role colour (--accent, --warning, --error, --live) in both themes (scene3d-test checks it); greys sit 12-20 apart
+   from each other (the lanes' names say which is which). */
+:root { --compare: var(--data-4); --lane-management: var(--data-3); --lane-external: var(--data-muted-2); --lane-private: var(--data-1); --lane-internal: var(--data-muted-3); --lane-sandbox: var(--data-muted-1); --lane-none: var(--muted); }
 html[data-theme="atlas"] { --compare: var(--atlas-blue); --lane-management: var(--cat-6); --lane-external: var(--cat-5); --lane-private: var(--cat-3); --lane-internal: var(--data-muted-3); --lane-sandbox: var(--cat-2); --lane-none: var(--muted); }
 
 /* A guest's label: in the label column to the RIGHT of its block (its anchor is the left edge, vertically centred), two lines: the
