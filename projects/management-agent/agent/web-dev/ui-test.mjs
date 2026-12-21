@@ -4062,11 +4062,11 @@ await t3section("final review D5 (A11Y-5): focus goes to a sensible control when
 // HELD (dropStream), so the send really is unknown when Retry or Check is pressed from the keyboard. A sampler in the page records
 // document.activeElement every 10 ms, and just after every focusout with no new target, from the press on: the focus must never rest
 // on <body>, and it must end where the owner can carry on. Each case starts from a fresh page (the held stream goes with it).
-const d5hold = async (text) => {
+const d5hold = async (text, mode = "lost-reply") => {
 	await go(`file://${MOCK}#theme=atlas&tab=fleet&dock=agent&conv=ops`, 1500); // (a page of the mock-up first: t11page clears its storage)
 	await t11page();
 	await ev(`window.__mock.dropStream("ops", "transient", 15000)`); await wait(200);
-	await ev(`window.__mock.sendMode("lost-reply")`);
+	await ev(`window.__mock.sendMode(${JSON.stringify(mode)})`);
 	await t11type(text); await t11submit(); await wait(700);
 	return t11();
 };
@@ -4092,43 +4092,59 @@ await t3section("final review D5 (A11Y-5), held stream: Retry and Check pressed 
 	// 2. A Retry answered 401 (ruling R5-A: the sign-in; the send stays unknown): the focus ends on Retry or Check, never the body.
 	const b0 = await d5hold("d5 held signin");
 	await ev(`window.__mock.sendMode("unauthorised")`);
-	await d5press("#send-retry"); await wait(1500);
+	const bAt = await d5press("#send-retry"); await wait(1500);
 	const bSeen = await d5read(), bEnd = await d5act(), b1 = await t11();
+	// (the sign-in line proves the Retry was really sent and answered 401: a press that did nothing would leave "check status")
 	check("final review D5 (A11Y-5, R5-A), held stream: a Retry answered 401 leaves the send unknown and the focus on Retry or Check, never on the body",
-		b0.send === "unknown" && b1.send === "unknown" && b1.retry && (bEnd === "#send-retry" || bEnd === "#send-check") && bSeen.body === 0, JSON.stringify({ b0, b1, bEnd, bSeen }));
+		b0.send === "unknown" && b0.retry && bAt === "#send-retry" && b1.send === "unknown" && b1.line === "Delivery unknown · sign in, then Check" && b1.retry
+		&& (bEnd === "#send-retry" || bEnd === "#send-check") && bSeen.body === 0, JSON.stringify({ b0, bAt, b1, bEnd, bSeen }));
 	// 2b. The same with the POST held 1.2 s, so the Retry is really out for a while (Check and Retry hidden: "Sending…"): the field
 	// holds the focus meanwhile, and Retry gets it back when the 401 leaves the send unknown again.
 	await ev(`window.__mock.postDelay(1200)`);
-	await d5press("#send-retry"); await wait(500);
+	const cAt = await d5press("#send-retry"); await wait(500);
 	const cMid = await d5act(), cMidState = await ev(`document.querySelector("#composer").dataset.send`);
 	await wait(1600);
 	const cSeen = await d5read(), cEnd = await d5act(), c1 = await t11();
 	check("final review D5 (A11Y-5, R5-A), held stream: while a Retry's POST is out the field holds the focus; the 401 gives it back to Retry; never the body",
-		cMidState === "sending" && cMid === "#prompt" && c1.send === "unknown" && cEnd === "#send-retry" && cSeen.body === 0, JSON.stringify({ cMidState, cMid, c1, cEnd, cSeen }));
+		cAt === "#send-retry" && cMidState === "sending" && cMid === "#prompt" && c1.send === "unknown" && cEnd === "#send-retry" && cSeen.body === 0, JSON.stringify({ cAt, cMidState, cMid, c1, cEnd, cSeen }));
 	// 2c. Typing in the field while that Retry is out: the 401 leaves the focus in the field (the owner is writing; nothing pulls it away).
-	await d5press("#send-retry"); await wait(400);
+	const dAt = await d5press("#send-retry"); await wait(400);
 	await send("Input.insertText", { text: "x" }); await wait(1800);
-	const dSeen = await d5read(), dEnd = await d5act(), dVal = await ev(`document.querySelector("#prompt").value`);
+	const dSeen = await d5read(), dEnd = await d5act(), dVal = await ev(`document.querySelector("#prompt").value`), dState = await ev(`document.querySelector("#composer").dataset.send`);
 	check("final review D5 (A11Y-5), held stream: typing in the field while a Retry is out keeps the focus in the field when the 401 comes back",
-		dEnd === "#prompt" && dVal === "x" && dSeen.body === 0, JSON.stringify({ dEnd, dVal, dSeen }));
+		dAt === "#send-retry" && dState === "unknown" && dEnd === "#prompt" && dVal === "x" && dSeen.body === 0, JSON.stringify({ dAt, dState, dEnd, dVal, dSeen }));
 	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ""; p.dispatchEvent(new Event("input")); return true; })()`);
 	await ev(`(window.__mock.postDelay(0), window.__mock.sendMode("ok"), true)`);
-	// 3. Check pressed from the keyboard; its answer settles the send (accepted), so Check and Retry hide: the field, never the body.
-	await d5press("#send-check");
+	// 3. Check pressed from the keyboard (its own page and held stream, so the send is unknown at the press whatever the run's pace);
+	// its answer settles the send (accepted), so Check and Retry hide: the field, never the body.
+	const e0 = await d5hold("d5 held check");
+	await ev(`window.__mock.sendMode("ok")`);
+	const eAt = await d5press("#send-check");
 	const eOk = await d5until("accepted"); await wait(600);
 	const eSeen = await d5read(), eEnd = await d5act();
 	check("final review D5 (A11Y-5), held stream: Check pressed from the keyboard and then hidden (the send accepted) gives the focus to the field, never the body",
-		eOk && eEnd === "#prompt" && eSeen.body === 0, JSON.stringify({ eOk, eEnd, eSeen }));
+		e0.send === "unknown" && e0.check && eAt === "#send-check" && eOk && eEnd === "#prompt" && eSeen.body === 0, JSON.stringify({ e0, eAt, eOk, eEnd, eSeen }));
 	// 4. The owner moves on while a Retry is out (to the conversation switcher): the accept does not pull the focus back to the field.
-	await d5hold("d5 held moved on");
+	const f0 = await d5hold("d5 held moved on");
 	await ev(`(window.__mock.postDelay(1200), window.__mock.sendMode("ok"), true)`);
-	await d5press("#send-retry"); await wait(400);
+	const fAt = await d5press("#send-retry"); await wait(400);
 	await ev(`(document.querySelector("#conv-switch").focus(), true)`);
 	const fOk = await d5until("accepted"); await wait(600);
 	const fSeen = await d5read(), fEnd = await d5act();
 	await ev(`(window.__mock.postDelay(0), true)`);
 	check("final review D5 (A11Y-5), held stream: focus moved elsewhere while a Retry is out stays there when the send is accepted",
-		fOk && fEnd === "#conv-switch" && fSeen.body === 0, JSON.stringify({ fOk, fEnd, fSeen }));
+		f0.send === "unknown" && fAt === "#send-retry" && fOk && fEnd === "#conv-switch" && fSeen.body === 0, JSON.stringify({ f0, fAt, fOk, fEnd, fSeen }));
+	// 5. A Retry the agent answers "queued" (a busy conversation): Retry hides and Check stays, so the focus goes to Check (the next
+	// control on show), never the body. The first attempt fails on the network (nothing recorded), so the Retry is a new admission.
+	// (Last: it leaves a queued send behind; the next section loads a fresh page.)
+	const g0 = await d5hold("d5 held queued", "network");
+	await ev(`window.__mock.sendMode("queued")`);
+	const gAt = await d5press("#send-retry");
+	const gOk = await d5until("queued"); await wait(600);
+	const gSeen = await d5read(), gEnd = await d5act(), g1 = await t11();
+	await ev(`(window.__mock.sendMode("ok"), true)`);
+	check("final review D5 (A11Y-5), held stream: a Retry answered 'queued' hides Retry and gives the focus to Check, never the body",
+		g0.send === "unknown" && gAt === "#send-retry" && gOk && g1.check && !g1.retry && gEnd === "#send-check" && gSeen.body === 0, JSON.stringify({ g0, gAt, gOk, g1, gEnd, gSeen }));
 	await clearComposer();
 });
 await t3section("final review D5 (A11Y-5, A11Y-8): load earlier keeps its focus; bulk inserts are made under aria-busy", async () => {
