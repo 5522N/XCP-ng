@@ -43,6 +43,17 @@
 // reaches the physical and standard materials, the glass and the fills); scene3d.js loads the add-on only when a level needs it.
 // The loop records every DRAWN frame's time ({ ms, at }, onFrameTimed) for the automatic step-down (scene3d-quality.js qualityStep).
 //
+// Atlas phase 3 Task 9 (§14 P3-5, design 6.1): SELECTIVE BLOOM, at High only and never under reduced motion. Two things may glow: the
+// selection ring and the flow particles, and only they are ever on the BLOOM LAYER (three.js layer 1; the main camera sees layers 0 and
+// 1, so the scene is drawn as before). Nothing of a fault guest is ever on it: a selected fault guest's ring, and the particles of every
+// flow whose route passes a fault guest, are drawn off it. After the scene is drawn, an EffectComposer renders the layer alone into its
+// half-float targets (RenderPass 1: every layer-0 object in one black override material, fog off, so the glowing things stay hidden
+// behind what stands in front of them; RenderPass 2: the layer's objects in their own materials; then UnrealBloomPass), and ONE
+// full-screen quad adds the bloom's blur over the canvas (additive; no OutputPass: the canvas is already tone-mapped, and the quad's
+// basic material converts the linear blur to the canvas's sRGB). The shadow map is frozen during it (never redrawn by the bloom pass).
+// The pass is skipped while nothing on the layer is drawn (no ring, no particles), so bloom never keeps the loop running. setBloomKit
+// hands in the add-on classes; the composer exists only while the level wants bloom (leaving High disposes it).
+//
 // Battery: the loop runs only between start() and stop() (scene3d.js stops it when the tab or the page is hidden), at
 // full rate while the owner interacts or something moves, and at about 30 frames per second otherwise. With reduced
 // motion (prefers-reduced-motion, or the tab's motion switch) there are no particles, rings or tweens, and a frame is
@@ -75,6 +86,12 @@ export function createScene(THREE, mount, hooks) {
 
 	const scene = new THREE.Scene();
 	const camera = new THREE.PerspectiveCamera(30, 1, 0.5, 600);
+	// (Atlas phase 3 Task 9) the main camera sees the bloom layer too (layer 1): the ring and the particles are drawn as before
+	const BLOOM_LAYER = 1;
+	camera.layers.enable(BLOOM_LAYER);
+	// (Task 9) one frame can now be several renders (the scene, the bloom passes, the glow's quad): the draw counts (stats) are reset once
+	// per drawn frame by the loop, so they cover the whole frame at every level
+	renderer.info.autoReset = false;
 	// No colour literals: the fog's and the sky/ground fill's colours are set from the page's tokens by setPalette (canvas,
 	// --grey-0) before the first frame, and the two directional lights keep three.js's default colour, plain white light
 	// (a neutral multiplier, not a palette colour); only their intensities are chosen here.
@@ -90,7 +107,7 @@ export function createScene(THREE, mount, hooks) {
 	const TONE = { aces: THREE.ACESFilmicToneMapping, none: THREE.NoToneMapping };
 	// The level in force, as scene3d-quality.js QUALITY_LEVELS describes it. Until scene3d.js sets one, the scene draws as before this
 	// task: no tone mapping, no shadows, no environment, the physical glass.
-	let Q = { env: false, toneMap: "none", shadows: false, glass: "phys" };
+	let Q = { env: false, toneMap: "none", shadows: false, glass: "phys", bloom: false };
 	// VSM: a variance shadow map blurred over `radius` texels gives the wide, soft falloff of a contact shadow (PCF's radius stays a thin
 	// edge at this map's 30 texels per unit, and r185 deprecates PCFSoftShadowMap with a console warning). Redrawn on demand only.
 	renderer.shadowMap.type = THREE.VSMShadowMap;
@@ -572,7 +589,17 @@ export function createScene(THREE, mount, hooks) {
 	pGeo.setDrawRange(0, 0);
 	const pMat = flat(new THREE.PointsMaterial({ size: 0.42, map: dot, vertexColors: true, transparent: true, depthWrite: false, sizeAttenuation: true, fog: true }));
 	const points = new THREE.Points(pGeo, pMat); points.frustumCulled = false; points.renderOrder = 5;
+	points.name = "flow particles"; // (Atlas phase 3 Task 9: these may glow, on the bloom layer at High)
 	G.flows.add(points);
+	// (Atlas phase 3 Task 9) The particles of a flow whose route passes a FAULT guest: the same look, never on the bloom layer (bloom never
+	// touches a fault). Same material, own buffers.
+	const qGeo = new THREE.BufferGeometry();
+	const qPos = new Float32Array(MAX_PARTS * 3), qCol = new Float32Array(MAX_PARTS * 3);
+	qGeo.setAttribute("position", new THREE.BufferAttribute(qPos, 3)); qGeo.setAttribute("color", new THREE.BufferAttribute(qCol, 3));
+	qGeo.setDrawRange(0, 0);
+	const plainPoints = new THREE.Points(qGeo, pMat); plainPoints.frustumCulled = false; plainPoints.renderOrder = 5;
+	plainPoints.name = "flow particles (no bloom)";
+	G.flows.add(plainPoints);
 	const arrowGeo = new THREE.ConeGeometry(0.11, 0.3, 12).rotateX(Math.PI / 2); // points along +z before orientation
 
 	/** Resolve a flow's route (a list of named stops) into world points. Stops: "agent", "broker", "xo", "host", "sr",
@@ -662,12 +689,23 @@ export function createScene(THREE, mount, hooks) {
 	}
 	const tmp = new V3();
 	let agedN = 0; // (Atlas Task 21) particles drawn from aged flows in the last step, for stats()
+	let qWas = 0;  // (Task 9) plain particles in the last step (their buffers are uploaded only while there are or were some)
+	/** (Atlas phase 3 Task 9) Is any guest named on this flow's route a fault (scene3d-look.js's fault level)? Its particles then stay
+	 *  off the bloom layer. */
+	const ROUTE_VM_STOPS = new Set(["vm", "vmtop", "bus", "spine", "sbxbus"]);
+	function flowTouchesFault(d) {
+		for (const s of d.route ?? []) { const [kind, name] = s.split(/:(.*)/s); if (name && ROUTE_VM_STOPS.has(kind) && isFaultVm(name)) return true; }
+		return false;
+	}
+	const isFaultVm = (name) => vms.get(name)?.st?.look?.faultLevel === "fault";
 	function stepParticles(dt) {
-		let n = 0; agedN = 0;
+		let n = 0, nq = 0; agedN = 0;
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
 			const d = f.def;
 			if (still || !d.rate) { f.parts.length = 0; continue; }
+			// (Task 9) a fault's flow writes into the plain buffers (never bloomed)
+			const plain = flowTouchesFault(d), P = plain ? qPos : pPos, C = plain ? qCol : pCol;
 			const speed = (d.speed ?? 4.5) / f.len;
 			f.acc += dt * d.rate;
 			while (f.acc >= 1) { f.acc -= 1; if (f.parts.length < 60) f.parts.push(0); }
@@ -676,17 +714,22 @@ export function createScene(THREE, mount, hooks) {
 			for (let i = f.parts.length - 1; i >= 0; i--) {
 				const t = (f.parts[i] += dt * speed);
 				if (t >= 1) { f.parts.splice(i, 1); continue; }
-				if (n >= MAX_PARTS) continue;
+				if (n + nq >= MAX_PARTS) continue;
 				along(f, d.reverse ? 1 - t : t, tmp);
-				pPos[n * 3] = tmp.x; pPos[n * 3 + 1] = tmp.y; pPos[n * 3 + 2] = tmp.z;
+				const j = plain ? nq : n;
+				P[j * 3] = tmp.x; P[j * 3 + 1] = tmp.y; P[j * 3 + 2] = tmp.z;
 				const e = Math.min(1, Math.min(t, 1 - t) * 8) * fade; // fade in and out at the ends
-				pCol[n * 3] = c.r * e; pCol[n * 3 + 1] = c.g * e; pCol[n * 3 + 2] = c.b * e;
-				n++; if (d.aged) agedN++;
+				C[j * 3] = c.r * e; C[j * 3 + 1] = c.g * e; C[j * 3 + 2] = c.b * e;
+				if (plain) nq++; else n++;
+				if (d.aged) agedN++;
 			}
 		}
 		pGeo.setDrawRange(0, n);
 		pGeo.attributes.position.needsUpdate = true; pGeo.attributes.color.needsUpdate = true;
-		return n;
+		qGeo.setDrawRange(0, nq);
+		if (nq || qWas) { qGeo.attributes.position.needsUpdate = true; qGeo.attributes.color.needsUpdate = true; }
+		qWas = nq;
+		return n + nq;
 	}
 
 	// ---- transient effects: pulse rings ------------------------------------------------------------------------------
@@ -908,6 +951,7 @@ export function createScene(THREE, mount, hooks) {
 	const SETTLE_RING = new THREE.RingGeometry(0.94, 1, 96).rotateX(-Math.PI / 2); // a fine ring (the old per-guest one was 14 % wide)
 	const selRing = new THREE.Mesh(SETTLE_RING, ringMat), selPool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), poolMat);
 	selRing.renderOrder = 2; selPool.renderOrder = 1; selRing.position.y = 0.05; selPool.position.y = 0.02;
+	selRing.name = "selection ring"; // (Atlas phase 3 Task 9: it may glow, on the bloom layer at High, unless its guest is a fault)
 	const ringFx = new THREE.Group(); ringFx.add(selPool, selRing); ringFx.visible = false; G.fx.add(ringFx);
 	// ringAnim: { t0 } while settling; ringPlays: animated plays so far; ringGuest: the guest the ring last played for (a play is per
 	// selection CHANGE: a component's or a lane's card takes the scene's accent while it is open, and closing it hands the accent back to
@@ -1181,12 +1225,13 @@ export function createScene(THREE, mount, hooks) {
 	 *  material is marked for a rebuild (tone mapping and the shadow count are compiled into the shaders), and the frame log starts
 	 *  again (a level change's recompile and first shadow pass are one-off costs, never "slow frames"). */
 	function setQuality(spec) {
-		Q = { env: Boolean(spec?.env), toneMap: spec?.toneMap === "aces" ? "aces" : "none", shadows: Boolean(spec?.shadows), glass: spec?.glass === "fake" ? "fake" : "phys" };
+		Q = { env: Boolean(spec?.env), toneMap: spec?.toneMap === "aces" ? "aces" : "none", shadows: Boolean(spec?.shadows), glass: spec?.glass === "fake" ? "fake" : "phys", bloom: Boolean(spec?.bloom) };
 		renderer.toneMapping = TONE[Q.toneMap];
 		setGlass(Q.glass);
 		renderer.shadowMap.enabled = Q.shadows; contact.castShadow = Q.shadows; catcher.visible = Q.shadows;
 		if (!Q.shadows && contact.shadow.map) { contact.shadow.map.dispose(); contact.shadow.map = null; }
 		applyEnv();
+		syncBloom(); // (Task 9: built at a level with bloom once the kit is here; disposed at any other)
 		scene.traverse((o) => { for (const m of [].concat(o.material ?? [])) m.needsUpdate = true; });
 		shadowDirty = true; drawnSinceQ = 0; frameLog.length = 0; prevCb = null;
 		kick();
@@ -1201,6 +1246,83 @@ export function createScene(THREE, mount, hooks) {
 		applyEnv();
 		drawnSinceQ = 0; frameLog.length = 0; prevCb = null; // (the bake is a one-off cost, and the next frame must not measure across it)
 		kick();
+	}
+
+	// ---- Atlas phase 3 Task 9 (P3-5, design 6.1): selective bloom ----------------------------------------------------------------
+	// The bloom's settings are the BUILDER's values (no spike figures exist): to be tuned at the final review. threshold 0: everything the
+	// bloom layer holds glows (the layer itself is the selection); the targets are the canvas's CSS size at pixel ratio 1 (the blur needs no
+	// more), half-float (EffectComposer's own default type, HalfFloatType).
+	const BLOOM_STRENGTH = 0.55, BLOOM_RADIUS = 0.35, BLOOM_THRESHOLD = 0, BLOOM_PIXEL_RATIO = 1;
+	const BLACK = new THREE.Color(0, 0, 0); // (the bloom pass's clear and its occluders: no light, so nothing but the layer glows)
+	let bloomKit = null;   // { EffectComposer, RenderPass, UnrealBloomPass } from scene3d-addons.js, once loaded
+	let bloom = null;      // the pipeline while the level wants bloom: { composer, pass, quad, quadScene, quadCam, darkCam, glowCam, dark }
+	let bloomComposers = 0, bloomPasses = 0; // composers built and bloom passes drawn since the scene started (read by the dev test)
+	let bloomOn = false;   // bloom in use this frame (High, the kit loaded, motion allowed)
+	const fogSave = new THREE.Color();
+	/** Build the pipeline (once per stay at High). */
+	function buildBloom() {
+		const { EffectComposer, RenderPass, UnrealBloomPass } = bloomKit;
+		const w = Math.max(1, mount.clientWidth), h = Math.max(1, mount.clientHeight);
+		const composer = new EffectComposer(renderer);
+		composer.renderToScreen = false; // (the glow is added over the canvas by the quad below, never copied to the screen)
+		composer.setPixelRatio(BLOOM_PIXEL_RATIO); composer.setSize(w, h);
+		// RenderPass 1: everything NOT on the bloom layer, in one black material without fog (a fogged black would turn the canvas colour
+		// and glow), cleared to black: the occluders. RenderPass 2: the bloom layer in its own materials, over it (no clear).
+		const dark = new THREE.MeshBasicMaterial({ fog: false }); dark.color.copy(BLACK); dark.toneMapped = false;
+		const darkCam = camera.clone(), glowCam = camera.clone();
+		const occ = new RenderPass(scene, darkCam, dark, BLACK, 1);
+		const glow = new RenderPass(scene, glowCam); glow.clear = false;
+		const pass = new UnrealBloomPass(new THREE.Vector2(w, h), BLOOM_STRENGTH, BLOOM_RADIUS, BLOOM_THRESHOLD);
+		composer.addPass(occ); composer.addPass(glow); composer.addPass(pass);
+		// The glow's quad: the bloom's own blur (the pass's first mip after its composite step: the glow alone, without the sharp objects,
+		// which the canvas already shows), added over the canvas. A basic material: three converts its linear colour to the canvas's sRGB.
+		const qm = new THREE.MeshBasicMaterial({ map: pass.renderTargetsHorizontal[0].texture, blending: THREE.AdditiveBlending, transparent: true, depthTest: false, depthWrite: false, fog: false });
+		qm.toneMapped = false;
+		const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), qm); quad.frustumCulled = false;
+		const quadScene = new THREE.Scene(); quadScene.add(quad);
+		bloom = { composer, pass, quad, quadScene, quadCam: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), darkCam, glowCam, dark };
+		bloomComposers++;
+	}
+	function disposeBloom() {
+		if (!bloom) return;
+		bloom.composer.dispose(); bloom.pass.dispose(); bloom.dark.dispose(); bloom.quad.geometry.dispose(); bloom.quad.material.dispose();
+		bloom = null;
+	}
+	/** Build or dispose the pipeline as the level in force wants it (called by setQuality and setBloomKit). */
+	function syncBloom() { if (Q.bloom && bloomKit && !bloom) buildBloom(); else if (!Q.bloom) disposeBloom(); }
+	/** The add-on classes (scene3d.js, after loadAddons): kept for a later return to High; the composer is built only if the level wants it. */
+	function setBloomKit(kit) {
+		if (!kit || typeof kit.EffectComposer !== "function" || typeof kit.RenderPass !== "function" || typeof kit.UnrealBloomPass !== "function") return;
+		bloomKit = { EffectComposer: kit.EffectComposer, RenderPass: kit.RenderPass, UnrealBloomPass: kit.UnrealBloomPass };
+		syncBloom(); kick();
+	}
+	/** Put the ring and the particles on (or off) the bloom layer for this frame: on only while bloom is in use, the ring never for a fault
+	 *  guest (the fault's own particles are already in the plain buffers). An object on the layer is ONLY on it (the occluder pass, which
+	 *  sees layer 0, then leaves it out); off it, it is only on layer 0. The main camera sees both, so the scene looks the same either way. */
+	function syncBloomLayers() {
+		bloomOn = Boolean(Q.bloom && bloom && !hooks.reducedMotion());
+		const sel = selKey?.startsWith("vm:") ? selKey.slice(3) : null;
+		selRing.layers.set(bloomOn && !(sel && isFaultVm(sel)) ? BLOOM_LAYER : 0);
+		points.layers.set(bloomOn ? BLOOM_LAYER : 0);
+	}
+	/** After the scene is drawn: the bloom of the layer, added over the canvas. Skipped when nothing on the layer is drawn. */
+	function drawBloom() {
+		if (!bloomOn) return;
+		const ringLit = ringFx.visible && selRing.layers.isEnabled(BLOOM_LAYER), partsLit = pGeo.drawRange.count > 0 && points.layers.isEnabled(BLOOM_LAYER);
+		if (!ringLit && !partsLit) return;
+		const b = bloom;
+		b.darkCam.copy(camera); b.darkCam.layers.set(0);
+		b.glowCam.copy(camera); b.glowCam.layers.set(BLOOM_LAYER);
+		// the shadow map is frozen during the bloom pass (the scene's own render has just drawn it, if it was due)
+		renderer.shadowMap.needsUpdate = false;
+		// fog fades into black here (a fogged particle fades out of the glow as it fades out of the scene, never into the canvas colour)
+		fogSave.copy(scene.fog.color); scene.fog.color.copy(BLACK);
+		b.composer.render();
+		scene.fog.color.copy(fogSave);
+		const ac = renderer.autoClear; renderer.autoClear = false;
+		renderer.setRenderTarget(null); renderer.render(b.quadScene, b.quadCam);
+		renderer.autoClear = ac;
+		bloomPasses++;
 	}
 
 	// ---- loop ------------------------------------------------------------------------------------------------------------
@@ -1253,7 +1375,9 @@ export function createScene(THREE, mount, hooks) {
 		if (dirty || moving || interacting || (animate && now - lastDraw >= 32)) {
 			if (Q.shadows && shadowDirty) { markCasters(); renderer.shadowMap.needsUpdate = true; shadowDirty = false; shadowDraws++; }
 			const progs0 = renderer.info.programs?.length ?? 0;
-			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false; drawnTotal++; drawnSinceQ++; locDrawn = locFx.visible;
+			syncBloomLayers(); renderer.info.reset();
+			// (Task 9) the bloom right after the scene: inside the compile bracket, so a frame that compiled its shaders is not recorded
+			applyCamera(); renderer.render(scene, camera); drawBloom(); lastDraw = now; dirty = false; drawnTotal++; drawnSinceQ++; locDrawn = locFx.visible;
 			hooks.onFrame(api);
 			frames++; if (now - fpsT0 > 1000) { fps = (frames * 1000) / (now - fpsT0); frames = 0; fpsT0 = now; }
 			// (Task 8) record the drawn frame, then let scene3d.js judge the quality
@@ -1281,6 +1405,7 @@ export function createScene(THREE, mount, hooks) {
 		if (!w || !h) return;
 		renderer.setSize(w, h, false); canvas.style.width = `${w}px`; canvas.style.height = `${h}px`;
 		camera.aspect = w / h; camera.updateProjectionMatrix();
+		if (bloom) bloom.composer.setSize(w, h); // (Task 9: the bloom's targets follow the canvas; the composer resizes its passes)
 		// (Atlas phase 3 Task 4) a new size re-frames home; the preset in force (if any) is re-applied at once on the new framing, so a
 		// resize (the band growing to full height, a dock opening) never turns Front or Top into Angle, nor moves a camera the owner placed
 		if (L) { fitView(); if (presetNow && !camTween) setPreset(presetNow, 0, true); else if (camTween) camTween.to = presetPose(presetNow) ?? camTween.to; }
@@ -1330,6 +1455,14 @@ export function createScene(THREE, mount, hooks) {
 		kick();
 	}
 
+	/** (Task 9) The bloom as built, for the dev test (read only). */
+	function bloomLook() {
+		const layer = [], vmKeys = new Set();
+		scene.traverse((o) => { if (o !== scene && o.layers.isEnabled(BLOOM_LAYER)) layer.push({ name: o.name || o.type, type: o.type }); });
+		for (const [k, r] of vms) r.g.traverse((o) => { if (o.layers.isEnabled(BLOOM_LAYER)) vmKeys.add(`vm:${k}`); });
+		return { composer: Boolean(bloom), composers: bloomComposers, passes: bloomPasses, active: bloomOn, layer, vms: [...vmKeys], ring: selRing.layers.isEnabled(BLOOM_LAYER),
+			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count } };
+	}
 	const api = {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
 		setDim, locate, // (Atlas phase 3 Task 5)
@@ -1339,6 +1472,7 @@ export function createScene(THREE, mount, hooks) {
 		// (Atlas phase 3 Task 8) the quality level, the environment light, the frame log (read only; reset; dev-test injection) and the
 		// renderer as configured (read only, for the dev test)
 		setQuality, setEnvironment,
+		setBloomKit, // (Atlas phase 3 Task 9)
 		frameLog: () => frameLog,
 		resetFrames: () => { frameLog.length = 0; },
 		injectFrames: (list) => { for (const v of Array.isArray(list) ? list : []) if (Number.isFinite(v) && v >= 0) injected.push(v); kick(); },
@@ -1347,7 +1481,11 @@ export function createScene(THREE, mount, hooks) {
 		qualityLook: () => ({ toneMapping: renderer.toneMapping === THREE.ACESFilmicToneMapping ? "aces" : renderer.toneMapping === THREE.NoToneMapping ? "none" : String(renderer.toneMapping),
 			envSet: scene.environment !== null, envIntensity: scene.environmentIntensity, glass: glassKind, drawnSince: drawnSinceQ,
 			shadows: { enabled: renderer.shadowMap.enabled, cast: contact.castShadow, map: Boolean(contact.shadow.map), catcher: catcher.visible, redraws: shadowDraws,
-				casters: Q.shadows ? [G.comps, G.vms].reduce((n, g) => { g.traverse((o) => { if (o.castShadow) n++; }); return n; }, 0) : 0 } }),
+				casters: Q.shadows ? [G.comps, G.vms].reduce((n, g) => { g.traverse((o) => { if (o.castShadow) n++; }); return n; }, 0) : 0 },
+			// (Task 9) the bloom as built: the composer now, composers built and passes drawn so far, whether it is in use, every object on the
+			// bloom layer (a traverse of the whole scene), the guests with any object on it (always none), the ring on it, the particles drawn
+			// last frame on it and off it (a fault's flows)
+			bloom: bloomLook() }),
 		pickKey: (cx, cy) => pickAt(cx, cy), // (read only: what a click at these page coordinates would pick, for the dev test)
 		layersLook: () => ({ open: Boolean(lay), shown: Boolean(lay) && layShown && layersG.visible, k: lay ? Math.round(lay.k * 1000) / 1000 : null, animating: Boolean(lay?.anim), plays: layPlays, lastMs: layLastMs, keys: lay ? lay.plates.map((p) => p.key) : [] }),
 		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim), drawnVisible: locDrawn }),

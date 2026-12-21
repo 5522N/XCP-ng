@@ -4,8 +4,9 @@
 // Three levels, chosen by the owner in the toolbar ("quality · high / balanced / low", remembered in localStorage atlas.scene.quality)
 // and stepped DOWN by the map itself when frames stay slow:
 //   high      the environment light (three's RoomEnvironment through PMREMGenerator, intensity 0.55), ACES tone mapping, soft contact
-//             shadows under the blocks, the physical (transmission) glass; Task 9's bloom will join here only.
-//   balanced  the same without shadows (P3-5: "shadows and bloom only at High").
+//             shadows under the blocks, the physical (transmission) glass, and (Task 9) the selective bloom on the selection ring and the
+//             flow particles (never on a fault; off under reduced motion).
+//   balanced  the same without shadows or bloom (P3-5: "shadows and bloom only at High").
 //   low       nothing from the add-ons (no environment light, so no add-on is ever requested), no tone mapping, no shadows, and the
 //             cheaper transparent glass. Its lighting is the scene's before this task, but its glass is the lighter shell (before this
 //             task every level drew the physical glass). Headless test runs use it (?quality=low): the design's headless suite runs at
@@ -21,11 +22,12 @@
 export const QUALITIES = Object.freeze(["high", "balanced", "low"]);
 
 /** What each level draws. `toneMap` "aces" = THREE.ACESFilmicToneMapping, "none" = NoToneMapping; `glass` is scene3d-gfx.js setGlass's
- *  kind. `env` true loads the add-ons (scene3d-addons.js) the first time the level is drawn. */
+ *  kind. `env` true loads the add-ons (scene3d-addons.js) the first time the level is drawn. `bloom` (Atlas phase 3 Task 9) builds the
+ *  selective bloom's EffectComposer (scene3d-gfx.js); a level without it never builds one, and leaving High disposes it. */
 export const QUALITY_LEVELS = Object.freeze({
-	high: Object.freeze({ env: true, toneMap: "aces", shadows: true, glass: "phys" }),
-	balanced: Object.freeze({ env: true, toneMap: "aces", shadows: false, glass: "phys" }),
-	low: Object.freeze({ env: false, toneMap: "none", shadows: false, glass: "fake" }),
+	high: Object.freeze({ env: true, toneMap: "aces", shadows: true, glass: "phys", bloom: true }),
+	balanced: Object.freeze({ env: true, toneMap: "aces", shadows: false, glass: "phys", bloom: false }),
+	low: Object.freeze({ env: false, toneMap: "none", shadows: false, glass: "fake", bloom: false }),
 });
 
 /** The environment light's strength (P3-5: "intensity about 0.55"; scene.environmentIntensity). */

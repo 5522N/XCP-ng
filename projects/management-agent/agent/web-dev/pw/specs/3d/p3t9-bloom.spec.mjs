@@ -80,6 +80,7 @@ test("P3 T9: a fault block is never on the bloom layer", mockChecks(
 	const selOk = await select(s3, "web-04");
 	await drive(ev, 5);
 	const bo = await bloom(ev);
+	await s3.shot("p3t9-healthy-beside-fault"); // (ruling T9-3: a healthy neighbour's glow may spill over a fault block; the final review decides)
 	check("P3 T9: a fault block is never on the bloom layer",
 		hi?.level === "high" && faultKeys.length === 2 && !!ff && !!selF && !!selOk
 		&& bf?.composer === true && Array.isArray(bf.vms) && bf.vms.length === 0 && bf.ring === false && bf.parts?.plain > 0 && names(bf).every((n) => n === "flow particles" || n === "selection ring")
@@ -151,4 +152,39 @@ test("P3 T9: reduced motion takes bloom away at High and gives it back", mockChe
 		&& isOff(sys0) && isOff(sys1) && sys1.passes === sys0.passes
 		&& isOn(on2) && on2.passes > sys1.passes,
 		J({ sel, offWord, onWord, on0, off0, off1, on1, sys0, sys1, on2 }).slice(0, 1200));
+});
+
+// Added with the implementation (advisor's review of the plan: the hooks above cannot see pixels, so a wiped or washed-out canvas, or a
+// glow that never reaches the screen, would pass them). The same view at High and then at Balanced (the toolbar's button: the camera,
+// the selection and the data unchanged): round the selected guest's block, High must be BRIGHTER in places (the glow; Balanced has no
+// bloom, and High's only other difference, the contact shadows, only darkens); over the whole stage the two must stay nearly the same.
+// Screenshots are decoded in the page (createImageBitmap of the PNG bytes: no file, no URL) and compared as luminance 0-255.
+test("P3 T9: the glow reaches the screen round the selected ring and nowhere else", mockChecks(
+	"P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)"), async ({ s3, check }) => {
+	const { ev, wait, page } = s3;
+	const hi = await loadAt(s3, "high");
+	await ev(`(document.querySelector("#s3-full")?.click(), true)`); await wait(800); // (full height: the ring at a readable size)
+	const sel = await select(s3, "web-04");
+	await s3.key("Escape"); await page.mouse.move(5, 5); await wait(900); // (no card, no tooltip; the ring has settled)
+	const stage = JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector("#s3-stage").getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top) + 40, width: Math.round(r.width), height: Math.round(r.height) - 40 }; })())`));
+	const at = await s3.blockAt("web-04");
+	const box = at ? { x: Math.round(at.x - 120) - stage.x, y: Math.round(at.y - 70) - stage.y, w: 240, h: 160 } : null;
+	const shotHi = (await page.screenshot({ clip: stage })).toString("base64");
+	await ev(`(document.querySelector("#s3-quality")?.click(), true)`);
+	const bal = await until(wait, async () => { const q = await look(ev); return q?.level === "balanced" && q.gfx?.drawnSince >= 2 ? q : null; }, 8000);
+	await wait(500);
+	const shotBal = (await page.screenshot({ clip: stage })).toString("base64");
+	const cmp = box ? await page.evaluate(async ([a, b, bx]) => {
+		const lum = async (b64) => { const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)); const im = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+			const c = new OffscreenCanvas(im.width, im.height), g = c.getContext("2d"); g.drawImage(im, 0, 0); const d = g.getImageData(0, 0, im.width, im.height).data;
+			const L = new Float32Array(im.width * im.height); for (let i = 0; i < L.length; i++) L[i] = 0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]; return { L, w: im.width, h: im.height }; };
+		const A = await lum(a), B = await lum(b);
+		let brighter = 0, sumAbs = 0, far = 0;
+		for (let y = 0; y < A.h; y++) for (let x = 0; x < A.w; x++) { const i = y * A.w + x, dv = A.L[i] - B.L[i]; sumAbs += Math.abs(dv);
+			const inBox = x >= bx.x && x < bx.x + bx.w && y >= bx.y && y < bx.y + bx.h; if (inBox && dv > 8) brighter++; if (!inBox && Math.abs(dv) > 40) far++; }
+		return { brighter, meanAbs: Math.round((sumAbs / (A.w * A.h)) * 100) / 100, far, w: A.w, h: A.h, same: A.w === B.w && A.h === B.h };
+	}, [shotHi, shotBal, box]) : null;
+	check("P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
+		hi?.level === "high" && !!sel && bal?.level === "balanced" && cmp?.same === true && cmp.brighter >= 40 && cmp.meanAbs < 3 && cmp.far < 0.01 * cmp.w * cmp.h,
+		J({ sel, box, cmp }));
 });

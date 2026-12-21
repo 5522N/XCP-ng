@@ -370,7 +370,7 @@ function mount() {
 const metricText = () => `metric · ${METRIC_WORDS[S.metric].name}`;
 const metricTitle = () => `The blocks' fill: ${METRIC_WORDS[S.metric].name}, ${METRIC_WORDS[S.metric].domain}. Click for the next metric (CPU, memory, net rx, disk write).`;
 // ---- Atlas phase 3 Task 8 (P3-5): the quality setting ---------------------------------------------------------------------------------
-const QUALITY_WHAT = { high: "environment light, tone mapping and soft contact shadows", balanced: "environment light and tone mapping, no shadows", low: "plain lighting, no shadows, lighter glass: the cheapest" };
+const QUALITY_WHAT = { high: "environment light, tone mapping, soft contact shadows and a glow on the selection ring and the flows", balanced: "environment light and tone mapping, no shadows", low: "plain lighting, no shadows, lighter glass: the cheapest" };
 const qualityText = () => `quality · ${S.quality}`;
 const qualityTitle = () => `Map quality: ${S.quality} (${QUALITY_WHAT[S.quality]}). Click for the next (high, balanced, low). The map lowers it by itself when frames stay slow; it never raises it.`;
 /** The toolbar's words for the level and, after an automatic step-down, the note beside it. */
@@ -396,7 +396,8 @@ function applyQuality() {
 	if (spec.env && (S.env === "none" || S.env === "failed")) {
 		S.env = "loading";
 		// (a failed load, or a bake that throws, leaves "failed": the next level change tries again; never an unhandled rejection)
-		loadAddons(THREE_DIR).then((A) => { if (S.gfx !== g) return; g.setEnvironment(A.RoomEnvironment); S.env = "ready"; }).catch(() => { S.env = "failed"; });
+		// (Atlas phase 3 Task 9) the same load hands the scene the bloom's classes; it builds the composer only at a level that wants it
+		loadAddons(THREE_DIR).then((A) => { if (S.gfx !== g) return; g.setEnvironment(A.RoomEnvironment); g.setBloomKit(A); S.env = "ready"; }).catch(() => { S.env = "failed"; });
 	}
 	const st = $("#s3-stage"); if (st) st.dataset.quality = S.quality;
 }
