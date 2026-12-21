@@ -374,6 +374,8 @@ unchanged. No claim of lossless transcript recall.
 recorded HH:MM" instead of a live countdown, and the plan footer reads "was waiting for your decision at the last good read"; a good
 read puts the countdown and the present tense back.
 
+**Status of phase 3 (2026-12-21).** Phase 3 (section 14, with section 15's revisions) is BUILT on the branch `feat/atlas-p3`: Tasks 1 to 10, with Task 9's bloom kept (its cut rule did not trip) and Task 10's stretch built. It is NOT deployed; its final review and Codex review 010 are pending.
+
 ## 14. Phase 3, Environment: scope and the lead's decisions (draft for Codex review 009)
 
 Phase 3 rebuilds the Environment view's map (sections 6.1 and 6.2) on top of phase 1's map, table and dock, which already work
