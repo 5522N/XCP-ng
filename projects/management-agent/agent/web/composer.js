@@ -578,8 +578,9 @@ let boxShown = false;
  *   - otherwise to the next control still on show in the row (`acts`: Check, Retry), e.g. Check while the send is queued;
  *   - none on show (a Retry's POST is out: "Sending…" hides both): to the field, and the place is remembered (`parkedAt`). When that
  *     send comes back unknown or queued (a Retry's 401, ruling R5-A, or another lost reply), the focus goes back to the button it
- *     came from (or the other one on show), but ONLY if it is still in the field, the field's text is unchanged and the
- *     conversation is the same: an owner who started typing or moved elsewhere meanwhile is never pulled away.
+ *     came from (or the other one on show), but ONLY if it is still in the field, the field's text is unchanged, the
+ *     conversation is the same and no click or key reached the field meanwhile (review Minor 1: its pointerdown and keydown clear
+ *     `parkedAt`): an owner who started typing, clicked in the field or moved elsewhere meanwhile is never pulled away.
  * Wording, states and which buttons show are unchanged; this only decides where a dropped focus lands.
  */
 let parkedAt = null; // { conv, id, value } while a Retry's POST is out with the focus parked in the field, else null
@@ -1214,6 +1215,12 @@ export function initComposer() {
 		scheduleSave(conv); grow();
 	});
 	P.addEventListener("focus", grow); // a field shown after it was filled while hidden
+	// (final review D5, review Minor 1: a click or any key in the field while a Retry's POST is out means the owner has taken the
+	// field, even if its text is unchanged (a caret moved, a selection made): the focus parked there is no longer handed back to
+	// Retry when the send comes back unknown; sendRowFocus)
+	const unpark = () => { parkedAt = null; };
+	P.addEventListener("pointerdown", unpark);
+	P.addEventListener("keydown", unpark);
 	$("#send-check").addEventListener("click", () => { if (conv !== null) check(conv); });
 	$("#send-retry").addEventListener("click", () => { if (conv !== null && checks.get(conv) !== true) retry(conv); });
 	// (Task 24: Restore to draft and Edit do the same thing under the same rule; both are kept, as the review's wording asks)
