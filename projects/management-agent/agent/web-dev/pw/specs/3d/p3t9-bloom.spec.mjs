@@ -112,13 +112,21 @@ test("P3 T9: Balanced and Low create no composer", mockChecks(
 	const low = await until(wait, async () => { const q = await look(ev); return q?.level === "low" && q.gfx?.drawnSince >= 1 ? q : null; }, 5000);
 	await drive(ev, 10);
 	const bl = await bloom(ev);
+	// and back to High by the owner's button (Low → High): the composer is rebuilt from the classes already loaded (no second load) and
+	// draws again
+	await ev(`(document.querySelector("#s3-quality")?.click(), true)`);
+	const back = await until(wait, async () => { const q = await look(ev); return q?.level === "high" && q.env === "ready" && q.gfx?.drawnSince >= 1 ? q : null; }, 8000);
+	await ev(`(document.querySelector("#s3-stage").focus(), true)`); await s3.key("Escape"); await wait(200);
+	await select(s3, "web-04"); await drive(ev, 10);
+	const br = await bloom(ev);
 	const none = (b) => b?.composer === false && b.composers === 0 && b.passes === 0;
 	check("P3 T9: Balanced and Low create no composer",
 		out.balanced?.level === "balanced" && none(out.balanced.b) && out.low?.level === "low" && none(out.low.b)
 		&& hi?.level === "high" && bh?.composer === true && bh.composers === 1 && bh.passes > 0
 		&& bal?.level === "balanced" && bb?.composer === false && bb.passes >= bh.passes && bb2?.composer === false && bb2.passes === bb.passes
-		&& low?.level === "low" && bl?.composer === false && bl.composers === 1 && bl.passes === bb2.passes,
-		J({ out, bh, bb, bb2, bl }).slice(0, 900));
+		&& low?.level === "low" && bl?.composer === false && bl.composers === 1 && bl.passes === bb2.passes
+		&& back?.level === "high" && br?.composer === true && br.composers === 2 && br.passes > bl.passes,
+		J({ out, bh, bb, bb2, bl, br }).slice(0, 1100));
 });
 
 // Ruling T9-2 (the design, 6.1, is binding): bloom is OFF under reduced motion, from the map's own motion switch or from the system's
@@ -159,10 +167,15 @@ test("P3 T9: reduced motion takes bloom away at High and gives it back", mockChe
 // the selection and the data unchanged): round the selected guest's block, High must be BRIGHTER in places (the glow; Balanced has no
 // bloom, and High's only other difference, the contact shadows, only darkens); over the whole stage the two must stay nearly the same.
 // Screenshots are decoded in the page (createImageBitmap of the PNG bytes: no file, no URL) and compared as luminance 0-255.
+// Run in the dark AND the light theme: the occluders' black and the fog's black during the pass matter most on a light canvas (a canvas-
+// coloured occluder or fog would bloom the whole stage there), so the name is declared twice.
 test("P3 T9: the glow reaches the screen round the selected ring and nowhere else", mockChecks(
+	"P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
 	"P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)"), async ({ s3, check }) => {
+	test.setTimeout(90_000);
 	const { ev, wait, page } = s3;
-	const hi = await loadAt(s3, "high");
+	for (const theme of ["dark", "light"]) {
+	const hi = await loadAt(s3, "high", `#theme=${theme}&tab=environment`);
 	await ev(`(document.querySelector("#s3-full")?.click(), true)`); await wait(800); // (full height: the ring at a readable size)
 	const sel = await select(s3, "web-04");
 	await s3.key("Escape"); await page.mouse.move(5, 5); await wait(900); // (no card, no tooltip; the ring has settled)
@@ -186,5 +199,6 @@ test("P3 T9: the glow reaches the screen round the selected ring and nowhere els
 	}, [shotHi, shotBal, box]) : null;
 	check("P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
 		hi?.level === "high" && !!sel && bal?.level === "balanced" && cmp?.same === true && cmp.brighter >= 40 && cmp.meanAbs < 3 && cmp.far < 0.01 * cmp.w * cmp.h,
-		J({ sel, box, cmp }));
+		J({ theme, sel, box, cmp }));
+	}
 });

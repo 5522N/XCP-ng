@@ -602,6 +602,9 @@ export function createScene(THREE, mount, hooks) {
 	G.flows.add(plainPoints);
 	const arrowGeo = new THREE.ConeGeometry(0.11, 0.3, 12).rotateX(Math.PI / 2); // points along +z before orientation
 
+	// (Atlas phase 3 Task 9) the route stops that name a guest, and whether a guest is a fault (for the bloom layer)
+	const ROUTE_VM_STOPS = new Set(["vm", "vmtop", "bus", "spine", "sbxbus"]);
+	const isFaultVm = (name) => vms.get(name)?.st?.look?.faultLevel === "fault";
 	/** Resolve a flow's route (a list of named stops) into world points. Stops: "agent", "broker", "xo", "host", "sr",
 	 *  "vault", "vm:<name>", "bus:<name>" (the VM's own bus under it), "spine:<name>" (that bus at the spine), "gate:<name>"
 	 *  (the gateway that serves a sandbox VM), "uplink:<name>" (the right-hand end of the gateway's primary lane), "out". */
@@ -611,14 +614,18 @@ export function createScene(THREE, mount, hooks) {
 		const laneZ = (k) => L.lanes.find((l) => l.key === k)?.z;
 		const hostTop = new V3(L.host.x, L.host.h + 0.3, L.host.z), hostFront = new V3(0, 0.12, L.spine.z0 + 0.05);
 		let prev = null, curGw = null;
+		// (Atlas phase 3 Task 9) every guest the route passes, by name (its stops, the XO guest, the serving gateway): a flow that passes a
+		// fault guest keeps its particles off the bloom layer
+		const touched = new Set();
 		// The gateway that serves a sandbox VM: the one with a NIC on that VM's sandbox lane (else the first one).
-		const gwFor = (v) => L.gateways.map(vmP).find((g) => g?.links?.some((l) => l.lane === v.lane)) ?? vmP(L.gateways[0]);
+		const gwFor = (v) => { const n = L.gateways.find((g) => vmP(g)?.links?.some((l) => l.lane === v.lane)) ?? L.gateways[0]; if (n !== undefined) touched.add(n); return vmP(n); };
 		const push = (v, lift = 0) => { if (!v) return; if (prev && lift) arc(prev, v, lift, 26).slice(1).forEach((q) => pts.push(q)); else pts.push(v); prev = v; };
 		for (const s of stops) {
 			const [kind, name] = s.split(/:(.*)/s);
+			if (name && ROUTE_VM_STOPS.has(kind)) touched.add(name);
 			if (kind === "agent") push(new V3(L.mac.agent.x, 1.3, L.mac.agent.z));
 			else if (kind === "broker") push(new V3(L.mac.broker.x, 1.15, L.mac.broker.z), 0.6);
-			else if (kind === "xo") { const v = L.xo.derived ? vmP(L.xo.vm) : null; push(v ? new V3(v.x, BLOCK.h + 0.4, v.z) : new V3(L.xo.x, 1.5, L.xo.z), 3.2); }
+			else if (kind === "xo") { const v = L.xo.derived ? vmP(L.xo.vm) : null; if (v) touched.add(L.xo.vm); push(v ? new V3(v.x, BLOCK.h + 0.4, v.z) : new V3(L.xo.x, 1.5, L.xo.z), 3.2); }
 			else if (kind === "host") push(prev && prev.y > 0.5 ? hostTop : hostFront, prev && prev.y > 0.5 ? 2.4 : 0);
 			else if (kind === "hostfront") push(hostFront);
 			// (Atlas Task 21) the guests as a whole: the middle of the host's virtual switch, where the lanes meet; never one guest
@@ -634,7 +641,9 @@ export function createScene(THREE, mount, hooks) {
 			else if (kind === "uplink") { const gw = curGw; if (!gw) return null; const z = laneZ(gw.lane); push(new V3(gw.x, 0.12, z), 0.5); push(new V3(L.halfW + 1.5, 0.2, z)); }
 			else if (kind === "out") { const last = pts[pts.length - 1]; if (last) push(new V3(last.x + 3, last.y, last.z)); }
 		}
-		return pts.length >= 2 ? pts : null;
+		if (pts.length < 2) return null;
+		pts.vms = touched; // (read by setFlows into the flow's record)
+		return pts;
 	}
 	function cumulative(pts) { const cum = [0]; for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + pts[i].distanceTo(pts[i - 1])); return cum; }
 	function along(f, t, out) {
@@ -659,7 +668,7 @@ export function createScene(THREE, mount, hooks) {
 			let f = flows.get(d.key);
 			const sig = pts.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)}`).join(";");
 			if (!f) { f = { parts: [], acc: Math.random(), line: null, arrows: null, sig: "" }; flows.set(d.key, f); }
-			f.def = d;
+			f.def = d; f.vms = pts.vms; // (Task 9: the guests the route passes, re-read at every update)
 			if (f.sig !== sig || f.lineRole !== `${d.role}:${d.active}`) {
 				if (f.line) { G.flows.remove(f.line); dropPicks(d.key); f.line.geometry.dispose(); }
 				f.pts = pts; f.cum = cumulative(pts); f.len = f.cum[f.cum.length - 1] || 1; f.sig = sig; f.lineRole = `${d.role}:${d.active}`;
@@ -690,14 +699,9 @@ export function createScene(THREE, mount, hooks) {
 	const tmp = new V3();
 	let agedN = 0; // (Atlas Task 21) particles drawn from aged flows in the last step, for stats()
 	let qWas = 0;  // (Task 9) plain particles in the last step (their buffers are uploaded only while there are or were some)
-	/** (Atlas phase 3 Task 9) Is any guest named on this flow's route a fault (scene3d-look.js's fault level)? Its particles then stay
-	 *  off the bloom layer. */
-	const ROUTE_VM_STOPS = new Set(["vm", "vmtop", "bus", "spine", "sbxbus"]);
-	function flowTouchesFault(d) {
-		for (const s of d.route ?? []) { const [kind, name] = s.split(/:(.*)/s); if (name && ROUTE_VM_STOPS.has(kind) && isFaultVm(name)) return true; }
-		return false;
-	}
-	const isFaultVm = (name) => vms.get(name)?.st?.look?.faultLevel === "fault";
+	/** (Atlas phase 3 Task 9) Does this flow's route pass a fault guest (scene3d-look.js's fault level): one of its guest stops, the XO
+	 *  guest or the gateway serving a sandbox (routePoints records them)? Its particles then stay off the bloom layer. */
+	function flowTouchesFault(f) { if (f.vms) for (const n of f.vms) if (isFaultVm(n)) return true; return false; }
 	function stepParticles(dt) {
 		let n = 0, nq = 0; agedN = 0;
 		const still = hooks.reducedMotion();
@@ -705,7 +709,7 @@ export function createScene(THREE, mount, hooks) {
 			const d = f.def;
 			if (still || !d.rate) { f.parts.length = 0; continue; }
 			// (Task 9) a fault's flow writes into the plain buffers (never bloomed)
-			const plain = flowTouchesFault(d), P = plain ? qPos : pPos, C = plain ? qCol : pCol;
+			const plain = flowTouchesFault(f), P = plain ? qPos : pPos, C = plain ? qCol : pCol;
 			const speed = (d.speed ?? 4.5) / f.len;
 			f.acc += dt * d.rate;
 			while (f.acc >= 1) { f.acc -= 1; if (f.parts.length < 60) f.parts.push(0); }

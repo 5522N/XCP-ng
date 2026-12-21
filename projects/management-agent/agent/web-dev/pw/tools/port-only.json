@@ -43,8 +43,8 @@
     { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 1,
       "name": "P3 T9: reduced motion (the map's switch, then prefers-reduced-motion) takes bloom away at High and motion back on restores it, without a reload",
       "why": "Task 9 ruling 2 (design 6.1 binding): bloom is off under reduced motion, from either source; no bloom pass is drawn while it is on, and motion back on restores it without a reload" },
-    { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 1,
+    { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 2,
       "name": "P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
-      "why": "Task 9 (added with the implementation): the hook checks cannot see pixels; this compares screenshots at High and Balanced of one view, so a glow that never reaches the screen, a wiped canvas or a washed-out one fails" }
+      "why": "Task 9 (added with the implementation): the hook checks cannot see pixels; this compares screenshots at High and Balanced of one view, so a glow that never reaches the screen, a wiped canvas or a washed-out one fails; run in the dark and the light theme (count 2: the black occluders and fog matter most on a light canvas)" }
   ]
 }
