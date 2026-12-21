@@ -1097,6 +1097,253 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	}
 }
 
+// ---- Atlas phase 3 Task 7 (design §14 P3-4, §15 R9-A, R9-B, R9-F; review 009-01, 009-02 and 009-06 retests): Layers and Compare -----
+// Layers opens with key Y on the selected guest (by uuid); four plates separate above the host over 620 ms (reduced motion: at once);
+// each plate's reading has its value, "N of 60 min", its time and age, and "plate: HH:MM · map: HH:MM" only when the map's reading is
+// from another minute; "history not collected", "no samples in this window" and "not read · try again" are worded apart and a
+// measured 0 reads "0"; "Compare with…" then a fleet table click picks the comparison and changes nothing else (selection, Inspector,
+// camera, table scroll, Agent draft); identity is the uuid (same names, a rename); a failed fleet read keeps the plates "unverified";
+// a removal on a good read ends the comparison; an older pair's late reply is ignored; the primary trace is solid and the comparison
+// dashed; blocks and camera never move; the narrow fallback (1120x768 with the dock, 200 % zoom) and the WebGL-failure path give the
+// same readings as a keyboard-reachable table; Compare adds no request to the idle minute; the comparison blue is a role of its own.
+{
+	const J7 = (x) => JSON.stringify(x);
+	const LS = async () => JSON.parse(await ev(`JSON.stringify((() => { const s = window.__mock.sceneStats?.() ?? {}, p = document.querySelector("#s3-layers");
+		const rd = (sel) => [...document.querySelectorAll(sel)].map((e) => ({ plate: e.closest("[data-plate]")?.dataset.plate ?? null, uuid: e.dataset.uuid, role: e.dataset.role, state: e.dataset.state, at: e.dataset.at, mapAt: e.dataset.mapAt, text: e.dataset.reading,
+			times: e.querySelector(".times") && !e.querySelector(".times").hidden ? e.querySelector(".times").textContent : "" }));
+		return { L: s.layers ?? null, camera: s.camera?.matrix ?? null, blocks: (s.blocks ?? []).map((b) => [b.key, b.pose, b.at]), drawn: s.drawn ?? null, sel: window.__mock.selection?.() ?? null, st: window.__mock.layersState?.() ?? null,
+			panel: p ? { hidden: p.hidden, mode: p.dataset.mode ?? null, title: p.querySelector("#s3-layers-title")?.textContent ?? null, note: p.querySelector(".s3-lnote")?.textContent ?? null, status: [...p.querySelectorAll("#s3-layers-status li")].map((l) => l.textContent),
+				platesHidden: p.querySelector("#s3-layers-plates")?.hidden ?? null, tableHidden: p.querySelector("#s3-layers-table")?.hidden ?? null, retry: p.querySelector("#s3-layers-retry") ? !p.querySelector("#s3-layers-retry").hidden : null } : null,
+			plates: rd("#s3-layers-plates .s3-lr"), table: rd("#s3-layers-table .s3-lr"), btn: document.querySelector("#s3-layers-btn")?.getAttribute("aria-pressed") ?? null }; })())`));
+	const hm = (ms) => new Date(Number(ms)).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+	const uuidOf = async (n) => ev(`(window.__mock.sceneStats?.()?.blocks ?? []).find((b) => b.name === ${J7(n)})?.uuid ?? null`);
+	const variant = (u, v) => ev(`(${v === null ? `delete window.__mock.layersVariant.by[${J7(u)}]` : `window.__mock.layersVariant.by[${J7(u)}] = ${J7(v)}`}, true)`);
+	const retry = async (ms = 1800) => { await ev(`window.__mock.layersRetry()`); await wait(ms); };
+	const reread = async (ms = 2500) => { await ev(`(document.dispatchEvent(new Event("vmh:refresh")), true)`); await wait(ms); };
+	const inspT = () => ev(`document.querySelector("#insp-dock #inspector #insp-title")?.textContent ?? null`);
+	const rowAt = async (skip) => JSON.parse(await ev(`JSON.stringify((() => { const sc = document.querySelector("#fleet-scroll")?.getBoundingClientRect(); const skip = ${J7(skip)};
+		const tr = [...document.querySelectorAll("#fleet-body tr.vrow")].find((t) => { const r = t.getBoundingClientRect(); return t.dataset.uuid && !skip.includes(t.dataset.uuid) && sc && r.top >= sc.top + 30 && r.bottom <= sc.bottom - 4 && r.height > 0; });
+		if (!tr) return null; const r = tr.querySelector("td:nth-child(3)")?.getBoundingClientRect() ?? tr.getBoundingClientRect(); return { uuid: tr.dataset.uuid, name: tr.dataset.vm, x: r.left + Math.min(40, r.width / 2), y: r.top + r.height / 2 }; })())`));
+	const pickRow = async (skip) => { await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250); const r = await rowAt(skip); if (r) await click(r.x, r.y); return r; };
+	// (a fresh load; the fixture's state as the earlier sections left it is not relied on)
+	await go(`${base}#theme=dark&tab=environment`, 1500);
+	await ev(`(localStorage.removeItem("vmh-fleet"), localStorage.removeItem("vmh-env-band"), true)`);
+	await go(`${base}#theme=dark&tab=environment`, 4500);
+	// The primary: the first running guest the map has read vm-stats for (one guest per 10 s tick), so its plates can be checked
+	// against the map's own reading ("plate: HH:MM · map: HH:MM"); web-01 when none was read within 40 s.
+	let A = null;
+	for (let i = 0; i < 40 && !A; i++) { A = await ev(`(() => { const s = window.__mock.sceneStats?.() ?? {}; const b = (s.blocks ?? []).find((x) => x.uuid && (s.cached ?? []).includes(x.key) && !/^sbx-/.test(x.name)); return b?.uuid ?? null; })()`); if (!A) await wait(1000); }
+	A ??= await uuidOf("web-01");
+	const nameA = await ev(`(window.__mock.sceneStats?.()?.blocks ?? []).find((b) => b.uuid === ${J7(A)})?.name ?? null`);
+	await ev(`(window.__mock.select({ uuid: ${J7(A)}, name: ${J7(nameA)} }), true)`); await wait(400);
+	await ev(`(document.querySelector("#s3-full")?.click(), true)`); await wait(1800);
+	const before = await LS();
+	await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(1600);
+	const o1 = await LS();
+	check("P3 T7: key Y on the map opens Layers on the selected guest by its uuid: four plates, drawn (plates mode at full height, 1440x900), the button pressed, 'an abstraction, not physical placement'",
+		o1.L?.open === true && o1.L.pair?.a === A && o1.L.pair?.b === null && o1.L.mode === "plates" && o1.L.look?.shown === true && o1.L.look?.keys?.length === 4 && o1.panel?.hidden === false && o1.panel.platesHidden === false && o1.panel.tableHidden === true
+		&& o1.panel.note === "an abstraction, not physical placement" && o1.btn === "true" && o1.L.rects?.every((r) => r && r.x1 - r.x0 >= 140), J7({ L: o1.L && { ...o1.L, traces: undefined }, panel: o1.panel, btn: o1.btn }));
+	check("P3 T7 (P3-4): the plates separate over 620 ms on the motion easing, once, and then stand still",
+		o1.L?.look?.plays === 1 && o1.L.look.lastMs >= 600 && o1.L.look.lastMs <= 1300 && o1.L.look.animating === false && o1.L.look.k === 1, J7(o1.L?.look));
+	{
+		const pr = o1.plates.filter((r) => r.role === "primary");
+		const fmt = /^.+ · \d+ of 60 min · \d\d:\d\d, (under 1|\d+) min old/;
+		const timesOk = pr.every((r) => (r.mapAt && hm(r.mapAt) !== hm(r.at) ? r.times === `plate: ${hm(r.at)} · map: ${hm(r.mapAt)}` : r.times === ""));
+		check("P3 T7 (009-01): each plate shows its reading, 'N of 60 min' and its time and age; 'plate: HH:MM · map: HH:MM' exactly when the map's reading is from another minute",
+			pr.length === 4 && J7(pr.map((r) => r.plate)) === J7(["cpu", "mem", "net", "disk"]) && pr.every((r) => r.uuid === A && r.state === "ok" && fmt.test(r.text)) && timesOk, J7(pr.map((r) => [r.plate, r.text, r.times, r.mapAt ? hm(r.mapAt) : null])));
+	}
+	{ // the map's own reading from another minute: the clock moved on two minutes, the plates read again (their newest sample is now),
+		// while the map's vm-stats sample keeps its time: the plate says both times, and neither is substituted for the other
+		await ev(`window.__mock.shiftClock(125000)`); await retry();
+		const t2 = await LS(), pr = t2.plates.filter((r) => r.role === "primary");
+		check("P3 T7 (009-01): with the map's reading from another minute, every plate says 'plate: HH:MM · map: HH:MM' (each its own time)",
+			pr.length === 4 && pr.every((r) => r.mapAt && hm(r.mapAt) !== hm(r.at) && r.times === `plate: ${hm(r.at)} · map: ${hm(r.mapAt)}` && r.text.endsWith(r.times)), J7(pr.map((r) => [r.plate, r.times, r.mapAt ? hm(r.mapAt) : null])));
+		await ev(`window.__mock.shiftClock(-125000)`); await retry();
+	}
+	check("P3 T7 (R9-F): opening Layers moved no guest and not the camera (block positions and the camera matrix equal)", J7(before.blocks) === J7(o1.blocks) && J7(before.camera) === J7(o1.camera) && Array.isArray(o1.camera), J7({ blocks: J7(before.blocks) === J7(o1.blocks), cam: J7(before.camera) === J7(o1.camera) }));
+	await shot("p3t7-layers-plates");
+	{ // at rest: the separation done, the plates draw no frame of their own: the 1 s clock that refreshes their ages draws nothing (under
+		// reduced motion, no particles; the map's own data redraws, a vm-stats answer or a guard sweep, may add one or two in 5 s)
+		await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(1200);
+		const d0 = (await LS()).drawn; await wait(5000); const d1 = (await LS()).drawn;
+		check("P3 T7: Layers open at rest draws no frame of its own (at most two data redraws in 5 s under reduced motion, never one a second)", typeof d0 === "number" && d1 - d0 <= 2, J7({ d0, d1 }));
+		await send("Emulation.setEmulatedMedia", { features: [] }); await wait(300);
+	}
+	// -- the states worded apart (009-01): a measured 0, a failed read, an empty series on a running guest and on a sandbox ------------
+	await variant(A, "zero"); await retry();
+	const z = await LS();
+	const zc = z.plates.find((r) => r.plate === "cpu" && r.role === "primary"), zn = z.plates.find((r) => r.plate === "net" && r.role === "primary");
+	check("P3 T7 (009-01): a measured 0 shows '0' with its unit (CPU '0 %', network 'rx 0 B/s · tx 0 B/s'), never 'no samples' or 'not read'",
+		/^0 % · 60 of 60 min/.test(zc?.text ?? "") && /^rx 0 B\/s · tx 0 B\/s · 60 of 60 min/.test(zn?.text ?? "") && zc?.state === "ok", J7([zc?.text, zn?.text]));
+	await variant(A, null); await retry();
+	const lastGoodAt = (await LS()).st?.lastGoodAt ?? null;
+	await variant(A, "error"); await retry();
+	const e1 = await LS();
+	const ec = e1.plates.find((r) => r.plate === "cpu" && r.role === "primary");
+	check("P3 T7 (009-01): a failed read says 'not read · try again · last read HH:MM' with a try-again button, and keeps the last good readings (never empty or 0)",
+		e1.panel?.status.includes(`not read · try again · last read ${hm(lastGoodAt)}`) && e1.panel.retry === true && ec?.state === "ok" && /last read \d\d:\d\d/.test(ec?.text ?? ""), J7({ status: e1.panel?.status, retry: e1.panel?.retry, cpu: ec }));
+	await variant(A, null);
+	const reads0 = e1.st?.reads ?? 0;
+	await ev(`(document.querySelector("#s3-layers-retry")?.click(), true)`); await wait(1800);
+	const e2 = await LS();
+	check("P3 T7: 'try again' reads the plates again at once and the readings come back", (e2.st?.reads ?? 0) === reads0 + 1 && !e2.panel?.status.some((t) => /not read/.test(t)) && e2.panel?.retry === false, J7({ reads: [reads0, e2.st?.reads], status: e2.panel?.status }));
+	await variant(A, "uncollected"); await retry();
+	const u1 = await LS();
+	const uc = u1.plates.find((r) => r.plate === "cpu" && r.role === "primary");
+	await variant(A, null);
+	const S1 = await uuidOf("sbx-alpha-01");
+	await variant(S1, "uncollected");
+	await ev(`(window.__mock.select({ uuid: ${J7(S1)}, name: "sbx-alpha-01" }), true)`); await wait(1800);
+	const u2 = await LS();
+	const sc = u2.plates.find((r) => r.plate === "cpu" && r.role === "primary");
+	await variant(S1, null);
+	check("P3 T7 (009-01, ruling T6-N): an empty series reads 'no samples in this window' on a running guest and 'history not collected' on a sandbox (the collector skips it); worded apart from 'not read · try again'",
+		uc?.state === "empty" && uc.text === "no samples in this window" && u2.L?.pair?.a === S1 && sc?.state === "empty" && sc.text === "history not collected" && ec?.text !== uc?.text, J7({ running: uc, sandbox: sc, pair: u2.L?.pair }));
+	// -- Compare (009-02): the pick from the fleet table changes nothing else --------------------------------------------------------
+	await ev(`(window.__mock.select({ uuid: ${J7(A)}, name: ${J7(nameA)} }), true)`); await wait(600);
+	await ev(`(document.querySelector("#s3-full")?.click(), true)`); await wait(1800); // (the band back above the fleet table)
+	await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "a draft the pick must not touch"; p.dispatchEvent(new Event("input", { bubbles: true })); const s = document.querySelector("#fleet-scroll"); s.scrollTop = 40; return true; })()`); await wait(400);
+	const c0 = await LS(); const insp0 = await inspT(), draft0 = await ev(`document.querySelector("#prompt")?.value`), scroll0 = await ev(`document.querySelector("#fleet-scroll")?.scrollTop`);
+	await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(300);
+	const pk = await LS();
+	const X = await rowAt([A]);
+	if (X) await click(X.x, X.y);
+	await wait(1800);
+	const c1 = await LS(); const insp1 = await inspT(), draft1 = await ev(`document.querySelector("#prompt")?.value`), scroll1 = await ev(`document.querySelector("#fleet-scroll")?.scrollTop`);
+	check("P3 T7 (009-02): 'Compare with…' starts a pick (the button pressed, the words say how and that Esc cancels)", pk.L?.pick === true && pk.panel?.status.some((t) => /pick a guest to compare with.*Esc cancels/.test(t)), J7(pk.panel?.status));
+	check("P3 T7 (009-02): 'Compare with…' then a fleet table click: that guest is the comparison (by uuid), and the selection, Inspector, camera, table scroll and Agent draft are unchanged",
+		X !== null && c1.L?.pair?.a === A && c1.L.pair.b === X.uuid && c1.L.pick === false && J7(c1.sel) === J7(c0.sel) && insp1 === insp0 && J7(c1.camera) === J7(c0.camera) && scroll1 === scroll0 && draft1 === draft0 && draft0 === "a draft the pick must not touch"
+		&& c1.table.some((r) => r.role === "comparison" && r.uuid === X.uuid),
+		J7({ X, pair: c1.L?.pair, sel: [c0.sel, c1.sel], insp: [insp0, insp1], cam: J7(c1.camera) === J7(c0.camera), scroll: [scroll0, scroll1], draft: [draft0, draft1] }));
+	check("P3 T7 (R9-F): the primary trace is solid and the comparison dashed on every plate (as painted)",
+		c1.L?.traces?.length === 4 && c1.L.traces.every((p) => p.traces.find((t) => t.role === "primary")?.dash.length === 0 && (p.traces.find((t) => t.role === "comparison")?.dash.length ?? 0) > 0), J7(c1.L?.traces?.map((p) => p.traces.map((t) => [t.role, t.dash]))));
+	check("P3 T7 (R9-F): opening Compare moved no guest and not the camera", J7(c0.blocks) === J7(c1.blocks) && J7(c0.camera) === J7(c1.camera));
+	await shot("p3t7-compare-table");
+	{ // Esc cancels a pending pick, even with the focus in the fleet table; the selection is not cleared and Layers stays
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(200);
+		await ev(`(document.querySelector("#fleet-body tr.vrow")?.focus(), true)`); await key("Escape"); await wait(400);
+		const k1 = await LS();
+		check("P3 T7 (R9-B): Esc cancels the pick (the chain's first step) even from the fleet table: no pick, the pair and the selection kept", k1.L?.pick === false && k1.L.open === true && J7(k1.L.pair) === J7(c1.L.pair) && J7(k1.sel) === J7(c0.sel), J7({ pick: k1.L?.pick, pair: k1.L?.pair, sel: k1.sel }));
+	}
+	// -- replies for an older pair delivered after the new pair's are ignored (review focus 2) ------------------------------------------
+	{
+		const stale0 = (await LS()).st?.stale ?? 0;
+		await ev(`window.__mock.layersDelay([2500, 0])`);
+		const P1 = await pickRow([A, X?.uuid]); await wait(200);
+		const P2 = await pickRow([A, X?.uuid, P1?.uuid]); await wait(3600);
+		const r1 = await LS();
+		check("P3 T7 (review focus 2): a reply for the older pair arriving after the newer pair's is ignored: the plates hold the newer comparison's readings",
+			P1 && P2 && r1.L?.pair?.b === P2.uuid && (r1.st?.stale ?? 0) >= stale0 + 1 && r1.table.filter((r) => r.role === "comparison").every((r) => r.uuid === P2.uuid) && r1.table.some((r) => r.role === "comparison" && r.state === "ok"),
+			J7({ P1: P1?.name, P2: P2?.name, pair: r1.L?.pair, stale: [stale0, r1.st?.stale], cmp: r1.table.filter((r) => r.role === "comparison").map((r) => [r.uuid?.slice(0, 8), r.state]) }));
+		globalThis.__p3t7B = P2;
+	}
+	const B = globalThis.__p3t7B;
+	// -- identity is the uuid: two guests with the same name; a rename keeps the pair --------------------------------------------------
+	if (B) {
+		await ev(`(window.__mock.renameVmUuid(${J7(B.uuid)}, ${J7(nameA)}), true)`); await reread();
+		const n1 = await LS();
+		check("P3 T7 (009-02): two guests named alike are compared by uuid: the pair holds both uuids, each reading carries its own, and the title tells them apart by uuid",
+			n1.L?.pair?.a === A && n1.L.pair.b === B.uuid && n1.table.some((r) => r.uuid === A && r.role === "primary") && n1.table.some((r) => r.uuid === B.uuid && r.role === "comparison")
+			&& (n1.panel?.title ?? "").includes(A.slice(0, 8)) && (n1.panel?.title ?? "").includes(B.uuid.slice(0, 8)), J7({ pair: n1.L?.pair, title: n1.panel?.title }));
+		await ev(`(window.__mock.renameVmUuid(${J7(B.uuid)}, "renamed-t7"), true)`); await reread();
+		const n2 = await LS();
+		check("P3 T7 (R9-B): a rename with the same uuid keeps the pair and shows the new name", n2.L?.pair?.b === B.uuid && /renamed-t7/.test(n2.panel?.title ?? "") && n2.table.some((r) => r.uuid === B.uuid), J7({ pair: n2.L?.pair, title: n2.panel?.title }));
+		// a failed fleet read: unverified, plates kept
+		await ev(`window.__mock.failGet("/api/view/vms", 502)`); await reread(3000);
+		const f1 = await LS();
+		check("P3 T7 (R9-B): a failed fleet read shows 'inventory not read · comparison unverified' and keeps the plates and the pair",
+			f1.panel?.status.includes("inventory not read · comparison unverified") && f1.L?.pair?.b === B.uuid && f1.table.some((r) => r.uuid === B.uuid && r.role === "comparison"), J7({ status: f1.panel?.status, pair: f1.L?.pair }));
+		await ev(`window.__mock.failGet("/api/view/vms", 0)`);
+		// a removal on a good read ends the comparison
+		await ev(`(window.__mock.removeVm("renamed-t7"), true)`); await reread(3000);
+		const g1 = await LS();
+		check("P3 T7 (R9-B): a guest removed on a GOOD fleet read ends the comparison: 'Guest no longer in current inventory', the primary alone",
+			g1.L?.open === true && g1.L.pair?.a === A && g1.L.pair.b === null && g1.panel?.status.includes("renamed-t7: Guest no longer in current inventory") && !g1.panel.status.some((t) => /unverified/.test(t)), J7({ pair: g1.L?.pair, status: g1.panel?.status }));
+	} else check("P3 T7: a comparison guest was picked for the identity checks", false);
+	// -- the narrow fallback (R9-F, 009-06): 1120x768 with the dock open, and 200 % zoom ----------------------------------------------------
+	if (X) { await pickRow([A]); await wait(1500); }
+	for (const [w, hh, dsf, what] of [[1120, 768, 1, "1120x768 with the dock open"], [720, 450, 2, "200 % zoom (1440x900 at a device scale of 2)"]]) {
+		await send("Emulation.setDeviceMetricsOverride", { width: w, height: hh, deviceScaleFactor: dsf, mobile: false }); await wait(2000);
+		const t1 = await LS();
+		const same = t1.plates.length === t1.table.length && t1.plates.every((r) => t1.table.some((q) => q.plate === r.plate && q.uuid === r.uuid && q.text === r.text));
+		let reached = false;
+		await ev(`(document.querySelector("#s3-layers-compare")?.focus(), true)`);
+		for (let i = 0; i < 12 && !reached; i++) { await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", windowsVirtualKeyCode: 9 }); await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", windowsVirtualKeyCode: 9 }); reached = await ev(`!!document.activeElement?.closest?.("#s3-layers-table tr[data-plate]")`); }
+		check(`P3 T7 (009-06): at ${what} the plates give way to the text table, with the same readings, keyboard-reachable (the dock on show)`,
+			t1.L?.mode === "table" && t1.panel?.tableHidden === false && t1.panel.platesHidden === true && t1.L.look?.shown === false && t1.table.length >= 4 && same && reached && (await ev(`document.body.dataset.dock ?? ""`)) !== "",
+			J7({ mode: t1.L?.mode, table: t1.table.length, same, reached, rects: t1.L?.rects?.map((r) => r && r.x1 - r.x0) }));
+		await shot(`p3t7-narrow-${w}`);
+	}
+	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(1500);
+	// -- closing: Esc (the chain's Layers step) from the map; nothing moved -------------------------------------------------------------
+	{
+		await ev(`(document.querySelector("#s3-full")?.click(), true)`); await wait(1800);
+		const b0 = await LS();
+		await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("Escape"); await wait(800);
+		const b1 = await LS();
+		check("P3 T7 (R9-F): Esc on the map closes Layers (a step of the one chain); closing moved no guest and not the camera; the plates are gone",
+			b0.L?.open === true && b1.L?.open === false && b1.panel?.hidden === true && b1.L.look?.open === false && J7(b0.blocks) === J7(b1.blocks) && J7(b0.camera) === J7(b1.camera) && b1.sel?.uuid === A,
+			J7({ open: [b0.L?.open, b1.L?.open], look: b1.L?.look, blocks: J7(b0.blocks) === J7(b1.blocks), cam: J7(b0.camera) === J7(b1.camera), sel: b1.sel }));
+	}
+	// -- reduced motion: the plates stand in their row at once -------------------------------------------------------------------------
+	{
+		await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(400);
+		await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(120);
+		const r1 = await LS();
+		check("P3 T7 (P3-4): under reduced motion the plates show their final state at once (no separation played)",
+			r1.L?.open === true && r1.L.look?.k === 1 && r1.L.look.animating === false && r1.L.look.lastMs === 0 && r1.L.look.plays === 1, J7(r1.L?.look));
+		await key("y"); await wait(300);
+		await send("Emulation.setEmulatedMedia", { features: [] }); await wait(300);
+	}
+	// -- the colour roles (Task 2 M2): the comparison blue is a role of its own, shared with no lane, in every theme ----------------------
+	{
+		const roles = JSON.parse(await ev(`JSON.stringify((() => { const out = {}; const probe = document.body.appendChild(document.createElement("span")); const was = document.documentElement.dataset.theme;
+			for (const t of ["atlas", "dark", "light"]) { document.documentElement.dataset.theme = t; const c = (v) => { probe.style.color = "var(" + v + ")"; return getComputedStyle(probe).color; };
+				out[t] = { compare: c("--compare"), lanes: ["--lane-management", "--lane-external", "--lane-private", "--lane-internal", "--lane-sandbox"].map(c), roles: ["--accent", "--warning", "--error", "--live"].map(c) }; }
+			document.documentElement.dataset.theme = was; probe.remove(); return out; })())`));
+		await wait(400);
+		check("P3 T7 (Task 2 M2): the comparison colour (--compare) is its own role in Atlas, dark and light: no lane, mint, amber, coral or live colour equals it; Atlas's is #A8CFFF",
+			Object.values(roles).every((r) => r.compare && !r.lanes.includes(r.compare) && !r.roles.includes(r.compare)) && roles.atlas.compare === "rgb(168, 207, 255)" && !roles.atlas.lanes.includes("rgb(112, 222, 255)"), J7(roles));
+	}
+	// -- the WebGL-failure path offers the same table ---------------------------------------------------------------------------------
+	{
+		await go(`${base}#theme=dark&tab=fleet`, 2500);
+		await ev(`(() => { const real = HTMLCanvasElement.prototype.getContext; globalThis.__realGetContext = real; HTMLCanvasElement.prototype.getContext = function (kind, ...rest) { return /webgl/i.test(String(kind)) ? null : real.call(this, kind, ...rest); }; return true; })()`);
+		const pB = problems.length;
+		const A2 = await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].find((t) => t.dataset.vm === "web-01")?.dataset.uuid ?? null`);
+		await ev(`(window.__mock.select({ uuid: ${J7(A2)}, name: "web-01" }), true)`);
+		await ev(`(document.activeElement?.blur(), true)`); await key("e"); await wait(3000);
+		await ev(`(document.querySelector("#s3-layers-btn")?.click(), true)`); await wait(2000);
+		const w1 = await LS();
+		for (let i = problems.length - 1; i >= pB; i--) if (/WebGL/i.test(problems[i])) problems.splice(i, 1); // (the forced failure's own report)
+		check("P3 T7 (R9-F): with WebGL failed the Layers button offers the same readings as the text table (four rows, the selected guest's readings, keyboard targets)",
+			(await ev(`!document.querySelector("#s3-stage canvas") && !document.querySelector("#s3-msg").hidden`)) === true && w1.panel?.hidden === false && w1.panel.tableHidden === false && w1.table.length === 4 && w1.table.every((r) => r.uuid === A2 && r.state === "ok")
+			&& (await ev(`[...document.querySelectorAll("#s3-layers-table tbody tr")].every((t) => t.tabIndex === 0)`)) === true, J7({ panel: w1.panel, table: w1.table.map((r) => [r.plate, r.state]) }));
+		await shot("p3t7-webgl-failed-table");
+		await ev(`(HTMLCanvasElement.prototype.getContext = globalThis.__realGetContext, true)`);
+	}
+	// -- the budget (ruling T6-B): Layers and Compare open, a comparison picked 20 s in: at most 30 requests in ANY sliding 60 s window --
+	{
+		// (ui-test's budget load: Atlas, the Agent dock, no running host plan: a running plan's job lines are outside the idle budget, T4-b)
+		await go(`${base}#theme=atlas&tab=environment&dock=agent&running=0`, 4500);
+		const A3 = await uuidOf("web-01");
+		await ev(`(window.__mock.select({ uuid: ${J7(A3)}, name: "web-01" }), document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(1500);
+		await ev(`(window.__mock.calls.length = 0, true)`);
+		const tw0 = Date.now();
+		await wait(20_000); const P = await pickRow([A3]);
+		await wait(Math.max(0, 180_000 - (Date.now() - tw0)));
+		const calls = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.map((c) => [c.at, c.path.split("?")[0]]))`));
+		const starts = [...Array.from({ length: 481 }, (_, k) => tw0 + k * 250), ...calls.map(([t]) => t).filter((t) => t <= tw0 + 120_000)];
+		let mx = 0, at = 0;
+		for (const s0 of starts) { const n = calls.filter(([t]) => t >= s0 && t < s0 + 60_000).length; if (n > mx) { mx = n; at = s0 - tw0; } }
+		const metrics = calls.filter(([, p]) => p === "/api/view/metrics").length;
+		const per = {}; for (const [, p] of calls) per[p] = (per[p] ?? 0) + 1;
+		const st = await LS();
+		check("P3 T7 (ruling T6-B): Layers and Compare open on Environment for 180 s with a comparison picked 20 s in: at most 30 requests in any sliding 60 s window; Compare's pair change is one metrics read, no other request",
+			P !== null && st.L?.pair?.b === P.uuid && mx <= 30 && metrics <= 4 && metrics >= 3, `sliding maximum ${mx} (from +${Math.round(at / 1000)} s) · metrics reads ${metrics} · ${calls.length} calls in 180 s: ${J7(per)}`);
+	}
+}
+
 // Scale: 60 VMs, frame time.
 await go(`${base}#theme=dark&tab=environment&focus=1&vms=60`, 5000);
 check("60 VMs: a label per VM", (await ev(`document.querySelectorAll("#s3-labels .s3-lbl.vm").length`)) === 60);

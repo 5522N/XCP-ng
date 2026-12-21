@@ -576,5 +576,100 @@ if (LD) {
 	}
 }
 
+// ---- Atlas phase 3 Task 7 (design §14 P3-4, §15 R9-A, R9-B, R9-F): the Layers plates' words and traces, web/scene3d-layers.js -------
+// The 009-01 and 009-06 retests at word level: every reading has its value and unit, "N of 60 min", its own time and age, and
+// "plate: HH:MM · map: HH:MM" only when the map's reading is from another minute; a measured 0 is "0"; an empty series is "history not
+// collected" ONLY for a guest the collector skips by rule (not running, a sandbox: ruling T6-N), else "no samples in this window"; a
+// failed read is "not read · try again" and keeps the last good readings marked with their read time; the endings' words (R9-B); the
+// table below 140 px (R9-F); the primary trace solid and the comparison dashed on one domain, broken at every gap.
+let LY = null;
+try { LY = await import("../web/scene3d-layers.js"); } catch (e) { check("T7: scene3d-layers.js loads in Node (pure parts: no DOM, timer or storage at import)", false, String(e?.message ?? e).slice(0, 200)); }
+if (LY && LD) {
+	const { PLATES, readingFor, plateModel, plateMode, paintPlateCanvas, emptyWords, domainFrac, hhmm, COMPARE_DASH, MIN_PLATE_PX, ABSTRACTION_NOTE } = LY;
+	check("T7: PLATES (CPU, memory, network, disk), readingFor, plateModel, plateMode, paintPlateCanvas, emptyWords and domainFrac are exported",
+		J(PLATES?.map((p) => p.key)) === J(["cpu", "mem", "net", "disk"]) && [readingFor, plateModel, plateMode, paintPlateCanvas, emptyWords, domainFrac, hhmm].every(fn) && MIN_PLATE_PX === 140 && ABSTRACTION_NOTE === "an abstraction, not physical placement");
+	const MIN = 60_000, TO = Date.parse("2026-12-19T14:00:00Z"), FROM = TO - 60 * MIN;
+	const UA = "00000000-0000-4000-8000-0000000000a1", UB = "00000000-0000-4000-8000-0000000000b2";
+	const pts = (val, skip = () => false) => Array.from({ length: 60 }, (_, m) => m).filter((m) => !skip(m)).map((m) => [FROM + m * MIN + 10_000, typeof val === "function" ? val(m) : val]);
+	const ser = (points) => ({ state: "ok", step: "raw", ...LD.alignSeries(points, { from: FROM, raw: true }) });
+	const guest = (o = {}) => Object.fromEntries(LD.LAYER_SERIES.map((m) => [m, o[m] ?? ser(pts({ cpu: 12.5, mem_used_mib: 1024, net_rx_bps: 240_000, net_tx_bps: 120_000, disk_read_bps: 600_000, disk_write_bps: 1_100_000 }[m]))]));
+	const read = (guests, ok = true) => ({ token: "t", pair: { a: UA, b: UB }, from: FROM, to: TO, ok, guests });
+	const rowRun = row("web-a", { uuid: UA }, { uuid: UA }), rowSbx = row("sbx-a", { uuid: UB, tags: ["sandbox"] }, { uuid: UB }), rowOff = row("off-a", { uuid: UB, power_state: "Halted" }, { uuid: UB });
+	const NOW7 = TO; // (the newest sample is 50 s old then)
+	const cpu = PLATES[0], mem = PLATES[1], net = PLATES[2];
+	{ // an ok reading: value with unit, coverage, its own time and age
+		const r = readingFor(cpu, read({ [UA]: guest() }), UA, rowRun, null, NOW7);
+		check("T7: an ok CPU reading: the newest value with its unit, '60 of 60 min', and its own time and age ('HH:MM, under 1 min old')",
+			r.state === "ok" && r.value === "12.5 %" && r.coverage === "60 of 60 min" && r.age === `${hhmm(TO - 50_000)}, under 1 min old` && r.times === null && r.text.includes("60 of 60 min"), J(r));
+		const old = readingFor(cpu, read({ [UA]: guest() }), UA, rowRun, null, TO + 3.5 * MIN);
+		check("T7: past three minutes the age is in words ('4 min old')", /4 min old$/.test(old.age ?? ""), old.age);
+	}
+	{ // plate vs map times
+		const same = readingFor(cpu, read({ [UA]: guest() }), UA, rowRun, { at: TO - 20_000, cpu: 1 }, NOW7);
+		const diff = readingFor(cpu, read({ [UA]: guest() }), UA, rowRun, { at: TO + 70_000, cpu: 1 }, NOW7 + 60_000);
+		check("T7: 'plate: HH:MM · map: HH:MM' only when the map's own reading is from another minute (never one substituted for the other)",
+			same.times === null && diff.times === `plate: ${hhmm(TO - 50_000)} · map: ${hhmm(TO + 70_000)}`, J([same.times, diff.times]));
+	}
+	{ // measured 0
+		const z = guest({ cpu: ser(pts(0)), net_rx_bps: ser(pts(0)), net_tx_bps: ser(pts(0)) });
+		const c = readingFor(cpu, read({ [UA]: z }), UA, rowRun, null, NOW7), n = readingFor(net, read({ [UA]: z }), UA, rowRun, null, NOW7);
+		check("T7: a measured 0 reads '0' with its unit ('0 %', 'rx 0 B/s · tx 0 B/s'), and sits at the bottom of the domain (frac 0, not a gap)",
+			c.value === "0 %" && n.value === "rx 0 B/s" && n.second === "tx 0 B/s" && c.frac.every((f) => f === 0), J({ c: c.value, n: [n.value, n.second], f: c.frac.slice(0, 3) }));
+	}
+	{ // empty series: worded by the collector's rule (T6-N)
+		const empty = { ...guest(), cpu: { state: "not-collected", step: "raw", slots: null, coverage: null, newest: null } };
+		const onRun = readingFor(cpu, read({ [UA]: empty }), UA, rowRun, null, NOW7), onSbx = readingFor(cpu, read({ [UA]: empty }), UA, rowSbx, null, NOW7), onOff = readingFor(cpu, read({ [UA]: empty }), UA, rowOff, null, NOW7);
+		const allGaps = readingFor(cpu, read({ [UA]: { ...guest(), cpu: ser([[FROM + 30 * MIN, null]]) } }), UA, rowRun, null, NOW7);
+		const renamed = readingFor(cpu, read({ [UA]: { ...guest(), cpu: { state: "empty-window", slots: null, coverage: null, newest: null } } }), UA, rowSbx, null, NOW7);
+		check("T7 (ruling T6-N): an empty series on a running non-sandbox guest reads 'no samples in this window', never 'history not collected', 0 or 'not read'",
+			onRun.state === "empty" && onRun.value === "no samples in this window" && allGaps.value === "no samples in this window", J([onRun.value, allGaps.value]));
+		check("T7 (ruling T6-N): 'history not collected' only for a guest the collector skips by rule (a sandbox, a halted guest); a renamed empty state is still empty",
+			onSbx.value === "history not collected" && onOff.value === "history not collected" && renamed.value === "history not collected" && emptyWords(null) === "no samples in this window", J([onSbx.value, onOff.value, renamed.value]));
+	}
+	{ // not read, reading, last good kept
+		const nr = readingFor(cpu, null, UA, rowRun, null, NOW7), miss = readingFor(cpu, read({ [UA]: { ...guest(), cpu: { state: "not-read", slots: null, coverage: null, newest: null } } }), UA, rowRun, null, NOW7);
+		const rd = readingFor(cpu, null, UA, rowRun, null, NOW7, { reading: true });
+		check("T7: a failed read is 'not read · try again' (never empty or 0); a pair's first read on its way is 'reading…'", nr.value === "not read · try again" && nr.state === "not-read" && miss.value === "not read · try again" && rd.value === "reading…", J([nr.value, miss.value, rd.value]));
+		const kept = readingFor(cpu, read({ [UA]: guest() }), UA, rowRun, null, NOW7, { stale: true });
+		check("T7: while the newest read failed, the last good reading stays, marked with its read time ('last read HH:MM')", kept.state === "ok" && kept.age.endsWith(`· last read ${hhmm(TO)}`), kept.age);
+	}
+	{ // memory: % of the allocation only when known; units of the other plates
+		const m1 = readingFor(mem, read({ [UA]: guest() }), UA, rowRun, null, NOW7), m2 = readingFor(mem, read({ [UA]: guest() }), UA, row("nomem", { uuid: UA, memory_gib: null }, { uuid: UA }), null, NOW7);
+		check("T7: memory reads MiB used, plus '% of N GiB' only when the fleet model holds the allocation (no trace without it)",
+			m1.value === "1,024 MiB · 25 % of 4 GiB" && m2.value === "1,024 MiB" && m2.frac.every((f) => f === null) && Math.abs(m1.frac[0] - 0.25) < 1e-9, J([m1.value, m2.value]));
+		check("T7: the domains are the map's fixed ones (metricValue): CPU 50 % at 0.5, net rx 125 MB/s at 1 (log), disk write 500 MB/s at 1 (log)",
+			domainFrac("cpu", 50, rowRun) === 0.5 && Math.abs(domainFrac("net", 125e6, rowRun) - 1) < 1e-9 && Math.abs(domainFrac("disk", 500e6, rowRun) - 1) < 1e-9 && domainFrac("net", 0, rowRun) === 0 && domainFrac("cpu", null, rowRun) === null);
+	}
+	{ // plateModel: guests by uuid, statuses
+		const base = { pair: { a: UA, b: UB }, data: read({ [UA]: guest(), [UB]: guest() }), lastGood: null, rowOf: (u) => (u === UA ? rowRun : rowSbx), nameOf: (u) => (u === UA ? "web-a" : "web-a"), shared: () => true, mapSampleOf: () => null, fleetOk: true, note: null, pick: false, now: NOW7 };
+		const m = plateModel(base);
+		check("T7: two guests with the same name are shown apart by their uuid, as primary and comparison, on every plate",
+			m.guests.length === 2 && m.guests[0].label === `web-a · ${UA.slice(0, 8)}` && m.guests[1].label === `web-a · ${UB.slice(0, 8)}` && m.plates.every((p) => p.readings.map((r) => `${r.uuid}/${r.role}`).join() === `${UA}/primary,${UB}/comparison`), J(m.guests));
+		const unv = plateModel({ ...base, fleetOk: false }), gone = plateModel({ ...base, pair: { a: UA, b: null }, note: { name: "web-b" } });
+		const fail = plateModel({ ...base, data: { ...base.data, ok: false, guests: {} }, lastGood: base.data }), first = plateModel({ ...base, data: null });
+		check("T7 (R9-B): a failed fleet read says 'inventory not read · comparison unverified' and keeps the readings; an ended comparison says 'Guest no longer in current inventory'",
+			unv.status.includes("inventory not read · comparison unverified") && unv.plates[0].readings[1].state === "ok" && gone.status.includes("web-b: Guest no longer in current inventory") && gone.guests.length === 1, J([unv.status, gone.status]));
+		check("T7 (R9-A): a failed read keeps the last good readings, says 'not read · try again · last read HH:MM'; a first read on its way says 'reading…'",
+			fail.failed && fail.status.includes(`not read · try again · last read ${hhmm(TO)}`) && fail.plates[0].readings[0].state === "ok" && first.reading && first.plates[0].readings[0].value === "reading…", J([fail.status, first.status]));
+		check("T7: no pair, no plates", plateModel({ ...base, pair: null }).open === false);
+	}
+	{ // plates or table
+		const r = (w) => ({ x0: 10, x1: 10 + w, y0: 60, y1: 120 });
+		check("T7 (R9-F): the table when a plate would be narrower than 140 CSS px, off the free stage, or not drawn; the plates at 140 and over",
+			plateMode([r(150), r(150), r(150), r(150)]) === "plates" && plateMode([r(150), r(139), r(150), r(150)]) === "table" && plateMode([r(140), r(140), r(140), r(140)]) === "plates"
+			&& plateMode(null) === "table" && plateMode([r(150), null, r(150), r(150)]) === "table" && plateMode([r(150), r(150), r(150), r(150)], { x0: 0, y0: 70, x1: 900, y1: 500 }) === "table");
+	}
+	{ // traces: solid primary, dashed comparison, gaps break the line, a lone sample is a dot
+		const ops = [];
+		const ctx = new Proxy({}, { get: (_t, k) => (typeof k === "string" && ["fillRect", "strokeRect", "beginPath", "moveTo", "lineTo", "stroke", "fill", "arc", "setLineDash"].includes(k) ? (...a) => ops.push([k, ...a]) : undefined), set: (_t, k, v) => { ops.push(["=" + String(k), v]); return true; } });
+		const frac = Array.from({ length: 60 }, (_, i) => (i >= 30 && i < 40 ? null : i === 45 ? 0.5 : i === 44 || i === 46 ? null : 0.2));
+		const rec = paintPlateCanvas(ctx, 512, 305, { key: "cpu", readings: [{ role: "primary", frac }, { role: "comparison", frac }] }, { plate: "#000", edge: "#111", grid: "#222", primary: "#eee", compare: "#a8cfff" });
+		const [p, c] = rec.traces;
+		check("T7 (R9-F): the primary trace is solid and the comparison dashed, in the comparison colour", J(p.dash) === "[]" && J(c.dash) === J(COMPARE_DASH) && c.dash.length > 0 && ops.some((o) => o[0] === "=strokeStyle" && o[1] === "#a8cfff"), J(rec));
+		check("T7 (R9-A): a 10-slot gap and a lone sample between gaps break the line: 3 segments and 1 dot per trace, 48 points (lines never join across a gap)",
+			p.segments === 3 && p.dots === 1 && p.points === 48 && c.segments === 3 && c.dots === 1, J(rec));
+	}
+}
+
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);
