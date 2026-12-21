@@ -134,11 +134,14 @@ test("P3 T10: pull a lane forward: one tray rises, the NIC note, the urgent chip
 		p?.key === bk && p.lift === 0.8 && others.length > 0 && others.every(([, y]) => Math.abs(y) < 0.001) && onTray.every((k) => k && Math.abs((p.raised?.[k] ?? 0) - 0.8) < 0.01)
 		&& stays.every((k) => k && !(k in (p.raised ?? {}))) && Object.keys(p.raised ?? {}).length === 3,
 		J({ p, onTray, stays }));
-	const notes = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll(".s3-lbl.vm")].map((b) => ({ n: b.querySelector(".n")?.textContent, nic: b.querySelector(".nic")?.textContent ?? null })).filter((x) => x.nic !== null))`));
+	const notes = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll(".s3-lbl.vm")].map((b) => ({ n: b.querySelector(".n")?.textContent, nic: b.querySelector(".nic")?.textContent ?? null, aria: b.getAttribute("aria-label") ?? "" })).filter((x) => x.nic !== null || /NIC \\d/.test(x.aria)))`));
 	const noteOf = (n) => notes.find((x) => x.n === n)?.nic ?? null;
+	// (fix: the label's aria-label is its accessible name, so the note must be in it too, or a screen reader never hears it)
+	const ariaHas = (n) => (notes.find((x) => x.n === n)?.aria ?? "").includes(noteOf(n) ?? "\u0000");
 	check("P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'NIC 1 · <net> / NIC 2 · <net>' (from data), and a one-NIC guest none",
 		noteOf("web-01") === "NIC 1 · dmz / NIC 2 · backend" && noteOf("db-01") === "NIC 1 · backend / NIC 2 · storage" && noteOf("gw-01") === "NIC 1 · lan / NIC 2 · agents-alpha / NIC 3 · backend"
-		&& noteOf("cache-01") === null && noteOf("orch-01") === null && noteOf("log-01") === null,
+		&& noteOf("cache-01") === null && noteOf("orch-01") === null && noteOf("log-01") === null
+		&& ["web-01", "db-01", "gw-01"].every(ariaHas) && notes.every((x) => x.nic !== null || !/NIC \d/.test(x.aria)),
 		J(notes));
 	// the chip: urgent guests (a fault-level block: coral shell) with no NIC on backend, from the fixture's membership
 	const urgent = (st?.blocks ?? []).filter((b) => b.look?.shellRole === "error").map((b) => b.name), inLane = new Set(membersOf("backend"));
@@ -175,8 +178,10 @@ test("P3 T10: the rise takes 620 ms (motion on) and is at once under reduced mot
 		while (performance.now() - t0 < 900) { await new Promise((r) => requestAnimationFrame(r)); const p = window.__mock.sceneStats?.()?.pull; out.push([Math.round(performance.now() - t0), p?.trays?.["${bk}"] ?? null]); }
 		return JSON.stringify(out); })()`));
 	const mid = samples.filter(([t, y]) => t > 80 && t < 520 && y !== null && y > 0.02 && y < 0.78), end = samples.filter(([t]) => t > 700);
+	// (fix: the duration pinned) it reaches 0.8 (within 0.001) no earlier than 560 ms after the key and stays there: a shorter rise fails
+	const top = samples.find(([, y]) => y !== null && Math.abs(y - 0.8) < 0.001)?.[0] ?? null;
 	check("P3 T10: with motion on the tray is part-way up during the 620 ms rise and at 0.8 after it",
-		mid.length >= 3 && end.length > 0 && end.every(([, y]) => Math.abs(y - 0.8) < 0.01), J({ mid: mid.length, first: samples.slice(0, 4), end: end.slice(-2) }));
+		mid.length >= 3 && end.length > 0 && end.every(([, y]) => Math.abs(y - 0.8) < 0.01) && top !== null && top >= 560 && top <= 800, J({ mid: mid.length, top, first: samples.slice(0, 4), end: end.slice(-2) }));
 	await s3.key("Escape"); await wait(800);
 	// reduced motion: the map's motion switch off, then U: the first drawn frame already shows the final height
 	await ev(`(document.querySelector("#s3-motion").click(), true)`); await wait(300);
