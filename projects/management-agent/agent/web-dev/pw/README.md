@@ -41,19 +41,22 @@ The default is **8** (`playwright.config.mjs`); `--workers=N` or `PW_WORKERS=N` 
 | 15 | 323 s, 320 s | 141 s, 141 s | none |
 
 At the phase 3 head (catch-up 1 included, run from the export described below) both projects took 405 s at 12 workers and
-340 s at 15, and the folder build 149 s and 145 s, with only the four `test.fail` checks failing. No check failed at any count, and the timing-sensitive checks kept the same margins (the 60-VM frame work 4.0-5.1 ms against
-16 ms; the idle budget 25 a minute against 30). A run cannot go below its longest test ("budget: Environment, band shown", 3.4
+340 s at 15, and the folder build 149 s and 145 s, with only the four `test.fail` checks failing. No check failed at any count, and the timing-sensitive checks kept the same margins at 8, 12 and 15 workers: the 60-VM frame
+work 4.0-5.1 ms against 16 ms; the idle budget 25 a minute against 30; richtext's worst reading under its 50 ms limits 37.2-38.3
+ms, and under its 150 ms limits 96.3-103.4 ms (the 150 ms reading rises a little with workers, 97 to 103 ms; the 50 ms one does
+not). A run cannot go below its longest test ("budget: Environment, band shown", 3.4
 minutes of real 60 s windows). About 0.9 GB of memory per worker.
 
-**Recommendation: `--workers=12` for whole-port runs.** It is 25 % faster than 8. 15 workers saved only another 60 s, at 25 %
-more memory and more load on a machine other agents share. Keep 8 as the configured default for runs of a few specs. On the phase
+**Recommendation: 12 workers as the default** (the config still says 8 until the lead changes it). Accuracy was the same at 8,
+12 and 15, and 12 is 25 % faster than 8. 15 saved only another 60 s, at 25 % more memory and more load on a machine other
+agents share; the richtext 150 ms readings were highest there. On the phase
 3 head the Layers budget check reads 29 requests in a minute against its limit of 30; see "Known failures and tight checks".
 
 ## The parity gate
 
 ```sh
 node tools/parity.mjs                                    # the whole port against tools/baseline.json: must end "parity: OK"
-node tools/parity.mjs --range ui-test.mjs:3756-6126 --pw 'ui/p3-'   # one slice (old lines; spec paths relative to specs/)
+node tools/parity.mjs --range ui-test.mjs:3832-6202 --pw 'ui/p3-'   # one slice: P3, in the HEAD's line numbers (3d14cd2); spec paths relative to specs/
 node tools/parity-selftest.mjs                           # the gate's own proof (no browser)
 ```
 
@@ -68,8 +71,10 @@ node tools/parity-selftest.mjs                           # the gate's own proof 
 - **Port-only checks** are checks the port adds beside a kept original, such as a strengthened one. They are listed in
   `tools/port-only.json` (name, spec, count, why). They are never EXTRA, and in a whole-port check each must be declared exactly
   `count` times.
-- The package ranges in PORTING.md are pinned to 142db0a. At the phase 3 head, ui-test lines after 1995 move down by 76, and
-  scene3d-test lines after 908 move too. Use the head's own line numbers with `--range` against the current baseline.
+- `--range` selects by the OLD line as the baseline records it. The current baseline is at 3d14cd2, so ranges use that commit's
+  line numbers; PORTING.md's package tables use the base 142db0a's. Between the two, ui-test lines after 1995 move down by 76
+  (P3 is 3756-6126 at base, 3832-6202 at the head) and scene3d-test lines after 908 move too. With a base range against the
+  current baseline the tool reports MISSING and OUTSIDE that are not real.
 
 ### When a builder adds or changes old checks
 

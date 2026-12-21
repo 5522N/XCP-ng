@@ -108,7 +108,7 @@ Both projects drive the installed Google Chrome: no browser download is needed. 
 
 ```sh
 node tools/parity.mjs                                                      # the whole port against tools/baseline.json
-node tools/parity.mjs --range ui-test.mjs:3756-6126 --pw 'ui/p3-'          # package 3's slice
+node tools/parity.mjs --range ui-test.mjs:3832-6202 --pw 'ui/p3-'          # package 3's slice, in the CURRENT baseline's lines (3d14cd2)
 node tools/parity-selftest.mjs                                             # the gate's own proof (no browser)
 ```
 
@@ -126,7 +126,10 @@ check `mock-up: no exceptions or console errors` is never OUTSIDE (every mock-up
 whole-port total. `tools/parity-selftest.mjs` shows the gate failing on a dropped loop variant, a renamed check, missing page tests and a
 check ported into the wrong package, and passing an exact port.
 
-**The baseline is pinned** to the old suites as last changed at 142db0a (this branch's base is dfd9347). Phase 3 builders
+**Since stage 3 the baseline is at the phase 3 head 3d14cd2** (1,096 entries; README.md "The parity gate"), and `--range` takes
+that commit's line numbers. The rest of this section, the "Baseline" section and the package tables below are in the BASE
+numbering (142db0a), valid with `tools/baseline-base-142db0a.json`. (Stage 1's text follows.) **The baseline was pinned** to the
+old suites as last changed at 142db0a (this branch's base is dfd9347). Phase 3 builders
 are still adding checks to `scene3d-test.mjs` (and may to `ui-test.mjs`): after a rebase that changes the old suites, rerun
 them (copies with their fixed ports moved), regenerate with `node tools/parity.mjs --write-baseline --log ui=<ui log>
 --log ui:richtext-page-test.mjs=<log> --log ui:chartblock-page-test.mjs=<log> --log 3d=<3d log>`, and re-derive the
@@ -177,7 +180,9 @@ twelve phases. Load is the 1-minute `uptime` average at start and end (other age
   11 min (8 workers), 8.7 min (12) or 7.7 min (15) here.
 - No check failed at a higher worker count, so no check needed a rerun alone. The load-sensitive margins did not move: the 60-VM
   frame work 4.65-5.07 ms (limit 16) in phase A and 3.99-4.58 ms in phase B at every count; the budget windows 25 a minute (limit 30)
-  in all six runs; richtext's 50/150 ms limits and the 60 s windows passed in every run.
+  in all six runs; richtext's worst reading under its 50 ms limits 37.2-38.3 ms at every count, under its 150 ms limits 96.3-96.9 ms
+  (8 workers), 98.6-100.5 (12) and 99.7-103.4 (15).
+- The old runners' times are measured (ui-test 59 min, scene3d-test 11 min) except the two page tests' "about 1 min", an estimate.
 - Phase A's floor is its longest test, "budget: Environment, band shown" (3.4 min of real 60 s windows); phase B's is the 3D
   simulation and Codex 004-04 tests (about 1.4 min each). More workers cannot go below them.
 
