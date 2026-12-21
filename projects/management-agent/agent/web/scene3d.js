@@ -160,7 +160,7 @@ const S = {
 	conn: null, focus: null, focusSig: "",
 	// (Atlas phase 3 Task 10) lane: the key ("net:<uuid>") of the lane the owner pulled forward, or null. Only the owner sets it (key U,
 	// the lane card's toggle); Esc, × or the toggle again puts it back; a SUCCESSFUL fleet read that no longer holds its network ends it.
-	lane: null,
+	lane: null, nic: new Map(), // (nic: each label's NIC note while its lane is pulled, by label key; read by vmAria)
 	// (Atlas phase 3 Task 6, R9-B) Layers' reads: open; pair { a, b } (uuids: the primary and the comparison, or null); token: the
 	// newest request's (scene3d-layers-data.js layersRequest), the only one whose reply is taken; data: the newest accepted reply
 	// (good or failed), lastGood: the newest good one (a failed read keeps it, with its read time, for "not read · try again"); at:
@@ -520,6 +520,13 @@ function setConnections(id) {
 	const r = S.conn ? fleet.rows.find((x) => sceneId(x) === S.conn) : null;
 	const live = $("#s3-live"); if (live) live.textContent = r ? `Showing the connections of ${r.name}: other guests dimmed.` : "Connections no longer shown.";
 }
+/** A guest label's accessible name: its own words (S.desc), the figures' note (Task 21: statsNote) and, while its lane is pulled, its NIC
+ *  note (Task 10). null for a label with no words yet. */
+function vmAria(key) {
+	if (!S.desc.has(key)) return null;
+	const nic = S.nic.get(key);
+	return `${S.desc.get(key)}${statsNote(S.rowBySid?.get(key.slice(3)))}${nic ? `; network cards: ${nic}` : ""}`;
+}
 /** Toggle Show connections on a guest (the card's button, key O). */
 const toggleConnections = (id) => setConnections(S.conn === id ? null : id);
 // ---- Atlas phase 3 Task 10: pull a lane forward ------------------------------------------------------------------------------------------
@@ -561,6 +568,9 @@ function syncNicNotes(f) {
 		const id = k.slice(3), r = S.lane && f?.modes?.includes("lane") && f.inFocus.has(id) ? S.rowBySid?.get(id) ?? fleet.rows.find((x) => sceneId(x) === id) : null;
 		const note = r ? nicNote(r, fleet.networks ?? []) : "";
 		let el = b.querySelector(":scope > .nic");
+		// the accessible name (aria-label overrides the content, so the note goes there too: vmAria, which paintAges also writes)
+		if (note) S.nic.set(k, note); else S.nic.delete(k);
+		const aria = vmAria(k); if (aria !== null && b.getAttribute("aria-label") !== aria) b.setAttribute("aria-label", aria);
 		if (!note) { if (el) { el.remove(); S.gfx?.kick(); } continue; }
 		if (!el) { el = h("span", { class: "nic" }); b.append(el); S.gfx?.kick(); }
 		if (el.textContent !== note) el.textContent = note;
@@ -1251,7 +1261,7 @@ function paintAges() {
 		// sample exists keeps its age too, as its block state does)
 		const word = st && !st.none ? ageWords(st) : "";
 		// (Task 21: the accessible name carries the same note as the hover tooltip, live)
-		const aria = S.desc.has(key) ? `${S.desc.get(key)}${statsNote(r)}` : null;
+		const aria = vmAria(key);
 		if (aria !== null && b.getAttribute("aria-label") !== aria) b.setAttribute("aria-label", aria);
 		const a = b.querySelector(".m > .age"), sep = b.querySelector(".m > .sep-age");
 		if (a && a.textContent !== word) a.textContent = word;

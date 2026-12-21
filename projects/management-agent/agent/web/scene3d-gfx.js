@@ -592,8 +592,11 @@ export function createScene(THREE, mount, hooks) {
 	// RATE_BANDS), so the buffers hold the heads AND their trails; past the cap a point is simply not drawn (as before)
 	const MAX_PARTS = 8000;
 	const pGeo = new THREE.BufferGeometry();
-	const pPos = new Float32Array(MAX_PARTS * 3), pCol = new Float32Array(MAX_PARTS * 3);
-	pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3)); pGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 3));
+	// (Atlas phase 3 Task 10) RGBA vertex colours: a head is drawn as before (its colour faded, alpha 1); a TRAIL point keeps its flow's
+	// colour and fades by its alpha, so it fades towards nothing in every theme (additive blending in dark themes, normal blending in
+	// light themes, where a colour faded towards black would draw dark dots) and in the bloom's glow pass alike
+	const pPos = new Float32Array(MAX_PARTS * 3), pCol = new Float32Array(MAX_PARTS * 4);
+	pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3)); pGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 4));
 	pGeo.setDrawRange(0, 0);
 	const pMat = flat(new THREE.PointsMaterial({ size: 0.42, map: dot, vertexColors: true, transparent: true, depthWrite: false, sizeAttenuation: true, fog: true }));
 	const points = new THREE.Points(pGeo, pMat); points.frustumCulled = false; points.renderOrder = 5;
@@ -602,8 +605,8 @@ export function createScene(THREE, mount, hooks) {
 	// (Atlas phase 3 Task 9) The particles of a flow whose route passes a FAULT guest: the same look, never on the bloom layer (bloom never
 	// touches a fault). Same material, own buffers.
 	const qGeo = new THREE.BufferGeometry();
-	const qPos = new Float32Array(MAX_PARTS * 3), qCol = new Float32Array(MAX_PARTS * 3);
-	qGeo.setAttribute("position", new THREE.BufferAttribute(qPos, 3)); qGeo.setAttribute("color", new THREE.BufferAttribute(qCol, 3));
+	const qPos = new Float32Array(MAX_PARTS * 3), qCol = new Float32Array(MAX_PARTS * 4);
+	qGeo.setAttribute("position", new THREE.BufferAttribute(qPos, 3)); qGeo.setAttribute("color", new THREE.BufferAttribute(qCol, 4));
 	qGeo.setDrawRange(0, 0);
 	const plainPoints = new THREE.Points(qGeo, pMat); plainPoints.frustumCulled = false; plainPoints.renderOrder = 5;
 	plainPoints.name = "flow particles (no bloom)";
@@ -739,26 +742,28 @@ export function createScene(THREE, mount, hooks) {
 				const t = (f.parts[i] += dt * speed);
 				if (t >= 1) { f.parts.splice(i, 1); continue; }
 				if (n + nq >= MAX_PARTS) continue;
+				// (Task 10) the trail FIRST, tail to head: where this particle was nTrail..1 steps ago along the same path (never before the
+				// path's start), each dimmer towards the tail, so the head, written last, is drawn over its own trail. Into the SAME buffers as
+				// its head, so the fault rule (plain, never bloomed) holds for the trail too. A trail point fades towards NOTHING: with additive
+				// blending (dark themes) and normal blending (light themes) alike, by its alpha (the RGBA colours above), never a dark dot.
+				for (let s = nTrail; s >= 1; s--) {
+					const tt = t - s * TRAIL_STEP_S * speed;
+					if (tt <= 0 || n + nq >= MAX_PARTS - 1) continue;
+					along(f, d.reverse ? 1 - tt : tt, tmp);
+					const q = plain ? nq : n, et = Math.min(1, Math.min(tt, 1 - tt) * 8) * fade * TRAIL_FADE * (1 - s / (nTrail + 1));
+					P[q * 3] = tmp.x; P[q * 3 + 1] = tmp.y + lift; P[q * 3 + 2] = tmp.z;
+					C[q * 4] = c.r; C[q * 4 + 1] = c.g; C[q * 4 + 2] = c.b; C[q * 4 + 3] = et;
+					if (plain) nq++; else n++;
+					fTrail++; trailN++;
+				}
 				along(f, d.reverse ? 1 - t : t, tmp);
 				const j = plain ? nq : n;
 				P[j * 3] = tmp.x; P[j * 3 + 1] = tmp.y + lift; P[j * 3 + 2] = tmp.z;
 				const e = Math.min(1, Math.min(t, 1 - t) * 8) * fade; // fade in and out at the ends
-				C[j * 3] = c.r * e; C[j * 3 + 1] = c.g * e; C[j * 3 + 2] = c.b * e;
+				C[j * 4] = c.r * e; C[j * 4 + 1] = c.g * e; C[j * 4 + 2] = c.b * e; C[j * 4 + 3] = 1;
 				if (plain) nq++; else { n++; headN++; }
 				fHeads++;
 				if (d.aged) agedN++;
-				// (Task 10) the trail: where this particle was 1..nTrail steps ago along the same path (never before the path's start), each
-				// dimmer; into the SAME buffers as its head, so the fault rule (plain, never bloomed) holds for the trail too
-				for (let s = 1; s <= nTrail; s++) {
-					const tt = t - s * TRAIL_STEP_S * speed;
-					if (tt <= 0 || n + nq >= MAX_PARTS) break;
-					along(f, d.reverse ? 1 - tt : tt, tmp);
-					const q = plain ? nq : n, et = Math.min(1, Math.min(tt, 1 - tt) * 8) * fade * TRAIL_FADE * (1 - s / (nTrail + 1));
-					P[q * 3] = tmp.x; P[q * 3 + 1] = tmp.y + lift; P[q * 3 + 2] = tmp.z;
-					C[q * 3] = c.r * et; C[q * 3 + 1] = c.g * et; C[q * 3 + 2] = c.b * et;
-					if (plain) nq++; else n++;
-					fTrail++; trailN++;
-				}
 			}
 			if (fHeads || fTrail) trailRec.push({ key: d.key, heads: fHeads, trail: fTrail });
 		}
