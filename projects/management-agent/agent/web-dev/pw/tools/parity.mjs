@@ -13,6 +13,7 @@
 //   node tools/parity.mjs --log ui=<ui log> --log ui:richtext-page-test.mjs=<log> --log 3d=<3d log>   counts per site from logs
 //   node tools/parity.mjs --write-baseline --log …          (re)write tools/baseline.json from full old-run logs, one --log per
 //                                                           suite; refuses a log line that matches no check site
+//   --old <web-dev dir> --head <hash>  (with --write-baseline or --static) the old suites of another commit, exported to <dir>
 //   --list-json <file>  read a saved `playwright test --list --reporter=json` instead of running it; --verbose (static/log modes)
 //
 // OLD SIDE. The old suites are parsed statically: every `check(` and `styleCheck(` call whose first argument is a string
@@ -27,6 +28,8 @@
 // Names that start "pw self-test:" are the framework's own and are left out. The mock-up's "no exceptions or console errors"
 // is asserted per test in the port (it was once per run): it needs at least one, never "too many", counts once towards the
 // port's total, and is never OUTSIDE a slice (every mock-up test of every package declares it).
+//
+// PORT-ONLY (tools/port-only.json): checks the port ADDS beside a kept original (a strengthened check); never EXTRA or OUTSIDE.
 //
 // REPORT (baseline mode): MISSING (never declared), SHORT (declared fewer times than printed), OVER (more; only when the
 // slice's specs are selected with --pw, or no --range), EXTRA (a name the old run never printed), OUTSIDE (with --range and
@@ -51,6 +54,10 @@ const opt = (k) => { const out = []; for (let i = 0; i < args.length; i++) if (a
 // matched against THAT suite's sites only: the page tests and ui-test share some names (Task 15 runs the richtext checks again).
 const LOGS = opt("--log").map((l) => { const m = /^(ui|3d)(?::([\w.-]+\.mjs))?=(.+)$/.exec(l); if (!m) throw new Error(`--log <ui|3d>[:<suite.mjs>]=<file> (got ${l})`); return { project: m[1], suite: m[2] ?? (m[1] === "ui" ? "ui-test.mjs" : "scene3d-test.mjs"), file: m[3] }; }), RANGES = opt("--range").map((r) => { const m = /^(.+):(\d+)-(\d+)$/.exec(r); if (!m) throw new Error(`--range file:from-to (got ${r})`); return { file: m[1], from: +m[2], to: +m[3] }; });
 const PWF = opt("--pw").map((s) => new RegExp(s)), LIST = opt("--list-json")[0], VERBOSE = args.includes("--verbose");
+// --old <dir>: read the old suites from <dir> (a web-dev folder exported from another commit, e.g. `git archive <hash>`) instead of
+// this checkout's web-dev; --head <hash>: the commit those suites come from, stamped into the baseline (default: the last commit
+// that changed them here). Both serve a catch-up: the baseline regenerated at a later head of the branch the port follows.
+const OLD = opt("--old")[0] ?? DEV, HEAD = opt("--head")[0];
 
 // ---- old side: a small scanner for the first argument of check( -----------------------------------------------------------
 /** Read a JS string literal starting at s[i] (quote, apostrophe or backtick). Returns { parts, end } where parts alternate
@@ -89,7 +96,7 @@ const reEsc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Every check site of one old suite: { file, line, name|null, re|null, failureOnly }. */
 function sitesOf(file) {
-	const src = readFileSync(join(DEV, file), "utf8");
+	const src = readFileSync(join(OLD, file), "utf8");
 	const out = [];
 	const lineAt = (idx) => src.slice(0, idx).split("\n").length;
 	for (const m of src.matchAll(/(?<![\w.$])(check|styleCheck)\(\s*/g)) {
@@ -163,10 +170,10 @@ if (args.includes("--write-baseline")) {
 		}
 	}
 	for (const u of unknown) console.log(`unknown log line: ${u}`);
-	for (const [project, files] of Object.entries(SUITES)) for (const s of files.filter((f) => existsSync(join(DEV, f))).flatMap(sitesOf)) if (!s.failureOnly && !printed.has(`${s.file}:${s.line}`)) console.log(`note: never printed by the logs: ${s.file}:${s.line} · ${s.display.slice(0, 120)}`);
+	for (const [project, files] of Object.entries(SUITES)) for (const s of files.filter((f) => existsSync(join(OLD, f))).flatMap(sitesOf)) if (!s.failureOnly && !printed.has(`${s.file}:${s.line}`)) console.log(`note: never printed by the logs: ${s.file}:${s.line} · ${s.display.slice(0, 120)}`);
 	if (unknown.length) { console.log("baseline NOT written: unknown lines"); process.exit(1); }
 	// The commit that last changed the old suites: the ranges and names are pinned to it (a rebase that changes them needs a new baseline).
-	const base = execFileSync("git", ["log", "-1", "--format=%h", "--", ...Object.values(SUITES).flat().map((f) => join(DEV, f))], { cwd: PW, encoding: "utf8" }).trim();
+	const base = HEAD ?? execFileSync("git", ["log", "-1", "--format=%h", "--", ...Object.values(SUITES).flat().map((f) => join(DEV, f))], { cwd: PW, encoding: "utf8" }).trim();
 	writeFileSync(BASELINE, JSON.stringify({ note: "The names a full old run printed (tools/parity.mjs --write-baseline); regenerate after the old suites change (a rebase).", head: base, logs: LOGS.map((l) => `${l.project}:${l.suite}=${basename(l.file)}`), counts: Object.fromEntries(Object.keys(SUITES).map((p) => [p, entries.filter((e) => e.project === p).length])), entries }, null, 0).replace(/\},\{/g, "},\n{") + "\n");
 	console.log(`baseline written: ${entries.length} entries (${Object.keys(SUITES).map((p) => `${p} ${entries.filter((e) => e.project === p).length}`).join(", ")}) → ${BASELINE}`);
 	process.exit(0);
@@ -180,7 +187,11 @@ const bump = (m, k, n = 1) => m.set(k, (m.get(k) ?? 0) + n);
 if (useBaseline) {
 	// EXACT names as a multiset: each printed name must be declared as often as the old run printed it (loop variants included).
 	const B = JSON.parse(readFileSync(BASELINE, "utf8"));
-	const tot = { want: 0, ported: 0, kinds: {} }; // the summary line over both projects
+	const tot = { want: 0, ported: 0, kinds: {}, portOnly: 0 }; // the summary line over both projects
+	// Port-only checks (tools/port-only.json): names the port adds that no old line prints (a strengthened check beside a kept
+	// original). Never EXTRA or OUTSIDE; with no --range each must be declared exactly `count` times (PORT-ONLY otherwise).
+	const PO_FILE = join(PW, "tools", "port-only.json");
+	const PO = existsSync(PO_FILE) ? JSON.parse(readFileSync(PO_FILE, "utf8")).entries : [];
 	for (const project of Object.keys(SUITES)) {
 		const ents = B.entries.filter((e) => e.project === project);
 		const inR = (e) => !RANGES.length || RANGES.some((r) => basename(r.file) === e.file && e.line >= r.from && e.line <= r.to);
@@ -198,8 +209,16 @@ if (useBaseline) {
 			else if (got < need && !perTest) out.push(`   SHORT   ${at} · ${n} · declared ${got}, printed ${need}`);
 			else if (strict && got > need && !perTest) out.push(`   OVER    ${at} · ${n} · declared ${got}, printed ${need} (${haveAt.get(n).join(", ")})`);
 		}
+		const po = PO.filter((e) => e.project === project);
+		for (const e of po) {
+			const got = have.get(e.name) ?? 0;
+			if (B.entries.some((b) => b.project === project && b.name === e.name)) out.push(`   PORT-ONLY ${e.spec} · ${e.name} · the old run prints this name: take it out of tools/port-only.json`);
+			else if (!RANGES.length && got !== e.count) out.push(`   PORT-ONLY ${e.spec} · ${e.name} · declared ${got}, listed ${e.count}`);
+			else tot.portOnly += got;
+		}
 		for (const [n] of have) {
 			if (wantR.has(n)) continue;
+			if (po.some((e) => e.name === n)) continue;
 			if (!wantAll.has(n)) out.push(`   EXTRA   ${haveAt.get(n).join(", ")} · ${n} (the old run printed no such name)`);
 			// The framework's per-test check (PER_TEST) is declared by EVERY mock-up test, whatever its range: it is never
 			// "outside" a slice. In a whole-port run (no --range) it is in wantR and counted exactly once above (min(got, need)).
@@ -214,12 +233,12 @@ if (useBaseline) {
 		for (const l of out) { const k = l.trim().split(" ")[0].toLowerCase(); tot.kinds[k] = (tot.kinds[k] ?? 0) + 1; }
 	}
 	const fmt = (x) => x.toLocaleString("en-GB");
-	console.log(`parity: ${RANGES.length ? "slice" : "whole port"} ${fmt(tot.ported)} of ${fmt(tot.want)} ported, ${["missing", "short", "over", "extra", "outside"].map((k) => `${tot.kinds[k] ?? 0} ${k}`).join(", ")}`);
+	console.log(`parity: ${RANGES.length ? "slice" : "whole port"} ${fmt(tot.ported)} of ${fmt(tot.want)} ported, ${["missing", "short", "over", "extra", "outside", "port-only"].map((k) => `${tot.kinds[k] ?? 0} ${k}`).join(", ")}; ${tot.portOnly} port-only check(s) declared (tools/port-only.json)`);
 	console.log(bad ? `parity: ${bad} differences` : "parity: OK for the selected slice");
 	process.exit(Math.min(bad, 255));
 }
 for (const [project, files] of Object.entries(SUITES)) {
-	const all = files.filter((f) => existsSync(join(DEV, f))).flatMap(sitesOf);
+	const all = files.filter((f) => existsSync(join(OLD, f))).flatMap(sitesOf);
 	const sites = all.filter((s) => !s.failureOnly);
 	const failureOnly = all.filter((s) => s.failureOnly && inRange(s));
 	const want = new Map(); // key -> { count, sites: [] }
