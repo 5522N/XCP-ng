@@ -316,6 +316,9 @@ function mount() {
 	every("scene", POLL_MS, (o) => refresh(false, o?.wake ? "own" : "due"), { when: () => Boolean(S.gfx) && visible(), defer: true });
 	// (Atlas phase 3 Task 6) Layers' minute re-read: a job of the same scheduler, only while Layers is open and the scene on show.
 	every("layers", LAYERS_REFRESH_MS, layersJob, { when: layersWhen, defer: true });
+	// (fix round 2) Layers opened before this first mount marked itself pending, but pollDue found no job then: make it due now, so the
+	// pending read comes at the first tick the scene is on show, not a minute after the mount.
+	if (S.layers.pending) pollDue("layers");
 	mq?.addEventListener?.("change", motionChanged);
 }
 const metricText = () => `metric · ${METRIC_WORDS[S.metric].name}`;
@@ -535,13 +538,17 @@ const layersJob = () => (S.layers.inflight > 0 ? Promise.resolve() : layersRead(
  * - A direct read stamps the scheduler's job (M4, poll.js pollStamp): its minute restarts from here, and a real wake-up within the
  *   floor does not read again. A job run is stamped by the scheduler itself.
  * - Every read sets S.statsYield (ruling T6-B): the scene's next vm-stats batch gives way to it.
- * Nothing while the page is hidden.
+ * Nothing while the page is hidden: a direct read then marks Layers pending and makes the job due, so the wake-up reads it (fix
+ * round 2); before the scene's first mount there is no job yet, and mount() makes it due.
  * @param {boolean} direct
  */
 function layersRead(direct = true) {
 	const L = S.layers;
-	if (!L.open || !L.pair || pageHidden()) return Promise.resolve();
-	if (direct && !layersWhen()) { L.pending = true; pollDue("layers"); return Promise.resolve(); }
+	if (!L.open || !L.pair) return Promise.resolve();
+	// (fix round 2: hidden counts as not on show: pending, and the job is due, so the wake-up reads it; before the first mount there is no
+	// job yet and mount() makes it due)
+	if (direct && (pageHidden() || !layersWhen())) { L.pending = true; pollDue("layers"); return Promise.resolve(); }
+	if (pageHidden()) return Promise.resolve();
 	const to = Date.now(), pair = L.pair;
 	let token;
 	try { token = layersRequest(pair, to).token; } catch { return Promise.resolve(); }

@@ -81,17 +81,17 @@ export function alignSeries(points, opts = {}) {
 }
 
 /**
- * Does the broker's metrics collector skip this guest (ruling T6-N)? It records per-VM load every 60 s only for RUNNING guests that are
- * not sandboxes, and a restore-test copy (tag "restore-test" AND a name starting "[restore test] ", the broker's own two-part rule; either
- * alone is not a copy) is never a guest. True also for no row: nothing is claimed about a guest the fleet does not know.
+ * Does the broker's metrics collector skip this guest (rulings T6-N, T6-N2)? It records per-VM load every 60 s only for RUNNING guests
+ * that are not sandboxes and not restore-test copies; the collector (broker/metrics-wire.ts) knows a copy by the tag "restore-test"
+ * ALONE (broker/vmtags.ts isRestoreCopy: an exact tag match, so "restore-test-old" is not it; the "[restore test] " name prefix plays no
+ * part there), and so does this function. True also for no row: nothing is claimed about a guest the fleet does not know.
  * @param {{ running?: boolean, sandbox?: boolean, tags?: string[], name?: string } | null | undefined} row  a fleet row (model.js buildRow)
  * @returns {boolean}  true: an empty series reads "history not collected"; false: it reads "no samples in this window"
  */
 export function collectorExcludes(row) {
 	if (!row || typeof row !== "object") return true;
 	if (row.running !== true || row.sandbox === true) return true;
-	const tags = Array.isArray(row.tags) ? row.tags : [];
-	return tags.includes("restore-test") && typeof row.name === "string" && row.name.startsWith("[restore test] ");
+	return Array.isArray(row.tags) && row.tags.includes("restore-test");
 }
 
 /**
