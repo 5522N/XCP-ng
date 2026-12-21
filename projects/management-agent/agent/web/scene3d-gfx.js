@@ -49,7 +49,8 @@
 // flow whose route passes a fault guest, are drawn off it. After the scene is drawn, an EffectComposer renders the layer alone into its
 // half-float targets (RenderPass 1: every layer-0 object in one black override material, fog off, so the glowing things stay hidden
 // behind what stands in front of them; RenderPass 2: the layer's objects in their own materials; then UnrealBloomPass), and ONE
-// full-screen quad adds the bloom's blur over the canvas (a true add, blend one, one; no OutputPass: the canvas is already tone-mapped, and the quad's
+// full-screen quad adds the bloom's blur over the canvas (a true add, blend one, one, kept off every fault guest's block by a stencil
+// mask: fix round 2; no OutputPass: the canvas is already tone-mapped, and the quad's
 // basic material converts the linear blur to the canvas's sRGB). The shadow map is frozen during it (never redrawn by the bloom pass).
 // The pass is skipped while nothing on the layer is drawn (no ring, no particles), so bloom never keeps the loop running. setBloomKit
 // hands in the add-on classes; the composer exists only while the level wants bloom (leaving High disposes it).
@@ -77,7 +78,9 @@ const ease = (t) => (t < 0 ? 0 : t > 1 ? 1 : 1 - Math.pow(1 - t, 3)); // ease-ou
  */
 export function createScene(THREE, mount, hooks) {
 	const V3 = THREE.Vector3;
-	const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "low-power" });
+	// (stencil: Atlas phase 3 Task 9 fix round 2: the bloom's glow is kept off the fault guests' blocks by a stencil mask; r185's default
+	// canvas has no stencil buffer)
+	const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "low-power", stencil: true });
 	renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 	const canvas = renderer.domElement;
 	canvas.setAttribute("aria-hidden", "true");
@@ -1296,13 +1299,22 @@ export function createScene(THREE, mount, hooks) {
 			blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor, transparent: true, depthTest: false, depthWrite: false, fog: false });
 		qm.toneMapped = false;
 		const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), qm); quad.frustumCulled = false;
+		// (Fix round 2, ruling T9-F2) The quad adds glow only where the stencil is not 1: the fault mask below marks the fault guests' own
+		// visible pixels first, so no glow lands on a fault's block, whatever glows beside it.
+		Object.assign(qm, { stencilWrite: true, stencilRef: 1, stencilFunc: THREE.NotEqualStencilFunc, stencilFail: THREE.KeepStencilOp, stencilZFail: THREE.KeepStencilOp, stencilZPass: THREE.KeepStencilOp });
 		const quadScene = new THREE.Scene(); quadScene.add(quad);
-		bloom = { composer, pass, quad, quadScene, quadCam: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), darkCam, glowCam, dark };
+		// The fault mask: per fault guest, its block (a box 4 % larger than the guest's own, so the edge lines are inside) and its markers,
+		// drawn into the stencil only (no colour, no depth written), depth-tested against the scene just drawn, so only the pixels where the
+		// fault is actually seen are marked (a nearer guest in front keeps its own glow).
+		const maskMat = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, depthTest: true, fog: false, stencilWrite: true, stencilRef: 1,
+			stencilFunc: THREE.AlwaysStencilFunc, stencilZPass: THREE.ReplaceStencilOp, stencilFail: THREE.KeepStencilOp, stencilZFail: THREE.KeepStencilOp });
+		const maskScene = new THREE.Scene(); maskScene.matrixWorldAutoUpdate = false;
+		bloom = { composer, pass, quad, quadScene, quadCam: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), darkCam, glowCam, dark, maskMat, maskScene, maskPool: [] };
 		bloomComposers++;
 	}
 	function disposeBloom() {
 		if (!bloom) return;
-		bloom.composer.dispose(); bloom.pass.dispose(); bloom.dark.dispose(); bloom.quad.geometry.dispose(); bloom.quad.material.dispose();
+		bloom.composer.dispose(); bloom.pass.dispose(); bloom.dark.dispose(); bloom.quad.geometry.dispose(); bloom.quad.material.dispose(); bloom.maskMat.dispose();
 		bloom = null;
 	}
 	/** Build or dispose the pipeline as the level in force wants it (called by setQuality and setBloomKit). */
@@ -1322,6 +1334,27 @@ export function createScene(THREE, mount, hooks) {
 		selRing.layers.set(bloomOn && !(sel && isFaultVm(sel)) ? BLOOM_LAYER : 0);
 		points.layers.set(bloomOn ? BLOOM_LAYER : 0);
 	}
+	const MASK_BOX = new THREE.BoxGeometry(1.04, 1.04, 1.04).translate(0, 0.5, 0); // (the block's box, 4 % larger about its centre)
+	/** (Fix round 2, ruling T9-F2) Mark every fault guest's seen pixels in the stencil: its block and its markers, placed as drawn. Proxies
+	 *  in their own scene (pooled, never in the main scene), their world matrices copied from the guest's own meshes. */
+	function maskFaults(b) {
+		let n = 0;
+		const put = (geo, mw) => {
+			let m = b.maskPool[n];
+			if (!m) { m = new THREE.Mesh(geo, b.maskMat); m.matrixAutoUpdate = false; m.frustumCulled = false; b.maskPool.push(m); b.maskScene.add(m); }
+			m.geometry = geo; m.matrixWorld.copy(mw); m.visible = true; n++;
+		};
+		for (const [k, r] of vms) {
+			if (r.dying || !isFaultVm(k)) continue;
+			r.g.updateMatrixWorld(true);
+			put(MASK_BOX, r.hit.matrixWorld);
+			r.marker.traverse((o) => { if (o.isMesh && o.visible) put(o.geometry, o.matrixWorld); });
+		}
+		for (let i = n; i < b.maskPool.length; i++) b.maskPool[i].visible = false;
+		lastMasked = n;
+		if (n) renderer.render(b.maskScene, camera);
+	}
+	let lastMasked = 0; // (fix round 2) proxies drawn into the last frame's fault mask (read by the dev test)
 	/** After the scene is drawn: the bloom of the layer, added over the canvas. Skipped when nothing on the layer is drawn. */
 	function drawBloom() {
 		if (!bloomOn) return;
@@ -1337,7 +1370,10 @@ export function createScene(THREE, mount, hooks) {
 		b.composer.render();
 		scene.fog.color.copy(fogSave);
 		const ac = renderer.autoClear; renderer.autoClear = false;
-		renderer.setRenderTarget(null); renderer.render(b.quadScene, b.quadCam);
+		renderer.setRenderTarget(null);
+		// (fix round 2) the fault mask into the stencil (cleared with the scene's own render this frame), then the glow where it is not set
+		maskFaults(b);
+		renderer.render(b.quadScene, b.quadCam);
 		renderer.autoClear = ac;
 		bloomPasses++;
 	}
@@ -1499,7 +1535,8 @@ export function createScene(THREE, mount, hooks) {
 		return { composer: Boolean(bloom), composers: bloomComposers, passes: bloomPasses, active: bloomOn, layer, vms: [...vmKeys], ring: selRing.layers.isEnabled(BLOOM_LAYER),
 			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count },
 			// (fix round 1) the glow quad's blend as built: { blending, src, dst } in words (null with no composer)
-			blend: bloom ? blendWords(bloom.quad.material) : null };
+			blend: bloom ? blendWords(bloom.quad.material) : null,
+			masked: lastMasked }; // (fix round 2) fault-mask proxies in the last bloomed frame
 	}
 	const api = {
 		setModel, setPalette, setHover, setSelected, sweep, start, stop, resetView, orbit, zoom, pan, project, ppu, kick, blockRect, setGlass, setPreset,
