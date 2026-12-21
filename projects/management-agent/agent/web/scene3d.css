@@ -117,20 +117,23 @@ html[data-motion="off"] .s3-lbl { transition: none; }
 
 /* ---- Atlas phase 3 Task 2 (design §14 P3-1, §15 R9-D): lanes' colours, the label column, fold groups -------------------------- */
 /* The lanes' colour roles (scene3d.js readPalette → trays, the fills and the glass tint). Named per lane kind so each theme maps them
-   to its palette. Never mint (selection), amber (attention), coral (fault) or the comparison blue: Atlas uses the spike's management
+   to its palette. Never mint (selection), amber (attention), coral (fault) or the comparison colour (see below): Atlas uses the spike's management
    sky, two of its categorical colours and the muted ink; light and dark keep their data series. */
-/* (Atlas phase 3 Task 7, Task 2's minor M2: colour roles are never shared) The comparison has its own role, --compare: Atlas's blue
-   (#A8CFFF), and Intersect's blue data series (--data-4) in light and dark. So no lane may take it: Atlas's management lane was a sky
-   cyan (#70DEFF) a CIEDE2000 2.6 from the live cyan and 13.5 from the comparison blue; it is the olive category now (--cat-6: at least
-   22 from every role colour and 24 from the other lanes). In light and dark the external lane was --data-4 itself, the comparison's own
-   colour: it takes the muted data grey instead (the trays are subdued fills; the lane's name and kind are also in its label). */
-/* (ruling T7-C) In light and dark the private lane was --data-5, purple, a CIEDE2000 15.6 (light) / 19.9 (dark) from the comparison
-   blue: it takes the ink data series (--data-1) and the internal lane the muted grey (--data-muted-3); the sandbox lane, which held
-   that grey, takes the lightest muted grey (--data-muted-1), so no two lanes share a colour. Every lane is at least 20 from --compare
-   and from every role colour (--accent, --warning, --error, --live) in both themes (scene3d-test checks it); greys sit 12-20 apart
-   from each other (the lanes' names say which is which). */
-:root { --compare: var(--data-4); --lane-management: var(--data-3); --lane-external: var(--data-muted-2); --lane-private: var(--data-1); --lane-internal: var(--data-muted-3); --lane-sandbox: var(--data-muted-1); --lane-none: var(--muted); }
-html[data-theme="atlas"] { --compare: var(--atlas-blue); --lane-management: var(--cat-6); --lane-external: var(--cat-5); --lane-private: var(--cat-3); --lane-internal: var(--data-muted-3); --lane-sandbox: var(--cat-2); --lane-none: var(--muted); }
+/* (Atlas phase 3 Task 7: colour roles are never shared; rulings T7-C and T7-G, fix round 1 I1) The comparison has its own colour,
+   --compare, and each lane kind its own: in EVERY theme (Atlas, light, dark) the comparison is at least a CIEDE2000 of 20 from every
+   role colour (accent, warning, error, live, info, flow-control) and from every lane, and every lane at least 20 from every role
+   colour and every other lane (scene3d-test measures all of it from the computed styles).
+   - No Intersect data colour can be the comparison: light and dark's blue (--data-4) IS --info and --flow-control, and Atlas's blue
+     (#A8CFFF) sits 11 from its live cyan. The comparison is therefore a FIXED magenta, chosen by search for the largest separation:
+     light #d253ca, dark #f474ec, Atlas #d43691 (each with a contrast of at least 3:1 on its canvas and plate surface).
+   - Light: management --data-3, external --data-2, private --data-1 (ink), internal --data-muted-3, sandbox --data-muted-1
+     (Intersect tokens only). Dark: the greys sit too close to each other (under 20), so the external and sandbox lanes take fixed
+     deep tints (#144623 green, #653161 plum). Atlas: management, external and private keep their categorical colours; internal (the
+     muted ink, 11 from the old comparison and under 20 from info) and sandbox (--cat-2, which IS --flow-control) take fixed deep
+     tints (#0c4152 teal-blue, #5c2b13 brown). The trays are subdued fills, so deep tints suit them; the lane's name is in its label. */
+:root { --compare: #d253ca; --lane-management: var(--data-3); --lane-external: var(--data-2); --lane-private: var(--data-1); --lane-internal: var(--data-muted-3); --lane-sandbox: var(--data-muted-1); --lane-none: var(--muted); }
+html[data-theme="dark"] { --compare: #f474ec; --lane-external: #144623; --lane-sandbox: #653161; }
+html[data-theme="atlas"] { --compare: #d43691; --lane-management: var(--cat-6); --lane-external: var(--cat-5); --lane-private: var(--cat-3); --lane-internal: #0c4152; --lane-sandbox: #5c2b13; --lane-none: var(--muted); }
 
 /* A guest's label: in the label column to the RIGHT of its block (its anchor is the left edge, vertically centred), two lines: the
    name, then line 2 (the reading or "halted", the age, the fault's glyph and word) in tabular figures. Colours stay on marks:
@@ -289,7 +292,7 @@ html[data-motion="off"] .s3-lbl { transition: none; }
    The section covers the stage and takes no pointer events (absolute: the stage never changes size, so the camera never refits); its
    box, docked in the stage's bottom-right corner, holds the header (title, the "abstraction" note, the status lines, the buttons) and the
    text table, and each plate's reading is placed under its plate by scene3d.js. Words only, in tabular figures; the comparison's
-   reading carries a dashed rule in the comparison blue, as its trace is dashed (it differs without colour too). */
+   reading carries a dashed rule in the comparison colour, as its trace is dashed (it differs without colour too). */
 .s3-layers { position: absolute; inset: 0; pointer-events: none; z-index: 4; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .s3-layers[hidden] { display: none; }
 .s3-lbox { position: absolute; right: var(--sp-2); bottom: var(--sp-2); width: min(380px, calc(100% - 16px)); max-height: calc(100% - 56px); overflow: auto; pointer-events: auto;

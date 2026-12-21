@@ -940,6 +940,12 @@ export function createScene(THREE, mount, hooks) {
 		kick();
 	}
 	/** This frame's step of the separation; true while it runs (the loop keeps going only then). */
+	/** (fix round 1, M5) End a running separation at once in its final state (reduced motion switched on mid-way). */
+	function finishLayers() {
+		if (!lay?.anim) return;
+		lay.k = 1; lay.anim = false; layLastMs = Math.round(performance.now() - lay.t0);
+		placePlates();
+	}
 	function stepLayers(now) {
 		if (!lay?.anim) return false;
 		lay.k = Math.min(1, (now - lay.t0) / PLATE.sepMs);
@@ -1199,7 +1205,8 @@ export function createScene(THREE, mount, hooks) {
 		pickKey: (cx, cy) => pickAt(cx, cy), // (read only: what a click at these page coordinates would pick, for the dev test)
 		layersLook: () => ({ open: Boolean(lay), shown: Boolean(lay) && layShown && layersG.visible, k: lay ? Math.round(lay.k * 1000) / 1000 : null, animating: Boolean(lay?.anim), plays: layPlays, lastMs: layLastMs, keys: lay ? lay.plates.map((p) => p.key) : [] }),
 		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim), drawnVisible: locDrawn }),
-		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; } kick(); },
+		// (Atlas phase 3 Task 7 fix round 1, M5: a separation of the Layers plates still running jumps to its final state too)
+		reducedChanged() { syncArrows(); if (hooks.reducedMotion()) { for (const e of fx) e.done(); fx.length = 0; finishLayers(); } kick(); },
 		look: (k) => looks.get(k) ?? null, // (Atlas Task 21)
 		// (Atlas phase 3 Task 4: read-only views for the dev test and the toolbar) the camera's pose and its world matrix as last drawn (16
 		// numbers, rounded), the preset in force (null after a hand move) and the last preset's record, the guests' hover outline as built,

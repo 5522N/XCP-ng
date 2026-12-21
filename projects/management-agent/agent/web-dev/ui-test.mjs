@@ -2075,7 +2075,7 @@ await t3section("budget: Layers open on Environment", async () => {
 	await ev(`window.__mock.failGet("/api/view/vms", 0)`);
 	const nu = await ev(`window.__mock.replaceVm(${JSON.stringify(B)})`); await refreshFleet();
 	const sGone = await lstate();
-	check("layers (009-02): a rename with the same uuid keeps the pair (ok); a failed fleet read gives unverified; a same-name replacement (new uuid) gives gone for the old uuid",
+	check("layers (009-02): a rename with the same uuid keeps the pair (ok); a failed fleet read gives unverified; a same-name replacement (new uuid) ends the comparison: the pair is then exactly { A, null }, reading ok (never the new uuid)",
 		// (Atlas phase 3 Task 7: the view now ACTS on "gone": it ends the comparison, keeping the primary alone with "Guest no longer in
 		// current inventory" (R9-B), so the controller then holds exactly { A, null } and its own ending reads "ok"; never the new uuid)
 		sRen?.ended === "ok" && sRen.pair?.b === B && sFail?.ended === "unverified" && typeof nu === "string" && nu !== B

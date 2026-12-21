@@ -309,7 +309,23 @@ export function placeLabels(items, obstacles = [], bounds = null) {
 	for (const it of order) {
 		const inside = (r) => !bounds || (r.x0 >= bounds.x0 && r.x1 <= bounds.x1 && r.y0 >= bounds.y0 && r.y1 <= bounds.y1);
 		const slots = [it, ...(it.alts ?? []).map((a) => ({ ...it, x0: it.x0 + a.dx, x1: it.x1 + a.dx, y0: it.y0 + a.dy, y1: it.y1 + a.dy, a })).filter(inside)];
-		const slot = slots.find((r) => noLabel(r) && noBlock(r)) ?? slots.find((r) => noLabel(r) && noHard(r)) ?? (it.special || it.pin ? it : null);
+		let slot = slots.find((r) => noLabel(r) && noBlock(r)) ?? slots.find((r) => noLabel(r) && noHard(r)) ?? null;
+		// (Atlas phase 3 Task 7 fix round 1, I4; R9-C) an URGENT (pinned) label with no free slot is never left under a hard obstacle
+		// (a panel such as the Layers box): it escapes to the nearest side of each hard obstacle it would sit under (left, above,
+		// below, right; inside the bounds), clear of other labels if it can be, with the offset (so a leader joins it to its block)
+		if (!slot && it.pin) {
+			const esc = [];
+			for (const o of obstacles) {
+				if (!o.hard || o.key === it.key || !hit(it, o)) continue;
+				for (const [dx, dy] of [[o.x0 - 4 - it.x1, 0], [0, o.y0 - 4 - it.y1], [0, o.y1 + 4 - it.y0], [o.x1 + 4 - it.x0, 0]]) {
+					const r = { ...it, x0: it.x0 + dx, x1: it.x1 + dx, y0: it.y0 + dy, y1: it.y1 + dy, a: { dx, dy } };
+					if (inside(r)) esc.push(r);
+				}
+			}
+			esc.sort((p, q) => Math.hypot(p.a.dx, p.a.dy) - Math.hypot(q.a.dx, q.a.dy));
+			slot = esc.find((r) => noLabel(r) && noHard(r)) ?? esc.find((r) => noHard(r)) ?? null;
+		}
+		slot ??= it.special || it.pin ? it : null;
 		if (slot) { placed.push(slot); shown.add(it.key); if (slot.a) offset.set(it.key, slot.a); continue; }
 		const byLabel = placed.find((q) => hit(it, q));
 		if (it.fold) folded.push({ it, host: byLabel && byLabel.fold ? byLabel.key : null });

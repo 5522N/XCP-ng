@@ -142,6 +142,14 @@ if (LOOK) {
 		// three VM labels in a row 20 px apart (each 80 px wide): the first wins, the other two fold into its group
 		const lab = (key, x, y, prio = 4) => ({ key, x0: x, y0: y - 8, x1: x + 80, y1: y + 8, prio, fold: true });
 		const r1 = placeLabels([lab("vm:a", 0, 0), lab("vm:b", 20, 0), lab("vm:c", 40, 0), lab("vm:d", 300, 0)], []);
+		{ // (Task 7 fix round 1, I4; R9-C) an urgent (pinned) label under a hard panel escapes it, with an offset (its leader)
+			const urgent = { key: "vm:u", x0: 400, y0: 200, x1: 480, y1: 216, prio: 3, pin: true, fold: true };
+			const box = { key: "layers-box", x0: 380, x1: 700, y0: 150, y1: 400, hard: true };
+			const ru = placeLabels([urgent], [box], { x0: 0, y0: 0, x1: 900, y1: 500 }), o = ru.offset.get("vm:u");
+			const at = o && { x0: urgent.x0 + o.dx, x1: urgent.x1 + o.dx, y0: urgent.y0 + o.dy, y1: urgent.y1 + o.dy };
+			check("placeLabels (Task 7 fix round 1, I4): an urgent label under a hard panel is shown OUTSIDE it, moved by an offset (a leader joins it to its block), never left under it",
+				ru.shown.has("vm:u") && Boolean(o) && !(at.x0 < box.x1 && at.x1 > box.x0 && at.y0 < box.y1 && at.y1 > box.y0), J({ shown: [...ru.shown], o }));
+		}
 		check("placeLabels: colliding VM labels fold into the first placed label's group; a clear one shows",
 			r1.shown.has("vm:a") && r1.shown.has("vm:d") && !r1.shown.has("vm:b") && J(r1.groups.get("vm:a")) === J(["vm:b", "vm:c"]), J({ shown: [...r1.shown], groups: [...r1.groups] }));
 		// priority: a fault label (prio 3) wins over an ordinary one that comes first in the list
@@ -637,9 +645,11 @@ if (LY && LD) {
 		check("T7 (ruling T6-N): 'empty' (the new name) and an 'ok' series with coverage 0 read 'no samples in this window' on a running guest; 'history not collected' on a skipped one",
 			w(emptyNew, rowRun).state === "empty" && w(emptyNew, rowRun).value === "no samples in this window" && w(okNone, rowRun).value === "no samples in this window"
 			&& w(emptyNew, rowSbx).value === "history not collected" && w(okNone, rowOff).value === "history not collected", J([w(emptyNew, rowRun).value, w(okNone, rowRun).value, w(emptyNew, rowSbx).value]));
-		check("T7 (ruling T6-N): collectorExcludes is true for a halted guest, a sandbox and a restore-test copy (tag AND name prefix), false for a running guest, either half alone, or no row",
-			typeof collectorExcludes === "function" && collectorExcludes(rowOff) && collectorExcludes(rowSbx) && collectorExcludes(rowCopy) && !collectorExcludes(rowRun) && !collectorExcludes(rowTagOnly) && !collectorExcludes(rowPrefixOnly) && !collectorExcludes(null)
-			&& w(emptyNew, rowCopy).value === "history not collected", J([rowOff, rowSbx, rowCopy, rowRun, rowTagOnly, rowPrefixOnly].map((r) => collectorExcludes?.(r))));
+		check("T7 (ruling T6-N2): collectorExcludes is true for a halted guest, a sandbox and a restore copy by its restore-test TAG ALONE (as the broker's collector, metrics-wire.ts isRestoreCopy), false for a running guest, the name prefix alone, or no row",
+			typeof collectorExcludes === "function" && collectorExcludes(rowOff) && collectorExcludes(rowSbx) && collectorExcludes(rowCopy) && collectorExcludes(rowTagOnly) && !collectorExcludes(rowRun) && !collectorExcludes(rowPrefixOnly) && !collectorExcludes(null)
+			&& w(emptyNew, rowCopy).value === "history not collected", J([rowOff, rowSbx, rowCopy, rowTagOnly, rowRun, rowPrefixOnly].map((r) => collectorExcludes?.(r))));
+		check("T7 (ruling T6-N2): an empty series of a guest tagged restore-test WITHOUT the name prefix reads 'history not collected'",
+			w(emptyNew, rowTagOnly).value === "history not collected", w(emptyNew, rowTagOnly).value);
 	}
 	{ // not read, reading, last good kept
 		const nr = readingFor(cpu, null, UA, rowRun, null, NOW7), miss = readingFor(cpu, read({ [UA]: { ...guest(), cpu: { state: "not-read", slots: null, coverage: null, newest: null } } }), UA, rowRun, null, NOW7);
@@ -654,6 +664,22 @@ if (LY && LD) {
 			m1.value === "1,024 MiB · 25 % of 4 GiB" && m2.value === "1,024 MiB" && m2.frac.every((f) => f === null) && Math.abs(m1.frac[0] - 0.25) < 1e-9, J([m1.value, m2.value]));
 		check("T7: the domains are the map's fixed ones (metricValue): CPU 50 % at 0.5, net rx 125 MB/s at 1 (log), disk write 500 MB/s at 1 (log)",
 			domainFrac("cpu", 50, rowRun) === 0.5 && Math.abs(domainFrac("net", 125e6, rowRun) - 1) < 1e-9 && Math.abs(domainFrac("disk", 500e6, rowRun) - 1) < 1e-9 && domainFrac("net", 0, rowRun) === 0 && domainFrac("cpu", null, rowRun) === null);
+	}
+	{ // fix round 1, M1: hysteresis around 140 px (plates from 145 px, back to the table under 135 px) so the mode cannot flap per frame
+		const { PLATE_ON_PX, PLATE_OFF_PX } = LY;
+		const rects = (w) => [0, 1, 2, 3].map((i) => ({ x0: 10 + i * 200, x1: 10 + i * 200 + w, y0: 100, y1: 180 }));
+		const free = { x0: 0, y0: 40, x1: 2000, y1: 900 };
+		check("T7 (fix round 1, M1): plateMode has hysteresis: from the table it needs 145 px for plates; from plates it keeps them down to 135 px; 140 px holds either mode",
+			PLATE_ON_PX === 145 && PLATE_OFF_PX === 135 && plateMode(rects(144), free, undefined, "table") === "table" && plateMode(rects(145), free, undefined, "table") === "plates"
+			&& plateMode(rects(136), free, undefined, "plates") === "plates" && plateMode(rects(134), free, undefined, "plates") === "table"
+			&& plateMode(rects(140), free, undefined, "plates") === "plates" && plateMode(rects(140), free, undefined, "table") === "table",
+			J([144, 145].map((w) => plateMode(rects(w), free, undefined, "table")).concat([136, 134].map((w) => plateMode(rects(w), free, undefined, "plates")))));
+	}
+	{ // fix round 1, M4: a guest's uuid is compared without regard to case
+		const { sameUuid } = LY;
+		check("T7 (fix round 1, M4): sameUuid compares uuids without regard to case, and never matches a missing one",
+			typeof sameUuid === "function" && sameUuid("0000ABCD-0000-4000-8000-000000000001", "0000abcd-0000-4000-8000-000000000001") && !sameUuid(null, null) && !sameUuid("0000abcd-0000-4000-8000-000000000001", "0000abcd-0000-4000-8000-000000000002"),
+			String(typeof sameUuid));
 	}
 	{ // plateModel: guests by uuid, statuses
 		const base = { pair: { a: UA, b: UB }, data: read({ [UA]: guest(), [UB]: guest() }), lastGood: null, rowOf: (u) => (u === UA ? rowRun : rowSbx), nameOf: (u) => (u === UA ? "web-a" : "web-a"), shared: () => true, mapSampleOf: () => null, fleetOk: true, note: null, pick: false, now: NOW7 };

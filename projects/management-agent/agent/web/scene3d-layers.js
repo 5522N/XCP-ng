@@ -69,12 +69,13 @@ export function fmtRate(bps) {
 // this module codes against those names now, and seriesStateName maps the old name so it works on either side of the cherry-pick.
 /**
  * Whether the broker's collector skips this guest by rule (broker metrics-wire.ts): a guest that is not running, a sandbox, or a
- * restore-test copy (the tag restore-test AND the name prefix "[restore test] ", the broker's own rule for a copy).
+ * restore copy, which the collector knows by its restore-test TAG ALONE (metrics-wire.ts isRestoreCopy(tags), from vmtags.ts; ruling
+ * T6-N2: the name prefix plays no part here).
  * @param row  the guest's fleet row (model.js), or null when the fleet model does not hold it (not known to be skipped: false)
  */
 export function collectorExcludes(row) {
 	if (!row) return false;
-	const copy = Array.isArray(row.tags) && row.tags.includes("restore-test") && typeof row.name === "string" && row.name.startsWith("[restore test] ");
+	const copy = Array.isArray(row.tags) && row.tags.includes("restore-test");
 	return row.running === false || row.sandbox === true || copy;
 }
 /** seriesState's word for an empty series, old ("not-collected") or new ("empty"), as the new name. */
@@ -191,14 +192,25 @@ export function plateModel(o) {
 	return { open: true, guests, plates, status, failed, reading, lastRead: o.lastGood ? hhmm(o.lastGood.to) : null };
 }
 
+/** (fix round 1, M1) The hysteresis band around MIN_PLATE_PX: plates from PLATE_ON_PX, back to the table under PLATE_OFF_PX. */
+export const PLATE_ON_PX = 145, PLATE_OFF_PX = 135;
+/** (fix round 1, M4) Two guests' uuids are the same guest when they match without regard to case (XO's uuids are lowercase; a value
+ *  read from the DOM or typed may not be); a missing uuid never matches. */
+export const sameUuid = (a, b) => typeof a === "string" && typeof b === "string" && a !== "" && a.toLowerCase() === b.toLowerCase();
+
 /**
  * Plates or the table (R9-F): the table when the map is not drawn (no rectangles: three.js loading, WebGL failed), when any plate is
  * off the free stage, or when any plate would be narrower than `minPx` CSS px.
  * @param {({ x0: number, x1: number, y0: number, y1: number } | null)[] | null} rects  each plate's projected rectangle (stage px)
  * @param {{ x0: number, y0: number, x1: number, y1: number } | null} free  the stage's free area (under the toolbar)
+ * @param {number} minPx  the narrowest face allowed when there is no previous mode (MIN_PLATE_PX)
+ * @param {"plates"|"table"|null} prev  the mode on show now: with it, the hysteresis band (PLATE_ON_PX / PLATE_OFF_PX) replaces minPx
  */
-export function plateMode(rects, free = null, minPx = MIN_PLATE_PX) {
+export function plateMode(rects, free = null, minPx = MIN_PLATE_PX, prev = null) {
 	if (!Array.isArray(rects) || rects.length !== PLATES.length || rects.some((r) => !r)) return "table";
+	// (fix round 1, M1) hysteresis around the 140 px rule: coming from the table the plates need PLATE_ON_PX, and once shown they stay
+	// down to PLATE_OFF_PX, so a face hovering at 140 px (a zoom, the dock's width) cannot flip the mode every frame
+	if (prev === "table") minPx = PLATE_ON_PX; else if (prev === "plates") minPx = PLATE_OFF_PX;
 	if (rects.some((r) => r.x1 - r.x0 < minPx)) return "table";
 	if (free && rects.some((r) => r.x0 < free.x0 || r.x1 > free.x1 || r.y0 < free.y0 || r.y1 > free.y1)) return "table";
 	return "plates";

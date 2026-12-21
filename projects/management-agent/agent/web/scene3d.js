@@ -94,7 +94,7 @@ import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./s
 import { currentFilterUuids } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 // (Atlas phase 3 Task 7: the plates' words and traces, the panel and the text table)
-import { plateModel, plateMode, paintPlateCanvas, ensurePanel, fillPanel, PLATES } from "./scene3d-layers.js";
+import { plateModel, plateMode, paintPlateCanvas, ensurePanel, fillPanel, PLATES, sameUuid } from "./scene3d-layers.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
 // The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
@@ -146,10 +146,13 @@ const S = {
 	// newest request's (scene3d-layers-data.js layersRequest), the only one whose reply is taken; data: the newest accepted reply
 	// (good or failed), lastGood: the newest good one (a failed read keeps it, with its read time, for "not read · try again"); at:
 	// when the newest accepted read was asked; reads: requests made; stale: replies refused because a newer request was made.
-	layers: { open: false, pair: null, token: null, data: null, lastGood: null, at: null, reads: 0, stale: 0 },
-	// (Task 6, builder ruling T6-B) statsYield: a Layers read was just made, so the scene's next vm-stats batch is skipped (pollStats):
-	// Layers' read takes that tick's place in the idle budget instead of adding to it.
-	statsYield: false,
+	// (Task 7 fix round 1, I2) pairTimer: the trailing read a pair change waits for (pair changes are coalesced: only the newest pair is
+	// read, PAIR_SETTLE_MS after the last change, and pair-change reads at most one per PAIR_GAP_MS); pairReadAt: the last such read.
+	layers: { open: false, pair: null, token: null, data: null, lastGood: null, at: null, reads: 0, stale: 0, pairTimer: null, pairReadAt: 0 },
+	// (Task 6, builder ruling T6-B) statsYield: how many Layers reads have not yet displaced a vm-stats batch; each one skips the scene's
+	// next vm-stats tick (pollStats), so every Layers read takes a tick's place in the idle budget instead of adding to it (Task 7 fix
+	// round 1, I2: a COUNT, so several reads inside one tick displace as many batches, never only one).
+	statsYield: 0,
 	// (Atlas phase 3 Task 7, R9-B and R9-F) Layers' view: pick (a "Compare with…" pick is pending), note (a comparison that ended
 	// because a GOOD fleet read no longer holds its guest: { uuid, name }), names (the last name known per uuid, for a guest that left),
 	// mode ("plates" or "table": the last applied), model (the last plateModel), canvases (one per plate, painted by
@@ -555,8 +558,9 @@ const layersWhen = () => S.layers.open && S.mounted && visible();
 const layersJob = () => layersRead();
 /** Read the open pair now. The scheduler's "layers" period restarts from here, so a pair change's read is not followed by the
  *  minute's read a moment later (one read per pair change, then one a minute). Nothing while the page is hidden. A pair change is
- *  read at once even when it does not come through the scheduler (the job skips a run while its last one is in flight, which would
- *  hold a new pair back behind an old pair's read); the two replies are then told apart by their tokens. */
+ *  read without the scheduler (the job skips a run while its last one is in flight, which would hold a new pair back behind an old
+ *  pair's read): opening at once, a change of an open pair by schedulePairRead's one trailing read (Task 7 fix round 1, I2); the
+ *  replies are told apart by their tokens. */
 function layersRead() {
 	const L = S.layers;
 	if (!L.open || !L.pair || pageHidden()) return Promise.resolve();
@@ -564,7 +568,8 @@ function layersRead() {
 	let token;
 	try { token = layersRequest(pair, to).token; } catch { return Promise.resolve(); }
 	L.token = token; L.reads++;
-	S.statsYield = true; // (T6-B: the next vm-stats tick gives way; several reads before it still displace only that one batch)
+	S.statsYield++; // (T6-B: one vm-stats tick gives way per Layers read; fix round 1, I2: counted, so a second read displaces a second tick)
+	if (L.pairTimer) { clearTimeout(L.pairTimer); L.pairTimer = null; } // (this read is of the newest pair: a pending trailing read is not needed)
 	every("layers", LAYERS_REFRESH_MS, layersJob, { when: layersWhen, defer: true });
 	return readLayers(view, pair, to).then((r) => {
 		if (!acceptAnswer(S.layers.token, r.token)) { S.layers.stale++; return; }
@@ -584,9 +589,26 @@ export function layersOpen(pair) {
 	if (!isUuid(a) || (b !== null && (!isUuid(b) || b.toLowerCase() === a.toLowerCase()))) return false;
 	const L = S.layers;
 	if (L.open && L.pair?.a === a && L.pair?.b === b) return true;
+	const change = L.open; // (opening reads at once; a change of an open pair is coalesced: fix round 1, I2)
 	Object.assign(L, { open: true, pair: { a, b }, token: null, data: null, lastGood: null, at: null });
-	layersRead();
+	if (change) schedulePairRead(); else layersRead();
 	return true;
+}
+/** Pair changes while Layers is open (a pick, "stop comparing", the primary following the selection) within the T6-B budget (Task 7
+ *  fix round 1, I2): the old pair's answers are dropped at once (its late reply is refused: the token is cleared), and ONE trailing
+ *  read of the newest pair follows PAIR_SETTLE_MS after the last change, never sooner than PAIR_GAP_MS after the previous pair-change
+ *  read. So a burst (pick, stop, pick, stop, pick) inside one tick costs one read, and that read displaces one vm-stats batch. */
+const PAIR_SETTLE_MS = 400, PAIR_GAP_MS = 10_000;
+function schedulePairRead() {
+	const L = S.layers;
+	if (L.pairTimer) clearTimeout(L.pairTimer);
+	const due = Math.max(Date.now() + PAIR_SETTLE_MS, L.pairReadAt + PAIR_GAP_MS);
+	L.pairTimer = setTimeout(() => {
+		L.pairTimer = null;
+		if (!L.open || !L.pair) return;
+		L.pairReadAt = Date.now();
+		layersRead();
+	}, due - Date.now());
 }
 /** Read the open pair again now (Task 7's "not read · try again"): the same pair, a new window and token; the last good answer is
  *  kept until the new reply is taken. → false when Layers is not open. */
@@ -597,6 +619,7 @@ export function layersRetry() {
 }
 /** Close Layers: no more reads, and any reply still on its way is refused (its token is no longer the active one). */
 export function layersClose() {
+	if (S.layers.pairTimer) { clearTimeout(S.layers.pairTimer); S.layers.pairTimer = null; }
 	Object.assign(S.layers, { open: false, pair: null, token: null, data: null, lastGood: null, at: null });
 	document.dispatchEvent(new Event("vmh:layers"));
 	return true;
@@ -657,12 +680,16 @@ function closeLayers(refocus = false) {
 	if (refocus) $("#s3-layers-btn")?.focus({ preventScroll: true });
 }
 /** Compare with another guest (its uuid), or show the primary alone (null). */
+/** Set (or with null clear) the comparison guest. → true only when the pair CHANGED (fix round 1, M4: the same guest again, by uuid
+ *  in any case, changes nothing and the caller announces nothing). */
 function setCompare(uuid) {
 	const L = S.layers; if (!L.open || !L.pair) return false;
+	const before = L.pair.b ?? null;
+	if ((uuid ?? null) === null ? before === null : sameUuid(uuid, before)) return false;
 	S.lp.note = null;
 	layersOpen({ a: L.pair.a, b: uuid ?? null });
 	renderLayers();
-	return true;
+	return (L.pair?.b ?? null) !== before;
 }
 /**
  * The pick's one state change (ruling T7-E): S.lp.pick, the page's pick cursor (body[data-compare-pick]) and the document's two
@@ -691,10 +718,11 @@ function endPick(announce) {
 function pickCompare(uuid, name) {
 	if (!S.lp.pick) return false;
 	if (!isUuid(uuid)) { say(`${name ?? "This guest"} has no uuid: a guest is compared by its uuid only. Pick another guest.`); return true; }
-	if (uuid === S.layers.pair?.a) { say(`${name ?? "This guest"} is the primary guest already: pick another guest.`); return true; }
+	if (sameUuid(uuid, S.layers.pair?.a)) { say(`${name ?? "This guest"} is the primary guest already: pick another guest.`); return true; }
 	setPick(false);
-	setCompare(uuid);
-	say(`Comparing ${S.lp.names.get(S.layers.pair?.a) ?? "the primary guest"} with ${name ?? "the chosen guest"}.`);
+	// (fix round 1, M4) announced only when the pair really changed: picking the comparison guest again changes nothing
+	if (setCompare(uuid)) say(`Comparing ${S.lp.names.get(S.layers.pair?.a) ?? "the primary guest"} with ${name ?? "the chosen guest"}.`);
+	else renderLayers();
 	return true;
 }
 /** While a pick is pending, a click on a fleet table row is the pick's (capture phase: the row's own handler, which selects, never runs). */
@@ -710,11 +738,16 @@ function pickCapture(ev) {
  *  picks that row's guest. */
 function pickKeyCapture(ev) {
 	if (!S.lp.pick || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+	// (fix round 1, M2) a key inside the command palette, an open dialog or the composer is that surface's own: the chain does not run
+	// and the key is not stopped (Esc closes the palette there; the pick stays pending)
+	if (ev.target?.closest?.("#palette, dialog[open], [role='dialog'], [aria-modal='true'], #prompt, #composer, .composer")) return;
 	if (ev.key === "Escape") { escChain(ev); return; }
 	if (ev.key !== "Enter" && ev.key !== " ") return;
-	// the row the key is on, or (as the shell's Enter acts on the fleet's cursor row from the table or the bare page) the cursor row
+	// the row the key is on, or (as the shell's Enter acts on the fleet's cursor row from the table or the bare page) the cursor row,
+	// the latter only while the fleet table is on show (fix round 1, M3: at full height, or on another view, there is no row to pick)
 	const t = ev.target, bare = t === document.body || t === document.documentElement || Boolean(t?.closest?.("#fleet-body"));
-	const tr = t?.closest?.("#fleet-body tr.vrow") ?? (bare ? document.querySelector("#fleet-body tr.vrow.is-cursor") : null);
+	const tableShown = document.body.dataset.tab === "environment" && document.body.dataset.band !== "full" && Boolean(document.querySelector("#fleet-body")?.getClientRects().length);
+	const tr = t?.closest?.("#fleet-body tr.vrow") ?? (bare && tableShown ? document.querySelector("#fleet-body tr.vrow.is-cursor") : null);
 	if (tr) { ev.preventDefault(); ev.stopImmediatePropagation(); pickCompare(tr.dataset.uuid || null, tr.dataset.vm ?? null); }
 }
 /** The workspace selection changed while Layers is open: the primary follows it (by uuid); no selection, or one with no uuid, closes. */
@@ -768,12 +801,13 @@ function layersModelNow() {
 function layersMode() {
 	if (!S.gfx || !S.drawn || !S.layers.open) return "table";
 	const st = $("#s3-stage"), top = $("#tab-3d .s3-bar")?.offsetHeight ?? 40;
-	return plateMode(S.gfx.plateRects(), { x0: 0, y0: top, x1: st.clientWidth, y1: st.clientHeight - LAYER_READ_ROOM });
+	// (fix round 1, M1: with the mode on show as `prev`, plateMode's hysteresis keeps it from flapping around 140 px)
+	return plateMode(S.gfx.plateRects(), { x0: 0, y0: top, x1: st.clientWidth, y1: st.clientHeight - LAYER_READ_ROOM }, undefined, S.lp.mode === "plates" || S.lp.mode === "table" ? S.lp.mode : null);
 }
 /** Room (px) kept under a plate's face for its reading. */
 const LAYER_READ_ROOM = 96;
 /** The plates' CSS colours for the canvas (resolved by the browser, so color-mix() tokens work): the plate, its frame, the domain's
- *  quarter lines, the primary's trace (ink) and the comparison's (the comparison blue, --compare: its own role, shared with no lane). */
+ *  quarter lines, the primary's trace (ink) and the comparison's (--compare: its own fixed magenta, at least 20 from every role and lane colour). */
 function plateColours() {
 	const cs = getComputedStyle(document.documentElement), c = (n, a = 1) => { const x = cssColour(cs.getPropertyValue(n), mutedCss, n); return `${x.css}${hex2(255 * a * x.a)}`; };
 	return { plate: c("--surface"), edge: c("--ink-2", 0.7), grid: c("--ink", 0.12), primary: c("--ink"), compare: c("--compare") };
@@ -801,9 +835,10 @@ function renderLayers() {
 	const m = layersModelNow();
 	S.lp.model = m;
 	paintLayers(m);
+	const was = S.lp.mode;
 	S.lp.mode = m.open ? layersMode() : null;
 	S.gfx?.setLayersShown(S.lp.mode === "plates");
-	fillPanel(p, m, S.lp.mode ?? "table");
+	fillPanelKeepFocus(p, m, S.lp.mode ?? "table", was);
 	$("#s3-layers-btn")?.setAttribute("aria-pressed", String(m.open));
 	// With no map drawn (three.js loading, WebGL failed) the scene's 1 s clock does not run, so the table's ages are kept honest by a
 	// clock of their own (words only, no request), while Layers is open and only then.
@@ -821,7 +856,7 @@ function renderLayers() {
 function placeLayers(g, obstacles) {
 	const p = $("#s3-layers"); if (!p || p.hidden) return;
 	const mode = layersMode();
-	if (mode !== S.lp.mode) { S.lp.mode = mode; g.setLayersShown(mode === "plates"); if (S.lp.model) fillPanel(p, S.lp.model, mode); }
+	if (mode !== S.lp.mode) { const was = S.lp.mode; S.lp.mode = mode; g.setLayersShown(mode === "plates"); if (S.lp.model) fillPanelKeepFocus(p, S.lp.model, mode, was); }
 	const o = $("#s3-stage").getBoundingClientRect();
 	const rel = (e) => { const r = e.getBoundingClientRect(); return { x0: r.left - o.left, x1: r.right - o.left, y0: r.top - o.top, y1: r.bottom - o.top }; };
 	const box = p.querySelector(".s3-lbox"); if (box) obstacles.push({ key: "layers-box", ...rel(box), hard: true });
@@ -836,6 +871,18 @@ function placeLayers(g, obstacles) {
 		if (el.style.width !== `${Math.round(w)}px`) el.style.width = `${Math.round(w)}px`;
 		obstacles.push({ key: `layers-${el.dataset.plate}`, x0: r.x0, x1: r.x0 + w, y0: r.y1 + 4, y1: r.y1 + 4 + (el.offsetHeight || 60), hard: true });
 	}
+}
+/**
+ * fillPanel, keeping the keyboard's place when the mode flips (fix round 1, M1; R9-F "the same keyboard access"): if the focus was on
+ * a plate's reading (or its table row) and that view is now hidden, it moves to the same plate in the view now on show, never to the
+ * page. A repaint in the same mode moves nothing.
+ */
+function fillPanelKeepFocus(p, model, mode, was) {
+	const key = was && was !== mode ? document.activeElement?.closest?.("#s3-layers [data-plate]")?.dataset.plate ?? null : null;
+	fillPanel(p, model, mode);
+	if (!key) return;
+	const to = mode === "plates" ? p.querySelector(`#s3-layers-plates .s3-lp[data-plate="${key}"]`) : p.querySelector(`#s3-layers-table tr[data-plate="${key}"]`);
+	to?.focus({ preventScroll: mode === "plates" });
 }
 /** A click on a plate (its face on the map): the keyboard's place moves to that plate's reading. */
 function focusPlate(key) { $(`#s3-layers .s3-lp[data-plate="${key}"]`)?.focus({ preventScroll: true }); }
@@ -855,7 +902,7 @@ async function pollStats() {
 	// (Atlas phase 3 Task 6, builder ruling T6-B) a Layers read was just made: this tick's vm-stats read gives way to it, so Layers
 	// open costs the idle minute nothing (the console already reaches 30 a minute in some windows without it). The figures on show
 	// age by one more tick (10 s); their staleness limit (statsLimit) is minutes.
-	if (S.statsYield) { S.statsYield = false; return; }
+	if (S.statsYield > 0) { S.statsYield--; return; }
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
 	const running = statsCandidates(onScreen);

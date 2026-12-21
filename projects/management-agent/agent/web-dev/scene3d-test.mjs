@@ -1142,7 +1142,13 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	const rowAt = async (skip) => JSON.parse(await ev(`JSON.stringify((() => { const sc = document.querySelector("#fleet-scroll")?.getBoundingClientRect(); const skip = ${J7(skip)};
 		const tr = [...document.querySelectorAll("#fleet-body tr.vrow")].find((t) => { const r = t.getBoundingClientRect(); return t.dataset.uuid && !skip.includes(t.dataset.uuid) && sc && r.top >= sc.top + 30 && r.bottom <= sc.bottom - 4 && r.height > 0; });
 		if (!tr) return null; const r = tr.querySelector("td:nth-child(3)")?.getBoundingClientRect() ?? tr.getBoundingClientRect(); return { uuid: tr.dataset.uuid, name: tr.dataset.vm, x: r.left + Math.min(40, r.width / 2), y: r.top + r.height / 2 }; })())`));
-	const pickRow = async (skip) => { await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250); const r = await rowAt(skip); if (r) await click(r.x, r.y); return r; };
+	// (fix round 1, I2: pair changes are coalesced into one trailing read, at most one every 10 s, so a check waits for the read of the
+	// pair now open instead of a fixed time) → true once the open pair's answer (or its failure) is in, false after `max` ms
+	const settle = async (max = 14_000) => { const t0 = Date.now(); while (Date.now() - t0 < max) {
+		if (await ev(`(() => { const s = window.__mock.layersState?.(); if (!s?.open || !s.pair) return true; return s.token !== null && (s.ok === false || (s.uuids.includes(s.pair.a) && (!s.pair.b || s.uuids.includes(s.pair.b)))); })()`)) return true;
+		await wait(250); } return false; };
+	const pickRow = async (skip, o = {}) => { await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250); const r = await rowAt(skip); if (r) await click(r.x, r.y); if (o.settle !== false) await settle(); return r; };
+	const rowRect = (u) => ev(`(() => { const t = document.querySelector(\`#fleet-body tr.vrow[data-uuid="${u}"] td:nth-child(3)\`)?.getBoundingClientRect(); return t ? { x: t.left + Math.min(40, t.width / 2), y: t.top + t.height / 2 } : null; })()`);
 	// (a fresh load; the fixture's state as the earlier sections left it is not relied on)
 	await go(`${base}#theme=dark&tab=environment`, 1500);
 	await ev(`(localStorage.removeItem("vmh-fleet"), localStorage.removeItem("vmh-env-band"), true)`);
@@ -1188,8 +1194,13 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	{ // at rest: the separation done, the plates draw no frame of their own: the 1 s clock that refreshes their ages draws nothing (under
 		// reduced motion, no particles; the map's own data redraws, a vm-stats answer or a guard sweep, may add one or two in 5 s)
 		await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(1200);
+		// (fix round 1, M6: the same 5 s window with Layers CLOSED is the baseline; open may draw at most one frame more)
+		await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(1500);
+		const c0d = (await LS()).drawn; await wait(5000); const c1d = (await LS()).drawn;
+		await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(1500);
 		const d0 = (await LS()).drawn; await wait(5000); const d1 = (await LS()).drawn;
-		check("P3 T7: Layers open at rest draws no frame of its own (at most two data redraws in 5 s under reduced motion, never one a second)", typeof d0 === "number" && d1 - d0 <= 2, J7({ d0, d1 }));
+		check("P3 T7 (fix round 1, M6): Layers open at rest draws no frame of its own: over 5 s under reduced motion, open draws at most one frame more than the same window with Layers closed",
+			typeof d0 === "number" && typeof c0d === "number" && (await LS()).L?.open === true && d1 - d0 <= c1d - c0d + 1, J7({ closed: c1d - c0d, open: d1 - d0 }));
 		await send("Emulation.setEmulatedMedia", { features: [] }); await wait(300);
 	}
 	// -- the states worded apart (009-01): a measured 0, a failed read, an empty series on a running guest and on a sandbox ------------
@@ -1231,7 +1242,7 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	const pk = await LS();
 	const X = await rowAt([A]);
 	if (X) await click(X.x, X.y);
-	await wait(1800);
+	await wait(1800); await settle();
 	const c1 = await LS(); const insp1 = await inspT(), draft1 = await ev(`document.querySelector("#prompt")?.value`), scroll1 = await ev(`document.querySelector("#fleet-scroll")?.scrollTop`);
 	check("P3 T7 (009-02): 'Compare with…' starts a pick (the button pressed, the words say how and that Esc cancels)", pk.L?.pick === true && pk.panel?.status.some((t) => /pick a guest to compare with.*Esc cancels/.test(t)), J7(pk.panel?.status));
 	check("P3 T7 (009-02): 'Compare with…' then a fleet table click: that guest is the comparison (by uuid), and the selection, Inspector, camera, table scroll and Agent draft are unchanged",
@@ -1242,18 +1253,41 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		c1.L?.traces?.length === 4 && c1.L.traces.every((p) => p.traces.find((t) => t.role === "primary")?.dash.length === 0 && (p.traces.find((t) => t.role === "comparison")?.dash.length ?? 0) > 0), J7(c1.L?.traces?.map((p) => p.traces.map((t) => [t.role, t.dash]))));
 	check("P3 T7 (R9-F): opening Compare moved no guest and not the camera", J7(c0.blocks) === J7(c1.blocks) && J7(c0.camera) === J7(c1.camera));
 	await shot("p3t7-compare-table");
+	if (X) { // fix round 1, M4: picking the guest that is already the comparison changes nothing and announces nothing
+		await ev(`(document.querySelector("#s3-live").textContent = "", document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250);
+		const xr = await rowRect(X.uuid); if (xr) await click(xr.x, xr.y); await wait(600);
+		const m4 = { live: await ev(`document.querySelector("#s3-live")?.textContent ?? ""`), L: (await LS()).L };
+		check("P3 T7 (fix round 1, M4): picking the guest that is already the comparison leaves the pair as it was and announces no 'Comparing …'",
+			xr !== null && m4.L?.pair?.b === X.uuid && m4.L.pick === false && !/^Comparing/.test(m4.live), J7({ live: m4.live, pair: m4.L?.pair }));
+	}
 	{ // Esc cancels a pending pick, even with the focus in the fleet table; the selection is not cleared and Layers stays
 		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(200);
 		await ev(`(document.querySelector("#fleet-body tr.vrow")?.focus(), true)`); await key("Escape"); await wait(400);
 		const k1 = await LS();
 		check("P3 T7 (R9-B): Esc cancels the pick (the chain's first step) even from the fleet table: no pick, the pair and the selection kept", k1.L?.pick === false && k1.L.open === true && J7(k1.L.pair) === J7(c1.L.pair) && J7(k1.sel) === J7(c0.sel), J7({ pick: k1.L?.pick, pair: k1.L?.pair, sel: k1.sel }));
 	}
+	{ // fix round 1, M2: Esc inside the command palette closes the palette and leaves the pending pick alone (the capture-phase Esc runs
+		// the chain only outside the palette, an open dialog and the composer, and never stops the key there)
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(200);
+		await ev(`(document.querySelector("#palette-btn")?.click(), true)`); await wait(400);
+		const pal0 = await ev(`document.querySelector("#palette") ? !document.querySelector("#palette").hidden : null`), inPal = await ev(`Boolean(document.activeElement?.closest?.("#palette"))`);
+		await key("Escape"); await wait(400);
+		const pal1 = await ev(`document.querySelector("#palette") ? !document.querySelector("#palette").hidden : null`), m2 = (await LS()).L;
+		check("P3 T7 (fix round 1, M2): with a pick pending, Esc in the command palette closes the palette and the pick stays pending",
+			pal0 === true && inPal === true && pal1 === false && m2?.pick === true, J7({ open: [pal0, pal1], inPal, pick: m2?.pick }));
+		// …and Esc in the composer (the Agent dock's field) is the composer's own too: the pick stays pending
+		await ev(`(document.querySelector("#prompt")?.focus(), true)`); await key("Escape"); await wait(300);
+		const m2c = (await LS()).L;
+		check("P3 T7 (fix round 1, M2): with a pick pending, Esc in the composer is the composer's: the chain does not run and the pick stays pending",
+			m2c?.pick === true, J7({ pick: m2c?.pick }));
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250);
+	}
 	{ // a pick by keyboard: with a pick pending, j moves the fleet table's cursor and Enter picks that row; nothing else changes
 		const q0 = await LS(), ins0 = await inspT();
 		await ev(`(document.querySelector("#s3-layers-compare")?.click(), document.activeElement?.blur?.(), true)`); await wait(250);
 		let cur = null;
 		for (let i = 0; i < 8; i++) { await key("j"); await wait(150); cur = await ev(`document.querySelector("#fleet-body tr.vrow.is-cursor")?.dataset.uuid ?? null`); if (cur && cur !== A && cur !== q0.L?.pair?.b) break; }
-		await ev(`(document.activeElement?.blur?.(), true)`); await key("Enter"); await wait(1500);
+		await ev(`(document.activeElement?.blur?.(), true)`); await key("Enter"); await wait(1500); await settle();
 		const q1 = await LS();
 		check("P3 T7 (009-02): with a pick pending, j then Enter picks the fleet table's cursor row by keyboard (by uuid); the selection and the Inspector unchanged",
 			q1.L?.pick === false && q1.L.pair?.a === A && q1.L.pair.b === cur && cur !== null && J7(q1.sel) === J7(q0.sel) && (await inspT()) === ins0, J7({ cur, pair: q1.L?.pair, sel: [q0.sel, q1.sel] }));
@@ -1272,8 +1306,11 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	{
 		const stale0 = (await LS()).st?.stale ?? 0;
 		await ev(`window.__mock.layersDelay([2500, 0])`);
-		const P1 = await pickRow([A, X?.uuid]); await wait(200);
-		const P2 = await pickRow([A, X?.uuid, P1?.uuid]); await wait(3600);
+		// (fix round 1, I2: pair-change reads are at most one every 10 s, so the older pair's read is made to be in flight first: 10 s
+		// after the last pair-change read, pick P1 and let its (delayed) read leave, then pick P2 while it is still on its way)
+		await wait(10_500);
+		const P1 = await pickRow([A, X?.uuid], { settle: false }); await wait(800);
+		const P2 = await pickRow([A, X?.uuid, P1?.uuid], { settle: false }); await settle(); await wait(1500);
 		const r1 = await LS();
 		check("P3 T7 (review focus 2): a reply for the older pair arriving after the newer pair's is ignored: the plates hold the newer comparison's readings",
 			P1 && P2 && r1.L?.pair?.b === P2.uuid && (r1.st?.stale ?? 0) >= stale0 + 1 && r1.table.filter((r) => r.role === "comparison").every((r) => r.uuid === P2.uuid) && r1.table.some((r) => r.role === "comparison" && r.state === "ok"),
@@ -1313,6 +1350,18 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	check("P3 T7 (009-06): before the narrow checks, at 1440x900 full height, Layers is in plates mode (so the fallback below is a change of mode) and a click on a shown plate picks it (the control for the hidden-plate check)",
 		wide.L?.open === true && wide.L.mode === "plates" && wide.L.look?.shown === true && wide.panel?.platesHidden === false && wideHits.length === 4 && wideHits.every((k) => /^layers:/.test(k ?? "")),
 		J7({ mode: wide.L?.mode, rects: wide.L?.rects?.map((r) => r && r.x1 - r.x0), wideHits }));
+	{ // fix round 1, M3: at full height the fleet table is not on show, so Enter on the bare page picks no cursor row
+		const m30 = (await LS()).L;
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), document.activeElement?.blur?.(), true)`); await wait(250);
+		await key("Enter"); await wait(600);
+		const m31 = (await LS()).L;
+		check("P3 T7 (fix round 1, M3): with the fleet table not shown (full height), Enter on the page picks nothing: the pick stays pending and the pair is unchanged",
+			m31?.pick === true && J7(m31.pair) === J7(m30?.pair), J7({ pick: m31?.pick, pair: [m30?.pair, m31?.pair] }));
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250);
+	}
+	// (fix round 1, M1: the focus on a plate's reading is handed to the same plate's table row when the plates give way, below)
+	await ev(`(document.querySelector('#s3-layers-plates .s3-lp[data-plate="net"]')?.focus(), true)`);
+	const focus0 = await ev(`document.activeElement?.dataset?.plate ?? document.activeElement?.closest?.("[data-plate]")?.dataset.plate ?? null`);
 	// Each size twice: at full height (where the wide window drew plates, so the table is a change of mode) and in the shown band (the
 	// default view, where the stage is shortest): every row of the table, focused in turn, lies whole inside the box and the stage (the
 	// box scrolls; a row taken by Tab is scrolled into view)
@@ -1320,6 +1369,11 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		const w = `${w0}-${band}`, what = `${what0} (${band === "full" ? "full height" : "the band shown"})`;
 		if (band === "shown") await ev(`(document.body.dataset.band === "full" && document.querySelector("#s3-full")?.click(), true)`);
 		await send("Emulation.setDeviceMetricsOverride", { width: w0, height: hh, deviceScaleFactor: dsf, mobile: false }); await wait(2000);
+		if (band === "full" && w0 === 1120) {
+			const f1 = await ev(`(() => { const a = document.activeElement; return { plate: a?.closest?.("[data-plate]")?.dataset.plate ?? null, row: Boolean(a?.closest?.("#s3-layers-table tr[data-plate]")) }; })()`);
+			check("P3 T7 (fix round 1, M1): when the plates give way to the table, the focus on a plate's reading moves to that plate's table row (not lost to the page)",
+				focus0 === "net" && f1?.plate === "net" && f1.row === true, J7({ focus0, f1 }));
+		}
 		const t1 = await LS();
 		const same = t1.plates.length === t1.table.length && t1.plates.every((r) => t1.table.some((q) => q.plate === r.plate && q.uuid === r.uuid && q.text === r.text));
 		let reached = false;
@@ -1341,6 +1395,30 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		await shot(`p3t7-narrow-${w}`);
 	}
 	await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }); await wait(1500);
+	{ // fix round 1, I4 (R9-C): an urgent guest's label is never covered by the Layers box. In the default band (1440x900, the table),
+		// the box is moved over a fault guest's label and block (CSSOM, the test's own placement); the placer must then put the label
+		// outside the box (with its leader), not hidden, and the label must be what is on top at its own centre.
+		const u0 = JSON.parse(await ev(`JSON.stringify((() => { const st = document.querySelector("#s3-stage").getBoundingClientRect();
+			const l = [...document.querySelectorAll("#s3-labels .s3-lbl.vm.lvl-fault")].filter((e) => !e.classList.contains("hid")).map((e) => ({ key: e.dataset.key, r: e.getBoundingClientRect() }))
+				.find((x) => x.r.width > 0 && x.r.left > st.left + 120 && x.r.right < st.right - 40 && x.r.top > st.top + 60 && x.r.bottom < st.bottom - 20);
+			if (!l) return null;
+			const box = document.querySelector("#s3-layers .s3-lbox"); const bw = Math.min(340, st.width - 40);
+			const left = Math.max(4, Math.min(st.width - bw - 4, l.r.left - st.left - 60)), top = Math.max(44, Math.min(st.height - 80, l.r.top - st.top - 24));
+			Object.assign(box.style, { left: left + "px", top: top + "px", right: "auto", bottom: "auto", width: bw + "px", maxHeight: Math.max(60, st.height - top - 4) + "px" });
+			window.dispatchEvent(new Event("resize"));
+			return { key: l.key, before: [l.r.left, l.r.top, l.r.right, l.r.bottom].map(Math.round) }; })())`));
+		await wait(900);
+		const u1 = u0 && JSON.parse(await ev(`JSON.stringify((() => { const e = document.querySelector(\`#s3-labels .s3-lbl[data-key="${u0.key}"]\`), b = document.querySelector("#s3-layers .s3-lbox");
+			const r = e.getBoundingClientRect(), q = b.getBoundingClientRect(), hit = r.left < q.right && r.right > q.left && r.top < q.bottom && r.bottom > q.top;
+			const top = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+			const coveredBefore = ${J7(u0?.before ?? [0, 0, 0, 0])}; const was = coveredBefore[0] < q.right && coveredBefore[2] > q.left && coveredBefore[1] < q.bottom && coveredBefore[3] > q.top;
+			return { hid: e.classList.contains("hid"), hit, onTop: Boolean(top && e.contains(top)), was, leader: (document.querySelector("#s3-leaders path")?.getAttribute("d") ?? "").length,
+				label: [r.left, r.top, r.right, r.bottom].map(Math.round), box: [q.left, q.top, q.right, q.bottom].map(Math.round) }; })())`));
+		check("P3 T7 (fix round 1, I4, R9-C): with the Layers box over an urgent guest's label and block (default band), the label is placed outside the box, shown, on top at its centre, with a leader",
+			u0 !== null && u1 && u1.was === true && u1.hid === false && u1.hit === false && u1.onTop === true && u1.leader > 0, J7({ u0, u1 }));
+		await shot("p3t7-urgent-outside-box");
+		await ev(`(document.querySelector("#s3-layers .s3-lbox")?.removeAttribute("style"), window.dispatchEvent(new Event("resize")), true)`); await wait(600);
+	}
 	{ // ruling T7-E: the capture-phase listeners live only while a pick is pending: after a pick is cancelled, a fleet row click is the
 		// row's own again (it selects that guest); then the selection goes back to the primary
 		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250);
@@ -1362,38 +1440,55 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 			b0.L?.open === true && b1.L?.open === false && b1.panel?.hidden === true && b1.L.look?.open === false && J7(b0.blocks) === J7(b1.blocks) && J7(b0.camera) === J7(b1.camera) && b1.sel?.uuid === A,
 			J7({ open: [b0.L?.open, b1.L?.open], look: b1.L?.look, blocks: J7(b0.blocks) === J7(b1.blocks), cam: J7(b0.camera) === J7(b1.camera), sel: b1.sel }));
 	}
-	// -- reduced motion: the plates stand in their row at once -------------------------------------------------------------------------
+	// -- fix round 1, M5: reduced motion switched on DURING the separation ends it at once in its final state ----------------------------
 	{
-		await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(400);
-		await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(120);
-		const r1 = await LS();
-		check("P3 T7 (P3-4): under reduced motion the plates show their final state at once (no separation played)",
-			r1.L?.open === true && r1.L.look?.k === 1 && r1.L.look.animating === false && r1.L.look.lastMs === 0 && r1.L.look.plays === 1, J7(r1.L?.look));
+		await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(150);
+		const m50 = (await LS()).L?.look;
+		await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(120);
+		const m51 = (await LS()).L?.look;
+		check("P3 T7 (fix round 1, M5): a reduced-motion switch during the 620 ms separation jumps to the final state (no tween left to play)",
+			m50?.animating === true && m51?.k === 1 && m51.animating === false && (m51.lastMs ?? 9999) < 600, J7({ m50, m51 }));
 		await key("y"); await wait(300);
 		await send("Emulation.setEmulatedMedia", { features: [] }); await wait(300);
 	}
-	// -- the colour roles (Task 2 M2): the comparison blue is a role of its own, shared with no lane, in every theme ----------------------
+	// -- reduced motion: the plates stand in their row at once -------------------------------------------------------------------------
 	{
+		await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }); await wait(400);
+		const playsBefore = (await LS()).L?.look?.plays ?? null; // (no separation is played under reduced motion: the count stays)
+		await ev(`(document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(120);
+		const r1 = await LS();
+		check("P3 T7 (P3-4): under reduced motion the plates show their final state at once (no separation played)",
+			r1.L?.open === true && r1.L.look?.k === 1 && r1.L.look.animating === false && r1.L.look.lastMs === 0 && r1.L.look.plays === playsBefore, J7({ look: r1.L?.look, playsBefore }));
+		await key("y"); await wait(300);
+		await send("Emulation.setEmulatedMedia", { features: [] }); await wait(300);
+	}
+	// -- the colour roles (Task 2 M2, rulings T7-C and T7-G): the comparison colour and every lane colour are each their own, in every theme --
+	{
+		const ROLE_V = ["--accent", "--warning", "--error", "--live", "--info", "--flow-control"], ROLE_N = ["accent", "warning", "error", "live", "info", "flow-control"];
+		const LANE_V = ["--lane-management", "--lane-external", "--lane-private", "--lane-internal", "--lane-sandbox"], NAMES = ["management", "external", "private", "internal", "sandbox"];
 		const roles = JSON.parse(await ev(`JSON.stringify((() => { const out = {}; const probe = document.body.appendChild(document.createElement("span")); const was = document.documentElement.dataset.theme;
 			for (const t of ["atlas", "dark", "light"]) { document.documentElement.dataset.theme = t; const c = (v) => { probe.style.color = "var(" + v + ")"; return getComputedStyle(probe).color; };
-				out[t] = { compare: c("--compare"), lanes: ["--lane-management", "--lane-external", "--lane-private", "--lane-internal", "--lane-sandbox"].map(c), roles: ["--accent", "--warning", "--error", "--live"].map(c), text: ["--ink", "--ink-2", "--muted"].map(c) }; }
+				out[t] = { compare: c("--compare"), lanes: ${J7(LANE_V)}.map(c), roles: ${J7(ROLE_V)}.map(c), text: ["--ink", "--ink-2", "--muted"].map(c) }; }
 			document.documentElement.dataset.theme = was; probe.remove(); return out; })())`));
 		await wait(400);
-		check("P3 T7 (Task 2 M2): the comparison colour (--compare) is its own role in Atlas, dark and light: no lane, mint, amber, coral or live colour equals it; Atlas's is #A8CFFF",
-			Object.values(roles).every((r) => r.compare && !r.lanes.includes(r.compare) && !r.roles.includes(r.compare)) && roles.atlas.compare === "rgb(168, 207, 255)" && !roles.atlas.lanes.includes("rgb(112, 222, 255)"), J7(roles));
-		// ruling T7-C: in light and dark every lane colour is a CIEDE2000 of at least 20 from --compare and from every role colour, and no
-		// two lanes share a colour; the distances to the text colours (ink, ink-2, muted) are reported, never gated (the ruling's note)
-		const deOf = (a, b) => ciede2000(rgbOf(a), rgbOf(b));
-		const NAMES = ["management", "external", "private", "internal", "sandbox"], ROLE_N = ["accent", "warning", "error", "live"], TEXT_N = ["ink", "ink-2", "muted"];
-		const per = {};
-		for (const t of ["light", "dark"]) {
+		// Every pair measured as CIEDE2000 (threshold 20, rulings T7-C and T7-G): the comparison against every role (info and flow-control
+		// included) and every lane; every lane against every role and every other lane. The distances of each lane to the text colours
+		// (ink, ink-2, muted) are reported only (the lead: lanes are data colours, not text).
+		const deOf = (a, b) => ciede2000(rgbOf(a), rgbOf(b)), r1 = (x) => +x.toFixed(1);
+		const per = {}, low = [];
+		for (const t of ["atlas", "light", "dark"]) {
 			const r = roles[t];
-			per[t] = NAMES.map((n, i) => ({ lane: n, compare: +deOf(r.lanes[i], r.compare).toFixed(1), roleMin: +Math.min(...r.roles.map((x) => deOf(r.lanes[i], x))).toFixed(1),
-				nearestRole: ROLE_N[r.roles.map((x) => deOf(r.lanes[i], x)).reduce((m, v, k, a) => (v < a[m] ? k : m), 0)],
-				text: Object.fromEntries(TEXT_N.map((k, j) => [k, +deOf(r.lanes[i], r.text[j]).toFixed(1)])) }));
+			const cmp = { roles: Object.fromEntries(ROLE_N.map((n, j) => [n, r1(deOf(r.compare, r.roles[j]))])), lanes: Object.fromEntries(NAMES.map((n, i) => [n, r1(deOf(r.compare, r.lanes[i]))])) };
+			const lanes = NAMES.map((n, i) => ({ lane: n, roles: Object.fromEntries(ROLE_N.map((m, j) => [m, r1(deOf(r.lanes[i], r.roles[j]))])),
+				others: Object.fromEntries(NAMES.filter((m) => m !== n).map((m) => [m, r1(deOf(r.lanes[i], r.lanes[NAMES.indexOf(m)]))])),
+				text: Object.fromEntries(["ink", "ink-2", "muted"].map((k, j) => [k, r1(deOf(r.lanes[i], r.text[j]))])) }));
+			for (const [k, v] of [...Object.entries(cmp.roles), ...Object.entries(cmp.lanes)]) if (v < 20) low.push(`${t}: compare-${k} ${v}`);
+			for (const l of lanes) for (const [k, v] of [...Object.entries(l.roles), ...Object.entries(l.others)]) if (v < 20) low.push(`${t}: ${l.lane}-${k} ${v}`);
+			per[t] = { compare: r.compare, cmp, lanes };
 		}
-		check("P3 T7 (ruling T7-C): in light and dark every lane colour is at least ΔE2000 20 from the comparison colour and from every role colour (accent, warning, error, live), and no two lanes share a colour",
-			["light", "dark"].every((t) => per[t].every((x) => x.compare >= 20 && x.roleMin >= 20) && new Set(roles[t].lanes).size === 5), J7(per));
+		check("P3 T7 (rulings T7-C, T7-G): in Atlas, light and dark the comparison colour is at least ΔE2000 20 from every role colour (accent, warning, error, live, info, flow-control) and every lane, and every lane at least 20 from every role colour and every other lane",
+			low.length === 0, low.length ? `under 20: ${low.join("; ")}` : J7(per));
+		console.log(`     colour roles (ΔE2000): ${J7(per)}`);
 	}
 	// -- the WebGL-failure path offers the same table ---------------------------------------------------------------------------------
 	{
@@ -1420,7 +1515,16 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		await ev(`(window.__mock.select({ uuid: ${J7(A3)}, name: "web-01" }), document.querySelector("#s3-stage")?.focus(), true)`); await key("y"); await wait(1500);
 		await ev(`(window.__mock.calls.length = 0, true)`);
 		const tw0 = Date.now();
-		await wait(20_000); const P = await pickRow([A3]);
+		// (fix round 1, I2) a burst inside one 10 s tick: pick, stop, pick, stop, pick; the pair changes are coalesced into ONE trailing
+		// read of the last pair, and each Layers read displaces one vm-stats batch
+		await wait(20_000);
+		const tb0 = Date.now();
+		const Q1 = await pickRow([A3], { settle: false });
+		await ev(`(document.querySelector("#s3-layers-uncompare")?.click(), true)`);
+		const Q2 = await pickRow([A3, Q1?.uuid], { settle: false });
+		await ev(`(document.querySelector("#s3-layers-uncompare")?.click(), true)`);
+		const P = await pickRow([A3, Q1?.uuid, Q2?.uuid], { settle: false });
+		const burstMs = Date.now() - tb0;
 		await wait(Math.max(0, 180_000 - (Date.now() - tw0)));
 		const calls = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.map((c) => [c.at, c.path.split("?")[0]]))`));
 		const starts = [...Array.from({ length: 481 }, (_, k) => tw0 + k * 250), ...calls.map(([t]) => t).filter((t) => t <= tw0 + 120_000)];
@@ -1429,8 +1533,9 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		const metrics = calls.filter(([, p]) => p === "/api/view/metrics").length;
 		const per = {}; for (const [, p] of calls) per[p] = (per[p] ?? 0) + 1;
 		const st = await LS();
-		check("P3 T7 (ruling T6-B): Layers and Compare open on Environment for 180 s with a comparison picked 20 s in: at most 30 requests in any sliding 60 s window; Compare's pair change is one metrics read, no other request",
-			P !== null && st.L?.pair?.b === P.uuid && mx <= 30 && metrics <= 4 && metrics >= 3, `sliding maximum ${mx} (from +${Math.round(at / 1000)} s) · metrics reads ${metrics} · ${calls.length} calls in 180 s: ${J7(per)}`);
+		console.log(`     T6-B budget with a pick/stop/pick/stop/pick burst (${burstMs} ms): sliding 60 s maximum ${mx} (from +${Math.round(at / 1000)} s), metrics reads ${metrics}`);
+		check("P3 T7 (ruling T6-B, fix round 1 I2): Layers and Compare open on Environment for 180 s with a pick/stop/pick/stop/pick burst inside one 10 s tick 20 s in: at most 30 requests in any sliding 60 s window; the burst is one metrics read of the last pair",
+			Q1 && Q2 && P !== null && burstMs < 10_000 && st.L?.pair?.b === P.uuid && mx <= 30 && metrics <= 4 && metrics >= 3, `burst ${burstMs} ms · sliding maximum ${mx} (from +${Math.round(at / 1000)} s) · metrics reads ${metrics} · ${calls.length} calls in 180 s: ${J7(per)}`);
 	}
 }
 
