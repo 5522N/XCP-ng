@@ -57,6 +57,9 @@
       "why": "Task 8 fix round 1, item 4 (review Minor 4): a failed load left ACES with no environment light and no word to the owner" },
     { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 2,
       "name": "P3 T9 fix 1: the glow is added at full strength (the quad blends one, one; not scaled by the bloom's own alpha): round the selected ring the summed brightening is at least 100,000 levels and the halo's tail (lifted 2-8 levels) covers at least 5,000 pixels",
-      "why": "Task 9 fix round 1 (task-9-review Important 1): UnrealBloomPass writes alpha = max(rgb), so three's AdditiveBlending (SRC_ALPHA, ONE) scaled the glow by its own peak; the quad must blend one, one, and the measured halo must be a true add's; run in the dark and the light theme" }
+      "why": "Task 9 fix round 1 (task-9-review Important 1): UnrealBloomPass writes alpha = max(rgb), so three's AdditiveBlending (SRC_ALPHA, ONE) scaled the glow by its own peak; the quad must blend one, one, and the measured halo must be a true add's; run in the dark and the light theme" },
+    { "project": "3d", "spec": "3d/p3t9-bloom.spec.mjs", "count": 2,
+      "name": "P3 T9 fix 2 (ruling T9-F2): no glow lands on a fault guest's block: at High the fault blocks' own pixels match Balanced (a healthy neighbour selected, then the fault guest itself selected, flows in flight)",
+      "why": "Task 9 fix round 2 (ruling T9-F2, reversing T9-B3): the global rule 'bloom never touches a fault' covers screen-space glow too; compared inside each fault block's own silhouette, High against Balanced; dark and light" }
   ]
 }

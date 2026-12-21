@@ -1082,7 +1082,8 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 		const lk = S.looks.get(sid), br = S.gfx?.blockRect?.(`vm:${sid}`) ?? null;
 		return { name: r.name, uuid: r.uuid ?? null, key: sid, metric: lk?.metric ?? null, fill: lk?.fill ?? null, missing: Boolean(lk?.missing), halted: Boolean(lk?.halted), fault: lk?.fault?.word ?? null,
 			ageWords: lk?.ageWords ?? null, look: S.gfx?.look?.(`vm:${sid}`) ?? null, pose: S.gfx?.blockPose?.(`vm:${sid}`) ?? null, at: br ? { x: Math.round(br.cx), y: Math.round(br.cy) } : null,
-			rect: br ? { x0: Math.round(br.x0), y0: Math.round(br.y0), x1: Math.round(br.x1), y1: Math.round(br.y1) } : null };
+			rect: br ? { x0: Math.round(br.x0), y0: Math.round(br.y0), x1: Math.round(br.x1), y1: Math.round(br.y1) } : null,
+			corners: S.gfx?.blockCorners?.(`vm:${sid}`) ?? null }; // (Atlas phase 3 Task 9 fix round 2: the block's silhouette, for the dev test)
 	}) });
 // (Atlas phase 3 Task 2; Task 4) A camera preset applied at once (front | angle | top), for the dev tests through the mock-up's
 // window.__mock: the same path as the toolbar's buttons and key P (applyPreset, so the buttons' pressed state follows), with 0 ms.

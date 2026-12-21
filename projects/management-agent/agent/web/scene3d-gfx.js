@@ -1457,6 +1457,19 @@ export function createScene(THREE, mount, hooks) {
 		pv.set(gp.x, BLOCK.h / 2, gp.z).project(camera);
 		return { x0, y0, x1, y1, cx: (pv.x * 0.5 + 0.5) * W, cy: (-pv.y * 0.5 + 0.5) * Hh };
 	}
+	/** (Atlas phase 3 Task 9 fix round 2, for the dev test) A guest's block as its eight projected corners (CSS pixels within the mount),
+	 *  or null when it is not drawn or any corner is behind the camera: their convex hull is the block's exact silhouette. Read only. */
+	function blockCorners(k) {
+		const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null;
+		if (!r || r.dying) return null;
+		const out = [], W = mount.clientWidth, Hh = mount.clientHeight, gp = r.g.position;
+		for (const dx of [-r.w / 2, r.w / 2]) for (const y of [0, BLOCK.h]) for (const dz of [-r.d / 2, r.d / 2]) {
+			pv.set(gp.x + dx, y, gp.z + dz).project(camera);
+			if (pv.z > 1) return null;
+			out.push({ x: Math.round(((pv.x * 0.5 + 0.5) * W) * 10) / 10, y: Math.round(((-pv.y * 0.5 + 0.5) * Hh) * 10) / 10 });
+		}
+		return out;
+	}
 	/** Pixels per scene unit at the orbit target: drives the labels' level of detail. */
 	const ppu = () => mount.clientHeight / (2 * Math.tan((camera.fov * Math.PI) / 360) * cam.radius);
 
@@ -1498,6 +1511,7 @@ export function createScene(THREE, mount, hooks) {
 		// renderer as configured (read only, for the dev test)
 		setQuality, setEnvironment,
 		setBloomKit, // (Atlas phase 3 Task 9)
+		blockCorners, // (Task 9 fix round 2: read only, for the dev test)
 		frameLog: () => frameLog,
 		resetFrames: () => { frameLog.length = 0; },
 		injectFrames: (list) => { for (const v of Array.isArray(list) ? list : []) if (Number.isFinite(v) && v >= 0) injected.push(v); kick(); },

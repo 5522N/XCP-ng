@@ -215,3 +215,67 @@ test("P3 T9: the glow reaches the screen round the selected ring and nowhere els
 		J({ theme, blend, glowSum: cmp?.glowSum, tail: cmp?.tail, peak: cmp?.peak }));
 	}
 });
+
+// Fix round 2 (ruling T9-F2, reversing T9-B3): with the true add (fix round 1) a healthy guest's halo visibly covered the foot of the
+// coral fault guest beside it. No glow pixel may land on a fault guest's block. Measured on screenshots: the same view at High and then
+// at Balanced (no bloom; High's only other difference, the contact shadow, falls on the floor, not on a block), compared ONLY inside each
+// fault block's own silhouette on screen (the convex hull of its eight projected corners, from sceneStats().blocks[].corners), inset by
+// 3 px and minus every other guest's silhouette (a nearer block there is not the fault's pixel). Two cases in each theme, with flows in
+// flight: a healthy guest selected beside the faults (its ring and its particles glow), and a fault guest itself selected. A particle
+// dot crossing a block between the two shots can lift a few pixels, so up to 60 pixels may rise by more than 6 levels; the spill this
+// check was written against lifted thousands.
+const FIX2 = "P3 T9 fix 2 (ruling T9-F2): no glow lands on a fault guest's block: at High the fault blocks' own pixels match Balanced (a healthy neighbour selected, then the fault guest itself selected, flows in flight)";
+test("P3 T9 fix 2: no glow on a fault guest's block", mockChecks(FIX2, FIX2), async ({ s3, check }) => {
+	test.setTimeout(300_000);
+	const { ev, wait, page } = s3;
+	const blocks = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.blocks ?? [])`));
+	const stageRect = async () => JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector("#s3-stage").getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top) + 40, width: Math.round(r.width), height: Math.round(r.height) - 40, ox: r.left, oy: r.top }; })())`));
+	const setLevel = async (q) => { for (let i = 0; i < 3; i++) { const l = await look(ev); if (l?.level === q && (q === "low" || l.env === "ready") && l.gfx?.drawnSince >= 2) return l; await ev(`(document.querySelector("#s3-quality")?.click(), true)`); await until(wait, async () => { const x = await look(ev); return x?.drawnSince !== undefined && x.gfx?.drawnSince >= 2 && (x.level === "low" || x.env === "ready") ? x : null; }, 8000); } return look(ev); };
+	/** One case: select `name`, then compare High and Balanced over the fault blocks' masks. */
+	const measure = async (name) => {
+		await setLevel("high");
+		await select(s3, name);
+		await s3.key("Escape"); await page.mouse.move(5, 5); await wait(1200);
+		const st = await stageRect(), bs = await blocks();
+		const hi = (await page.screenshot({ clip: st })).toString("base64");
+		const b = await bloom(ev);
+		await setLevel("balanced"); await wait(500);
+		const lo = (await page.screenshot({ clip: st })).toString("base64");
+		const faults = bs.filter((x) => x.look?.shellRole === "error" && x.corners).map((x) => ({ name: x.name, pts: x.corners.map((p) => [p.x + st.ox - st.x, p.y + st.oy - st.y]) }));
+		const others = bs.filter((x) => x.look?.shellRole !== "error" && x.corners).map((x) => x.corners.map((p) => [p.x + st.ox - st.x, p.y + st.oy - st.y]));
+		const r = await page.evaluate(async ([a, c, fs, os]) => {
+			const lum = async (b64) => { const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)); const im = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+				const cv = new OffscreenCanvas(im.width, im.height), g = cv.getContext("2d"); g.drawImage(im, 0, 0); const d = g.getImageData(0, 0, im.width, im.height).data;
+				const L = new Float32Array(im.width * im.height); for (let i = 0; i < L.length; i++) L[i] = 0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]; return { L, w: im.width, h: im.height }; };
+			/** Convex hull (monotone chain), counter-clockwise in screen space. */
+			const hull = (pts) => { const P = [...pts].sort((p, q) => p[0] - q[0] || p[1] - q[1]); const cr = (o, p, q) => (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+				const lo = [], up = []; for (const p of P) { while (lo.length >= 2 && cr(lo.at(-2), lo.at(-1), p) <= 0) lo.pop(); lo.push(p); }
+				for (const p of P.reverse()) { while (up.length >= 2 && cr(up.at(-2), up.at(-1), p) <= 0) up.pop(); up.push(p); } return lo.slice(0, -1).concat(up.slice(0, -1)); };
+			/** Signed distance inside a convex polygon (positive inside): the smallest distance to its edges. */
+			const inside = (H, x, y) => { let m = Infinity; for (let i = 0; i < H.length; i++) { const [x1, y1] = H[i], [x2, y2] = H[(i + 1) % H.length], ex = x2 - x1, ey = y2 - y1, len = Math.hypot(ex, ey) || 1;
+				m = Math.min(m, (ex * (y - y1) - ey * (x - x1)) / len); } return m; };
+			const A = await lum(a), B = await lum(c);
+			const OH = os.map(hull), out = [];
+			for (const f of fs) {
+				const H = hull(f.pts); let n = 0, over = 0, max = 0, sum = 0;
+				const xs = H.map((p) => p[0]), ys = H.map((p) => p[1]);
+				for (let y = Math.max(0, Math.floor(Math.min(...ys))); y < Math.min(A.h, Math.ceil(Math.max(...ys))); y++) for (let x = Math.max(0, Math.floor(Math.min(...xs))); x < Math.min(A.w, Math.ceil(Math.max(...xs))); x++) {
+					if (inside(H, x + 0.5, y + 0.5) < 3 || OH.some((o) => inside(o, x + 0.5, y + 0.5) > -3)) continue;
+					const i = y * A.w + x, dv = A.L[i] - B.L[i]; n++; if (dv > 6) over++; if (dv > max) max = dv; if (dv > 0) sum += dv; }
+				out.push({ name: f.name, n, over, max: Math.round(max), sum: Math.round(sum) });
+			}
+			return out;
+		}, [hi, lo, faults, others]);
+		return { sel: name, passes: b?.passes ?? null, parts: b?.parts ?? null, faults: r };
+	};
+	for (const theme of ["dark", "light"]) {
+		await loadAt(s3, "high", `#theme=${theme}&tab=environment&states=1`);
+		await ev(`(document.querySelector("#s3-full")?.click(), true)`); await wait(800);
+		// flows in flight first (they come with the guests' vm-stats reads): web-04's own net flows, which glow
+		const ff = await until(wait, async () => { const f = JSON.parse(await ev(`JSON.stringify((window.__mock.sceneStats?.()?.flows ?? []).filter((f) => f.vm === "web-04" && f.kind === "net" && f.rate > 0).length)`)); return f > 0 ? f : null; }, 100_000);
+		const nb = await measure("web-04");
+		const self = await measure("cache-01");
+		const ok = (m) => m.faults.length === 2 && m.faults.every((f) => f.n >= 300 && f.over <= 60);
+		check(FIX2, !!ff && ok(nb) && ok(self) && nb.passes > 0, J({ theme, ff, nb, self }));
+	}
+});
