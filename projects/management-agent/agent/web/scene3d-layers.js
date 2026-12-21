@@ -24,7 +24,9 @@
 // of one plate only because both sit on that plate's one domain.
 
 import { metricValue } from "./scene3d-look.js";
-import { LAYERS_SLOTS } from "./scene3d-layers-data.js";
+// collectorExcludes (rulings T6-N, T6-N2: not running, a sandbox, or a restore copy by its restore-test tag alone) is Task 6's, in
+// scene3d-layers-data.js (integration 1 removed Task 7's local shim of it).
+import { LAYERS_SLOTS, collectorExcludes } from "./scene3d-layers-data.js";
 
 /** The four plates, in order: their key, title, the series the trace and the main reading come from (scene3d-layers-data.js
  *  LAYER_SERIES suffixes), the second series read in words only (network transmit, disk read), and the domain in words. */
@@ -64,23 +66,6 @@ export function fmtRate(bps) {
 	return `${x < 10 ? x.toFixed(1) : Math.round(x).toString()} ${u[1]}`;
 }
 
-// -- SHIM (ruling T6-N, until Task 6's fix round is cherry-picked; then delete this block and import collectorExcludes from
-// ./scene3d-layers-data.js). That fix renames seriesState's "not-collected" to "empty" and adds a pure collectorExcludes(row) there;
-// this module codes against those names now, and seriesStateName maps the old name so it works on either side of the cherry-pick.
-/**
- * Whether the broker's collector skips this guest by rule (broker metrics-wire.ts): a guest that is not running, a sandbox, or a
- * restore copy, which the collector knows by its restore-test TAG ALONE (metrics-wire.ts isRestoreCopy(tags), from vmtags.ts; ruling
- * T6-N2: the name prefix plays no part here).
- * @param row  the guest's fleet row (model.js), or null when the fleet model does not hold it (not known to be skipped: false)
- */
-export function collectorExcludes(row) {
-	if (!row) return false;
-	const copy = Array.isArray(row.tags) && row.tags.includes("restore-test");
-	return row.running === false || row.sandbox === true || copy;
-}
-/** seriesState's word for an empty series, old ("not-collected") or new ("empty"), as the new name. */
-const seriesStateName = (state) => (state === "not-collected" ? "empty" : state);
-// -- end of the SHIM ------------------------------------------------------------------------------------------------------------
 
 /**
  * What an EMPTY series is called (ruling T6-N: an empty answer is not evidence of "never collected"): "history not collected" only
@@ -89,7 +74,9 @@ const seriesStateName = (state) => (state === "not-collected" ? "empty" : state)
  * @param row  the guest's fleet row (model.js), or null when the fleet model does not hold it
  */
 export function emptyWords(row) {
-	return collectorExcludes(row) ? "history not collected" : "no samples in this window";
+	// (integration 1: Task 6's collectorExcludes is true for no row (it claims nothing about collection); a guest the fleet model does
+	// not hold is not known to be skipped by rule, so its empty series keeps Task 7's words, "no samples in this window")
+	return row && collectorExcludes(row) ? "history not collected" : "no samples in this window";
 }
 
 /** One value of a plate's main or second series, as words with its unit. */
@@ -136,7 +123,7 @@ export function readingFor(plate, source, uuid, row, mapSample, now, ctx = {}) {
 	const done = (r) => ({ ...r, text: [r.value, r.second, r.coverage, r.age, r.times].filter(Boolean).join(" · ") });
 	if (ctx.reading && !source) return done({ ...base, state: "reading", value: "reading…" });
 	const s = source?.guests?.[uuid]?.[plate.series];
-	const st = seriesStateName(s?.state);
+	const st = s?.state;
 	if (!source || !s || st === "not-read") return done({ ...base, state: "not-read", value: "not read · try again" });
 	// ("empty", or an "ok" series with no sample in the window (coverage 0); keyed on "not ok and not not-read", so any other name of an
 	// empty state reads as empty too)

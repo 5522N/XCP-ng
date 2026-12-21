@@ -675,7 +675,7 @@ if (LY && LD) {
 	}
 	{ // ruling T6-N as the lead worded it: the state "empty" (Task 6's fix round renames "not-collected"), an "ok" series with coverage 0,
 		// and collectorExcludes (not running, a sandbox, or a restore-test copy: the tag AND the name prefix)
-		const { collectorExcludes } = LY;
+		const { collectorExcludes } = LD; // (integration 1: Task 7's shim is gone; scene3d-layers.js imports Task 6's)
 		const emptyNew = { ...guest(), cpu: { state: "empty", step: "raw", slots: null, coverage: null, newest: null } };
 		const okNone = { ...guest(), cpu: { state: "ok", step: "raw", slots: Array(LD.LAYERS_SLOTS).fill(null), coverage: 0, newest: null } };
 		const rowCopy = row("[restore test] web-a (stamp)", { uuid: UB, tags: ["restore-test"] }, { uuid: UB });
@@ -684,8 +684,10 @@ if (LY && LD) {
 		check("T7 (ruling T6-N): 'empty' (the new name) and an 'ok' series with coverage 0 read 'no samples in this window' on a running guest; 'history not collected' on a skipped one",
 			w(emptyNew, rowRun).state === "empty" && w(emptyNew, rowRun).value === "no samples in this window" && w(okNone, rowRun).value === "no samples in this window"
 			&& w(emptyNew, rowSbx).value === "history not collected" && w(okNone, rowOff).value === "history not collected", J([w(emptyNew, rowRun).value, w(okNone, rowRun).value, w(emptyNew, rowSbx).value]));
-		check("T7 (ruling T6-N2): collectorExcludes is true for a halted guest, a sandbox and a restore copy by its restore-test TAG ALONE (as the broker's collector, metrics-wire.ts isRestoreCopy), false for a running guest, the name prefix alone, or no row",
-			typeof collectorExcludes === "function" && collectorExcludes(rowOff) && collectorExcludes(rowSbx) && collectorExcludes(rowCopy) && collectorExcludes(rowTagOnly) && !collectorExcludes(rowRun) && !collectorExcludes(rowPrefixOnly) && !collectorExcludes(null)
+		// (integration 1: the shim is gone; scene3d-layers.js uses Task 6's collectorExcludes, which is TRUE for no row, so "no row"
+		// is checked where Task 7 words it: emptyWords(null) is "no samples in this window")
+		check("T7 (ruling T6-N2): collectorExcludes (Task 6's, used by scene3d-layers.js) is true for a halted guest, a sandbox and a restore copy by its restore-test TAG ALONE (as the broker's collector, metrics-wire.ts isRestoreCopy), false for a running guest or the name prefix alone; with no row the words are 'no samples in this window'",
+			typeof collectorExcludes === "function" && collectorExcludes(rowOff) && collectorExcludes(rowSbx) && collectorExcludes(rowCopy) && collectorExcludes(rowTagOnly) && !collectorExcludes(rowRun) && !collectorExcludes(rowPrefixOnly) && LY.emptyWords(null) === "no samples in this window"
 			&& w(emptyNew, rowCopy).value === "history not collected", J([rowOff, rowSbx, rowCopy, rowTagOnly, rowRun, rowPrefixOnly].map((r) => collectorExcludes?.(r))));
 		check("T7 (ruling T6-N2): an empty series of a guest tagged restore-test WITHOUT the name prefix reads 'history not collected'",
 			w(emptyNew, rowTagOnly).value === "history not collected", w(emptyNew, rowTagOnly).value);
