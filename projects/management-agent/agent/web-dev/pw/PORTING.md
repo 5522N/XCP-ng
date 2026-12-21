@@ -156,6 +156,31 @@ package ranges below (the line numbers move). `--static` still compares against 
   launch is not faster and does not render identically: **the ui project keeps `--disable-gpu --enable-unsafe-swiftshader`**
   (the old runner's flags). The 3d project stays on installed Chrome as decided.
 
+## Stage 3: the whole port, measured (2026-12-20/21)
+
+The four packages merged (P1 87d42aa, P2 2965ec5, P3 1b2bdfb, P4 fb851da; their spec files were disjoint). Whole-port parity at
+base 142db0a: **1,082 of 1,082 ported, 0 missing, 0 extra**. Six full runs, one after another: phase A = both projects (ui and 3d
+on the single-file build), phase B = the 3d project on the `--folder` build (`PW_3D_BUILD=folder`). A run prints 1,363 check lines
+in phase A (1,360 pass and the 3 chartblock checks under `test.fail`) and 185 in phase B, every one passing as expected in all
+twelve phases. Load is the 1-minute `uptime` average at start and end (other agents ran Chrome throughout).
+
+| Run | Workers | Phase A (ui + 3d single) | Load A | Phase B (3d folder) | Load B | Tests A / B |
+|---|---|---|---|---|---|---|
+| r1 | 8 | 509 s | 8.0 → 9.0 | 155 s | 9.0 → 7.4 | 291 + 1 expected / 26 |
+| r2 | 8 | 509 s | 6.0 → 6.6 | 155 s | 6.6 → 5.7 | 291 + 1 expected / 26 |
+| r3 | 12 | 380 s | 5.7 → 6.6 | 141 s | 6.6 → 6.3 | 291 + 1 expected / 26 |
+| r4 | 12 | 380 s | 6.3 → 18.1 | 142 s | 18.1 → 15.3 | 291 + 1 expected / 26 |
+| r5 | 15 | 323 s | 15.3 → 22.9 | 141 s | 22.9 → 15.2 | 291 + 1 expected / 26 |
+| r6 | 15 | 320 s | 15.2 → 11.4 | 141 s | 11.4 → 16.4 | 291 + 1 expected / 26 |
+
+- Against the old runners (ui-test 59 min, scene3d-test 11 min per build, page tests about 1 min): about 82 min sequential, against
+  11 min (8 workers), 8.7 min (12) or 7.7 min (15) here.
+- No check failed at a higher worker count, so no check needed a rerun alone. The load-sensitive margins did not move: the 60-VM
+  frame work 4.65-5.07 ms (limit 16) in phase A and 3.99-4.58 ms in phase B at every count; the budget windows 25 a minute (limit 30)
+  in all six runs; richtext's 50/150 ms limits and the 60 s windows passed in every run.
+- Phase A's floor is its longest test, "budget: Environment, band shown" (3.4 min of real 60 s windows); phase B's is the 3D
+  simulation and Codex 004-04 tests (about 1.4 min each). More workers cannot go below them.
+
 ## The four work packages
 
 Sizes: printed checks (the baseline), lines to port, and an effort score of lines + 2 x checks (3D lines x 1.3: waits and
