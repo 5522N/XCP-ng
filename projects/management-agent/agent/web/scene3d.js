@@ -965,7 +965,7 @@ hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: scen
 	locate: S.gfx?.locateLook?.() ?? null,
 	// (Atlas phase 3 Task 7: Layers as built: open, the pair, a pending pick, plates or table, the plates' look (separation, plays, last
 	// duration), each plate's face on screen, each trace's dash and segments as painted, the status lines and an ended comparison)
-	layers: { open: S.layers.open, pair: S.layers.pair ? { ...S.layers.pair } : null, pick: S.lp.pick, mode: S.layers.open ? S.lp.mode : null, look: S.gfx?.layersLook?.() ?? null,
+	layers: { open: S.layers.open, pair: S.layers.pair ? { ...S.layers.pair } : null, pick: S.lp.pick, yield: S.statsYield, mode: S.layers.open ? S.lp.mode : null, look: S.gfx?.layersLook?.() ?? null,
 		rects: (S.gfx?.plateRects?.() ?? null)?.map((r) => (r ? { key: r.key, x0: Math.round(r.x0), y0: Math.round(r.y0), x1: Math.round(r.x1), y1: Math.round(r.y1) } : null)) ?? null,
 		traces: S.lp.traces, status: S.layers.open ? S.lp.model?.status ?? [] : [], note: S.lp.note },
 	drawn: S.gfx?.drawn?.() ?? null, // (frames drawn since the scene started: the tooltip-age check proves a window drew none)

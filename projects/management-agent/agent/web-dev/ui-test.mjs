@@ -2050,18 +2050,22 @@ await t3section("budget: Layers open on Environment", async () => {
 	const h = await t4window(65_000);
 	check("layers: 0 requests while hidden for 65 s with Layers open (the minute's refresh included)", t4sum(h) === 0, `${t4sum(h)} calls: ${t4show(h)}`);
 	await ev(`window.__mock.setHidden(false)`); await wait(3000);
-	// Reverse-order delivery (review focus 2 at data level): the reply for {A, C} is held 2.5 s, the one for {A, B} asked right after
-	// it comes at once; the late {A, C} reply must be refused.
+	// Reverse-order delivery (review focus 2 at data level): the reply for {A, C} is held 12 s; the read for {A, B} goes out while it
+	// is still held and is answered at once, so the late {A, C} reply arrives AFTER the newer read and must be refused while {A, B}'s
+	// token is active. (Atlas phase 3 Task 7: a change of an open pair is read by ONE trailing read 400 ms after it and pair-change
+	// reads are at most one every 10 s, fix round 1 I2; fix round 2 restores the order: {A, C}'s read leaves first, {A, B}'s 10 s
+	// later, and {A, C}'s reply lands about 2 s after that.)
 	const staleBefore = (await lstate())?.stale ?? 0;
-	await ev(`window.__mock.layersDelay?.([2500, 0]) ?? false`);
-	// (Atlas phase 3 Task 7 fix round 1, I2: a change of an open pair is read by ONE trailing read 400 ms after it, pair-change reads
-	// at most one every 10 s; so {A, C}'s read is let leave first (600 ms), {A, B} follows, and its read comes 10 s after {A, C}'s)
+	const rc0 = await ev(`window.__mock.calls.length`);
+	await ev(`window.__mock.layersDelay?.([12_000, 0]) ?? false`);
 	await ev(`(window.__mock.layersOpen(${JSON.stringify({ a: A, b: C })}), true)`); await wait(600);
 	await ev(`(window.__mock.layersOpen(${JSON.stringify({ a: A, b: B })}), true)`);
-	await wait(12_500);
+	await wait(14_500);
 	const s2 = await lstate();
+	const rat = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.slice(${rc0}).filter((c) => c.path.startsWith("/api/view/metrics")).map((c) => c.at))`));
+	const newerFirst = rat.length >= 2 && rat[1] < rat[0] + 12_000; // ({A, B}'s read went out before {A, C}'s reply was released)
 	check("layers: an older pair's reply delivered after the newer pair's is refused: the controller keeps {A, B}'s answer and counts one stale reply",
-		s2?.ok === true && s2.pair?.b === B && s2.uuids?.join() === `${A},${B}` && (s2.stale ?? 0) - staleBefore === 1, `stale ${staleBefore} → ${s2?.stale} · ${JSON.stringify(s2)?.slice(0, 200)}`);
+		newerFirst && s2?.ok === true && s2.pair?.b === B && s2.uuids?.join() === `${A},${B}` && (s2.stale ?? 0) - staleBefore === 1, `reads at +${rat.map((t) => Math.round((t - rat[0]) / 1000)).join(" s, +")} s · stale ${staleBefore} → ${s2?.stale} · ${JSON.stringify(s2)?.slice(0, 200)}`);
 	// The controller's failure path and the retry (R9-A: "not read · try again" keeps the last good plates), then the endings (R9-B)
 	// through the fleet model: a rename keeps the pair, a failed fleet read leaves it unverified, a same-name replacement ends it.
 	await ev(`(window.__mock.layersVariant.v = "error", true)`);

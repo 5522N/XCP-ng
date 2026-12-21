@@ -1153,6 +1153,14 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	await go(`${base}#theme=dark&tab=environment`, 1500);
 	await ev(`(localStorage.removeItem("vmh-fleet"), localStorage.removeItem("vmh-env-band"), true)`);
 	await go(`${base}#theme=dark&tab=environment`, 4500);
+	// (fix round 2, Important 1: ruling T7-E's listener lifetime, proved) a spy on document.add/removeEventListener counts the two pick
+	// handlers by name, capture phase only: added when a pick starts, removed when it ends by any route, so the count returns to zero
+	await ev(`(() => { const c = window.__lspy = { adds: 0, pickCapture: 0, pickKeyCapture: 0 }; const add = document.addEventListener, rem = document.removeEventListener;
+		const cap = (o) => o === true || Boolean(o && o.capture);
+		document.addEventListener = function (t, f, o) { if (f && f.name in c && f.name !== "adds" && cap(o)) { c[f.name]++; c.adds++; } return add.call(this, t, f, o); };
+		document.removeEventListener = function (t, f, o) { if (f && f.name in c && f.name !== "adds" && cap(o)) c[f.name]--; return rem.call(this, t, f, o); };
+		return true; })()`);
+	const spy = async () => JSON.parse(await ev(`JSON.stringify(window.__lspy ?? null)`));
 	// The primary: the first running guest the map has read vm-stats for (one guest per 10 s tick), so its plates can be checked
 	// against the map's own reading ("plate: HH:MM · map: HH:MM"); web-01 when none was read within 40 s.
 	let A = null;
@@ -1305,16 +1313,21 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 	// -- replies for an older pair delivered after the new pair's are ignored (review focus 2) ------------------------------------------
 	{
 		const stale0 = (await LS()).st?.stale ?? 0;
-		await ev(`window.__mock.layersDelay([2500, 0])`);
-		// (fix round 1, I2: pair-change reads are at most one every 10 s, so the older pair's read is made to be in flight first: 10 s
-		// after the last pair-change read, pick P1 and let its (delayed) read leave, then pick P2 while it is still on its way)
+		// (fix round 2, Minor 2: the reply for the OLDER pair must arrive AFTER the newer pair's read has gone out, so it is refused
+		// because a newer token is active, not merely because the pair change cleared the token) P1's read leaves first, 10 s after
+		// the last pair-change read, and its reply is held 12 s; P2's read follows 10 s after P1's (fix round 1's spacing) and is
+		// answered at once; P1's reply then lands about 2 s after P2's read went out
 		await wait(10_500);
+		const m0 = await ev(`window.__mock.calls.length`);
+		await ev(`window.__mock.layersDelay([12_000, 0])`);
 		const P1 = await pickRow([A, X?.uuid], { settle: false }); await wait(800);
-		const P2 = await pickRow([A, X?.uuid, P1?.uuid], { settle: false }); await settle(); await wait(1500);
+		const P2 = await pickRow([A, X?.uuid, P1?.uuid], { settle: false }); await settle(); await wait(3500);
+		const mt = JSON.parse(await ev(`JSON.stringify(window.__mock.calls.slice(${m0}).filter((c) => c.path.startsWith("/api/view/metrics")).map((c) => c.at))`));
+		const order = mt.length >= 2 && mt[1] < mt[0] + 12_000; // (the newer read went out before the older reply was released)
 		const r1 = await LS();
 		check("P3 T7 (review focus 2): a reply for the older pair arriving after the newer pair's is ignored: the plates hold the newer comparison's readings",
-			P1 && P2 && r1.L?.pair?.b === P2.uuid && (r1.st?.stale ?? 0) >= stale0 + 1 && r1.table.filter((r) => r.role === "comparison").every((r) => r.uuid === P2.uuid) && r1.table.some((r) => r.role === "comparison" && r.state === "ok"),
-			J7({ P1: P1?.name, P2: P2?.name, pair: r1.L?.pair, stale: [stale0, r1.st?.stale], cmp: r1.table.filter((r) => r.role === "comparison").map((r) => [r.uuid?.slice(0, 8), r.state]) }));
+			P1 && P2 && order && r1.L?.pair?.b === P2.uuid && (r1.st?.stale ?? 0) >= stale0 + 1 && r1.table.filter((r) => r.role === "comparison").every((r) => r.uuid === P2.uuid) && r1.table.some((r) => r.role === "comparison" && r.state === "ok"),
+			J7({ P1: P1?.name, P2: P2?.name, order, metricsAt: mt.map((t) => t - (mt[0] ?? 0)), pair: r1.L?.pair, stale: [stale0, r1.st?.stale], cmp: r1.table.filter((r) => r.role === "comparison").map((r) => [r.uuid?.slice(0, 8), r.state]) }));
 		globalThis.__p3t7B = P2;
 	}
 	const B = globalThis.__p3t7B;
@@ -1419,6 +1432,14 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		await shot("p3t7-urgent-outside-box");
 		await ev(`(document.querySelector("#s3-layers .s3-lbox")?.removeAttribute("style"), window.dispatchEvent(new Event("resize")), true)`); await wait(600);
 	}
+	{ // (fix round 2, Minors 3 and 4) statsYield is a COUNT (each Layers read displaces one vm-stats tick), CAPPED at 3: ten "try again"
+		// presses inside one tick leave at most 3 ticks to give way (never ten, nor a boolean's one)
+		await ev(`(() => { for (let i = 0; i < 10; i++) window.__mock.layersRetry(); return true; })()`); await wait(150);
+		const y = (await LS()).L?.yield;
+		check("P3 T7 (fix round 2, Minors 3 and 4): statsYield counts Layers reads (ten quick 'try again' presses leave 2 or 3 vm-stats ticks to skip, not one) and is capped at 3 (not ten)",
+			typeof y === "number" && y >= 2 && y <= 3, J7({ yield: y }));
+		await settle(); await wait(30_500); // (the yields are spent by the ticks that follow; the map's figures come back)
+	}
 	{ // ruling T7-E: the capture-phase listeners live only while a pick is pending: after a pick is cancelled, a fleet row click is the
 		// row's own again (it selects that guest); then the selection goes back to the primary
 		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(250);
@@ -1429,6 +1450,16 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 		check("P3 T7 (ruling T7-E): once a pick ends (Compare with… again), the capture listeners are gone: a fleet row click selects that guest as usual, no comparison taken",
 			e0.L?.pick === true && e1.L?.pick === false && r !== null && e1.sel?.uuid === r.uuid && e1.L?.pair?.b !== r.uuid, J7({ pick: [e0.L?.pick, e1.L?.pick], row: r?.uuid, sel: e1.sel, pair: e1.L?.pair }));
 		await ev(`(window.__mock.select({ uuid: ${J7(A)}, name: ${J7(nameA)} }), true)`); await wait(800);
+		// (fix round 2, Important 1) the listeners themselves, counted by the spy: present (one of each) only while a pick is pending,
+		// zero after a pick ends by the button, by Esc and by a choice; every pick so far in this section balanced too
+		const sp0 = await spy();
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(200); const spOn = await spy();
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), true)`); await wait(200); const spBtn = await spy();
+		await ev(`(document.querySelector("#s3-layers-compare")?.click(), document.querySelector("#s3-stage")?.focus(), true)`); await wait(200); await key("Escape"); await wait(300); const spEsc = await spy();
+		const ch = await pickRow([A]); const spPick = await spy();
+		const zero = (x) => x && x.pickCapture === 0 && x.pickKeyCapture === 0;
+		check("P3 T7 (ruling T7-E, fix round 2 Important 1): the pick's capture-phase listeners (pickCapture, pickKeyCapture) are added when a pick starts and REMOVED when it ends: one of each while pending, none after the button, Esc and a choice (a document listener spy)",
+			sp0?.adds > 0 && zero(sp0) && spOn?.pickCapture === 1 && spOn.pickKeyCapture === 1 && zero(spBtn) && zero(spEsc) && ch !== null && zero(spPick), J7({ sp0, spOn, spBtn, spEsc, spPick }));
 	}
 	// -- closing: Esc (the chain's Layers step) from the map; nothing moved -------------------------------------------------------------
 	{
