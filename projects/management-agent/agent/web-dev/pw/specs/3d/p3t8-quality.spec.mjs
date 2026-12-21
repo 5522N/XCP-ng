@@ -27,15 +27,43 @@ const loadAt = async (s3, quality, hash = "#theme=dark&tab=environment") => {
 	return until(s3.wait, async () => { const q = await look(s3.ev); return q && q.level === quality && (quality === "low" || q.env === "ready") && q.gfx?.drawnSince >= 1 ? q : null; }, 15_000);
 };
 
+/** Every toolbar button inside the bar (Task 5's rule), the bar one row high: { n, bad, height }. */
+const FIT = `JSON.stringify((() => { const bar = document.querySelector("#tab-3d .s3-bar"), br = bar.getBoundingClientRect();
+	const out = [...bar.querySelectorAll("button")].filter((b) => !b.hidden && b.offsetParent && !b.closest(".s3-focusrow")).map((b) => { const r = b.getBoundingClientRect(); return { id: b.id || b.textContent, ok: r.right <= br.right + 0.5 && r.left >= br.left - 0.5 && r.width > 0 && r.top < br.top + 20 }; });
+	return { n: out.length, bad: out.filter((x) => !x.ok).map((x) => x.id), height: Math.round(br.height) }; })())`;
+
 test("P3 T8: High and Balanced build and render without errors", mockChecks(
-	"P3 T8: High and Balanced build and render one frame without errors"), async ({ s3, check, problems }) => {
+	"P3 T8: High and Balanced build and render one frame without errors",
+	"P3 T8: the quality control fits the toolbar's one row at High, Balanced and Low (1440 x 900, dock open: every button inside the bar)",
+	"P3 T8: at High the shadow map is redrawn when the model is redrawn, never for a camera move alone"), async ({ s3, check, problems }) => {
 	const { ev, wait } = s3;
 	const hi = await loadAt(s3, "high");
+	const fits = [JSON.parse(await ev(FIT))];
+	{ // the contact shadows' cost: an orbit (arrow keys on the map) redraws no shadow map; a redraw of the model (the metric's button) does
+		const redraws = async () => (await look(ev))?.gfx?.shadows?.redraws ?? null;
+		await until(wait, async () => { const a = await redraws(); await wait(800); return a === (await redraws()) ? true : null; }, 8000);
+		const r0 = await redraws();
+		await ev(`(document.querySelector("#s3-stage").focus(), true)`);
+		for (const k of ["ArrowLeft", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "ArrowRight"]) { await s3.key(k); await wait(150); }
+		await wait(1800); // (measures: the orbit's frames, and the 1.5 s the loop keeps drawing after the last key)
+		const r1 = await redraws(), drawnOrbit = (await look(ev))?.drawn;
+		await ev(`(document.querySelector("#s3-metric").click(), true)`);
+		const r2 = await until(wait, async () => { const r = await redraws(); return r > r1 ? r : null; }, 4000);
+		await ev(`(document.querySelector("#s3-metric").click(), document.querySelector("#s3-metric").click(), document.querySelector("#s3-metric").click(), true)`); // (back to CPU)
+		check("P3 T8: at High the shadow map is redrawn when the model is redrawn, never for a camera move alone",
+			Number.isInteger(r0) && r0 >= 1 && r1 === r0 && r2 > r1, JSON.stringify({ r0, r1, r2, drawnOrbit }));
+	}
 	await s3.shot("p3t8-high");
 	// the toolbar's control: High → Balanced (the owner's choice, remembered)
 	await ev(`(document.querySelector("#s3-quality")?.click(), true)`);
 	const bal = await until(wait, async () => { const q = await look(ev); return q?.level === "balanced" && q.gfx?.drawnSince >= 1 ? q : null; }, 8000);
+	fits.push(JSON.parse(await ev(FIT)));
 	await s3.shot("p3t8-balanced");
+	await ev(`(document.querySelector("#s3-quality")?.click(), true)`); // (Balanced → Low)
+	await until(wait, async () => (await look(ev))?.level === "low", 5000);
+	fits.push(JSON.parse(await ev(FIT)));
+	check("P3 T8: the quality control fits the toolbar's one row at High, Balanced and Low (1440 x 900, dock open: every button inside the bar)",
+		fits.length === 3 && fits.every((f) => f.n >= 10 && f.bad.length === 0) && fits.every((f) => f.height === fits[0].height), JSON.stringify(fits));
 	const g = (q) => q?.gfx ?? {};
 	check("P3 T8: High and Balanced build and render one frame without errors",
 		!!hi && hi.env === "ready" && g(hi).toneMapping === "aces" && g(hi).envSet === true && g(hi).envIntensity === 0.55 && g(hi).shadows?.enabled === true && g(hi).shadows.map === true && g(hi).glass === "phys" && hi.button === "quality · high"
@@ -48,8 +76,10 @@ test("P3 T8: injected slow frames step quality down; the toolbar says so", mockC
 	"P3 T8: the injected slow frames step quality down and the toolbar says so"), async ({ s3, check }) => {
 	const { ev, wait } = s3;
 	const hi = await loadAt(s3, "high");
-	// 70 slow frames (30 ms each) through the loop's own recorder, drawn one at a time inside one active period
-	await ev(`window.__mock.sceneQuality.inject(Array(70).fill(30))`);
+	// 60 slow frames (30 ms each) through the loop's own recorder: they replace the next 60 drawn frames' times, all inside one active
+	// period, so the 60th lifts the mean of the last 60 to 30 ms. (Exactly 60: more would carry over to Balanced and, with the real
+	// frames between them, could step it again.)
+	await ev(`window.__mock.sceneQuality.inject(Array(60).fill(30))`);
 	await drive(ev, 75);
 	const st = await until(wait, async () => { const q = await look(ev); return q?.level === "balanced" ? q : null; }, 5000);
 	const note = await ev(`(() => { const n = document.querySelector("#s3-quality-note"); return n && !n.hidden && n.offsetParent ? n.textContent : null; })()`);
@@ -67,9 +97,9 @@ test("P3 T8: Low draws no shadow map (a fresh Low, and Low reached by stepping d
 	// from High, two steps down (High → Balanced → Low): the shadow map High drew must be gone, not only switched off
 	const hi = await loadAt(s3, "high");
 	const hadMap = hi?.gfx?.shadows?.map === true;
-	await ev(`window.__mock.sceneQuality.inject(Array(70).fill(30))`); await drive(ev, 75);
+	await ev(`window.__mock.sceneQuality.inject(Array(60).fill(30))`); await drive(ev, 75);
 	await until(wait, async () => (await look(ev))?.level === "balanced", 5000);
-	await ev(`window.__mock.sceneQuality.inject(Array(70).fill(30))`); await drive(ev, 75);
+	await ev(`window.__mock.sceneQuality.inject(Array(60).fill(30))`); await drive(ev, 75);
 	const down = await until(wait, async () => { const q = await look(ev); return q?.level === "low" && q.gfx?.drawnSince >= 1 ? q : null; }, 5000);
 	const none = (q) => q?.gfx?.shadows?.enabled === false && q.gfx.shadows.cast === false && q.gfx.shadows.map === false && q.gfx.shadows.catcher === false;
 	check("P3 T8: Low draws no shadow map",
@@ -83,25 +113,34 @@ test("P3 T8 (review focus 4): a long idle gap then one slow frame does not step 
 	test.setTimeout(90_000);
 	const { ev, wait } = s3;
 	const hi = await loadAt(s3, "high");
-	// Motion off, so nothing but these frames is drawn (no particles; the scene draws only on a change): a real idle.
+	// Motion off, so no particles keep the loop running: the scene then draws only on a change (the mock's data still changes now and
+	// then, and each such change draws a frame or two: that is the map's idle).
 	await ev(`(document.documentElement.dataset.motion === "off" || document.querySelector("#s3-motion")?.click(), true)`);
 	await until(wait, async () => { const a = (await look(ev))?.drawn; await wait(1500); return a === (await look(ev))?.drawn; }, 10_000);
-	// 59 frames at 23 ms (over the 22 ms line) in one active period: one short of the 60 needed, so no change yet. A rule that
-	// counted the frame after an idle gap would step down at the next frame whatever came between.
-	await ev(`window.__mock.sceneQuality.inject(Array(59).fill(23))`);
-	await drive(ev, 59);
+	// From an empty log every drawn frame reads 22 ms (AT the line, so the burst alone never steps) for a burst of 60 frames; during the
+	// 30 s idle every frame the mock's data draws reads 5 ms; then, after 1.5 s with no frame at all, ONE frame of 300 ms (a wake-up). The
+	// rule must not count that frame. A rule blind to idle gaps (the plain mean of the last 60 frames) would step down here, and the
+	// premise below proves it from the frames actually recorded.
+	const stable = () => until(wait, async () => { const a = (await look(ev))?.drawn; await wait(1500); return a === (await look(ev))?.drawn; }, 10_000);
+	await ev(`(window.__mock.sceneQuality.reset(), window.__mock.sceneQuality.hold(22), true)`);
+	await drive(ev, 60);
 	const before = await look(ev);
-	const d0 = before?.drawn;
+	const n0 = await ev(`(window.__mock.sceneQuality.hold(5), window.__mock.sceneQuality.log().length)`);
 	await wait(30_000); // (measures: the idle itself)
+	await stable(); // (no frame for 1.5 s: the next one starts a new period)
 	const d1 = (await look(ev))?.drawn;
-	await ev(`(window.__mock.sceneQuality.inject([40]), window.__mock.sceneQuality.kick(), true)`);
+	await ev(`(window.__mock.sceneQuality.hold(null), window.__mock.sceneQuality.inject([300]), window.__mock.sceneQuality.kick(), true)`);
 	await until(wait, async () => (await look(ev))?.drawn > d1, 3000);
 	await wait(300); // (measures: a step-down would have been applied by now)
 	const after = await look(ev);
+	const log = await ev(`window.__mock.sceneQuality.log()`);
+	const idle = log.slice(n0, -1);
+	const naive = log.length >= 60 ? log.slice(-60).reduce((a, f) => a + f.ms, 0) / 60 : null;
+	const gapBefore = log.length >= 2 ? log.at(-1).at - log.at(-2).at : null;
 	check("P3 T8: idle 30 s then one frame: quality unchanged",
-		hi?.level === "high" && before?.level === "high" && before.frames?.injectLeft === 0 && d0 === d1 /* the premise: nothing drawn while idle */
-		&& after?.level === "high" && after.note === null && after.frames?.last?.at(-1) === 40 && after.frames.last.at(-2) === 23,
-		JSON.stringify({ before: before?.frames, d0, d1, after: { level: after?.level, note: after?.note, frames: after?.frames } }).slice(0, 900));
+		hi?.level === "high" && before?.level === "high" && n0 >= 60 && gapBefore > 1000 && naive > 22
+		&& after?.level === "high" && after.note === null && log.at(-1)?.ms === 300,
+		JSON.stringify({ n0, idleFrames: idle.length, gapBefore, naive, after: { level: after?.level, note: after?.note } }).slice(0, 900));
 });
 
 // Ruling T1-M (Task 1 review Minor 1): Task 8 is the first task whose drawing loads the add-ons, so the served page at HIGH pins both

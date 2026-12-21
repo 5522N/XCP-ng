@@ -95,6 +95,9 @@ import { currentFilterUuids } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 // (Atlas phase 3 Task 7: the plates' words and traces, the panel and the text table)
 import { plateModel, plateMode, paintPlateCanvas, ensurePanel, fillPanel, PLATES, sameUuid } from "./scene3d-layers.js";
+// (Atlas phase 3 Task 8, P3-5: the quality setting, and the add-ons its environment light needs, loaded only when a level draws it)
+import { QUALITIES, QUALITY_LEVELS, parseQuality, qualityStep } from "./scene3d-quality.js";
+import { loadAddons } from "./scene3d-addons.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
 // The vendored files live under a VERSIONED folder: the agent lets browsers cache them for a day, so an upgrade (or a changed
@@ -132,6 +135,12 @@ const S = {
 	// Atlas phase 3 Task 2: the metric the blocks' fills show (one of METRICS), each guest's composed block state by scene id (the last
 	// draw's), and the fold groups' buttons by their host label's key.
 	metric: loadPref("atlas.scene.metric", "cpu", (v) => METRICS.includes(v)),
+	// (Atlas phase 3 Task 8, P3-5) the quality level in force: the page's ?quality= first (headless test runs load at Low; the URL value
+	// is never stored), else the owner's stored choice (atlas.scene.quality), else High. qualityNote: the automatic step-down's words
+	// while that step stands (cleared by the owner's own choice; a step-down is never stored: the next load starts from the choice).
+	// env: the environment light's add-on load, "none" | "loading" | "ready" | "failed".
+	quality: parseQuality(new URLSearchParams(globalThis.location?.search ?? "").get("quality")) ?? loadPref("atlas.scene.quality", "high", (v) => parseQuality(v) !== null),
+	qualityNote: null, env: "none",
 	looks: new Map(), folds: new Map(), foldOpen: null,
 	// (Atlas phase 3 Task 3, R9-E) the hardware view for the tower host, kept APART from S.data: a failed read flips `ok` to false and
 	// keeps the last good answer only as "last read" words (never as current). data: the last good answer; at: when (ms); ok: null
@@ -269,6 +278,10 @@ function mount() {
 		btn("s3-full", "full height", "Give the scene the whole workspace; again to bring the fleet table back", () => hooks.setSceneBand(document.body.dataset.band === "full" ? "shown" : "full")),
 		// Atlas phase 3 Task 2: the metric the fills show, cycling CPU, memory, net rx, disk write (remembered).
 		btn("s3-metric", metricText(), metricTitle(), () => { S.metric = METRICS[(METRICS.indexOf(S.metric) + 1) % METRICS.length]; savePref("atlas.scene.metric", S.metric); const b = $("#s3-metric"); b.textContent = metricText(); b.title = metricTitle(); if (S.gfx && S.drawn) draw(false); }),
+		// (Atlas phase 3 Task 8, P3-5) the quality: High, Balanced, Low in turn (the owner's choice, remembered); after an automatic
+		// step-down the note beside it says why, until the owner chooses again.
+		btn("s3-quality", qualityText(), qualityTitle(), () => chooseQuality(QUALITIES[(QUALITIES.indexOf(S.quality) + 1) % QUALITIES.length])),
+		h("span", { class: "hint s3-quality-note", id: "s3-quality-note", hidden: true }),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
 		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
 		btn("s3-legend-btn", "legend", "Show or hide the legend", () => {
@@ -354,6 +367,46 @@ function mount() {
 }
 const metricText = () => `metric · ${METRIC_WORDS[S.metric].name}`;
 const metricTitle = () => `The blocks' fill: ${METRIC_WORDS[S.metric].name}, ${METRIC_WORDS[S.metric].domain}. Click for the next metric (CPU, memory, net rx, disk write).`;
+// ---- Atlas phase 3 Task 8 (P3-5): the quality setting ---------------------------------------------------------------------------------
+const QUALITY_WHAT = { high: "environment light, tone mapping and soft contact shadows", balanced: "environment light and tone mapping, no shadows", low: "plain lighting, no shadows, lighter glass: the cheapest" };
+const qualityText = () => `quality · ${S.quality}`;
+const qualityTitle = () => `Map quality: ${S.quality} (${QUALITY_WHAT[S.quality]}). Click for the next (high, balanced, low). The map lowers it by itself when frames stay slow; it never raises it.`;
+/** The toolbar's words for the level and, after an automatic step-down, the note beside it. */
+function paintQuality() {
+	const b = $("#s3-quality"); if (b) { b.textContent = qualityText(); b.title = qualityTitle(); }
+	const n = $("#s3-quality-note"); if (n) { n.hidden = !S.qualityNote; n.textContent = S.qualityNote ?? ""; }
+}
+/** The owner's choice (the toolbar's button): applied at once and remembered; it clears a step-down's note. */
+function chooseQuality(q) {
+	if (!parseQuality(q)) return;
+	S.quality = q; S.qualityNote = null;
+	savePref("atlas.scene.quality", q);
+	applyQuality(); paintQuality();
+}
+/** Apply S.quality to the scene. A level with the environment light loads the add-ons the first time (scene3d-addons.js: only from
+ *  here, so only when the map is drawn, never on another view or with the band collapsed); a load that fails leaves the scene lit as
+ *  Low lights it and is tried again at the next level change (loadAddons forgets a failed load). A bake that arrives after the level
+ *  changed is kept for later and applied only if the level in force wants it (scene3d-gfx.js setEnvironment). */
+function applyQuality() {
+	const g = S.gfx; if (!g) return;
+	const spec = QUALITY_LEVELS[S.quality];
+	g.setQuality(spec);
+	if (spec.env && (S.env === "none" || S.env === "failed")) {
+		S.env = "loading";
+		loadAddons(THREE_DIR).then((A) => { if (S.gfx !== g) return; g.setEnvironment(A.RoomEnvironment); S.env = "ready"; },
+			() => { S.env = "failed"; });
+	}
+	const st = $("#s3-stage"); if (st) st.dataset.quality = S.quality;
+}
+/** After each drawn frame (scene3d-gfx.js onFrameTimed): step the quality down one level when the frames of the active periods stay
+ *  slow (scene3d-quality.js qualityStep); never up. The step is not stored, and the frame log starts again at the new level. */
+function qualityTimed(log) {
+	const r = qualityStep(log, S.quality);
+	if (r.next === S.quality) return;
+	S.quality = r.next; S.qualityNote = r.reason;
+	applyQuality(); paintQuality();
+	const live = $("#s3-live"); if (live) live.textContent = `Map quality lowered to ${S.quality}: slow frames.`;
+}
 const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${motionOn() ? "on" : "off"}`);
 // statsAt = 0: the frame that reducedChanged() kicks writes the stage's stats at once (a frame with no particles), instead of
 // leaving the last second's figures on the stage while the scene, now still, draws no further frames.
@@ -1017,6 +1070,23 @@ hooks.scenePreset = (name) => applyPreset(name, 0);
 // (Atlas phase 3 Task 7) What a canvas click at page coordinates (x, y) would pick, for the dev tests through the mock-up's window.__mock:
 // read only (no pick happens); null with no map
 hooks.scenePickAt = (x, y) => S.gfx?.pickKey?.(x, y) ?? null;
+// (Atlas phase 3 Task 8) The quality setting for the dev tests through the mock-up's window.__mock.sceneQuality: its record (read only),
+// slow frame times injected through the render loop's own recorder (each replaces the measured time of one coming drawn frame), and
+// one frame asked for. Nothing here changes the level directly: a step comes only from qualityStep over the recorded frames.
+hooks.sceneQuality = {
+	look: () => {
+		const log = S.gfx?.frameLog() ?? [];
+		let saved = null; try { saved = localStorage.getItem("atlas.scene.quality"); } catch {}
+		return { level: S.quality, note: S.qualityNote, env: QUALITY_LEVELS[S.quality].env ? (S.env === "none" ? "loading" : S.env) : "off", button: $("#s3-quality")?.textContent ?? null, saved,
+			gfx: S.gfx?.qualityLook() ?? null, drawn: S.gfx?.drawn() ?? null,
+			frames: S.gfx ? { n: log.length, last: log.slice(-5).map((f) => Math.round(f.ms * 100) / 100), injectLeft: S.gfx.injectLeft() } : null };
+	},
+	inject: (list) => { if (!S.gfx) return false; S.gfx.injectFrames(list); return true; },
+	hold: (ms) => { if (!S.gfx) return false; S.gfx.holdFrames(ms); return true; }, // (every drawn frame's time, until hold(null))
+	reset: () => { if (!S.gfx) return false; S.gfx.resetFrames(); return true; },
+	log: () => (S.gfx?.frameLog() ?? []).map((f) => ({ ms: Math.round(f.ms * 100) / 100, at: Math.round(f.at) })),
+	kick: () => { if (!S.gfx) return false; S.gfx.kick(); return true; },
+};
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** A guest's figures if they are fresh enough to draw from, else null. */
@@ -1936,11 +2006,12 @@ async function boot() {
 	try {
 		S.THREE = await loadThree();
 		S.gfx = createScene(S.THREE, $("#s3-stage"), {
-			onFrame, reducedMotion: reduced,
+			onFrame, reducedMotion: reduced, onFrameTimed: qualityTimed, // (Task 8: the quality step-down)
 			onPick: (k) => (k?.startsWith("layers:") ? focusPlate(k.slice(7)) : k ? openCard(k) : closeCard()), // (Task 7: a plate's face focuses its reading)
 			onHover: (k, at) => { S.hoverKey = k; S.hoverAt = at ? { x: at.x - $("#s3-stage").getBoundingClientRect().left, y: at.y - $("#s3-stage").getBoundingClientRect().top } : null; $("#s3-stage").classList.toggle("pointing", Boolean(k)); },
 		});
 		S.gfx.setPalette(readPalette());
+		applyQuality(); // (Atlas phase 3 Task 8: the level in force; the environment light's add-ons load from here, once drawn)
 		try { $("#s3-stage").dataset.renderer = String(S.gfx.renderer()); } catch {}
 		msg.hidden = true;
 		return true;

@@ -21,6 +21,12 @@
       "why": "ruling T1-M (Task 1 review Minor 1): the first task whose drawing loads the add-ons keeps the other-views and collapsed-band guarantee, with the positive half so it cannot go vacuous" },
     { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
       "name": "P3 T8 (T1-M): served at High: no exceptions, console errors or CSP reports",
-      "why": "ruling T1-M: the served page at High (add-ons loaded under the production CSP) reports no problem" }
+      "why": "ruling T1-M: the served page at High (add-ons loaded under the production CSP) reports no problem" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8: the quality control fits the toolbar's one row at High, Balanced and Low (1440 x 900, dock open: every button inside the bar)",
+      "why": "Task 8: the new control must not push a button off the bar (Task 5's rule) nor wrap the bar (the Layers plates and the labels measure its one-row height)" },
+    { "project": "3d", "spec": "3d/p3t8-quality.spec.mjs", "count": 1,
+      "name": "P3 T8: at High the shadow map is redrawn when the model is redrawn, never for a camera move alone",
+      "why": "Task 8: the contact shadows cost a shadow pass only when something on the floor changed (the contact light is fixed in the world), so orbiting at High costs what Balanced costs" }
   ]
 }

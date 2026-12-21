@@ -33,6 +33,16 @@
 // scene3d.js paints (scene3d-layers.js: traces only, words in the DOM); they separate over 620 ms (at once under reduced motion) and
 // move nothing else. plateRects() says where their faces stand once separated, so scene3d.js can choose the plates or the text table.
 //
+// Atlas phase 3 Task 8 (§14 P3-5): LIGHTING, SHADOWS AND QUALITY. setQuality(level) applies one of scene3d-quality.js's levels: ACES tone
+// mapping (lit materials only: every unlit, palette-exact material, trays, edges, the hatch, accents, particles and plate faces, is
+// marked toneMapped false, so the colour roles tuned against each other in Tasks 2 and 7 reach the screen as chosen), the glass kind,
+// and soft CONTACT SHADOWS (High only): a shadow-only directional light almost overhead (intensity 0: it lights nothing) and a
+// shadow-catcher plane over the trays (ShadowMaterial: it draws only the shadow, so the unlit trays keep their colour), its shadow map
+// redrawn only when something on the floor moved or changed (never for a camera move) and DISPOSED when shadows go off.
+// setEnvironment(RoomEnvironment) bakes three's RoomEnvironment through PMREMGenerator once (scene.environment, intensity 0.55: it
+// reaches the physical and standard materials, the glass and the fills); scene3d.js loads the add-on only when a level needs it.
+// The loop records every DRAWN frame's time ({ ms, at }, onFrameTimed) for the automatic step-down (scene3d-quality.js qualityStep).
+//
 // Battery: the loop runs only between start() and stop() (scene3d.js stops it when the tab or the page is hidden), at
 // full rate while the owner interacts or something moves, and at about 30 frames per second otherwise. With reduced
 // motion (prefers-reduced-motion, or the tab's motion switch) there are no particles, rings or tweens, and a frame is
@@ -41,6 +51,8 @@
 import { buildTower } from "./scene3d-host.js";
 // (Atlas phase 3 Task 4) the console's motion easing, cubic-bezier(.2,0,0,1), for the preset tween, the hover fade and the ring
 import { motionEase as ease4 } from "./scene3d-look.js";
+// (Atlas phase 3 Task 8) the environment light's strength
+import { ENV_INTENSITY } from "./scene3d-quality.js";
 
 const TAU = Math.PI * 2;
 const ease = (t) => (t < 0 ? 0 : t > 1 ? 1 : 1 - Math.pow(1 - t, 3)); // ease-out cubic: calm arrivals
@@ -48,7 +60,8 @@ const ease = (t) => (t < 0 ? 0 : t > 1 ? 1 : 1 - Math.pow(1 - t, 3)); // ease-ou
 /**
  * @param THREE  the three.js module namespace
  * @param mount  the element the canvas goes into (it is sized to it with a ResizeObserver)
- * @param hooks  { onFrame(api), onPick(key|null, ev), onHover(key|null), reducedMotion: () => boolean }
+ * @param hooks  { onFrame(api), onPick(key|null, ev), onHover(key|null), reducedMotion: () => boolean, onFrameTimed?(log) } (Task 8:
+ *               onFrameTimed gets the frame log, oldest first, read only, after each drawn frame is recorded)
  * @returns the scene api (see the object returned at the end)
  */
 export function createScene(THREE, mount, hooks) {
@@ -73,6 +86,35 @@ export function createScene(THREE, mount, hooks) {
 	rim.position.set(18, 10, -12);
 	scene.add(hemi, key, rim);
 
+	// ---- Atlas phase 3 Task 8 (P3-5): tone mapping, contact shadows, the environment light ---------------------------------------
+	const TONE = { aces: THREE.ACESFilmicToneMapping, none: THREE.NoToneMapping };
+	// The level in force, as scene3d-quality.js QUALITY_LEVELS describes it. Until scene3d.js sets one, the scene draws as before this
+	// task: no tone mapping, no shadows, no environment, the physical glass.
+	let Q = { env: false, toneMap: "none", shadows: false, glass: "phys" };
+	// VSM: a variance shadow map blurred over `radius` texels gives the wide, soft falloff of a contact shadow (PCF's radius stays a thin
+	// edge at this map's 30 texels per unit, and r185 deprecates PCFSoftShadowMap with a console warning). Redrawn on demand only.
+	renderer.shadowMap.type = THREE.VSMShadowMap;
+	renderer.shadowMap.autoUpdate = false;
+	renderer.shadowMap.enabled = false;
+	// The contact light: almost overhead, so shadows sit under the blocks (contact), not across the next row; intensity 0, so it changes
+	// no colour: only the catcher below reads its shadow (ShadowMaterial's shadow mask does not depend on the light's intensity).
+	const contact = new THREE.DirectionalLight(undefined, 0);
+	contact.shadow.mapSize.set(2048, 2048);
+	contact.shadow.radius = 10; contact.shadow.blurSamples = 16; // (VSM's blur: a soft halo round each block's foot, not a cut-out)
+	contact.shadow.bias = -0.0004;
+	scene.add(contact, contact.target);
+	// The catcher: one plane just above the trays' beds (0.04 high) that draws only the shadow, about a third dark. The trays are
+	// unlit (their exact subdued mix), so they cannot receive a shadow themselves. Never pickable; hidden whenever shadows are off.
+	const catcherMat = new THREE.ShadowMaterial({ opacity: 0.32, depthWrite: false });
+	catcherMat.toneMapped = false;
+	const catcher = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), catcherMat);
+	catcher.position.y = 0.042; catcher.receiveShadow = true; catcher.visible = false; catcher.renderOrder = 1;
+	scene.add(catcher);
+	let shadowDirty = true; // the shadow map is redrawn on the next drawn frame (something on the floor moved or changed)
+	let shadowDraws = 0;    // how many times it was redrawn (read by the dev test: a camera move alone redraws nothing)
+	let envTex = null;      // RoomEnvironment baked through PMREMGenerator (once; kept while the scene lives)
+	let drawnSinceQ = 0;    // frames drawn since the last level change or environment bake (the dev test's "rendered one frame")
+
 	const root = new THREE.Group(); scene.add(root);
 	const G = { floor: new THREE.Group(), lanes: new THREE.Group(), comps: new THREE.Group(), vms: new THREE.Group(), flows: new THREE.Group(), fx: new THREE.Group() };
 	Object.values(G).forEach((g) => root.add(g));
@@ -85,12 +127,20 @@ export function createScene(THREE, mount, hooks) {
 	const col = (role) => pal[role]?.c ?? pal.muted?.c ?? new THREE.Color();
 	const alpha = (role) => pal[role]?.a ?? 1;
 	function reg(role, mat, kind = "fill", alphaMul = 1) {
+		flat(mat);
+		// (Task 8) signal colours stay exact too, lit or not: the markers and lights (emit: amber attention, coral fault, the success and
+		// info tones; under ACES an amber ring with its emissive core reads WHITE) and the guests' lane fills (a lane's identity colour)
+		if (kind === "emit" || (kind === "fill" && mat.isMeshStandardMaterial)) mat.toneMapped = false;
 		if (!roleMats.has(role)) roleMats.set(role, new Set());
 		roleMats.get(role).add({ mat, kind, alphaMul });
 		paint(mat, role, kind, alphaMul);
 		return mat;
 	}
 	const WHITE = new THREE.Color(1, 1, 1); // (a neutral to lerp toward, not a palette colour)
+	/** (Atlas phase 3 Task 8) An UNLIT material (basic, line, points) is palette-exact: the tone mapping High and Balanced apply must not
+	 *  shift it (trays, edges, the hatch, accents, particles, plate faces). Of the lit materials, reg() also keeps the markers, lights
+	 *  and lane fills exact; what is tone-mapped is the neutral solids (chassis, bezel, floor: lambert) and the glass. */
+	function flat(mat) { if (mat && !mat.isMeshLambertMaterial && !mat.isMeshStandardMaterial && !mat.isShadowMaterial) mat.toneMapped = false; return mat; }
 	function paint(mat, role, kind, alphaMul) {
 		const c = col(role);
 		// Glass (Atlas phase 3 Task 2): the shell's tint is the role's colour lerped 80 % to white, and the colour light picks up
@@ -231,6 +281,7 @@ export function createScene(THREE, mount, hooks) {
 		for (const [role, m] of glassMats) { for (const e of [...(roleMats.get(role) ?? [])]) if (e.mat === m) roleMats.get(role).delete(e); m.dispose(); }
 		glassMats.clear();
 		for (const r of vms.values()) if (r.st) styleVm(r);
+		shadowDirty = true;
 		kick();
 	}
 	// The fill: the guest's lane colour, a matte solid inside the shell.
@@ -247,7 +298,7 @@ export function createScene(THREE, mount, hooks) {
 	})();
 	const hatchMat = reg("muted", new THREE.MeshBasicMaterial({ map: hatchTex, alphaTest: 0.5, side: THREE.DoubleSide, fog: true }), "fill");
 	// The pick box: the block's full size, never drawn (material.visible false), so a ghost (no shell) stays pickable.
-	const HIT_MAT = new THREE.MeshBasicMaterial({ visible: false });
+	const HIT_MAT = new THREE.MeshBasicMaterial({ visible: false }); // (never drawn, never a shadow: material.visible false)
 	// Trays: the canvas with a little of the lane's colour mixed in (the bed) and a little more (the front rim, where links land).
 	const trayMats = new Map();
 	// (unlit: the bed is exactly the subdued mix, whatever the lights do; lighting and contact shadows are Task 8's)
@@ -417,7 +468,7 @@ export function createScene(THREE, mount, hooks) {
 		const g = new THREE.Group(); g.position.set(p.x, 0, p.z);
 		// Per guest: only its edge materials (their colour follows selection, hover and fault); shells, fills and the hatch share
 		// materials per colour role.
-		const line = new THREE.LineBasicMaterial({ fog: true }), dash = new THREE.LineDashedMaterial({ dashSize: 0.12, gapSize: 0.1, fog: true });
+		const line = flat(new THREE.LineBasicMaterial({ fog: true })), dash = flat(new THREE.LineDashedMaterial({ dashSize: 0.12, gapSize: 0.1, fog: true }));
 		const shell = new THREE.Mesh(BOX, glassMat("lane-none")), fill = new THREE.Mesh(BOX, laneFillMat("lane-none")), hatch = new THREE.Mesh(BOX, hatchMat);
 		const hit = new THREE.Mesh(BOX, HIT_MAT);
 		shell.renderOrder = 2;
@@ -519,7 +570,7 @@ export function createScene(THREE, mount, hooks) {
 	const pPos = new Float32Array(MAX_PARTS * 3), pCol = new Float32Array(MAX_PARTS * 3);
 	pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3)); pGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 3));
 	pGeo.setDrawRange(0, 0);
-	const pMat = new THREE.PointsMaterial({ size: 0.42, map: dot, vertexColors: true, transparent: true, depthWrite: false, sizeAttenuation: true, fog: true });
+	const pMat = flat(new THREE.PointsMaterial({ size: 0.42, map: dot, vertexColors: true, transparent: true, depthWrite: false, sizeAttenuation: true, fog: true }));
 	const points = new THREE.Points(pGeo, pMat); points.frustumCulled = false; points.renderOrder = 5;
 	G.flows.add(points);
 	const arrowGeo = new THREE.ConeGeometry(0.11, 0.3, 12).rotateX(Math.PI / 2); // points along +z before orientation
@@ -641,7 +692,7 @@ export function createScene(THREE, mount, hooks) {
 	// ---- transient effects: pulse rings ------------------------------------------------------------------------------
 	function ring(x, z, r0, r1, dur, role, y = 0.03) {
 		if (hooks.reducedMotion()) return;
-		const mat = new THREE.MeshBasicMaterial({ color: col(role), transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide, fog: true });
+		const mat = flat(new THREE.MeshBasicMaterial({ color: col(role), transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide, fog: true }));
 		const m = new THREE.Mesh(RING, mat); m.position.set(x, y, z);
 		G.fx.add(m);
 		fx.push({ t0: performance.now(), dur, update(k) { const r = r0 + (r1 - r0) * ease(k); m.scale.setScalar(r); mat.opacity = 0.75 * (1 - k); }, done() { G.fx.remove(m); mat.dispose(); } });
@@ -794,6 +845,7 @@ export function createScene(THREE, mount, hooks) {
 		const old = dimKeys; dimKeys = next;
 		for (const r of vms.values()) { const k = `vm:${r.key}`; if (r.st && old.has(k) !== next.has(k)) styleVm(r); }
 		for (const rec of lanes.values()) if (old.has(rec.lane?.key) !== next.has(rec.lane?.key)) styleLane(rec);
+		shadowDirty = true; // (a dimmed shell is a transparent skin: it casts no shadow)
 		kick();
 	}
 	function setSelected(k) { if (k === selKey) return; const old = selKey; selKey = k; restyle(old); restyle(k); compHighlight(); ringFor(k); kick(); }
@@ -911,7 +963,7 @@ export function createScene(THREE, mount, hooks) {
 			const still = hooks.reducedMotion();
 			const plates = spec.plates.map((s) => {
 				const tex = new THREE.CanvasTexture(s.canvas); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
-				const face = new THREE.MeshBasicMaterial({ map: tex, fog: false });
+				const face = flat(new THREE.MeshBasicMaterial({ map: tex, fog: false }));
 				// BoxGeometry's groups: +x, -x, +y (the face), -y, +z, -z
 				const mesh = new THREE.Mesh(CENTRED_BOX, [plateSideMat, plateSideMat, face, plateSideMat, plateSideMat, plateSideMat]);
 				mesh.scale.set(PLATE.w, PLATE.t, PLATE.d); mesh.rotation.x = PLATE.tilt;
@@ -1094,21 +1146,87 @@ export function createScene(THREE, mount, hooks) {
 		setFlows(flowDefs);
 		if (opts.initial || !home) { fitView(); if (opts.initial) resetView(true); }
 		compHighlight();
+		fitShadow(L.bounds); shadowDirty = true;
 		kick();
 	}
 	/** Guard sweep: a wide ring across the floor from the host (called by scene3d.js on each guard tick). */
 	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 2600, "muted", 0.02); kick(); }
 
+	// ---- Atlas phase 3 Task 8: quality, shadows, environment ------------------------------------------------------------------
+	/** Frame the contact light's shadow camera and the catcher on the layout's footprint (with a margin), so the 2048 map covers exactly
+	 *  the floor in use (60 guests included) and no texel is spent outside it. */
+	function fitShadow(b) {
+		if (!b) return;
+		const pad = 3, cx = (b.x0 + b.x1) / 2, cz = (b.z0 + b.z1) / 2, hw = (b.x1 - b.x0) / 2 + pad, hd = (b.z1 - b.z0) / 2 + pad, r = Math.hypot(hw, hd);
+		contact.target.position.set(cx, 0, cz); contact.target.updateMatrixWorld();
+		contact.position.set(cx - 5, 30, cz + 6); // (a slight lean, as the key light's: the shadow peeks out a little to the front right)
+		const c = contact.shadow.camera; c.left = -r; c.right = r; c.top = r; c.bottom = -r; c.near = 1; c.far = 64; c.updateProjectionMatrix();
+		catcher.scale.set(2 * hw, 1, 2 * hd); catcher.position.set(cx, 0.042, cz);
+	}
+	/** Which meshes cast a contact shadow: the components' and the guests' opaque, drawn meshes (a transparent skin, the invisible pick
+	 *  box, the selection and hover overlays, the Layers plates and the particles cast none). Read again before each shadow redraw,
+	 *  because styleVm swaps materials (a dimmed shell, a ghost). */
+	function markCasters() {
+		for (const g of [G.comps, G.vms]) g.traverse((o) => {
+			if (!o.isMesh) return;
+			const m = o.material;
+			o.castShadow = !Array.isArray(m) && Boolean(m) && m.visible !== false && !m.transparent && m.colorWrite !== false;
+		});
+	}
+	/** Did any guest's own tween run this frame (a glide, a grow-in, a fill easing, a sinking)? Asked only while the camera also moves,
+	 *  when `moving` cannot tell the two apart. */
+	function floorTweens() { for (const r of vms.values()) if (r.from || r.growing || r.dying || Math.abs(r.fillNow - r.fillTarget) > 0.002) return true; return false; }
+	/** The environment light, when the level wants it and it has been baked. */
+	function applyEnv() { scene.environment = Q.env && envTex ? envTex : null; scene.environmentIntensity = ENV_INTENSITY; }
+	/** Apply a level (scene3d-quality.js QUALITY_LEVELS[...]: { env, toneMap, shadows, glass }). Shadows off DISPOSE the map. Every
+	 *  material is marked for a rebuild (tone mapping and the shadow count are compiled into the shaders), and the frame log starts
+	 *  again (a level change's recompile and first shadow pass are one-off costs, never "slow frames"). */
+	function setQuality(spec) {
+		Q = { env: Boolean(spec?.env), toneMap: spec?.toneMap === "aces" ? "aces" : "none", shadows: Boolean(spec?.shadows), glass: spec?.glass === "fake" ? "fake" : "phys" };
+		renderer.toneMapping = TONE[Q.toneMap];
+		setGlass(Q.glass);
+		renderer.shadowMap.enabled = Q.shadows; contact.castShadow = Q.shadows; catcher.visible = Q.shadows;
+		if (!Q.shadows && contact.shadow.map) { contact.shadow.map.dispose(); contact.shadow.map = null; }
+		applyEnv();
+		scene.traverse((o) => { for (const m of [].concat(o.material ?? [])) m.needsUpdate = true; });
+		shadowDirty = true; drawnSinceQ = 0; frameLog.length = 0; prevCb = null;
+		kick();
+	}
+	/** Bake the environment light from three's RoomEnvironment class (scene3d-addons.js), once; then apply it if the level wants it. */
+	function setEnvironment(RoomEnvironment) {
+		if (!envTex && typeof RoomEnvironment === "function") {
+			const pm = new THREE.PMREMGenerator(renderer), room = new RoomEnvironment();
+			envTex = pm.fromScene(room, 0.04).texture;
+			room.dispose?.(); pm.dispose();
+		}
+		applyEnv();
+		drawnSinceQ = 0; frameLog.length = 0; prevCb = null; // (the bake is a one-off cost, and the next frame must not measure across it)
+		kick();
+	}
+
 	// ---- loop ------------------------------------------------------------------------------------------------------------
 	let drawnTotal = 0; // (Atlas phase 3 Task 4: every frame drawn since start; the dev test proves a window drew none)
 	let running = false, raf = 0, last = 0, lastDraw = 0, dirty = true, frameMs = 0, frames = 0, fpsT0 = 0, fps = 0;
+	// (Atlas phase 3 Task 8) The frame log: each DRAWN frame's time and when it was drawn, oldest first (the last FRAME_LOG). A frame's
+	// time is its script work (stepping, render submission, the overlay) or, when the animation frame just before it drew too, the time
+	// between the two (so the GPU's cost shows when it holds frames back); never the gap after an idle, because the loop forgets the
+	// last callback when it stops. Injected times (the dev test) REPLACE the measured time of the next drawn frames, one each.
+	// A frame in which three.js compiled a shader program (a level change, the first shadow pass, a new kind of material) is NOT
+	// recorded: a one-off cost, never "slow frames" (a single 800 ms compile among 59 smooth frames would lift their mean over 22 ms),
+	// and the frame after it does not measure the interval across it. A hold (the dev test) replaces every drawn frame's time until
+	// released; queued injections come first.
+	const FRAME_LOG = 120, frameLog = [], injected = [];
+	let held = null;
+	let prevCb = null; // the previous animation-frame callback of a running loop: { now, drew }
 	function kick() { dirty = true; if (running && !raf) raf = requestAnimationFrame(frame); }
 	function frame(now) {
 		raf = 0;
 		if (!running) return;
+		const cb = prevCb; prevCb = { now, drew: false };
 		const dt = Math.min(0.1, (now - (last || now)) / 1000); last = now;
 		const t0 = performance.now();
 		let moving = stepCamera(dt);
+		const camMoving = moving; // (Task 8: a camera move alone never redraws the shadow map: the contact light is fixed in the world)
 		// Tweens: VM glides, grow-ins, deaths; fx.
 		for (const [k, r] of vms) {
 			if (r.from) { const q = ease((now - r.t0) / 800); r.g.position.lerpVectors(r.from, new V3(r.p.x, 0, r.p.z), q); if (q >= 1) r.from = null; moving = true; }
@@ -1121,6 +1239,9 @@ export function createScene(THREE, mount, hooks) {
 		}
 		for (let i = fx.length - 1; i >= 0; i--) { const e = fx[i], k = Math.min(1, (now - e.t0) / e.dur); e.update(k); if (k >= 1) { e.done(); fx.splice(i, 1); } }
 		if (fx.length) moving = true;
+		// (Task 8) something on the floor moved (a glide, a grow-in, a fill easing, a sinking guest, a lane's or ring's tween): the shadow
+		// map is redrawn. Read here, before the overlays and the Layers plates (which cast nothing) can set `moving`.
+		if ((moving && !camMoving) || fx.length || (camMoving && floorTweens())) shadowDirty = true;
 		const nParts = stepParticles(dt);
 		// Hover picking once per frame at most.
 		if (hoverAt && !drag) { const k = pickAt(hoverAt.x, hoverAt.y); if (k !== ptrKey || k !== hoverKey) { ptrKey = k; setHover(k); hooks.onHover(k, hoverAt); } }
@@ -1131,17 +1252,28 @@ export function createScene(THREE, mount, hooks) {
 		const interacting = now - lastInteract < 1500 || drag;
 		const animate = nParts > 0 || flowing || moving || interacting || fx.length;
 		if (dirty || moving || interacting || (animate && now - lastDraw >= 32)) {
-			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false; drawnTotal++; locDrawn = locFx.visible;
+			if (Q.shadows && shadowDirty) { markCasters(); renderer.shadowMap.needsUpdate = true; shadowDirty = false; shadowDraws++; }
+			const progs0 = renderer.info.programs?.length ?? 0;
+			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false; drawnTotal++; drawnSinceQ++; locDrawn = locFx.visible;
 			hooks.onFrame(api);
 			frames++; if (now - fpsT0 > 1000) { fps = (frames * 1000) / (now - fpsT0); frames = 0; fpsT0 = now; }
+			// (Task 8) record the drawn frame, then let scene3d.js judge the quality
+			if ((renderer.info.programs?.length ?? 0) === progs0) {
+				const work = performance.now() - t0;
+				const ms = injected.length ? injected.shift() : held !== null ? held : cb?.drew ? Math.max(work, now - cb.now) : work;
+				frameLog.push({ ms, at: now }); if (frameLog.length > FRAME_LOG) frameLog.shift();
+				prevCb.drew = true;
+				hooks.onFrameTimed?.(frameLog);
+			}
 		}
 		frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
 		// Keep looping only while something can change on screen: the camera or a tween moves, the owner interacts, a ring
 		// spreads, or a MEASURED flow has particles in flight. Otherwise the loop ends; kick() (input, data, resize) restarts it.
 		if (hooks.reducedMotion() ? moving || interacting : animate) raf = requestAnimationFrame(frame);
+		else prevCb = null; // (Task 8) the loop rests: the next frame starts a new run, its time never the gap
 	}
-	function start() { if (running) return; running = true; last = 0; fpsT0 = performance.now(); frames = 0; kick(); }
-	function stop() { running = false; if (raf) cancelAnimationFrame(raf); raf = 0; }
+	function start() { if (running) return; running = true; last = 0; fpsT0 = performance.now(); frames = 0; prevCb = null; kick(); }
+	function stop() { running = false; if (raf) cancelAnimationFrame(raf); raf = 0; prevCb = null; }
 	const ro = new ResizeObserver(() => {
 		const w = mount.clientWidth, h = mount.clientHeight;
 		if (!w || !h) return;
@@ -1202,6 +1334,18 @@ export function createScene(THREE, mount, hooks) {
 		// (Atlas phase 3 Task 7) the Layers plates: open / refresh / close, shown or standing aside for the table, their faces on screen,
 		// and a read-only record for the dev test (the separation's progress, plays and last duration; whether they are drawn)
 		setLayers, setLayersShown, plateRects,
+		// (Atlas phase 3 Task 8) the quality level, the environment light, the frame log (read only; reset; dev-test injection) and the
+		// renderer as configured (read only, for the dev test)
+		setQuality, setEnvironment,
+		frameLog: () => frameLog,
+		resetFrames: () => { frameLog.length = 0; },
+		injectFrames: (list) => { for (const v of Array.isArray(list) ? list : []) if (Number.isFinite(v) && v >= 0) injected.push(v); kick(); },
+		injectLeft: () => injected.length,
+		holdFrames: (ms) => { held = Number.isFinite(ms) && ms >= 0 ? ms : null; },
+		qualityLook: () => ({ toneMapping: renderer.toneMapping === THREE.ACESFilmicToneMapping ? "aces" : renderer.toneMapping === THREE.NoToneMapping ? "none" : String(renderer.toneMapping),
+			envSet: scene.environment !== null, envIntensity: scene.environmentIntensity, glass: glassKind, drawnSince: drawnSinceQ,
+			shadows: { enabled: renderer.shadowMap.enabled, cast: contact.castShadow, map: Boolean(contact.shadow.map), catcher: catcher.visible, redraws: shadowDraws,
+				casters: Q.shadows ? [G.comps, G.vms].reduce((n, g) => { g.traverse((o) => { if (o.castShadow) n++; }); return n; }, 0) : 0 } }),
 		pickKey: (cx, cy) => pickAt(cx, cy), // (read only: what a click at these page coordinates would pick, for the dev test)
 		layersLook: () => ({ open: Boolean(lay), shown: Boolean(lay) && layShown && layersG.visible, k: lay ? Math.round(lay.k * 1000) / 1000 : null, animating: Boolean(lay?.anim), plays: layPlays, lastMs: layLastMs, keys: lay ? lay.plates.map((p) => p.key) : [] }),
 		locateLook: () => ({ key: locKey, plays: locPlays, playing: Boolean(locAnim), drawnVisible: locDrawn }),
