@@ -921,17 +921,23 @@ export function createScene(THREE, mount, hooks) {
 	// reported through onHover. The shared hoverKey is also set by a label's focus or pointerenter (scene3d.js), so comparing the pick with
 	// hoverKey (as before) let a label's hover swallow the block's: the pick matched, onHover never ran and the block showed no tooltip.
 	canvas.addEventListener("pointerleave", () => { hoverAt = null; if (ptrKey !== null || hoverKey) { ptrKey = null; setHover(null); hooks.onHover(null); } });
-	// Wheel on the whole stage (labels sit above the canvas), except over an overlay that scrolls itself.
+	// Wheel on the whole stage (labels sit above the canvas), except over an overlay that owns its own wheel.
 	// (R13-2, Codex 013-02) Before, only the card was exempt, so a wheel over the Layers box, its paired table, the compare picker's
 	// results or a fold list moved the camera and left the rows it was meant to reveal hidden. Now any element between the wheel's
 	// target and the stage that can scroll vertically (overflow-y auto or scroll, with more content than room) keeps the wheel, at its
 	// scroll's ends too: a wheel that zoomed whenever a list reached its end would move the camera under the owner's hand. Those overlays
-	// carry overscroll-behavior: contain (scene3d.css), so the wheel at an end does not scroll the page either. Over open scene space (the
-	// canvas, a label, a tray's name) the wheel zooms as before.
+	// carry overscroll-behavior: contain (scene3d.css), so the wheel at an end does not scroll the page either.
+	// (R13 fix round 1, task review I3) The overlays themselves (OWN_WHEEL: the card, the Layers box with its picker and paired table, a
+	// fold list) keep the wheel whether or not they overflow, as the card always did before R13-2: a short card or box must not zoom the
+	// camera (the card follows its block, so it would slide under the pointer), and a sideways wheel over the paired table is the table's.
+	// Over open scene space (the canvas, a label, a tray's name) the wheel zooms as before.
+	const OWN_WHEEL = ".s3-card, .s3-lbox, .s3-fold-list";
 	mount.addEventListener("wheel", (e) => { if (scrollsItself(e.target)) return; e.preventDefault(); zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * 0.0022)); }, { passive: false });
-	/** Is there an element from `t` up to (not including) the stage that scrolls vertically on its own? Read only at a wheel event. */
+	/** Does an element from `t` up to (not including) the stage keep the wheel: an overlay (OWN_WHEEL), or anything else that scrolls
+	 *  vertically on its own? Read only at a wheel event. */
 	function scrollsItself(t) {
 		for (let el = t instanceof Element ? t : t?.parentElement; el && el !== mount; el = el.parentElement) {
+			if (el.matches(OWN_WHEEL)) return true;
 			if (el.scrollHeight <= el.clientHeight + 1) continue;
 			const oy = getComputedStyle(el).overflowY;
 			if (oy === "auto" || oy === "scroll") return true;
