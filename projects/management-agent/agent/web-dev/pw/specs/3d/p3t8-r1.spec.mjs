@@ -17,15 +17,21 @@ const loadAt = async (s3, quality, hash = "#theme=atlas&tab=environment") => {
 };
 
 /** The VISIBLE text of an element: each character whose glyph box lies inside the element's own box (text-overflow clips the rest) and
- *  inside the window, and whose centre is not covered by another element; a hidden character reads as "\u0000". "" when not shown. */
+ *  inside the window, and whose centre is not covered by another element; a hidden character reads as "\u0000". "" when not shown.
+ *  (final fix wave item 9: the freshness strip now takes no pointer, so hit testing passed through it and every glyph read as covered.
+ *  For the measurement only, the element takes the pointer again (an inline style, restored at once): "not covered" keeps its meaning,
+ *  nothing painted over the glyph, and the strip's pointer rule is checked by fw-09.) */
 const VIS = (sel) => `(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el || el.hidden || !el.offsetParent) return "";
+	const pe = el.style.pointerEvents; el.style.pointerEvents = "auto";
+	try { return vis(el); } finally { el.style.pointerEvents = pe; }
+	function vis(el) {
 	const box = el.getBoundingClientRect(), r = document.createRange(), w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT); let out = "";
 	for (let n; (n = w.nextNode());) for (let i = 0; i < n.length; i++) {
 		r.setStart(n, i); r.setEnd(n, i + 1); const c = r.getBoundingClientRect();
 		const inside = c.width > 0 && c.left >= box.left - 0.5 && c.right <= box.right + 0.5 && c.top >= box.top - 2 && c.bottom <= box.bottom + 2 /* (a glyph box overhangs its line box by about a pixel) */ && c.left >= 0 && c.right <= innerWidth;
 		const e = inside ? document.elementFromPoint((c.left + c.right) / 2, (c.top + c.bottom) / 2) : null;
 		out += e && (e === el || el.contains(e)) ? n.data[i] : "\\u0000"; }
-	return out; })()`;
+	return out; } })()`;
 /** The freshness words: the picture's time, the could-not-refresh wording, or "flow data stale". */
 const FRESH = /\b\d{2}:\d{2}:\d{2}\b|data from \d{2}:\d{2} \(could not refresh\)|flow data stale/;
 /** Every toolbar button inside the bar, and the bar's height (Task 5's rule; the Layers plates and labels measure the bar). */
