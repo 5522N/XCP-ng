@@ -56,8 +56,8 @@
 // (#s3-folds, after the labels in the Tab order) whose list (#s3-fold-list) names each folded guest with its line 2.
 //
 // Atlas phase 3 Task 10 (design P3-7, the stretch task): a MEASURED flow (a guest's vm-stats send or receive, up to 3 min old) moves at
-// one of three rate bands' speeds (scene3d-layout.js RATE_BANDS: a glyph and a word each, in the legend) with a short trail; the job and
-// control flows (fixed rates) and an aged sample (ruling T10-Q1) have neither. PULL A LANE FORWARD: key U on a focused lane label (or on
+// one of three rate bands' speeds (scene3d-layout.js RATE_BANDS: a glyph and a word each, in the legend); the job and control flows (fixed
+// rates) and an aged sample (ruling T10-Q1) have none. (R13-4: the short trail drawn behind each head was dropped, the owner's decision.) PULL A LANE FORWARD: key U on a focused lane label (or on
 // the selected guest's lane), or the lane card's toggle, raises that tray and the guests standing on it 0.8 over 620 ms (at once under
 // reduced motion) and makes the lane a focus mode (below); multi-NIC guests in it carry a NIC note; Esc (ESC_CHAIN's "lane" step) or
 // the focus row's × puts it back. Only the owner pulls a lane; the camera never moves for it.
@@ -92,7 +92,7 @@ import { every, pageHidden, pollStamp, pollDue } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
-import { layoutScene, sceneId, pruneStats, statsReads, noteStatsRead, statsNotRead, pruneStatsReads, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
+import { layoutScene, sceneId, pruneStats, statsReads, noteStatsRead, statsNotRead, pruneStatsReads, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowBand, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
@@ -345,9 +345,9 @@ function mount() {
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
 		// (Atlas phase 3 Task 10, P3-7) a measured flow's speed: three rate bands, each a glyph and a word (never colour alone)
 		h("div", { class: "label muted", text: `measured traffic speed · ${RATE_SCOPE}` }), // (final fix wave item 13)
-		h("div", { class: "s3-leg-grid" }, RATE_BANDS.map((b, i) => h("div", { class: `s3-leg band b-${b.key}`, title: `A guest's measured send or receive (${RATE_SCOPE}) ${bandRange(i)}: particles at the ${b.word} speed, with a short trail` },
+		h("div", { class: "s3-leg-grid" }, RATE_BANDS.map((b, i) => h("div", { class: `s3-leg band b-${b.key}`, title: `A guest's measured send or receive (${RATE_SCOPE}) ${bandRange(i)}: particles at the ${b.word} speed` },
 			h("span", { class: "s3-glyph", "aria-hidden": "true", text: b.glyph }), h("span", { text: `${b.word} · ${bandRange(i)}` })))),
-		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · corner brackets = under the pointer · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · a short trail = measured traffic from a sample up to 3 min old · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card; no trail) · job flows (backups, patching, inventory, the control path) move at a fixed pace: they say THAT a run is going, not how fast" }));
+		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · corner brackets = under the pointer · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card; no speed band) · job flows (backups, patching, inventory, the control path) move at a fixed pace: they say THAT a run is going, not how fast" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	// (Task 2 fix round 1: the leader lines of labels moved within their column, under the labels; drawn in one SVG path)
 	{ const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "s3-leaders"); svg.setAttribute("id", "s3-leaders"); svg.setAttribute("aria-hidden", "true"); svg.append(document.createElementNS(NS, "path"));
@@ -1376,9 +1376,9 @@ function statsCandidates(onScreen = () => true) {
 // Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for scene3d-test.mjs.
 hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
 	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f),
-		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f), band: f.band ?? null, trail: f.trail ?? 0 })), // (rows: Task 19; mib … title: Task 21; band, trail: phase 3 Task 10)
-	// (Atlas phase 3 Task 10: the last particle step's heads and trail points per flow, and the pulled lane as built; read only)
-	trails: S.gfx?.trailLook?.() ?? null, pull: S.gfx?.pullLook?.() ?? null,
+		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f), band: f.band ?? null })), // (rows: Task 19; mib … title: Task 21; band: phase 3 Task 10)
+	// (Atlas phase 3 Task 10: the last particle step's heads per flow, R13-4: no trail points any more; and the pulled lane as built; read only)
+	heads: S.gfx?.headLook?.() ?? null, pull: S.gfx?.pullLook?.() ?? null,
 	brokerLock: S.gfx?.look?.("c:broker") ?? null, // (Task 21: the padlock's look as built, from scene3d-gfx.js)
 	// (Task 22: each guest's memory strip as drawn, null = no strip, by guest name; read only)
 	mem: [...(S.vmStates?.entries() ?? [])].map(([k, v]) => ({ vm: S.rowBySid?.get(k)?.name ?? null, mem: v.memFrac })),
@@ -1621,11 +1621,11 @@ function flowDefs() {
 		const st = freshStats(r), age = st ? ageWords(st) : "", m = netMotion(st ? Date.now() - st.at : 0);
 		for (const n of netFlows(st)) {
 			const send = n.dir === "send";
-			// (Atlas phase 3 Task 10, P3-7) a fresh measured flow moves at its rate band's speed with a short trail; an aged one (past 3 min)
-			// has no band and no trail and keeps Task 21's slowed speed (ruling T10-Q1)
-			const tr = flowTrail({ kind: "net", mib: n.mib, aged: m.aged });
+			// (Atlas phase 3 Task 10, P3-7) a fresh measured flow moves at its rate band's speed; an aged one (past 3 min) has no band and
+			// keeps Task 21's slowed speed (ruling T10-Q1). (R13-4: no trail any more)
+			const band = flowBand({ kind: "net", mib: n.mib, aged: m.aged });
 			out.push({ key: `flow:net-${send ? "tx" : "rx"}:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: n.rate * m.rateK, active: true, showLine: false,
-				speed: tr.band ? tr.band.speed : 2.4 * m.speedK, band: tr.band?.key ?? null, trail: tr.trail, fade: m.fade, aged: m.aged, reverse: !send, mib: n.mib, dir: n.dir, age });
+				speed: band ? band.speed : 2.4 * m.speedK, band: band?.key ?? null, fade: m.fade, aged: m.aged, reverse: !send, mib: n.mib, dir: n.dir, age });
 		}
 	}
 	return out;

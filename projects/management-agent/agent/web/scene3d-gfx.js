@@ -597,18 +597,16 @@ export function createScene(THREE, mount, hooks) {
 	}
 
 	// ---- flows: particles along paths --------------------------------------------------------------------------------
-	// (Atlas phase 3 Task 10) room for the trails too: a measured flow's particle draws up to 6 trail points behind it (scene3d-layout.js
-	// RATE_BANDS), so the buffers hold the heads AND their trails; past the cap a point is simply not drawn (as before)
-	const MAX_PARTS = 8000;
+	// (R13-4, the owner's decision on Codex 013's advice: the trails are dropped) the buffers hold the heads alone again, at the size they had
+	// before the trails (Task 10 raised it to 8000 for them); past the cap a point is simply not drawn
+	const MAX_PARTS = 2400;
 	// (final fix wave item 13, a TEST SEAM: the dev test lowers the drawn-point cap to reach it with the mock-up's few flows; never set
 	// by the console: hooks.sceneQuality.partsCap, through the mock-up only) the cap a step draws up to, MAX_PARTS by default
 	let partsCap = MAX_PARTS;
 	const pGeo = new THREE.BufferGeometry();
-	// (Atlas phase 3 Task 10) RGBA vertex colours: a head is drawn as before (its colour faded, alpha 1); a TRAIL point keeps its flow's
-	// colour and fades by its alpha, so it fades towards nothing in every theme (additive blending in dark themes, normal blending in
-	// light themes, where a colour faded towards black would draw dark dots) and in the bloom's glow pass alike
-	const pPos = new Float32Array(MAX_PARTS * 3), pCol = new Float32Array(MAX_PARTS * 4);
-	pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3)); pGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 4));
+	// RGB vertex colours: a head's colour faded at its path's ends (R13-4: the RGBA of Task 10 served only the trail points' fading alpha)
+	const pPos = new Float32Array(MAX_PARTS * 3), pCol = new Float32Array(MAX_PARTS * 3);
+	pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3)); pGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 3));
 	pGeo.setDrawRange(0, 0);
 	const pMat = flat(new THREE.PointsMaterial({ size: 0.42, map: dot, vertexColors: true, transparent: true, depthWrite: false, sizeAttenuation: true, fog: true }));
 	const points = new THREE.Points(pGeo, pMat); points.frustumCulled = false; points.renderOrder = 5;
@@ -617,22 +615,12 @@ export function createScene(THREE, mount, hooks) {
 	// (Atlas phase 3 Task 9) The particles of a flow whose route passes a FAULT guest: the same look, never on the bloom layer (bloom never
 	// touches a fault). Same material, own buffers.
 	const qGeo = new THREE.BufferGeometry();
-	const qPos = new Float32Array(MAX_PARTS * 3), qCol = new Float32Array(MAX_PARTS * 4);
-	qGeo.setAttribute("position", new THREE.BufferAttribute(qPos, 3)); qGeo.setAttribute("color", new THREE.BufferAttribute(qCol, 4));
+	const qPos = new Float32Array(MAX_PARTS * 3), qCol = new Float32Array(MAX_PARTS * 3);
+	qGeo.setAttribute("position", new THREE.BufferAttribute(qPos, 3)); qGeo.setAttribute("color", new THREE.BufferAttribute(qCol, 3));
 	qGeo.setDrawRange(0, 0);
 	const plainPoints = new THREE.Points(qGeo, pMat); plainPoints.frustumCulled = false; plainPoints.renderOrder = 5;
 	plainPoints.name = "flow particles (no bloom)";
 	G.flows.add(plainPoints);
-	// (final fix wave item 13, final review I2) the measured flows' TRAIL points: their own buffers and Points, on layer 0 only (never the
-	// bloom layer: only heads may glow), drawn just before the heads (renderOrder 4), so a head is always over its trail. Their own cap
-	// too, so trails can never take the room of a head (Task 10 M1).
-	const tGeo = new THREE.BufferGeometry();
-	const tPos = new Float32Array(MAX_PARTS * 3), tCol = new Float32Array(MAX_PARTS * 4);
-	tGeo.setAttribute("position", new THREE.BufferAttribute(tPos, 3)); tGeo.setAttribute("color", new THREE.BufferAttribute(tCol, 4));
-	tGeo.setDrawRange(0, 0);
-	const trailPoints = new THREE.Points(tGeo, pMat); trailPoints.frustumCulled = false; trailPoints.renderOrder = 4;
-	trailPoints.name = "flow trails (no bloom)";
-	G.flows.add(trailPoints);
 	const arrowGeo = new THREE.ConeGeometry(0.11, 0.3, 12).rotateX(Math.PI / 2); // points along +z before orientation
 
 	// (Atlas phase 3 Task 9) the route stops that name a guest, and whether a guest is a fault (for the bloom layer)
@@ -742,35 +730,25 @@ export function createScene(THREE, mount, hooks) {
 	}
 	const tmp = new V3();
 	let agedN = 0; // (Atlas Task 21) particles drawn from aged flows in the last step, for stats()
-	let aliveN = 0; // (final fix wave item 13) live particles in the last step, drawn or not (trailLook, read only)
-	let headN = 0, trailN = 0; // (Atlas phase 3 Task 10) heads in the bloom layer's buffers (stats().particles, as before) and trail points drawn, last step
-	const trailRec = []; // (Task 10) per flow that drew anything last step: { key, heads, trail } (read only, for the dev test)
-	// (Task 10) the trail's spacing: each trail point sits where its particle was this many seconds earlier, so a faster band's trail is
-	// longer on screen (its speed times the spacing times its points); its brightness falls off towards the tail
-	// (final fix wave item 13, final review I2) TRAIL_FADE lowered from 0.7, and TRAIL_SPAN: a trail never covers more than this fraction of its
-	// own route (a short route, a guest's own bus, was mostly trail at the fast band; the gateway's long route drew a beam across trays)
-	const TRAIL_STEP_S = 0.035, TRAIL_FADE = 0.55, TRAIL_SPAN = 0.25;
-	let qWas = 0, tWas = 0;
-	const trailJobs = []; // (item 13) the trails to write after every head: [flow, t, nEff, colour, fade, lift, record]  // (Task 9) plain particles in the last step (their buffers are uploaded only while there are or were some)
+	let aliveN = 0; // (final fix wave item 13) live particles in the last step, drawn or not (headLook, read only)
+	let headN = 0; // (Atlas phase 3 Task 10) heads in the bloom layer's buffers in the last step (stats().particles, as before)
+	const headRec = []; // (Task 10) per flow that drew a head in the last step: { key, heads } (read only, for the dev test)
+	let qWas = 0; // (Task 9) plain particles in the last step (their buffers are uploaded only while there are or were some)
 	/** (Atlas phase 3 Task 9) Does this flow's route pass a fault guest (scene3d-look.js's fault level): one of its guest stops, the XO
 	 *  guest or the gateway serving a sandbox (routePoints records them)? Its particles then stay off the bloom layer. */
 	function flowTouchesFault(f) { if (f.vms) for (const n of f.vms) if (isFaultVm(n)) return true; return false; }
 	function stepParticles(dt) {
-		let n = 0, nq = 0; agedN = 0; headN = 0; trailN = 0; trailRec.length = 0; aliveN = 0; trailJobs.length = 0;
+		let n = 0, nq = 0; agedN = 0; headN = 0; headRec.length = 0; aliveN = 0;
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
 			const d = f.def;
 			if (still || !d.rate) { f.parts.length = 0; continue; }
-			// (Task 10) trail points per particle (0 = none: only a fresh MEASURED flow has a trail, scene3d-layout.js flowTrail) and the
-			// guest's current lift (a pulled lane)
-			const nTrail = d.trail > 0 ? d.trail | 0 : 0, lift = f.liftOf ? vms.get(f.liftOf)?.g.position.y ?? 0 : 0;
+			// (Task 10) the guest's current lift (a pulled lane)
+			const lift = f.liftOf ? vms.get(f.liftOf)?.g.position.y ?? 0 : 0;
 			let fHeads = 0;
 			// (Task 9) a fault's flow writes into the plain buffers (never bloomed)
 			const plain = flowTouchesFault(f), P = plain ? qPos : pPos, C = plain ? qCol : pCol;
 			const speed = (d.speed ?? 4.5) / f.len;
-			// (item 13) the trail points a particle may draw: its band's count, but never more than TRAIL_SPAN of the route behind it
-			const nEff = nTrail && speed > 0 ? Math.min(nTrail, Math.floor(TRAIL_SPAN / (TRAIL_STEP_S * speed))) : 0;
-			const rec = { key: d.key, heads: 0, trail: 0, span: 0 };
 			f.acc += dt * d.rate;
 			while (f.acc >= 1) { f.acc -= 1; if (f.parts.length < 60) f.parts.push(0); }
 			// (Atlas Task 21: an aged flow's own fade dims its particles; see scene3d-layout.js netMotion)
@@ -780,42 +758,17 @@ export function createScene(THREE, mount, hooks) {
 				if (t >= 1) { f.parts.splice(i, 1); continue; }
 				aliveN++; // (item 13: every live particle, drawn or past the cap; read only)
 				if (n + nq >= partsCap) continue;
-				// (final fix wave item 13, Task 10 M1) the HEAD first, into the heads' buffers (a head is never crowded out by trails); its trail
-				// is written after every head, into the trail buffers (trailJobs below)
-				if (nEff) trailJobs.push([f, t, nEff, c, fade, lift, rec, speed]);
 				along(f, d.reverse ? 1 - t : t, tmp);
 				const j = plain ? nq : n;
 				P[j * 3] = tmp.x; P[j * 3 + 1] = tmp.y + lift; P[j * 3 + 2] = tmp.z;
 				const e = Math.min(1, Math.min(t, 1 - t) * 8) * fade; // fade in and out at the ends
-				C[j * 4] = c.r * e; C[j * 4 + 1] = c.g * e; C[j * 4 + 2] = c.b * e; C[j * 4 + 3] = 1;
+				C[j * 3] = c.r * e; C[j * 3 + 1] = c.g * e; C[j * 3 + 2] = c.b * e;
 				if (plain) nq++; else { n++; headN++; }
 				fHeads++;
 				if (d.aged) agedN++;
 			}
-			rec.heads = fHeads;
-			if (fHeads || nEff) trailRec.push(rec);
+			if (fHeads) headRec.push({ key: d.key, heads: fHeads });
 		}
-		// (final fix wave item 13) the trails, after every head: where each particle was 1..nEff steps ago along the same path (never before
-		// the path's start), dimmer towards the tail, fading towards NOTHING by its alpha (additive blending in dark themes, normal in light
-		// ones: never a dark dot). Off the bloom layer, in every theme and quality; a fault's flow likewise (it never glows).
-		let m = 0;
-		for (const [f, t, nEff, c, fade, lift, rec, speed] of trailJobs) {
-			const d = f.def;
-			for (let s2 = nEff; s2 >= 1; s2--) {
-				const tt = t - s2 * TRAIL_STEP_S * speed;
-				if (tt <= 0 || m >= partsCap) continue;
-				along(f, d.reverse ? 1 - tt : tt, tmp);
-				const et = Math.min(1, Math.min(tt, 1 - tt) * 8) * fade * TRAIL_FADE * (1 - s2 / (nEff + 1));
-				tPos[m * 3] = tmp.x; tPos[m * 3 + 1] = tmp.y + lift; tPos[m * 3 + 2] = tmp.z;
-				tCol[m * 4] = c.r; tCol[m * 4 + 1] = c.g; tCol[m * 4 + 2] = c.b; tCol[m * 4 + 3] = et;
-				m++; rec.trail++; trailN++;
-				rec.span = Math.max(rec.span, Math.round((t - tt) * 1000) / 1000); // (the fraction of the route behind the head, read only)
-			}
-		}
-		for (let i = trailRec.length - 1; i >= 0; i--) if (!trailRec[i].heads && !trailRec[i].trail) trailRec.splice(i, 1);
-		tGeo.setDrawRange(0, m);
-		if (m || tWas) { tGeo.attributes.position.needsUpdate = true; tGeo.attributes.color.needsUpdate = true; }
-		tWas = m;
 		pGeo.setDrawRange(0, n);
 		pGeo.attributes.position.needsUpdate = true; pGeo.attributes.color.needsUpdate = true;
 		qGeo.setDrawRange(0, nq);
@@ -1695,7 +1648,7 @@ export function createScene(THREE, mount, hooks) {
 		scene.traverse((o) => { if (o !== scene && o.layers.isEnabled(BLOOM_LAYER)) layer.push({ name: o.name || o.type, type: o.type }); });
 		for (const [k, r] of vms) r.g.traverse((o) => { if (o.layers.isEnabled(BLOOM_LAYER)) vmKeys.add(`vm:${k}`); });
 		return { composer: Boolean(bloom), composers: bloomComposers, passes: bloomPasses, active: bloomOn, layer, vms: [...vmKeys], ring: selRing.layers.isEnabled(BLOOM_LAYER),
-			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count, trail: tGeo.drawRange.count /* (final fix wave item 13: trail points, never on the bloom layer) */ },
+			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count },
 			// (fix round 1) the glow quad's blend as built: { blending, src, dst } in words (null with no composer)
 			blend: bloom ? blendWords(bloom.quad.material) : null,
 			// (final fix wave item 16, read only) the flow particles' blend: additive in a dark theme, normal in a light one (setPalette)
@@ -1714,7 +1667,7 @@ export function createScene(THREE, mount, hooks) {
 		setBloomKit, // (Atlas phase 3 Task 9)
 		blockCorners, // (Task 9 fix round 2: read only, for the dev test)
 		setPull, pullLook, // (Atlas phase 3 Task 10: pull a lane forward; its record, read only)
-		trailLook: () => ({ heads: headN, trail: trailN, alive: aliveN, cap: partsCap, flows: trailRec.map((x) => ({ ...x })) }), // (Task 10: the last step's heads and trails, read only; item 13: the live particles and the cap)
+		headLook: () => ({ heads: headN, alive: aliveN, cap: partsCap, flows: headRec.map((x) => ({ ...x })) }), // (Task 10: the last step's heads per flow, read only; item 13: the live particles and the cap; R13-4: no trails)
 		// (final fix wave item 13, test seam) the drawn-point cap for the dev test (null or 0: back to MAX_PARTS)
 		partsCap: (k) => { partsCap = Number.isFinite(k) && k > 0 ? Math.min(MAX_PARTS, Math.floor(k)) : MAX_PARTS; return partsCap; },
 		frameLog: () => frameLog,
@@ -1754,7 +1707,7 @@ export function createScene(THREE, mount, hooks) {
 		hoverLook: () => ({ key: hoverKey?.startsWith("vm:") ? hoverKey : null, outline: hovFx.visible && Boolean(hoverKey?.startsWith("vm:")), geometry: hovEdges.geometry.type, opacity: Math.round(hovBracketMat.opacity * 1000) / 1000 }),
 		ringLook: () => ({ key: selKey?.startsWith("vm:") ? selKey : null, visible: ringFx.visible, plays: ringPlays, animating: Boolean(ringAnim), scale: ringScale, opacity: ringOpacity }),
 		blockPose: (k) => { const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null; return r ? { y: r.g.position.y, sy: r.g.scale.y } : null; },
-		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: headN, trails: trailN, aged: agedN, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),
+		stats: () => ({ fps: Math.round(fps * 10) / 10, frameMs: Math.round(frameMs * 100) / 100, particles: headN, aged: agedN, vms: vms.size, flows: flows.size, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles }),
 		renderer: () => renderer.getContext().getParameter(renderer.getContext().getExtension("WEBGL_debug_renderer_info")?.UNMASKED_RENDERER_WEBGL ?? renderer.getContext().RENDERER),
 		get running() { return running; },
 		keys: () => [...objects.keys()],

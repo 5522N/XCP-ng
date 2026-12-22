@@ -1,49 +1,46 @@
-// fw-13-trails.spec.mjs: Atlas phase 3 final fix wave, item 13 (final review I2, Codex limit 1, Task 10 M1): the measured trails.
+// fw-13-trails.spec.mjs: Atlas phase 3 final fix wave, item 13 (final review I2, Codex limit 1, Task 10 M1): the measured flows.
 // PORT-ONLY checks (tools/port-only.json), written before the fix and seen failing first.
-//   bloom    at High, with measured flows drawing trails, the bloom layer's buffer holds the HEADS only (its drawn count equals the
-//            heads the stats count): trail points are off the bloom layer
-//   route    each measured flow's trail spans at most a quarter of its own route (scene3d-gfx.js trailLook flows[].span: the fraction
-//            of the route between the trail's last point and its head, the largest over the flow's particles), so a gateway's flow no
-//            longer draws a beam across the other trays
-//   cap      near the cap (the test seam sceneQuality.partsCap lowered to 12 points) every live head is drawn up to the cap: heads are
-//            written before trails, so trails never crowd heads out
+// (R13-4, the owner's decision of 2026-12-22 on Codex 013's advice: the trails are dropped. "bloom" and "cap" now read the heads alone
+// (scene3d-gfx.js headLook, sceneStats().heads) and their names no longer mention trails; "route" (each trail within a quarter of its
+// route) has nothing left to measure and is removed; r13-04-no-trails.spec.mjs asserts that no trail geometry is drawn.)
+//   bloom    at High, with measured flows moving, the bloom layer's buffer holds the HEADS (its drawn count equals the heads the stats
+//            count in the bloom buffers)
+//   cap      near the cap (the test seam sceneQuality.partsCap lowered to 12 points) every live head is drawn up to the cap
 //   words    wherever a measured rate is shown it says it is the guest's total across all NICs: the legend's measured-speed section,
 //            a measured flow's title (its tooltip and card head), the Layers network plate's domain and the net rx metric's title
 import { test, mockChecks } from "../../lib/s3.mjs";
 import { J, until } from "./fw-helpers.mjs";
 
 const N = {
-	bloom: "FW 13 (I2): at High the bloom layer's buffer holds the measured flows' heads only (its drawn count equals the heads), so trail points never glow",
-	route: "FW 13 (I2): each measured flow's trail spans at most a quarter of its own route",
-	cap: "FW 13 (T10 M1): near the drawn-point cap every live head is drawn (up to the cap): trails never crowd heads out",
+	bloom: "FW 13 (I2): at High the bloom layer's buffer holds the measured flows' heads (its drawn count equals the heads in the bloom buffers)",
+	cap: "FW 13 (T10 M1): near the drawn-point cap every live head is drawn (up to the cap)",
 	words: "FW 13 (Codex 010 §4): every place that shows a measured rate says 'guest total across all NICs' (the legend, a measured flow's title, the Layers network plate, the net rx metric's title)",
 	// (the check's NAME is kept for parity; since the follow-up it also covers the text alternative's summary and the list's readings under net rx)
 };
 const LOOK = `JSON.stringify(window.__mock?.sceneQuality?.look?.() ?? null)`;
 const STATS = `JSON.stringify(window.__mock.sceneStats?.() ?? null)`;
 
-test("FW 13: the trails at High: off the bloom layer, within a quarter of their route, heads first near the cap", mockChecks(N.bloom, N.route, N.cap), async ({ s3, check }) => {
+test("FW 13: the measured heads at High: on the bloom layer, every head drawn near the cap", mockChecks(N.bloom, N.cap), async ({ s3, check }) => {
 	test.setTimeout(120_000);
 	const { ev, wait } = s3;
 	await s3.go("#theme=dark&tab=environment", 0, { quality: "high" });
 	await until(wait, async () => { const q = JSON.parse(await ev(LOOK)); return q?.level === "high" && q.env === "ready" && q.gfx?.drawnSince >= 1 ? q : null; }, 20_000);
-	const st = await until(wait, async () => { const s = JSON.parse(await ev(STATS)); return s?.trails?.trail > 0 && (s.trails.flows ?? []).some((f) => f.key.startsWith("flow:net-") && f.trail > 0) ? s : null; }, 30_000, 300);
-	const q = JSON.parse(await ev(LOOK)), b = q?.gfx?.bloom ?? null;
-	const s1 = JSON.parse(await ev(STATS));
-	check(N.bloom, Boolean(st) && b?.active === true && s1?.trails?.trail > 0 && b.parts?.bloom === s1.trails.heads,
-		J({ bloomActive: b?.active, partsBloom: b?.parts?.bloom, heads: s1?.trails?.heads, trail: s1?.trails?.trail }));
-	const net = (s1?.trails?.flows ?? []).filter((f) => f.key.startsWith("flow:net-") && f.trail > 0);
-	check(N.route, net.length > 0 && net.every((f) => typeof f.span === "number" && f.span <= 0.25 + 1e-6), J(net.map((f) => ({ key: f.key, span: f.span, trail: f.trail }))));
+	const st = await until(wait, async () => { const s = JSON.parse(await ev(STATS)); return s?.heads?.heads > 0 && (s.heads.flows ?? []).some((f) => f.key.startsWith("flow:net-") && f.heads > 0) ? s : null; }, 30_000, 300);
+	// (the look and the stats read in ONE evaluate, so both come from the same step)
+	const both = JSON.parse(await ev(`JSON.stringify({ q: window.__mock?.sceneQuality?.look?.() ?? null, s: window.__mock.sceneStats?.() ?? null })`));
+	const b = both.q?.gfx?.bloom ?? null, s1 = both.s;
+	check(N.bloom, Boolean(st) && b?.active === true && s1?.heads?.heads > 0 && b.parts?.bloom === s1.heads.heads,
+		J({ bloomActive: b?.active, partsBloom: b?.parts?.bloom, heads: s1?.heads?.heads }));
 	// the cap: lowered to 12 drawn points; then every live head up to 12 must be drawn
 	await ev(`window.__mock.sceneQuality.partsCap(12)`);
-	const capRead = await until(wait, async () => { const s = JSON.parse(await ev(STATS)); const t = s?.trails; return t && t.cap === 12 && t.alive > 0 ? t : null; }, 6000, 150);
+	const capRead = await until(wait, async () => { const s = JSON.parse(await ev(STATS)); const t = s?.heads; return t && t.cap === 12 && t.alive > 0 ? t : null; }, 6000, 150);
 	let worst = null, samples = 0, ok = Boolean(capRead);
 	for (let i = 0; i < 12 && ok; i++) {
-		const t = JSON.parse(await ev(STATS))?.trails;
+		const t = JSON.parse(await ev(STATS))?.heads;
 		const drawnHeads = (t?.flows ?? []).reduce((a, f) => a + (f.heads ?? 0), 0);
 		const want = Math.min(t?.alive ?? 0, 12);
 		samples++;
-		if (drawnHeads < want) { ok = false; worst = { drawnHeads, want, alive: t.alive, trail: t.trail }; }
+		if (drawnHeads < want) { ok = false; worst = { drawnHeads, want, alive: t.alive }; }
 		await wait(120);
 	}
 	await ev(`window.__mock.sceneQuality.partsCap(0)`);

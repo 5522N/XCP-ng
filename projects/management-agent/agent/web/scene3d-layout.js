@@ -177,18 +177,19 @@ export function netMotion(ageMs) {
 	return ageMs > STATS_AGED_MS ? { aged: true, rateK: 0.5, speedK: 0.5, fade: 0.4 } : { aged: false, rateK: 1, speedK: 1, fade: 1 };
 }
 
-// ---- Atlas phase 3 Task 10 (design P3-7): rate bands and trails, only on MEASURED flows ------------------------------------------------
+// ---- Atlas phase 3 Task 10 (design P3-7): rate bands, only on MEASURED flows ---------------------------------------------------------
+// (R13-4, the owner's decision of 2026-12-22 on Codex 013's advice: the short trails Task 10 drew behind the heads are dropped; the bands
+// keep their glyphs, words and speeds)
 /**
  * The three rate bands of a measured flow (a guest's vm-stats send or receive figure, MiB/s). Each has its own glyph and word for the
- * legend (never colour alone), the particles' speed along the path (world units a second) and the trail's length (points drawn behind
- * each particle). `upTo` is the band's inclusive upper bound; the last band is unbounded. The thresholds and speeds are the BUILDER's
+ * legend (never colour alone) and the particles' speed along the path (world units a second). `upTo` is the band's inclusive upper bound; the last band is unbounded. The thresholds and speeds are the BUILDER's
  * values (no measured fleet figures exist to fit them to): a rate under 1 MiB/s is a trickle, up to 10 MiB/s steady work, more is a
  * busy link. A sample past 3 min (Task 21's aged window) gets NO band: it moves dimmed and slowed at Task 21's speed (ruling T10-Q1).
  */
 export const RATE_BANDS = Object.freeze([
-	Object.freeze({ key: "slow", glyph: "›", word: "slow", upTo: 1, speed: 1.8, trail: 3 }),
-	Object.freeze({ key: "steady", glyph: "››", word: "steady", upTo: 10, speed: 3, trail: 4 }),
-	Object.freeze({ key: "fast", glyph: "›››", word: "fast", upTo: Infinity, speed: 4.6, trail: 6 }),
+	Object.freeze({ key: "slow", glyph: "›", word: "slow", upTo: 1, speed: 1.8 }),
+	Object.freeze({ key: "steady", glyph: "››", word: "steady", upTo: 10, speed: 3 }),
+	Object.freeze({ key: "fast", glyph: "›››", word: "fast", upTo: Infinity, speed: 4.6 }),
 ]);
 /** The band of a measured rate (MiB/s), or null: no band for a missing, non-numeric or non-finite figure, or one at or under the
  *  motion threshold (NET_MIN_MIB: nothing moves there at all). */
@@ -197,14 +198,13 @@ export function rateBand(mib) {
 	return RATE_BANDS.find((b) => mib <= b.upTo) ?? null;
 }
 /**
- * A flow's band and trail (trail points per particle; 0 = no trail). Only a MEASURED flow (kind "net") with a band and a sample up to 3
- * minutes old has either: the job and control flows move at fixed rates that measure nothing, and an aged sample is not current.
+ * A flow's rate band, or null. Only a MEASURED flow (kind "net") with a sample up to 3 minutes old has one: the job and control flows move
+ * at fixed rates that measure nothing, and an aged sample is not current. (R13-4: was flowTrail, which also gave the trail's length.)
  * @param f { kind, mib, aged }
- * @returns {{ band: object|null, trail: number }}
+ * @returns {object|null}  a RATE_BANDS entry
  */
-export function flowTrail(f) {
-	const band = f?.kind === "net" && !f.aged ? rateBand(f.mib) : null;
-	return { band, trail: band ? band.trail : 0 };
+export function flowBand(f) {
+	return f?.kind === "net" && !f.aged ? rateBand(f.mib) : null;
 }
 
 // ---- Atlas phase 3 Task 10: pulling a lane forward -----------------------------------------------------------------------------------
