@@ -53,14 +53,14 @@ for (const view of V2) {
 			const { ev, wait } = s3;
 			await load(s3, view); const id = uuidOf("log-01");
 			await ev(`(document.querySelector('#s3-labels .s3-lbl[data-key="vm:${id}"]').click(), document.querySelector('[data-dock="inspector"], #dock-inspector')?.click(), true)`); await wait(500);
-			const W = `(() => { const c = document.querySelector("#s3-card"), i = document.querySelector("#inspector"); return { card: c.hidden ? null : c.textContent, insp: i.textContent }; })()`;
+			const W = `(() => { const c = document.querySelector("#s3-card"), i = document.querySelector("#inspector"); return { card: c.hidden ? null : [...c.children].filter((e) => !e.hidden).map((e) => e.textContent).join(" "), insp: i.textContent }; })()`; // (what is shown: a hidden pinned head keeps its last words)
 			const list = async () => { await ev(`(document.querySelector("#s3-list").hidden && document.querySelector("#s3-list-btn").click(), true)`); await wait(300); const t = await ev(`document.querySelector('#s3-list-body tr[data-uuid="${id}"]').textContent`); await ev(`(document.querySelector("#s3-list .s3-close").click(), true)`); await wait(200); return t; };
 			const patch = async () => { await ev(`(document.querySelector("#itab-patch").click(), true)`); await wait(200); const t = await ev(`document.querySelector("#insp-body").textContent`); await ev(`(document.querySelector("#itab-overview").click(), true)`); await wait(200); return t; };
 			const read = async () => ({ ...(await ev(W)), list: await list(), patch: await patch() });
 			const a = await read(); await land(s3, FAIL); const b = await read(); await land(s3, GOOD); const c = await read();
 			const LIE = /no open issues|no issue|not collected|no inventory|none listed|policy.{0,3}auto/i, cut = (x) => Object.fromEntries(Object.entries(x).map(([k, t]) => [k, (t ?? "").slice(0, 330)]));
 			check(N.words(view), /unreachable/.test(a.card ?? "") && /unreachable/.test(a.list) && /could not reach/.test(a.insp) && Object.values(b).every((t) => t && !LIE.test(t)) && /not read/.test(b.card) && /faults unknown/.test(b.list) && [b.insp, b.patch].every((t) => /not read/i.test(t) && /did not load \(/.test(t))
-				&& /unreachable/.test(c.card ?? "") && !/not read/.test(c.card) && /unreachable/.test(c.list) && /could not reach/.test(c.insp) && !/did not load/.test(c.insp + c.patch), J({ b: cut(b), lies: Object.entries(b).filter(([, t]) => LIE.test(t ?? "")).map(([k, t]) => [k, LIE.exec(t)[0]]), c: cut(c).list }));
+				&& /unreachable/.test(c.card ?? "") && !/not read/.test(c.card) && /unreachable/.test(c.list) && /could not reach/.test(c.insp) && !/did not load/.test(c.insp + c.patch), J({ lies: Object.entries(b).filter(([, t]) => LIE.test(t ?? "")).map(([k, t]) => [k, LIE.exec(t)[0]]), before: [/unreachable/.test(a.card ?? ""), a.list, /could not reach/.test(a.insp)], after: [c.card?.slice(0, 60), c.list, /could not reach/.test(c.insp), /did not load/.test(c.insp + c.patch)], b: cut(b) }));
 		});
 	});
 }
