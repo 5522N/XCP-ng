@@ -333,7 +333,10 @@ function mount() {
 		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · corner brackets = under the pointer · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · a short trail = measured traffic from a sample up to 3 min old · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card; no trail) · job flows (backups, patching, inventory, the control path) move at a fixed pace: they say THAT a run is going, not how fast" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	// (Task 2 fix round 1: the leader lines of labels moved within their column, under the labels; drawn in one SVG path)
-	{ const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "s3-leaders"); svg.setAttribute("id", "s3-leaders"); svg.setAttribute("aria-hidden", "true"); svg.append(document.createElementNS(NS, "path")); stage.insertBefore(svg, stage.querySelector("#s3-labels")); }
+	{ const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "s3-leaders"); svg.setAttribute("id", "s3-leaders"); svg.setAttribute("aria-hidden", "true"); svg.append(document.createElementNS(NS, "path"));
+		// (final fix wave item 5, Codex 010 §4) the ties: a fault guest's label joined to its own block, in the fault colour (onFrame)
+		const tie = document.createElementNS(NS, "path"); tie.setAttribute("class", "tie"); svg.append(tie);
+		stage.insertBefore(svg, stage.querySelector("#s3-labels")); }
 	// (Atlas phase 3 Task 2: the fold groups after the labels in the Tab order, and the one list a group opens)
 	stage.insertBefore(h("div", { class: "s3-folds", id: "s3-folds" }), stage.querySelector("#s3-tip"));
 	stage.insertBefore(h("section", { class: "s3-fold-list", id: "s3-fold-list", hidden: true, role: "dialog", "aria-modal": "false", "aria-label": "Labels folded here" }), stage.querySelector("#s3-card"));
@@ -1670,17 +1673,30 @@ function onFrame(g) {
 			}
 		}
 	} else $("#s3-host-plate")?.classList.add("hid");
+	let ties = "";
 	for (const c of cand) {
 		const on = c.want && shown.has(c.k);
 		c.b.classList.toggle("hid", !on);
 		const o = offset.get(c.k);
+		// (final fix wave item 5, Codex 010 §4) a fault guest's label is TIED to its own block: a coral line from the label's left end to
+		// the block's projected centre, with a small ring there, so the fault never reads as a neighbour's (a selected, glowing guest
+		// beside it, or one overlapping it in projection). Drawn over the canvas, in its own path (the leaders' path is unchanged).
+		const tieIt = on && c.p && c.k.startsWith("vm:") && c.b.classList.contains("lvl-fault");
+		if (tieIt) {
+			const br = g.blockRect(c.k);
+			if (br) {
+				const bx = Math.round(br.cx), by = Math.round(br.cy), lx = Math.round(c.p.x + (o?.dx ?? 0)), ly = Math.round(c.p.y + (o?.dy ?? 0));
+				ties += `M${bx} ${by}L${lx} ${ly}M${bx - 3} ${by}a3 3 0 1 0 6 0a3 3 0 1 0 -6 0`;
+			}
+		}
 		if (o && c.p) {
 			c.b.style.transform = `translate(${Math.round(c.p.x + o.dx)}px, ${Math.round(c.p.y + o.dy)}px)`;
-			// a hairline from the block's label anchor to the moved label's left edge
+			// a hairline from the block's label anchor to the moved label's left edge (a fault label keeps it beside its tie)
 			if (on) leaders += `M${Math.round(c.p.x)} ${Math.round(c.p.y)}L${Math.round(c.p.x + o.dx)} ${Math.round(c.p.y + o.dy)}`;
 		}
 	}
 	const lp = $("#s3-leaders path"); if (lp && lp.getAttribute("d") !== leaders) lp.setAttribute("d", leaders);
+	const tp = $("#s3-leaders path.tie"); if (tp && tp.getAttribute("d") !== ties) tp.setAttribute("d", ties);
 	syncFolds(groups, items, placed, obstacles);
 	if (S.card) placeCard();
 	paintTip();

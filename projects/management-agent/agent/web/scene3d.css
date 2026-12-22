@@ -192,6 +192,9 @@ html[data-theme="atlas"] { --compare: #d43691; --lane-management: var(--cat-6); 
 /* Task 2 fix round 1: hairline leaders from a block to its label when the label took another slot of its column (scene3d.js onFrame). */
 .s3-leaders { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 .s3-leaders path { fill: none; stroke: var(--ink-2); stroke-width: 1; opacity: 0.75; }
+/* (final fix wave item 5, Codex 010 §4) a fault guest's tie: label to its own block, in the fault colour (a role colour: the label's
+   glyph and word say "fault" too), a little heavier than a leader, with a small ring on the block */
+.s3-leaders path.tie { stroke: var(--error); stroke-width: 1.25; opacity: 0.9; }
 
 /* Atlas phase 3 Task 3 (R9-E): the host's schematic plate. Placed by scene3d.js (placeLabels: pinned, above the host's label), its
    top-left corner at the transform; text only. The tag says "schematic"; the cage's state is in words ("disks not read" in the fault
