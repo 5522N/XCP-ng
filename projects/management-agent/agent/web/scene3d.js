@@ -137,7 +137,9 @@ const S = {
 	statsFail: new Set(),
 	layout: null, prev: null, card: null, labels: new Map(), sweepTimer: 0, changes: [],
 	labelMode: loadPref("vmh-3d-labels", "auto", (v) => ["auto", "all", "off"].includes(v)),
-	legend: loadPref("vmh-3d-legend", true, (v) => typeof v === "boolean"), // full height: open on the first visit; a dismissal is remembered
+	// full height: the owner's choice once made (open or closed, remembered); null until then, when the stage's size decides (final fix
+	// wave item 8, final review I1: open on a first visit only where the stage is roomy, legendOn)
+	legend: loadPref("vmh-3d-legend", null, (v) => typeof v === "boolean"),
 	// Atlas Task 3: in the band above the fleet the legend would cover about half the scene (and take the clicks meant for the
 	// blocks under it), so there it is a preference of its own, closed until the owner opens it.
 	legendBand: loadPref("vmh-3d-legend-band", false, (v) => typeof v === "boolean"),
@@ -295,7 +297,7 @@ function mount() {
 		// Atlas Task 3: the band can take the whole workspace (the fleet steps aside) and give it back (shell.js keeps the state).
 		btn("s3-full", "full height", "Give the scene the whole workspace; again to bring the fleet table back", () => hooks.setSceneBand(document.body.dataset.band === "full" ? "shown" : "full")),
 		// Atlas phase 3 Task 2: the metric the fills show, cycling CPU, memory, net rx, disk write (remembered).
-		btn("s3-metric", metricText(), metricTitle(), () => { S.metric = METRICS[(METRICS.indexOf(S.metric) + 1) % METRICS.length]; savePref("atlas.scene.metric", S.metric); const b = $("#s3-metric"); b.textContent = metricText(); b.title = metricTitle(); if (S.gfx && S.drawn) draw(false); }),
+		btn("s3-metric", metricText(), metricTitle(), () => { S.metric = METRICS[(METRICS.indexOf(S.metric) + 1) % METRICS.length]; savePref("atlas.scene.metric", S.metric); const b = $("#s3-metric"); b.textContent = metricText(); b.title = metricTitle(); syncOverflow(); if (S.gfx && S.drawn) draw(false); }),
 		// (Atlas phase 3 Task 8, P3-5) the quality: High, Balanced, Low in turn (the owner's choice, remembered); after an automatic
 		// step-down the note hanging under it says why, until the owner chooses again (under the button itself: the host's plate holds
 		// the stage's top-left corner and the focus row its top-right end).
@@ -304,10 +306,14 @@ function mount() {
 			h("span", { class: "hint s3-quality-note", id: "s3-quality-note", hidden: true })),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
 		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
-		btn("s3-legend-btn", "legend", "Show or hide the legend", () => {
-			if (fullBand()) { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); } else { S.legendBand = !S.legendBand; savePref("vmh-3d-legend-band", S.legendBand); }
-			bandChanged();
-		}),
+		btn("s3-legend-btn", "legend", "Show or hide the legend (while Layers is open: close Layers and show the legend)", () => legendPressed()),
+		// (final fix wave item 8, final review I1, Codex 010-04) the toolbar's OVERFLOW: when the controls do not fit the bar's one row (the
+		// dock open at 1280, a 1120 px window, 200 % zoom), the last ones move, in order, into this menu (syncOverflow), so every control
+		// stays reachable by pointer and by keyboard (Tab walks into the open menu) and the bar stays one row high (the Layers box, the
+		// labels and the list measure it). Esc in the menu or a click outside it closes it.
+		h("span", { class: "s3-more-wrap", id: "s3-more-wrap", hidden: true },
+			h("button", { type: "button", class: "btn ghost s3-btn s3-more", id: "s3-more", "aria-expanded": "false", "aria-controls": "s3-more-menu", title: "More map controls (the ones the toolbar has no room for)", onclick: () => setMore(!moreOpen()) }, "more ▾"),
+			h("div", { class: "s3-more-menu", id: "s3-more-menu", role: "group", "aria-label": "More map controls", hidden: true })),
 		// (Atlas phase 3 Task 5) a second row of the band's header, shown only while a focus mode is on, so the toolbar's first row stays
 		// as it was: the focus in force in words (what dims the map, how many guests are in focus) with × to end Show connections (as Esc
 		// on the map does), and the slot where shell.js puts the urgent chip.
@@ -321,8 +327,10 @@ function mount() {
 				// (Atlas phase 3 Task 10) and one to put a pulled lane back (as Esc on the map does)
 				h("button", { type: "button", class: "btn ghost icon s3-focus-x s3-lane-x", id: "s3-lane-x", hidden: true, "aria-label": "Put the lane back (Esc)", title: "Put the lane back (Esc)", onclick: () => setLane(null), text: "×" })),
 			h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" })));
-	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !legendOn(), "aria-label": "Legend" },
-		h("div", { class: "label muted", text: "markers" }),
+	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: true, role: "region", "aria-label": "Legend" },
+		// (final fix wave item 8) the legend closes from itself too, by pointer and by keyboard, wherever the toolbar's control is
+		h("div", { class: "s3-legend-head" }, h("div", { class: "label muted", text: "markers" }),
+			h("button", { type: "button", class: "btn ghost icon s3-close s3-legend-x", "aria-label": "Close the legend", title: "Close the legend", onclick: () => { setLegend(false); refocusLegend(); }, text: "×" })),
 		h("div", { class: "s3-leg-grid" }, LOOK_MARKS.map(([, g, w, level, why]) => h("div", { class: `s3-leg ${level === "muted" ? "muted" : level === "attention" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
@@ -355,7 +363,12 @@ function mount() {
 	bandChanged();
 	// (Task 8 fix round 1) the band's width decides whether the caption is cut short: the freshness line follows it
 	// (final fix wave item 1) and the panels docked under the toolbar keep clear of it and of the focus row (syncCover)
-	new ResizeObserver(() => { syncFresh(); syncCover(); }).observe(bar);
+	// (final fix wave item 8) and the controls that do not fit move into the overflow menu; the legend's first-visit default follows the
+	// stage's size (bandChanged)
+	new ResizeObserver(() => { syncOverflow(); syncFresh(); syncCover(); bandChanged(); }).observe(bar);
+	new ResizeObserver(() => bandChanged()).observe(stage);
+	document.addEventListener("click", (ev) => { if (moreOpen() && !ev.target?.closest?.("#s3-more-wrap")) setMore(false); }, true);
+	bar.querySelector("#s3-more-menu").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); setMore(false); $("#s3-more")?.focus({ preventScroll: true }); } });
 	new ResizeObserver(() => syncCover()).observe(bar.querySelector("#s3-focusrow"));
 	stage.addEventListener("keydown", stageKey);
 	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
@@ -409,7 +422,7 @@ const qualityText = () => `quality · ${S.quality}`;
 const qualityTitle = () => `Map quality: ${S.quality} (${QUALITY_WHAT[S.quality]}). Click for the next (high, balanced, low). The map lowers it by itself when frames stay slow; it never raises it.`;
 /** The toolbar's words for the level and, after an automatic step-down, the note beside it. */
 function paintQuality() {
-	const b = $("#s3-quality"); if (b) { b.textContent = qualityText(); b.title = qualityTitle(); }
+	const b = $("#s3-quality"); if (b) { b.textContent = qualityText(); b.title = qualityTitle(); syncOverflow(); }
 	const n = $("#s3-quality-note"); if (n) { n.hidden = !S.qualityNote; n.textContent = S.qualityNote ?? ""; }
 }
 /** The owner's choice (the toolbar's button): applied at once and remembered; it clears a step-down's note. */
@@ -463,8 +476,33 @@ function motionChanged() { $("#s3-motion").textContent = motionText(); statsAt =
 const visible = () => document.body.dataset.tab === "environment" && document.body.dataset.band !== "collapsed" && !pageHidden();
 /** Does the scene have the whole workspace (the band "full")? */
 const fullBand = () => document.body.dataset.band === "full";
-/** Is the legend open in the scene's current size (its own preference in the band and at full height)? */
-const legendOn = () => (fullBand() ? S.legend : S.legendBand);
+/** (final fix wave item 8, final review I1) The smallest stage on which the legend opens by itself on a first visit at full height (no
+ *  stored choice): a smaller stage (the dock open at 1280, 1120 x 768, 200 % zoom) starts with it closed, so it never covers the map
+ *  before the owner asks for it. */
+const LEGEND_ROOM = { w: 900, h: 560 };
+const roomy = () => { const st = $("#s3-stage"); return Boolean(st && st.clientWidth >= LEGEND_ROOM.w && st.clientHeight >= LEGEND_ROOM.h); };
+/** Is the legend open in the scene's current size (its own preference in the band and at full height; at full height with no stored
+ *  choice yet, open only on a roomy stage)? */
+const legendOn = () => (fullBand() ? S.legend ?? roomy() : S.legendBand);
+/** (final fix wave item 8, Codex 010-04, limit 3) Is the legend ON SHOW: open, and Layers closed. The legend and the Layers box share the
+ *  stage's lower right, so they never show together: opening Layers puts the legend away (its preference kept: it comes back when Layers
+ *  closes), and the legend control while Layers is open closes Layers and shows the legend (legendPressed). */
+const legendShown = () => legendOn() && !S.layers.open;
+/** Open or close the legend in the current size (the owner's choice, remembered for that size). */
+function setLegend(on) {
+	if (fullBand()) { S.legend = Boolean(on); savePref("vmh-3d-legend", S.legend); } else { S.legendBand = Boolean(on); savePref("vmh-3d-legend-band", S.legendBand); }
+	bandChanged();
+}
+/** The toolbar's legend control: while Layers is open it closes Layers and shows the legend (mutual exclusion); otherwise it toggles. */
+function legendPressed() {
+	if (S.layers.open) { setLegend(true); closeLayers(false); say("Layers closed: the legend is on show."); return; }
+	setLegend(!legendShown());
+}
+/** After the legend's × closed it: the focus goes to the toolbar's legend control, or to "more" while that control is in the closed menu. */
+function refocusLegend() {
+	const b = $("#s3-legend-btn");
+	(b && b.getClientRects().length ? b : $("#s3-more"))?.focus({ preventScroll: true });
+}
 /**
  * (final fix wave item 1, Codex 010-01) The height the toolbar covers at the stage's top, focus row included when it shows, as the CSS
  * variable --s3-top on the tab body (CSSOM, which the CSP allows): the Layers box and the legend bound their height by it, so their
@@ -482,11 +520,43 @@ function syncCover() {
 	const px = `${Math.ceil(Math.max(b, over ? rr.bottom : b) - top)}px`;
 	if (host.style.getPropertyValue("--s3-top") !== px) host.style.setProperty("--s3-top", px);
 }
-/** The band changed (or the legend button was pressed): the "full height" button and the legend follow. */
+/** The band changed (or the legend control was pressed, Layers opened or closed, the stage resized): the "full height" button and the
+ *  legend follow. */
 function bandChanged() {
 	$("#s3-full")?.setAttribute("aria-pressed", fullBand() ? "true" : "false");
-	const lg = $("#s3-legend"); if (lg) lg.hidden = !legendOn();
-	$("#s3-legend-btn")?.setAttribute("aria-pressed", String(legendOn()));
+	const on = legendShown();
+	const lg = $("#s3-legend"); if (lg && lg.hidden !== !on) lg.hidden = !on;
+	$("#s3-legend-btn")?.setAttribute("aria-pressed", String(on));
+}
+// ---- the toolbar's overflow menu (final fix wave item 8, final review I1, Codex 010-04) -------------------------------------------------
+/** The controls that may move into the overflow menu, in the toolbar's order: the last ones move first, the presets last. */
+const OVERFLOW = ["#tab-3d .s3-bar .s3-seg", "#s3-list-btn", "#s3-layers-btn", "#s3-full", "#s3-metric", "#tab-3d .s3-quality-wrap", "#s3-labels-btn", "#s3-motion", "#s3-legend-btn"];
+const moreOpen = () => !($("#s3-more-menu")?.hidden ?? true);
+/** Open or close the overflow menu (its button's aria-expanded follows). */
+function setMore(on) {
+	const m = $("#s3-more-menu"), b = $("#s3-more"); if (!m || !b) return;
+	m.hidden = !on; b.setAttribute("aria-expanded", String(Boolean(on)));
+}
+/**
+ * Fit the toolbar's controls to its one row: every control back on the bar in its order, then, while the last one on the bar passes the
+ * bar's inner right edge, the last one moves into the overflow menu (whose "more" button then shows). Runs when the bar's size changes
+ * (a band, the dock, a zoom) and when a control's words change (metric, quality), never per frame. A control keeps its element (id,
+ * handlers, state), and a focus on a moved control is put back on it.
+ */
+function syncOverflow() {
+	const bar = $("#tab-3d .s3-bar"), wrap = $("#s3-more-wrap"), menu = $("#s3-more-menu"); if (!bar || !wrap || !menu) return;
+	const els = OVERFLOW.map((q) => $(q)).filter(Boolean), had = document.activeElement;
+	for (const e of els) if (e.parentElement !== bar) bar.insertBefore(e, wrap);
+	wrap.hidden = true;
+	const cs = getComputedStyle(bar), edge = bar.getBoundingClientRect().right - (parseFloat(cs.paddingRight) || 0) + 0.5;
+	// the children in the row (the freshness line and the focus row hang under the bar: absolutely placed, not in the row)
+	const lastRight = () => Math.max(...[...bar.children].filter((c) => !c.hidden && c.getClientRects().length && getComputedStyle(c).position !== "absolute").map((c) => c.getBoundingClientRect().right));
+	if (lastRight() > edge) {
+		wrap.hidden = false;
+		for (let i = els.length - 1; i >= 0 && lastRight() > edge; i--) menu.prepend(els[i]);
+	}
+	if (wrap.hidden && moreOpen()) setMore(false);
+	if (had && had !== document.activeElement && had.isConnected && had.getClientRects().length) had.focus({ preventScroll: true });
 }
 // ---- focus modes (Atlas phase 3 Task 5) ------------------------------------------------------------------------------------------
 /**
@@ -806,7 +876,7 @@ export function layersOpen(pair) {
 	const change = L.open; // (opening reads at once; a change of an open pair is coalesced: Task 7 fix round 1, I2)
 	Object.assign(L, { open: true, pair: { a, b }, token: null, data: null, lastGood: null, at: null, pending: false });
 	if (change) schedulePairRead(); else layersRead();
-	if (S.mounted) applyFocus(); // (final fix wave item 1: the urgent chip counts guests outside the new pair)
+	if (S.mounted) { applyFocus(); bandChanged(); } // (final fix wave item 1: the urgent chip counts guests outside the new pair; item 8: the legend steps aside)
 	return true;
 }
 /** Pair changes while Layers is open (a pick, "stop comparing", the primary following the selection) within the T6-B budget (Task 7
@@ -839,7 +909,7 @@ export function layersClose() {
 	if (S.layers.pairTimer) { clearTimeout(S.layers.pairTimer); S.layers.pairTimer = null; }
 	Object.assign(S.layers, { open: false, pair: null, token: null, data: null, lastGood: null, at: null, pending: false });
 	S.statsYield = 0; // (Task 6 fix round 1, M2: a closed Layers takes no vm-stats tick)
-	if (S.mounted) applyFocus(); // (final fix wave item 1: Layers no longer counts in the urgent accounting)
+	if (S.mounted) { applyFocus(); bandChanged(); } // (final fix wave item 1: Layers no longer counts in the urgent accounting; item 8: the legend comes back)
 	document.dispatchEvent(new Event("vmh:layers"));
 	return true;
 }
@@ -1635,7 +1705,10 @@ function onFrame(g) {
 			// five label heights) and further right (up to 270 px), nearest first; a moved label gets a hairline leader to its block
 			// (Task 2 fix round 1: at the home zoom a label is several blocks wide, so the column needs room to stagger).
 			if (isVm && !b._alts) { const hh = b._h * 1.05; b._alts = [0, 36, 80, 140, 200, 270].flatMap((dx) => [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5].filter((k) => dx || k).map((k) => ({ dx, dy: k * hh }))).sort((a, c) => Math.hypot(a.dx, 1.4 * a.dy) - Math.hypot(c.dx, 1.4 * c.dy)); }
-			items.push({ key: k, ...r, prio, special, pin: (isVm || k === "c:host") && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1; the host's with a failed disk: final fix wave item 2) */, fold: isVm && S.labelMode !== "off", alts: isVm ? b._alts : undefined });
+			// (final fix wave item 8, final review M9) a lane's label may step a label height or two up or down when its place is taken (the
+			// host's plate now goes before the lanes): in a short band the plate and the lanes' names otherwise lay over each other
+			if (isLane && !b._alts) { const hh = b._h * 1.05; b._alts = [-1, 1, -2, 2].map((k) => ({ dx: 0, dy: k * hh })); }
+			items.push({ key: k, ...r, prio, special, pin: (isVm || k === "c:host") && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1; the host's with a failed disk: final fix wave item 2) */, fold: isVm && S.labelMode !== "off", alts: isVm || isLane ? b._alts : undefined });
 		}
 		cand.push({ b, k, want, p });
 		// Another guest's block is a soft obstacle (the middle of its projected box): a label takes a slot of its column clear of it when
@@ -1790,7 +1863,9 @@ function placePlateItem(g, items, bounds) {
 	const clearOfPanels = (c) => !panels.some((q) => c.x0 < q.x1 && c.x0 + pw > q.x0 && c.y0 < q.y1 && c.y0 + ph > q.y0);
 	const inside = (c) => c.x0 >= bounds.x0 && c.x0 + pw <= bounds.x1 && c.y0 >= bounds.y0 && c.y0 + ph <= bounds.y1 && clearOfPanels(c);
 	const ok = corners.filter(inside), base = ok[0] ?? corners[0];
-	items.push({ key: "c:hostplate", x0: base.x0, x1: base.x0 + pw, y0: base.y0, y1: base.y0 + ph, prio: 5, pin: true, fold: false,
+	// (final fix wave item 8, final review M9) placed BEFORE the lanes' labels (prio 1.5: after the components, whose labels it sits beside):
+	// at prio 5 it came last, found every slot taken in a short band (1280 px with the dock open) and, pinned, lay over the lanes' names
+	items.push({ key: "c:hostplate", x0: base.x0, x1: base.x0 + pw, y0: base.y0, y1: base.y0 + ph, prio: 1.5, pin: true, fold: false,
 		alts: ok.slice(1).map((c) => ({ dx: c.x0 - base.x0, dy: c.y0 - base.y0 })) });
 	return { key: "c:hostplate", el, x0: base.x0, y0: base.y0, w: pw, h: ph, hp, home: corners[0] };
 }

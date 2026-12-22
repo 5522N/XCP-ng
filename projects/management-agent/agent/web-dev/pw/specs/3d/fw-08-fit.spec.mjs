@@ -101,6 +101,9 @@ async function oneBand(s3, label) {
 	const pair = async () => { const a = await ev(RECT("#s3-legend")), b = await ev(RECT("#s3-layers .s3-lbox")), st = await stageTop(); return { legend: a, layers: b, overlap: overlap(a, b), whole: whole(a, st) && whole(b, st) }; };
 	await press(s3, "s3-legend-btn");
 	await ev(`(() => { const b = window.__mock.sceneStats().blocks.find((x) => x.name === "web-01"); window.__mock.select({ uuid: b.uuid, name: b.name }); return true; })()`);
+	// (the selection opens the Inspector, whose fleet row scrolls into view: in a stacked 200 % page that scrolls the map away, so the
+	// owner scrolls back to it before pressing Y; fleet.js setOpen, a separate matter noted in the item 8 report)
+	await toStage(ev); await wait(200);
 	await ev(`(document.querySelector("#s3-stage").focus({ preventScroll: true }), true)`); await s3.key("y"); await wait(900);
 	r.legendThenLayers = await pair();
 	r.legendThenLayers.layersOpen = await layersShown(ev);

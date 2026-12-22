@@ -55,6 +55,24 @@
 .s3-legend { position: absolute; right: var(--sp-3); bottom: var(--sp-3); display: grid; gap: 4px; padding: var(--sp-2) var(--sp-3); width: max-content; max-width: min(470px, calc(100% - 24px));
 	border: var(--rule-soft); border-radius: var(--r-sm); background: color-mix(in srgb, var(--canvas) 86%, transparent); font-family: var(--font-mono); font-size: 10.5px; }
 .s3-legend[hidden] { display: none; }
+/* (final fix wave item 8, final review I1) the legend stays whole on the stage under the toolbar (--s3-top: scene3d.js syncCover) and
+   scrolls inside itself when it is taller than that; its own × closes it. */
+.s3-legend { max-height: calc(100% - var(--s3-top, 48px) - 2 * var(--sp-3)); overflow: auto; }
+/* (item 8) the legend's rows measured 512 px against a 470 px cap: they spilled past its right edge (and its × with them). Now the legend
+   is as wide as its three columns need, never wider than the stage allows, and the columns wrap to two or one in a narrower legend. */
+.s3-legend { width: min(536px, calc(100% - 24px)); max-width: none; grid-template-columns: minmax(0, 1fr); }
+.s3-legend .s3-leg-grid { grid-template-columns: repeat(auto-fill, minmax(166px, 1fr)); }
+.s3-legend-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.s3-legend-x { height: 20px; min-width: 20px; padding: 0 4px; }
+/* (final fix wave item 8, final review I1, Codex 010-04) the toolbar's overflow menu: the controls the one row has no room for, in a
+   column hanging under the "more" button at the bar's right end, drawn with the bar (above every panel). */
+.s3-more-wrap { position: relative; display: inline-flex; flex: none; }
+.s3-more-wrap[hidden] { display: none; }
+.s3-more-menu { position: absolute; right: 0; top: calc(100% + var(--sp-1)); display: flex; flex-direction: column; align-items: stretch; gap: var(--sp-1);
+	padding: var(--sp-2); min-width: max-content; border: var(--rule-soft); border-radius: var(--r-sm); background: var(--canvas); box-shadow: var(--shadow-2, 0 4px 16px rgb(0 0 0 / 0.18)); }
+.s3-more-menu[hidden] { display: none; }
+.s3-more-menu .s3-seg { align-self: flex-start; }
+.s3-more-menu .s3-quality-note { position: static; }
 .s3-leg-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 2px var(--sp-3); justify-content: start; }
 .s3-leg { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-2); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
 .s3-leg .s3-glyph { width: 1.1em; text-align: center; }
@@ -133,7 +151,8 @@ html[data-motion="off"] .s3-lbl { transition: none; }
 .s3-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 
 /* Narrow panels: two legend columns (the legend button still works); the label and motion switches step aside. */
-@container panel (max-width: 520px) { .s3-legend { max-height: 60%; overflow: auto; } .s3-leg-grid { grid-template-columns: repeat(2, auto); } .s3-btn#s3-labels-btn, .s3-btn#s3-motion { display: none; } }
+/* (final fix wave item 8: the labels and motion controls are no longer hidden here; they move into the toolbar's overflow menu) */
+/* (item 8: the legend's columns wrap by themselves now, auto-fill above) */
 
 /* Atlas Task 4: a VM label's stats age ("4 min old"), shown only while its figures are stale (scene3d.js paintAges). */
 .s3-lbl .age { margin-left: 4px; color: var(--warning-text); }
