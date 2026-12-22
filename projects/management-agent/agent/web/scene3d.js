@@ -594,7 +594,17 @@ function applyFocus() {
 	if (S.conn && fleet.loadedAt && !fleet.rows.some((r) => sceneId(r) === S.conn)) S.conn = null;
 	// (Atlas phase 3 Task 10) a pulled lane whose network a successful fleet read no longer holds is put back (the "no network" lane: once
 	// no guest is on it); a failed read keeps it (the model keeps its last good rows and networks)
+	// (final fix wave item 14, Codex 010-06, final review M5) and a pulled lane whose tray the map no longer draws (the layout drawn has no
+	// such lane), or draws EMPTY (its last guest moved its NIC to another network while the network stays listed: the layout keeps every
+	// listed network's tray, with no guest attached), is put back too, with words; before, every guest stayed dimmed and the focus line
+	// read "0 of N" until Esc
+	const laneDrawn = S.lane && S.layout ? S.layout.lanes.find((l) => l.key === S.lane) ?? null : null;
 	if (S.lane && fleet.loadedAt && !laneHeld(S.lane)) { S.lane = null; S.gfx?.setPull(null); }
+	else if (S.lane && S.layout && (!pullNow() || laneDrawn?.attached === 0)) {
+		const was = laneNameOf(S.lane);
+		S.lane = null; S.gfx?.setPull(null);
+		const live = $("#s3-live"); if (live) live.textContent = `The network ${was} has no guest on the map any more: its lane is back in its place.`;
+	}
 	const f = focusNow();
 	S.focus = f;
 	S.gfx?.setDim(f.drawn);
