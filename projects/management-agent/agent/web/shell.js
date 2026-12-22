@@ -222,14 +222,15 @@ const toggleBand = () => setSceneBand(band === "collapsed" ? "shown" : "collapse
 // ---- menus ------------------------------------------------------------------------------------------------------------------
 /** A disclosure button `btn` over `menu`: click toggles (aria-expanded), Esc inside either closes and gives focus back to the
  *  button (and never reaches the page's keys, where it would clear the selection), a pointer down outside closes. Returns the
- *  setter. */
-function disclosure(btn, menu) {
+ *  setter. (R13-1) `onOpen` runs as the menu opens (before its first entry takes the focus) and `onClose` as it closes (before the
+ *  button takes the focus back); both optional. */
+function disclosure(btn, menu, onOpen = null, onClose = null) {
 	const set = (on, refocus = false) => {
 		if (menu.hidden === !on) { if (!on && refocus) btn.focus(); return; }
 		menu.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
 		// (ruling P5-A: kept wholly inside the window, as core.js's disclosures; its resize listener re-clamps an open menu)
-		if (on) { clampPopover(menu); menu.querySelector("button:not([disabled]), a")?.focus({ preventScroll: true }); }
-		else { unclampPopover(menu); if (refocus) btn.focus({ preventScroll: true }); } // (final review 2, T5: no stale clamp)
+		if (on) { onOpen?.(); clampPopover(menu); menu.querySelector("button:not([disabled]), a")?.focus({ preventScroll: true }); }
+		else { onClose?.(); unclampPopover(menu); if (refocus) btn.focus({ preventScroll: true }); } // (final review 2, T5: no stale clamp)
 	};
 	btn.addEventListener("click", () => set(menu.hidden));
 	const esc = (ev) => { if (ev.key !== "Escape" || menu.hidden) return; ev.stopPropagation(); ev.preventDefault(); set(false, true); };
@@ -241,12 +242,39 @@ function disclosure(btn, menu) {
 // ---- the urgent chip (Atlas phase 3 Task 5, R9-C) -------------------------------------------------------------------------------
 let urgentSet = null; // the chip's disclosure setter (null until initUrgent)
 let urgentEls = null; // { wrap, btn, menu }: the one chip, kept here (it is moved between the strip and the toolbar, never rebuilt)
+// (R13-1, Codex 013-01) the control that opened the list when it was not the chip: a count an open panel of the map repeats (scene3d.js
+// urgentRep), which may lie over the chip. Esc gives the focus back to it, not to a chip a panel covers.
+let urgentOpener = null;
 /** Make the chip and its list once (a disclosure: click toggles, Esc closes and stays there, a pointer down outside closes). */
 function initUrgent() {
 	const btn = h("button", { type: "button", class: "btn env-urgent", id: "env-urgent", hidden: true, "aria-expanded": "false", "aria-controls": "env-urgent-list" });
 	const menu = h("div", { class: "env-urgent-list", id: "env-urgent-list", hidden: true, role: "group", "aria-label": "Urgent guests outside the focus" });
 	urgentEls = { wrap: h("span", { class: "env-urgent-wrap", id: "env-urgent-wrap" }, btn, menu), btn, menu };
-	urgentSet = disclosure(btn, menu);
+	// (R13-1) While the list is open the focus row that holds the chip is lifted above the map's panels (body[data-urgent-open],
+	// scene3d.css), so the list opens over a card, a fold list or the map's list, never under it; "vmh:urgent-menu" tells the map
+	// (which repeat opened it, for aria-expanded, and the covered controls change).
+	const said = (open) => document.dispatchEvent(new CustomEvent("vmh:urgent-menu", { detail: { open, opener: open ? urgentOpener : null } }));
+	urgentSet = disclosure(btn, menu, () => { document.body.dataset.urgentOpen = "1"; said(true); }, () => {
+		delete document.body.dataset.urgentOpen;
+		const by = urgentOpener; urgentOpener = null;
+		said(false);
+		// the disclosure puts the focus back on the chip after this (Esc); a list opened from a repeat hands it back there instead,
+		// once that refocus has run (a choice of an entry moves the focus to the guest's label: left alone)
+		if (by) queueMicrotask(() => { if (document.activeElement === btn && by.isConnected && !by.hidden) by.focus({ preventScroll: true }); });
+	});
+	// (R13-1) The map's repeated counts open the same list: the focus goes to its first entry (as a menu opened from the keyboard should);
+	// closeUrgentList(refocus) closes it, the focus back on that repeat.
+	hooks.openUrgentList = (opener) => {
+		if (btn.hidden) return false;
+		urgentOpener = opener ?? null;
+		if (menu.hidden) urgentSet(true); else said(true);
+		menu.querySelector("button[data-id]")?.focus({ preventScroll: true });
+		return true;
+	};
+	hooks.closeUrgentList = (refocus = false) => { if (!menu.hidden) urgentSet(false, refocus); };
+	// a press on the chip itself opens the list as the chip's (no repeat to come back to)
+	btn.addEventListener("pointerdown", () => { if (menu.hidden) urgentOpener = null; });
+	btn.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && menu.hidden) urgentOpener = null; });
 	// Choosing an entry: close the list (no refocus: the focus goes to the guest's label on the map) and show that guest.
 	menu.addEventListener("click", (ev) => { const b = ev.target.closest?.("button[data-id]"); if (!b) return; urgentSet(false); showUrgentGuest(b.dataset.id).catch(() => {}); });
 	// Arrow keys walk the entries; the map region's keys (P, T, O) are not taken here (scene3d.js mapKey skips the chip's wrap).

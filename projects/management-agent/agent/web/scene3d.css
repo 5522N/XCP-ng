@@ -434,3 +434,13 @@ body[data-compare-pick] .s3-stage { cursor: crosshair; }
    wheel never zooms over them), and the scroll does not chain on to the page: a wheel past a list's end leaves the page where it is. */
 .s3-lbox, .s3-lpick-list, .s3-legend, .s3-fold-list, .s3-card, .s3-list-scroll { overscroll-behavior: contain; }
 /* (never on .s3-ltable-wrap: it scrolls only sideways, and "contain" on it stopped the vertical wheel from reaching the Layers box) */
+/* (R13-1, Codex 013-01) The repeated urgent counts are BUTTONS that open the chip's list (scene3d.js urgentRep): the list's head, and the
+   first line of the card and of a fold list (each may cover the chip). A press shows the list above the panels: while it is open the
+   focus row that holds the chip and its list is lifted over them (shell.js sets body[data-urgent-open]; the toolbar stays at 7 and the
+   row hangs below it, so nothing of the bar is covered). */
+.s3-urgent-rep { font: inherit; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.03em; color: var(--ink); cursor: pointer; } /* (the tint and the border: .s3-list-urgent) */
+.s3-urgent-rep:hover { background: color-mix(in srgb, var(--error) 22%, var(--canvas)); }
+.s3-urgent-rep[aria-expanded="true"] { border-color: var(--error); }
+.s3-urgent-rep:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.s3-card > .s3-urgent-rep, .s3-fold-list > .s3-urgent-rep { justify-self: start; }
+body[data-urgent-open] .s3-focusrow { z-index: 8; }

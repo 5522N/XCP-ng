@@ -81,7 +81,9 @@ for (const view of [VIEWS.dock1440, VIEWS.z200]) {
 				fold = await ev(`(() => { const gs = [...document.querySelectorAll("#s3-stage .s3-fold")].filter((g) => !g.hidden && g.getClientRects().length);
 					gs.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top); if (!gs[0]) return null; gs[0].click(); return gs[0].textContent; })()`);
 				await wait(250);
-				fl = JSON.parse(await ev(MEASURE("#s3-fold-list", "button", ".label")));
+				// (R13-1: the fold list's first button may now be its repeated urgent count, hidden unless an urgent guest lies outside the
+				// focus; the first GUEST entry is what this check meant by "its first guest button")
+				fl = JSON.parse(await ev(MEASURE("#s3-fold-list", ".s3-fold-item", ".label")));
 				if (!fl.open) await wait(500);
 			}
 			check(NAME("fold list", view.name), focusOn && fold !== null && judge(fl), J({ focusOn, fold: fold ?? "not opened: no fold group shows", ...fl }));

@@ -361,8 +361,9 @@ function mount() {
 	const list = h("section", { class: "s3-list", id: "s3-list", hidden: true, role: "region", "aria-label": "Every guest on the map, as a list" },
 		h("div", { class: "s3-list-head" }, h("span", { class: "label muted", text: "list" }), h("span", { class: "s3-list-count", id: "s3-list-count", "aria-live": "polite" }),
 			// (re-review N1, the lead's ruling) the urgent count, in the chip's style: the open list is drawn over the focus row, so it may
-			// cover the urgent chip; the count stays on show here while the chip shows (syncListUrgent)
-			h("span", { class: "s3-list-urgent", id: "s3-list-urgent", hidden: true }),
+			// cover the urgent chip; the count stays on show here while the chip shows (syncUrgentReps)
+			// (R13-1, Codex 013-01) and it is OPERABLE: a button that opens the chip's list (urgentRep)
+			urgentRep("s3-list-urgent"),
 			h("button", { type: "button", class: "btn ghost icon s3-close", "aria-label": "Close the list (Esc)", onclick: () => toggleList(false, true), text: "×" })),
 		h("input", { type: "search", class: "s3-list-q", id: "s3-list-q", placeholder: "filter: name, power, reading, issue", "aria-label": "Filter the guests", "aria-controls": "s3-list-table", autocomplete: "off", spellcheck: "false" }),
 		h("div", { class: "s3-list-scroll" }, h("table", { class: "s3-list-table", id: "s3-list-table" },
@@ -370,6 +371,8 @@ function mount() {
 			h("thead", {}, h("tr", {}, ["guest", "power", "reading", "issue"].map((t) => h("th", { scope: "col", text: t })))),
 			h("tbody", { id: "s3-list-body" }))),
 		h("p", { class: "hint s3-list-empty", id: "s3-list-empty", hidden: true, text: "no guest matches the filter" }));
+	// (R13-1) the card's and the fold list's repeated counts: one element each, kept across refills (fillCard, fillFoldList)
+	S.reps = { card: urgentRep("s3-card-urgent"), fold: urgentRep("s3-fold-urgent") };
 	body.replaceChildren(stage, bar, fresh, focusRow, legend, changes, list,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
@@ -395,6 +398,7 @@ function mount() {
 		// (final fix wave item 11) the compare picker: its search, its keys and a choice by uuid
 		pickInput: (q) => { S.lp.pickQ = q; S.lp.pickActive = 0; paintPick(); }, pickKey: pickPickerKey, pickChoose: (u) => { const r = fleet.byUuid.get(u); pickCompare(u, r?.name ?? null); } });
 	document.addEventListener("vmh:layers", () => renderLayers());
+	document.addEventListener("vmh:urgent-menu", urgentMenuChanged); // (R13-1: shell.js's urgent list opened or closed)
 	for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, () => { layersFleetChanged(); });
 	S.mounted = true;
 	// (fix round 1, I1) the focus row and the urgent chip do not wait for a draw: three.js may still be loading, or WebGL may have failed,
@@ -693,23 +697,94 @@ function applyFocus() {
 	syncNicNotes(f);
 	const sig = JSON.stringify([f.active, f.outside.map((u) => [u.id, u.issue, u.name])]);
 	if (sig !== S.focusSig) { S.focusSig = sig; document.dispatchEvent(new Event("vmh:focus")); }
-	syncListUrgent(f);
+	syncUrgentReps(f);
+	syncCovered();
 }
 /**
- * (final fix wave re-review N1, the lead's ruling) The list's head repeats the urgent chip's count while the chip shows (a focus mode on
- * and an urgent guest outside it): the open list is drawn over the focus row and may cover the chip, and the urgent state must not vanish
- * under it. Words as the chip's ("N urgent outside focus"), the guests' names in its title; text only.
+ * (final fix wave re-review N1, the lead's ruling; R13-1, Codex 013-01) The open panels repeat the urgent chip's count while the chip
+ * shows (a focus mode on and an urgent guest outside it): the list (in its head), the card and a fold list (on their first line). Those
+ * panels are drawn over the focus row and may cover the chip, and the urgent state must stay readable AND operable under them: each repeat
+ * is a button that opens the chip's own list (shell.js hooks.openUrgentList), which then opens above every panel (body[data-urgent-open],
+ * scene3d.css). Words as the chip's ("N urgent outside focus"), the guests' names in its title; text only. Shown whenever the chip shows
+ * (a superset of "while the panel covers the chip": a repeat that came and went as a card follows its block would make the card jump).
  * @param {object} f  focusNow()'s result (active, outside)
  */
-function syncListUrgent(f = S.focus) {
-	const el = $("#s3-list-urgent"); if (!el || !f) return;
+function syncUrgentReps(f = S.focus) {
+	if (!f) return;
 	const n = f.active ? f.outside.length : 0;
-	if (el.hidden !== (n === 0)) el.hidden = n === 0;
-	if (!n) return;
 	const words = `${n} urgent outside focus`;
-	if (el.textContent !== words) el.replaceChildren(h("span", { class: "n", text: String(n) }), h("span", { class: "w", text: " urgent outside focus" }));
-	const title = `Urgent guests the focus dims or filters out: ${f.outside.map((x) => x.name).join(", ")} (the toolbar's urgent chip lists them)`;
-	if (el.title !== title) el.title = title;
+	const title = `Urgent guests the focus dims or filters out: ${f.outside.map((x) => x.name).join(", ")}. Press to list them, as the toolbar's urgent chip does.`;
+	const label = `${n} urgent outside focus: list them, to show one on the map`;
+	for (const el of [$("#s3-list-urgent"), S.reps?.card, S.reps?.fold]) {
+		if (!el) continue;
+		if (el.hidden !== (n === 0)) el.hidden = n === 0;
+		if (!n) continue;
+		if (el.textContent !== words) el.replaceChildren(h("span", { class: "n", text: String(n) }), h("span", { class: "w", text: " urgent outside focus" }));
+		if (el.title !== title) el.title = title;
+		if (el.getAttribute("aria-label") !== label) el.setAttribute("aria-label", label);
+	}
+}
+/**
+ * (R13-1) A repeated urgent count: a button in the chip's style that opens the chip's list. shell.js owns that list and its disclosure;
+ * hooks.openUrgentList opens it with this button as its opener (the focus goes to its first entry, and Esc brings it back here). A
+ * pointer press while the list is open closes it: the disclosure's outside-press rule closes it at the pointer's press, and the click then
+ * leaves it closed instead of opening it again.
+ * @param {string} id  the element's id
+ * @returns {HTMLButtonElement}
+ */
+function urgentRep(id) {
+	const b = h("button", { type: "button", class: "s3-list-urgent s3-urgent-rep", id, hidden: true, "aria-expanded": "false", "aria-controls": "env-urgent-list" });
+	let wasOpen = false;
+	b.addEventListener("pointerdown", () => { wasOpen = b.getAttribute("aria-expanded") === "true"; });
+	b.addEventListener("click", () => {
+		const open = b.getAttribute("aria-expanded") === "true" || wasOpen;
+		wasOpen = false;
+		if (open) hooks.closeUrgentList?.(true);
+		else hooks.openUrgentList?.(b);
+	});
+	return b;
+}
+/** (R13-1) The chip's list opened or closed (shell.js "vmh:urgent-menu"): each repeat's aria-expanded says whether it opened it; and the
+ *  focus row is lifted above the panels or put back, so the covered controls change. */
+function urgentMenuChanged(ev) {
+	const by = ev?.detail?.open ? ev.detail.opener ?? null : null;
+	for (const el of [$("#s3-list-urgent"), S.reps?.card, S.reps?.fold]) el?.setAttribute("aria-expanded", String(Boolean(by) && by === el));
+	syncCovered();
+}
+/** The panels drawn over the map (z-index 6, scene3d.css): the card, a fold list and the list, while each is open. */
+const openPanels = () => ["#s3-card", "#s3-fold-list", "#s3-list"].map((q) => $(q)).filter((p) => p && !p.hidden && p.getClientRects().length);
+/** What the keyboard can land on (the covered-control sync looks at these only). */
+const COVER_SEL = "button, [tabindex], input, select, textarea, a[href], summary";
+/**
+ * (R13-1, Codex 013-01; FW-8 M1) While an open panel covers a control of the map (a label, a fold group, the urgent chip, the focus row's
+ * ×, a Layers row), that control leaves the Tab order (tabindex -1), so the keyboard never lands behind the panel; it comes back as soon
+ * as it is uncovered. Covered = its centre inside an open panel's rectangle: the panels are drawn over every such control. The toolbar,
+ * drawn over the panels, never counts; nor does the focus row while the chip's list is open (that lifts it above them). The element's own
+ * tabindex is kept in data-s3-covered and put back exactly. Not `inert`: a control only partly covered stays usable by the pointer on its
+ * visible part, and stays in the accessibility tree. Runs on every drawn frame while a panel is open (labels and the card move with the
+ * camera), when a panel opens or closes, and when the focus or the chip's list changes; nothing at all with no panel open and nothing
+ * marked.
+ */
+function syncCovered() {
+	const tab = $("#tab-3d"); if (!tab) return;
+	const panels = openPanels();
+	if (!panels.length && !S.coverMarks) return;
+	const rects = panels.map((p) => p.getBoundingClientRect());
+	const lifted = document.body.dataset.urgentOpen === "1";
+	let marks = 0;
+	const restore = (el) => { const v = el.dataset.s3Covered; delete el.dataset.s3Covered; if (v === "") el.removeAttribute("tabindex"); else el.setAttribute("tabindex", v); };
+	for (const el of tab.querySelectorAll(COVER_SEL)) {
+		const was = el.dataset.s3Covered !== undefined;
+		let cov = false;
+		if (rects.length && (was || el.tabIndex >= 0) && !el.closest(".s3-bar, #env-urgent-list") && !panels.some((p) => p.contains(el)) && !(lifted && el.closest("#s3-focusrow"))) {
+			const r = el.getBoundingClientRect();
+			if (r.width || r.height) { const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; cov = rects.some((q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom); }
+		}
+		if (cov && !was) { el.dataset.s3Covered = el.getAttribute("tabindex") ?? ""; el.tabIndex = -1; }
+		else if (!cov && was) restore(el);
+		if (cov) marks++;
+	}
+	S.coverMarks = marks;
 }
 /** Show connections on a guest (its identity), or turn it off (null). The selection, the camera and the fleet filter are left alone. */
 function setConnections(id) {
@@ -1916,6 +1991,7 @@ function onFrame(g) {
 	const tp = $("#s3-leaders path.tie"); if (tp && tp.getAttribute("d") !== ties) tp.setAttribute("d", ties);
 	syncFolds(groups, items, placed, obstacles);
 	if (S.card) placeCard();
+	syncCovered(); // (R13-1: labels and the card move with the camera; nothing to do with no panel open and nothing marked)
 	paintTip();
 }
 /** The tooltip under the pointer (each drawn frame, and from the 1 s clock: Atlas phase 3 Task 4, so a still tooltip's age follows the
@@ -2056,7 +2132,7 @@ function syncFolds(groups, items, placed = [], obstacles = []) {
 	for (const [host, gb] of S.folds) if (!groups.has(host)) { if (S.foldOpen === host) closeFold(false); gb.remove(); S.folds.delete(host); }
 }
 /** Open (or close) the list of a fold group: each folded guest as a button with its name and line 2; choosing one opens its card. */
-function toggleFold(host) { if (S.foldOpen === host) { closeFold(true); return; } S.foldOpen = host; fillFoldList(host); const l = $("#s3-fold-list"); l.hidden = false; S.folds.get(host)?.setAttribute("aria-expanded", "true"); l.querySelector("button")?.focus({ preventScroll: true }); }
+function toggleFold(host) { if (S.foldOpen === host) { closeFold(true); return; } S.foldOpen = host; fillFoldList(host); const l = $("#s3-fold-list"); l.hidden = false; S.folds.get(host)?.setAttribute("aria-expanded", "true"); syncCovered(); l.querySelector(".s3-fold-item")?.focus({ preventScroll: true }); } // (R13-1: the first GUEST takes the focus, not the repeated urgent count above it)
 function fillFoldList(host) {
 	const l = $("#s3-fold-list"), gb = S.folds.get(host);
 	if (!l || !gb) return;
@@ -2064,7 +2140,8 @@ function fillFoldList(host) {
 	const sig = keys.map((k) => S.labels.get(k)?.textContent ?? k).join("\u0001");
 	if (l.dataset.sig !== `${host}|${sig}`) {
 		const fi = [...l.querySelectorAll("button")].indexOf(document.activeElement);
-		l.replaceChildren(h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
+		// (R13-1: the repeated urgent count first, above the head; it counts among the buttons on both sides of the refill)
+		l.replaceChildren(...(S.reps?.fold ? [S.reps.fold] : []), h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
 			...keys.map((k) => { const b = S.labels.get(k); return h("button", { type: "button", class: "s3-fold-item", "data-key": k, onclick: () => { closeFold(false); openCard(k); } },
 				h("span", { class: "n", text: b?.querySelector(".n")?.textContent ?? k }), " ", h("span", { class: "m", text: b?.querySelector(".m")?.textContent ?? "" })); }));
 		l.dataset.sig = `${host}|${sig}`;
@@ -2076,10 +2153,12 @@ function fillFoldList(host) {
 	const top = (S.under ?? 0) + 8;
 	const x = Math.max(8, Math.min(stage.clientWidth - l.offsetWidth - 8, (m ? Number(m[1]) : 8) + gb.offsetWidth + 6)), y = Math.max(top, Math.min(stage.clientHeight - l.offsetHeight - 8, m ? Number(m[2]) : 8));
 	l.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+	syncCovered(); // (R13-1: the fold list placed, what it covers leaves the Tab order)
 }
 function closeFold(refocus) {
 	const host = S.foldOpen; if (!host) return;
 	S.foldOpen = null; const l = $("#s3-fold-list"); l.hidden = true; l.replaceChildren(); delete l.dataset.sig;
+	syncCovered(); // (R13-1)
 	const gb = S.folds.get(host); gb?.setAttribute("aria-expanded", "false");
 	if (refocus) gb?.focus({ preventScroll: true });
 }
@@ -2105,6 +2184,7 @@ function openCard(key) {
 	fillCard(S.card);
 	const c = $("#s3-card"); c.hidden = false;
 	placeCard();
+	syncCovered(); // (R13-1)
 	$("#s3-card-title")?.focus({ preventScroll: true });
 	S.gfx?.kick();
 }
@@ -2112,6 +2192,7 @@ function closeCard() {
 	if (!S.card) return;
 	const key = S.card.key;
 	S.card = null; $("#s3-card").hidden = true; $("#s3-card").replaceChildren(); delete $("#s3-card").dataset.sig;
+	syncCovered(); // (R13-1: what the card covered comes back into the Tab order)
 	S.gfx?.setSelected(selKey()); // back to the workspace selection (none: nothing in the accent)
 	(S.labels.get(key) ?? $("#s3-stage"))?.focus({ preventScroll: true });
 }
@@ -2135,7 +2216,7 @@ function fillCard(card) {
 	if (c.dataset.sig === sig && c.childElementCount) return;
 	c.dataset.sig = sig;
 	const fi = [...c.querySelectorAll("button, h3")].indexOf(document.activeElement), top = c.scrollTop;
-	c.replaceChildren(...fresh);
+	c.replaceChildren(...(S.reps?.card ? [S.reps.card] : []), ...fresh); // (R13-1: the repeated urgent count first, above the head)
 	c.scrollTop = top;
 	if (fi >= 0) [...c.querySelectorAll("button, h3")][fi]?.focus({ preventScroll: true });
 }
@@ -2286,6 +2367,7 @@ function toggleList(on, refocus = false) {
 	const held = !open && Boolean(document.activeElement?.closest?.("#s3-list"));
 	l.hidden = !open;
 	$("#s3-list-btn")?.setAttribute("aria-expanded", String(open));
+	syncCovered(); // (R13-1: what the list covers leaves the Tab order, and comes back when it closes)
 	if (open) fillList(true);
 	else if (refocus || held) {
 		// the list control, or the map itself while that control sits in the closed overflow menu (item 8)
@@ -2344,7 +2426,7 @@ function fillList(reorder = false) {
 	const cnt = q.trim() ? `${m} of ${plural(n, "guest")}` : plural(n, "guest");
 	if ($("#s3-list-count").textContent !== cnt) $("#s3-list-count").textContent = cnt;
 	$("#s3-list-empty").hidden = m > 0;
-	syncListUrgent(); // (re-review N1: the urgent count in the head)
+	syncUrgentReps(); // (re-review N1: the urgent count in the head)
 }
 /** A list row chosen (click, Enter or Space): select that guest by its uuid (the workspace selection: the map's ring, the Inspector in
  *  the dock's background), never by its name when it has a uuid. */
