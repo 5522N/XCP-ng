@@ -231,6 +231,12 @@
       "why": "Atlas phase 3 fix wave re-review N1: the toolbar at z-index 6 (item 1) painted over the card opened under it; none of the wave checks opened it with a focus mode on" },
     { "project": "3d", "spec": "3d/fw-17-panels-below-toolbar.spec.mjs", "count": 1,
       "name": "FW 17 (re-review N1): 720 x 450 @2 (200 %): with a focus mode on, the fold list opens below the toolbar stack (bar, freshness strip, focus row) and its × and head are on top (not under the toolbar)",
-      "why": "Atlas phase 3 fix wave re-review N1: the toolbar at z-index 6 (item 1) painted over the fold list opened under it; none of the wave checks opened it with a focus mode on" }
+      "why": "Atlas phase 3 fix wave re-review N1: the toolbar at z-index 6 (item 1) painted over the fold list opened under it; none of the wave checks opened it with a focus mode on" },
+    { "project": "3d", "spec": "3d/fw-18-focus-aria.spec.mjs", "count": 1,
+      "name": "FW 18 (re-review N3): a focused toolbar control that moves into the closed overflow menu (the window narrowed) hands the focus to the menu's button 'more', never to the page's body",
+      "why": "Atlas phase 3 fix wave re-review N3: syncOverflow put the focus back only on a control that still showed, so one moved into the closed menu left it on the body" },
+    { "project": "3d", "spec": "3d/fw-18-focus-aria.spec.mjs", "count": 1,
+      "name": "FW 18 (re-review N7): the compare picker's combobox says aria-expanded 'false' while the picker is hidden, 'true' while a pick shows it, and 'false' again after Esc",
+      "why": "Atlas phase 3 fix wave re-review N7: the picker's search field said aria-expanded true at all times" }
   ]
 }
