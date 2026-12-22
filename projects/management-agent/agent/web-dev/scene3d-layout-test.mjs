@@ -201,6 +201,43 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 	check("Task 17: the stats prune keeps every current guest (a non-string uuid too) and drops only guests that left", Boolean(prune) && cache.size === 2 && cache.has(LAY.sceneId(odd)) && cache.has(LAY.sceneId(plain)) && !cache.has("u-gone"), JSON.stringify([...cache.keys()]));
 }
 
+// ---- Atlas phase 3 fix wave re-review N5: the vm-stats read state is kept per guest ----
+// A guest says "not read" when ITS last read failed, or, during a failure that is not one guest's alone (the reads of two different
+// guests failed in a row, or of the only guest there is), when it has no sample in force; never when its last read SUCCEEDED with no
+// figures (a `none` record). One guest's failing read alone relabels no other guest. A success clears that guest's failure and the run
+// of failures; the guests that left the fleet are pruned. Each guest keeps the time its failure began.
+{
+	const fnOk = ["statsReads", "noteStatsRead", "readsFailing", "statsNotRead", "pruneStatsReads"].every((k) => typeof LAY[k] === "function");
+	check("N5: statsReads, noteStatsRead, readsFailing, statsNotRead and pruneStatsReads exist", fnOk, Object.keys(LAY).join(","));
+	if (fnOk) {
+		const none = { at: 1, none: true }, old = { at: 1, none: false, cpu: 5 };
+		const t = LAY.statsReads();
+		LAY.noteStatsRead(t, "a", false, 100);
+		check("N5: one guest's failed read: that guest says 'not read'; another guest with no sample in force does not (3 guests on screen)",
+			LAY.statsNotRead(t, "a", null, 3) === true && LAY.statsNotRead(t, "b", null, 3) === false && LAY.statsNotRead(t, "c", old, 3) === false && LAY.readsFailing(t, 3) === false,
+			JSON.stringify({ a: LAY.statsNotRead(t, "a", null, 3), b: LAY.statsNotRead(t, "b", null, 3), failing: LAY.readsFailing(t, 3) }));
+		check("N5: with the only guest on screen failing, the reads count as failing", LAY.readsFailing(t, 1) === true);
+		LAY.noteStatsRead(t, "a", false, 150);
+		check("N5: a second failure of the same guest is not a failure of the reads (still one guest), and its failure keeps its first time",
+			LAY.readsFailing(t, 3) === false && t.fails.get("a") === 100, JSON.stringify([...t.fails]));
+		LAY.noteStatsRead(t, "b", false, 200);
+		check("N5: two different guests failed in a row: the reads are failing; a guest not yet read again says 'not read' (no sample in force)",
+			LAY.readsFailing(t, 3) === true && LAY.statsNotRead(t, "c", old, 3) === true && LAY.statsNotRead(t, "c", null, 3) === true && t.fails.get("b") === 200);
+		check("N5: a guest whose last read succeeded with no figures (none) never says 'not read', even while the reads are failing",
+			LAY.statsNotRead(t, "d", none, 3) === false);
+		LAY.noteStatsRead(t, "c", true, 300);
+		check("N5: a success clears that guest's failure and the run of failures; another guest's own failure stays",
+			LAY.readsFailing(t, 3) === false && LAY.statsNotRead(t, "c", null, 3) === false && LAY.statsNotRead(t, "a", null, 3) === true && LAY.statsNotRead(t, "e", null, 3) === false,
+			JSON.stringify({ fails: [...t.fails], run: [...t.run] }));
+		LAY.noteStatsRead(t, "a", true, 400);
+		check("N5: a guest's own read that works clears its 'not read'", LAY.statsNotRead(t, "a", null, 3) === false && !t.fails.has("a"));
+		const u = LAY.statsReads(); LAY.noteStatsRead(u, "gone", false, 1); LAY.noteStatsRead(u, "x", false, 2);
+		LAY.pruneStatsReads(u, [{ uuid: "x", name: "x-01" }]);
+		check("N5: a guest that left the fleet is pruned from the failures and from the run", !u.fails.has("gone") && u.fails.has("x") && !u.run.has("gone") && u.run.has("x"),
+			JSON.stringify({ fails: [...u.fails], run: [...u.run] }));
+	}
+}
+
 // ---- Atlas phase 3 Task 10 (design P3-7 and "pull a lane forward"): rate bands, trails, the pulled lane and the NIC note ----
 // Rulings: trails only on MEASURED flows (kind "net", the vm-stats send and receive figures), never on the job flows (their rates are
 // fixed, not measured); a sample past 3 min (Task 21's aged window) has no trail and no band (ruling T10-Q1: it still moves, dimmed and
