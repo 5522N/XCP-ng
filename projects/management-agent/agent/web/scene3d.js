@@ -132,6 +132,9 @@ const S = {
 	// statsFailSince: when vm-stats reads started failing (null while they work); statsOkAt: the last successful read;
 	// statsOn: how many running guests were on screen at the last stats tick (the round robin's length).
 	statsFailSince: null, statsOkAt: 0, statsOn: 0, staleSig: "",
+	// (final fix wave item 3, final review I3) statsFail: the guests (scene identities) whose LAST vm-stats read failed, until a read of
+	// theirs works: with statsFailSince, what makes a guest with no sample in force say "not read" instead of "no sample"
+	statsFail: new Set(),
 	layout: null, prev: null, card: null, labels: new Map(), sweepTimer: 0, changes: [],
 	labelMode: loadPref("vmh-3d-labels", "auto", (v) => ["auto", "all", "off"].includes(v)),
 	legend: loadPref("vmh-3d-legend", true, (v) => typeof v === "boolean"), // full height: open on the first visit; a dismissal is remembered
@@ -1138,9 +1141,10 @@ async function pollStats() {
 				if (s instanceof Error) {
 					if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; }
 					S.statsFailSince ??= Date.now(); // a failing read (502, a timeout): the figures on show age from here
+					S.statsFail.add(n); // (final fix wave item 3: this guest's read failed: "not read" until one of its reads works)
 					continue;
 				}
-				S.statsFailSince = null; S.statsOkAt = Date.now();
+				S.statsFailSince = null; S.statsOkAt = Date.now(); S.statsFail.delete(n);
 				// A missing reading stays null ("no sample", A2): never 0, and it drives no motion (flowDefs checks each figure).
 				// Atlas Task 21 (Codex 004-04): EVERY successful answer replaces the guest's figures, an empty one too (the broker's
 				// "not running: no stats"): it is kept as `none` at this time, so the old figures stop driving motion at once.
@@ -1223,6 +1227,10 @@ hooks.sceneQuality = {
 };
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
+/** (final fix wave item 3, final review I3) blockState's options for a guest (its scene identity): the drawing limit, and notRead while
+ *  the vm-stats reads are failing (a guest the round has not reached since then cannot be read either) or this guest's own last read
+ *  failed. blockState sets notRead only when no sample is in force, so a guest read before the failure keeps its figure. */
+const statsOpts = (sid) => ({ limitMs: statsLimit(), notRead: S.statsFailSince !== null || S.statsFail.has(sid) });
 /** A guest's figures if they are fresh enough to draw from, else null. */
 const freshStats = (r) => { const st = S.stats.get(sceneId(r)); return st && Date.now() - st.at <= statsLimit() ? st : null; };
 /** A sample's age in words once it is older than 3 minutes (ruling T-fresh), else "" (A2). */
@@ -1347,7 +1355,7 @@ function vmState(r, laneKind) {
 	const none = r.running && st?.none;
 	const memFrac = none ? null : fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
 	const issue = primaryIssue(r);
-	const look = blockState(r, st, Date.now(), S.metric, { limitMs: statsLimit() });
+	const look = blockState(r, st, Date.now(), S.metric, statsOpts(sceneId(r)));
 	S.looks.set(sceneId(r), look);
 	const laneRole = `lane-${laneKind ?? "none"}`;
 	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, memFrac, vcpus: r.vcpus, laneRole,
@@ -1690,7 +1698,7 @@ function paintTip() {
 	// age, "no sample HH:MM"). Every part is text in its own element (textContent only); rebuilt only when a word changes.
 	const vr = on && S.hoverKey.startsWith("vm:") ? S.rowBySid?.get(S.hoverKey.slice(3)) ?? null : null;
 	if (vr) {
-		const sid = S.hoverKey.slice(3), smp = S.stats.get(sid) ?? null, lk = S.looks.get(sid) ?? blockState(vr, smp, Date.now(), S.metric, { limitMs: statsLimit() });
+		const sid = S.hoverKey.slice(3), smp = S.stats.get(sid) ?? null, lk = S.looks.get(sid) ?? blockState(vr, smp, Date.now(), S.metric, statsOpts(sid));
 		const t = tipParts(vr, lk, smp, Date.now(), S.metric), note = statsNote(vr).replace(/^ · /, "");
 		const sig = JSON.stringify([t, note]);
 		if (tip.dataset.sig !== sig) {
@@ -2043,7 +2051,7 @@ function listEntries() {
 	const now = Date.now();
 	return fleet.rows.map((r) => {
 		const sid = sceneId(r), smp = S.stats.get(sid) ?? null;
-		const st = S.looks.get(sid) ?? blockState(r, smp, now, S.metric, { limitMs: statsLimit() });
+		const st = S.looks.get(sid) ?? blockState(r, smp, now, S.metric, statsOpts(sid));
 		return { ...listEntry(r, st, smp, now, S.metric), sid };
 	}).sort((a, b) => a.name.localeCompare(b.name) || String(a.uuid).localeCompare(String(b.uuid)));
 }

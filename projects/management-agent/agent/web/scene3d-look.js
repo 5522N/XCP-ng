@@ -111,10 +111,14 @@ export function ageWords(sample, now) {
  * @param sample  its cached vm-stats sample (statsSample) or null
  * @param now     the time to age the sample against (ms; the caller's clock, so the mock's shifted clock works)
  * @param metric  the chosen metric (optional, CPU by default: Tasks 5 and 7 call it with three arguments)
- * @param opts    { limitMs }: past this age the sample is no longer drawn (missing), though its age is still said
- * @returns { fill, missing, halted, fault, ageWords, value, unit, unscaled, metric }
+ * @param opts    { limitMs, notRead }: past limitMs the sample is no longer drawn (missing), though its age is still said; notRead:
+ *                the guest's vm-stats read is failing now (final fix wave item 3, final review I3)
+ * @returns { fill, missing, notRead, halted, fault, ageWords, value, unit, unscaled, metric }
  *   fill      0..1 on the metric's domain, or null (no fill: missing, halted, or a value with no scale)
  *   missing   no figure for the metric (the hatch and "no sample"); never set for a halted guest (halted wins the fill)
+ *   notRead   missing BECAUSE the read is failing (opts.notRead): the same hatch, the words "not read" instead of "no sample" (a failed
+ *             read shows as "not read", never as empty: the global honesty constraint). A guest whose sample is still in force keeps
+ *             its figure while reads fail (missing false, so notRead false)
  *   halted    powered off now (the dashed ghost and "halted")
  *   fault     { key, glyph, word, level } of its one issue, or null
  *   ageWords  "N min old" past 3 minutes (kept for a halted guest whose last sample exists), else null
@@ -126,11 +130,11 @@ export function blockState(row, sample, now, metric = "cpu", opts = {}) {
 	const issue = issueOf(row);
 	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : null;
 	const age = ageWords(sample, now);
-	const base = { fill: null, missing: false, halted, fault, ageWords: age, value: null, unit: metricValue(m, row, null).unit, unscaled: false, metric: m };
+	const base = { fill: null, missing: false, notRead: false, halted, fault, ageWords: age, value: null, unit: metricValue(m, row, null).unit, unscaled: false, metric: m };
 	if (halted) return base;
 	const tooOld = sample && typeof opts.limitMs === "number" && now - sample.at > opts.limitMs;
 	const mv = metricValue(m, row, tooOld ? null : sample);
-	return { ...base, fill: mv.frac, missing: mv.value === null, value: mv.value, unit: mv.unit, unscaled: mv.value !== null && mv.frac === null };
+	return { ...base, fill: mv.frac, missing: mv.value === null, notRead: mv.value === null && opts.notRead === true, value: mv.value, unit: mv.unit, unscaled: mv.value !== null && mv.frac === null };
 }
 
 /** A metric value in words with its unit: "0 %", "4.2 %", "61 %", "3072 MiB", "0 MB/s", "0.42 MB/s", "12 MB/s". */
@@ -148,7 +152,7 @@ export function fmtValue(metric, value) {
 export function labelParts(row, state, metric = state?.metric ?? "cpu") {
 	const w = METRIC_WORDS[metric] ?? METRIC_WORDS.cpu, out = [];
 	if (state?.halted) out.push({ kind: "halted", text: "◌ halted" });
-	else if (state?.missing) out.push({ kind: "metric", text: `${w.short} no sample` });
+	else if (state?.missing) out.push({ kind: "metric", text: `${w.short} ${state.notRead ? "not read" : "no sample"}` }); // (final fix wave item 3)
 	else {
 		let t = `${w.short} ${fmtValue(metric, state?.value)}`;
 		// Memory with its allocation known: the share too ("mem 3072 MiB · 75 %").
@@ -212,7 +216,7 @@ export function tipParts(row, state, sample, now, metric = state?.metric ?? "cpu
 	const age = sampleAge(sample, now);
 	let reading;
 	if (state?.halted) reading = "no reading while halted";
-	else if (state?.missing) reading = `${w.short} no sample${age ? ` · last sample ${age}` : ""}`;
+	else if (state?.missing) reading = `${w.short} ${state.notRead ? "not read" : "no sample"}${age ? ` · last sample ${age}` : ""}`; // (final fix wave item 3)
 	else {
 		reading = `${w.short} ${fmtValue(metric, state?.value)}`;
 		if (metric === "mem" && typeof state?.fill === "number") reading += ` · ${Math.round(state.fill * 100)} %`;
@@ -267,7 +271,10 @@ export function blockSummary(entries, metric) {
 		const lo = measured.reduce((a, b) => (b.state.value < a.state.value ? b : a)), hi = measured.reduce((a, b) => (b.state.value > a.state.value ? b : a));
 		parts.push(`${measured.length} measured (lowest ${lo.name} ${fmtValue(metric, lo.state.value)}, highest ${hi.name} ${fmtValue(metric, hi.state.value)})`);
 	} else parts.push("none measured");
-	const missing = entries.filter((e) => e.state.missing).map((e) => e.name);
+	// (final fix wave item 3) a failed read is named apart: "not read", never "no sample"
+	const notRead = entries.filter((e) => e.state.missing && e.state.notRead).map((e) => e.name);
+	const missing = entries.filter((e) => e.state.missing && !e.state.notRead).map((e) => e.name);
+	if (notRead.length) parts.push(`not read: ${list(notRead)}`);
 	if (missing.length) parts.push(`no sample: ${list(missing)}`);
 	const halted = entries.filter((e) => e.state.halted).map((e) => e.name);
 	if (halted.length) parts.push(`halted: ${list(halted)}`);
