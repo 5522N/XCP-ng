@@ -583,7 +583,12 @@ function syncOverflow() {
 		for (let i = els.length - 1; i >= 0 && lastRight() > edge; i--) menu.prepend(els[i]);
 	}
 	if (wrap.hidden && moreOpen()) setMore(false);
-	if (had && had !== document.activeElement && had.isConnected && had.getClientRects().length) had.focus({ preventScroll: true });
+	// (re-review N3) a focused control that moved into the CLOSED menu has no box to hold the focus (the browser drops it to the body):
+	// the menu's button "more" takes it, so the keyboard keeps its place in the toolbar
+	if (had && had !== document.activeElement && had.isConnected) {
+		if (had.getClientRects().length) had.focus({ preventScroll: true });
+		else if (menu.contains(had) && !moreOpen()) $("#s3-more")?.focus({ preventScroll: true });
+	}
 }
 // ---- focus modes (Atlas phase 3 Task 5) ------------------------------------------------------------------------------------------
 /**
