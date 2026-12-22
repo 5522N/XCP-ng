@@ -294,6 +294,15 @@
       "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" },
     { "project": "3d", "spec": "3d/r13-02-wheel.spec.mjs", "count": 1,
       "name": "R13-2 (Codex 013-02): 1120 x 768: the real wheel over open scene space (the canvas on top) still zooms the camera",
-      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" }
+      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" },
+    { "project": "3d", "spec": "3d/r13-04-no-trails.spec.mjs", "count": 1,
+      "name": "R13-4 (the owner's decision, Codex 013): at High no trail geometry is drawn: while measured heads move, the only flow point sets drawing points are the heads' (bloom, plain), and no flow carries trail points",
+      "why": "R13-4 (the owner's decision 2026-12-22, on Codex 013's advice): the measured flows' trailing points are dropped at High and Low; heads, bands and the aged case stay" },
+    { "project": "3d", "spec": "3d/r13-04-no-trails.spec.mjs", "count": 1,
+      "name": "R13-4 (the owner's decision, Codex 013): at Low no trail geometry is drawn: while measured heads move, the only flow point sets drawing points are the heads' (bloom, plain), and no flow carries trail points",
+      "why": "R13-4 (the owner's decision 2026-12-22, on Codex 013's advice): the measured flows' trailing points are dropped at High and Low; heads, bands and the aged case stay" },
+    { "project": "3d", "spec": "3d/r13-04-no-trails.spec.mjs", "count": 1,
+      "name": "R13-4 (the owner's decision, Codex 013): neither the legend (its words and titles) nor any flow's title promises a trail; the legend still gives the three rate bands and 'guest total across all NICs'",
+      "why": "R13-4 (the owner's decision 2026-12-22, on Codex 013's advice): the measured flows' trailing points are dropped at High and Low; heads, bands and the aged case stay" }
   ]
 }
