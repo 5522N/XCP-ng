@@ -252,6 +252,12 @@
       "why": "the lead's N1 ruling (option 3): the first N1 fix left the list no rows' scroll area at 200 % (40 px before the wave)" },
     { "project": "3d", "spec": "3d/fw-20-list-room.spec.mjs", "count": 1,
       "name": "FW 20 (re-review N1, option 3): 1440 x 900 dock open, Layers open and an urgent guest outside it: while the open list covers the urgent chip, the list's head shows the chip's count in its words ('N urgent outside focus')",
-      "why": "the lead's N1 ruling, condition: the open list is drawn over the focus row and may cover the urgent chip; the urgent state must not vanish under it" }
+      "why": "the lead's N1 ruling, condition: the open list is drawn over the focus row and may cover the urgent chip; the urgent state must not vanish under it" },
+    { "project": "3d", "spec": "3d/fw-14-lane.spec.mjs", "count": 1,
+      "name": "R13-5 (Codex 013): when a pulled lane's last guest moves to another network, the live region's last words announce the release and name the network",
+      "why": "R13-5 (Codex 013 section 3, 'Stale Pulled'): a pull that ends by itself says so in the live region, naming the network" },
+    { "project": "3d", "spec": "3d/fw-14-lane.spec.mjs", "count": 1,
+      "name": "R13-5 (Codex 013): when a pulled lane's network leaves the list, the live region's last words announce the release and name the network (not the stale 'Pulled … forward')",
+      "why": "R13-5 (Codex 013 section 3, 'Stale Pulled'): a pull that ends by itself says so in the live region, naming the network" }
   ]
 }
