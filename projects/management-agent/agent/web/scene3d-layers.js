@@ -334,7 +334,7 @@ export function ensurePanel(stage, on) {
 			// guests keyed by uuid (fillPick), so the owner can compare a guest that is covered or far away on the map; the map, the fleet
 			// table and the scene's list still take a pick too
 			el("div", { class: "s3-lpick", id: "s3-layers-pick", hidden: true },
-				el("input", { type: "search", class: "s3-lpick-q", id: "s3-layers-pick-q", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list",
+				el("input", { type: "search", class: "s3-lpick-q", id: "s3-layers-pick-q", role: "combobox", "aria-expanded": "false", "aria-autocomplete": "list",
 					"aria-controls": "s3-layers-pick-list", "aria-label": "Find a guest to compare with (name or uuid; arrows choose, Enter compares, Esc cancels)",
 					placeholder: "find a guest: name or uuid", autocomplete: "off", spellcheck: "false" }),
 				el("ul", { class: "s3-lpick-list", id: "s3-layers-pick-list", role: "listbox", "aria-label": "Guests to compare with" }))),
@@ -366,6 +366,8 @@ export function fillPick(p, opts, active) {
 	if (box.hidden === on) box.hidden = !on;
 	p.toggleAttribute("data-pick", on);
 	const q = box.querySelector("#s3-layers-pick-q"), ul = box.querySelector("#s3-layers-pick-list");
+	// (re-review N7) the combobox says whether its list is on show: expanded exactly while the picker shows (a pick is armed)
+	if (q.getAttribute("aria-expanded") !== String(on)) q.setAttribute("aria-expanded", String(on));
 	if (!on) { if (q.value) q.value = ""; return; }
 	const sig = JSON.stringify([opts.map((o) => [o.uuid, o.label, o.sub]), active]);
 	if (ul.dataset.sig !== sig) {
