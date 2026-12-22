@@ -189,6 +189,18 @@
       "why": "Atlas phase 3 final fix wave item 12 (Task 4 review M3): T on a list row keeps the focus, 960 px band" },
     { "project": "3d", "spec": "3d/fw-12-list-t.spec.mjs", "count": 1,
       "name": "FW 12 (T4 M3): 720 x 450 @2 (200 %): T on a row of the map's list closes the list and the focus stays in the map region (the list control, or the map when that control is in the closed overflow menu), never the page's body",
-      "why": "Atlas phase 3 final fix wave item 12 (Task 4 review M3): T on a list row keeps the focus, 200 %" }
+      "why": "Atlas phase 3 final fix wave item 12 (Task 4 review M3): T on a list row keeps the focus, 200 %" },
+    { "project": "3d", "spec": "3d/fw-13-trails.spec.mjs", "count": 1,
+      "name": "FW 13 (I2): at High the bloom layer's buffer holds the measured flows' heads only (its drawn count equals the heads), so trail points never glow",
+      "why": "Atlas phase 3 final fix wave item 13 (final review I2, Codex limit 1, Task 10 M1): trail points off the bloom layer" },
+    { "project": "3d", "spec": "3d/fw-13-trails.spec.mjs", "count": 1,
+      "name": "FW 13 (I2): each measured flow's trail spans at most a quarter of its own route",
+      "why": "Atlas phase 3 final fix wave item 13 (final review I2, Codex limit 1, Task 10 M1): trail length capped to a quarter of its route" },
+    { "project": "3d", "spec": "3d/fw-13-trails.spec.mjs", "count": 1,
+      "name": "FW 13 (T10 M1): near the drawn-point cap every live head is drawn (up to the cap): trails never crowd heads out",
+      "why": "Atlas phase 3 final fix wave item 13 (final review I2, Codex limit 1, Task 10 M1): heads written before trails" },
+    { "project": "3d", "spec": "3d/fw-13-trails.spec.mjs", "count": 1,
+      "name": "FW 13 (Codex 010 §4): every place that shows a measured rate says 'guest total across all NICs' (the legend, a measured flow's title, the Layers network plate, the net rx metric's title)",
+      "why": "Atlas phase 3 final fix wave item 13 (final review I2, Codex limit 1, Task 10 M1): 'guest total across all NICs' wherever a measured rate shows" }
   ]
 }

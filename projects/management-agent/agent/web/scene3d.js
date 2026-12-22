@@ -1328,6 +1328,7 @@ hooks.sceneQuality = {
 	reset: () => { if (!S.gfx) return false; S.gfx.resetFrames(); return true; },
 	log: () => (S.gfx?.frameLog() ?? []).map((f) => ({ ms: Math.round(f.ms * 100) / 100, at: Math.round(f.at) })),
 	kick: () => { if (!S.gfx) return false; S.gfx.kick(); return true; },
+	partsCap: (k) => (S.gfx?.partsCap ? S.gfx.partsCap(k) : null), // (final fix wave item 13: a test seam, the drawn-point cap)
 };
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
 const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));

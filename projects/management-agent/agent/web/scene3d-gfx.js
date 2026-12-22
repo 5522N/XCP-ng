@@ -600,6 +600,9 @@ export function createScene(THREE, mount, hooks) {
 	// (Atlas phase 3 Task 10) room for the trails too: a measured flow's particle draws up to 6 trail points behind it (scene3d-layout.js
 	// RATE_BANDS), so the buffers hold the heads AND their trails; past the cap a point is simply not drawn (as before)
 	const MAX_PARTS = 8000;
+	// (final fix wave item 13, a TEST SEAM: the dev test lowers the drawn-point cap to reach it with the mock-up's few flows; never set
+	// by the console: hooks.sceneQuality.partsCap, through the mock-up only) the cap a step draws up to, MAX_PARTS by default
+	let partsCap = MAX_PARTS;
 	const pGeo = new THREE.BufferGeometry();
 	// (Atlas phase 3 Task 10) RGBA vertex colours: a head is drawn as before (its colour faded, alpha 1); a TRAIL point keeps its flow's
 	// colour and fades by its alpha, so it fades towards nothing in every theme (additive blending in dark themes, normal blending in
@@ -729,6 +732,7 @@ export function createScene(THREE, mount, hooks) {
 	}
 	const tmp = new V3();
 	let agedN = 0; // (Atlas Task 21) particles drawn from aged flows in the last step, for stats()
+	let aliveN = 0; // (final fix wave item 13) live particles in the last step, drawn or not (trailLook, read only)
 	let headN = 0, trailN = 0; // (Atlas phase 3 Task 10) heads in the bloom layer's buffers (stats().particles, as before) and trail points drawn, last step
 	const trailRec = []; // (Task 10) per flow that drew anything last step: { key, heads, trail } (read only, for the dev test)
 	// (Task 10) the trail's spacing: each trail point sits where its particle was this many seconds earlier, so a faster band's trail is
@@ -739,7 +743,7 @@ export function createScene(THREE, mount, hooks) {
 	 *  guest or the gateway serving a sandbox (routePoints records them)? Its particles then stay off the bloom layer. */
 	function flowTouchesFault(f) { if (f.vms) for (const n of f.vms) if (isFaultVm(n)) return true; return false; }
 	function stepParticles(dt) {
-		let n = 0, nq = 0; agedN = 0; headN = 0; trailN = 0; trailRec.length = 0;
+		let n = 0, nq = 0; agedN = 0; headN = 0; trailN = 0; trailRec.length = 0; aliveN = 0;
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
 			const d = f.def;
@@ -758,14 +762,15 @@ export function createScene(THREE, mount, hooks) {
 			for (let i = f.parts.length - 1; i >= 0; i--) {
 				const t = (f.parts[i] += dt * speed);
 				if (t >= 1) { f.parts.splice(i, 1); continue; }
-				if (n + nq >= MAX_PARTS) continue;
+				aliveN++; // (item 13: every live particle, drawn or past the cap; read only)
+				if (n + nq >= partsCap) continue;
 				// (Task 10) the trail FIRST, tail to head: where this particle was nTrail..1 steps ago along the same path (never before the
 				// path's start), each dimmer towards the tail, so the head, written last, is drawn over its own trail. Into the SAME buffers as
 				// its head, so the fault rule (plain, never bloomed) holds for the trail too. A trail point fades towards NOTHING: with additive
 				// blending (dark themes) and normal blending (light themes) alike, by its alpha (the RGBA colours above), never a dark dot.
 				for (let s = nTrail; s >= 1; s--) {
 					const tt = t - s * TRAIL_STEP_S * speed;
-					if (tt <= 0 || n + nq >= MAX_PARTS - 1) continue;
+					if (tt <= 0 || n + nq >= partsCap - 1) continue;
 					along(f, d.reverse ? 1 - tt : tt, tmp);
 					const q = plain ? nq : n, et = Math.min(1, Math.min(tt, 1 - tt) * 8) * fade * TRAIL_FADE * (1 - s / (nTrail + 1));
 					P[q * 3] = tmp.x; P[q * 3 + 1] = tmp.y + lift; P[q * 3 + 2] = tmp.z;
@@ -1665,7 +1670,9 @@ export function createScene(THREE, mount, hooks) {
 		setBloomKit, // (Atlas phase 3 Task 9)
 		blockCorners, // (Task 9 fix round 2: read only, for the dev test)
 		setPull, pullLook, // (Atlas phase 3 Task 10: pull a lane forward; its record, read only)
-		trailLook: () => ({ heads: headN, trail: trailN, flows: trailRec.map((x) => ({ ...x })) }), // (Task 10: the last step's heads and trails, read only)
+		trailLook: () => ({ heads: headN, trail: trailN, alive: aliveN, cap: partsCap, flows: trailRec.map((x) => ({ ...x })) }), // (Task 10: the last step's heads and trails, read only; item 13: the live particles and the cap)
+		// (final fix wave item 13, test seam) the drawn-point cap for the dev test (null or 0: back to MAX_PARTS)
+		partsCap: (k) => { partsCap = Number.isFinite(k) && k > 0 ? Math.min(MAX_PARTS, Math.floor(k)) : MAX_PARTS; return partsCap; },
 		frameLog: () => frameLog,
 		resetFrames: () => { frameLog.length = 0; },
 		injectFrames: (list) => { for (const v of Array.isArray(list) ? list : []) if (Number.isFinite(v) && v >= 0) injected.push(v); kick(); },

@@ -110,7 +110,8 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	// time of one coming drawn frame), and one frame asked for (kick: what a data change or a pointer move does).
 	// hold(ms) replaces EVERY drawn frame's time until hold(null); reset() empties the frame log; log() reads it ({ ms, at }, read only).
 	sceneQuality: { look: () => hooks.sceneQuality?.look() ?? null, inject: (list) => Boolean(hooks.sceneQuality?.inject(list)), kick: () => Boolean(hooks.sceneQuality?.kick()),
-		hold: (ms) => Boolean(hooks.sceneQuality?.hold(ms)), reset: () => Boolean(hooks.sceneQuality?.reset()), log: () => hooks.sceneQuality?.log() ?? [] },
+		hold: (ms) => Boolean(hooks.sceneQuality?.hold(ms)), reset: () => Boolean(hooks.sceneQuality?.reset()), log: () => hooks.sceneQuality?.log() ?? [],
+		partsCap: (k) => hooks.sceneQuality?.partsCap?.(k) ?? null }, // (final fix wave item 13: the drawn-point cap, a test seam)
 	scenePickAt: (x, y) => hooks.scenePickAt?.(x, y) ?? null, // (Atlas phase 3 Task 7: what a canvas click there would pick; read only)
 	scenePreset: (name) => Boolean(hooks.scenePreset?.(name)), // (Atlas phase 3 Task 2: a camera pose, front | angle | top, applied at once) // (Task 16: the scene's stats candidates and cache keys, read only)
 	reviewsRead: (opts) => Promise.resolve(hooks.renderApprovals?.(opts)), // (final review A1: the reviews tray's refreshReviews)
