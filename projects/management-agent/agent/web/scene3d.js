@@ -267,6 +267,9 @@ function readPalette() {
 }
 
 // ---- mount -------------------------------------------------------------------------------------------------------------
+// (final fix wave item 13, Codex 010 §4) a measured rate is the guest's vm-stats figure over ALL its interfaces: on a pulled multi-NIC lane it
+// must never read as that NIC's or that network's traffic, so wherever one is shown it says "guest total across all NICs" (RATE_SCOPE)
+const RATE_SCOPE = "guest total across all NICs";
 /** (Atlas phase 3 Task 10) A rate band's range in words, from scene3d-layout.js RATE_BANDS: "up to 1 MiB/s", "1 to 10 MiB/s", "over 10 MiB/s". */
 function bandRange(i) {
 	const b = RATE_BANDS[i], lo = i > 0 ? RATE_BANDS[i - 1].upTo : null;
@@ -335,8 +338,8 @@ function mount() {
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
 		// (Atlas phase 3 Task 10, P3-7) a measured flow's speed: three rate bands, each a glyph and a word (never colour alone)
-		h("div", { class: "label muted", text: "measured traffic speed" }),
-		h("div", { class: "s3-leg-grid" }, RATE_BANDS.map((b, i) => h("div", { class: `s3-leg band b-${b.key}`, title: `A guest's measured send or receive ${bandRange(i)}: particles at the ${b.word} speed, with a short trail` },
+		h("div", { class: "label muted", text: `measured traffic speed · ${RATE_SCOPE}` }), // (final fix wave item 13)
+		h("div", { class: "s3-leg-grid" }, RATE_BANDS.map((b, i) => h("div", { class: `s3-leg band b-${b.key}`, title: `A guest's measured send or receive (${RATE_SCOPE}) ${bandRange(i)}: particles at the ${b.word} speed, with a short trail` },
 			h("span", { class: "s3-glyph", "aria-hidden": "true", text: b.glyph }), h("span", { text: `${b.word} · ${bandRange(i)}` })))),
 		h("div", { class: "hint s3-leg-note", text: "glass block, fill = the chosen metric on a fixed domain (the toolbar's metric) · empty = a measured 0 · hatched = no sample · dashed wire = halted · coral = fault · bars = paused · ring = selected · corner brackets = under the pointer · tray = a network (sandbox: dashed fence) · +N = labels folded here · ring across the floor = a guard check (every 30 s) · a short trail = measured traffic from a sample up to 3 min old · dim, slow traffic = a guest's sample is over 3 min old (its age on hover and in its card; no trail) · job flows (backups, patching, inventory, the control path) move at a fixed pace: they say THAT a run is going, not how fast" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
@@ -417,7 +420,7 @@ function mount() {
 	mq?.addEventListener?.("change", motionChanged);
 }
 const metricText = () => `metric · ${METRIC_WORDS[S.metric].name}`;
-const metricTitle = () => `The blocks' fill: ${METRIC_WORDS[S.metric].name}, ${METRIC_WORDS[S.metric].domain}. Click for the next metric (CPU, memory, net rx, disk write).`;
+const metricTitle = () => `The blocks' fill: ${METRIC_WORDS[S.metric].name}, ${METRIC_WORDS[S.metric].domain}${S.metric === "netrx" ? ` (${RATE_SCOPE})` : ""}. Click for the next metric (CPU, memory, net rx, disk write).`;
 // ---- Atlas phase 3 Task 8 (P3-5): the quality setting ---------------------------------------------------------------------------------
 const QUALITY_WHAT = { high: "environment light, tone mapping, soft contact shadows and a glow on the selection ring and the flows", balanced: "environment light and tone mapping, no shadows", low: "plain lighting, no shadows, lighter glass: the cheapest" };
 const qualityText = () => `quality · ${S.quality}`;
@@ -1978,7 +1981,7 @@ function closeFold(refocus) {
 
 // ---- the unfurled card ------------------------------------------------------------------------------------------------------
 const dl = (rows) => h("dl", { class: "s3-dl" }, rows.filter(Boolean).map(([k, v, cls]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { class: cls ?? null, text: v === null || v === undefined || v === "" ? "—" : String(v) }))));
-const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}${f.aged ? ` · sample ${f.age}${reduced() ? "" : ": dimmed and slowed"}` : ""}`; // (aged: Task 21; Task 22: the motion words only while motion is on)
+const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s${f.kind === "net" ? ` (${RATE_SCOPE})` : ""}` : ""}${f.aged ? ` · sample ${f.age}${reduced() ? "" : ": dimmed and slowed"}` : ""}`; // (aged: Task 21; Task 22: the motion words only while motion is on)
 function openCard(key) {
 	if (!key) { closeCard(); return; }
 	// (Atlas phase 3 Task 7, R9-B) a pending "Compare with…" pick takes a guest chosen on the map (its block, its label, a fold list's
@@ -2042,7 +2045,7 @@ function flowRows(f) {
 	if (f.kind === "patch") rows.push(["from", S.data.patch?.patch_run_in_progress ? "patch-status: a run in progress" : "the ops lock: held for the patch run"], ["note", "one flow for the whole job: the data does not say which guest it is on"]);
 	if (f.kind === "net") rows.push(["measures", "vm-stats: all of this guest's network interfaces (other guests, the jump host, anywhere), not only traffic to the outside"]);
 	if (f.kind === "inventory") rows.push(["from", "the inventory read: a collection (or a one-guest refresh) is running"], ["note", "one flow for the whole job: the data does not say which guests it is reading"], ["next run", fmtDate(fleet.inventory?.next_run)]);
-	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (vm-stats, last minute${f.age ? `; sample ${f.age}` : ""})`]);
+	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (${f.kind === "net" ? `${RATE_SCOPE}; ` : ""}vm-stats, last minute${f.age ? `; sample ${f.age}` : ""})`]);
 	if (f.aged) rows.push(["age", reduced() ? `sample ${f.age} (older than 3 min; motion is off, so nothing moves)` : `sample ${f.age}: drawn dimmed and slowed (older than 3 min; it stops at the round's limit or on "no sample")`]); // (Task 21; Task 22: motion words only while motion is on)
 	return rows;
 }
@@ -2058,7 +2061,7 @@ function vmCard(r, head, acts, go) {
 	const noStats = shared.count > 1 ? `${shared.why}: vm-stats is read by name, so no figures are asked for` : "no stats yet";
 	const fmt = (x) => (x === null ? "no sample" : x.toFixed(2));
 	// A sandbox's traffic row (Task 17): what vm-stats measures, said plainly (all its interfaces, not egress through the gateway).
-	const traffic = !r.sandbox ? null : st?.none ? ["traffic", `${noSampleWords(st)}: nothing is drawn moving`] : st ? ["traffic", `send ${fmt(st.tx)} · receive ${fmt(st.rx)} MiB/s (vm-stats: all its interfaces, not only through the gateway)`] : ["traffic", `${noStats}: nothing is drawn moving`];
+	const traffic = !r.sandbox ? null : st?.none ? ["traffic", `${noSampleWords(st)}: nothing is drawn moving`] : st ? ["traffic", `send ${fmt(st.tx)} · receive ${fmt(st.rx)} MiB/s (vm-stats: ${RATE_SCOPE}, not only through the gateway)`] : ["traffic", `${noStats}: nothing is drawn moving`];
 	return [
 		head(role, r.name, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, text: r.power.toLowerCase() })),
 		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: r.inv ? "no open issues" : "no inventory yet" }),
@@ -2072,7 +2075,7 @@ function vmCard(r, head, acts, go) {
 			// (Task 21: an answer with no CPU, send or receive figure is "no sample HH:MM": the earlier figures are cleared; an aged
 			// sample says its motion is dimmed)
 			st?.none ? ["cpu (1 min)", `${noSampleWords(st)}: the last vm-stats answer carried no cpu, send or receive figure (the earlier figures are cleared), so nothing moves`]
-				: st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, all its interfaces) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}${ageWords(st) ? (!freshStats(r) ? ": too old, nothing moves" : motionDrawn(r) ? ": motion dimmed and slowed" : "") : ""}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
+				: st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, ${RATE_SCOPE}) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}${ageWords(st) ? (!freshStats(r) ? ": too old, nothing moves" : motionDrawn(r) ? ": motion dimmed and slowed" : "") : ""}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
 			traffic,
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
 			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),

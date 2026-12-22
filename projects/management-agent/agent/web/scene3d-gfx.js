@@ -623,6 +623,16 @@ export function createScene(THREE, mount, hooks) {
 	const plainPoints = new THREE.Points(qGeo, pMat); plainPoints.frustumCulled = false; plainPoints.renderOrder = 5;
 	plainPoints.name = "flow particles (no bloom)";
 	G.flows.add(plainPoints);
+	// (final fix wave item 13, final review I2) the measured flows' TRAIL points: their own buffers and Points, on layer 0 only (never the
+	// bloom layer: only heads may glow), drawn just before the heads (renderOrder 4), so a head is always over its trail. Their own cap
+	// too, so trails can never take the room of a head (Task 10 M1).
+	const tGeo = new THREE.BufferGeometry();
+	const tPos = new Float32Array(MAX_PARTS * 3), tCol = new Float32Array(MAX_PARTS * 4);
+	tGeo.setAttribute("position", new THREE.BufferAttribute(tPos, 3)); tGeo.setAttribute("color", new THREE.BufferAttribute(tCol, 4));
+	tGeo.setDrawRange(0, 0);
+	const trailPoints = new THREE.Points(tGeo, pMat); trailPoints.frustumCulled = false; trailPoints.renderOrder = 4;
+	trailPoints.name = "flow trails (no bloom)";
+	G.flows.add(trailPoints);
 	const arrowGeo = new THREE.ConeGeometry(0.11, 0.3, 12).rotateX(Math.PI / 2); // points along +z before orientation
 
 	// (Atlas phase 3 Task 9) the route stops that name a guest, and whether a guest is a fault (for the bloom layer)
@@ -737,13 +747,16 @@ export function createScene(THREE, mount, hooks) {
 	const trailRec = []; // (Task 10) per flow that drew anything last step: { key, heads, trail } (read only, for the dev test)
 	// (Task 10) the trail's spacing: each trail point sits where its particle was this many seconds earlier, so a faster band's trail is
 	// longer on screen (its speed times the spacing times its points); its brightness falls off towards the tail
-	const TRAIL_STEP_S = 0.035, TRAIL_FADE = 0.7;
-	let qWas = 0;  // (Task 9) plain particles in the last step (their buffers are uploaded only while there are or were some)
+	// (final fix wave item 13, final review I2) TRAIL_FADE lowered from 0.7, and TRAIL_SPAN: a trail never covers more than this fraction of its
+	// own route (a short route, a guest's own bus, was mostly trail at the fast band; the gateway's long route drew a beam across trays)
+	const TRAIL_STEP_S = 0.035, TRAIL_FADE = 0.55, TRAIL_SPAN = 0.25;
+	let qWas = 0, tWas = 0;
+	const trailJobs = []; // (item 13) the trails to write after every head: [flow, t, nEff, colour, fade, lift, record]  // (Task 9) plain particles in the last step (their buffers are uploaded only while there are or were some)
 	/** (Atlas phase 3 Task 9) Does this flow's route pass a fault guest (scene3d-look.js's fault level): one of its guest stops, the XO
 	 *  guest or the gateway serving a sandbox (routePoints records them)? Its particles then stay off the bloom layer. */
 	function flowTouchesFault(f) { if (f.vms) for (const n of f.vms) if (isFaultVm(n)) return true; return false; }
 	function stepParticles(dt) {
-		let n = 0, nq = 0; agedN = 0; headN = 0; trailN = 0; trailRec.length = 0; aliveN = 0;
+		let n = 0, nq = 0; agedN = 0; headN = 0; trailN = 0; trailRec.length = 0; aliveN = 0; trailJobs.length = 0;
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
 			const d = f.def;
@@ -751,10 +764,13 @@ export function createScene(THREE, mount, hooks) {
 			// (Task 10) trail points per particle (0 = none: only a fresh MEASURED flow has a trail, scene3d-layout.js flowTrail) and the
 			// guest's current lift (a pulled lane)
 			const nTrail = d.trail > 0 ? d.trail | 0 : 0, lift = f.liftOf ? vms.get(f.liftOf)?.g.position.y ?? 0 : 0;
-			let fHeads = 0, fTrail = 0;
+			let fHeads = 0;
 			// (Task 9) a fault's flow writes into the plain buffers (never bloomed)
 			const plain = flowTouchesFault(f), P = plain ? qPos : pPos, C = plain ? qCol : pCol;
 			const speed = (d.speed ?? 4.5) / f.len;
+			// (item 13) the trail points a particle may draw: its band's count, but never more than TRAIL_SPAN of the route behind it
+			const nEff = nTrail && speed > 0 ? Math.min(nTrail, Math.floor(TRAIL_SPAN / (TRAIL_STEP_S * speed))) : 0;
+			const rec = { key: d.key, heads: 0, trail: 0, span: 0 };
 			f.acc += dt * d.rate;
 			while (f.acc >= 1) { f.acc -= 1; if (f.parts.length < 60) f.parts.push(0); }
 			// (Atlas Task 21: an aged flow's own fade dims its particles; see scene3d-layout.js netMotion)
@@ -764,20 +780,9 @@ export function createScene(THREE, mount, hooks) {
 				if (t >= 1) { f.parts.splice(i, 1); continue; }
 				aliveN++; // (item 13: every live particle, drawn or past the cap; read only)
 				if (n + nq >= partsCap) continue;
-				// (Task 10) the trail FIRST, tail to head: where this particle was nTrail..1 steps ago along the same path (never before the
-				// path's start), each dimmer towards the tail, so the head, written last, is drawn over its own trail. Into the SAME buffers as
-				// its head, so the fault rule (plain, never bloomed) holds for the trail too. A trail point fades towards NOTHING: with additive
-				// blending (dark themes) and normal blending (light themes) alike, by its alpha (the RGBA colours above), never a dark dot.
-				for (let s = nTrail; s >= 1; s--) {
-					const tt = t - s * TRAIL_STEP_S * speed;
-					if (tt <= 0 || n + nq >= partsCap - 1) continue;
-					along(f, d.reverse ? 1 - tt : tt, tmp);
-					const q = plain ? nq : n, et = Math.min(1, Math.min(tt, 1 - tt) * 8) * fade * TRAIL_FADE * (1 - s / (nTrail + 1));
-					P[q * 3] = tmp.x; P[q * 3 + 1] = tmp.y + lift; P[q * 3 + 2] = tmp.z;
-					C[q * 4] = c.r; C[q * 4 + 1] = c.g; C[q * 4 + 2] = c.b; C[q * 4 + 3] = et;
-					if (plain) nq++; else n++;
-					fTrail++; trailN++;
-				}
+				// (final fix wave item 13, Task 10 M1) the HEAD first, into the heads' buffers (a head is never crowded out by trails); its trail
+				// is written after every head, into the trail buffers (trailJobs below)
+				if (nEff) trailJobs.push([f, t, nEff, c, fade, lift, rec, speed]);
 				along(f, d.reverse ? 1 - t : t, tmp);
 				const j = plain ? nq : n;
 				P[j * 3] = tmp.x; P[j * 3 + 1] = tmp.y + lift; P[j * 3 + 2] = tmp.z;
@@ -787,8 +792,30 @@ export function createScene(THREE, mount, hooks) {
 				fHeads++;
 				if (d.aged) agedN++;
 			}
-			if (fHeads || fTrail) trailRec.push({ key: d.key, heads: fHeads, trail: fTrail });
+			rec.heads = fHeads;
+			if (fHeads || nEff) trailRec.push(rec);
 		}
+		// (final fix wave item 13) the trails, after every head: where each particle was 1..nEff steps ago along the same path (never before
+		// the path's start), dimmer towards the tail, fading towards NOTHING by its alpha (additive blending in dark themes, normal in light
+		// ones: never a dark dot). Off the bloom layer, in every theme and quality; a fault's flow likewise (it never glows).
+		let m = 0;
+		for (const [f, t, nEff, c, fade, lift, rec, speed] of trailJobs) {
+			const d = f.def;
+			for (let s2 = nEff; s2 >= 1; s2--) {
+				const tt = t - s2 * TRAIL_STEP_S * speed;
+				if (tt <= 0 || m >= partsCap) continue;
+				along(f, d.reverse ? 1 - tt : tt, tmp);
+				const et = Math.min(1, Math.min(tt, 1 - tt) * 8) * fade * TRAIL_FADE * (1 - s2 / (nEff + 1));
+				tPos[m * 3] = tmp.x; tPos[m * 3 + 1] = tmp.y + lift; tPos[m * 3 + 2] = tmp.z;
+				tCol[m * 4] = c.r; tCol[m * 4 + 1] = c.g; tCol[m * 4 + 2] = c.b; tCol[m * 4 + 3] = et;
+				m++; rec.trail++; trailN++;
+				rec.span = Math.max(rec.span, Math.round((t - tt) * 1000) / 1000); // (the fraction of the route behind the head, read only)
+			}
+		}
+		for (let i = trailRec.length - 1; i >= 0; i--) if (!trailRec[i].heads && !trailRec[i].trail) trailRec.splice(i, 1);
+		tGeo.setDrawRange(0, m);
+		if (m || tWas) { tGeo.attributes.position.needsUpdate = true; tGeo.attributes.color.needsUpdate = true; }
+		tWas = m;
 		pGeo.setDrawRange(0, n);
 		pGeo.attributes.position.needsUpdate = true; pGeo.attributes.color.needsUpdate = true;
 		qGeo.setDrawRange(0, nq);
@@ -1653,7 +1680,7 @@ export function createScene(THREE, mount, hooks) {
 		scene.traverse((o) => { if (o !== scene && o.layers.isEnabled(BLOOM_LAYER)) layer.push({ name: o.name || o.type, type: o.type }); });
 		for (const [k, r] of vms) r.g.traverse((o) => { if (o.layers.isEnabled(BLOOM_LAYER)) vmKeys.add(`vm:${k}`); });
 		return { composer: Boolean(bloom), composers: bloomComposers, passes: bloomPasses, active: bloomOn, layer, vms: [...vmKeys], ring: selRing.layers.isEnabled(BLOOM_LAYER),
-			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count },
+			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count, trail: tGeo.drawRange.count /* (final fix wave item 13: trail points, never on the bloom layer) */ },
 			// (fix round 1) the glow quad's blend as built: { blending, src, dst } in words (null with no composer)
 			blend: bloom ? blendWords(bloom.quad.material) : null,
 			masked: lastMasked }; // (fix round 2) fault-mask proxies in the last bloomed frame

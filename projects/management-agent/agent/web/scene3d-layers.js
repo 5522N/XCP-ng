@@ -33,7 +33,8 @@ import { LAYERS_SLOTS, collectorExcludes } from "./scene3d-layers-data.js";
 export const PLATES = [
 	{ key: "cpu", title: "CPU", series: "cpu", domain: "0-100 % of its own vCPUs" },
 	{ key: "mem", title: "memory", series: "mem_used_mib", domain: "0-100 % of its allocation (MiB only when the allocation is unknown)" },
-	{ key: "net", title: "network", series: "net_rx_bps", second: "net_tx_bps", domain: "rx 0-125 MB/s, log scale" },
+	// (final fix wave item 13, Codex 010 §4: the guest's vm-stats over all its interfaces, never one NIC's or one network's)
+	{ key: "net", title: "network", series: "net_rx_bps", second: "net_tx_bps", domain: "rx 0-125 MB/s, log scale · guest total across all NICs" },
 	{ key: "disk", title: "disk", series: "disk_write_bps", second: "disk_read_bps", domain: "write 0-500 MB/s, log scale" },
 ];
 /** Below this projected width (CSS px) a plate gives way to the text table (R9-F). */
