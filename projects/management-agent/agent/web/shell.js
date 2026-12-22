@@ -39,7 +39,7 @@
 
 import { $, $$, h, hooks, loadPref, savePref, setMotion, motionOn, clampPopover, unclampPopover } from "./core.js";
 import { setDockMode, toggleFocusMode, setFocusMode } from "./dock.js";
-import { renderFleet, fleetKey } from "./fleet.js";
+import { renderFleet, fleetKey, fleetShown } from "./fleet.js";
 import { inspectorKey } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
 import { renderScene3d, urgentFocus, showUrgentGuest, uncover } from "./scene3d.js";
@@ -118,6 +118,7 @@ function applySections() {
 	for (const s of $$("#workspace > .tab-body, #workspace > .env-strip, #workspace > .env-handle")) s.hidden = !on.has(s.id);
 	document.body.dataset.tab = view;
 	document.body.dataset.band = band;
+	fleetShown(); // (R14-3: a fleet read that landed while the table was hidden is painted as it comes back, before the next one)
 	paintUrgent(); // (Atlas phase 3 Task 5: the chip follows the band into the strip or the toolbar)
 }
 

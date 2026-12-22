@@ -75,7 +75,7 @@ const validView = (v) => v && typeof v === "object" && typeof v.q === "string" &
 	&& oneOf(POWER, v.power) && oneOf(OSK, v.os) && oneOf(ROLE, v.role) && oneOf(POLICY, v.policy) && oneOf(GROUP, v.group) && oneOf(SORT, v.sort) && (v.dir === 1 || v.dir === -1);
 export const fv = { ...DEFAULT_VIEW, ...loadPref("vmh-fleet", DEFAULT_VIEW, validView) };
 // selected (the ticks), cursor and open hold guest identities (model.js guestId: the uuid), never names (Atlas Task 16).
-const ui = { selected: new Set(), cursor: null, open: null, collapsed: new Set(), rowEls: new Map(), built: false, order: [], lostRowFocusAt: null };
+const ui = { selected: new Set(), cursor: null, open: null, collapsed: new Set(), rowEls: new Map(), built: false, order: [], lostRowFocusAt: null, stale: false /* (R14-3) a fleet read landed that the table has not painted */ };
 /** The ticked guests, in tick order, for the composer's context chips: { uuid, name } each (Task 20, Codex 004-03: the chips are
  *  keyed by uuid end to end, so two ticked guests sharing a name are two chips, and the About line names each with its uuid). */
 const tickedGuests = () => [...ui.selected].map((id) => fleet.byId.get(id)).filter((r) => r && typeof r.name === "string" && r.name).map((r) => ({ uuid: r.uuid, name: r.name }));
@@ -349,6 +349,7 @@ function paintStrip() {
 }
 export function paint() {
 	if (!ui.built) return;
+	ui.stale = false;
 	paintStrip();
 	nameCount = new Map(); for (const r of fleet.rows) nameCount.set(r.name, (nameCount.get(r.name) ?? 0) + 1);
 	const groups = arrange();
@@ -544,11 +545,18 @@ export async function refreshAvailability() {
 }
 export async function renderFleet() {
 	const body = $("#tab-fleet");
-	if (!ui.built) buildSkeleton(body);
-	const sc = $("#fleet-scroll"), top = sc.scrollTop;
+	if (!ui.built) { buildSkeleton(body); ui.stale = true; } // (nothing painted yet)
 	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—"). Ruling T4-c:
 	// read at most once every 5 minutes, however often the view switches (availDue); the scheduler's 5-minute job keeps them current.
-	await Promise.all([loadFleet(), availDue() ? loadAvailability() : null]);
+	const figures = availDue();
+	await Promise.all([loadFleet(), figures ? loadAvailability() : null]);
+	// (R14-3) The read's own notice ("vmh:fleet", below) has painted a table on show already: paint again only for new availability figures,
+	// or when that notice found the table hidden (the Inspector's prev and next walk the painted order) or not yet built.
+	if (figures || ui.stale) repaint();
+}
+/** Paint from the fleet model as it stands: guests that have left are forgotten first, and the table's scroll is kept. No request. */
+function repaint() {
+	const sc = $("#fleet-scroll"), top = sc.scrollTop;
 	// Forget ticks, the cursor and the open row of guests that no longer exist (by identity: a guest rebuilt under the same name is
 	// a new uuid and inherits none of them; Task 16), and the row elements kept for them.
 	for (const id of [...ui.selected]) if (!fleet.byId.has(id)) ui.selected.delete(id);
@@ -558,3 +566,14 @@ export async function renderFleet() {
 	paint();
 	sc.scrollTop = top;
 }
+/**
+ * (R14-3, Codex 014-03) The table follows EVERY fleet read that lands, whoever asked for it. The scene reads the model itself (its first
+ * draw, "vmh:refresh", a model older than 150 s), and so do the network view and an opened guest; the strip and the rows used to wait for
+ * the next fleet job (60 s), so the map named two unreachable guests under a strip that said one. On "vmh:fleet" (model.js, a good read
+ * only) a table on show repaints from the model, in place; a hidden one (another view, the map at full height) paints nothing and is
+ * marked stale, and shell.js calls fleetShown as it comes back, before any new read. No loop: the paint tells the map ("vmh:fleet-view"),
+ * which re-applies its focus and reads nothing.
+ */
+if (typeof document !== "undefined") document.addEventListener("vmh:fleet", () => { ui.stale = true; fleetShown(); }); // (not in Node: the units import this module)
+/** The table may have come on show (shell.js applySections): paint it now if a read landed while it was hidden. */
+export function fleetShown() { if (ui.built && ui.stale && !$("#tab-fleet").hidden) repaint(); }

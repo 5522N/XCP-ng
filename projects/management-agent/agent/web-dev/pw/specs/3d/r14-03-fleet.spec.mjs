@@ -59,8 +59,8 @@ test("R14-3: what the repaint keeps", mockChecks(N.kept), async ({ s3, check }) 
 		return { top: sc.scrollTop, page: scrollY, active: a?.id || a?.dataset?.vm || a?.tagName, cursor: document.querySelector("#fleet-body tr.is-cursor")?.dataset.vm ?? null, open: document.querySelector("#fleet-body tr.is-open")?.dataset.vm ?? null,
 			ticks: [...document.querySelectorAll("#fleet-body tr.vrow[aria-selected=true]")].map((r) => r.dataset.vm), sort: [...document.querySelectorAll("#tab-fleet th[aria-sort]")].map((t) => t.getAttribute("aria-sort")).join(), q: q.value, caret: q.selectionStart, filter: document.querySelector('#fleet-strip .ctr.on')?.dataset.issue ?? null,
 			shown: [...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm).join() }; })())`;
-	// sorted by OS, two rows ticked, the table scrolled, a row far down open and focused: dns-01 itself, whose row the read rebuilds
-	await ev(`(document.querySelector('.th-btn[data-sort="os"]').click(), true)`); await wait(200);
+	// sorted by name downwards (the OS word itself changes when a guest turns unreachable, so that order may rightly move), two rows ticked, the table scrolled, a row far down open and focused: dns-01 itself, whose row the read rebuilds
+	await ev(`(document.querySelector('.th-btn[data-sort="name"]').click(), true)`); await wait(200);
 	await ev(`(() => { for (const n of ["web-01", "db-01"]) document.querySelector('#fleet-body tr[data-vm="' + n + '"] input').click(); const r = document.querySelector('#fleet-body tr[data-vm="${SECOND}"]'); r.scrollIntoView({ block: "center" }); r.querySelector('[data-col="os"]').click(); return true; })()`); await wait(500);
 	const old = await ev(`(window.__r14row = document.querySelector('#fleet-body tr[data-vm="${SECOND}"]'), Boolean(window.__r14row))`);
 	const a0 = JSON.parse(await ev(KEEP)), t1 = JSON.parse(await ev(change("unreachable"))), a1 = JSON.parse(await ev(KEEP));
@@ -71,7 +71,7 @@ test("R14-3: what the repaint keeps", mockChecks(N.kept), async ({ s3, check }) 
 	await ev(`(document.querySelector("#fleet-reset").click(), document.querySelector('#fleet-strip .ctr[data-issue="security"]').click(), true)`); await wait(200);
 	const c0 = JSON.parse(await ev(KEEP)); await ev(change("unreachable")); const c1 = JSON.parse(await ev(KEEP));
 	check(N.kept, old && rebuilt && t1.first.strip === 2 && a0.top > 0 && a0.active === SECOND && a0.cursor === SECOND && a0.open === SECOND && a0.ticks.length === 2 && J(a0) === J(a1)
-		&& b0.q === "01" && b0.caret === 1 && b0.active === "fleet-q" && J(b0) === J(b1) && c0.filter === "security" && J(c0) === J(c1), J({ rebuilt, strip: t1.first.strip, a: [a0, a1].map((x) => ({ ...x, shown: undefined })), b: [b0.q, b0.caret, b1.q, b1.caret, b1.active], c: [c0.filter, c1.filter, c0.shown === c1.shown] }));
+		&& b0.q === "01" && b0.caret === 1 && b0.active === "fleet-q" && J(b0) === J(b1) && c0.filter === "security" && J(c0) === J(c1), J({ rebuilt, strip: t1.first.strip, diff: [[a0, a1], [b0, b1], [c0, c1]].map(([x, y]) => Object.keys(x).filter((k) => J(x[k]) !== J(y[k])).map((k) => [k, x[k], y[k]])), a: [a0.top, a0.active, a0.cursor, a0.open, a0.ticks], b: [b0.q, b0.caret, b0.active], c: c0.filter }));
 });
 
 test("R14-3: a table not on show", mockChecks(N.hidden), async ({ s3, check }) => {
