@@ -169,7 +169,7 @@ const S = {
 	conn: null, focus: null, focusSig: "",
 	// (Atlas phase 3 Task 10) lane: the key ("net:<uuid>") of the lane the owner pulled forward, or null. Only the owner sets it (key U,
 	// the lane card's toggle); Esc, × or the toggle again puts it back; a SUCCESSFUL fleet read that no longer holds its network ends it.
-	lane: null, nic: new Map(), // (nic: each label's NIC note while its lane is pulled, by label key; read by vmAria)
+	lane: null, laneName: null /* (R13-5: the pulled lane's name, kept for its release words) */, nic: new Map(), // (nic: each label's NIC note while its lane is pulled, by label key; read by vmAria)
 	// (Atlas phase 3 Task 6, R9-B) Layers' reads: open; pair { a, b } (uuids: the primary and the comparison, or null); token: the
 	// newest request's (scene3d-layers-data.js layersRequest), the only one whose reply is taken; data: the newest accepted reply
 	// (good or failed), lastGood: the newest good one (a failed read keeps it, with its read time, for "not read · try again"); at:
@@ -634,10 +634,16 @@ function applyFocus() {
 	// listed network's tray, with no guest attached), is put back too, with words; before, every guest stayed dimmed and the focus line
 	// read "0 of N" until Esc
 	const laneDrawn = S.lane && S.layout ? S.layout.lanes.find((l) => l.key === S.lane) ?? null : null;
-	if (S.lane && fleet.loadedAt && !laneHeld(S.lane)) { S.lane = null; S.gfx?.setPull(null); }
+	// (R13-5, Codex 013 "Stale Pulled") the removal branch says so too, as the migrate branch does: before, the live region kept "Pulled
+	// the network … forward". The name is the one remembered at the pull (S.laneName): the list no longer holds the network.
+	if (S.lane && fleet.loadedAt && !laneHeld(S.lane)) {
+		const was = S.laneName ?? laneNameOf(S.lane);
+		S.lane = null; S.laneName = null; S.gfx?.setPull(null);
+		const live = $("#s3-live"); if (live) live.textContent = `The network ${was} is no longer listed: its lane is back in its place.`;
+	}
 	else if (S.lane && S.layout && (!pullNow() || laneDrawn?.attached === 0)) {
 		const was = laneNameOf(S.lane);
-		S.lane = null; S.gfx?.setPull(null);
+		S.lane = null; S.laneName = null; S.gfx?.setPull(null);
 		const live = $("#s3-live"); if (live) live.textContent = `The network ${was} has no guest on the map any more: its lane is back in its place.`;
 	}
 	const f = focusNow();
@@ -726,6 +732,7 @@ function setLane(key) {
 		return;
 	}
 	S.lane = typeof key === "string" && key ? key : null;
+	S.laneName = S.lane ? laneNameOf(S.lane) : null; // (R13-5) kept for the release words when the network itself leaves the list
 	S.gfx?.setPull(pullNow());
 	applyFocus();
 	if (S.card) { delete $("#s3-card").dataset.sig; fillCard(S.card); } // (the lane card's toggle: its words change, refill it explicitly)
