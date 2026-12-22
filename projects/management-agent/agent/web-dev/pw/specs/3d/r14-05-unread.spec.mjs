@@ -80,8 +80,9 @@ test("R14 fr1: the inventory not read", mockChecks(N.inv, N.filter, N.never), as
 	check(N.never, v.n.every((x) => x === "—") && v.name.every((x) => /not collected/.test(x)) && /not collected yet/.test(v.foot) && v.run === a.run, J({ n: v.n, name: v.name.slice(0, 2), foot: v.foot }));
 });
 
+// (under 1 px of tolerance: the browser scrolls by whole pixels, and a row stood at -0.42 px, wholly on top)
 const ROW = `(() => { const r = document.querySelector("#fleet-body tr.is-open"); if (!r) return null; const q = r.getBoundingClientRect(), h = document.elementFromPoint(Math.min(innerWidth - 4, q.left + 90), (q.top + q.bottom) / 2);
-	return { name: r.dataset.vm, top: Math.round(q.top), ok: q.top >= 0 && q.bottom <= innerHeight && Boolean(h && r.contains(h)), page: Math.round(scrollY), map: Math.round(document.querySelector("#tab-3d").getBoundingClientRect().top) }; })()`;
+	return { name: r.dataset.vm, top: Math.round(q.top), ok: q.top > -1 && q.bottom < innerHeight + 1 && Boolean(h && r.contains(h)), page: Math.round(scrollY), map: Math.round(document.querySelector("#tab-3d").getBoundingClientRect().top) }; })()`;
 test.describe("R14 fr1 at 200 %", () => {
 	test.use({ viewport: VIEWS.z200.viewport, deviceScaleFactor: 2 });
 	test("R14 fr1: stepping in the Fleet view", mockChecks(N.fleet), async ({ s3, check }) => {
