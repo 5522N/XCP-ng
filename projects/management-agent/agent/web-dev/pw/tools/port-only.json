@@ -183,6 +183,12 @@
       "why": "Atlas phase 3 final fix wave item 11 (Codex 010-05): a real compare pick at full height, no hook for any action" },
     { "project": "3d", "spec": "3d/fw-11-pick.spec.mjs", "count": 1,
       "name": "FW 11 (010-05): 720 x 450 @2 (200 %), full height, two guests named db-01: 'Compare with…' shows a guest picker in the Layers box (searchable, keyed by uuid, the shared name told apart); a pick by pointer and by keyboard compares with the chosen uuid, a lane click while armed opens no card, Esc cancels, 'stop comparing' ends it; the selection, Inspector, draft and camera unchanged throughout",
-      "why": "Atlas phase 3 final fix wave item 11 (Codex 010-05): a real compare pick at 200 %, no hook for any action" }
+      "why": "Atlas phase 3 final fix wave item 11 (Codex 010-05): a real compare pick at 200 %, no hook for any action" },
+    { "project": "3d", "spec": "3d/fw-12-list-t.spec.mjs", "count": 1,
+      "name": "FW 12 (T4 M3): 1440 x 900 dock open: T on a row of the map's list closes the list and the focus stays in the map region (the list control, or the map when that control is in the closed overflow menu), never the page's body",
+      "why": "Atlas phase 3 final fix wave item 12 (Task 4 review M3): T on a list row keeps the focus, 960 px band" },
+    { "project": "3d", "spec": "3d/fw-12-list-t.spec.mjs", "count": 1,
+      "name": "FW 12 (T4 M3): 720 x 450 @2 (200 %): T on a row of the map's list closes the list and the focus stays in the map region (the list control, or the map when that control is in the closed overflow menu), never the page's body",
+      "why": "Atlas phase 3 final fix wave item 12 (Task 4 review M3): T on a list row keeps the focus, 200 %" }
   ]
 }
