@@ -189,7 +189,8 @@ export function plateModel(o) {
 	const plates = PLATES.map((p) => ({ key: p.key, title: p.title, domain: p.domain,
 		readings: guests.map((g) => ({ ...readingFor(p, source, g.uuid, o.rowOf(g.uuid), o.mapSampleOf(g.uuid), o.now, { reading, stale }), role: g.role, label: g.label })) }));
 	const status = [];
-	if (o.pick) status.push("pick a guest to compare with: on the map, in the fleet table or in the list · Esc cancels");
+	// (final fix wave item 11: the picker below first; the map, the fleet table and the scene's list still take a pick)
+	if (o.pick) status.push("pick a guest to compare with: in the list below, on the map or in the fleet table · Esc cancels");
 	if (o.note) status.push(`${o.note.name}: Guest no longer in current inventory`);
 	if (!o.fleetOk) status.push(pair.b ? "inventory not read · comparison unverified" : "inventory not read · guest unverified");
 	if (failed) status.push(stale ? `not read · try again · last read ${hhmm(o.lastGood.to)}` : "not read · try again");
@@ -266,6 +267,31 @@ export function paintPlateCanvas(ctx, W, H, plate, col) {
 	return { plate: plate.key, traces };
 }
 
+// ---- the compare picker (final fix wave item 11, Codex 010-05) ---------------------------------------------------------------------
+/** A uuid's first 8 characters: what tells two guests of the same name apart in the picker. */
+const shortUuid = (u) => String(u).slice(0, 8).toLowerCase();
+/**
+ * The compare picker's options (pure): every guest with a uuid except the primary (by uuid, case aside), sorted by name and then uuid.
+ * A guest is offered by its uuid ALONE (the option's key; never matched by name): a name two or more guests share carries
+ * "· uuid <first 8>" so the owner can tell them apart, and the guest compared now is marked "comparing now". A guest with no uuid is
+ * never offered (Layers reads history by uuid only). The query (case aside, trimmed) matches the name anywhere or the uuid's start.
+ * @param {Array<{ uuid: string|null, name: string, running?: boolean }>} rows  the fleet's rows
+ * @param {string} primary  the primary guest's uuid
+ * @param {string} q  the search field's text
+ * @param {string|null} current  the comparison guest's uuid, if any
+ * @returns {Array<{ uuid: string, name: string, label: string, sub: string }>}
+ */
+export function pickOptions(rows, primary, q = "", current = null) {
+	const ok = (rows ?? []).filter((r) => r && typeof r.uuid === "string" && /^[0-9a-f-]{36}$/i.test(r.uuid) && !sameUuid(r.uuid, primary));
+	const count = new Map();
+	for (const r of ok) count.set(r.name, (count.get(r.name) ?? 0) + 1);
+	const want = String(q ?? "").trim().toLowerCase();
+	return ok.filter((r) => !want || String(r.name ?? "").toLowerCase().includes(want) || r.uuid.toLowerCase().startsWith(want))
+		.sort((a, b) => String(a.name).localeCompare(String(b.name), "en-GB") || a.uuid.toLowerCase().localeCompare(b.uuid.toLowerCase()))
+		.map((r) => ({ uuid: r.uuid, name: r.name, label: (count.get(r.name) ?? 0) > 1 || !r.name ? `${r.name || "(no name)"} · uuid ${shortUuid(r.uuid)}` : r.name,
+			sub: `${r.running === false ? "off" : "running"}${sameUuid(r.uuid, current) ? " · comparing now" : ""}` }));
+}
+
 // ---- the DOM ------------------------------------------------------------------------------------------------------------------------
 const el = (tag, attrs = {}, ...kids) => {
 	const e = document.createElement(tag);
@@ -281,7 +307,8 @@ const setText = (e, t) => { if (e && e.textContent !== t) e.textContent = t; };
  * #s3-layers holds the header (title, the abstraction note, the status lines and the buttons), the four plate readings (placed under
  * their plates by scene3d.js each drawn frame) and #s3-layers-table (the fallback). The handlers are the scene's.
  * @param {HTMLElement} stage
- * @param {{ compare: () => void, uncompare: () => void, retry: () => void, close: () => void }} on
+ * @param {{ compare: () => void, uncompare: () => void, retry: () => void, close: () => void, pickInput: (q: string) => void,
+ *   pickKey: (ev: KeyboardEvent) => void, pickChoose: (uuid: string) => void }} on
  * @returns {HTMLElement} the panel
  */
 export function ensurePanel(stage, on) {
@@ -301,15 +328,54 @@ export function ensurePanel(stage, on) {
 			el("div", { class: "row tight s3-lacts" },
 				btn("s3-layers-compare", "Compare with…", "Pick a second guest on the map, in the fleet table or in the list (the selection stays as it is; Esc cancels)", on.compare),
 				btn("s3-layers-uncompare", "stop comparing", "Show the primary guest alone", on.uncompare),
-				btn("s3-layers-retry", "try again", "Read the plates again now", on.retry))),
+				btn("s3-layers-retry", "try again", "Read the plates again now", on.retry)),
+			// (final fix wave item 11, Codex 010-05) while a "Compare with…" pick is armed: the guest picker, a search field and the list of
+			// guests keyed by uuid (fillPick), so the owner can compare a guest that is covered or far away on the map; the map, the fleet
+			// table and the scene's list still take a pick too
+			el("div", { class: "s3-lpick", id: "s3-layers-pick", hidden: true },
+				el("input", { type: "search", class: "s3-lpick-q", id: "s3-layers-pick-q", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list",
+					"aria-controls": "s3-layers-pick-list", "aria-label": "Find a guest to compare with (name or uuid; arrows choose, Enter compares, Esc cancels)",
+					placeholder: "find a guest: name or uuid", autocomplete: "off", spellcheck: "false" }),
+				el("ul", { class: "s3-lpick-list", id: "s3-layers-pick-list", role: "listbox", "aria-label": "Guests to compare with" }))),
 			el("div", { class: "s3-ltable-wrap" }, el("table", { class: "s3-ltable", id: "s3-layers-table", hidden: true },
 				el("caption", { class: "sr-only", text: "Layers as a table: each metric's reading for the primary guest and the comparison guest, with its coverage, time and age." }),
 				el("thead", {}, el("tr", {}, el("th", { scope: "col", text: "metric" }), el("th", { scope: "col", class: "g0" }), el("th", { scope: "col", class: "g1" }))),
 				el("tbody", {}, ...PLATES.map((pl) => el("tr", { "data-plate": pl.key, tabindex: "0" }, el("th", { scope: "row", text: pl.title }), el("td", { class: "g0" }), el("td", { class: "g1" }))))))),
 		el("div", { class: "s3-lplates", id: "s3-layers-plates" }, ...PLATES.map((pl) => el("div", { class: "s3-lp", "data-plate": pl.key, tabindex: "0", role: "group" },
 			el("div", { class: "s3-lp-h" }, el("span", { class: "s3-lp-t", text: pl.title }), el("span", { class: "s3-lp-d", text: pl.domain }))))));
+	const q = p.querySelector("#s3-layers-pick-q");
+	if (on.pickInput) q.addEventListener("input", () => on.pickInput(q.value));
+	if (on.pickKey) q.addEventListener("keydown", (ev) => on.pickKey(ev));
+	if (on.pickChoose) p.querySelector("#s3-layers-pick-list").addEventListener("click", (ev) => { const o = ev.target?.closest?.("[role=option]"); if (o?.dataset.uuid) on.pickChoose(o.dataset.uuid); });
 	stage.append(p);
 	return p;
+}
+
+/**
+ * Fill the compare picker (final fix wave item 11): shown while `opts` is an array (a pick is armed), hidden with null. Each option is
+ * one <li role=option> keyed by its uuid (data-uuid), its words set with textContent only; the active one is aria-selected and the
+ * search field's aria-activedescendant. The list is rebuilt only when its options or the active one changed (the 1 s clock repaints).
+ * @param {HTMLElement} p  the panel
+ * @param {Array<{ uuid: string, label: string, sub: string }>|null} opts  pickOptions' result, or null (no pick)
+ * @param {number} active  the active option's index
+ */
+export function fillPick(p, opts, active) {
+	const box = p.querySelector("#s3-layers-pick"); if (!box) return;
+	const on = Array.isArray(opts);
+	if (box.hidden === on) box.hidden = !on;
+	p.toggleAttribute("data-pick", on);
+	const q = box.querySelector("#s3-layers-pick-q"), ul = box.querySelector("#s3-layers-pick-list");
+	if (!on) { if (q.value) q.value = ""; return; }
+	const sig = JSON.stringify([opts.map((o) => [o.uuid, o.label, o.sub]), active]);
+	if (ul.dataset.sig !== sig) {
+		ul.dataset.sig = sig;
+		ul.replaceChildren(...(opts.length ? opts.map((o, i) => el("li", { role: "option", id: `s3-lpick-o${i}`, class: "s3-lpick-o", "data-uuid": o.uuid, "aria-selected": String(i === active), title: `${o.label} (uuid ${o.uuid})` },
+			el("span", { class: "n", text: o.label }), el("span", { class: "s", text: o.sub })))
+			: [el("li", { class: "s3-lpick-none", role: "presentation", text: "no guest matches" })]));
+		ul.querySelector(`#s3-lpick-o${active}`)?.scrollIntoView?.({ block: "nearest" });
+	}
+	const ad = opts.length ? `s3-lpick-o${active}` : "";
+	if ((q.getAttribute("aria-activedescendant") ?? "") !== ad) { if (ad) q.setAttribute("aria-activedescendant", ad); else q.removeAttribute("aria-activedescendant"); }
 }
 
 /** One reading's DOM: its parts as spans (textContent only), with the data the dev test reads (uuid, role, state, times). */

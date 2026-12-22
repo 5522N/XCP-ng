@@ -101,7 +101,7 @@ import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./s
 import { currentFilterUuids } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 // (Atlas phase 3 Task 7: the plates' words and traces, the panel and the text table)
-import { plateModel, plateMode, paintPlateCanvas, ensurePanel, fillPanel, PLATES, sameUuid } from "./scene3d-layers.js";
+import { plateModel, plateMode, paintPlateCanvas, ensurePanel, fillPanel, fillPick, pickOptions, PLATES, sameUuid } from "./scene3d-layers.js";
 // (Atlas phase 3 Task 8, P3-5: the quality setting, and the add-ons its environment light needs, loaded only when a level draws it)
 import { QUALITIES, QUALITY_LEVELS, parseQuality, qualityStep } from "./scene3d-quality.js";
 import { loadAddons } from "./scene3d-addons.js";
@@ -378,7 +378,9 @@ function mount() {
 	// refits), and what repaints it: a Layers read taken, a fleet read (good or failed: the endings, R9-B), the workspace selection
 	// (selectionChanged). A pending "Compare with…" pick takes a click on the fleet table's rows in the capture phase (pickCapture,
 	// listening only while a pick is pending: setPick).
-	ensurePanel(stage, { compare: () => (S.lp.pick ? endPick(true) : startPick()), uncompare: () => setCompare(null), retry: () => { layersRetry(); renderLayers(); }, close: () => closeLayers(true) });
+	ensurePanel(stage, { compare: () => (S.lp.pick ? endPick(true) : startPick()), uncompare: () => setCompare(null), retry: () => { layersRetry(); renderLayers(); }, close: () => closeLayers(true),
+		// (final fix wave item 11) the compare picker: its search, its keys and a choice by uuid
+		pickInput: (q) => { S.lp.pickQ = q; S.lp.pickActive = 0; paintPick(); }, pickKey: pickPickerKey, pickChoose: (u) => { const r = fleet.byUuid.get(u); pickCompare(u, r?.name ?? null); } });
 	document.addEventListener("vmh:layers", () => renderLayers());
 	for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, () => { layersFleetChanged(); });
 	S.mounted = true;
@@ -993,15 +995,42 @@ function setPick(on) {
 }
 function startPick() {
 	if (!S.layers.open) return;
+	S.lp.pickQ = ""; S.lp.pickActive = 0;
 	setPick(true);
 	renderLayers();
-	say("Pick a guest to compare with: on the map, in the fleet table or in the list. Esc cancels.");
+	// (final fix wave item 11, Codex 010-05) the keyboard's place goes to the picker's search field: type, arrows, Enter
+	$("#s3-layers-pick-q")?.focus({ preventScroll: true });
+	say("Pick a guest to compare with: type to find it in the list, or choose it on the map or in the fleet table. Esc cancels.");
 }
 function endPick(announce) {
 	if (!S.lp.pick) return;
+	const inPicker = Boolean(document.activeElement?.closest?.("#s3-layers-pick"));
 	setPick(false);
 	renderLayers();
+	pickerFocusBack(inPicker);
 	if (announce) say("Compare pick cancelled.");
+}
+/** (final fix wave item 11) The picker closed while it held the keyboard's place: the place goes back to "Compare with…" (never to the
+ *  page's body). */
+function pickerFocusBack(inPicker) { if (inPicker) $("#s3-layers-compare")?.focus({ preventScroll: true }); }
+/** (final fix wave item 11) The compare picker's options now (pickOptions over the fleet), and the active one kept in range. */
+function pickNow() {
+	const L = S.layers;
+	if (!S.lp.pick || !L.open || !L.pair) return null;
+	const opts = pickOptions(fleet.rows, L.pair.a, S.lp.pickQ ?? "", L.pair.b ?? null);
+	S.lp.pickActive = Math.max(0, Math.min(S.lp.pickActive ?? 0, opts.length - 1));
+	return opts;
+}
+/** Paint the picker alone (a keystroke in its search field: no plate or table repaint). */
+function paintPick() { const p = $("#s3-layers"); if (p) fillPick(p, pickNow(), S.lp.pickActive ?? 0); }
+/** The picker's search field keys: Up and Down (Home, End) move the active guest, Enter compares with it (by uuid). Esc is the chain's
+ *  (the pick's capture-phase listener cancels the pick). */
+function pickPickerKey(ev) {
+	const opts = pickNow() ?? [];
+	const mv = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+	if (mv) { ev.preventDefault(); S.lp.pickActive = Math.max(0, Math.min(opts.length - 1, (S.lp.pickActive ?? 0) + mv)); paintPick(); return; }
+	if (ev.key === "Home" || ev.key === "End") { ev.preventDefault(); S.lp.pickActive = ev.key === "Home" ? 0 : Math.max(0, opts.length - 1); paintPick(); return; }
+	if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); const o = opts[S.lp.pickActive ?? 0]; if (o) pickCompare(o.uuid, o.name); else say("No guest matches: change the search, or Esc to cancel."); }
 }
 /** The pick's choice (by uuid only). A guest with no uuid, or the primary itself, is refused with words, and the pick stays. → true
  *  when the pick took the choice (the caller then does nothing else with it). */
@@ -1009,10 +1038,11 @@ function pickCompare(uuid, name) {
 	if (!S.lp.pick) return false;
 	if (!isUuid(uuid)) { say(`${name ?? "This guest"} has no uuid: a guest is compared by its uuid only. Pick another guest.`); return true; }
 	if (sameUuid(uuid, S.layers.pair?.a)) { say(`${name ?? "This guest"} is the primary guest already: pick another guest.`); return true; }
+	const inPicker = Boolean(document.activeElement?.closest?.("#s3-layers-pick"));
 	setPick(false);
 	// (fix round 1, M4) announced only when the pair really changed: picking the comparison guest again changes nothing
-	if (setCompare(uuid)) say(`Comparing ${S.lp.names.get(S.layers.pair?.a) ?? "the primary guest"} with ${name ?? "the chosen guest"}.`);
-	else renderLayers();
+	if (setCompare(uuid)) { pickerFocusBack(inPicker); say(`Comparing ${S.lp.names.get(S.layers.pair?.a) ?? "the primary guest"} with ${name ?? "the chosen guest"}.`); }
+	else { renderLayers(); pickerFocusBack(inPicker); }
 	return true;
 }
 /** While a pick is pending, a click on a fleet table row is the pick's (capture phase: the row's own handler, which selects, never runs). */
@@ -1131,6 +1161,7 @@ function renderLayers() {
 	S.lp.mode = m.open ? layersMode() : null;
 	S.gfx?.setLayersShown(S.lp.mode === "plates");
 	fillPanelKeepFocus(p, m, S.lp.mode ?? "table", was);
+	fillPick(p, pickNow(), S.lp.pickActive ?? 0); // (final fix wave item 11: the compare picker while a pick is armed)
 	$("#s3-layers-btn")?.setAttribute("aria-pressed", String(m.open));
 	// With no map drawn (three.js loading, WebGL failed) the scene's 1 s clock does not run, so the table's ages are kept honest by a
 	// clock of their own (words only, no request), while Layers is open and only then.
@@ -1952,6 +1983,9 @@ function openCard(key) {
 	// (Atlas phase 3 Task 7, R9-B) a pending "Compare with…" pick takes a guest chosen on the map (its block, its label, a fold list's
 	// entry, a lane card's chip): the comparison, and nothing else (no card, no selection)
 	if (S.lp.pick && key.startsWith("vm:")) { const r = S.rowBySid?.get(key.slice(3)); pickCompare(r?.uuid ?? null, r?.name ?? null); return; }
+	// (final fix wave item 11, Codex 010-05) and while it is armed, anything else on the map (a lane, the host, a component, a flow) opens
+	// no card: a click that missed a guest must not open an unrelated one; the words say how to pick instead
+	if (S.lp.pick) { say("That is not a guest: pick a guest to compare with in the Layers list, on the map or in the fleet table. Esc cancels."); return; }
 	// Atlas Task 2: picking a VM (its label, a click on its block, a chip in a lane's card) SELECTS it: the Inspector follows in
 	// the dock's background and the dock never switches; the card's "open in inspector" is the explicit open. Components,
 	// lanes and flows leave the selection alone.
@@ -2278,6 +2312,9 @@ function stageKey(ev) {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 	// (Esc for the fold list and the card: mapKey's one ordered chain, ESC_CHAIN, since Atlas phase 3 Task 4)
 	if (ev.target.closest("#s3-card") || ev.target.closest("#s3-fold-list")) return; // keys inside the card (or a fold list) stay with its buttons
+	// (final fix wave item 11) and keys typed in a text field inside the stage (the compare picker's search) are the field's: an arrow, "+"
+	// or "-" there never orbits, pans or zooms the camera
+	if (ev.target.closest("input, textarea, select, [contenteditable]")) return;
 	const g = S.gfx; if (!g) return;
 	const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
 	if (step) { ev.preventDefault(); ev.stopPropagation(); if (ev.shiftKey) g.pan(-step[0] * 60, -step[1] * 60); else g.orbit(step[0] * 0.12, step[1] * 0.08); return; }
@@ -2294,7 +2331,8 @@ async function boot() {
 		S.THREE = await loadThree();
 		S.gfx = createScene(S.THREE, $("#s3-stage"), {
 			onFrame, reducedMotion: reduced, onFrameTimed: qualityTimed, // (Task 8: the quality step-down)
-			onPick: (k) => (k?.startsWith("layers:") ? focusPlate(k.slice(7)) : k ? openCard(k) : closeCard()), // (Task 7: a plate's face focuses its reading)
+			// (final fix wave item 11: while a compare pick is armed, a plate's face is not a guest: openCard says so, and focuses nothing)
+			onPick: (k) => (k?.startsWith("layers:") && !S.lp.pick ? focusPlate(k.slice(7)) : k ? openCard(k) : closeCard()), // (Task 7: a plate's face focuses its reading)
 			onHover: (k, at) => { S.hoverKey = k; S.hoverAt = at ? { x: at.x - $("#s3-stage").getBoundingClientRect().left, y: at.y - $("#s3-stage").getBoundingClientRect().top } : null; $("#s3-stage").classList.toggle("pointing", Boolean(k)); },
 		});
 		S.gfx.setPalette(readPalette());
