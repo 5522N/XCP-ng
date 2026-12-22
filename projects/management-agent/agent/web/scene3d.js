@@ -2170,10 +2170,17 @@ function syncPresetButtons() {
 function toggleList(on, refocus = false) {
 	const l = $("#s3-list"); if (!l) return;
 	const open = on ?? l.hidden;
+	// (final fix wave item 12, Task 4 review M3) a list closed while it holds the keyboard's place (T on one of its rows) hands the place on:
+	// hiding a focused row drops the focus to the page's body
+	const held = !open && Boolean(document.activeElement?.closest?.("#s3-list"));
 	l.hidden = !open;
 	$("#s3-list-btn")?.setAttribute("aria-expanded", String(open));
 	if (open) fillList(true);
-	else if (refocus) $("#s3-list-btn")?.focus({ preventScroll: true });
+	else if (refocus || held) {
+		// the list control, or the map itself while that control sits in the closed overflow menu (item 8)
+		const b = $("#s3-list-btn");
+		(b && b.getClientRects().length ? b : $("#s3-stage"))?.focus({ preventScroll: true });
+	}
 }
 /** The list's entries: one per guest of the fleet model (keyed by its scene id, the uuid), with the tooltip's words. No request: the
  *  rows, the composed block states of the last draw and the cached samples only. Sorted by name, then by uuid (two guests may share a
