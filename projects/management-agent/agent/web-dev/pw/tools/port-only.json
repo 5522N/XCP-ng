@@ -498,6 +498,18 @@
       "why": "R14-2 (Codex 014-02): full Tab circuits with a surface open never put the focus behind it" },
     { "project": "3d", "spec": "3d/r14-02-walk.spec.mjs", "count": 1,
       "name": "R14-2 (Codex 014-02): Chrome page zoom 200 %, the list open: a full Tab circuit each way never puts the focus behind the surface (right after the press, 400 ms later, and after a fleet read lands on a focused label), and leaves the selection and the camera as they were",
-      "why": "R14-2 (Codex 014-02): full Tab circuits with a surface open never put the focus behind it" }
+      "why": "R14-2 (Codex 014-02): full Tab circuits with a surface open never put the focus behind it" },
+    { "project": "3d", "spec": "3d/r14-03-fleet.spec.mjs", "count": 1,
+      "name": "R14-3 (Codex 014-03): a second guest turns unreachable and recovers: at the first frame after each fleet read the scene started, the fleet strip, the table's rows and the map's urgent list say 1, 2, 1",
+      "why": "R14-3 (Codex 014-03): the fleet strip and table repaint on every fleet read that lands, with no request of their own" },
+    { "project": "3d", "spec": "3d/r14-03-fleet.spec.mjs", "count": 1,
+      "name": "R14-3 (Codex 014-03): the fleet table's repaint on a read asks for nothing (one vms, one inventory and one networks request per read, the scene's) and paints once per read",
+      "why": "R14-3 (Codex 014-03): the fleet strip and table repaint on every fleet read that lands, with no request of their own" },
+    { "project": "3d", "spec": "3d/r14-03-fleet.spec.mjs", "count": 1,
+      "name": "R14-3 (Codex 014-03): the repaint keeps the table's and the page's scroll, the focused row, the cursor, the open row, the ticks, the sort, the filter and a half-typed search with its caret",
+      "why": "R14-3 (Codex 014-03): the fleet strip and table repaint on every fleet read that lands, with no request of their own" },
+    { "project": "3d", "spec": "3d/r14-03-fleet.spec.mjs", "count": 1,
+      "name": "R14-3 (Codex 014-03): with the table not on show a read paints nothing in it, and brought back it is right at once, before any new read answers",
+      "why": "R14-3 (Codex 014-03): the fleet strip and table repaint on every fleet read that lands, with no request of their own" }
   ]
 }
