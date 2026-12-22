@@ -16,13 +16,12 @@ const UNDER = `JSON.stringify((() => { const f = document.getElementById("s3-fre
 	if (!f || f.hidden || !f.getClientRects().length || !cv) return { strip: false };
 	const fr = f.getBoundingClientRect(), sr = st.getBoundingClientRect();
 	for (const b of window.__mock.sceneStats()?.blocks ?? []) {
-		if (!b.rect || b.missing) continue;
-		const x0 = Math.max(fr.left, sr.left + b.rect.x0) + 2, x1 = Math.min(fr.right, sr.left + b.rect.x1) - 2, y0 = Math.max(fr.top, sr.top + b.rect.y0) + 2, y1 = Math.min(fr.bottom, sr.top + b.rect.y1) - 2;
-		if (x0 >= x1 || y0 >= y1) continue;
-		for (const fx of [0.5, 0.3, 0.7]) for (const fy of [0.5, 0.3, 0.7]) {
-			const x = x0 + (x1 - x0) * fx, y = y0 + (y1 - y0) * fy, stack = document.elementsFromPoint(x, y).filter((e) => e !== f && !f.contains(e));
-			if (stack[0] === cv) { const hit = document.elementFromPoint(x, y); return { strip: true, name: b.name, key: b.key, x, y, hit: hit === cv ? "canvas" : hit === f || f.contains(hit) ? "strip" : hit?.id || hit?.className || hit?.tagName }; }
-		}
+		// the block's projected centre (where a click is sure to hit its mesh: a corner of its screen rectangle may be empty), inside the strip
+		if (!b.at || b.missing) continue;
+		const x = sr.left + b.at.x, y = sr.top + b.at.y;
+		if (x < fr.left + 2 || x > fr.right - 2 || y < fr.top + 2 || y > fr.bottom - 2) continue;
+		const stack = document.elementsFromPoint(x, y).filter((e) => e !== f && !f.contains(e));
+		if (stack[0] === cv) { const hit = document.elementFromPoint(x, y); return { strip: true, name: b.name, key: b.key, x, y, hit: hit === cv ? "canvas" : hit === f || f.contains(hit) ? "strip" : hit?.id || hit?.className || hit?.tagName }; }
 	}
 	return { strip: true, name: null }; })())`;
 
