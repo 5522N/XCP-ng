@@ -42,6 +42,9 @@
 /* (final fix wave item 9, final review M2) the strip is words only: the pointer passes through it to the map (a guest's block under it is
    clickable). It must be set here, after .s3-bar > * (pointer-events auto), which matches it as a child of the bar. */
 .s3-bar > .s3-fresh { pointer-events: none; }
+/* (final fix wave item 10, final review M3) the freshness words, then the sampling round on a line of its own (scene3d.js syncFresh puts a
+   line break between them); a line too long for the strip wraps instead of being cut */
+.s3-bar > .s3-fresh { white-space: pre-line; text-overflow: clip; }
 .s3-fresh.stale::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--warning); vertical-align: 1px; }
 .s3-quality-note { position: absolute; left: 0; top: calc(100% + var(--sp-2)); white-space: nowrap; font-size: 11px; color: var(--ink); padding: var(--sp-1) var(--sp-2);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-radius: 0 0 var(--r-xs) var(--r-xs); }

@@ -99,11 +99,16 @@ test("P3 T5 fix 1 (M4): a guest fully visible beside the focus row is located wi
 		const b = (window.__mock.sceneStats?.()?.blocks ?? []).find((x) => x.name === "db-01");
 		const c = document.querySelector("#s3-stage canvas"); let free = null;
 		for (let y = st.height - 12; y > st.height * 0.5 && !free; y -= 10) for (let x = st.width * 0.5; x < st.width - 10 && !free; x += 12) if (document.elementFromPoint(st.left + x, st.top + y) === c) free = { x: st.left + x, y: st.top + y };
-		return { rect: b?.rect ?? null, bar: rel(document.querySelector("#tab-3d .s3-bar")), row: rel(document.querySelector("#s3-focusrow")), free }; })())`));
-	const fits = (g) => g.rect && g.bar && g.row && g.rect.y0 > g.bar.y1 + 1 && g.rect.x1 < g.row.x0 - 2 && g.rect.x0 > 2 && (g.rect.y0 + g.rect.y1) / 2 < g.row.y1;
+		return { rect: b?.rect ?? null, bar: rel(document.querySelector("#tab-3d .s3-bar")), row: rel(document.querySelector("#s3-focusrow")), fresh: rel(document.querySelector("#s3-fresh")), free }; })())`));
+	// (final fix wave item 10, changed ON PURPOSE: the freshness line hanging under the bar's left end now carries the sampling round on a
+	// second line, so it reaches further right and lower; a block under it is not fully visible. The target place moves to the gap
+	// between that line and the focus row, and "fits" also asks the block to be clear of the line. The check's meaning is unchanged: a
+	// guest fully visible at the top left, beside the focus row, keeps the camera where it is.)
+	const left = (g) => (g.fresh ? g.fresh.x1 + 4 : 2);
+	const fits = (g) => g.rect && g.bar && g.row && g.rect.y0 > g.bar.y1 + 1 && g.rect.x1 < g.row.x0 - 2 && g.rect.x0 > left(g) && (g.rect.y0 + g.rect.y1) / 2 < g.row.y1;
 	let g = await geo();
 	for (let i = 0; i < 12 && g.rect && !fits(g); i++) {
-		const h2 = (g.rect.y1 - g.rect.y0) / 2, tx = Math.min(g.row.x0 / 2, g.row.x0 - 8 - (g.rect.x1 - g.rect.x0) / 2), ty = g.bar.y1 + h2 + Math.max(2, (g.row.y1 - g.bar.y1 - h2) / 2);
+		const h2 = (g.rect.y1 - g.rect.y0) / 2, tx = Math.min((left(g) + g.row.x0) / 2, g.row.x0 - 8 - (g.rect.x1 - g.rect.x0) / 2), ty = g.bar.y1 + h2 + Math.max(2, (g.row.y1 - g.bar.y1 - h2) / 2);
 		const dx = tx - (g.rect.x0 + g.rect.x1) / 2, dy = ty - (g.rect.y0 + g.rect.y1) / 2, pt = g.free;
 		if (!pt) break;
 		// (the runner's raw CDP mouse events, right button: a pan)

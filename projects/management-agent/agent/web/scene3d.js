@@ -1398,7 +1398,8 @@ function paintAges() {
 function syncFresh() {
 	const cap = $("#s3-caption"), el = $("#s3-fresh");
 	if (!cap || !el) return;
-	const words = S.freshCore ? `${S.freshCore}${flowDataStale() ? " · flow data stale" : ""}` : "";
+	// (final fix wave item 10: the sampling round on its own line, white-space pre-line in scene3d.css)
+	const words = S.freshCore ? `${S.freshCore}${flowDataStale() ? " · flow data stale" : ""}${S.freshRound ? `\n${S.freshRound}` : ""}` : "";
 	if (el.textContent !== words) el.textContent = words;
 	el.classList.toggle("stale", Boolean(S.fleetError) || flowDataStale());
 	const cut = Boolean(words) && cap.scrollWidth > cap.clientWidth + 1;
@@ -1521,9 +1522,14 @@ function draw(initial) {
 	const stale = Boolean(S.fleetError); // the latest attempt to re-read the VM list failed: say how old the picture is
 	const when = stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB");
 	S.freshCore = stale ? when : `as of ${when}`; // (Task 8 fix round 1: the hanging freshness line's words, syncFresh)
+	// (final fix wave item 10, final review M3) the sampling round, the one figure that says why most blocks read "no sample": the caption
+	// ends with it, the hanging freshness line repeats it on a line of its own whenever the caption is cut short (even at 1440 px full
+	// width the caption is), and the caption's title always holds the whole caption for a pointer that hovers it
+	S.freshRound = `vm-stats: one guest every ${POLL_MS / 1000} s, ${statsRound()} s a round`;
 	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${when}`
-		+ ` · vm-stats: one guest every ${POLL_MS / 1000} s, ${statsRound()} s a round`; // (A2: the sampling round, ruling T-fresh)
-	cap.classList.toggle("stale", Boolean(stale)); cap.title = stale ? `The VM list could not be re-read: ${S.fleetError}` : "";
+		+ ` · ${S.freshRound}`; // (A2: the sampling round, ruling T-fresh)
+	cap.classList.toggle("stale", Boolean(stale));
+	cap.title = stale ? `${cap.textContent}. The VM list could not be re-read: ${S.fleetError}` : cap.textContent;
 	paintAges(); // the labels' ages and the caption's "flow data stale"
 	if (S.card) fillCard(S.card); // the open card shows the new figures
 	fillList(); // (Atlas phase 3 Task 4: the open list shows the new readings)
