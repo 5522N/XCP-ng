@@ -258,6 +258,18 @@
       "why": "R13-5 (Codex 013 section 3, 'Stale Pulled'): a pull that ends by itself says so in the live region, naming the network" },
     { "project": "3d", "spec": "3d/fw-14-lane.spec.mjs", "count": 1,
       "name": "R13-5 (Codex 013): when a pulled lane's network leaves the list, the live region's last words announce the release and name the network (not the stale 'Pulled … forward')",
-      "why": "R13-5 (Codex 013 section 3, 'Stale Pulled'): a pull that ends by itself says so in the live region, naming the network" }
+      "why": "R13-5 (Codex 013 section 3, 'Stale Pulled'): a pull that ends by itself says so in the live region, naming the network" },
+    { "project": "3d", "spec": "3d/r13-06-more.spec.mjs", "count": 1,
+      "name": "R13-6 (Codex 013): 1120 x 768: choosing legend in the More menu by the real pointer closes the menu and opens the legend, and the legend's × is then on top and closes it at the first real click",
+      "why": "R13-6 (Codex 013 section 3, 'More stays open after choosing legend'; 010-04 residual): a choice in the toolbar's overflow menu closes the menu, and the focus goes to the opened panel or back to More" },
+    { "project": "3d", "spec": "3d/r13-06-more.spec.mjs", "count": 1,
+      "name": "R13-6 (Codex 013): 720 x 450 @2 (200 %): choosing legend in the More menu by the real pointer closes the menu and opens the legend, and the legend's × is then on top and closes it at the first real click",
+      "why": "R13-6 (Codex 013 section 3, 'More stays open after choosing legend'; 010-04 residual): a choice in the toolbar's overflow menu closes the menu, and the focus goes to the opened panel or back to More" },
+    { "project": "3d", "spec": "3d/r13-06-more.spec.mjs", "count": 1,
+      "name": "R13-6 (Codex 013): 1120 x 768: by keyboard, Enter on legend in the More menu closes the menu and puts the focus on the opened legend's ×; Enter on labels (a toggle) closes the menu and gives the focus back to More",
+      "why": "R13-6 (Codex 013 section 3, 'More stays open after choosing legend'; 010-04 residual): a choice in the toolbar's overflow menu closes the menu, and the focus goes to the opened panel or back to More" },
+    { "project": "3d", "spec": "3d/r13-06-more.spec.mjs", "count": 1,
+      "name": "R13-6 (Codex 013): 720 x 450 @2 (200 %): by keyboard, Enter on legend in the More menu closes the menu and puts the focus on the opened legend's ×; Enter on labels (a toggle) closes the menu and gives the focus back to More",
+      "why": "R13-6 (Codex 013 section 3, 'More stays open after choosing legend'; 010-04 residual): a choice in the toolbar's overflow menu closes the menu, and the focus goes to the opened panel or back to More" }
   ]
 }
