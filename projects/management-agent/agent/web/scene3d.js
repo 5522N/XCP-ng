@@ -318,20 +318,24 @@ function mount() {
 		// labels and the list measure it). Esc in the menu or a click outside it closes it.
 		h("span", { class: "s3-more-wrap", id: "s3-more-wrap", hidden: true },
 			h("button", { type: "button", class: "btn ghost s3-btn s3-more", id: "s3-more", "aria-expanded": "false", "aria-controls": "s3-more-menu", title: "More map controls (the ones the toolbar has no room for)", onclick: () => setMore(!moreOpen()) }, "more ▾"),
-			h("div", { class: "s3-more-menu", id: "s3-more-menu", role: "group", "aria-label": "More map controls", hidden: true })),
-		// (Atlas phase 3 Task 5) a second row of the band's header, shown only while a focus mode is on, so the toolbar's first row stays
-		// as it was: the focus in force in words (what dims the map, how many guests are in focus) with × to end Show connections (as Esc
-		// on the map does), and the slot where shell.js puts the urgent chip.
-		// (Atlas phase 3 Task 8 fix round 1) the picture's freshness in words, hanging under the bar's left end whenever the caption is
-		// cut short (a 960 px band leaves it a few pixels): "as of HH:MM:SS", "data from HH:MM (could not refresh)", "· flow data stale"
-		h("div", { class: "s3-fresh", id: "s3-fresh", hidden: true }),
-		h("div", { class: "s3-focusrow", id: "s3-focusrow", hidden: true },
-			// (fix round 1, M2: not a live region; it changes on every fleet-search keystroke, and setConnections announces through #s3-live)
-			h("span", { class: "s3-focus", id: "s3-focus" }, h("span", { class: "s3-focus-t" }),
-				h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" }),
-				// (Atlas phase 3 Task 10) and one to put a pulled lane back (as Esc on the map does)
-				h("button", { type: "button", class: "btn ghost icon s3-focus-x s3-lane-x", id: "s3-lane-x", hidden: true, "aria-label": "Put the lane back (Esc)", title: "Put the lane back (Esc)", onclick: () => setLane(null), text: "×" })),
-			h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" })));
+			h("div", { class: "s3-more-menu", id: "s3-more-menu", role: "group", "aria-label": "More map controls", hidden: true })));
+	// (final fix wave re-review N1, the lead's ruling: option 3) The freshness strip and the focus row HANG under the bar but are no longer
+	// its children: siblings on the tab body, placed at the bar's bottom (--s3-bar, syncCover), in their own layer (scene3d.css: above the
+	// Layers box, the legend and the labels, so the urgent chip stays above every analytical overlay, item 1; under the list, the card and
+	// a fold list, so those panels need clear only the bar itself). Their Tab order is unchanged: right after the bar's controls.
+	// (Atlas phase 3 Task 5) a second row of the band's header, shown only while a focus mode is on, so the toolbar's first row stays
+	// as it was: the focus in force in words (what dims the map, how many guests are in focus) with × to end Show connections (as Esc
+	// on the map does), and the slot where shell.js puts the urgent chip.
+	// (Atlas phase 3 Task 8 fix round 1) the picture's freshness in words, hanging under the bar's left end whenever the caption is
+	// cut short (a 960 px band leaves it a few pixels): "as of HH:MM:SS", "data from HH:MM (could not refresh)", "· flow data stale"
+	const fresh = h("div", { class: "s3-fresh", id: "s3-fresh", hidden: true });
+	const focusRow = h("div", { class: "s3-focusrow", id: "s3-focusrow", hidden: true },
+		// (fix round 1, M2: not a live region; it changes on every fleet-search keystroke, and setConnections announces through #s3-live)
+		h("span", { class: "s3-focus", id: "s3-focus" }, h("span", { class: "s3-focus-t" }),
+			h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" }),
+			// (Atlas phase 3 Task 10) and one to put a pulled lane back (as Esc on the map does)
+			h("button", { type: "button", class: "btn ghost icon s3-focus-x s3-lane-x", id: "s3-lane-x", hidden: true, "aria-label": "Put the lane back (Esc)", title: "Put the lane back (Esc)", onclick: () => setLane(null), text: "×" })),
+		h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" }));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: true, role: "region", "aria-label": "Legend" },
 		// (final fix wave item 8) the legend closes from itself too, by pointer and by keyboard, wherever the toolbar's control is
 		h("div", { class: "s3-legend-head" }, h("div", { class: "label muted", text: "markers" }),
@@ -356,6 +360,9 @@ function mount() {
 	// (Atlas phase 3 Task 4) the list panel: a search field and a table with a row per guest (filled by fillList, never per frame)
 	const list = h("section", { class: "s3-list", id: "s3-list", hidden: true, role: "region", "aria-label": "Every guest on the map, as a list" },
 		h("div", { class: "s3-list-head" }, h("span", { class: "label muted", text: "list" }), h("span", { class: "s3-list-count", id: "s3-list-count", "aria-live": "polite" }),
+			// (re-review N1, the lead's ruling) the urgent count, in the chip's style: the open list is drawn over the focus row, so it may
+			// cover the urgent chip; the count stays on show here while the chip shows (syncListUrgent)
+			h("span", { class: "s3-list-urgent", id: "s3-list-urgent", hidden: true }),
 			h("button", { type: "button", class: "btn ghost icon s3-close", "aria-label": "Close the list (Esc)", onclick: () => toggleList(false, true), text: "×" })),
 		h("input", { type: "search", class: "s3-list-q", id: "s3-list-q", placeholder: "filter: name, power, reading, issue", "aria-label": "Filter the guests", "aria-controls": "s3-list-table", autocomplete: "off", spellcheck: "false" }),
 		h("div", { class: "s3-list-scroll" }, h("table", { class: "s3-list-table", id: "s3-list-table" },
@@ -363,7 +370,7 @@ function mount() {
 			h("thead", {}, h("tr", {}, ["guest", "power", "reading", "issue"].map((t) => h("th", { scope: "col", text: t })))),
 			h("tbody", { id: "s3-list-body" }))),
 		h("p", { class: "hint s3-list-empty", id: "s3-list-empty", hidden: true, text: "no guest matches the filter" }));
-	body.replaceChildren(stage, bar, legend, changes, list,
+	body.replaceChildren(stage, bar, fresh, focusRow, legend, changes, list,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
 	// (Task 8 fix round 1) the band's width decides whether the caption is cut short: the freshness line follows it
@@ -374,9 +381,7 @@ function mount() {
 	new ResizeObserver(() => bandChanged()).observe(stage);
 	document.addEventListener("click", (ev) => { if (moreOpen() && !ev.target?.closest?.("#s3-more-wrap")) setMore(false); }, true);
 	bar.querySelector("#s3-more-menu").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); setMore(false); $("#s3-more")?.focus({ preventScroll: true }); } });
-	new ResizeObserver(() => syncCover()).observe(bar.querySelector("#s3-focusrow"));
-	// (re-review N1) the freshness strip hangs under the bar too: its showing, hiding or second line moves the panels' bound (syncUnder)
-	new ResizeObserver(() => syncCover()).observe(bar.querySelector("#s3-fresh"));
+	new ResizeObserver(() => syncCover()).observe(focusRow);
 	stage.addEventListener("keydown", stageKey);
 	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
 	list.addEventListener("keydown", listKey);
@@ -528,22 +533,23 @@ function syncCover() {
 	const over = rr && (!br || (rr.right > br.left && rr.left < br.right));
 	const px = `${Math.ceil(Math.max(b, over ? rr.bottom : b) - top)}px`;
 	if (host.style.getPropertyValue("--s3-top") !== px) host.style.setProperty("--s3-top", px);
+	// (re-review N1, option 3) the bar's own bottom: where the freshness strip and the focus row hang (no longer its children)
+	const bp = `${Math.ceil(b - top)}px`;
+	if (host.style.getPropertyValue("--s3-bar") !== bp) host.style.setProperty("--s3-bar", bp);
 	syncUnder(bar, host);
 }
 /**
- * (final fix wave re-review N1) The bottom of the WHOLE toolbar stack: the bar, the freshness strip (under its left end) and the focus row
- * (under its right end, or left of the Layers box), each counted while it shows, from the stage's top. The toolbar is drawn above every
- * stage panel (z-index 6, item 1: the urgent chip stays above the Layers box), so the panels that open near the top-left or beside a
- * guest (the map's list, the card, a fold list) start below this line: as --s3-under on the tab body (the list's top and the panels'
- * max-height, scene3d.css) and as S.under in px (placeCard and fillFoldList clamp their y by it, every frame, without reading layout).
- * Unlike --s3-top it counts every hanging part over the whole width: these panels may stand anywhere along the stage.
+ * (final fix wave re-review N1) The bound under which the map's list, the card and a fold list open: the bar's bottom, from the stage's
+ * top. The bar is drawn above them (scene3d.css z-index), so they never start under it. (The lead's ruling, option 3: the freshness strip
+ * and the focus row that hang under the bar are drawn BELOW these panels, so they do not count; a first version counted them and left the
+ * list no room for a row at 200 %.) Kept as --s3-under on the tab body (the list's top and the panels' max-height, scene3d.css) and as
+ * S.under in px (placeCard and fillFoldList clamp their y by it, every frame, without reading layout).
  * @param {Element} bar   the toolbar
  * @param {Element} host  the tab body (the variable's owner; the stage fills it)
  */
 function syncUnder(bar, host) {
 	const st = $("#s3-stage"), top = (st ?? host).getBoundingClientRect().top;
-	const shown = (e) => (e && !e.hidden && e.getClientRects().length ? e.getBoundingClientRect().bottom : -Infinity);
-	const under = Math.ceil(Math.max(bar.getBoundingClientRect().bottom, shown($("#s3-fresh")), shown($("#s3-focusrow"))) - top);
+	const under = Math.ceil(bar.getBoundingClientRect().bottom - top);
 	const px = `${under}px`, moved = S.under !== under;
 	S.under = under;
 	if (host.style.getPropertyValue("--s3-under") !== px) host.style.setProperty("--s3-under", px);
@@ -656,6 +662,23 @@ function applyFocus() {
 	syncNicNotes(f);
 	const sig = JSON.stringify([f.active, f.outside.map((u) => [u.id, u.issue, u.name])]);
 	if (sig !== S.focusSig) { S.focusSig = sig; document.dispatchEvent(new Event("vmh:focus")); }
+	syncListUrgent(f);
+}
+/**
+ * (final fix wave re-review N1, the lead's ruling) The list's head repeats the urgent chip's count while the chip shows (a focus mode on
+ * and an urgent guest outside it): the open list is drawn over the focus row and may cover the chip, and the urgent state must not vanish
+ * under it. Words as the chip's ("N urgent outside focus"), the guests' names in its title; text only.
+ * @param {object} f  focusNow()'s result (active, outside)
+ */
+function syncListUrgent(f = S.focus) {
+	const el = $("#s3-list-urgent"); if (!el || !f) return;
+	const n = f.active ? f.outside.length : 0;
+	if (el.hidden !== (n === 0)) el.hidden = n === 0;
+	if (!n) return;
+	const words = `${n} urgent outside focus`;
+	if (el.textContent !== words) el.replaceChildren(h("span", { class: "n", text: String(n) }), h("span", { class: "w", text: " urgent outside focus" }));
+	const title = `Urgent guests the focus dims or filters out: ${f.outside.map((x) => x.name).join(", ")} (the toolbar's urgent chip lists them)`;
+	if (el.title !== title) el.title = title;
 }
 /** Show connections on a guest (its identity), or turn it off (null). The selection, the camera and the fleet filter are left alone. */
 function setConnections(id) {
@@ -2289,6 +2312,7 @@ function fillList(reorder = false) {
 	const cnt = q.trim() ? `${m} of ${plural(n, "guest")}` : plural(n, "guest");
 	if ($("#s3-list-count").textContent !== cnt) $("#s3-list-count").textContent = cnt;
 	$("#s3-list-empty").hidden = m > 0;
+	syncListUrgent(); // (re-review N1: the urgent count in the head)
 }
 /** A list row chosen (click, Enter or Space): select that guest by its uuid (the workspace selection: the map's ring, the Inspector in
  *  the dock's background), never by its name when it has a uuid. */

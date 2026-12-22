@@ -18,10 +18,14 @@
 .s3-msg { position: absolute; left: var(--sp-4); top: 56px; max-width: 60ch; }
 
 /* Toolbar along the top edge: caption on the left, controls on the right. */
-/* (final fix wave item 1, Codex 010-01) The toolbar, with the focus row and the urgent chip that hang from it, is drawn above every panel
-   of the stage (labels up to 4, the Layers section and the list 4, the card and the fold list 5, the legend): the chip "N urgent outside
-   focus" must stay readable and operable over every analytical overlay. The panels keep clear of it by --s3-top (scene3d.js syncCover). */
-.s3-bar { position: absolute; left: 0; right: 0; top: 0; z-index: 6; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
+/* (final fix wave item 1, Codex 010-01; re-review N1, the lead's ruling: option 3) The layers at the stage's top, from the bottom up:
+   the labels (up to 4), the Layers section (4) and the legend; then (5) the freshness strip and the focus row with the urgent chip, which
+   hang under the bar (siblings of it, not its children), so the chip "N urgent outside focus" stays readable and operable over every
+   analytical overlay; then (6) the map's list, the card and a fold list, which open over the hanging parts (the list's head repeats the
+   urgent count while the chip shows) and keep clear of the bar alone (--s3-under, scene3d.js syncUnder); then (7) the bar itself, with
+   its overflow menu and the quality note, over everything. The Layers box and the legend keep clear of the bar and the focus row by
+   --s3-top (syncCover). */
+.s3-bar { position: absolute; left: 0; right: 0; top: 0; z-index: 7; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border-bottom: var(--rule-soft); pointer-events: none; }
 .s3-bar > * { pointer-events: auto; }
 .s3-bar .grow { flex: 1; pointer-events: none; }
@@ -35,16 +39,16 @@
 .s3-quality-wrap { position: relative; display: inline-flex; flex: none; }
 /* (Atlas phase 3 Task 8 fix round 1) The freshness words, hanging under the bar's left end while the caption is cut short (a 960 px
    band): the same chip style as the focus row (which hangs under the right end). Ink text, an amber dot when the picture is stale. */
-.s3-fresh { position: absolute; left: 0; top: 100%; max-width: calc(50% - 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.s3-fresh { position: absolute; left: 0; top: var(--s3-bar, 43px); z-index: 5; pointer-events: none; max-width: calc(50% - 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 	font-family: var(--font-mono); font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--ink); padding: var(--sp-1) var(--sp-3);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-left: 0; border-bottom-right-radius: var(--r-sm); }
 .s3-fresh[hidden] { display: none; }
 /* (final fix wave item 9, final review M2) the strip is words only: the pointer passes through it to the map (a guest's block under it is
-   clickable). It must be set here, after .s3-bar > * (pointer-events auto), which matches it as a child of the bar. */
-.s3-bar > .s3-fresh { pointer-events: none; }
+   clickable). (Since re-review N1 the strip is no longer a child of the bar, so .s3-bar > * no longer matches it; kept explicit.) */
+#tab-3d .s3-fresh { pointer-events: none; }
 /* (final fix wave item 10, final review M3) the freshness words, then the sampling round on a line of its own (scene3d.js syncFresh puts a
    line break between them); a line too long for the strip wraps instead of being cut */
-.s3-bar > .s3-fresh { white-space: pre-line; text-overflow: clip; }
+#tab-3d .s3-fresh { white-space: pre-line; text-overflow: clip; }
 .s3-fresh.stale::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--warning); vertical-align: 1px; }
 .s3-quality-note { position: absolute; left: 0; top: calc(100% + var(--sp-2)); white-space: nowrap; font-size: 11px; color: var(--ink); padding: var(--sp-1) var(--sp-2);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-radius: 0 0 var(--r-xs) var(--r-xs); }
@@ -128,7 +132,7 @@
 
 /* The unfurled card: a hairline panel with the lime rule of the selected component. */
 /* (re-review N1) its height leaves room under the toolbar stack (--s3-under: scene3d.js syncUnder), which placeCard keeps it below */
-.s3-card { position: absolute; left: 0; top: 0; width: min(340px, calc(100% - 16px)); max-height: calc(100% - var(--s3-under, 0px) - 16px); overflow: auto; z-index: 5;
+.s3-card { position: absolute; left: 0; top: 0; width: min(340px, calc(100% - 16px)); max-height: calc(100% - var(--s3-under, 0px) - 16px); overflow: auto; z-index: 6;
 	display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-3) var(--sp-3) calc(var(--sp-3) + 2px);
 	border: var(--rule); border-left: 2px solid var(--accent); border-radius: var(--r-sm); background: var(--canvas);
 	animation: s3-unfurl var(--dur-2, 240ms) var(--ease) both; transform-origin: 0 0; }
@@ -212,7 +216,7 @@ html[data-theme="atlas"] { --compare: #d43691; --lane-management: var(--cat-6); 
 .s3-fold[aria-expanded="true"] { border-color: var(--ink-2); color: var(--ink); }
 .s3-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; z-index: 3; }
 /* (re-review N1) placed by script below the toolbar stack (fillFoldList); its height leaves room under it (--s3-under) */
-.s3-fold-list { position: absolute; left: 0; top: 0; z-index: 5; display: grid; gap: 2px; max-height: calc(100% - var(--s3-under, 0px) - 16px); max-width: min(380px, calc(100% - 16px)); overflow: auto;
+.s3-fold-list { position: absolute; left: 0; top: 0; z-index: 6; display: grid; gap: 2px; max-height: calc(100% - var(--s3-under, 0px) - 16px); max-width: min(380px, calc(100% - 16px)); overflow: auto;
 	padding: var(--sp-2); border: var(--rule); border-radius: var(--r-sm); background: var(--canvas); font-family: var(--font-mono); font-size: 10.5px; }
 .s3-fold-list[hidden] { display: none; }
 .s3-fold-item { display: grid; justify-items: start; gap: 0; padding: 2px 6px; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
@@ -287,15 +291,24 @@ html[data-motion="off"] .s3-plate { transition: none; }
 /* The list: the scene's text equivalent, a hairline panel over the stage's left edge under the toolbar, with its own scroll. Rows are
    the guests (name, power, reading and age, issue) in tabular figures; the selected guest's row carries the selection's mint rule (mint
    is selection and focus only). It unfurls over --motion-2 (at once under reduced motion: the tokens). */
-/* (re-review N1) docked under the toolbar STACK (--s3-under, scene3d.js syncUnder: the bar, the freshness strip and the focus row, which
-   are drawn over it), 4 px below it; 12 px kept at the bottom */
-.s3-list { position: absolute; left: var(--sp-3); top: calc(var(--s3-under, 40px) + 4px); z-index: 4; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: var(--sp-2);
-	width: min(460px, calc(100% - 24px)); max-height: calc(100% - var(--s3-under, 40px) - 16px); padding: var(--sp-2) var(--sp-3) var(--sp-3);
+/* (re-review N1) docked right under the bar (--s3-under, scene3d.js syncUnder: 1 px below it, so 44 px from the top for the usual 43 px
+   bar, as before the fix wave), drawn over the freshness strip and the focus row that hang there (the lead's ruling, option 3); 12 px kept
+   at the bottom (max-height 100% - 56 px for that bar, as before) */
+.s3-list { position: absolute; left: var(--sp-3); top: calc(var(--s3-under, 43px) + 1px); z-index: 6; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: var(--sp-2);
+	width: min(460px, calc(100% - 24px)); max-height: calc(100% - var(--s3-under, 43px) - 13px); padding: var(--sp-2) var(--sp-3) var(--sp-3);
 	border: var(--rule); border-radius: var(--r-sm); background: color-mix(in srgb, var(--canvas) 92%, transparent); backdrop-filter: blur(8px);
 	animation: s3-unfurl var(--motion-2, 320ms) var(--motion-ease, ease-out) both; transform-origin: 0 0; }
 .s3-list[hidden] { display: none; }
 .s3-list-head { display: flex; align-items: center; gap: var(--sp-2); }
 .s3-list-count { flex: 1; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+/* (re-review N1, the lead's ruling) the urgent count in the list's head, in the urgent chip's style (shell.css .env-urgent): the open list may
+   cover the chip, so its count shows here too while the chip shows */
+.s3-list-urgent { display: inline-flex; align-items: center; flex: none; height: 22px; padding: 0 8px 0 7px; border: 1px solid color-mix(in srgb, var(--error) 55%, transparent);
+	border-radius: var(--r-full, 999px); background: color-mix(in srgb, var(--error) 12%, var(--canvas)); color: var(--ink); font-family: var(--font-mono); font-size: 10.5px; white-space: nowrap; }
+.s3-list-urgent[hidden] { display: none; }
+.s3-list-urgent::before { content: ""; flex: none; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--error); }
+.s3-list-urgent .n { font-weight: 700; font-variant-numeric: tabular-nums; color: var(--error); }
+.s3-list-urgent .w { margin-left: 0.4em; }
 .s3-list-q { width: 100%; height: 28px; padding: 0 var(--sp-2); border: var(--rule); border-radius: var(--r-xs); background: var(--canvas); color: var(--ink);
 	font-family: var(--font-mono); font-size: 11px; }
 .s3-list-q:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
@@ -338,7 +351,7 @@ html[data-motion="off"] .s3-lbl { transition: none; }
    words with × to stop showing connections (Esc does the same on the map), then the urgent chip's slot (shell.js). It hangs under the
    first row's right end (absolute: that row's layout is untouched; the host's plate keeps the top left), on the same translucent canvas,
    and scene3d.js onFrame keeps every label out from under it. */
-.s3-focusrow { position: absolute; right: 0; top: 100%; max-width: calc(100% - 16px); display: flex; align-items: center; gap: var(--sp-3); min-width: 0; padding: var(--sp-1) var(--sp-3);
+.s3-focusrow { position: absolute; right: 0; top: var(--s3-bar, 43px); z-index: 5; max-width: calc(100% - 16px); display: flex; align-items: center; gap: var(--sp-3); min-width: 0; padding: var(--sp-1) var(--sp-3);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-right: 0; border-bottom-left-radius: var(--r-sm); pointer-events: none; }
 .s3-focusrow .env-urgent-list { left: auto; right: 0; }
 .s3-focusrow > * { pointer-events: auto; }
