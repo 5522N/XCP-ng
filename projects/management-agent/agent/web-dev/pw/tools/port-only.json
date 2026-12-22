@@ -237,6 +237,12 @@
       "why": "Atlas phase 3 fix wave re-review N3: syncOverflow put the focus back only on a control that still showed, so one moved into the closed menu left it on the body" },
     { "project": "3d", "spec": "3d/fw-18-focus-aria.spec.mjs", "count": 1,
       "name": "FW 18 (re-review N7): the compare picker's combobox says aria-expanded 'false' while the picker is hidden, 'true' while a pick shows it, and 'false' again after Esc",
-      "why": "Atlas phase 3 fix wave re-review N7: the picker's search field said aria-expanded true at all times" }
+      "why": "Atlas phase 3 fix wave re-review N7: the picker's search field said aria-expanded true at all times" },
+    { "project": "3d", "spec": "3d/fw-19-reads-per-guest.spec.mjs", "count": 1,
+      "name": "FW 19 (re-review N5): one guest's failed vm-stats read makes that guest alone say 'not read'; the other running guests with no sample in force say 'no sample'",
+      "why": "Atlas phase 3 fix wave re-review N5: statsFailSince was global, so one guest's failed read relabelled every sample-less guest" },
+    { "project": "3d", "spec": "3d/fw-19-reads-per-guest.spec.mjs", "count": 1,
+      "name": "FW 19 (re-review N5): a guest whose last vm-stats read worked but was empty never says 'not read', even while the reads fail for two other guests (which do, as does a guest not read since)",
+      "why": "Atlas phase 3 fix wave re-review N5: a guest whose own read succeeded empty said 'not read' during another guest's failure" }
   ]
 }
