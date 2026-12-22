@@ -525,6 +525,9 @@
       "why": "R14-1 (Codex 014-01): the pinned urgent count neither lets content show above it nor covers the panel's own heading" },
     { "project": "3d", "spec": "3d/r14-01-count.spec.mjs", "count": 1,
       "name": "R14-1 (Codex 014-01): 720 x 450 @2 (200 %): the pinned head of a guest card and of a fold list lies flush with the panel's top edge, at rest and scrolled to the end, and at rest it covers none of the content",
-      "why": "R14-1 (Codex 014-01): the pinned urgent count neither lets content show above it nor covers the panel's own heading" }
+      "why": "R14-1 (Codex 014-01): the pinned urgent count neither lets content show above it nor covers the panel's own heading" },
+    { "project": "3d", "spec": "3d/r14-02-walk.spec.mjs", "count": 1,
+      "name": "R14-2 (Codex 014-02): 1120 x 768, a fold list open and the keyboard on the backups label: when a guest's new sample refills and moves the list, the label is clear of it in the same step, not one frame later",
+      "why": "R14-2 (Codex 014-02): a panel that a sample refills never covers the focused label, not even until the next frame" }
   ]
 }

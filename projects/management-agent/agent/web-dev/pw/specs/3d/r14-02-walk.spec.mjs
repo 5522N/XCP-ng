@@ -13,7 +13,7 @@
 // And over the whole circuit: the selection and the camera are as they were, the map's stage was never scrolled inside itself, the stage
 // and the surface's own controls were reached, and if the surface closed by itself the focus survived that. The detail gives the distinct
 // guests reached (labels and fold groups' guests apart), so a walk made clean by taking guests out of it shows.
-import { mockChecks } from "../../lib/s3.mjs";
+import { test as base, mockChecks } from "../../lib/s3.mjs";
 import { J, until, R14_VIEWS, SURFACES, PANEL, isOpen, surfaceWithFault, testFor } from "./r14-helpers.mjs";
 import { appendFileSync } from "node:fs";
 
@@ -93,3 +93,19 @@ for (const view of R14_VIEWS) {
 		}
 	});
 }
+
+// (found by this round's own full gate: 1 walk in 60 read "backups" as covered for one reading) A vm-stats sample rewrites a folded guest's
+// line, the open list grows and moves over the focused label, and only the next frame seated the label again. Read at the microtask after
+// each change of the list, which is before any frame: it does not depend on when a reading happens to fall.
+const STEP = `R14-2 (Codex 014-02): 1120 x 768, a fold list open and the keyboard on the backups label: when a guest's new sample refills and moves the list, the label is clear of it in the same step, not one frame later`;
+base("R14-2: the list moves under a focused label", mockChecks(STEP), async ({ s3, check }) => {
+	base.setTimeout(120_000);
+	const { ev, wait } = s3, st = await surfaceWithFault(s3, R14_VIEWS[2], "fold");
+	await ev(`(() => { const L = document.querySelector("#s3-fold-list"), a = document.querySelector('.s3-lbl[data-key="c:backups"]'), R = (e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom].map(Math.round); };
+		window.__r14m = []; a.focus({ preventScroll: true }); let last = R(L).join();
+		new MutationObserver(() => { const q = R(L), r = R(a); if (q.join() === last || L.hidden) return; last = q.join(); window.__r14m.push({ list: q, label: r, on: document.activeElement === a, over: r[0] < q[2] && r[2] > q[0] && r[1] < q[3] && r[3] > q[1] }); }).observe(L, { attributes: true, childList: true, subtree: true });
+		return true; })()`);
+	// (one guest is sampled every 10 s, in the scene's own order: the first folded one comes round after about 20 s)
+	const moves = await until(wait, async () => { const m = JSON.parse(await ev(`JSON.stringify(window.__r14m)`)); return m.length ? m : null; }, 60_000, 250);
+	check(STEP, st.open && Boolean(moves?.length) && moves.every((m) => m.on && !m.over), J(moves));
+});
