@@ -153,6 +153,21 @@
       "why": "fix wave item 6 (Codex 010-03): readingFor returned early when the main series was missing, dropping a valid second direction" },
     { "project": "3d", "spec": "3d/fw-07-nic.spec.mjs", "count": 1,
       "name": "FW 7 (010-02, M4): the pulled lane's NIC note and the Inspector name each interface by its reported device ('nic 0', 'nic 3'), a missing number 'nic ?', never device + 1 or a position: non-contiguous, reordered and missing numbers, and the two agree pair for pair",
-      "why": "Atlas phase 3 final fix wave item 7 (Codex 010-02, final review M4, Task 10 review M2): the note said 'NIC 1' for the Inspector's 'nic 0' (device + 1) and numbered a NIC with no device by its position" }
+      "why": "Atlas phase 3 final fix wave item 7 (Codex 010-02, final review M4, Task 10 review M2): the note said 'NIC 1' for the Inspector's 'nic 0' (device + 1) and numbered a NIC with no device by its position" },
+    { "project": "3d", "spec": "3d/fw-08-fit.spec.mjs", "count": 1,
+      "name": "FW 8 (I1, 010-04, M9, M10): 1440 x 900 full width, fresh preferences, the band shown and at full height: every map control reachable by pointer and by keyboard (on the bar or in its overflow menu), the legend closed at first where the stage is constrained and closable by pointer and keyboard, the legend and Layers never sharing an area in either order, the host's plate clear of the lane labels",
+      "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 1440 x 900 full width" },
+    { "project": "3d", "spec": "3d/fw-08-fit.spec.mjs", "count": 1,
+      "name": "FW 8 (I1, 010-04, M9, M10): 1440 x 900 dock open, fresh preferences, the band shown and at full height: every map control reachable by pointer and by keyboard (on the bar or in its overflow menu), the legend closed at first where the stage is constrained and closable by pointer and keyboard, the legend and Layers never sharing an area in either order, the host's plate clear of the lane labels",
+      "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 1440 x 900 dock open" },
+    { "project": "3d", "spec": "3d/fw-08-fit.spec.mjs", "count": 1,
+      "name": "FW 8 (I1, 010-04, M9, M10): 1280 x 800 dock open, fresh preferences, the band shown and at full height: every map control reachable by pointer and by keyboard (on the bar or in its overflow menu), the legend closed at first where the stage is constrained and closable by pointer and keyboard, the legend and Layers never sharing an area in either order, the host's plate clear of the lane labels",
+      "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 1280 x 800 dock open" },
+    { "project": "3d", "spec": "3d/fw-08-fit.spec.mjs", "count": 1,
+      "name": "FW 8 (I1, 010-04, M9, M10): 1120 x 768, fresh preferences, the band shown and at full height: every map control reachable by pointer and by keyboard (on the bar or in its overflow menu), the legend closed at first where the stage is constrained and closable by pointer and keyboard, the legend and Layers never sharing an area in either order, the host's plate clear of the lane labels",
+      "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 1120 x 768" },
+    { "project": "3d", "spec": "3d/fw-08-fit.spec.mjs", "count": 1,
+      "name": "FW 8 (I1, 010-04, M9, M10): 720 x 450 @2 (200 %), fresh preferences, the band shown and at full height: every map control reachable by pointer and by keyboard (on the bar or in its overflow menu), the legend closed at first where the stage is constrained and closable by pointer and keyboard, the legend and Layers never sharing an area in either order, the host's plate clear of the lane labels",
+      "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 720 x 450 @2 (200 %)" }
   ]
 }
