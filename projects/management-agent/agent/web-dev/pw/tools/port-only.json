@@ -510,6 +510,15 @@
       "why": "R14-3 (Codex 014-03): the fleet strip and table repaint on every fleet read that lands, with no request of their own" },
     { "project": "3d", "spec": "3d/r14-03-fleet.spec.mjs", "count": 1,
       "name": "R14-3 (Codex 014-03): with the table not on show a read paints nothing in it, and brought back it is right at once, before any new read answers",
-      "why": "R14-3 (Codex 014-03): the fleet strip and table repaint on every fleet read that lands, with no request of their own" }
+      "why": "R14-3 (Codex 014-03): the fleet strip and table repaint on every fleet read that lands, with no request of their own" },
+    { "project": "3d", "spec": "3d/r14-04-text.spec.mjs", "count": 1,
+      "name": "R14-4 (Codex 014-04): 1120 x 768: with the legend open, with a lane pulled, and with both, the freshness line, the focus row and the legend never lie over each other's text, and \"as of HH:MM:SS\" stays readable",
+      "why": "R14-4 (Codex 014-04): the freshness line, the focus row and the legend never lie over each other" },
+    { "project": "3d", "spec": "3d/r14-04-text.spec.mjs", "count": 1,
+      "name": "R14-4 (Codex 014-04): 720 x 450 @2 (200 %): with the legend open, with a lane pulled, and with both, the freshness line, the focus row and the legend never lie over each other's text, and \"as of HH:MM:SS\" stays readable",
+      "why": "R14-4 (Codex 014-04): the freshness line, the focus row and the legend never lie over each other" },
+    { "project": "3d", "spec": "3d/r14-04-text.spec.mjs", "count": 1,
+      "name": "R14-4 (Codex 014-04): Chrome page zoom 200 %: with the legend open, with a lane pulled, and with both, the freshness line, the focus row and the legend never lie over each other's text, and \"as of HH:MM:SS\" stays readable",
+      "why": "R14-4 (Codex 014-04): the freshness line, the focus row and the legend never lie over each other" }
   ]
 }
