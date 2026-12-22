@@ -6,7 +6,8 @@
 // hook for any action (hooks only READ the state and set up the fixture):
 //   pointer   the Layers box's "Compare with…" (a real click) shows a guest PICKER in the box: a search field and a list of guests
 //             keyed by uuid, the shared name told apart; typing "db" and clicking the ORIGINAL db-01's entry compares with it
-//   armed     with the pick armed again, a click on a lane's label on the map opens no card, and the pick stays armed
+//   armed     with the pick armed again, a click on a lane's label on the map (at 200 %, where none may be on show beside the picker: a
+//             component's label, the same route) opens no card, and the pick stays armed
 //   cancel    Esc ends the pick; the comparison is unchanged
 //   keyboard  Enter on "Compare with…" puts the focus in the picker's search field; typing "db", ArrowDown, Enter compares with the
 //             OTHER guest named db-01 (the second entry, by uuid)
@@ -47,6 +48,8 @@ for (const view of [VIEWS.full1440, VIEWS.z200]) {
 			await until(wait, async () => (await ev(`document.body.dataset.band`)) === "full" || null, 3000); await wait(1200);
 			await ev(`(document.querySelector("#tab-3d")?.scrollIntoView({ block: "start" }), true)`);
 			const at = await s3.blockAt("web-01"); if (at) await s3.click(at.x, at.y); await wait(600);
+			// (the click also opened web-01's card: closed with its own ×, so a card a lane click might open would show)
+			await ev(`(document.querySelector("#s3-card:not([hidden]) .s3-close, #s3-card:not([hidden]) [aria-label^='Close']")?.click(), true)`); await wait(300);
 			await ev(`(() => { const p = document.querySelector("#prompt"); if (p) { p.value = "a draft the pick must not touch"; p.dispatchEvent(new Event("input", { bubbles: true })); } return true; })()`);
 			await ev(`(document.getElementById("s3-stage").focus({ preventScroll: true }), true)`); await s3.key("y"); await wait(1200);
 			const s0 = await st();
@@ -64,9 +67,10 @@ for (const view of [VIEWS.full1440, VIEWS.z200]) {
 			const p3 = await st(); log.p3 = { pair: p3.pair, pick: p3.pick, title: p3.title };
 			const pointerOk = log.compareClicked && p1.pick === true && Array.isArray(p1.picker) && p1.picker.length >= 3 && fieldOk && dbs.length === 2 && dbs[0].label !== dbs[1].label
 				&& optClicked && p3.pair?.b === uDb && p3.pick === false && same(p3);
-			// armed: a click on a lane's label opens no card, the pick stays armed
+			// armed: a click on a lane's label opens no card, the pick stays armed (at 200 % the picker in the Layers box covers most of the
+			// short stage and no lane label may be on show: then a component's label, the host's, which takes the same route)
 			await clickSel("#s3-layers-compare");
-			const lane = await ev(`JSON.stringify((() => { for (const l of document.querySelectorAll("#s3-labels .s3-lbl.lane")) { if (l.classList.contains("hid") || !l.getClientRects().length) continue; const r = l.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, hit = document.elementFromPoint(x, y); if (hit && (hit === l || l.contains(hit)) && x > 0 && y > 0 && x < innerWidth && y < innerHeight) return { x, y, key: l.dataset.key }; } return null; })())`);
+			const lane = await ev(`JSON.stringify((() => { for (const l of [...document.querySelectorAll("#s3-labels .s3-lbl.lane"), ...document.querySelectorAll("#s3-labels .s3-lbl.comp")]) { if (l.classList.contains("hid") || !l.getClientRects().length) continue; const r = l.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, hit = document.elementFromPoint(x, y); if (hit && (hit === l || l.contains(hit)) && x > 0 && y > 0 && x < innerWidth && y < innerHeight) return { x, y, key: l.dataset.key }; } return null; })())`);
 			const ln = JSON.parse(lane);
 			if (ln) { await s3.page.mouse.click(ln.x, ln.y); await wait(500); }
 			const a1 = await st(); log.armed = { lane: ln?.key ?? null, card: a1.card, pick: a1.pick };
