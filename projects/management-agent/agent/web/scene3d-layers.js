@@ -150,7 +150,9 @@ export function readingFor(plate, source, uuid, row, mapSample, now, ctx = {}) {
 	if (plate.second) {
 		// the same minute and the same coverage: the old words, byte for byte (the main's time and coverage then hold for both)
 		const same = tOk && hhmm(t.newest.at) === hhmm(at) && t.coverage === s.coverage && slotsOf(t) === slotsOf(s);
-		second = tOk ? (same ? valueWords(plate.key, t.newest.value, row, "second") : ownWords()) : `${tName} ${t && t.state === "not-read" ? "not read" : "no sample"}`;
+		// (R13-7, the converse of 010-03) a second direction with no value is named as the main would be in the same state: absent from the
+		// answer or a failed read is "not read", an empty series the empty words (before: "no sample" for both, which hid a failed read)
+		second = tOk ? (same ? valueWords(plate.key, t.newest.value, row, "second") : ownWords()) : `${tName} ${!t || t.state === "not-read" ? "not read" : emptyWords(row)}`;
 		secondLast = tOk && !same;
 	}
 	return done({
