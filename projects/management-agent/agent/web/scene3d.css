@@ -127,7 +127,8 @@
 .s3-tip[hidden] { display: none; }
 
 /* The unfurled card: a hairline panel with the lime rule of the selected component. */
-.s3-card { position: absolute; left: 0; top: 0; width: min(340px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto; z-index: 5;
+/* (re-review N1) its height leaves room under the toolbar stack (--s3-under: scene3d.js syncUnder), which placeCard keeps it below */
+.s3-card { position: absolute; left: 0; top: 0; width: min(340px, calc(100% - 16px)); max-height: calc(100% - var(--s3-under, 0px) - 16px); overflow: auto; z-index: 5;
 	display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-3) var(--sp-3) calc(var(--sp-3) + 2px);
 	border: var(--rule); border-left: 2px solid var(--accent); border-radius: var(--r-sm); background: var(--canvas);
 	animation: s3-unfurl var(--dur-2, 240ms) var(--ease) both; transform-origin: 0 0; }
@@ -154,6 +155,10 @@ html[data-motion="off"] .s3-lbl { transition: none; }
 .s3-issues { display: flex; flex-wrap: wrap; gap: 4px; }
 .s3-p { margin: 0; font-size: var(--body-sm-size); color: var(--ink-2); line-height: 1.4; }
 .s3-acts { flex-wrap: wrap; gap: var(--sp-2); }
+/* (re-review N1, found by fw-17) the card's buttons are a ".row tight" (app.css), whose flex-wrap: nowrap outranks the line above: the
+   one row ("open in inspector", "ask the agent", "show connections") was wider than the card, so the card's grid track grew past its
+   width and its header's × lay beyond the right edge, clipped out of sight. Matched on all three classes so the wrap holds. */
+.row.tight.s3-acts { flex-wrap: wrap; }
 .s3-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 
 /* Narrow panels: two legend columns (the legend button still works); the label and motion switches step aside. */
@@ -206,7 +211,8 @@ html[data-theme="atlas"] { --compare: #d43691; --lane-management: var(--cat-6); 
 .s3-fold[hidden] { display: none; }
 .s3-fold[aria-expanded="true"] { border-color: var(--ink-2); color: var(--ink); }
 .s3-fold:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; z-index: 3; }
-.s3-fold-list { position: absolute; left: 0; top: 0; z-index: 5; display: grid; gap: 2px; max-height: calc(100% - 16px); max-width: min(380px, calc(100% - 16px)); overflow: auto;
+/* (re-review N1) placed by script below the toolbar stack (fillFoldList); its height leaves room under it (--s3-under) */
+.s3-fold-list { position: absolute; left: 0; top: 0; z-index: 5; display: grid; gap: 2px; max-height: calc(100% - var(--s3-under, 0px) - 16px); max-width: min(380px, calc(100% - 16px)); overflow: auto;
 	padding: var(--sp-2); border: var(--rule); border-radius: var(--r-sm); background: var(--canvas); font-family: var(--font-mono); font-size: 10.5px; }
 .s3-fold-list[hidden] { display: none; }
 .s3-fold-item { display: grid; justify-items: start; gap: 0; padding: 2px 6px; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--ink); text-align: left; cursor: pointer; font: inherit; }
@@ -281,8 +287,10 @@ html[data-motion="off"] .s3-plate { transition: none; }
 /* The list: the scene's text equivalent, a hairline panel over the stage's left edge under the toolbar, with its own scroll. Rows are
    the guests (name, power, reading and age, issue) in tabular figures; the selected guest's row carries the selection's mint rule (mint
    is selection and focus only). It unfurls over --motion-2 (at once under reduced motion: the tokens). */
-.s3-list { position: absolute; left: var(--sp-3); top: 44px; z-index: 4; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: var(--sp-2);
-	width: min(460px, calc(100% - 24px)); max-height: calc(100% - 56px); padding: var(--sp-2) var(--sp-3) var(--sp-3);
+/* (re-review N1) docked under the toolbar STACK (--s3-under, scene3d.js syncUnder: the bar, the freshness strip and the focus row, which
+   are drawn over it), 4 px below it; 12 px kept at the bottom */
+.s3-list { position: absolute; left: var(--sp-3); top: calc(var(--s3-under, 40px) + 4px); z-index: 4; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: var(--sp-2);
+	width: min(460px, calc(100% - 24px)); max-height: calc(100% - var(--s3-under, 40px) - 16px); padding: var(--sp-2) var(--sp-3) var(--sp-3);
 	border: var(--rule); border-radius: var(--r-sm); background: color-mix(in srgb, var(--canvas) 92%, transparent); backdrop-filter: blur(8px);
 	animation: s3-unfurl var(--motion-2, 320ms) var(--motion-ease, ease-out) both; transform-origin: 0 0; }
 .s3-list[hidden] { display: none; }

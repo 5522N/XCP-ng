@@ -135,6 +135,8 @@ const S = {
 	// (final fix wave item 3, final review I3) statsFail: the guests (scene identities) whose LAST vm-stats read failed, until a read of
 	// theirs works: with statsFailSince, what makes a guest with no sample in force say "not read" instead of "no sample"
 	statsFail: new Set(),
+	// (final fix wave re-review N1) the toolbar stack's bottom from the stage's top, px (syncUnder); null until first measured
+	under: null,
 	layout: null, prev: null, card: null, labels: new Map(), sweepTimer: 0, changes: [],
 	labelMode: loadPref("vmh-3d-labels", "auto", (v) => ["auto", "all", "off"].includes(v)),
 	// full height: the owner's choice once made (open or closed, remembered); null until then, when the stage's size decides (final fix
@@ -371,6 +373,8 @@ function mount() {
 	document.addEventListener("click", (ev) => { if (moreOpen() && !ev.target?.closest?.("#s3-more-wrap")) setMore(false); }, true);
 	bar.querySelector("#s3-more-menu").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); setMore(false); $("#s3-more")?.focus({ preventScroll: true }); } });
 	new ResizeObserver(() => syncCover()).observe(bar.querySelector("#s3-focusrow"));
+	// (re-review N1) the freshness strip hangs under the bar too: its showing, hiding or second line moves the panels' bound (syncUnder)
+	new ResizeObserver(() => syncCover()).observe(bar.querySelector("#s3-fresh"));
 	stage.addEventListener("keydown", stageKey);
 	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
 	list.addEventListener("keydown", listKey);
@@ -522,6 +526,26 @@ function syncCover() {
 	const over = rr && (!br || (rr.right > br.left && rr.left < br.right));
 	const px = `${Math.ceil(Math.max(b, over ? rr.bottom : b) - top)}px`;
 	if (host.style.getPropertyValue("--s3-top") !== px) host.style.setProperty("--s3-top", px);
+	syncUnder(bar, host);
+}
+/**
+ * (final fix wave re-review N1) The bottom of the WHOLE toolbar stack: the bar, the freshness strip (under its left end) and the focus row
+ * (under its right end, or left of the Layers box), each counted while it shows, from the stage's top. The toolbar is drawn above every
+ * stage panel (z-index 6, item 1: the urgent chip stays above the Layers box), so the panels that open near the top-left or beside a
+ * guest (the map's list, the card, a fold list) start below this line: as --s3-under on the tab body (the list's top and the panels'
+ * max-height, scene3d.css) and as S.under in px (placeCard and fillFoldList clamp their y by it, every frame, without reading layout).
+ * Unlike --s3-top it counts every hanging part over the whole width: these panels may stand anywhere along the stage.
+ * @param {Element} bar   the toolbar
+ * @param {Element} host  the tab body (the variable's owner; the stage fills it)
+ */
+function syncUnder(bar, host) {
+	const st = $("#s3-stage"), top = (st ?? host).getBoundingClientRect().top;
+	const shown = (e) => (e && !e.hidden && e.getClientRects().length ? e.getBoundingClientRect().bottom : -Infinity);
+	const under = Math.ceil(Math.max(bar.getBoundingClientRect().bottom, shown($("#s3-fresh")), shown($("#s3-focusrow"))) - top);
+	const px = `${under}px`, moved = S.under !== under;
+	S.under = under;
+	if (host.style.getPropertyValue("--s3-under") !== px) host.style.setProperty("--s3-under", px);
+	if (moved) { if (S.card) placeCard(); if (S.foldOpen) fillFoldList(S.foldOpen); }
 }
 /** The band changed (or the legend control was pressed, Layers opened or closed, the stage resized): the "full height" button and the
  *  legend follow. */
@@ -1983,7 +2007,9 @@ function fillFoldList(host) {
 	}
 	// beside the group's button, clamped inside the stage
 	const stage = $("#s3-stage"), m = /translate\((-?\d+)px, (-?\d+)px\)/.exec(gb.style.transform ?? "");
-	const x = Math.max(8, Math.min(stage.clientWidth - l.offsetWidth - 8, (m ? Number(m[1]) : 8) + gb.offsetWidth + 6)), y = Math.max(8, Math.min(stage.clientHeight - l.offsetHeight - 8, m ? Number(m[2]) : 8));
+	// (re-review N1: never above the toolbar stack's bottom, S.under, which the toolbar paints over)
+	const top = (S.under ?? 0) + 8;
+	const x = Math.max(8, Math.min(stage.clientWidth - l.offsetWidth - 8, (m ? Number(m[1]) : 8) + gb.offsetWidth + 6)), y = Math.max(top, Math.min(stage.clientHeight - l.offsetHeight - 8, m ? Number(m[2]) : 8));
 	l.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
 }
 function closeFold(refocus) {
@@ -2156,7 +2182,9 @@ function placeCard() {
 	// Beside the component, on whichever side has room; clamped inside the stage.
 	let x = p ? p.x + 18 : W - cw - 12, y = p ? p.y - 24 : 12;
 	if (x + cw > W - 8) x = p ? p.x - cw - 18 : W - cw - 12;
-	x = Math.max(8, Math.min(W - cw - 8, x)); y = Math.max(8, Math.min(H - ch - 8, y));
+	// (re-review N1) the top bound is the toolbar stack's bottom (S.under: the bar, the freshness strip and the focus row), which is drawn
+	// over the card: its head, title and × stay clear of it. The card's max-height (scene3d.css) leaves it room below that line.
+	x = Math.max(8, Math.min(W - cw - 8, x)); y = Math.max((S.under ?? 0) + 8, Math.min(H - ch - 8, y));
 	c.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
 }
 
