@@ -92,7 +92,7 @@ import { every, pageHidden, pollStamp, pollDue } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
-import { layoutScene, sceneId, pruneStats, statsReads, noteStatsRead, readsFailing, statsNotRead, pruneStatsReads, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
+import { layoutScene, sceneId, pruneStats, statsReads, noteStatsRead, statsNotRead, pruneStatsReads, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
@@ -133,8 +133,9 @@ const S = {
 	// length).
 	statsOkAt: 0, statsOn: 0, staleSig: "",
 	// (final fix wave item 3; re-review N5: per guest) the vm-stats read state (scene3d-layout.js statsReads): each guest whose LAST read
-	// failed, since when, and the run of failures since the last read that worked. It decides "not read" per guest (statsOpts), the
-	// drawing limit and "flow data stale" (readsFailing: two different guests failed in a row, never one guest's trouble alone).
+	// failed, since when, and the run of failures since the last read that worked. It decides "not read" per guest (statsOpts: another
+	// guest's failure counts only once two different guests failed in a row, readsFailing). The drawing limit and "flow data stale" age
+	// from the run's start (runSince: any failed read since the last that worked, as statsFailSince did before).
 	reads: statsReads(),
 	// (final fix wave re-review N1) the toolbar stack's bottom from the stage's top, px (syncUnder); null until first measured
 	under: null,
@@ -1292,8 +1293,8 @@ async function pollStats() {
 			for (const [n, s] of got) {
 				if (s instanceof Error) {
 					if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; }
-					// a failing read (502, a timeout): this guest says "not read" until one of its reads works (final fix wave item 3), and once
-					// two different guests fail in a row the figures on show age from the run's start (re-review N5)
+					// a failing read (502, a timeout): this guest says "not read" until one of its reads works (final fix wave item 3; per guest:
+					// re-review N5), and the figures on show age from the run's start (S.reads.runSince)
 					noteStatsRead(S.reads, n, false, Date.now());
 					continue;
 				}
@@ -1380,7 +1381,7 @@ hooks.sceneQuality = {
 	partsCap: (k) => (S.gfx?.partsCap ? S.gfx.partsCap(k) : null), // (final fix wave item 13: a test seam, the drawn-point cap)
 };
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
-const statsLimit = () => (readsFailing(S.reads, S.statsOn) ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
+const statsLimit = () => (S.reads.runSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
 /** (final fix wave item 3, final review I3; re-review N5) blockState's options for a guest (its scene identity): the drawing limit, and
  *  notRead per guest (scene3d-layout.js statsNotRead): its own last read failed, or the reads are failing as such (two different guests in
  *  a row: a guest the round has not reached since then cannot be read either), never for a guest whose last read worked with no figures.
@@ -1420,7 +1421,7 @@ function motionDrawn(r) {
 /** "no sample HH:MM": the time of the successful answer that carried no CPU, send or receive figure (Task 21). */
 const noSampleWords = (st) => `no sample ${new Date(st.at).toLocaleTimeString("en-GB").slice(0, 5)}`;
 /** Reads failing, and the newest figures past the limit: the caption's "flow data stale". */
-const flowDataStale = () => readsFailing(S.reads, S.statsOn) && Date.now() - (S.statsOkAt || S.reads.runSince) > STATS_STALE_MIN;
+const flowDataStale = () => S.reads.runSince !== null && Date.now() - (S.statsOkAt || S.reads.runSince) > STATS_STALE_MIN;
 /**
  * The host's schematic plate (Atlas phase 3 Task 3, R9-E): scene3d-host.js plateParts in rows (the word "schematic", the cage and its
  * disks, the three zones, the fans by name), every part a span with textContent only (bay ids, statuses and fan names are broker

@@ -231,6 +231,9 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 			JSON.stringify({ fails: [...t.fails], run: [...t.run] }));
 		LAY.noteStatsRead(t, "a", true, 400);
 		check("N5: a guest's own read that works clears its 'not read'", LAY.statsNotRead(t, "a", null, 3) === false && !t.fails.has("a"));
+		const v = LAY.statsReads(); LAY.noteStatsRead(v, "a", false, 10); const s1 = v.runSince; LAY.noteStatsRead(v, "b", false, 20); const s2 = v.runSince; LAY.noteStatsRead(v, "a", true, 30);
+		check("N5: the run's start (the figures' aging: the drawing limit, 'flow data stale') is set by the first failed read after one that worked, kept by later failures and cleared by a read that works",
+			s1 === 10 && s2 === 10 && v.runSince === null, JSON.stringify([s1, s2, v.runSince]));
 		const u = LAY.statsReads(); LAY.noteStatsRead(u, "gone", false, 1); LAY.noteStatsRead(u, "x", false, 2);
 		LAY.pruneStatsReads(u, [{ uuid: "x", name: "x-01" }]);
 		check("N5: a guest that left the fleet is pruned from the failures and from the run", !u.fails.has("gone") && u.fails.has("x") && !u.run.has("gone") && u.run.has("x"),
