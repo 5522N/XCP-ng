@@ -87,7 +87,7 @@
 // first step of ESC_CHAIN), and a further Esc closes Layers (its step after Show connections). Nothing moves a guest or the camera.
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
-import { fleet, loadFleet, ISSUES, resolveName } from "./model.js";
+import { fleet, loadFleet, ISSUES, resolveName, inventoryUnread, policyGuess } from "./model.js";
 import { every, pageHidden, pollStamp, pollDue } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
@@ -335,6 +335,7 @@ function mount() {
 			h("button", { type: "button", class: "btn ghost icon s3-focus-x", "aria-label": "Stop showing connections (Esc)", title: "Stop showing connections (Esc)", onclick: () => setConnections(null), text: "×" }),
 			// (Atlas phase 3 Task 10) and one to put a pulled lane back (as Esc on the map does)
 			h("button", { type: "button", class: "btn ghost icon s3-focus-x s3-lane-x", id: "s3-lane-x", hidden: true, "aria-label": "Put the lane back (Esc)", title: "Put the lane back (Esc)", onclick: () => setLane(null), text: "×" })),
+		unreadNote("s3-unread"),
 		h("span", { class: "s3-urgent-slot", id: "s3-urgent-slot" }));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: true, role: "region", "aria-label": "Legend" },
 		// (final fix wave item 8) the legend closes from itself too, by pointer and by keyboard, wherever the toolbar's control is
@@ -363,7 +364,7 @@ function mount() {
 			// (re-review N1, the lead's ruling) the urgent count, in the chip's style: the open list is drawn over the focus row, so it may
 			// cover the urgent chip; the count stays on show here while the chip shows (syncUrgentReps)
 			// (R13-1, Codex 013-01) and it is OPERABLE: a button that opens the chip's list (urgentRep)
-			urgentRep("s3-list-urgent"),
+			urgentRep("s3-list-urgent"), unreadNote("s3-list-unread"),
 			h("button", { type: "button", class: "btn ghost icon s3-close", "aria-label": "Close the list (Esc)", onclick: () => toggleList(false, true), text: "×" })),
 		h("input", { type: "search", class: "s3-list-q", id: "s3-list-q", placeholder: "filter: name, power, reading, issue", "aria-label": "Filter the guests", "aria-controls": "s3-list-table", autocomplete: "off", spellcheck: "false" }),
 		h("div", { class: "s3-list-scroll" }, h("table", { class: "s3-list-table", id: "s3-list-table" },
@@ -375,7 +376,7 @@ function mount() {
 	S.reps = { card: urgentRep("s3-card-urgent"), fold: urgentRep("s3-fold-urgent") };
 	// (R14-1, Codex 014-01) each in a PINNED head: a strip that stays at the panel's top while the panel scrolls under it (scene3d.css
 	// .s3-pin, sticky), so the count never scrolls away with the content; it takes no room while there is nothing urgent to count
-	S.pins = Object.fromEntries(Object.entries(S.reps).map(([k, rep]) => [k, h("div", { class: "s3-pin", hidden: true }, rep)]));
+	S.pins = Object.fromEntries(Object.entries(S.reps).map(([k, rep]) => [k, h("div", { class: "s3-pin", hidden: true }, rep, unreadNote(`s3-${k}-unread`))]));
 	body.replaceChildren(stage, bar, fresh, focusRow, legend, changes, list,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
@@ -425,6 +426,8 @@ function mount() {
 	// "vmh:shared" (Atlas Task 4): a shared read (runtime.js) or the fleet job (app.js) has new data: redraw from the copies, no request.
 	document.addEventListener("vmh:shared", () => { if (S.gfx && S.drawn && visible()) refresh(false, "none").catch(() => {}); });
 	// (Atlas phase 3 Task 5) the fleet table repainted (its filter or its rows may have changed): re-apply the focus, no request
+	// (R14-5: in the capture phase, so before shell.js hides the chip on the same notice: the statement takes a focus the chip is about to drop)
+	document.addEventListener("vmh:fleet-view", () => { if (S.mounted) syncUnread(true); }, true);
 	document.addEventListener("vmh:fleet-view", () => { if (S.mounted) applyFocus(); }); // (fix round 1, I1: not only once drawn)
 	// The scene's tick: a job of the console's one scheduler (poll.js). Its own sources when due and one guest's vm-stats; on
 	// becoming visible ({ wake }) its own sources at once.
@@ -693,15 +696,19 @@ function applyFocus() {
 		// (final fix wave item 1) Layers in words: the guest it is open on (the row's name, else the last name Layers knew)
 		const layersName = f.modes.includes("layers") ? (fleet.byUuid.get(S.layers.pair?.a)?.name ?? S.lp.names.get(S.layers.pair?.a) ?? "a guest") : null;
 		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", laneName !== null ? `lane ${laneName} pulled forward` : "", layersName !== null ? `layers on ${layersName}` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
-		const row = $("#s3-focusrow"); if (row && row.hidden !== !f.active) { row.hidden = !f.active; S.gfx?.kick(); } // (the labels' top bound moves)
+		const show = f.active || Boolean(inventoryUnread()); // (R14-5: the row also carries "inventory not read", with or without a focus mode)
+		const row = $("#s3-focusrow"); if (row && row.hidden !== !show) { row.hidden = !show; S.gfx?.kick(); } // (the labels' top bound moves)
+		if (line.hidden !== !f.active) line.hidden = !f.active;
 		const t = line.querySelector(".s3-focus-t"); if (t && t.textContent !== `focus · ${words.join(" · ")}`) t.textContent = `focus · ${words.join(" · ")}`;
 		const x = line.querySelector("button"); if (x) x.hidden = !connRow;
 		const lx = $("#s3-lane-x"); if (lx) lx.hidden = laneName === null;
 	}
 	syncNicNotes(f);
+	const held = syncUnread(true);
 	const sig = JSON.stringify([f.active, f.outside.map((u) => [u.id, u.issue, u.name])]);
 	if (sig !== S.focusSig) { S.focusSig = sig; document.dispatchEvent(new Event("vmh:focus")); }
 	syncUrgentReps(f);
+	syncUnread(false, held);
 	syncCovered();
 }
 /**
@@ -715,6 +722,7 @@ function applyFocus() {
  */
 function syncUrgentReps(f = S.focus) {
 	if (!f) return;
+	const none = Boolean(inventoryUnread()); // (R14-5: the pinned head then holds the statement instead)
 	const n = f.active ? f.outside.length : 0;
 	const words = `${n} urgent outside focus`;
 	const title = `Urgent guests the focus dims or filters out: ${f.outside.map((x) => x.name).join(", ")}. Press to list them, as the toolbar's urgent chip does.`;
@@ -722,12 +730,45 @@ function syncUrgentReps(f = S.focus) {
 	for (const el of [$("#s3-list-urgent"), S.reps?.card, S.reps?.fold]) {
 		if (!el) continue;
 		if (el.hidden !== (n === 0)) el.hidden = n === 0;
-		const pin = el.closest(".s3-pin"); if (pin && pin.hidden !== (n === 0)) pin.hidden = n === 0; // (R14-1: its strip with it)
+		const pin = el.closest(".s3-pin"); if (pin && pin.hidden !== (n === 0 && !none)) pin.hidden = n === 0 && !none; // (R14-1: its strip with it)
 		if (!n) continue;
 		if (el.textContent !== words) el.replaceChildren(h("span", { class: "n", text: String(n) }), h("span", { class: "w", text: " urgent outside focus" }));
 		if (el.title !== title) el.title = title;
 		if (el.getAttribute("aria-label") !== label) el.setAttribute("aria-label", label);
 	}
+}
+/** (R14-5) One copy of the statement that the inventory was not read (syncUnread fills and shows it): words, not a control. */
+const unreadNote = (id) => h("span", { class: "s3-unread", id, tabindex: "-1", hidden: true }, h("span", { class: "g", "aria-hidden": "true", text: "△" }), h("span", { class: "w" }));
+/** The statement beside each place the urgent count can stand: the chip and the row's note, then the panels' repeats and theirs. */
+const UNREAD_PAIRS = [["#env-urgent-wrap", "#s3-unread"], ["#s3-list-urgent", "#s3-list-unread"], ["#s3-card-urgent", "#s3-card-unread", "card"], ["#s3-fold-urgent", "#s3-fold-unread", "fold"]];
+/** A statement's element: a closed card's or fold list's pinned head is not in the document, but is kept (S.pins). */
+const unreadEl = (note, pin) => (pin ? S.pins?.[pin] : document)?.querySelector(note) ?? null;
+/**
+ * (R14-5) While the inventory is not read (model.js inventoryUnread, the table's own rule) every urgent guest is unknown: they all come from
+ * it. So the count is not 0 and does not just vanish: this statement stands in its place, in the row and in each panel's head. Called twice
+ * by applyFocus, round the chip's and the repeats' own update, so that the keyboard is never on something that has just gone: `before` shows
+ * the statements and takes the focus from a count about to go; after it, they hide on a good read and give the focus back to the count,
+ * else to the map.
+ * @param {boolean} before  the first call
+ * @param {string|null} held  what the first call returned: the count to give the focus back to
+ */
+function syncUnread(before, held = null) {
+	const u = inventoryUnread(), a = document.activeElement;
+	if (before && u) for (const [count, note, pin] of UNREAD_PAIRS) {
+		const el = unreadEl(note, pin); if (!el) continue;
+		const words = `inventory ${u.words} · guest faults unknown`, w = el.querySelector(".w");
+		if (w.textContent !== words) w.textContent = words;
+		if (el.title !== u.why) el.title = u.why;
+		el.hidden = false;
+		if (pin) S.pins[pin].hidden = false;
+		if (a?.closest?.(count)) el.focus({ preventScroll: true });
+	}
+	if (before) return u ? null : UNREAD_PAIRS.find(([, note]) => a?.matches?.(note))?.[0] ?? null;
+	if (u) return null;
+	const to = held === "#env-urgent-wrap" ? $("#env-urgent") : held ? document.querySelector(held) : null;
+	if (held) (to && !to.hidden ? to : $("#s3-stage"))?.focus({ preventScroll: true });
+	for (const [, note, pin] of UNREAD_PAIRS) { const el = unreadEl(note, pin); if (el && !el.hidden) el.hidden = true; }
+	return null;
 }
 /**
  * (R13-1) A repeated urgent count: a button in the chip's style that opens the chip's list. shell.js owns that list and its disclosure;
@@ -1687,9 +1728,9 @@ function vmState(r, laneKind) {
 	const look = blockState(r, st, Date.now(), S.metric, statsOpts(sceneId(r)));
 	S.looks.set(sceneId(r), look);
 	const laneRole = `lane-${laneKind ?? "none"}`;
-	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, memFrac, vcpus: r.vcpus, laneRole,
+	const s = { power: r.power, unread: Boolean(r.unread), sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, memFrac, vcpus: r.vcpus, laneRole,
 		look: { fill: look.fill, missing: look.missing, halted: look.halted, faultLevel: look.fault?.level ?? null } };
-	s.sig = JSON.stringify([s.power, s.sandbox, s.xo, issue, laneRole, look.fill === null ? null : Math.round(look.fill * 200), look.missing, look.halted, s.look.faultLevel, memFrac === null ? null : Math.round(memFrac * 50)]);
+	s.sig = JSON.stringify([s.power, s.unread, s.sandbox, s.xo, issue, laneRole, look.fill === null ? null : Math.round(look.fill * 200), look.missing, look.halted, s.look.faultLevel, memFrac === null ? null : Math.round(memFrac * 50)]);
 	return s;
 }
 function compState() {
@@ -1793,7 +1834,11 @@ function draw(initial) {
 /** Changes since the last draw: announced to screen readers and listed briefly in the corner. */
 function announce(states) {
 	// States are keyed by scene id (uuid); messages name the VM (a removed VM's name comes from the previous round).
-	const prev = S.prev; S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, issue: s.issue, name: S.rowBySid.get(k)?.name ?? k }]));
+	// (R14-5) An inventory that was not read says nothing about a guest's issue: the last KNOWN one is kept (undefined: never known), so the
+	// failure announces no recovery, the next good read announces no old fault as new, and what really changed meanwhile is said then. The
+	// failure and the recovery of the read itself are one line each.
+	const prev = S.prev, u = inventoryUnread(), wasUnread = S.prevUnread ?? null; S.prevUnread = u?.words ?? null;
+	S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, issue: s.unread ? prev?.get(k)?.issue : s.issue, name: S.rowBySid.get(k)?.name ?? k }]));
 	if (!prev) return;
 	const msgs = [], nm = (k) => S.rowBySid.get(k)?.name ?? prev.get(k)?.name ?? k;
 	for (const [k, s] of states) {
@@ -1801,10 +1846,11 @@ function announce(states) {
 		if (!p) msgs.push([nm(k), "appeared", "info"]);
 		else {
 			if (p.power !== s.power) msgs.push([nm(k), s.power.toLowerCase(), s.power === "Running" ? "ok" : "warn"]);
-			if (p.issue !== s.issue) msgs.push([nm(k), s.issue ? WORD[s.issue] : "issue cleared", s.issue ? "bad" : "ok"]);
+			if (!s.unread && p.issue !== undefined && p.issue !== s.issue) msgs.push([nm(k), s.issue ? WORD[s.issue] : "issue cleared", s.issue ? "bad" : "ok"]);
 		}
 	}
 	for (const k of prev.keys()) if (!states.has(k)) msgs.push([nm(k), "removed", "muted"]);
+	if ((u?.words ?? null) !== wasUnread) msgs.unshift(u ? ["inventory", u.words, "warn"] : ["inventory", "read again", "ok"]);
 	if (!msgs.length) return;
 	const t = new Date().toLocaleTimeString("en-GB").slice(0, 5);
 	$("#s3-live").textContent = msgs.map(([k, w]) => `${k} ${w}`).join("; ");
@@ -1826,7 +1872,7 @@ function describe(L) {
 		`Networks: ${lanes || "none"}.`,
 		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `the sandbox gateway is ${L.gatewayNames.join(", ")}` : "no guest has the sandbox gateway's address"}.` : "",
 		`Xen Orchestra: ${L.xo.derived ? L.xo.name : "not identified among the VMs"}.`,
-		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : "No VM needs attention.",
+		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : inventoryUnread() ? `Guest faults unknown: the inventory is ${inventoryUnread().words}.` : "No VM needs attention.",
 		// (Atlas phase 3 Task 2: what the blocks show, every state named: the metric and its domain, lowest and highest, no sample,
 		// halted, the issues' glyphs and words, the ages)
 		blockSummary(rows.filter((r) => S.looks.has(sceneId(r))).map((r) => ({ name: r.name, row: r, state: S.looks.get(sceneId(r)) })), S.metric),
@@ -1925,7 +1971,7 @@ function buildLabels(L, states) {
 			const role = p.gateway ? "sandbox gateway, " : L.xo.vm === p.key ? "Xen Orchestra, " : r.sandbox ? "sandbox, " : "";
 			// (Atlas phase 3 Task 2: two lines, the name and line 2, the block's reading or state, its age and its fault, all as words)
 			const look = S.looks.get(p.key), parts = labelParts(r, look, S.metric), lvl = look?.fault?.level;
-			want.push(vmLabelFor(`vm:${p.key}`, p.name, parts, `vm ${s.issue ? `has-issue ${s.issue} lvl-${lvl}` : ""} ${r.running ? "" : "off"} ${look?.missing ? "missing" : ""} ${look?.halted ? "halted" : ""}`,
+			want.push(vmLabelFor(`vm:${p.key}`, p.name, parts, `vm ${s.issue ? `has-issue ${s.issue} lvl-${lvl}` : lvl ? `lvl-${lvl}` : ""} ${r.running ? "" : "off"} ${look?.missing ? "missing" : ""} ${look?.halted ? "halted" : ""}`,
 				`VM ${p.name}: ${role}${r.power.toLowerCase()}${vmIssues(r).length ? `, ${vmIssues(r).join(", ")}` : ""}; ${parts.filter((x) => x.kind !== "age").map((x) => x.text).join(" · ")}`));
 		}
 	}
@@ -2332,7 +2378,7 @@ function vmCard(r, head, acts, go) {
 	const p = S.layout?.vms.find((v) => v.key === sceneId(r)), st = S.stats.get(sceneId(r)), e = r.eff;
 	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === sceneId(r) ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
 	const iss = vmIssues(r);
-	const watched = r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
+	const none = r.unread ?? null, watched = !r.watched.length && none ? none : r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
 	const memPct = e?.memory?.total_mib ? Math.round(100 * (1 - e.memory.available_mib / e.memory.total_mib)) : null;
 	// Task 17 (Task 16 review minor 1): a guest whose name another guest shares is never asked for vm-stats (asked by name; the
 	// broker answers 409); its card says why instead of "no stats yet", in the inspector's words.
@@ -2343,10 +2389,10 @@ function vmCard(r, head, acts, go) {
 	const traffic = !r.sandbox ? null : st?.none ? ["traffic", `${noSampleWords(st)}: nothing is drawn moving`] : st ? ["traffic", `send ${fmt(st.tx)} · receive ${fmt(st.rx)} MiB/s (vm-stats: ${RATE_SCOPE}, not only through the gateway)`] : ["traffic", `${noStats}: nothing is drawn moving`];
 	return [
 		head(role, r.name, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, text: r.power.toLowerCase() })),
-		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: r.inv ? "no open issues" : "no inventory yet" }),
-		dl([["os", r.os], ["address", r.ip], ["networks", r.networks.map((n) => n.network).join(", ")], ["policy", r.policy],
-			["updates", r.pending === null ? null : `${r.pending} pending${r.security ? ` · ${r.security} security` : ""}`, r.security ? "bad" : null],
-			["reboot", r.rebootNeeded ? "needed" : r.inv ? "no" : null, r.rebootNeeded ? "warn" : null], ["kernel", r.kernelBehind ? "behind the installed one" : e?.os?.kernel_running ?? null],
+		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: none ? `inventory ${none}: faults unknown` : r.inv ? "no open issues" : "no inventory yet" }),
+		dl([["os", r.os], ["address", r.ip], ["networks", r.networks.map((n) => n.network).join(", ")], ["policy", policyGuess(r) ? none : r.policy],
+			["updates", r.pending === null ? none : `${r.pending} pending${r.security ? ` · ${r.security} security` : ""}`, r.security ? "bad" : null],
+			["reboot", r.rebootNeeded ? "needed" : r.inv ? "no" : none, r.rebootNeeded ? "warn" : null], ["kernel", r.kernelBehind ? "behind the installed one" : e?.os?.kernel_running ?? null],
 			["watched units", watched, r.watchedDown.length ? "bad" : null], ["uptime", r.running ? fmtDur(r.upS) : "—"],
 			// (Task 22: the memory row is the inventory's figure: it says so, with the collection's age, never as if current)
 			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)} · memory from the inventory, ${ago(e?.collected_at ?? r.inv?.collected_at)}`],
@@ -2357,7 +2403,7 @@ function vmCard(r, head, acts, go) {
 				: st ? ["cpu (1 min)", `${st.cpu === null ? "no sample" : `${st.cpu.toFixed(1)} %`} over ${r.vcpus} vCPU · net ↑${fmt(st.tx)} ↓${fmt(st.rx)} MiB/s (send / receive, ${RATE_SCOPE}) · sample ${ageWords(st) || `${Math.max(0, Math.round((Date.now() - st.at) / 1000))} s old`}${ageWords(st) ? (!freshStats(r) ? ": too old, nothing moves" : motionDrawn(r) ? ": motion dimmed and slowed" : "") : ""}`, ageWords(st) ? "warn" : null] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (${noStats})` : noStats],
 			traffic,
 			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
-			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
+			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : none ?? "not collected"]]),
 		acts(go("open in inspector", () => { const n = { uuid: r.uuid, name: r.name }; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([{ uuid: r.uuid, name: r.name }])) /* (Task 20: the chip is keyed by uuid) */,
 			// (Atlas phase 3 Task 5) Show connections: a toggle (aria-pressed), the same as key O on the selected guest; Esc on the map ends it
 			h("button", { type: "button", class: "btn ghost", id: "s3-conn-btn", "data-id": sceneId(r), "aria-pressed": String(S.conn === sceneId(r)), title: "Keep this guest's networks and the guests on them, dim the rest (O; Esc ends it)", onclick: () => toggleConnections(sceneId(r)), text: "show connections" }),

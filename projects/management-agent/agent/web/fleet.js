@@ -23,7 +23,7 @@
 //   inspector, x or Space ticks the row, / focuses the search, Esc in the search clears it.
 
 import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks, selection, READ_TIMEOUT_MS } from "./core.js";
-import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE, guestId } from "./model.js";
+import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE, guestId, inventoryUnread, policyGuess } from "./model.js";
 
 // ---- availability (7 days) ---------------------------------------------------------------------------------------------
 /** uuid → the broker's entry { figures: { upPct, downMs, notWatchedMs, haltedSince }, open, last, badge } for the 7-day window. */
@@ -98,19 +98,6 @@ const COLS = [
 	{ col: "flags", label: "flags", sort: "flags", title: "XO tags, short" },
 ];
 
-// ---- an inventory that was not read (fix round 1, finding 2) -----------------------------------------------------
-/** Why there are no inventory figures at all, or null when there are: the read failed ("not read"), or the broker has never collected
- *  ("not collected yet"). Everything drawn from the inventory says these words instead of a zero, which would read as "all is well".
- *  (A one-guest refresh before the first full collection leaves guests without a generated_at: those figures are real.) */
-function unread() {
-	if (fleet.error) return { words: "not read", why: `The inventory did not load (${fleet.error})` };
-	if (!fleet.inventory || (!fleet.inventory.generated_at && !fleet.inventory.vms?.length)) return { words: "not collected yet", why: "Not collected yet: the broker's inventory runs every 6 h" };
-	return null;
-}
-/** Is this row's policy only a guess? Without an inventory entry model.js buildRow works it out from the tags; a tag that names it is a
- *  fact, "auto" for want of one is not (the owner's list may say manual). */
-const policyGuess = (r) => !r.inv && !r.sandbox && !r.tags.includes("no-auto-patch") && Boolean(unread());
-
 // ---- filtering, sorting, grouping --------------------------------------------------------------------------------
 function matches(r) {
 	if (fv.issue && !r.issues.includes(fv.issue)) return false;
@@ -122,7 +109,7 @@ function matches(r) {
 	if (fv.policy !== "all" && (r.policy !== fv.policy || policyGuess(r))) return false;
 	const terms = fv.q.toLowerCase().split(/\s+/).filter(Boolean);
 	if (terms.length) {
-		const hay = [r.name, r.ip, r.os, r.osShort, r.owner, r.policy, r.power, ...r.tags, ...r.networks.map((n) => n.network)].filter(Boolean).join(" ").toLowerCase();
+		const hay = [r.name, r.ip, r.os, r.osShort, r.owner, policyGuess(r) ? null : r.policy /* (never match a guess) */, r.power, ...r.tags, ...r.networks.map((n) => n.network)].filter(Boolean).join(" ").toLowerCase();
 		if (!terms.every((t) => hay.includes(t))) return false;
 	}
 	return true;
@@ -132,7 +119,7 @@ function groupOf(r) {
 		case "network": return [...r.networks].sort((a, b) => a.device - b.device)[0]?.network ?? "no network";
 		case "owner": return r.owner ? `owner ${r.owner}` : r.sandbox ? "sandbox, no owner" : "infrastructure";
 		case "os": return r.kind === "windows" ? "windows" : (r.osShort.split(" ")[0] || "unknown");
-		case "policy": return policyGuess(r) ? `policy ${unread().words}` : r.policy;
+		case "policy": return policyGuess(r) ? `policy ${inventoryUnread().words}` : r.policy;
 		default: return "";
 	}
 }
@@ -175,7 +162,7 @@ const TAG_HIDDEN = (t) => t.startsWith("os:") || t.startsWith("owner:") || t ===
 const MONTHLY = { failed: ["m fail", "bad"], retried_ok: ["m retry", ""], news_wait: ["m news", "warn"] };
 
 function patchCell(r) {
-	if (!r.inv) return [mk("—", "dim", unread()?.why ?? "Not collected yet: the broker's inventory runs every 6 h")];
+	if (!r.inv) return [mk("—", "dim", inventoryUnread()?.why ?? "Not collected yet: the broker's inventory runs every 6 h")];
 	if (r.inv.status === "skipped" && !r.eff) return [mk("skipped", "dim", r.inv.skipped_why ?? "skipped")];
 	if (!r.eff) return [mk("unreach", "bad", `Last inventory: ${r.inv.status}${r.inv.detail ? ` (${r.inv.detail})` : ""}; nothing collected before`)];
 	const out = [];
@@ -196,7 +183,7 @@ function unitsCell(r) {
 	if (r.watched.length) {
 		const ok = r.watched.length - r.watchedDown.length;
 		out.push(h("span", { class: `num${r.watchedDown.length ? " bad-text" : ""}`, title: r.watchedDown.length ? `Down: ${r.watchedDown.map((u) => `${u.unit} (${u.active}/${u.sub})`).join(", ")}` : "All watched units active", text: `${ok}/${r.watched.length}` }));
-	} else out.push(mk("—", "dim", !r.inv ? unread()?.why ?? "Not collected yet" : !r.eff ? `No figures: ${r.inv.skipped_why ?? r.inv.status}` : "No watched units: the owner lists them in remediation.json (services / watch_units)"));
+	} else out.push(mk("—", "dim", !r.inv ? inventoryUnread()?.why ?? "Not collected yet" : !r.eff ? `No figures: ${r.inv.skipped_why ?? r.inv.status}` : "No watched units: the owner lists them in remediation.json (services / watch_units)"));
 	if (r.failedUnits.length) out.push(mk(`f ${r.failedUnits.length}`, "bad", `Failed units: ${r.failedUnits.join(", ")}`));
 	return out;
 }
@@ -242,7 +229,7 @@ let nameCount = new Map();
 const shared = (r) => (nameCount.get(r.name) ?? 0) > 1 && typeof r.uuid === "string" && r.uuid;
 function rowData(r) {
 	const others = r.networks.length > 1 ? r.networks.map((n) => n.network) : null;
-	return { r, sig: JSON.stringify([Boolean(shared(r)), r.inv ? null : unread()?.why ?? null, r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null,
+	return { r, sig: JSON.stringify([Boolean(shared(r)), r.inv ? null : inventoryUnread()?.why ?? null, r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null,
 		// M3: the minutes by class too, so an owner re-class (same upPct, other class) repaints the cell's colour.
 		avail.get(r.uuid)?.figures?.downMs?.planned ?? null, avail.get(r.uuid)?.figures?.downMs?.unplanned ?? null, avail.get(r.uuid)?.figures?.downMs?.unexplained ?? null, avail.get(r.uuid)?.badge ?? null, availError]), others };
 }
@@ -351,7 +338,7 @@ function paintStrip() {
 			onclick: () => { fv.issue = fv.issue === k ? null : k; saveView(); paint(); } }, h("span", { class: "v num" }), h("span", { class: "l", text: d.label }))),
 		h("div", { class: "ctr-info" }, h("span", { class: "v num" }), h("span", { class: "l", text: "running" }), h("span", { class: "l sub" })));
 	}
-	const none = unread();
+	const none = inventoryUnread();
 	for (const b of strip.querySelectorAll(".ctr")) {
 		const k = b.dataset.issue, d = ISSUES[k], n = none ? 0 : fleet.rows.filter((r) => r.issues.includes(k)).length, tot = summaryTotal(k), on = fv.issue === k;
 		b.className = `ctr${n ? (k === "stale" ? " warn" : " bad") : ""}${on ? " on" : ""}`;
@@ -372,7 +359,7 @@ export function paint() {
 	ui.stale = false;
 	paintStrip();
 	nameCount = new Map(); for (const r of fleet.rows) nameCount.set(r.name, (nameCount.get(r.name) ?? 0) + 1);
-	const groups = arrange(), none = unread();
+	const groups = arrange(), none = inventoryUnread();
 	const tbody = $("#fleet-body");
 	const want = [];
 	const order = [];
@@ -410,7 +397,8 @@ export function paint() {
 	if (!groups.some((g) => g.rows.length)) {
 		const any = fleet.rows.length;
 		// (a filter that asks the inventory finds nothing when there is none: that is "cannot tell", not "no guest matches")
-		const blind = none && (fv.issue || fv.policy !== "all") ? `The inventory ${fleet.error ? "was" : "is"} ${none.words}, so this filter cannot tell which VMs match. ` : null;
+		const blind = none && (fv.issue || fv.policy !== "all") ? `The inventory ${fleet.error ? "was" : "is"} ${none.words}, so this filter cannot tell which VMs match. `
+			: none && fv.q.trim() ? `No VM matches. The inventory ${fleet.error ? "was" : "is"} ${none.words}, so patch policies could not be searched. ` : null;
 		want.push(h("tr", { class: "empty" }, h("td", { colspan: String(nCols) }, any ? h("span", {}, blind ?? "No VM matches the search and filters. ", h("button", { type: "button", class: "btn ghost", text: "reset filters", onclick: resetView })) : h("span", { class: "hint", text: "No VMs: Xen Orchestra returned an empty list." }))));
 	}
 	// Reconcile: move or insert only what differs, so unchanged rows keep their DOM node (and focus).

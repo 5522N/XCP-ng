@@ -22,7 +22,7 @@ import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural
 // Task 16 carry (ST-5, ruling FR-C1): the sections' GET reads carry the opt-in read time limit; the "inspector-stats" job awaits
 // the performance read every 10 s, so a hung read ends and the job is free for its next tick. (The STOP / RELEASE POSTs have none.)
 const R = { timeoutMs: READ_TIMEOUT_MS };
-import { fleet, guestId, resolveName, nicId } from "./model.js";
+import { fleet, guestId, resolveName, nicId, inventoryUnread, policyGuess } from "./model.js";
 import { every } from "./poll.js";
 import { setDockLabel, clearNotice } from "./dock.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone, tookRowFocus } from "./fleet.js";
@@ -64,16 +64,18 @@ const statusDot = (ok, text) => h("span", { class: `status ${ok === true ? "ok" 
 /** Why a VM has no inventory figures (no entry, skipped, or unreachable with nothing collected before). */
 function noFigures(r) {
 	const inv = r.inv;
-	const text = !inv ? "No inventory for this VM yet: the broker collects every 6 h (sandboxes are left out)."
+	const text = !inv && r.unread ? `${inventoryUnread()?.why ?? "The inventory was not read"}: nothing is known of its updates, units or faults. The figures come back with the next good read.` // (R14-5)
+		: !inv ? "No inventory for this VM yet: the broker collects every 6 h (sandboxes are left out)."
 		: inv.status === "skipped" ? `Not collected: ${inv.skipped_why ?? "skipped"}.${r.sandbox && !/sandbox/i.test(inv.skipped_why ?? "") ? " Sandboxes trust only the sandbox key, so the inventory leaves them out." : ""}`
 		: `The last collection ${inv.status === "failed" ? "failed" : "could not reach the VM"}${inv.detail ? ` (${inv.detail})` : ""}, and there is no earlier good collection.`;
-	return h("div", { class: "callout note" }, h("span", { class: "label", text: inv?.status ?? "no inventory" }), h("div", { text }));
+	return h("div", { class: "callout note" }, h("span", { class: "label", text: inv?.status ?? r.unread ?? "no inventory" }), h("div", { text }));
 }
 
 /** Plain-language list of what is wrong with a row (the overview's "attention" callout). */
 function issueLines(r) {
 	const out = [];
 	const inv = r.inv;
+	if (!inv && r.unread) return [`${inventoryUnread()?.why ?? "The inventory was not read"}: its faults are unknown until the next good read.`]; // (R14-5)
 	if (!inv) return ["No inventory for this VM yet (collected every 6 h; sandboxes are not collected)."];
 	if (inv.status === "skipped" && !r.eff) return [`No inventory figures: ${inv.skipped_why ?? "skipped"}.`];
 	if (inv.status === "skipped") out.push(`Not collected now (${inv.skipped_why ?? "skipped"}): the figures are from the last good collection, ${ago(r.eff?.collected_at)}.`);
@@ -103,8 +105,8 @@ function tabOverview(r) {
 			["guest agent", v.guest_agent === undefined ? null : v.guest_agent ? "reporting" : "not reporting"],
 			["vcpus · memory", `${r.vcpus ?? "?"} · ${gib(r.memGib)}`], ["up", r.running ? `${fmtDur(r.upS)}${v.up_since ? ` (since ${fmtDate(v.up_since)})` : ""}` : "not running"],
 			["load", e?.load ? e.load.map((x) => x.toFixed(2)).join("  ") : null],
-			["patch policy", r.policy], ["owner", r.owner], ["tags", r.tags.join(", ")], ["uuid", r.uuid, "mono"],
-			["inventory", r.inv ? `${r.inv.status}${r.inv.skipped_why ? ` (${r.inv.skipped_why})` : ""} · collected ${ago(e?.collected_at)}` : "not collected"],
+			["patch policy", policyGuess(r) ? r.unread : r.policy], ["owner", r.owner], ["tags", r.tags.join(", ")], ["uuid", r.uuid, "mono"],
+			["inventory", r.inv ? `${r.inv.status}${r.inv.skipped_why ? ` (${r.inv.skipped_why})` : ""} · collected ${ago(e?.collected_at)}` : r.unread ?? "not collected"],
 		]),
 		memPct !== null ? h("div", { class: "barline" }, h("span", { class: "label muted", text: "memory in use" }), h("span", { class: "num", text: `${Math.round(memPct)} % of ${(mem.total_mib / 1024).toFixed(1)} GiB` }), bar(memPct)) : null,
 		fullest ? h("div", { class: "barline" }, h("span", { class: "label muted", text: `fullest disk ${fullest.mount}` }), h("span", { class: "num", text: `${fullest.used_pct} % of ${fullest.size_gib} GiB` }), bar(fullest.used_pct)) : null,
@@ -325,7 +327,7 @@ const RENDER_TAB = { overview: tabOverview, patch: tabPatch, processes: tabProce
 function header(r) {
 	const order = visibleOrder(), i = order.indexOf(guestId(r)), why = sharedName(r);
 	const out = h("span", { class: "hint", id: "insp-out", role: "status" });
-	const facts = [r.ip ?? "no address", r.osShort, `${r.vcpus ?? "?"} vcpu`, gib(r.memGib), r.running ? `up ${fmtDur(r.upS)}` : r.power.toLowerCase(), r.policy];
+	const facts = [r.ip ?? "no address", r.osShort, `${r.vcpus ?? "?"} vcpu`, gib(r.memGib), r.running ? `up ${fmtDur(r.upS)}` : r.power.toLowerCase(), policyGuess(r) ? `policy ${r.unread}` : r.policy];
 	return h("div", { class: "insp-head" },
 		h("div", { class: "row tight insp-nav" },
 			h("button", { type: "button", class: "btn ghost icon", "aria-label": "Previous VM", title: "Previous VM in the table ([)", disabled: i <= 0 ? true : null, onclick: () => step(-1) }, "‹"),

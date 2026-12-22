@@ -71,8 +71,26 @@ export const summaryTotal = (key) => (SUMMARY_FIELD[key] && fleet.inventory?.sum
 
 const tagVal = (tags, prefix) => tags.find((t) => t.startsWith(prefix))?.slice(prefix.length) ?? null;
 
-/** Build one row from an XO VM and its inventory entry (or undefined). Pure: easy to reason about and to test. */
-export function buildRow(v, inv) {
+/**
+ * Why there are no inventory figures at all, or null when there are: the read failed ("not read"), or the broker has never collected ("not
+ * collected yet"). The ONE rule for the whole console (R14 fix round 1, R14-5): the table, the map and the Inspector say these words
+ * instead of a zero or "no issue", which would read as "all is well". Null before the first VM list has landed: nothing is drawn yet.
+ * (A one-guest refresh before the first full collection leaves guests without a generated_at: those figures are real.)
+ * @returns {{ words: string, why: string } | null}
+ */
+export const inventoryUnread = () => (fleet.loadedAt ? unreadOf(fleet.error, fleet.inventory) : null);
+function unreadOf(error, inventory) {
+	if (error) return { words: "not read", why: `The inventory did not load (${error})` };
+	if (!inventory || (!inventory.generated_at && !inventory.vms?.length)) return { words: "not collected yet", why: "Not collected yet: the broker's inventory runs every 6 h" };
+	return null;
+}
+/** Is a row's policy only a guess? With no inventory at all buildRow works it out from the tags; a tag that names it is a fact, "auto" for
+ *  want of one is not (the owner's list may say manual). */
+export const policyGuess = (r) => Boolean(r.unread) && !r.sandbox && !r.tags.includes("no-auto-patch");
+
+/** Build one row from an XO VM and its inventory entry (or undefined). Pure: easy to reason about and to test. `unread`: inventoryUnread's
+ *  words when the whole inventory was not read, else null (a guest the inventory really has no entry for is not "unread"). */
+export function buildRow(v, inv, unread = null) {
 	const tags = v.tags ?? [];
 	const sandbox = tags.includes("sandbox");
 	// The effective inventory: the latest entry when it holds data (ok, incomplete), else its last good collection, else
@@ -104,7 +122,7 @@ export function buildRow(v, inv) {
 	const upS = v.up_since ? ageS(v.up_since) : running && typeof eff?.uptime_s === "number" ? eff.uptime_s + (ageS(eff.collected_at) ?? 0) : null;
 	const osName = eff?.os?.pretty ?? (v.distro ? `${v.distro}` : null) ?? v.os ?? tagVal(tags, "os:");
 	return {
-		name: v.name, uuid: v.uuid, vm: v, inv: inv ?? null, eff, fromLastOk,
+		name: v.name, uuid: v.uuid, vm: v, inv: inv ?? null, eff, fromLastOk, unread: inv ? null : unread,
 		// Atlas Task 17: the guest's role as the agent's vms view established it (its address equals the site's Xen Orchestra or
 		// sandbox gateway address; the addresses themselves never reach web/). Only the two words pass; anything else is null.
 		role: v.role === "xo" || v.role === "gateway" ? v.role : null,
@@ -151,7 +169,8 @@ async function readFleet() {
 	fleet.inventory = inventory?.error ? null : inventory;
 	fleet.error = inventory?.error ?? null;
 	fleet.networks = networks;
-	fleet.rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? (xoNames.get(v.name) === 1 ? invByName.get(v.name) : undefined)));
+	const unread = unreadOf(fleet.error, fleet.inventory)?.words ?? null;
+	fleet.rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? (xoNames.get(v.name) === 1 ? invByName.get(v.name) : undefined), unread));
 	fleet.byName = new Map(fleet.rows.map((r) => [r.name, r]));
 	fleet.byUuid = new Map(fleet.rows.filter((r) => r.uuid).map((r) => [r.uuid, r]));
 	fleet.byId = new Map(fleet.rows.map((r) => [guestId(r), r]));

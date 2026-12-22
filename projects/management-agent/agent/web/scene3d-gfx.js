@@ -1300,9 +1300,9 @@ export function createScene(THREE, mount, hooks) {
 				const moved = Math.abs(r.p.x - p.x) > 0.001 || Math.abs(r.p.z - p.z) > 0.001;
 				if (moved) { if (still) r.g.position.set(p.x, liftOfVm(p), p.z); else { r.from = r.g.position.clone(); r.t0 = now; } }
 				if (r.st?.sig !== s.sig) {
-					const worse = s.issue && s.issue !== r.st?.issue, off = r.st?.power === "Running" && s.power !== "Running";
+					const worse = s.issue && !r.st?.unread && s.issue !== r.st?.issue, off = r.st?.power === "Running" && s.power !== "Running";
 					// A pulse only for a change of power or issue; load figures (cpu, memory) just reshape the block quietly.
-					const real = r.st?.power !== s.power || r.st?.issue !== s.issue;
+					const real = r.st?.power !== s.power || (r.st?.issue !== s.issue && !s.unread && !r.st?.unread); // (R14-5: an issue lost to, or back from, an inventory that was not read is no change)
 					if (!still && real) ring(p.x, p.z, 0.5, 2.6, 1600, worse ? "error" : off ? "warning" : "info", FLOOR_FX + liftOfVm(p)); // (item 4: a raised guest's ring rides its lift)
 					r.st = s; styleVm(r);
 				}

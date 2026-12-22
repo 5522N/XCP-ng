@@ -131,7 +131,9 @@ export function blockState(row, sample, now, metric = "cpu", opts = {}) {
 	const m = METRICS.includes(metric) ? metric : "cpu";
 	const halted = row?.power === "Halted";
 	const issue = issueOf(row);
-	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : null;
+	// (R14-5) no inventory was read: its faults are unknown, said on every guest in words; muted (one guest is not in trouble for it: the
+	// stage's own statement carries the attention), and never at the fault level, so it is not counted as urgent
+	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : row?.unread ? { key: "unread", glyph: "?", word: "faults unknown", level: "muted" } : null;
 	const age = ageWords(sample, now);
 	const base = { fill: null, missing: false, notRead: false, halted, fault, ageWords: age, value: null, unit: metricValue(m, row, null).unit, unscaled: false, metric: m };
 	if (halted) return base;
