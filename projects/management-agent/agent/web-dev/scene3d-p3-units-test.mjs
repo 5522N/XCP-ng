@@ -722,6 +722,30 @@ if (LY && LD) {
 			&& nE.state === "ok" && nE.value === "rx no samples in this window" && nE.second === `tx 120 kB/s (${hhmm(TO - 50_000)}, under 1 min old · 60 of 60 min)` && nE.text.includes("tx 120 kB/s"),
 			J({ nG: [nG.state, nG.value, nG.second, nG.coverage], dG: [dG.value, dG.second], nE: [nE.state, nE.value, nE.second] }));
 	}
+	{ // (R13-7, Codex 013 section 7 question 2) the CONVERSE of 010-03's missing case: the main direction present, the SECOND one absent
+		// from the answer (tx, disk read) or empty. The main keeps its own value, time, age and coverage; the second says what it is, in
+		// the same words the main would use for the same state ("not read" for absent or failed, the empty words for an empty series)
+		const disk = PLATES[3];
+		const gone = guest(); delete gone.net_tx_bps; delete gone.disk_read_bps;
+		const n = readingFor(net, read({ [UA]: gone }), UA, rowRun, null, NOW7), d = readingFor(disk, read({ [UA]: gone }), UA, rowRun, null, NOW7);
+		const empT = guest({ net_tx_bps: { state: "empty", step: "raw", slots: null, coverage: null, newest: null } }), nE = readingFor(net, read({ [UA]: empT }), UA, rowRun, null, NOW7);
+		const age = `${hhmm(TO - 50_000)}, under 1 min old`;
+		check("R13-7 (Codex 013, the converse of 010-03): with the second direction absent (tx, disk read) and the main present, the main keeps its own value, time, age and coverage and the second says 'not read'; an empty second says the empty words",
+			n.state === "ok" && n.value === "rx 240 kB/s" && n.coverage === "60 of 60 min" && n.age === age && n.second === "tx not read" && n.frac?.length === 60 && n.frac.every((f) => typeof f === "number")
+			&& d.state === "ok" && d.value === "write 1.1 MB/s" && d.coverage === "60 of 60 min" && d.second === "read not read"
+			&& nE.state === "ok" && nE.value === "rx 240 kB/s" && nE.second === "tx no samples in this window",
+			J({ n: [n.state, n.value, n.coverage, n.age, n.second], d: [d.value, d.second], nE: [nE.value, nE.second] }));
+	}
+	{ // (R13-7, Codex 013 section 7 question 2) an INTERIOR gap as readingFor gives it to the plates and the table: the coverage counts only
+		// the slots with a sample, the trace's fractions are null over the gap (a break, never 0), and the newest value after the gap is
+		// the reading
+		const g = guest({ cpu: ser(pts(3, (m) => m >= 30 && m < 40)) });
+		const r = readingFor(cpu, read({ [UA]: g }), UA, rowRun, null, NOW7);
+		check("R13-7 (Codex 013): an interior 10-minute gap reads '50 of 60 min', its fractions are null over the gap (never 0) and numbers on both sides, and the reading is the newest value after it",
+			r.state === "ok" && r.value === "3.0 %" && r.coverage === "50 of 60 min" && r.frac?.length === 60 && r.frac.slice(30, 40).every((f) => f === null)
+			&& typeof r.frac[29] === "number" && typeof r.frac[40] === "number" && r.frac.filter((f) => f === null).length === 10,
+			J({ value: r.value, coverage: r.coverage, nulls: r.frac?.filter((f) => f === null).length, f29: r.frac?.[29], f30: r.frac?.[30], f40: r.frac?.[40] }));
+	}
 	{ // (final fix wave item 11, Codex 010-05) the compare picker's options: every guest with a uuid but the primary (by uuid, case aside),
 		// sorted by name; a name two guests share is told apart by the uuid's first 8 characters; the comparison now is marked; a query
 		// matches the name (case aside) or the uuid's start; a guest with no uuid is never offered (it cannot be compared)
