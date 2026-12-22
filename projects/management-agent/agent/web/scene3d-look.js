@@ -360,3 +360,42 @@ export function placeLabels(items, obstacles = [], bounds = null) {
 	}
 	return { shown, groups, offset, placed };
 }
+
+/**
+ * (R14-2, Codex 014-02) Where the label that holds the KEYBOARD FOCUS goes, once every other label has its place. Focus takes no part in
+ * placeLabels: a focused label used to be placed first of all, at its own place, whatever lay there (an open card or list), and every
+ * label after it was laid out anew, so a label clear of the card slid under it the moment it took the focus, and the group an open fold
+ * list showed could dissolve. Now the labels lie as they would without the focus, and the focused one alone is seated here:
+ *   1. where it already is, when that place is inside the bounds and clear of the open panels (it does not move at all);
+ *   2. else its own place or one of its slots (`alts`), else a place beside whatever is in the way (each panel's, hard obstacle's and
+ *      bound's edges), the nearest one: clear of the other labels too if any is, else over them (the focused label is drawn on top);
+ *   3. else (no room anywhere beside the panels) its own place.
+ * @param it         the label's item as for placeLabels ({ key, x0, y0, x1, y1, alts? })
+ * @param at         its rectangle as placed without the focus, or null (it was folded away, or not wanted at this zoom)
+ * @param labels     the placed labels' rectangles (keyed; its own is ignored)
+ * @param obstacles  placeLabels' obstacles: only the `hard` ones count here, its own key's excepted
+ * @param panels     the open panels' rectangles (the card, a fold list, the list): never under one
+ * @param bounds     { x0, y0, x1, y1 }: wholly inside it
+ * @returns {{ dx: number, dy: number, clear: boolean }} the offset from the item's own place; clear false only in case 3
+ */
+export function seatFocused(it, at, labels, obstacles, panels, bounds) {
+	const GAP = 4, w = it.x1 - it.x0, hh = it.y1 - it.y0;
+	const hit = (r, q, g = 0) => r.x0 < q.x1 + g && r.x1 > q.x0 - g && r.y0 < q.y1 + g && r.y1 > q.y0 - g;
+	const inside = (r) => r.x0 >= bounds.x0 && r.x1 <= bounds.x1 && r.y0 >= bounds.y0 && r.y1 <= bounds.y1;
+	const seat = (x, y) => ({ x0: x, y0: y, x1: x + w, y1: y + hh, dx: x - it.x0, dy: y - it.y0 });
+	// (2 px round a panel: the focus ring is drawn outside the label)
+	const offPanels = (r) => !panels.some((q) => hit(r, q, 2));
+	if (at && inside(at) && offPanels(at)) return { dx: at.x0 - it.x0, dy: at.y0 - it.y0, clear: true };
+	const hard = obstacles.filter((o) => o.hard && o.key !== it.key), others = labels.filter((q) => q.key !== it.key);
+	const free = (r) => inside(r) && offPanels(r) && !hard.some((q) => hit(r, q)), alone = (r) => !others.some((q) => hit(r, q));
+	const near = [seat(it.x0, it.y0), ...(it.alts ?? []).map((a) => seat(it.x0 + a.dx, it.y0 + a.dy))].filter(free);
+	const own = near.find(alone);
+	if (own) return { dx: own.dx, dy: own.dy, clear: true };
+	// beside what is in the way: every pair of edges a clear place nearest to the label can rest against
+	const clampX = Math.max(bounds.x0, Math.min(bounds.x1 - w, it.x0)), clampY = Math.max(bounds.y0, Math.min(bounds.y1 - hh, it.y0));
+	const xs = [clampX, bounds.x0, bounds.x1 - w], ys = [clampY, bounds.y0, bounds.y1 - hh];
+	for (const q of [...panels, ...hard]) { xs.push(q.x0 - GAP - w, q.x1 + GAP); ys.push(q.y0 - GAP - hh, q.y1 + GAP); }
+	const beside = xs.flatMap((x) => ys.map((y) => seat(x, y))).filter(free).sort((p, q) => Math.hypot(p.dx, p.dy) - Math.hypot(q.dx, q.dy));
+	const best = beside.find(alone) ?? near[0] ?? beside[0];
+	return best ? { dx: best.dx, dy: best.dy, clear: true } : { dx: at ? at.x0 - it.x0 : 0, dy: at ? at.y0 - it.y0 : 0, clear: false };
+}

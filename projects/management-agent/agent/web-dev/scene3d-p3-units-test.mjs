@@ -17,7 +17,7 @@ const J = (x) => JSON.stringify(x);
 
 let LOOK = null;
 try { LOOK = await import("../web/scene3d-look.js"); } catch (e) { check("scene3d-look.js loads in Node (pure: no THREE, no DOM)", false, String(e?.message ?? e).slice(0, 200)); }
-const { blockState, labelLines, METRICS, metricValue, ageWords, blockSummary, placeLabels } = LOOK ?? {};
+const { blockState, labelLines, METRICS, metricValue, ageWords, blockSummary, placeLabels, seatFocused } = LOOK ?? {};
 const fn = (f) => typeof f === "function";
 
 // ---- fixtures: rows built exactly as the console builds them (model.js buildRow) --------------------------------------------------
@@ -152,6 +152,26 @@ if (LOOK) {
 			&& /not read: web-01/.test(sum) && /no sample: dns-01/.test(sum) && !/no sample: [^.;]*web-01/.test(sum), J({ nr: w(nr), old: w(nrOld, sample({ cpu: 30 }, 900_000)), fr: w(fr), ok0: w(ok0), sum }));
 	}
 
+	// ---- seatFocused (R14-2, Codex 014-02): the label with the keyboard focus, seated apart from the others ---------------------------
+	if (fn(seatFocused)) {
+		const B = { x0: 0, y0: 40, x1: 700, y1: 300 }, card = { x0: 200, y0: 60, x1: 540, y1: 280 }, it = { key: "vm:f", x0: 300, y0: 100, x1: 400, y1: 126, alts: [{ dx: 0, dy: 27 }, { dx: 270, dy: 0 }] };
+		const at = (d) => ({ x0: it.x0 + d.dx, x1: it.x1 + d.dx, y0: it.y0 + d.dy, y1: it.y1 + d.dy }), over = (a, b) => a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+		const inB = (r) => r.x0 >= B.x0 && r.x1 <= B.x1 && r.y0 >= B.y0 && r.y1 <= B.y1;
+		const slot = { key: "vm:f", x0: 570, x1: 670, y0: 100, y1: 126 };
+		const keep = seatFocused(it, slot, [slot], [], [card], B);
+		check("seatFocused (R14-2): a label already placed clear of the open panels does not move when it takes the focus", keep.dx === 270 && keep.dy === 0 && keep.clear, JSON.stringify(keep));
+		const alt = seatFocused(it, null, [], [], [card], B);
+		check("seatFocused (R14-2): a label whose own place is under a panel takes its first slot clear of it", alt.dx === 270 && alt.dy === 0 && alt.clear, JSON.stringify(alt));
+		const wall = { key: "wall", x0: 541, y0: 40, x1: 700, y1: 300, hard: true };
+		const beside = seatFocused(it, null, [], [wall], [card], B), rb = at(beside);
+		check("seatFocused (R14-2): with no slot clear, the nearest place beside the panel and every hard obstacle, inside the bounds", beside.clear && inB(rb) && !over(rb, card) && !over(rb, wall), JSON.stringify([beside, rb]));
+		const other = { key: "vm:o", x0: 90, y0: 40, x1: 197, y1: 300 }, lone = seatFocused({ ...it, alts: [] }, null, [other], [], [card], B);
+		check("seatFocused (R14-2): a place clear of the other labels is taken before a nearer one over them", lone.clear && !over(at(lone), other) && !over(at(lone), card), JSON.stringify(lone));
+		const crowd = seatFocused(it, null, [{ key: "vm:o", x0: 0, y0: 0, x1: 700, y1: 400 }], [], [card], B);
+		check("seatFocused (R14-2): with labels everywhere it lies over them, never under the panel", crowd.clear && !over(at(crowd), card), JSON.stringify(crowd));
+		const none = seatFocused(it, null, [], [], [{ x0: 0, y0: 0, x1: 700, y1: 300 }], B);
+		check("seatFocused (R14-2): with no room beside the panels it says so (clear false) and keeps its own place", none.clear === false && none.dx === 0 && none.dy === 0, JSON.stringify(none));
+	} else check("seatFocused (R14-2) exists", false);
 	// ---- placeLabels: the label column's collisions fold into counted groups ---------------------------------------------------------
 	if (fn(placeLabels)) {
 		// three VM labels in a row 20 px apart (each 80 px wide): the first wins, the other two fold into its group

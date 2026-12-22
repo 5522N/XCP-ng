@@ -94,7 +94,7 @@ import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, statsReads, noteStatsRead, statsNotRead, pruneStatsReads, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowBand, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
-import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
+import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, seatFocused, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
 import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
@@ -757,6 +757,8 @@ function urgentMenuChanged(ev) {
 }
 /** The panels drawn over the map (z-index 6, scene3d.css): the card, a fold list and the list, while each is open. */
 const openPanels = () => ["#s3-card", "#s3-fold-list", "#s3-list"].map((q) => $(q)).filter((p) => p && !p.hidden && p.getClientRects().length);
+/** (R14-2) Their rectangles on the stage (CSS px from its top left corner, as the labels' places are). */
+const panelRects = (stage) => { const o = stage.getBoundingClientRect(); return openPanels().map((e) => { const r = e.getBoundingClientRect(); return { x0: r.left - o.left, x1: r.right - o.left, y0: r.top - o.top, y1: r.bottom - o.top }; }); };
 /** What the keyboard can land on (the covered-control sync looks at these only). */
 const COVER_SEL = "button, [tabindex], input, select, textarea, a[href], summary";
 /**
@@ -766,7 +768,9 @@ const COVER_SEL = "button, [tabindex], input, select, textarea, a[href], summary
  * counts: fix round 1, I2; a size rule was tried first and dropped: the chip is wider than a narrow fold list over it). The toolbar,
  * drawn over the panels, never counts; nor does the focus row while the chip's list is open (that lifts it above them). The element's own
  * tabindex is kept in data-s3-covered and put back exactly. Not `inert`: a control only partly covered stays usable by the pointer on its
- * visible part, and stays in the accessibility tree. Runs on every drawn frame while a panel is open (labels and the card move with the
+ * visible part, and stays in the accessibility tree. (R14-2, Codex 014-02) A LABEL under a panel stays in the Tab order when the stage has
+ * room to seat it beside the panel: taking the focus brings it out there (seatFocused), so an open card takes no guest from the keyboard;
+ * only a label too wide for the room left leaves the order. Runs on every drawn frame while a panel is open (labels and the card move with the
  * camera), when a panel opens or closes, and when the focus or the chip's list changes; nothing at all with no panel open and nothing
  * marked.
  */
@@ -779,6 +783,14 @@ function syncCovered() {
 	for (const el of document.querySelectorAll("[data-s3-covered]")) if (!tab.contains(el)) uncover(el);
 	const rects = panels.map((p) => p.getBoundingClientRect());
 	const lifted = document.body.dataset.urgentOpen === "1";
+	// (R14-2) can a label of this size be seated clear of the panels? (one answer per size: many labels share one)
+	const stage = $("#s3-stage"), room = S.seatRoom, onStage = rects.length && room && stage ? panelRects(stage) : null, fits = new Map();
+	const seatable = (w, hh) => {
+		if (!onStage) return false;
+		const k = `${Math.ceil(w)}x${Math.ceil(hh)}`;
+		if (!fits.has(k)) { const b = room.bounds; fits.set(k, seatFocused({ key: "", x0: b.x0, y0: b.y0, x1: b.x0 + Math.ceil(w), y1: b.y0 + Math.ceil(hh) }, null, [], room.hard, onStage, b).clear); }
+		return fits.get(k);
+	};
 	let marks = 0;
 	for (const el of tab.querySelectorAll(COVER_SEL)) {
 		const was = el.dataset.s3Covered !== undefined;
@@ -787,7 +799,7 @@ function syncCovered() {
 		// panel are never covered by it: a panel over the stage's centre hides only the controls under it, not the map
 		if (rects.length && (was || el.tabIndex >= 0) && el.id !== "s3-stage" && !el.closest(".s3-bar, #env-urgent-list") && !panels.some((p) => p.contains(el) || el.contains(p)) && !(lifted && el.closest("#s3-focusrow"))) {
 			const r = el.getBoundingClientRect();
-			if (r.width || r.height) { const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; cov = rects.some((q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom); }
+			if (r.width || r.height) { const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; cov = rects.some((q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom); if (cov && el.classList.contains("s3-lbl") && seatable(r.width, r.height)) cov = false; }
 		}
 		if (cov && !was) { el.dataset.s3Covered = el.getAttribute("tabindex") ?? ""; el.tabIndex = -1; }
 		else if (!cov && was) uncover(el);
@@ -1815,7 +1827,9 @@ function labelButton(key) {
 	if (!b) {
 		b = h("button", { type: "button", class: "s3-lbl", "data-key": key });
 		b.addEventListener("click", () => openCard(key));
-		b.addEventListener("focus", () => { S.focusKey = key; S.gfx?.setHover(key); S.gfx?.kick(); });
+		// (R14-2) with a panel open over the map the label is seated clear of it AT ONCE, not at the next frame (onFrame only places the DOM); never
+		// from inside a placement or a label rebuild, which places everything itself
+		b.addEventListener("focus", () => { S.focusKey = key; S.gfx?.setHover(key); if (S.gfx && S.drawn && !S.placing && openPanels().length) onFrame(S.gfx); S.gfx?.kick(); });
 		b.addEventListener("blur", () => { if (S.focusKey === key) { S.focusKey = null; S.gfx?.setHover(null); } });
 		b.addEventListener("pointerenter", () => S.gfx?.setHover(key));
 		// (Atlas phase 3 Task 4) leaving a label hands the hover back: to the focused label if any, else to nothing (the canvas re-picks
@@ -1874,7 +1888,8 @@ function labelFor(key, text, cls, aria) {
 	S.desc.set(key, aria);
 	return b;
 }
-function syncLabels(L, states) {
+function syncLabels(L, states) { S.placing = true; try { buildLabels(L, states); } finally { S.placing = false; } } // (R14-2: a refocus in here places nothing)
+function buildLabels(L, states) {
 	const want = [];
 	const host = S.data.host, sr = srOf(), cs = compState();
 	// (final fix wave item 2, Task 3 review M2) a failed disk makes the host urgent: its label is lvl-fault (pinned, kept under labels off)
@@ -1909,7 +1924,8 @@ function syncLabels(L, states) {
 }
 /** Each frame: place the labels (level of detail by zoom), the tooltip and the open card. */
 let statsAt = 0;
-function onFrame(g) {
+function onFrame(g) { S.placing = true; try { placeAll(g); } finally { S.placing = false; } }
+function placeAll(g) {
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	// Frame statistics on the stage, once a second (read by the dev test web-dev/scene3d-test.mjs; harmless otherwise).
 	if (performance.now() - statsAt > 1000) { statsAt = performance.now(); stage.dataset.stats = JSON.stringify(g.stats()); }
@@ -1918,17 +1934,22 @@ function onFrame(g) {
 	// Pass 1: what each label WANTS (level of detail by zoom and mode), where it is and its screen rectangle. Atlas phase 3 Task 2: a
 	// guest's label always wants to show (except with labels off): it sits in the label column right of its block (CSS translate 0
 	// -50%), and where it cannot, it folds into a group (pass 2) instead of shrinking or dropping its words (R9-D).
+	// (R14-2, Codex 014-02) The label with the KEYBOARD FOCUS always shows, but takes no part in this placement ahead of its turn: it is laid
+	// out as it would be without the focus (`rest`), so moving the focus moves no label, and is seated apart afterwards (seatFocused).
 	const items = [], cand = [], obstacles = [];
+	let focused = null;
 	for (const [k, b] of S.labels) {
 		const p = g.project(k);
 		const isVm = b.classList.contains("vm"), isLane = b.classList.contains("lane");
-		const special = k === S.hoverKey || k === S.focusKey || k === S.card?.key;
+		const special = k === S.hoverKey || k === S.card?.key, hasFocus = k === S.focusKey;
 		let want = Boolean(p && p.x > -40 && p.x < W + 40 && p.y > -20 && p.y < H + 20);
 		// (final fix wave item 2, final review I4, R9-C: urgent labels are exempt from every label-suppression rule, "labels off" included:
 		// an urgent guest's, and the host's while a disk has failed)
 		if (want && S.labelMode === "off") want = special || b.classList.contains("lvl-fault");
 		else if (want && S.labelMode === "auto" && !isVm && b.classList.contains("small")) want = special || spacing > 36;
-		b.classList.toggle("on", special);
+		const rest = want; // (does it want to show without the focus?)
+		if (hasFocus && p) want = true; // (a block off the stage too: the label is then seated at the stage's edge)
+		b.classList.toggle("on", special || hasFocus);
 		if (p) b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
 		if (want) {
 			if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; b._alts = null; }
@@ -1943,7 +1964,10 @@ function onFrame(g) {
 			// (final fix wave item 8, final review M9) a lane's label may step a label height or two up or down when its place is taken (the
 			// host's plate now goes before the lanes): in a short band the plate and the lanes' names otherwise lay over each other
 			if (isLane && !b._alts) { const hh = b._h * 1.05; b._alts = [-1, 1, -2, 2].map((k) => ({ dx: 0, dy: k * hh })); }
-			items.push({ key: k, ...r, prio, special, pin: (isVm || k === "c:host") && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1; the host's with a failed disk: final fix wave item 2) */, fold: isVm && S.labelMode !== "off", alts: isVm || isLane ? b._alts : undefined });
+			const item = { key: k, ...r, prio, special, pin: (isVm || k === "c:host") && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1; the host's with a failed disk: final fix wave item 2) */, fold: isVm && S.labelMode !== "off", alts: isVm || isLane ? b._alts : undefined };
+			if (rest) items.push(item);
+			// (its size as it now stands: a pulled lane's NIC note adds a line that the measured size above does not know of; grown from its anchor)
+			if (hasFocus) { const dw = b.offsetWidth - b._w, dh = b.offsetHeight - b._h; focused = { item, grown: (q) => (isLane ? { ...q, x0: q.x0 - dw, y0: q.y0 - dh / 2, y1: q.y1 + dh / 2 } : isVm ? { ...q, x1: q.x1 + dw, y0: q.y0 - dh / 2, y1: q.y1 + dh / 2 } : { ...q, x0: q.x0 - dw / 2, x1: q.x1 + dw / 2, y0: q.y0 - dh }) }; }
 		}
 		cand.push({ b, k, want, p });
 		// Another guest's block is a soft obstacle (the middle of its projected box): a label takes a slot of its column clear of it when
@@ -1968,6 +1992,16 @@ function onFrame(g) {
 	const bounds = { x0: 4, y0: top + 2, x1: W - 4, y1: H - 4 };
 	const plate = placePlateItem(g, items, bounds);
 	const { shown, groups, offset, placed } = placeLabels(items, obstacles, bounds);
+	if (S.card) placeCard(); // (before the focused label's seat, which must clear the card where this frame puts it)
+	S.seatRoom = { hard: obstacles.filter((q) => q.hard), bounds }; // (for syncCovered: is there room to seat a covered label?)
+	if (focused) {
+		// (R14-2) the open panels' rectangles are reserved for this label alone: laying every label out round a panel would move the whole map
+		// each time one opened. `placed` and `groups` stay as they are: the fold buttons keep their places and an open group its guests
+		const { item, grown } = focused, at = placed.find((q) => q.key === item.key);
+		const { dx, dy } = seatFocused(grown(item), at ? grown(at) : null, placed, obstacles, panelRects(stage), bounds);
+		shown.add(item.key);
+		if (dx || dy) offset.set(item.key, { dx, dy }); else offset.delete(item.key);
+	}
 	let leaders = "";
 	if (plate) {
 		const on = shown.has(plate.key), o = offset.get(plate.key) ?? { dx: 0, dy: 0 }, x = plate.x0 + o.dx, y = plate.y0 + o.dy;
@@ -2006,7 +2040,6 @@ function onFrame(g) {
 	const lp = $("#s3-leaders path"); if (lp && lp.getAttribute("d") !== leaders) lp.setAttribute("d", leaders);
 	const tp = $("#s3-leaders path.tie"); if (tp && tp.getAttribute("d") !== ties) tp.setAttribute("d", ties);
 	syncFolds(groups, items, placed, obstacles);
-	if (S.card) placeCard();
 	syncCovered(); // (R13-1: labels and the card move with the camera; nothing to do with no panel open and nothing marked)
 	paintTip();
 }
@@ -2140,12 +2173,26 @@ function syncFolds(groups, items, placed = [], obstacles = []) {
 			const w = gb.offsetWidth || 24, hh = gb.offsetHeight || 16;
 			// (fix round 1: more places beside the host label, so a group never covers another label's name when any place is free)
 			const at = standalone ? [[r.x0, r.y0], [r.x0 - w - 3, r.y0], [r.x0, r.y0 - hh - 1]] : [[r.x1 + 3, (r.y0 + r.y1 - hh) / 2], [r.x0, r.y1 + 1], [r.x0, r.y0 - hh - 1], [r.x1 - w, r.y1 + 1], [r.x1 - w, r.y0 - hh - 1], [r.x1 + w + 6, (r.y0 + r.y1 - hh) / 2], [r.x0 - w - 3, (r.y0 + r.y1 - hh) / 2]];
-			const [x, y] = at.find(([ax, ay]) => clear(ax, ay, w, hh)) ?? at[0];
+			let [x, y] = at.find(([ax, ay]) => clear(ax, ay, w, hh)) ?? at[0];
+			// (R14-2) the button that holds the keyboard never slides under an open panel when a fleet read lays the labels out again (the open
+			// group's own list is placed beside its button, so that pair is left alone)
+			if (gb === document.activeElement && S.foldOpen !== host && S.seatRoom) {
+				const d = seatFocused({ key: host, x0: x, y0: y, x1: x + w, y1: y + hh }, { x0: x, y0: y, x1: x + w, y1: y + hh }, placed, S.seatRoom.hard, panelRects($("#s3-stage")), S.seatRoom.bounds);
+				x += d.dx; y += d.dy;
+			}
 			gb.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
 		}
 		gb.hidden = false;
 	}
-	for (const [host, gb] of S.folds) if (!groups.has(host)) { if (S.foldOpen === host) closeFold(false); gb.remove(); S.folds.delete(host); }
+	for (const [host, gb] of S.folds) if (!groups.has(host)) {
+		// (R14-2) A group that is gone (a fleet read, a camera move) may hold the keyboard, on its button or in its open list: the focus goes to
+		// the guest it was on, else to the group's first guest, else to the map, never to the page's body.
+		const a = document.activeElement, inList = S.foldOpen === host && Boolean(a?.closest?.("#s3-fold-list")), held = inList || a === gb;
+		const heir = held ? S.labels.get((inList && a.dataset.key) || (gb.dataset.keys ?? "").split(" ")[0]) ?? $("#s3-stage") : null;
+		if (S.foldOpen === host) closeFold(false);
+		gb.remove(); S.folds.delete(host);
+		heir?.focus({ preventScroll: true });
+	}
 }
 /** Open (or close) the list of a fold group: each folded guest as a button with its name and line 2; choosing one opens its card. */
 function toggleFold(host) { if (S.foldOpen === host) { closeFold(true); return; } S.foldOpen = host; fillFoldList(host); const l = $("#s3-fold-list"); l.hidden = false; S.folds.get(host)?.setAttribute("aria-expanded", "true"); syncCovered(); l.querySelector(".s3-fold-item")?.focus({ preventScroll: true }); } // (R13-1: the first GUEST takes the focus, not the repeated urgent count above it)
@@ -2168,7 +2215,8 @@ function fillFoldList(host) {
 	// (re-review N1: never above the toolbar stack's bottom, S.under, which the toolbar paints over)
 	const top = (S.under ?? 0) + 8;
 	const x = Math.max(8, Math.min(stage.clientWidth - l.offsetWidth - 8, (m ? Number(m[1]) : 8) + gb.offsetWidth + 6)), y = Math.max(top, Math.min(stage.clientHeight - l.offsetHeight - 8, m ? Number(m[2]) : 8));
-	l.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+	const to = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+	if (l.style.transform !== to) { l.style.transform = to; S.gfx?.kick(); } // (R14-2: a frame follows, so a focused label under its new place moves out)
 	syncCovered(); // (R13-1: the fold list placed, what it covers leaves the Tab order)
 }
 function closeFold(refocus) {
@@ -2384,6 +2432,7 @@ function toggleList(on, refocus = false) {
 	l.hidden = !open;
 	$("#s3-list-btn")?.setAttribute("aria-expanded", String(open));
 	syncCovered(); // (R13-1: what the list covers leaves the Tab order, and comes back when it closes)
+	S.gfx?.kick(); // (R14-2: T leaves the focus on a label, which must come out from under the list)
 	if (open) fillList(true);
 	else if (refocus || held) {
 		// the list control, or the map itself while that control sits in the closed overflow menu (item 8)

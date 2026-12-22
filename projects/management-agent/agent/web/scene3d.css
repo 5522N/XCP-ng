@@ -452,3 +452,6 @@ body[data-compare-pick] .s3-stage { cursor: crosshair; }
 .s3-fold-list > .s3-pin { margin: calc(-1 * var(--sp-2)) calc(-1 * var(--sp-2)) 0; padding: var(--sp-1) var(--sp-2); }
 .s3-card:has(> .s3-pin:not([hidden])), .s3-fold-list:has(> .s3-pin:not([hidden])) { scroll-padding-top: 34px; }
 body[data-urgent-open] .s3-focusrow { z-index: 8; }
+/* (R14-2, Codex 014-02) A panel that covers only part of the row (the list, over the chip's number at 1120 px) leaves the chip in the Tab
+   order: while the keyboard is on a control of the row, the row is drawn over the panel, so the focus is never behind it. */
+.s3-focusrow:has(:focus-visible) { z-index: 8; }
