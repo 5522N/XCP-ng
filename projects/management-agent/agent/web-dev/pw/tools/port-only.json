@@ -138,6 +138,12 @@
       "why": "Atlas phase 3 final fix wave item 4 (final review M1): the pulse rings (0.03), the guard sweep and the selection pool (0.02) lay under the tray beds' top (0.04) and were hidden by them; a depth check by world heights" },
     { "project": "3d", "spec": "3d/fw-04-floor.spec.mjs", "count": 1,
       "name": "FW 4 (M1, T10 M3): on a pulled lane a raised guest's selection pool and ring and its pulse ring stand above the raised bed, the control flow's stop at a raised guest rises with it, and each of a raised guest's links ends on its own lane's bus (raised or not)",
-      "why": "fix wave item 4 (Task 10 review M3, Codex 010-06 'keep guest-specific geometry attached to the guest'): a raised guest's rings, flow stops and cross-lane links stayed at floor level" }
+      "why": "fix wave item 4 (Task 10 review M3, Codex 010-06 'keep guest-specific geometry attached to the guest'): a raised guest's rings, flow stops and cross-lane links stayed at floor level" },
+    { "project": "3d", "spec": "3d/fw-05-tie.spec.mjs", "count": 1,
+      "name": "FW 5 (Codex 010 §4): web-04 selected beside web-03's fault: the fault guest's label is tied to its own block (a tie from the label's end, ending on the fault block's own centre, nearer it than any other guest's)",
+      "why": "Atlas phase 3 final fix wave item 5 (Codex 010 section 4, bloom note): in the G7 crops web-03's 'service down' label sat beside the selected, glowing web-04 block and read as web-04's; checked as geometry at High dark and light and at Low" },
+    { "project": "3d", "spec": "3d/fw-05-tie.spec.mjs", "count": 1,
+      "name": "FW 5 (Codex 010 §4): the two exchanged (web-03 selected beside web-04's fault): the fault guest's label is tied to its own block (a tie from the label's end, ending on the fault block's own centre, nearer it than any other guest's)",
+      "why": "fix wave item 5: Codex's retest with the two guests exchanged" }
   ]
 }
