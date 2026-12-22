@@ -169,6 +169,9 @@ if (LOOK) {
 		check("seatFocused (R14-2): a place clear of the other labels is taken before a nearer one over them", lone.clear && !over(at(lone), other) && !over(at(lone), card), JSON.stringify(lone));
 		const crowd = seatFocused(it, null, [{ key: "vm:o", x0: 0, y0: 0, x1: 700, y1: 400 }], [], [card], B);
 		check("seatFocused (R14-2): with labels everywhere it lies over them, never under the panel", crowd.clear && !over(at(crowd), card), JSON.stringify(crowd));
+		// (found by eye in this round's captures: a label went 550 px from its guest to be clear of the others)
+		const row = { key: "vm:o", x0: 0, y0: 40, x1: 1240, y1: 300 }, far = seatFocused(it, null, [row], [], [card], { ...B, x1: 1400 });
+		check("seatFocused (R14-2): a place clear of the other labels but much farther (over 160 px) does not take the label away from its guest", far.clear && Math.hypot(far.dx, far.dy) < 300 && !over(at(far), card), JSON.stringify(far));
 		const none = seatFocused(it, null, [], [], [{ x0: 0, y0: 0, x1: 700, y1: 300 }], B);
 		check("seatFocused (R14-2): with no room beside the panels it says so (clear false) and keeps its own place", none.clear === false && none.dx === 0 && none.dy === 0, JSON.stringify(none));
 	} else check("seatFocused (R14-2) exists", false);

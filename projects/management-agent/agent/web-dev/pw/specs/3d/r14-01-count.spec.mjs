@@ -10,6 +10,8 @@
 //   200 %      selecting a guest on the map did not scroll the page (the cause of the counts lying above the window there)
 //   content    the card or the fold list scrolled to its end: the count is still complete, and at least 60 px of content is on show under it (a list
 //              short enough to fit whole needs no scrolling and passes as it is)
+//   head       (found by eye in this round's own captures) the pinned head lies flush with the panel's top edge, at rest and scrolled: no
+//              content shows above it, and at rest it covers none
 import { mockChecks } from "../../lib/s3.mjs";
 import { J, until, urgent, R14_VIEWS, SURFACES, PANEL, isOpen, surfaceWithFault, testFor } from "./r14-helpers.mjs";
 
@@ -55,5 +57,26 @@ for (const view of R14_VIEWS) {
 					J({ open: st.open, fault: st.fault?.name, n, by: good?.id ?? null, counts: counts.map((c) => [c.id, c.n, c.complete, c.onTop, c.rect]), scrolled: st.setup.scrolled, page: st.setup.pageScroll, atEnd, pin, room, listOver, entries, reopened: st.reopened }));
 			});
 		}
+	});
+}
+
+const HEAD = (v) => `R14-1 (Codex 014-01): ${v.name}: the pinned head of a guest card and of a fold list lies flush with the panel's top edge, at rest and scrolled to the end, and at rest it covers none of the content`;
+for (const view of [R14_VIEWS[2], R14_VIEWS[3]]) {
+	const test = testFor(view);
+	test.describe(`R14-1 head ${view.name}`, () => {
+		if (view.dpr) test.use({ viewport: view.viewport, deviceScaleFactor: view.dpr });
+		test(`R14-1: the pinned head's place (${view.name})`, mockChecks(HEAD(view)), async ({ s3, check }) => {
+			test.setTimeout(120_000);
+			const out = {};
+			for (const s of ["card", "fold"]) {
+				const st = await surfaceWithFault(s3, view, s);
+				// gap: from the panel's inner top edge to the pin's; under: from the pin's lower edge to the first content below it (at rest)
+				out[s] = { open: st.open, ...JSON.parse(await s3.ev(`JSON.stringify((() => { const p = document.querySelector(${J(PANEL[s])}), pin = p?.querySelector(".s3-pin:not([hidden])"); if (!pin) return {};
+					const gap = () => pin.getBoundingClientRect().top - p.getBoundingClientRect().top - p.clientTop, t = p.scrollTop; p.scrollTop = 0;
+					const rest = gap(), under = pin.nextElementSibling.getBoundingClientRect().top - pin.getBoundingClientRect().bottom; p.scrollTop = p.scrollHeight;
+					const end = gap(), moved = p.scrollTop; p.scrollTop = t; return { rest, under, end, moved }; })())`)) };
+			}
+			check(HEAD(view), Object.values(out).every((x) => x.open && Math.abs(x.rest) <= 1 && Math.abs(x.end) <= 1 && x.under >= 0) && out.card.moved > 0, J(out));
+		});
 	});
 }

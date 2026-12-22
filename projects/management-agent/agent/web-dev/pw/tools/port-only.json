@@ -519,6 +519,12 @@
       "why": "R14-4 (Codex 014-04): the freshness line, the focus row and the legend never lie over each other" },
     { "project": "3d", "spec": "3d/r14-04-text.spec.mjs", "count": 1,
       "name": "R14-4 (Codex 014-04): Chrome page zoom 200 %: with the legend open, with a lane pulled, and with both, the freshness line, the focus row and the legend never lie over each other's text, and \"as of HH:MM:SS\" stays readable",
-      "why": "R14-4 (Codex 014-04): the freshness line, the focus row and the legend never lie over each other" }
+      "why": "R14-4 (Codex 014-04): the freshness line, the focus row and the legend never lie over each other" },
+    { "project": "3d", "spec": "3d/r14-01-count.spec.mjs", "count": 1,
+      "name": "R14-1 (Codex 014-01): 1120 x 768: the pinned head of a guest card and of a fold list lies flush with the panel's top edge, at rest and scrolled to the end, and at rest it covers none of the content",
+      "why": "R14-1 (Codex 014-01): the pinned urgent count neither lets content show above it nor covers the panel's own heading" },
+    { "project": "3d", "spec": "3d/r14-01-count.spec.mjs", "count": 1,
+      "name": "R14-1 (Codex 014-01): 720 x 450 @2 (200 %): the pinned head of a guest card and of a fold list lies flush with the panel's top edge, at rest and scrolled to the end, and at rest it covers none of the content",
+      "why": "R14-1 (Codex 014-01): the pinned urgent count neither lets content show above it nor covers the panel's own heading" }
   ]
 }
