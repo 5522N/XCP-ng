@@ -196,6 +196,9 @@ export function createScene(THREE, mount, hooks) {
 	// Atlas phase 3 Task 2: a guest's glass block. Every block has the same shell height (the fill, not the shell, carries the metric);
 	// the fill and the hatch sit INSET inside it; the label column starts LABEL_GAP past its right edge (scene3d-layout.js DIM.LABEL).
 	const BLOCK = { h: 1.25, inset: 0.07, labelGap: 0.06 };
+	/** (final fix wave item 4) the floor overlays' height: above the tray beds' top (0.04), the trays' outline (0.045) and the sandbox fence
+	 *  (0.05), so the bed never hides a pulse ring, the guard sweep or the selection pool (all depth-tested). */
+	const FLOOR_FX = 0.052;
 	const MARK = {
 		security: new THREE.OctahedronGeometry(0.2),                     // ◆ diamond
 		watched: new THREE.ConeGeometry(0.21, 0.36, 3).rotateX(Math.PI),  // ▼ inverted triangle
@@ -574,16 +577,22 @@ export function createScene(THREE, mount, hooks) {
 	/** Links from a VM to each of its lanes' buses: a straight stub to its own bus, an arc to every other one. */
 	function buildLinks(r) {
 		const p = r.p, laneZ = (k) => L.lanes.find((l) => l.key === k)?.z;
-		const sig = JSON.stringify(p.links.map((l) => [l.lane, laneZ(l.lane)]).concat([[p.x, p.z]]));
+		// (final fix wave item 4, Task 10 review M3) the links are the guest's children, so they rise with it; each one's far end is put on
+		// its OWN lane's bus at that lane's current lift (a raised guest's link to a lane left on the floor reaches down to it). Rebuilt while
+		// a pulled lane rises or falls (stepLifts), so the ends follow the 620 ms tween.
+		const gy = liftOfVm(p), dy = (k) => (lanes.get(k)?.lift ?? 0) - gy;
+		const sig = JSON.stringify(p.links.map((l) => [l.lane, laneZ(l.lane), Math.round(dy(l.lane) * 1000)]).concat([[p.x, p.z]]));
 		if (sig === r.linkSig) return;
 		r.linkSig = sig;
 		r.links.children.slice().forEach((c) => { r.links.remove(c); c.geometry.dispose(); });
 		for (const ln of p.links) {
 			const z = laneZ(ln.lane); if (z === undefined) continue;
 			const dz = z - p.z;
-			const a = new V3(0, 0.05, Math.sign(dz) * r.d / 2 * (Math.abs(dz) > 0.01 ? 1 : 0)), b = new V3(0, 0.05, dz);
+			const a = new V3(0, 0.05, Math.sign(dz) * r.d / 2 * (Math.abs(dz) > 0.01 ? 1 : 0)), b = new V3(0, 0.05 + dy(ln.lane), dz);
 			const own = ln.lane === p.lane && !p.gate; // (a guest in the gate row arcs to its lanes; Task 17 fix: gate, not the role)
-			r.links.add(polyline(own ? [a, b] : arc(new V3(0, 0.3, Math.sign(dz) * r.d / 2), b, 0.6 + 0.12 * Math.abs(dz), 28), M.link));
+			const line = polyline(own ? [a, b] : arc(new V3(0, 0.3, Math.sign(dz) * r.d / 2), b, 0.6 + 0.12 * Math.abs(dz), 28), M.link);
+			line.userData.lane = ln.lane; // (the dev test's pullLook reads which lane a link ends on)
+			r.links.add(line);
 		}
 	}
 
@@ -619,10 +628,13 @@ export function createScene(THREE, mount, hooks) {
 	/** Resolve a flow's route (a list of named stops) into world points. Stops: "agent", "broker", "xo", "host", "sr",
 	 *  "vault", "vm:<name>", "bus:<name>" (the VM's own bus under it), "spine:<name>" (that bus at the spine), "gate:<name>"
 	 *  (the gateway that serves a sandbox VM), "uplink:<name>" (the right-hand end of the gateway's primary lane), "out". */
-	function routePoints(stops) {
+	function routePoints(stops, lifted = true) {
 		const pts = [];
 		const vmP = (n) => vms.get(n)?.p;
 		const laneZ = (k) => L.lanes.find((l) => l.key === k)?.z;
+		// (final fix wave item 4, Task 10 review M3) a stop at a guest or on a lane's bus rises with a pulled lane: the lane's TARGET lift
+		// (liftTo; the routes are rebuilt by setPull), none for a guest in the gate row (it stands before the fence, never raised)
+		const upLane = (k) => (lifted ? lanes.get(k)?.liftTo ?? 0 : 0), upVm = (v) => (v && !v.gate ? upLane(v.lane) : 0);
 		const hostTop = new V3(L.host.x, L.host.h + 0.3, L.host.z), hostFront = new V3(0, 0.12, L.spine.z0 + 0.05);
 		let prev = null, curGw = null;
 		// (Atlas phase 3 Task 9) every guest the route passes, by name (its stops, the XO guest, the serving gateway): a flow that passes a
@@ -636,19 +648,19 @@ export function createScene(THREE, mount, hooks) {
 			if (name && ROUTE_VM_STOPS.has(kind)) touched.add(name);
 			if (kind === "agent") push(new V3(L.mac.agent.x, 1.3, L.mac.agent.z));
 			else if (kind === "broker") push(new V3(L.mac.broker.x, 1.15, L.mac.broker.z), 0.6);
-			else if (kind === "xo") { const v = L.xo.derived ? vmP(L.xo.vm) : null; if (v) touched.add(L.xo.vm); push(v ? new V3(v.x, BLOCK.h + 0.4, v.z) : new V3(L.xo.x, 1.5, L.xo.z), 3.2); }
+			else if (kind === "xo") { const v = L.xo.derived ? vmP(L.xo.vm) : null; if (v) touched.add(L.xo.vm); push(v ? new V3(v.x, BLOCK.h + 0.4 + upVm(v), v.z) : new V3(L.xo.x, 1.5, L.xo.z), 3.2); }
 			else if (kind === "host") push(prev && prev.y > 0.5 ? hostTop : hostFront, prev && prev.y > 0.5 ? 2.4 : 0);
 			else if (kind === "hostfront") push(hostFront);
 			// (Atlas Task 21) the guests as a whole: the middle of the host's virtual switch, where the lanes meet; never one guest
 			else if (kind === "fleet") push(new V3(0, 0.3, (L.spine.z0 + L.spine.z1) / 2), 3.6);
 			else if (kind === "sr") push(new V3(L.sr.x, 2.1, L.sr.z), 1.2);
 			else if (kind === "vault") push(new V3(L.vault.x, 1.7, L.vault.z), 1.6);
-			else if (kind === "vm") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12, v.z), prev && prev.y > 0.9 ? 4 : 0); }
-			else if (kind === "vmtop") { const v = vmP(name); if (!v) return null; push(new V3(v.x, BLOCK.h + 0.2, v.z), 5); }
-			else if (kind === "bus") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12, laneZ(v.lane) ?? v.z)); }
+			else if (kind === "vm") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12 + upVm(v), v.z), prev && prev.y > 0.9 ? 4 : 0); }
+			else if (kind === "vmtop") { const v = vmP(name); if (!v) return null; push(new V3(v.x, BLOCK.h + 0.2 + upVm(v), v.z), 5); }
+			else if (kind === "bus") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12 + upLane(v.lane), laneZ(v.lane) ?? v.z)); }
 			else if (kind === "spine") { const v = vmP(name); if (!v) return null; const z = laneZ(v.lane) ?? v.z; push(new V3(0, 0.12, z)); if (z > L.spine.z1 + 0.01) return null; }
-			else if (kind === "sbxbus") { const v = vmP(name), gw = gwFor(v); if (!v || !gw) return null; curGw = gw; const z = laneZ(v.lane); push(new V3(v.x, 0.12, z)); push(new V3(gw.x, 0.12, z)); push(new V3(gw.x, 0.12, L.fence?.z0 ?? gw.z + 1)); }
-			else if (kind === "gate") { const gw = curGw; if (!gw) return null; push(new V3(gw.x, 0.5, gw.z)); }
+			else if (kind === "sbxbus") { const v = vmP(name), gw = gwFor(v); if (!v || !gw) return null; curGw = gw; const z = laneZ(v.lane), u = upLane(v.lane); push(new V3(v.x, 0.12 + u, z)); push(new V3(gw.x, 0.12 + u, z)); push(new V3(gw.x, 0.12, L.fence?.z0 ?? gw.z + 1)); }
+			else if (kind === "gate") { const gw = curGw; if (!gw) return null; push(new V3(gw.x, 0.5 + upVm(gw), gw.z)); }
 			else if (kind === "uplink") { const gw = curGw; if (!gw) return null; const z = laneZ(gw.lane); push(new V3(gw.x, 0.12, z), 0.5); push(new V3(L.halfW + 1.5, 0.2, z)); }
 			else if (kind === "out") { const last = pts[pts.length - 1]; if (last) push(new V3(last.x + 3, last.y, last.z)); }
 		}
@@ -669,11 +681,16 @@ export function createScene(THREE, mount, hooks) {
 	const arrowMats = new Map();
 	const arrowMat = (role) => { if (!arrowMats.has(role)) arrowMats.set(role, emitMat(role)); return arrowMats.get(role); };
 	let flowing = false; // any flow with a measured, non-zero rate (particles to emit)
+	let lastDefs = null; // (final fix wave item 4: the flows as last set, rebuilt when a lane is pulled or let down)
 	function setFlows(defs) {
+		lastDefs = defs;
 		flowing = defs.some((d) => d.rate > 0);
 		const seen = new Set();
 		for (const d of defs) {
-			const pts = routePoints(d.route);
+			// (item 4) a guest's own flow (every stop its block or its bus) rides its CURRENT lift per step (stepParticles), so its route
+			// takes no lift here; every other route's stops at a raised guest or a raised lane's bus take that lane's lift (routePoints)
+			const own0 = d.route.map((x) => x.split(/:(.*)/s)), isOwn = own0.length > 0 && own0.every(([k, n]) => (k === "vm" || k === "bus") && n === own0[0][1]);
+			const pts = routePoints(d.route, !isOwn);
 			if (!pts) continue;
 			seen.add(d.key);
 			let f = flows.get(d.key);
@@ -682,7 +699,7 @@ export function createScene(THREE, mount, hooks) {
 			f.def = d; f.vms = pts.vms; // (Task 9: the guests the route passes, re-read at every update)
 			// (Atlas phase 3 Task 10) a guest's own flow (every stop its block or its bus: a measured send or receive) rises with the guest when
 			// its lane is pulled forward: the particles are drawn at the guest's current lift (read per step, so they follow the 620 ms rise)
-			{ const own = d.route.map((x) => x.split(/:(.*)/s)); f.liftOf = own.length && own.every(([k, n]) => (k === "vm" || k === "bus") && n === own[0][1]) ? own[0][1] : null; }
+			f.liftOf = isOwn ? own0[0][1] : null;
 			if (f.sig !== sig || f.lineRole !== `${d.role}:${d.active}`) {
 				if (f.line) { G.flows.remove(f.line); dropPicks(d.key); f.line.geometry.dispose(); }
 				f.pts = pts; f.cum = cumulative(pts); f.len = f.cum[f.cum.length - 1] || 1; f.sig = sig; f.lineRole = `${d.role}:${d.active}`;
@@ -776,7 +793,9 @@ export function createScene(THREE, mount, hooks) {
 	}
 
 	// ---- transient effects: pulse rings ------------------------------------------------------------------------------
-	function ring(x, z, r0, r1, dur, role, y = 0.03, tag = "pulse") {
+	// (final fix wave item 4, final review M1) every floor overlay lies above the tray beds' top (0.04; the shadow catcher is at 0.042 and
+	// drawn first, renderOrder -1): FLOOR_FX is the pulse rings', the guard sweep's and the selection pool's height
+	function ring(x, z, r0, r1, dur, role, y = FLOOR_FX, tag = "pulse") {
 		if (hooks.reducedMotion()) return;
 		const mat = flat(new THREE.MeshBasicMaterial({ color: col(role), transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide, fog: true }));
 		const m = new THREE.Mesh(RING, mat); m.position.set(x, y, z); m.userData.fx = tag; // (tag: the dev test's name for it, read only)
@@ -993,7 +1012,7 @@ export function createScene(THREE, mount, hooks) {
 	ringMat.transparent = poolMat.transparent = true;
 	const SETTLE_RING = new THREE.RingGeometry(0.94, 1, 96).rotateX(-Math.PI / 2); // a fine ring (the old per-guest one was 14 % wide)
 	const selRing = new THREE.Mesh(SETTLE_RING, ringMat), selPool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), poolMat);
-	selRing.renderOrder = 2; selPool.renderOrder = 1; selRing.position.y = 0.05; selPool.position.y = 0.02;
+	selRing.renderOrder = 2; selPool.renderOrder = 1; selRing.position.y = FLOOR_FX + 0.004; selPool.position.y = FLOOR_FX; // (final fix wave item 4: above the bed)
 	selRing.userData.fx = "ring"; selPool.userData.fx = "pool"; // (the dev test's names, read only)
 	selRing.name = "selection ring"; // (Atlas phase 3 Task 9: it may glow, on the bloom layer at High, unless its guest is a fault)
 	const ringFx = new THREE.Group(); ringFx.add(selPool, selRing); ringFx.visible = false; G.fx.add(ringFx);
@@ -1193,7 +1212,10 @@ export function createScene(THREE, mount, hooks) {
 			rec.liftTo = to; rec.liftFrom = rec.lift; rec.liftT0 = now; rec.liftMs = still ? 0 : (pullSpec ?? was)?.ms ?? 0;
 			if (!rec.liftMs) { rec.lift = to; rec.group.position.y = to; }
 		}
-		for (const r of vms.values()) r.g.position.y = liftOfVm(r.p); // (an instant change is drawn on the next frame; a tween follows in the loop)
+		for (const r of vms.values()) { r.g.position.y = liftOfVm(r.p); if (!r.dying) buildLinks(r); } // (an instant change is drawn on the next frame; a tween follows in the loop)
+		// (final fix wave item 4) the job and control flows' stops at a raised guest (and at a raised lane's bus) are placed at the lifts the
+		// lanes are going to: the routes are rebuilt now (routePoints reads each lane's liftTo), the guests rise into them over 620 ms
+		if (lastDefs) setFlows(lastDefs);
 		shadowDirty = true; kick();
 	}
 	/** Step every tray's rise or fall; true while one is still moving. */
@@ -1206,6 +1228,7 @@ export function createScene(THREE, mount, hooks) {
 			rec.group.position.y = rec.lift;
 			busy = true;
 		}
+		if (busy) for (const r of vms.values()) if (!r.dying) { r.g.position.y = liftOfVm(r.p); buildLinks(r); } // (item 4: the links' ends follow)
 		return busy;
 	}
 	/** (read only, for the dev test) the lane pulled now, each tray's height and every guest standing raised (by its key). */
@@ -1264,7 +1287,7 @@ export function createScene(THREE, mount, hooks) {
 			let r = vms.get(p.key);
 			if (!r) {
 				r = makeVm(p); vms.set(p.key, r); r.st = s; styleVm(r);
-				if (!still) { r.g.scale.set(1, 0.001, 1); r.growing = now; ring(p.x, p.z, 0.4, 2.2, 1400, "success"); }
+				if (!still) { r.g.scale.set(1, 0.001, 1); r.growing = now; ring(p.x, p.z, 0.4, 2.2, 1400, "success", FLOOR_FX + liftOfVm(p)); }
 			} else {
 				// Back while it was still sinking (removed, then present again before the fade ended): revive it in place.
 				if (r.dying) { r.dying = 0; r.dieT0 = 0; r.g.scale.y = 1; registerVm(r); r.st = null; }
@@ -1274,7 +1297,7 @@ export function createScene(THREE, mount, hooks) {
 					const worse = s.issue && s.issue !== r.st?.issue, off = r.st?.power === "Running" && s.power !== "Running";
 					// A pulse only for a change of power or issue; load figures (cpu, memory) just reshape the block quietly.
 					const real = r.st?.power !== s.power || r.st?.issue !== s.issue;
-					if (!still && real) ring(p.x, p.z, 0.5, 2.6, 1600, worse ? "error" : off ? "warning" : "info");
+					if (!still && real) ring(p.x, p.z, 0.5, 2.6, 1600, worse ? "error" : off ? "warning" : "info", FLOOR_FX + liftOfVm(p)); // (item 4: a raised guest's ring rides its lift)
 					r.st = s; styleVm(r);
 				}
 				r.p = p;
@@ -1284,7 +1307,7 @@ export function createScene(THREE, mount, hooks) {
 		for (const [k, r] of vms) if (!seen.has(k) && !r.dying) {
 			dropPicks(`vm:${k}`); objects.delete(`vm:${k}`);
 			if (still) { G.vms.remove(r.g); disposeTree(r.g); r.line.dispose(); r.dash.dispose(); vms.delete(k); looks.delete(`vm:${k}`); }
-			else { r.dying = 0.0001; r.dieT0 = now; ring(r.p.x, r.p.z, 0.4, 2.4, 1400, "muted"); }
+			else { r.dying = 0.0001; r.dieT0 = now; ring(r.p.x, r.p.z, 0.4, 2.4, 1400, "muted", FLOOR_FX + liftOfVm(r.p)); }
 		}
 		setFlows(flowDefs);
 		if (opts.initial || !home) { fitView(); if (opts.initial) resetView(true); }
@@ -1293,7 +1316,7 @@ export function createScene(THREE, mount, hooks) {
 		kick();
 	}
 	/** Guard sweep: a wide ring across the floor from the host (called by scene3d.js on each guard tick). */
-	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 2600, "muted", 0.02, "sweep"); kick(); }
+	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 2600, "muted", FLOOR_FX, "sweep"); kick(); }
 
 	// ---- Atlas phase 3 Task 8: quality, shadows, environment ------------------------------------------------------------------
 	/** Frame the contact light's shadow camera and the catcher on the layout's footprint (with a margin), so the 2048 map covers exactly
