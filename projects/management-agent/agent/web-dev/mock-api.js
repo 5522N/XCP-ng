@@ -794,6 +794,9 @@ export function replaceVm(uuid) {
 }
 /** Test hook (Atlas Task 2 fix round 1): rename a VM in the fixtures (XO list and inventory), keeping its uuid, so the next
  *  refresh shows the same guest under a new name. */
+/** Test hook (Atlas phase 3 final fix wave item 7): replace a guest's NICs (its `networks` list as Xen Orchestra answers it: { device,
+ *  network, network_uuid }, a device left out to test a missing number) for the next VM-list read. */
+export function setNics(uuid, nics) { const v = MOCK_VMS.find((x) => x.uuid === uuid); if (!v || !Array.isArray(nics)) return false; v.networks = structuredClone(nics); return true; }
 export function renameVm(from, to) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const x = a.find((v) => (v.name ?? v.vm) === from); if (x) { if ("name" in x) x.name = to; else x.vm = to; } } return true; }
 /** Test hook (web-dev/scene3d-test.mjs via mock-sim.js): view verbs that answer 502, to test a failing source. */
 export const simFailing = new Set();

@@ -10,7 +10,7 @@
 //              ("stale") nothing moves. Reduced motion draws no particle and no trail.
 //   pull       a lane (tray) is pulled forward by the owner (key U on its focused label, or the lane card's toggle): its tray and the
 //              guests standing on it rise 0.8 over 620 ms (at once under reduced motion); the rest of the map dims as a focus mode
-//              (scene3d-focus.js lane); multi-NIC guests in its focus carry the note "NIC 1 · <net> / NIC 2 · <net>"; the urgent chip
+//              (scene3d-focus.js lane); multi-NIC guests in its focus carry the note "nic 0 · <net> / nic 1 · <net>" (the reported device numbers: final fix wave item 7); the urgent chip
 //              counts the urgent guests outside it; Esc puts it back (one step of the map's Esc chain). The camera never moves.
 //
 // What the checks read (read-only hooks):
@@ -115,7 +115,7 @@ test("P3 T10: reduced motion draws no particle and no trail; the legend gives th
 
 test("P3 T10: pull a lane forward: one tray rises, the NIC note, the urgent chip outside it, Esc puts it back, the camera stays", mockChecks(
 	"P3 T10: U on a lane's focused label pulls it forward: its tray and the guests standing on it rise 0.8, every other tray and guest stays on the floor",
-	"P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'NIC 1 · <net> / NIC 2 · <net>' (from data), and a one-NIC guest none",
+	"P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'nic 0 · <net> / nic 1 · <net>' (the reported device numbers, as the Inspector names them, from data), and a one-NIC guest none",
 	"P3 T10: the urgent chip counts the urgent guests outside the pulled lane (distinct, by the fixture's membership), and its list names them",
 	"P3 T10: Esc puts the pulled lane back (one step of the map's Esc chain): every tray and guest on the floor, no note, the focus off",
 	"P3 T10: pulling a lane and putting it back never moves the camera"), async ({ s3, check }) => {
@@ -134,14 +134,14 @@ test("P3 T10: pull a lane forward: one tray rises, the NIC note, the urgent chip
 		p?.key === bk && p.lift === 0.8 && others.length > 0 && others.every(([, y]) => Math.abs(y) < 0.001) && onTray.every((k) => k && Math.abs((p.raised?.[k] ?? 0) - 0.8) < 0.01)
 		&& stays.every((k) => k && !(k in (p.raised ?? {}))) && Object.keys(p.raised ?? {}).length === 3,
 		J({ p, onTray, stays }));
-	const notes = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll(".s3-lbl.vm")].map((b) => ({ n: b.querySelector(".n")?.textContent, nic: b.querySelector(".nic")?.textContent ?? null, aria: b.getAttribute("aria-label") ?? "" })).filter((x) => x.nic !== null || /NIC \\d/.test(x.aria)))`));
+	const notes = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll(".s3-lbl.vm")].map((b) => ({ n: b.querySelector(".n")?.textContent, nic: b.querySelector(".nic")?.textContent ?? null, aria: b.getAttribute("aria-label") ?? "" })).filter((x) => x.nic !== null || /network cards: /.test(x.aria)))`));
 	const noteOf = (n) => notes.find((x) => x.n === n)?.nic ?? null;
 	// (fix: the label's aria-label is its accessible name, so the note must be in it too, or a screen reader never hears it)
 	const ariaHas = (n) => (notes.find((x) => x.n === n)?.aria ?? "").includes(noteOf(n) ?? "\u0000");
-	check("P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'NIC 1 · <net> / NIC 2 · <net>' (from data), and a one-NIC guest none",
-		noteOf("web-01") === "NIC 1 · dmz / NIC 2 · backend" && noteOf("db-01") === "NIC 1 · backend / NIC 2 · storage" && noteOf("gw-01") === "NIC 1 · lan / NIC 2 · agents-alpha / NIC 3 · backend"
+	check("P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'nic 0 · <net> / nic 1 · <net>' (the reported device numbers, as the Inspector names them, from data), and a one-NIC guest none",
+		noteOf("web-01") === "nic 0 · dmz / nic 1 · backend" && noteOf("db-01") === "nic 0 · backend / nic 1 · storage" && noteOf("gw-01") === "nic 0 · lan / nic 1 · agents-alpha / nic 2 · backend"
 		&& noteOf("cache-01") === null && noteOf("orch-01") === null && noteOf("log-01") === null
-		&& ["web-01", "db-01", "gw-01"].every(ariaHas) && notes.every((x) => x.nic !== null || !/NIC \d/.test(x.aria)),
+		&& ["web-01", "db-01", "gw-01"].every(ariaHas) && notes.every((x) => x.nic !== null || !/network cards: /.test(x.aria)),
 		J(notes));
 	// the chip: urgent guests (a fault-level block: coral shell) with no NIC on backend, from the fixture's membership
 	const urgent = (st?.blocks ?? []).filter((b) => b.look?.shellRole === "error").map((b) => b.name), inLane = new Set(membersOf("backend"));

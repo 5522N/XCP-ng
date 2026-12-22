@@ -13,6 +13,7 @@
 import { layoutScene, DIM } from "../web/scene3d-layout.js";
 import * as LAY from "../web/scene3d-layout.js";
 import { buildRow, guestId } from "../web/model.js";
+import * as MODEL from "../web/model.js"; // (final fix wave item 7: nicId, the one NIC word)
 import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS } from "./fixtures.js";
 
 let failures = 0;
@@ -239,12 +240,21 @@ check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.name.sta
 		JSON.stringify(pl));
 	check("T10: pulledLane of a lane the layout does not hold (or none) is null: nothing rises", fnOk && LAY.pulledLane(LP, "net:gone") === null && LAY.pulledLane(LP, null) === null);
 	const note = (r) => (fnOk ? LAY.nicNote(r, MOCK_NETWORKS) : undefined);
-	check("T10: the NIC note of a multi-NIC guest: 'NIC <device+1> · <network name>' per NIC in device order, joined by ' / '; a one-NIC guest has none",
-		note(rP[1]) === "NIC 1 · lan / NIC 2 · backend" && note(rP[2]) === "NIC 1 · backend / NIC 2 · dmz" && note(rP[0]) === "" && note(buildRow({ name: "x", uuid: "u-x", power_state: "Running", tags: [], networks: [] }, undefined)) === "",
+	// (final fix wave item 7, Codex 010-02: changed on purpose) the note names each NIC by the device number Xen Orchestra REPORTS, as the
+	// Inspector does ("nic 0"), never device + 1: an operator following "nic 1" from one view to the other must land on the same network
+	check("T10: the NIC note of a multi-NIC guest: 'nic <device> · <network name>' per NIC in device order (the reported device, as the Inspector names it), joined by ' / '; a one-NIC guest has none",
+		note(rP[1]) === "nic 0 · lan / nic 1 · backend" && note(rP[2]) === "nic 0 · backend / nic 1 · dmz" && note(rP[0]) === "" && note(buildRow({ name: "x", uuid: "u-x", power_state: "Running", tags: [], networks: [] }, undefined)) === "",
 		JSON.stringify(rP.map(note)));
 	const odd = buildRow({ name: "y", uuid: "u-y", power_state: "Running", tags: [], networks: [{ device: 3, network: "", network_uuid: MOCK_NETWORKS.find((y) => y.name === "dmz").uuid }, { device: 1, network_uuid: "u-unknown" }] }, undefined);
 	check("T10: the NIC note takes the device number and the network's name from data (the networks list when the NIC carries none), never invents one",
-		note(odd) === "NIC 2 · unnamed network / NIC 4 · dmz", JSON.stringify(note(odd)));
+		note(odd) === "nic 1 · unnamed network / nic 3 · dmz", JSON.stringify(note(odd)));
+	// (final fix wave item 7, Codex 010-02, final review M4) non-contiguous, reordered and missing device numbers: a missing number is
+	// "nic ?" (after the numbered ones), never a position that could repeat another NIC's number; the shared word is model.js nicId
+	const dmzU = MOCK_NETWORKS.find((y) => y.name === "dmz").uuid, lanU = MOCK_NETWORKS.find((y) => y.name === "lan").uuid;
+	const gaps = buildRow({ name: "z", uuid: "u-z", power_state: "Running", tags: [], networks: [{ device: 3, network: "lan", network_uuid: lanU }, { network: "dmz", network_uuid: dmzU }, { device: 0, network: "backend", network_uuid: "u-b" }, { device: "", network: "x", network_uuid: "u-x" }] }, undefined);
+	check("final fix wave item 7: the NIC note keeps the reported numbers when they are non-contiguous and the input reordered (device order), and a NIC with no number reads 'nic ?', never a position (no number repeats)",
+		note(gaps) === "nic 0 · backend / nic 3 · lan / nic ? · dmz / nic ? · x" && typeof MODEL.nicId === "function" && MODEL.nicId(0) === "nic 0" && MODEL.nicId("2") === "nic 2" && MODEL.nicId(undefined) === "nic ?" && MODEL.nicId(-1) === "nic ?" && MODEL.nicId(1.5) === "nic ?",
+		JSON.stringify(note(gaps)));
 }
 
 // ---- generated fleets: 5 to 60 VMs, one VM with no network ----

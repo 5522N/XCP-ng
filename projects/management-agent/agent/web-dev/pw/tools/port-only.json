@@ -83,8 +83,8 @@
       "name": "P3 T10: U on a lane's focused label pulls it forward: its tray and the guests standing on it rise 0.8, every other tray and guest stays on the floor",
       "why": "Atlas phase 3 Task 10 (design P3-7 measured flows and the pulled lane, the stretch task): new under ruling S10 (Playwright only); rulings T10-Q1 (aged: no trail, still moving; stale: stops) and P3-K (key U in the map region only)" },
     { "project": "3d", "spec": "3d/p3t10-trails.spec.mjs", "count": 1,
-      "name": "P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'NIC 1 · <net> / NIC 2 · <net>' (from data), and a one-NIC guest none",
-      "why": "Atlas phase 3 Task 10 (design P3-7 measured flows and the pulled lane, the stretch task): new under ruling S10 (Playwright only); rulings T10-Q1 (aged: no trail, still moving; stale: stops) and P3-K (key U in the map region only)" },
+      "name": "P3 T10: a pulled lane gives each multi-NIC guest in its focus the note 'nic 0 · <net> / nic 1 · <net>' (the reported device numbers, as the Inspector names them, from data), and a one-NIC guest none",
+      "why": "Atlas phase 3 Task 10 (design P3-7, the pulled lane); CHANGED on purpose by the final fix wave item 7 (Codex 010-02): the note names a NIC by its reported device number, as the Inspector does, never device + 1" },
     { "project": "3d", "spec": "3d/p3t10-trails.spec.mjs", "count": 1,
       "name": "P3 T10: the urgent chip counts the urgent guests outside the pulled lane (distinct, by the fixture's membership), and its list names them",
       "why": "Atlas phase 3 Task 10 (design P3-7 measured flows and the pulled lane, the stretch task): new under ruling S10 (Playwright only); rulings T10-Q1 (aged: no trail, still moving; stale: stops) and P3-K (key U in the map region only)" },
@@ -150,6 +150,9 @@
       "why": "Atlas phase 3 final fix wave item 6 (Codex 010-03): readingFor gave tx and disk read the main direction's time and coverage, so an older or thinner second value read as current and complete" },
     { "project": "3d", "spec": "3d/fw-06-paired.spec.mjs", "count": 1,
       "name": "FW 6 (010-03): with rx and disk write absent from the answer, the valid tx and read are kept with their own time, age and coverage, and rx and write say 'not read', in the plates' readings, the table and the accessible names",
-      "why": "fix wave item 6 (Codex 010-03): readingFor returned early when the main series was missing, dropping a valid second direction" }
+      "why": "fix wave item 6 (Codex 010-03): readingFor returned early when the main series was missing, dropping a valid second direction" },
+    { "project": "3d", "spec": "3d/fw-07-nic.spec.mjs", "count": 1,
+      "name": "FW 7 (010-02, M4): the pulled lane's NIC note and the Inspector name each interface by its reported device ('nic 0', 'nic 3'), a missing number 'nic ?', never device + 1 or a position: non-contiguous, reordered and missing numbers, and the two agree pair for pair",
+      "why": "Atlas phase 3 final fix wave item 7 (Codex 010-02, final review M4, Task 10 review M2): the note said 'NIC 1' for the Inspector's 'nic 0' (device + 1) and numbered a NIC with no device by its position" }
   ]
 }
