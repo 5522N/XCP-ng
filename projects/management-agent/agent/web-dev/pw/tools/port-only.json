@@ -201,6 +201,12 @@
       "why": "Atlas phase 3 final fix wave item 13 (final review I2, Codex limit 1, Task 10 M1): heads written before trails" },
     { "project": "3d", "spec": "3d/fw-13-trails.spec.mjs", "count": 1,
       "name": "FW 13 (Codex 010 §4): every place that shows a measured rate says 'guest total across all NICs' (the legend, a measured flow's title, the Layers network plate, the net rx metric's title)",
-      "why": "Atlas phase 3 final fix wave item 13 (final review I2, Codex limit 1, Task 10 M1): 'guest total across all NICs' wherever a measured rate shows" }
+      "why": "Atlas phase 3 final fix wave item 13 (final review I2, Codex limit 1, Task 10 M1): 'guest total across all NICs' wherever a measured rate shows" },
+    { "project": "3d", "spec": "3d/fw-14-lane.spec.mjs", "count": 1,
+      "name": "FW 14 (010-06, M5): a pulled lane whose guests all move to another network while the network stays in the list ends by itself: no lane focus, nothing dimmed, every tray and guest back down, no link or stop left raised",
+      "why": "Atlas phase 3 final fix wave item 14 (Codex 010-06, final review M5, Task 10 M4): the pull ends with its tray (migrate)" },
+    { "project": "3d", "spec": "3d/fw-14-lane.spec.mjs", "count": 1,
+      "name": "FW 14 (010-06): a pulled lane with traffic and a fault on it whose network leaves the list ends by itself: no lane focus, nothing dimmed, every tray and guest back down, no link or stop left raised",
+      "why": "Atlas phase 3 final fix wave item 14 (Codex 010-06, final review M5, Task 10 M4): the pull ends with its tray (remove)" }
   ]
 }

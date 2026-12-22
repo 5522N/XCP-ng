@@ -19,7 +19,7 @@
 
 import { setTransport, hooks, $, media, reducedMotion, selection } from "./core.js";
 import { MOCK_RESTORE_SHOT, MOCK_MISC, MOCK_INVENTORY } from "./fixtures.js";
-import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm, simCollect, simCollectEnd, layersVariant, layersDelay, setNics } from "./mock-api.js";
+import { mockApi, callLog, streamStates, mockStream, setPending, setDigest, approvalsFail, postSeam, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, renameVm, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant, auditVariant, auditLog, memoryVariant, memoryLog, explainLog, explainReady, convReadFail, entriesDelay, metricsDelay, getSeam, statsVariant, renameVmUuid, replaceVm, simCollect, simCollectEnd, layersVariant, layersDelay, setNics, removeNetwork } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const put = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -104,7 +104,7 @@ window.__mock = { calls: callLog, callCounts, chatStats: () => hooks.chatStats?.
 	// (Atlas phase 3 Task 6: the scene's Layers reads, before Task 7's button and key Y: open on a pair { a: uuid, b: uuid | null }
 	// (a pair change reads at once), close, the read state (read only); the mock's Layers answers and the hold of each coming read)
 	layersOpen: (pair) => Boolean(hooks.sceneLayers?.open(pair)), layersClose: () => Boolean(hooks.sceneLayers?.close()), layersRetry: () => Boolean(hooks.sceneLayers?.retry?.()), layersState: () => hooks.sceneLayers?.state() ?? null,
-	setNics, layersVariant, layersDelay: (list) => { layersDelay.queue = (Array.isArray(list) ? list : []).map((x) => Math.max(0, Number(x) || 0)); return true; },
+	setNics, removeNetwork /* (final fix wave item 14) */, layersVariant, layersDelay: (list) => { layersDelay.queue = (Array.isArray(list) ? list : []).map((x) => Math.max(0, Number(x) || 0)); return true; },
 	// (Atlas phase 3 Task 8, P3-5) The quality setting: its record (level, the toolbar's words, the stored choice, the renderer's look and
 	// the frame log; read only), slow frame times injected through the render loop's own recorder (each value REPLACES the measured
 	// time of one coming drawn frame), and one frame asked for (kick: what a data change or a pointer move does).

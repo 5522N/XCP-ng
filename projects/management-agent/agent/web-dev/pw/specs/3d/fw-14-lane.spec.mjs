@@ -1,0 +1,54 @@
+// fw-14-lane.spec.mjs: Atlas phase 3 final fix wave, item 14 (Codex 010-06, final review M5, Task 10 M4): a pulled lane ENDS when its
+// rendered tray is gone, not only when its network record is gone. PORT-ONLY checks (tools/port-only.json), written before the fix and
+// seen failing first.
+//   migrate   a lane is pulled (U on its label), then every guest on it moves its NIC to another network while the network STAYS in the
+//             networks list: the tray is no longer drawn, so the pull ends by itself: no lane focus, no guest dimmed, every tray and
+//             guest back down, no raised guest's link or stop left in the air
+//   remove    a lane is pulled with traffic on it and a fault on one of its guests, then its network leaves the networks list: the
+//             same recovery
+import { test, mockChecks } from "../../lib/s3.mjs";
+import { J, until, inv, keyOnLabel } from "./fw-helpers.mjs";
+import { MOCK_VMS } from "../../../fixtures.js";
+
+const NAMES = {
+	migrate: "FW 14 (010-06, M5): a pulled lane whose guests all move to another network while the network stays in the list ends by itself: no lane focus, nothing dimmed, every tray and guest back down, no link or stop left raised",
+	remove: "FW 14 (010-06): a pulled lane with traffic and a fault on it whose network leaves the list ends by itself: no lane focus, nothing dimmed, every tray and guest back down, no link or stop left raised",
+};
+const NETS = { lan: "0000000a-0000-4000-8000-00000000000a", dmz: "0000000c-0000-4000-8000-00000000000c", backend: "0000000d-0000-4000-8000-00000000000d", storage: "0000000b-0000-4000-8000-00000000000b" };
+/** The fixture's guests with a NIC on a network (by its uuid), from the FIXTURE (never from the code under test). */
+const membersOf = (u) => MOCK_VMS.filter((v) => (v.networks ?? []).some((n) => n.network_uuid === u));
+const STATE = `JSON.stringify((() => { const s = window.__mock.sceneStats?.() ?? {}; const p = s.pull ?? {};
+	return { focus: s.focus ?? null, raised: p.raised ?? null, trays: p.trays ?? null, links: (p.links ?? []).length, stops: (p.stops ?? []).length }; })())`;
+const recovered = (x) => x && x.focus && !(x.focus.modes ?? []).includes("lane") && x.focus.dimmed === 0 && x.raised && Object.keys(x.raised).length === 0
+	&& x.trays && Object.values(x.trays).every((y) => y === 0) && x.links === 0 && x.stops === 0;
+
+for (const kind of ["migrate", "remove"]) {
+	test(`FW 14: the pulled lane ends with its tray (${kind})`, mockChecks(NAMES[kind]), async ({ s3, check }) => {
+		test.setTimeout(90_000);
+		const { ev, wait } = s3;
+		await s3.go("#theme=dark&tab=environment&band=full", 0, { quality: "low" });
+		await wait(1200);
+		const net = kind === "migrate" ? "dmz" : "backend", u = NETS[net], members = membersOf(u);
+		await keyOnLabel(s3, `net:${u}`, "u");
+		let removed = null;
+		const pulled = await until(wait, async () => { const x = JSON.parse(await ev(STATE)); return (x.focus?.modes ?? []).includes("lane") && Object.keys(x.raised ?? {}).length ? x : null; }, 5000);
+		if (kind === "migrate") {
+			// every guest on the lane moves its NIC there to lan (another NIC of its own kept); the network stays in the list
+			for (const v of members) {
+				const keep = (v.networks ?? []).filter((n) => n.network_uuid !== u);
+				const nics = keep.length ? keep : [{ device: 0, network: "lan", network_uuid: NETS.lan }];
+				await ev(`window.__mock.setNics(${J(v.uuid)}, ${J(nics)})`);
+			}
+		} else {
+			// a fault on one of its guests first (traffic on it: the mock's default stats), then the network leaves the list
+			if (members[0]) await ev(`(${inv(members[0].name)}.status = "unreachable", true)`);
+			await ev(`(document.dispatchEvent(new Event("vmh:refresh")), true)`); await wait(1500);
+			removed = await ev(`window.__mock.removeNetwork(${J(u)})`);
+		}
+		await ev(`(document.dispatchEvent(new Event("vmh:refresh")), true)`);
+		const end = await until(wait, async () => { const x = JSON.parse(await ev(STATE)); return recovered(x) ? x : null; }, 8000, 250) ?? JSON.parse(await ev(STATE));
+		// (migrate: the network is never taken out of the list; remove: the hook took it out)
+		check(NAMES[kind], members.length > 0 && Boolean(pulled) && recovered(end) && (kind === "migrate" ? removed === null : removed === true),
+			J({ net, members: members.map((v) => v.name), pulled: Boolean(pulled), removed, end }));
+	});
+}
