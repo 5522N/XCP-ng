@@ -528,6 +528,27 @@
       "why": "R14-1 (Codex 014-01): the pinned urgent count neither lets content show above it nor covers the panel's own heading" },
     { "project": "3d", "spec": "3d/r14-02-walk.spec.mjs", "count": 1,
       "name": "R14-2 (Codex 014-02): 1120 x 768, a fold list open and the keyboard on the backups label: when a guest's new sample refills and moves the list, the label is clear of it in the same step, not one frame later",
-      "why": "R14-2 (Codex 014-02): a panel that a sample refills never covers the focused label, not even until the next frame" }
+      "why": "R14-2 (Codex 014-02): a panel that a sample refills never covers the focused label, not even until the next frame" },
+    { "project": "3d", "spec": "3d/r14-05-unread.spec.mjs", "count": 1,
+      "name": "R14 fix round 1 (finding 1): the first read of the VM list fails: V, a change of view and reset keep the error on show and never say the list is empty or 0/0; the next good read shows the guests",
+      "why": "R14 fix round 1: a VM list that was never read is not an empty one" },
+    { "project": "3d", "spec": "3d/r14-05-unread.spec.mjs", "count": 1,
+      "name": "R14 fix round 1 (finding 1): the first read of the VM list is still out: V, a change of view, reset and a filter never say the list is empty or 0/0; its answer shows the guests",
+      "why": "R14 fix round 1: a VM list that was never read is not an empty one" },
+    { "project": "3d", "spec": "3d/r14-05-unread.spec.mjs", "count": 1,
+      "name": "R14 fix round 1 (finding 2): the inventory read fails in a read the scene started: every inventory counter says not read (never 0), and so do the cells, the group rows, the month's patching and the footer; running stays, and the next good read brings the numbers back",
+      "why": "R14 fix round 1: an inventory that was not read is not a row of zeros" },
+    { "project": "3d", "spec": "3d/r14-05-unread.spec.mjs", "count": 1,
+      "name": "R14 fix round 1 (finding 2): with the inventory not read, a counter's filter or a policy filter says it cannot tell, not that no guest matches, and a policy group does not present a guess as the policy",
+      "why": "R14 fix round 1: an inventory that was not read is not a row of zeros" },
+    { "project": "3d", "spec": "3d/r14-05-unread.spec.mjs", "count": 1,
+      "name": "R14 fix round 1 (finding 2): an inventory that was never collected shows no zeros in the counters either",
+      "why": "R14 fix round 1: an inventory that was not read is not a row of zeros" },
+    { "project": "3d", "spec": "3d/r14-05-unread.spec.mjs", "count": 1,
+      "name": "R14 fix round 1 (finding 3): 720 x 450 @2, Fleet view: 20 presses of ] and 20 of [ keep the open row in the window and on top",
+      "why": "R14 fix round 1: a step in the table keeps its row in the window, and a choice on the map never moves the map" },
+    { "project": "3d", "spec": "3d/r14-05-unread.spec.mjs", "count": 1,
+      "name": "R14 fix round 1 (finding 3): 720 x 450 @2, Environment: ] never moves the page while the map's top is in the window, and keeps the open row in view once the map has been scrolled out",
+      "why": "R14 fix round 1: a step in the table keeps its row in the window, and a choice on the map never moves the map" }
   ]
 }
