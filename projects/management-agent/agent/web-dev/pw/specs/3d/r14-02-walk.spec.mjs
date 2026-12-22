@@ -87,7 +87,8 @@ for (const view of R14_VIEWS) {
 					w: [fwd, back].map((w) => ({ presses: w.presses, wrapped: w.wrapped, covered: w.covered, centre: w.centre, stay: w.stay, guests: w.guests.size, all: new Set([...w.guests, ...w.folded]).size, closed: w.closedAt, lost: w.focusLost, refreshed: w.refreshed, bad: w.refreshBad, urgent: w.urgent, stage: w.stage })) };
 				if (process.env.R14_TABLE) appendFileSync(process.env.R14_TABLE, `${J(row)}\n`);
 				const ok = st.open && Boolean(st.fault) && still && [fwd, back].every((w) => w.wrapped && w.covered.length === 0 && w.refreshBad.length === 0 && w.focusLost.length === 0 && w.stage && w.own > 0 && w.urgent.length > 0) && fwd.refreshed >= 1;
-				check(NAME(view, s), ok, J({ still, w: row.w.map((w) => [w.presses, w.covered.length, w.stay, `guests ${w.guests}/${w.all}`, w.covered.slice(0, 5), w.closed, w.lost, w.bad.slice(0, 3)]), reloaded }));
+				const moved = still ? undefined : [[before, mid], [b2, after]].map(([x, y]) => ({ sel: x.sel === y.sel, scroll: y.scroll, cam: J(x.cam) === J(y.cam) ? true : [x.cam, y.cam].map((c) => J(c).slice(0, 90)) }));
+				check(NAME(view, s), ok, J({ still, moved, w: row.w.map((w) => [w.presses, w.covered.length, w.stay, `guests ${w.guests}/${w.all}`, w.covered.slice(0, 5), w.closed, w.lost, w.bad.slice(0, 3)]), reloaded }));
 			});
 		}
 	});

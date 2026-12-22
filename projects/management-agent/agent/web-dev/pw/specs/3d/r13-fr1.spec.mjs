@@ -68,12 +68,15 @@ test("R13 fix round 1, I1: the urgent chip back in the Tab order after a collaps
 			chip: r ? [r.left, r.top, r.right, r.bottom].map(Math.round) : null, panel: P ? [P.id, ...(() => { const q = P.getBoundingClientRect(); return [q.left, q.top, q.right, q.bottom].map(Math.round); })()] : null }; })())`;
 	await ev(`(document.querySelector("#s3-stage").focus({ preventScroll: true }), true)`); await s3.key("t"); await wait(900);
 	let before = JSON.parse(await ev(CHIP)), via = "list";
-	if (!before.marked) {
+	// (R14-4 moved the labels a little: the nearest label's card may open on its other side, clear of the chip; then the next nearest is tried,
+	// up to six. A set-up only: the case under test still needs a panel that really marked the chip, `pre` below)
+	for (let i = 0; i < 6 && !before.marked; i++) {
+		await ev(`(document.querySelector("#s3-card:not([hidden]) .s3-close")?.click(), true)`); await wait(200);
 		await ev(`(document.querySelector("#s3-list:not([hidden]) .s3-close")?.click(), true)`); await wait(500);
 		const lbl = JSON.parse(await ev(`JSON.stringify((() => { const c = document.getElementById("env-urgent").getBoundingClientRect(), cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2;
 			const els = [...document.querySelectorAll("#s3-labels .s3-lbl.vm")].filter((e) => !e.hidden && !e.classList.contains("hid") && e.getClientRects().length);
 			const d = (e) => { const r = e.getBoundingClientRect(); return Math.hypot((r.left + r.right) / 2 - cx, (r.top + r.bottom) / 2 - cy); };
-			els.sort((a, b) => d(a) - d(b)); for (const e of els) delete e.dataset.r13f; if (!els[0]) return null; els[0].dataset.r13f = "1"; return true; })())`));
+			els.sort((a, b) => d(a) - d(b)); for (const e of els) delete e.dataset.r13f; if (!els[${i}]) return null; els[${i}].dataset.r13f = "1"; return true; })())`));
 		const top = lbl ? await onTop(ev, `#s3-labels .s3-lbl.vm[data-r13f="1"]`) : { shown: false };
 		if (top.shown && top.top) await s3.page.mouse.click(top.x, top.y); else await ev(`(document.querySelector('#s3-labels .s3-lbl.vm[data-r13f="1"]')?.click(), true)`);
 		await wait(900); before = JSON.parse(await ev(CHIP)); via = "card";
