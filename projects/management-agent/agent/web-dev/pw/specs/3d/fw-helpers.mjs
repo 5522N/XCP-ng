@@ -36,6 +36,9 @@ export const VIEWS = {
  */
 export async function fresh(s3, v, hash = "#theme=dark&tab=environment", { quality = "low", prefs = {}, frame = true } = {}) {
 	await s3.page.setViewportSize(v.viewport);
+	// (the mock-up's every hash resets the dock's preferences, "vmh-focus" included: a view without the dock says so in its hash,
+	// focus=1; found at item 10: until then "full width" loaded with the dock open, the 960 px band, like "dock open")
+	if (v.focus && !/(^|[#&])focus=1(&|$)/.test(hash)) hash = `${hash}&focus=1`;
 	await s3.go(hash, 0, { frame: false, quality });
 	await s3.ev(`(() => { localStorage.clear(); const p = ${J({ ...(v.focus ? { "vmh-focus": true } : {}), ...prefs })}; for (const [k, x] of Object.entries(p)) localStorage.setItem(k, JSON.stringify(x)); return true; })()`);
 	await s3.go(hash, 0, { frame, quality });

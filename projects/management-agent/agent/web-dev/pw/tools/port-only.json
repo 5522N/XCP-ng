@@ -171,6 +171,12 @@
       "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 720 x 450 @2 (200 %)" },
     { "project": "3d", "spec": "3d/fw-09-fresh.spec.mjs", "count": 1,
       "name": "FW 9 (M2): the as-of strip takes no pointer: a guest's block under the freshness line (the 960 px band) is selected by a click through it",
-      "why": "Atlas phase 3 final fix wave item 9 (final review M2, Task 8 r1): the as-of strip passes the pointer to the map" }
+      "why": "Atlas phase 3 final fix wave item 9 (final review M2, Task 8 r1): the as-of strip passes the pointer to the map" },
+    { "project": "3d", "spec": "3d/fw-10-round.spec.mjs", "count": 1,
+      "name": "FW 10 (M3): 1440 x 900 full width: the caption's sampling round ('one guest every N s, M s a round') is visible on screen, in the caption or the hanging freshness line, fresh and when the VM list cannot be re-read; the caption's title carries the round",
+      "why": "Atlas phase 3 final fix wave item 10 (final review M3): the sampling round readable at 1440 full width" },
+    { "project": "3d", "spec": "3d/fw-10-round.spec.mjs", "count": 1,
+      "name": "FW 10 (M3): 1440 x 900 dock open: the caption's sampling round ('one guest every N s, M s a round') is visible on screen, in the caption or the hanging freshness line, fresh and when the VM list cannot be re-read; the caption's title carries the round",
+      "why": "Atlas phase 3 final fix wave item 10 (final review M3): the sampling round readable in the 960 px band" }
   ]
 }
