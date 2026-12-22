@@ -388,7 +388,7 @@ function mount() {
 	document.addEventListener("click", (ev) => { if (moreOpen() && !ev.target?.closest?.("#s3-more-wrap")) setMore(false); }, true);
 	bar.querySelector("#s3-more-menu").addEventListener("click", moreChosen); // (R13-6: a choice closes the menu)
 	bar.querySelector("#s3-more-menu").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); setMore(false); $("#s3-more")?.focus({ preventScroll: true }); } });
-	new ResizeObserver(() => syncCover()).observe(focusRow);
+	new ResizeObserver(() => { syncCover(); syncFresh(); }).observe(focusRow); // (R14-4: the freshness line makes room for the row)
 	stage.addEventListener("keydown", stageKey);
 	body.addEventListener("keydown", mapKey); // (Atlas phase 3 Task 4, ruling P3-K: P and T on the whole map region, toolbar included)
 	list.addEventListener("keydown", listKey);
@@ -570,6 +570,7 @@ function bandChanged() {
 	const on = legendShown();
 	const lg = $("#s3-legend"); if (lg && lg.hidden !== !on) lg.hidden = !on;
 	$("#s3-legend-btn")?.setAttribute("aria-pressed", String(on));
+	syncFresh(); // (R14-4: the freshness line and the legend make room for each other)
 }
 // ---- the toolbar's overflow menu (final fix wave item 8, final review I1, Codex 010-04) -------------------------------------------------
 /** The controls that may move into the overflow menu, in the toolbar's order: the last ones move first, the presets last. */
@@ -1640,11 +1641,24 @@ function syncFresh() {
 	const cap = $("#s3-caption"), el = $("#s3-fresh");
 	if (!cap || !el) return;
 	// (final fix wave item 10: the sampling round on its own line, white-space pre-line in scene3d.css)
-	const words = S.freshCore ? `${S.freshCore}${flowDataStale() ? " · flow data stale" : ""}${S.freshRound ? `\n${S.freshRound}` : ""}` : "";
-	if (el.textContent !== words) el.textContent = words;
+	// (R14-4, Codex 014-04) The line shares the stage's top with the focus row (from the right) and the legend (whose heading it covered). Where
+	// either would meet it, it keeps the evidence's age alone (the round stays in the caption's title), and it hangs under the focus row when
+	// even that does not fit beside it; the legend keeps to its right (--s3-fresh-w). Placed through CSS variables on the tab body.
+	const core = S.freshCore ? `${S.freshCore}${flowDataStale() ? " · flow data stale" : ""}` : "", full = core && S.freshRound ? `${core}\n${S.freshRound}` : core;
+	const host = el.parentElement, left = host.getBoundingClientRect().left, row = $("#s3-focusrow"), rr = row && !row.hidden && row.getClientRects().length ? row.getBoundingClientRect() : null;
+	const meets = (w) => Boolean(rr) && rr.left - left < w + 8;
+	// (the full line's width is kept from when it was last drawn in full, so a crowded line is not redrawn each second to measure it)
+	const put = (t) => { if (el.textContent !== t) el.textContent = t; };
+	if (!S.freshFullW && !el.hidden) { put(full); S.freshFullW = el.offsetWidth; }
+	const words = legendShown() || meets(S.freshFullW ?? 0) ? core : full;
+	put(words);
+	if (!el.hidden && words === full) S.freshFullW = el.offsetWidth;
 	el.classList.toggle("stale", Boolean(S.fleetError) || flowDataStale());
 	const cut = Boolean(words) && cap.scrollWidth > cap.clientWidth + 1;
-	if (el.hidden === cut) { el.hidden = !cut; S.gfx?.kick(); }
+	if (el.hidden === cut) { el.hidden = !cut; S.gfx?.kick(); if (cut && !S.freshFullW) { syncFresh(); return; } } // (just shown: now it can be measured)
+	const w = el.hidden ? 0 : el.offsetWidth, under = w && meets(w) ? `${Math.ceil(rr.bottom - host.getBoundingClientRect().top)}px` : "";
+	if (host.style.getPropertyValue("--s3-fresh-top") !== under) { if (under) host.style.setProperty("--s3-fresh-top", under); else host.style.removeProperty("--s3-fresh-top"); S.gfx?.kick(); }
+	if (host.style.getPropertyValue("--s3-fresh-w") !== `${w}px`) host.style.setProperty("--s3-fresh-w", `${w}px`);
 }
 
 // ---- derive the scene state from the data ---------------------------------------------------------------------------------

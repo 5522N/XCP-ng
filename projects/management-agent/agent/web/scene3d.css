@@ -11,6 +11,9 @@
 .tab-body.s3 { position: relative; display: block; padding: 0; overflow: hidden; }
 .tab-body.s3[hidden] { display: none; }
 .s3-stage { position: absolute; inset: 0; overflow: hidden; outline: none; cursor: grab; touch-action: none; background: var(--canvas); }
+/* (R14-2) clip, not hidden, where the browser has it: a hidden box can still be scrolled, and the browser scrolled the stage inside itself (by
+   5 px, map and all) to show the whole of a label that took the focus at the stage's lower edge; a clipped box has no scroll position */
+.s3-stage { overflow: clip; }
 .s3-stage:active { cursor: grabbing; }
 .s3-stage.pointing { cursor: pointer; }
 .s3-stage:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
@@ -39,7 +42,7 @@
 .s3-quality-wrap { position: relative; display: inline-flex; flex: none; }
 /* (Atlas phase 3 Task 8 fix round 1) The freshness words, hanging under the bar's left end while the caption is cut short (a 960 px
    band): the same chip style as the focus row (which hangs under the right end). Ink text, an amber dot when the picture is stale. */
-.s3-fresh { position: absolute; left: 0; top: var(--s3-bar, 43px); z-index: 5; pointer-events: none; max-width: calc(50% - 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.s3-fresh { position: absolute; left: 0; top: var(--s3-fresh-top, var(--s3-bar, 43px)); /* (R14-4: under the focus row where that reaches it, scene3d.js syncFresh) */ z-index: 5; pointer-events: none; max-width: calc(50% - 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 	font-family: var(--font-mono); font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--ink); padding: var(--sp-1) var(--sp-3);
 	background: color-mix(in srgb, var(--canvas) 86%, transparent); border: var(--rule-soft); border-top: 0; border-left: 0; border-bottom-right-radius: var(--r-sm); }
 .s3-fresh[hidden] { display: none; }
@@ -70,7 +73,8 @@
 .s3-legend { max-height: calc(100% - var(--s3-top, 48px) - 2 * var(--sp-3)); overflow: auto; }
 /* (item 8) the legend's rows measured 512 px against a 470 px cap: they spilled past its right edge (and its × with them). Now the legend
    is as wide as its three columns need, never wider than the stage allows, and the columns wrap to two or one in a narrower legend. */
-.s3-legend { width: min(536px, calc(100% - 24px)); max-width: none; grid-template-columns: minmax(0, 1fr); }
+/* (R14-4, Codex 014-04: and never under the freshness line at the stage's top left, --s3-fresh-w wide) */
+.s3-legend { width: min(536px, calc(100% - 24px - var(--s3-fresh-w, 0px))); max-width: none; grid-template-columns: minmax(0, 1fr); }
 .s3-legend .s3-leg-grid { grid-template-columns: repeat(auto-fill, minmax(166px, 1fr)); }
 .s3-legend-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
 .s3-legend-x { height: 20px; min-width: 20px; padding: 0 4px; }
