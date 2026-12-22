@@ -276,6 +276,24 @@
       "why": "R13-3 (Codex 013-03; 010-02 residual): the Inspector repaints its fleet-drawn parts when any fleet read lands, with no read of its own" },
     { "project": "3d", "spec": "3d/r13-03-nic-fresh.spec.mjs", "count": 1,
       "name": "R13-3 (Codex 013-03): the Inspector's repaint after a fleet read asks for nothing: one fleet read (vms, inventory, networks: the scene's) and none of the Inspector's per-guest reads (vm, vm-activity, outages)",
-      "why": "R13-3 (Codex 013-03; 010-02 residual): the Inspector repaints its fleet-drawn parts when any fleet read lands, with no read of its own" }
+      "why": "R13-3 (Codex 013-03; 010-02 residual): the Inspector repaints its fleet-drawn parts when any fleet read lands, with no read of its own" },
+    { "project": "3d", "spec": "3d/r13-02-wheel.spec.mjs", "count": 1,
+      "name": "R13-2 (Codex 013-02): 1120 x 768: the real wheel over the Layers box and its paired table at its top, middle and bottom scrolls it and leaves the camera unchanged, and at its scroll's end still leaves the camera unchanged",
+      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" },
+    { "project": "3d", "spec": "3d/r13-02-wheel.spec.mjs", "count": 1,
+      "name": "R13-2 (Codex 013-02): 1120 x 768: the real wheel over the compare picker's results at its top, middle and bottom scrolls it and leaves the camera unchanged, and at its scroll's end still leaves the camera unchanged",
+      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" },
+    { "project": "3d", "spec": "3d/r13-02-wheel.spec.mjs", "count": 1,
+      "name": "R13-2 (Codex 013-02): 1120 x 768: the real wheel over the legend at its top, middle and bottom scrolls it and leaves the camera unchanged, and at its scroll's end still leaves the camera unchanged",
+      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" },
+    { "project": "3d", "spec": "3d/r13-02-wheel.spec.mjs", "count": 1,
+      "name": "R13-2 (Codex 013-02): 720 x 450 @2 (200 %): the real wheel over a fold list at its top, middle and bottom scrolls it and leaves the camera unchanged, and at its scroll's end still leaves the camera unchanged",
+      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" },
+    { "project": "3d", "spec": "3d/r13-02-wheel.spec.mjs", "count": 1,
+      "name": "R13-2 (Codex 013-02): 1120 x 768: the real wheel over the map's list at its top, middle and bottom scrolls it and leaves the camera unchanged, and at its scroll's end still leaves the camera unchanged",
+      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" },
+    { "project": "3d", "spec": "3d/r13-02-wheel.spec.mjs", "count": 1,
+      "name": "R13-2 (Codex 013-02): 1120 x 768: the real wheel over open scene space (the canvas on top) still zooms the camera",
+      "why": "R13-2 (Codex 013-02; 010-04 residual): the wheel over a scrollable overlay scrolls it and leaves the camera alone; over open scene space it zooms" }
   ]
 }
