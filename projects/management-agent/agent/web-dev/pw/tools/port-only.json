@@ -132,6 +132,12 @@
       "why": "Atlas phase 3 final fix wave item 3 (final review I3; global constraint: a failed read shows as 'not read', never as empty): a failing vm-stats route turned every block into 'no sample'" },
     { "project": "3d", "spec": "3d/fw-03-not-read.spec.mjs", "count": 1,
       "name": "FW 3 (I3): when the vm-stats read works again, the words follow each guest's own last read: read again, its figure; last read failed, 'not read'; not asked since the failure began, 'no sample'",
-      "why": "fix wave item 3: the recovery half, judged per guest against the mock's own request log (the words follow the read, never stick, and a guest no read of which failed is never 'not read')" }
+      "why": "fix wave item 3: the recovery half, judged per guest against the mock's own request log (the words follow the read, never stick, and a guest no read of which failed is never 'not read')" },
+    { "project": "3d", "spec": "3d/fw-04-floor.spec.mjs", "count": 1,
+      "name": "FW 4 (M1): the selection pool and ring, a guest's coral pulse ring and the guard sweep are drawn above the tray bed under them (world heights over the bed's top: the bed would hide them)",
+      "why": "Atlas phase 3 final fix wave item 4 (final review M1): the pulse rings (0.03), the guard sweep and the selection pool (0.02) lay under the tray beds' top (0.04) and were hidden by them; a depth check by world heights" },
+    { "project": "3d", "spec": "3d/fw-04-floor.spec.mjs", "count": 1,
+      "name": "FW 4 (M1, T10 M3): on a pulled lane a raised guest's selection pool and ring and its pulse ring stand above the raised bed, the control flow's stop at a raised guest rises with it, and each of a raised guest's links ends on its own lane's bus (raised or not)",
+      "why": "fix wave item 4 (Task 10 review M3, Codex 010-06 'keep guest-specific geometry attached to the guest'): a raised guest's rings, flow stops and cross-lane links stayed at floor level" }
   ]
 }

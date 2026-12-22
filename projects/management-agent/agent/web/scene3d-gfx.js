@@ -776,10 +776,10 @@ export function createScene(THREE, mount, hooks) {
 	}
 
 	// ---- transient effects: pulse rings ------------------------------------------------------------------------------
-	function ring(x, z, r0, r1, dur, role, y = 0.03) {
+	function ring(x, z, r0, r1, dur, role, y = 0.03, tag = "pulse") {
 		if (hooks.reducedMotion()) return;
 		const mat = flat(new THREE.MeshBasicMaterial({ color: col(role), transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide, fog: true }));
-		const m = new THREE.Mesh(RING, mat); m.position.set(x, y, z);
+		const m = new THREE.Mesh(RING, mat); m.position.set(x, y, z); m.userData.fx = tag; // (tag: the dev test's name for it, read only)
 		G.fx.add(m);
 		fx.push({ t0: performance.now(), dur, update(k) { const r = r0 + (r1 - r0) * ease(k); m.scale.setScalar(r); mat.opacity = 0.75 * (1 - k); }, done() { G.fx.remove(m); mat.dispose(); } });
 	}
@@ -994,6 +994,7 @@ export function createScene(THREE, mount, hooks) {
 	const SETTLE_RING = new THREE.RingGeometry(0.94, 1, 96).rotateX(-Math.PI / 2); // a fine ring (the old per-guest one was 14 % wide)
 	const selRing = new THREE.Mesh(SETTLE_RING, ringMat), selPool = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), poolMat);
 	selRing.renderOrder = 2; selPool.renderOrder = 1; selRing.position.y = 0.05; selPool.position.y = 0.02;
+	selRing.userData.fx = "ring"; selPool.userData.fx = "pool"; // (the dev test's names, read only)
 	selRing.name = "selection ring"; // (Atlas phase 3 Task 9: it may glow, on the bloom layer at High, unless its guest is a fault)
 	const ringFx = new THREE.Group(); ringFx.add(selPool, selRing); ringFx.visible = false; G.fx.add(ringFx);
 	// ringAnim: { t0 } while settling; ringPlays: animated plays so far; ringGuest: the guest the ring last played for (a play is per
@@ -1006,7 +1007,7 @@ export function createScene(THREE, mount, hooks) {
 	// the camera or the focus. Reduced motion: the ring at rest at once for the same time, then gone (no animation).
 	const LOCATE = { inMs: 750, outMs: 320, from: 2.6 };
 	const locMat = reg("ink", new THREE.MeshBasicMaterial({ fog: false, side: THREE.DoubleSide, depthWrite: false }), "line"); locMat.userData.forceTransparent = true; locMat.transparent = true;
-	const locRing = new THREE.Mesh(SETTLE_RING, locMat); locRing.renderOrder = 2; locRing.position.y = 0.06;
+	const locRing = new THREE.Mesh(SETTLE_RING, locMat); locRing.renderOrder = 2; locRing.position.y = 0.06; locRing.userData.fx = "locate";
 	const locFx = new THREE.Group(); locFx.add(locRing); locFx.visible = false; G.fx.add(locFx);
 	let locAnim = null, locPlays = 0, locKey = null, locDrawn = false; // (locDrawn: whether the last DRAWN frame showed it)
 	/** Play the locate ring once on a guest's block ("vm:<id>"); false when that guest has no block. */
@@ -1212,7 +1213,17 @@ export function createScene(THREE, mount, hooks) {
 		const trays = {}, raised = {};
 		for (const [k, rec] of lanes) trays[k] = Math.round(rec.group.position.y * 1000) / 1000;
 		for (const [k, r] of vms) if (!r.dying && r.g.position.y > 0.001) raised[k] = Math.round(r.g.position.y * 1000) / 1000;
-		return { key: pullSpec?.key ?? null, lift: pullSpec?.lift ?? 0, trays, raised };
+		// (final fix wave item 4, Task 10 M3) what a raised guest connects to: each flow's route point AT a raised guest (a job or control
+		// flow's stop there; a guest's own flow rides the lift per step and is left out), and each of a raised guest's links with the world
+		// height of its far end and of the top of that lane's bus (raised or not)
+		const R3 = (v) => Math.round(v * 1000) / 1000, stops = [], links = [];
+		for (const [k, f] of flows) { if (!f.pts || f.liftOf) continue; for (const q of f.pts) for (const [name, r] of vms) if (!r.dying && r.g.position.y > 0.001 && Math.abs(q.x - r.p.x) < 0.01 && Math.abs(q.z - r.p.z) < 0.01) stops.push({ flow: k, vm: name, y: R3(q.y), lift: R3(r.g.position.y) }); }
+		for (const [name, r] of vms) {
+			if (r.dying || !(r.g.position.y > 0.001)) continue;
+			r.links.children.forEach((c, i) => { const a = c.geometry.attributes.position, lane = c.userData.lane ?? r.p.links?.[i]?.lane ?? null, lr = lanes.get(lane);
+				links.push({ vm: name, lane, end: R3(a.getY(a.count - 1) + r.g.position.y), bus: lr ? R3(lr.group.position.y + 0.05) : null }); });
+		}
+		return { key: pullSpec?.key ?? null, lift: pullSpec?.lift ?? 0, trays, raised, stops, links };
 	}
 
 	// ---- model update (diff) ------------------------------------------------------------------------------------------------
@@ -1282,7 +1293,7 @@ export function createScene(THREE, mount, hooks) {
 		kick();
 	}
 	/** Guard sweep: a wide ring across the floor from the host (called by scene3d.js on each guard tick). */
-	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 2600, "muted", 0.02); kick(); }
+	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 2600, "muted", 0.02, "sweep"); kick(); }
 
 	// ---- Atlas phase 3 Task 8: quality, shadows, environment ------------------------------------------------------------------
 	/** Frame the contact light's shadow camera and the catcher on the layout's footprint (with a margin), so the 2048 map covers exactly
@@ -1641,7 +1652,11 @@ export function createScene(THREE, mount, hooks) {
 			envSet: scene.environment !== null, envIntensity: scene.environmentIntensity, glass: glassKind, drawnSince: drawnSinceQ,
 			// (Task 8 fix round 1) the draw order of the shadow catcher against every floor overlay in G.fx (the pulse rings and the guard
 			// sweep: RING meshes; the selection pool and ring; the locate ring; the hover brackets), read only
-			floorOrder: (() => { const overlays = []; let rings = 0; G.fx.traverse((o) => { if (o.isMesh || o.isLineSegments) { overlays.push({ order: o.renderOrder, y: Math.round(o.position.y * 1000) / 1000 }); if (o.geometry === RING) rings++; } });
+			// (final fix wave item 4) and each overlay's WORLD height (wy), its kind (userData.fx, where set: pulse, sweep, pool, ring,
+			// locate) and the world height of the top of the tray bed under it (under; null off every tray)
+			floorOrder: (() => { const overlays = []; let rings = 0, wp = new V3(); G.fx.traverse((o) => { if (o.isMesh || o.isLineSegments) { o.getWorldPosition(wp);
+				const t = (L?.trays ?? []).find((q) => wp.x >= q.x0 && wp.x <= q.x1 && wp.z >= q.z0 && wp.z <= q.z1), lr = t ? lanes.get(t.key) : null;
+				overlays.push({ order: o.renderOrder, y: Math.round(o.position.y * 1000) / 1000, wy: Math.round(wp.y * 1000) / 1000, kind: o.userData.fx ?? (o.geometry === RING ? "ring-mesh" : null), visible: o.visible && (o.parent?.visible ?? true), under: lr ? Math.round((lr.group.position.y + 0.04) * 1000) / 1000 : null }); if (o.geometry === RING) rings++; } });
 				return { catcher: catcher.renderOrder, catcherVisible: catcher.visible, rings, overlays }; })(),
 			shadows: { enabled: renderer.shadowMap.enabled, cast: contact.castShadow, map: Boolean(contact.shadow.map), mapPass: Boolean(contact.shadow.mapPass), catcher: catcher.visible, redraws: shadowDraws,
 				casters: Q.shadows ? [G.comps, G.vms].reduce((n, g) => { g.traverse((o) => { if (o.castShadow) n++; }); return n; }, 0) : 0 },
