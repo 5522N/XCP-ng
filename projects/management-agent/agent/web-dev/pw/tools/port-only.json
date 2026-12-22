@@ -168,6 +168,9 @@
       "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 1120 x 768" },
     { "project": "3d", "spec": "3d/fw-08-fit.spec.mjs", "count": 1,
       "name": "FW 8 (I1, 010-04, M9, M10): 720 x 450 @2 (200 %), fresh preferences, the band shown and at full height: every map control reachable by pointer and by keyboard (on the bar or in its overflow menu), the legend closed at first where the stage is constrained and closable by pointer and keyboard, the legend and Layers never sharing an area in either order, the host's plate clear of the lane labels",
-      "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 720 x 450 @2 (200 %)" }
+      "why": "Atlas phase 3 final fix wave item 8 (final review I1, M9, M10; Codex 010-04 and limits 2-3; Task 7 M8; Task 8 r1 1280 px band): the FIT check at 720 x 450 @2 (200 %)" },
+    { "project": "3d", "spec": "3d/fw-09-fresh.spec.mjs", "count": 1,
+      "name": "FW 9 (M2): the as-of strip takes no pointer: a guest's block under the freshness line (the 960 px band) is selected by a click through it",
+      "why": "Atlas phase 3 final fix wave item 9 (final review M2, Task 8 r1): the as-of strip passes the pointer to the map" }
   ]
 }
