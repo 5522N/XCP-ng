@@ -375,6 +375,9 @@
       "why": "R13 fix round 1 (task review I3): an overlay that does not overflow still keeps the wheel (the card's old exemption, kept for every overlay)" },
     { "project": "3d", "spec": "3d/r13-fr1.spec.mjs", "count": 1,
       "name": "R13 fix round 1 (review I3): 1440 x 900 full width: the real wheel over a fold list that does not overflow leaves the camera unchanged",
-      "why": "R13 fix round 1 (task review I3): an overlay that does not overflow still keeps the wheel (the card's old exemption, kept for every overlay)" }
+      "why": "R13 fix round 1 (task review I3): an overlay that does not overflow still keeps the wheel (the card's old exemption, kept for every overlay)" },
+    { "project": "3d", "spec": "3d/r13-03b-insp-keep.spec.mjs", "count": 1,
+      "name": "R13 fix round 1 (review, R13-3 open points): the Inspector's repaint on a fleet read keeps the focus on the same control inside its body and keeps the body's scroll position",
+      "why": "R13 fix round 1 (task review, R13-3 open points): the Inspector's in-place repaint on vmh:fleet keeps the focus and the scroll inside its body" }
   ]
 }
