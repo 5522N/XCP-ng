@@ -30,7 +30,8 @@ const loadAt = async (s3, quality, hash = "#theme=dark&tab=environment") => {
 /** Every toolbar button inside the bar (Task 5's rule), the bar one row high: { n, bad, height }. */
 const FIT = `JSON.stringify((() => { const bar = document.querySelector("#tab-3d .s3-bar"), br = bar.getBoundingClientRect();
 	const out = [...bar.querySelectorAll("button")].filter((b) => !b.hidden && b.offsetParent && !b.closest(".s3-focusrow")).map((b) => { const r = b.getBoundingClientRect(); return { id: b.id || b.textContent, ok: r.right <= br.right + 0.5 && r.left >= br.left - 0.5 && r.width > 0 && r.top < br.top + 20 }; });
-	return { n: out.length, bad: out.filter((x) => !x.ok).map((x) => x.id), height: Math.round(br.height) }; })())`;
+	// (final fix wave item 8, changed ON PURPOSE: controls that do not fit now move into the toolbar's overflow menu, which a hidden control's offsetParent check would skip, so 'every button inside the bar' could no longer fail; at this size NONE may overflow: the menu's 'more' stays hidden)
+	return { n: out.length, bad: out.filter((x) => !x.ok).map((x) => x.id), height: Math.round(br.height), overflow: !(document.getElementById("s3-more-wrap")?.hidden ?? true) }; })())`;
 
 test("P3 T8: High and Balanced build and render without errors", mockChecks(
 	"P3 T8: High and Balanced build and render one frame without errors",
@@ -65,7 +66,7 @@ test("P3 T8: High and Balanced build and render without errors", mockChecks(
 	await until(wait, async () => (await look(ev))?.level === "low", 5000);
 	fits.push(JSON.parse(await ev(FIT)));
 	check("P3 T8: the quality control fits the toolbar's one row at High, Balanced and Low (1440 x 900, dock open: every button inside the bar)",
-		fits.length === 3 && fits.every((f) => f.n >= 10 && f.bad.length === 0) && fits.every((f) => f.height === fits[0].height), JSON.stringify(fits));
+		fits.length === 3 && fits.every((f) => f.n >= 10 && f.bad.length === 0 && f.overflow === false) && fits.every((f) => f.height === fits[0].height), JSON.stringify(fits));
 	const g = (q) => q?.gfx ?? {};
 	check("P3 T8: High and Balanced build and render one frame without errors",
 		!!hi && hi.env === "ready" && g(hi).toneMapping === "aces" && g(hi).envSet === true && g(hi).envIntensity === 0.55 && g(hi).shadows?.enabled === true && g(hi).shadows.map === true && g(hi).glass === "phys" && hi.button === "quality · high"

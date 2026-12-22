@@ -37,7 +37,8 @@ const FRESH = /\b\d{2}:\d{2}:\d{2}\b|data from \d{2}:\d{2} \(could not refresh\)
 /** Every toolbar button inside the bar, and the bar's height (Task 5's rule; the Layers plates and labels measure the bar). */
 const FIT = `JSON.stringify((() => { const bar = document.querySelector("#tab-3d .s3-bar"), br = bar.getBoundingClientRect();
 	const bad = [...bar.querySelectorAll("button")].filter((b) => !b.hidden && b.offsetParent && !b.closest(".s3-focusrow")).filter((b) => { const r = b.getBoundingClientRect(); return !(r.right <= br.right + 0.5 && r.left >= br.left - 0.5 && r.width > 0 && r.top < br.top + 20); }).map((b) => b.id);
-	return { bad, height: Math.round(br.height) }; })())`;
+	// (final fix wave item 8, changed ON PURPOSE: controls that do not fit now move into the toolbar's overflow menu, which a hidden control's offsetParent check would skip, so 'every button inside the bar' could no longer fail; at this size NONE may overflow: the menu's 'more' stays hidden)
+	return { bad, height: Math.round(br.height), overflow: !(document.getElementById("s3-more-wrap")?.hidden ?? true) }; })())`;
 
 test("P3 T8 fix 1: the freshness words are visible in a 960 px band", mockChecks(
 	"P3 T8 fix 1: in a 960 px band (1440 x 900, dock open) the map's freshness words are visible on screen at High, Balanced and Low, and when the VM list cannot be re-read (the visible text, not the DOM text); the toolbar stays one row with every button inside it"), async ({ s3, check }) => {
@@ -57,7 +58,7 @@ test("P3 T8 fix 1: the freshness words are visible in a 960 px band", mockChecks
 	await ev(`window.__mock.failGet("/api/view/vms", 0)`);
 	await s3.shot("p3t8r1-fresh-stale");
 	check("P3 T8 fix 1: in a 960 px band (1440 x 900, dock open) the map's freshness words are visible on screen at High, Balanced and Low, and when the VM list cannot be re-read (the visible text, not the DOM text); the toolbar stays one row with every button inside it",
-		seen.length === 4 && seen.every((x) => x.band === 960 && x.ok && x.fit.bad.length === 0 && x.fit.height === seen[0].fit.height) && /could not refresh/.test(stale.cap + stale.fresh),
+		seen.length === 4 && seen.every((x) => x.band === 960 && x.ok && x.fit.bad.length === 0 && x.fit.overflow === false && x.fit.height === seen[0].fit.height) && /could not refresh/.test(stale.cap + stale.fresh),
 		JSON.stringify(seen).slice(0, 1200));
 });
 

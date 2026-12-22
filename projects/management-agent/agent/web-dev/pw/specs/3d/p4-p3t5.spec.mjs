@@ -113,9 +113,11 @@ test("Atlas phase 3 Task 5: focus, the urgent chip and its list, choosing a gues
 		const fit = JSON.parse(await ev(`JSON.stringify((() => { const bar = document.querySelector("#tab-3d .s3-bar"), br = bar.getBoundingClientRect();
 			const out = [...bar.querySelectorAll("button")].filter((b) => !b.hidden && b.offsetParent && !b.closest(".s3-focusrow")).map((b) => { const r = b.getBoundingClientRect(); return { id: b.id || b.textContent, ok: r.right <= br.right + 0.5 && r.left >= br.left - 0.5 && r.width > 0 }; });
 			const chip = document.querySelector("#env-urgent").getBoundingClientRect(), stage = document.querySelector("#s3-stage").getBoundingClientRect();
-			return { n: out.length, bad: out.filter((x) => !x.ok).map((x) => x.id), chipIn: chip.right <= stage.right && chip.left >= stage.left && chip.width > 0, legend: !!document.querySelector("#s3-legend-btn")?.offsetParent }; })())`));
+			return { n: out.length, bad: out.filter((x) => !x.ok).map((x) => x.id), chipIn: chip.right <= stage.right && chip.left >= stage.left && chip.width > 0, legend: !!document.querySelector("#s3-legend-btn")?.offsetParent,
+				// (final fix wave item 8, changed ON PURPOSE: controls that do not fit now move into the toolbar's overflow menu, which a hidden control's offsetParent check would skip, so 'every button inside the bar' could no longer fail; at this size NONE may overflow: the menu's 'more' stays hidden)
+				overflow: !(document.getElementById("s3-more-wrap")?.hidden ?? true) }; })())`));
 		check("P3 T5: with the focus line and the chip showing, every toolbar button (legend included) stays inside the bar, and the chip inside the stage",
-			fit.n >= 9 && fit.bad.length === 0 && fit.chipIn && fit.legend, J5(fit));
+			fit.n >= 9 && fit.bad.length === 0 && fit.chipIn && fit.legend && fit.overflow === false, J5(fit));
 	}
 	await ev(`(document.querySelector("#env-urgent")?.click(), true)`); await wait(400);
 	const t3 = await T5(ev);

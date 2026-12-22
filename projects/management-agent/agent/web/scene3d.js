@@ -307,7 +307,7 @@ function mount() {
 		h("span", { class: "s3-quality-wrap" },
 			btn("s3-quality", qualityText(), qualityTitle(), () => chooseQuality(QUALITIES[(QUALITIES.indexOf(S.quality) + 1) % QUALITIES.length])),
 			h("span", { class: "hint s3-quality-note", id: "s3-quality-note", hidden: true })),
-		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
+		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; syncOverflow(); S.gfx?.kick(); }),
 		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => setMotion(!motionOn())), // the global switch; the observer below relabels and restarts
 		btn("s3-legend-btn", "legend", "Show or hide the legend (while Layers is open: close Layers and show the legend)", () => legendPressed()),
 		// (final fix wave item 8, final review I1, Codex 010-04) the toolbar's OVERFLOW: when the controls do not fit the bar's one row (the
@@ -477,7 +477,7 @@ function qualityTimed(log) {
 const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${motionOn() ? "on" : "off"}`);
 // statsAt = 0: the frame that reducedChanged() kicks writes the stage's stats at once (a frame with no particles), instead of
 // leaving the last second's figures on the stage while the scene, now still, draws no further frames.
-function motionChanged() { $("#s3-motion").textContent = motionText(); statsAt = 0; S.gfx?.reducedChanged(); syncRunning(); }
+function motionChanged() { $("#s3-motion").textContent = motionText(); syncOverflow(); /* (item 8: "motion · off (system)" is longer) */ statsAt = 0; S.gfx?.reducedChanged(); syncRunning(); }
 const visible = () => document.body.dataset.tab === "environment" && document.body.dataset.band !== "collapsed" && !pageHidden();
 /** Does the scene have the whole workspace (the band "full")? */
 const fullBand = () => document.body.dataset.band === "full";
