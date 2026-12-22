@@ -52,6 +52,54 @@ export function pruneStats(cache, rows) {
 	return cache;
 }
 
+// ---- the vm-stats read state, per guest (Atlas phase 3 fix wave re-review N5) ----------------------------------------------------
+/**
+ * A fresh read state. `fails`: each guest (scene identity) whose LAST vm-stats read failed, with the time its failure began (kept until
+ * one of its reads works). `run`: the guests whose reads failed since the last read that worked (any guest's), and `runSince` the time
+ * that run began: one guest in it is that guest's trouble; two different guests (or the only guest there is) mean the reads are failing.
+ * @returns {{ fails: Map<string, number>, run: Set<string>, runSince: number|null }}
+ */
+export const statsReads = () => ({ fails: new Map(), run: new Set(), runSince: null });
+/**
+ * Record one guest's read. A read that worked clears that guest's failure AND the run (the route answers); a failed one records the
+ * guest's failure (its first time kept) and adds it to the run. Changes `t` in place; returns it.
+ * @param t    statsReads()
+ * @param sid  the guest's scene identity
+ * @param ok   whether the read worked (an empty answer counts: it is kept as a `none` sample)
+ * @param now  ms
+ */
+export function noteStatsRead(t, sid, ok, now) {
+	if (ok) { t.fails.delete(sid); t.run.clear(); t.runSince = null; return t; }
+	if (!t.fails.has(sid)) t.fails.set(sid, now);
+	t.run.add(sid); t.runSince ??= now;
+	return t;
+}
+/** Are the vm-stats reads failing as such (not one guest's alone)? The reads of two different guests failed since the last read that
+ *  worked, or of the only guest on screen (`onScreen`: the round robin's length). */
+export const readsFailing = (t, onScreen) => t.run.size >= Math.min(2, Math.max(1, onScreen || 1));
+/**
+ * Does a guest with no sample in force say "not read" (blockState's opts.notRead, which applies only when no sample is in force)? Yes
+ * when its own last read failed. Never when its last read SUCCEEDED with no figures (a `none` record: "no sample HH:MM"). Otherwise yes
+ * while the reads are failing as such: the round cannot read a guest it has not reached again either.
+ * @param t         statsReads()
+ * @param sid       the guest's scene identity
+ * @param sample    its cached sample (S.stats), or null
+ * @param onScreen  the round robin's length
+ */
+export function statsNotRead(t, sid, sample, onScreen) {
+	if (t.fails.has(sid)) return true;
+	if (sample?.none) return false;
+	return readsFailing(t, onScreen);
+}
+/** Drop the read state of guests that left the fleet (as pruneStats does for their figures). Changes `t` in place; returns it. */
+export function pruneStatsReads(t, rows) {
+	const keep = new Set(rows.map((r) => sceneId(r)));
+	for (const k of [...t.fails.keys()]) if (!keep.has(k)) t.fails.delete(k);
+	for (const k of [...t.run]) if (!keep.has(k)) t.run.delete(k);
+	if (!t.run.size) t.runSince = null;
+	return t;
+}
+
 // ---- flows (Atlas Task 17, Codex 003-03): only what the data establishes --------------------------------------------------
 /** Below this rate (MiB/s) a direction counts as no traffic: nothing moves. */
 export const NET_MIN_MIB = 0.02;

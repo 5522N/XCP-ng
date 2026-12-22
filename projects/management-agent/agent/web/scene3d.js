@@ -92,7 +92,7 @@ import { every, pageHidden, pollStamp, pollDue } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
-import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
+import { layoutScene, sceneId, pruneStats, statsReads, noteStatsRead, readsFailing, statsNotRead, pruneStatsReads, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
@@ -129,12 +129,13 @@ const S = {
 	// stats: the per-guest vm-stats figures, keyed by the guest's identity (sceneId: its uuid; Atlas Task 16), never by name, so a
 	// guest rebuilt under an old name shows no sample until its own read.
 	data: {}, stats: new Map(), statsOff: 0, statsCursor: 0, statsBusy: false,
-	// statsFailSince: when vm-stats reads started failing (null while they work); statsOkAt: the last successful read;
-	// statsOn: how many running guests were on screen at the last stats tick (the round robin's length).
-	statsFailSince: null, statsOkAt: 0, statsOn: 0, staleSig: "",
-	// (final fix wave item 3, final review I3) statsFail: the guests (scene identities) whose LAST vm-stats read failed, until a read of
-	// theirs works: with statsFailSince, what makes a guest with no sample in force say "not read" instead of "no sample"
-	statsFail: new Set(),
+	// statsOkAt: the last successful read; statsOn: how many running guests were on screen at the last stats tick (the round robin's
+	// length).
+	statsOkAt: 0, statsOn: 0, staleSig: "",
+	// (final fix wave item 3; re-review N5: per guest) the vm-stats read state (scene3d-layout.js statsReads): each guest whose LAST read
+	// failed, since when, and the run of failures since the last read that worked. It decides "not read" per guest (statsOpts), the
+	// drawing limit and "flow data stale" (readsFailing: two different guests failed in a row, never one guest's trouble alone).
+	reads: statsReads(),
 	// (final fix wave re-review N1) the toolbar stack's bottom from the stage's top, px (syncUnder); null until first measured
 	under: null,
 	layout: null, prev: null, card: null, labels: new Map(), sweepTimer: 0, changes: [],
@@ -1272,6 +1273,7 @@ async function pollStats() {
 	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
 	const running = statsCandidates(onScreen);
 	pruneStats(S.stats, fleet.rows); // (figures of guests that left the fleet: Task 16; by sceneId over the rows, the cache's own key: Task 17)
+	pruneStatsReads(S.reads, fleet.rows); // (re-review N5: and their read state)
 	S.statsOn = running.length;
 	if (!running.length) return;
 	// (Atlas phase 3 Task 6, ruling T6-B) a Layers read was just made: this tick's vm-stats read gives way to it, so Layers open costs
@@ -1290,11 +1292,12 @@ async function pollStats() {
 			for (const [n, s] of got) {
 				if (s instanceof Error) {
 					if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; }
-					S.statsFailSince ??= Date.now(); // a failing read (502, a timeout): the figures on show age from here
-					S.statsFail.add(n); // (final fix wave item 3: this guest's read failed: "not read" until one of its reads works)
+					// a failing read (502, a timeout): this guest says "not read" until one of its reads works (final fix wave item 3), and once
+					// two different guests fail in a row the figures on show age from the run's start (re-review N5)
+					noteStatsRead(S.reads, n, false, Date.now());
 					continue;
 				}
-				S.statsFailSince = null; S.statsOkAt = Date.now(); S.statsFail.delete(n);
+				noteStatsRead(S.reads, n, true, Date.now()); S.statsOkAt = Date.now();
 				// A missing reading stays null ("no sample", A2): never 0, and it drives no motion (flowDefs checks each figure).
 				// Atlas Task 21 (Codex 004-04): EVERY successful answer replaces the guest's figures, an empty one too (the broker's
 				// "not running: no stats"): it is kept as `none` at this time, so the old figures stop driving motion at once.
@@ -1377,11 +1380,12 @@ hooks.sceneQuality = {
 	partsCap: (k) => (S.gfx?.partsCap ? S.gfx.partsCap(k) : null), // (final fix wave item 13: a test seam, the drawn-point cap)
 };
 /** How old a guest's figures may be and still count: max(3 min, 2 x the round robin) while reads work, 3 min while they fail. */
-const statsLimit = () => (S.statsFailSince !== null ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
-/** (final fix wave item 3, final review I3) blockState's options for a guest (its scene identity): the drawing limit, and notRead while
- *  the vm-stats reads are failing (a guest the round has not reached since then cannot be read either) or this guest's own last read
- *  failed. blockState sets notRead only when no sample is in force, so a guest read before the failure keeps its figure. */
-const statsOpts = (sid) => ({ limitMs: statsLimit(), notRead: S.statsFailSince !== null || S.statsFail.has(sid) });
+const statsLimit = () => (readsFailing(S.reads, S.statsOn) ? STATS_STALE_MIN : Math.max(STATS_STALE_MIN, 2 * Math.max(1, S.statsOn) * POLL_MS));
+/** (final fix wave item 3, final review I3; re-review N5) blockState's options for a guest (its scene identity): the drawing limit, and
+ *  notRead per guest (scene3d-layout.js statsNotRead): its own last read failed, or the reads are failing as such (two different guests in
+ *  a row: a guest the round has not reached since then cannot be read either), never for a guest whose last read worked with no figures.
+ *  blockState sets notRead only when no sample is in force, so a guest read before the failure keeps its figure. */
+const statsOpts = (sid) => ({ limitMs: statsLimit(), notRead: statsNotRead(S.reads, sid, S.stats.get(sid) ?? null, S.statsOn) });
 /** A guest's figures if they are fresh enough to draw from, else null. */
 const freshStats = (r) => { const st = S.stats.get(sceneId(r)); return st && Date.now() - st.at <= statsLimit() ? st : null; };
 /** A sample's age in words once it is older than 3 minutes (ruling T-fresh), else "" (A2). */
@@ -1416,7 +1420,7 @@ function motionDrawn(r) {
 /** "no sample HH:MM": the time of the successful answer that carried no CPU, send or receive figure (Task 21). */
 const noSampleWords = (st) => `no sample ${new Date(st.at).toLocaleTimeString("en-GB").slice(0, 5)}`;
 /** Reads failing, and the newest figures past the limit: the caption's "flow data stale". */
-const flowDataStale = () => S.statsFailSince !== null && Date.now() - (S.statsOkAt || S.statsFailSince) > STATS_STALE_MIN;
+const flowDataStale = () => readsFailing(S.reads, S.statsOn) && Date.now() - (S.statsOkAt || S.reads.runSince) > STATS_STALE_MIN;
 /**
  * The host's schematic plate (Atlas phase 3 Task 3, R9-E): scene3d-host.js plateParts in rows (the word "schematic", the cage and its
  * disks, the three zones, the fans by name), every part a span with textContent only (bay ids, statuses and fan names are broker
