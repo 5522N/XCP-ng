@@ -120,23 +120,41 @@ export function domainFrac(plateKey, v, row) {
  */
 export function readingFor(plate, source, uuid, row, mapSample, now, ctx = {}) {
 	const base = { uuid, second: null, coverage: null, age: null, times: null, at: null, mapAt: null, frac: null };
-	const done = (r) => ({ ...r, text: [r.value, r.second, r.coverage, r.age, r.times].filter(Boolean).join(" · ") });
+	// (final fix wave item 6) a second value with its own provenance goes LAST, after the main's coverage and age, so each time and
+	// coverage stands next to its own value ("rx 317 kB/s · 60 of 60 min · 00:17, … · tx 92 kB/s (23:58, 19 min old · 28 of 60 min)")
+	const done = (r) => ({ ...r, secondLast: Boolean(r.secondLast), text: (r.secondLast ? [r.value, r.coverage, r.age, r.times, r.second] : [r.value, r.second, r.coverage, r.age, r.times]).filter(Boolean).join(" · ") });
 	if (ctx.reading && !source) return done({ ...base, state: "reading", value: "reading…" });
 	const s = source?.guests?.[uuid]?.[plate.series];
 	const st = s?.state;
+	// (final fix wave item 6, Codex 010-03) the second direction (tx, disk read) is sampled on its own: its value carries its OWN
+	// provenance whenever its time (to the minute) or its coverage differs from the main direction's, and a valid second value is kept
+	// when the main one is absent or empty
+	const t = plate.second && source ? source.guests?.[uuid]?.[plate.second] : null, tOk = Boolean(t && t.state === "ok" && t.newest);
+	const tName = plate.key === "net" ? "tx" : "read", mName = plate.key === "net" ? "rx" : "write";
+	const slotsOf = (x) => x?.slots?.length ?? LAYERS_SLOTS;
+	/** The second value with its own time, age and coverage: "tx 120 kB/s (13:41, 19 min old · 29 of 60 min)". */
+	const ownWords = () => `${valueWords(plate.key, t.newest.value, row, "second")} (${hhmm(t.newest.at)}, ${ageText(t.newest.at, now)} · ${t.coverage} of ${slotsOf(t)} min)`;
+	const mainOk = Boolean(source && s && st === "ok" && s.newest);
+	if (!mainOk && tOk) {
+		// the main direction absent (not read) or empty, the second valid: kept, with its own provenance; no main trace to draw
+		const why = !s || st === "not-read" ? "not read" : emptyWords(row);
+		return done({ ...base, state: "ok", value: `${mName} ${why}`, second: ownWords(), secondLast: true, at: t.newest.at, frac: (s?.slots ?? []).map((v) => domainFrac(plate.key, v, row)) });
+	}
 	if (!source || !s || st === "not-read") return done({ ...base, state: "not-read", value: "not read · try again" });
 	// ("empty", or an "ok" series with no sample in the window (coverage 0); keyed on "not ok and not not-read", so any other name of an
 	// empty state reads as empty too)
 	if (st !== "ok" || !s.newest) return done({ ...base, state: "empty", value: emptyWords(row) });
 	const at = s.newest.at, mapAt = mapSample && fin(mapSample.at) && !mapSample.none ? mapSample.at : null;
-	let second = null;
+	let second = null, secondLast = false;
 	if (plate.second) {
-		const t = source.guests[uuid][plate.second];
-		second = t && t.state === "ok" && t.newest ? valueWords(plate.key, t.newest.value, row, "second") : `${plate.key === "net" ? "tx" : "read"} ${t && t.state === "not-read" ? "not read" : "no sample"}`;
+		// the same minute and the same coverage: the old words, byte for byte (the main's time and coverage then hold for both)
+		const same = tOk && hhmm(t.newest.at) === hhmm(at) && t.coverage === s.coverage && slotsOf(t) === slotsOf(s);
+		second = tOk ? (same ? valueWords(plate.key, t.newest.value, row, "second") : ownWords()) : `${tName} ${t && t.state === "not-read" ? "not read" : "no sample"}`;
+		secondLast = tOk && !same;
 	}
 	return done({
-		...base, state: "ok", value: valueWords(plate.key, s.newest.value, row), second,
-		coverage: `${s.coverage} of ${s.slots?.length ?? LAYERS_SLOTS} min`,
+		...base, state: "ok", value: valueWords(plate.key, s.newest.value, row), second, secondLast,
+		coverage: `${s.coverage} of ${slotsOf(s)} min`,
 		age: `${hhmm(at)}, ${ageText(at, now)}${ctx.stale ? ` · last read ${hhmm(source.to)}` : ""}`,
 		times: mapAt !== null && hhmm(mapAt) !== hhmm(at) ? `plate: ${hhmm(at)} · map: ${hhmm(mapAt)}` : null,
 		at, mapAt, frac: (s.slots ?? []).map((v) => domainFrac(plate.key, v, row)),
@@ -299,8 +317,10 @@ function fillReading(box, r) {
 	box.dataset.uuid = r.uuid; box.dataset.role = r.role; box.dataset.state = r.state;
 	box.dataset.at = r.at === null ? "" : String(r.at); box.dataset.mapAt = r.mapAt === null ? "" : String(r.mapAt);
 	box.dataset.reading = r.text;
-	const parts = [["who", r.label], ["v", r.value], ["v2", r.second], ["cov", r.coverage], ["age", r.age], ["times", r.times]];
-	if (box.childElementCount !== parts.length) box.replaceChildren(...parts.map(([c]) => el("span", { class: c })));
+	// (final fix wave item 6) the spans in the text's order: a second value with its own provenance after the main's coverage and age
+	const parts = r.secondLast ? [["who", r.label], ["v", r.value], ["cov", r.coverage], ["age", r.age], ["times", r.times], ["v2", r.second]]
+		: [["who", r.label], ["v", r.value], ["v2", r.second], ["cov", r.coverage], ["age", r.age], ["times", r.times]];
+	if (box.childElementCount !== parts.length || [...box.children].some((c, i) => c.className !== parts[i][0])) box.replaceChildren(...parts.map(([c]) => el("span", { class: c })));
 	parts.forEach(([, t], i) => { const s = box.children[i]; setText(s, t ?? ""); s.hidden = !t; });
 	box.classList.toggle("cmp", r.role === "comparison");
 }
