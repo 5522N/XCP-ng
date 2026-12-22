@@ -530,21 +530,29 @@ export function searchFleet(q) {
 	if (ui.built) paint();
 }
 /** The inspector tells the table which guest is open, by identity (model.js guestId; null: none): the row is highlighted and the
- *  cursor follows it. (final review E5, TRI-13: this comment had drifted above searchFleet.) */
-export function setOpen(id) {
+ *  cursor follows it. `source`: the selection's (core.js selection.set), which decides whether the page may scroll (showInTable).
+ *  (final review E5, TRI-13: this comment had drifted above searchFleet.) */
+export function setOpen(id, source = "") {
 	ui.open = id; if (id) ui.cursor = id; paint();
-	if (id) showInTable(ui.rowEls.get(`v:${id}`));
+	if (id) showInTable(ui.rowEls.get(`v:${id}`), source);
 }
 /**
- * (R14-1, Codex 014-01) Bring a row into view inside the table's OWN scroller, never by scrolling the page. scrollIntoView moves every
- * scrollable ancestor: in a narrow window (200 % zoom) the page itself scrolls, so selecting a guest on the map moved the map's toolbar,
- * the urgent chip and the top of the open card out of the window (by about 146 px). There the table does not scroll by itself and the row
- * stays where it is, marked as open, a scroll away. The header row is sticky, so the row must clear it.
+ * (R14-1, Codex 014-01) Bring a row into view: inside the table's OWN scroller always, by scrolling the PAGE only when that takes no map
+ * away. In a narrow window (200 % zoom) the table does not scroll by itself, the page does: selecting a guest on the map moved the map's
+ * toolbar, the urgent chip and the top of the open card out of the window (by about 146 px). But a guest stepped to with [ and ] must stay
+ * in the window too (fix round 1, finding 3). So the page never scrolls for a choice made ON the map or in its list, nor for any other
+ * while the map's top edge is in the window (the row is marked as open, a scroll away); it does in the Fleet view, with the band
+ * collapsed, and once the owner has scrolled down past the map's top to the table.
  * @param {HTMLElement | undefined} el  the row (nothing while it is filtered out or the table is hidden)
+ * @param {string} source  where the selection came from ("scene" and "list": the map and its list; "rename": a read, not
+ *   a choice, so it moves the page no more than they do)
  */
-function showInTable(el) {
+function showInTable(el, source) {
 	const sc = $("#fleet-scroll");
-	if (!el || !sc || !el.isConnected || !el.getClientRects().length || sc.scrollHeight <= sc.clientHeight) return;
+	if (!el || !sc || !el.isConnected || !el.getClientRects().length) return;
+	const map = $("#tab-3d"), m = map && !map.hidden ? map.getBoundingClientRect() : null, mapHere = Boolean(m && m.top >= 0 && m.top < window.innerHeight);
+	if (!["scene", "list", "rename"].includes(source) && !mapHere) el.scrollIntoView({ block: "nearest" });
+	if (sc.scrollHeight <= sc.clientHeight) return;
 	const r = el.getBoundingClientRect(), v = sc.getBoundingClientRect(), head = sc.querySelector("thead")?.getBoundingClientRect().height ?? 0;
 	const top = v.top + sc.clientTop + head, bottom = v.top + sc.clientTop + sc.clientHeight;
 	if (r.top < top) sc.scrollTop -= top - r.top;

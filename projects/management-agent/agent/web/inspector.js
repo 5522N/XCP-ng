@@ -46,7 +46,7 @@ function followRename() {
 	if (r && r.name !== insp.name) {
 		insp.name = r.name;
 		selection.set({ uuid: r.uuid, name: r.name }, "rename"); // follow() sees the same uuid and only relabels
-		setOpen(guestId(r)); setDockLabel(r.name);
+		setOpen(guestId(r), "rename"); setDockLabel(r.name);
 		$("#inspector")?.setAttribute("aria-label", `VM inspector: ${r.name}`);
 		rebuildHeader(r);
 	}
@@ -398,14 +398,14 @@ function armStats() {
 /** Draw the inspector on a fleet row (a uuid look-up, or a unique-name one, already done). It never moves the keyboard focus: an
  *  explicit open focuses the title itself. (Task 16: the old exported openInspector(name), which looked a guest up by name, is gone:
  *  nothing called it, and no path may open a guest by a name another guest may share.) */
-function openRow(r) {
+function openRow(r, source = "") {
 	if (!r) return;
 	const name = r.name, box = $("#inspector");
 	insp.name = name; insp.uuid = r.uuid ?? null;
 	box.replaceChildren(header(r), tabBar(), h("div", { class: "insp-body", id: "insp-body", role: "tabpanel", "aria-labelledby": `itab-${insp.tab}`, tabindex: "0" }));
 	box.setAttribute("aria-label", `VM inspector: ${name}`);
 	box.dataset.uuid = insp.uuid ?? ""; // (the guest on show, by uuid: the UI test reads it; empty for a guest without one)
-	setOpen(guestId(r)); setDockLabel(name);
+	setOpen(guestId(r), source); setDockLabel(name); // (the source: a choice on the map must not scroll the page)
 	paintTab(false); armStats();
 }
 /** The empty state: no guest selected. `gone` (pre-004 R4b): the line that says the guest that WAS selected has left Xen
@@ -477,7 +477,7 @@ function follow(vm, source) {
 		const res = vm.uuid ? { row: fleet.byUuid.get(vm.uuid) ?? null, why: null } : resolveName(vm.name);
 		const r = res.row;
 		if (!r) { if (fleet.loadedAt) paintNotFound(vm, vm.uuid ? null : res.why); return; }
-		if (r && (r.uuid !== insp.uuid || r.name !== insp.name || !$("#insp-title"))) openRow(r);
+		if (r && (r.uuid !== insp.uuid || r.name !== insp.name || !$("#insp-title"))) openRow(r, source);
 		return;
 	}
 	if (!insp.name) { if ($("#inspector .insp-gone")) paintEmpty(); return; } // (a cleared "not found" pane goes back to "Select a guest")
