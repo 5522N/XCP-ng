@@ -8,7 +8,8 @@
 //   operable   a real click on that control opens the urgent list above the surface (every entry on top at its centre), and the
 //              surface is still open
 //   200 %      selecting a guest on the map did not scroll the page (the cause of the counts lying above the window there)
-//   content    the card or the fold list scrolled to its end: the count is still complete, and at least 60 px of content is on show under it
+//   content    the card or the fold list scrolled to its end: the count is still complete, and at least 60 px of content is on show under it (a list
+//              short enough to fit whole needs no scrolling and passes as it is)
 import { mockChecks } from "../../lib/s3.mjs";
 import { J, until, urgent, R14_VIEWS, SURFACES, PANEL, isOpen, surfaceWithFault, testFor } from "./r14-helpers.mjs";
 
@@ -50,7 +51,7 @@ for (const view of R14_VIEWS) {
 					entries = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#env-urgent-list button[data-id]")].map((b) => { const r = b.getBoundingClientRect(), h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2); return Boolean(h && b.contains(h)); }))`));
 					listOver = (await urgent(ev)).open && entries.length === n && entries.every(Boolean) && (await isOpen(ev, s));
 				}
-				check(NAME(view, s), st.open && Boolean(st.fault) && Boolean(good) && atEnd && (s === "list" || room >= 60) && listOver && st.setup.pageScroll === 0,
+				check(NAME(view, s), st.open && Boolean(st.fault) && Boolean(good) && atEnd && (s === "list" || room >= 60 || (end.now === 0 && end.was === 0)) && listOver && st.setup.pageScroll === 0,
 					J({ open: st.open, fault: st.fault?.name, n, by: good?.id ?? null, counts: counts.map((c) => [c.id, c.n, c.complete, c.onTop, c.rect]), scrolled: st.setup.scrolled, page: st.setup.pageScroll, atEnd, pin, room, listOver, entries, reopened: st.reopened }));
 			});
 		}

@@ -510,7 +510,22 @@ export function searchFleet(q) {
  *  cursor follows it. (final review E5, TRI-13: this comment had drifted above searchFleet.) */
 export function setOpen(id) {
 	ui.open = id; if (id) ui.cursor = id; paint();
-	if (id) ui.rowEls.get(`v:${id}`)?.scrollIntoView({ block: "nearest" });
+	if (id) showInTable(ui.rowEls.get(`v:${id}`));
+}
+/**
+ * (R14-1, Codex 014-01) Bring a row into view inside the table's OWN scroller, never by scrolling the page. scrollIntoView moves every
+ * scrollable ancestor: in a narrow window (200 % zoom) the page itself scrolls, so selecting a guest on the map moved the map's toolbar,
+ * the urgent chip and the top of the open card out of the window (by about 146 px). There the table does not scroll by itself and the row
+ * stays where it is, marked as open, a scroll away. The header row is sticky, so the row must clear it.
+ * @param {HTMLElement | undefined} el  the row (nothing while it is filtered out or the table is hidden)
+ */
+function showInTable(el) {
+	const sc = $("#fleet-scroll");
+	if (!el || !sc || !el.isConnected || !el.getClientRects().length || sc.scrollHeight <= sc.clientHeight) return;
+	const r = el.getBoundingClientRect(), v = sc.getBoundingClientRect(), head = sc.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+	const top = v.top + sc.clientTop + head, bottom = v.top + sc.clientTop + sc.clientHeight;
+	if (r.top < top) sc.scrollTop -= top - r.top;
+	else if (r.bottom > bottom) sc.scrollTop += Math.min(r.bottom - bottom, r.top - top);
 }
 /** Has the fleet table been built (skeleton and at least one paint)? */
 export const fleetReady = () => ui.built && fleet.loadedAt > 0;

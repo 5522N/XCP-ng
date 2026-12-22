@@ -442,5 +442,13 @@ body[data-compare-pick] .s3-stage { cursor: crosshair; }
 .s3-urgent-rep:hover { background: color-mix(in srgb, var(--error) 22%, var(--canvas)); }
 .s3-urgent-rep[aria-expanded="true"] { border-color: var(--error); }
 .s3-urgent-rep:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.s3-card > .s3-urgent-rep, .s3-fold-list > .s3-urgent-rep { justify-self: start; }
+/* (R14-1, Codex 014-01) In the card and a fold list the count sits in a PINNED strip: sticky at the panel's top edge, over the panel's own
+   padding (the negative margins) and on its canvas, so content scrolls under it and the count stays whole. 30 px high (the 22 px pill and
+   4 px above and below); nothing at all while there is no count. The panel's scroll-padding keeps a control the keyboard reaches by
+   scrolling (Shift+Tab up a card) from stopping behind the strip. */
+.s3-pin { position: sticky; top: 0; z-index: 1; display: flex; padding: var(--sp-1) var(--sp-3); background: var(--canvas); }
+.s3-pin[hidden] { display: none; }
+.s3-card > .s3-pin { margin: calc(-1 * var(--sp-3)) calc(-1 * var(--sp-3)) 0 calc(-1 * var(--sp-3) - 2px); }
+.s3-fold-list > .s3-pin { margin: calc(-1 * var(--sp-2)) calc(-1 * var(--sp-2)) 0; padding: var(--sp-1) var(--sp-2); }
+.s3-card:has(> .s3-pin:not([hidden])), .s3-fold-list:has(> .s3-pin:not([hidden])) { scroll-padding-top: 34px; }
 body[data-urgent-open] .s3-focusrow { z-index: 8; }

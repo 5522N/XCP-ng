@@ -373,6 +373,9 @@ function mount() {
 		h("p", { class: "hint s3-list-empty", id: "s3-list-empty", hidden: true, text: "no guest matches the filter" }));
 	// (R13-1) the card's and the fold list's repeated counts: one element each, kept across refills (fillCard, fillFoldList)
 	S.reps = { card: urgentRep("s3-card-urgent"), fold: urgentRep("s3-fold-urgent") };
+	// (R14-1, Codex 014-01) each in a PINNED head: a strip that stays at the panel's top while the panel scrolls under it (scene3d.css
+	// .s3-pin, sticky), so the count never scrolls away with the content; it takes no room while there is nothing urgent to count
+	S.pins = Object.fromEntries(Object.entries(S.reps).map(([k, rep]) => [k, h("div", { class: "s3-pin", hidden: true }, rep)]));
 	body.replaceChildren(stage, bar, fresh, focusRow, legend, changes, list,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
 	bandChanged();
@@ -718,6 +721,7 @@ function syncUrgentReps(f = S.focus) {
 	for (const el of [$("#s3-list-urgent"), S.reps?.card, S.reps?.fold]) {
 		if (!el) continue;
 		if (el.hidden !== (n === 0)) el.hidden = n === 0;
+		const pin = el.closest(".s3-pin"); if (pin && pin.hidden !== (n === 0)) pin.hidden = n === 0; // (R14-1: its strip with it)
 		if (!n) continue;
 		if (el.textContent !== words) el.replaceChildren(h("span", { class: "n", text: String(n) }), h("span", { class: "w", text: " urgent outside focus" }));
 		if (el.title !== title) el.title = title;
@@ -2153,7 +2157,7 @@ function fillFoldList(host) {
 	if (l.dataset.sig !== `${host}|${sig}`) {
 		const fi = [...l.querySelectorAll("button")].indexOf(document.activeElement);
 		// (R13-1: the repeated urgent count first, above the head; it counts among the buttons on both sides of the refill)
-		l.replaceChildren(...(S.reps?.fold ? [S.reps.fold] : []), h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
+		l.replaceChildren(...(S.pins?.fold ? [S.pins.fold] : []), h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
 			...keys.map((k) => { const b = S.labels.get(k); return h("button", { type: "button", class: "s3-fold-item", "data-key": k, onclick: () => { closeFold(false); openCard(k); } },
 				h("span", { class: "n", text: b?.querySelector(".n")?.textContent ?? k }), " ", h("span", { class: "m", text: b?.querySelector(".m")?.textContent ?? "" })); }));
 		l.dataset.sig = `${host}|${sig}`;
@@ -2228,7 +2232,7 @@ function fillCard(card) {
 	if (c.dataset.sig === sig && c.childElementCount) return;
 	c.dataset.sig = sig;
 	const fi = [...c.querySelectorAll("button, h3")].indexOf(document.activeElement), top = c.scrollTop;
-	c.replaceChildren(...(S.reps?.card ? [S.reps.card] : []), ...fresh); // (R13-1: the repeated urgent count first, above the head)
+	c.replaceChildren(...(S.pins?.card ? [S.pins.card] : []), ...fresh); // (R13-1: the repeated urgent count first, above the head; R14-1: pinned)
 	c.scrollTop = top;
 	if (fi >= 0) [...c.querySelectorAll("button, h3")][fi]?.focus({ preventScroll: true });
 }
