@@ -87,7 +87,7 @@
 // first step of ESC_CHAIN), and a further Esc closes Layers (its step after Show connections). Nothing moves a guest or the camera.
 
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref, reducedMotion, motionOn, setMotion, selection, READ_TIMEOUT_MS } from "./core.js";
-import { fleet, loadFleet, ISSUES, resolveName, inventoryUnread, policyGuess } from "./model.js";
+import { fleet, loadFleet, ISSUES, resolveName, inventoryUnread, unreadStatement, policyGuess } from "./model.js";
 import { every, pageHidden, pollStamp, pollDue } from "./poll.js";
 import { lockView, plansView, lockWords, plansWords } from "./authority.js";
 import { refreshReviews } from "./reviews.js";
@@ -98,7 +98,7 @@ import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelP
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
 import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
-import { currentFilterUuids } from "./fleet.js";
+import { currentFilterUuids, filterBlind } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 // (Atlas phase 3 Task 7: the plates' words and traces, the panel and the text table)
 import { plateModel, plateMode, paintPlateCanvas, ensurePanel, fillPanel, fillPick, pickOptions, PLATES, sameUuid } from "./scene3d-layers.js";
@@ -695,10 +695,15 @@ function applyFocus() {
 		const laneName = f.modes.includes("lane") ? laneNameOf(S.lane) : null;
 		// (final fix wave item 1) Layers in words: the guest it is open on (the row's name, else the last name Layers knew)
 		const layersName = f.modes.includes("layers") ? (fleet.byUuid.get(S.layers.pair?.a)?.name ?? S.lp.names.get(S.layers.pair?.a) ?? "a guest") : null;
-		const words = [f.modes.includes("filter") ? "fleet filter" : "", connRow ? `connections of ${connRow.name}` : "", laneName !== null ? `lane ${laneName} pulled forward` : "", layersName !== null ? `layers on ${layersName}` : "", `${nIn} of ${plural(fleet.rows.length, "guest")}`].filter(Boolean);
-		const show = f.active || Boolean(inventoryUnread()); // (R14-5: the row also carries "inventory not read", with or without a focus mode)
+		// (R14-5 fix round 1) a filter part that asks an inventory that was not read dims nothing (fleet.js currentFilterUuids) and is said:
+		// "0 of 29 guests" would claim that none matches. The count then only speaks for the parts and modes that could be judged.
+		const blind = filterBlind(), un = inventoryUnread();
+		const part = f.modes.includes("filter"), filterWords = part ? "fleet filter" : blind ? "fleet filter: cannot tell which guests match" : "";
+		const words = [filterWords, connRow ? `connections of ${connRow.name}` : "", laneName !== null ? `lane ${laneName} pulled forward` : "", layersName !== null ? `layers on ${layersName}` : "", f.active ? `${nIn} of ${plural(fleet.rows.length, "guest")}${blind && part ? ", cannot tell which of them match the rest of the filter" : ""}` : ""].filter(Boolean);
+		const show = f.active || Boolean(un); // (R14-5: the row also carries "inventory not read", with or without a focus mode)
 		const row = $("#s3-focusrow"); if (row && row.hidden !== !show) { row.hidden = !show; S.gfx?.kick(); } // (the labels' top bound moves)
-		if (line.hidden !== !f.active) line.hidden = !f.active;
+		const lineOn = f.active || Boolean(blind); if (line.hidden !== !lineOn) line.hidden = !lineOn;
+		const lt = blind ? `${un.why}, so the fleet filter cannot tell which guests match: none is dimmed for it.` : ""; if (line.title !== lt) line.title = lt;
 		const t = line.querySelector(".s3-focus-t"); if (t && t.textContent !== `focus · ${words.join(" · ")}`) t.textContent = `focus · ${words.join(" · ")}`;
 		const x = line.querySelector("button"); if (x) x.hidden = !connRow;
 		const lx = $("#s3-lane-x"); if (lx) lx.hidden = laneName === null;
@@ -756,7 +761,7 @@ function syncUnread(before, held = null) {
 	const u = inventoryUnread(), a = document.activeElement;
 	if (before && u) for (const [count, note, pin] of UNREAD_PAIRS) {
 		const el = unreadEl(note, pin); if (!el) continue;
-		const words = `inventory ${u.words} · guest faults unknown`, w = el.querySelector(".w");
+		const words = unreadStatement(u), w = el.querySelector(".w");
 		if (w.textContent !== words) w.textContent = words;
 		if (el.title !== u.why) el.title = u.why;
 		el.hidden = false;
@@ -1838,6 +1843,8 @@ function announce(states) {
 	// failure announces no recovery, the next good read announces no old fault as new, and what really changed meanwhile is said then. The
 	// failure and the recovery of the read itself are one line each.
 	const prev = S.prev, u = inventoryUnread(), wasUnread = S.prevUnread ?? null; S.prevUnread = u?.words ?? null;
+	// (R14-5 fix round 1) "read again" only after a good read this map has seen: not for the first collection ever, nor after a load in a gap
+	const seen = Boolean(S.invSeen); if (!u) S.invSeen = true; else if (u.words === "not collected yet") S.invSeen = false;
 	S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, issue: s.unread ? prev?.get(k)?.issue : s.issue, name: S.rowBySid.get(k)?.name ?? k }]));
 	if (!prev) return;
 	const msgs = [], nm = (k) => S.rowBySid.get(k)?.name ?? prev.get(k)?.name ?? k;
@@ -1850,13 +1857,16 @@ function announce(states) {
 		}
 	}
 	for (const k of prev.keys()) if (!states.has(k)) msgs.push([nm(k), "removed", "muted"]);
-	if ((u?.words ?? null) !== wasUnread) msgs.unshift(u ? ["inventory", u.words, "warn"] : ["inventory", "read again", "ok"]);
+	if ((u?.words ?? null) !== wasUnread) msgs.unshift(u ? ["inventory", u.words, "warn"] : ["inventory", seen ? "read again" : "read", "ok"]);
 	if (!msgs.length) return;
 	const t = new Date().toLocaleTimeString("en-GB").slice(0, 5);
 	$("#s3-live").textContent = msgs.map(([k, w]) => `${k} ${w}`).join("; ");
 	S.changes = [...msgs.map(([k, w, c]) => ({ t, k, w, c })), ...S.changes].slice(0, 4);
 	$("#s3-changes").replaceChildren(...S.changes.map((c) => h("div", { class: `s3-chg ${c.c}` }, h("span", { class: "muted", text: c.t }), " ", h("span", { text: c.k }), " ", h("span", { class: "w", text: c.w }))));
 }
+/** (R14-5 fix round 1) Only the inventory's own answer says whether a collection is running (flowDefs). While there is none, the words for
+ *  that, else null: an answer that nothing was collected yet still carries the flag, so a first collection shows as running. */
+const collectionUnknown = () => { const u = fleet.inventory ? null : inventoryUnread(); return u ? `Whether a collection is running is unknown: the inventory is ${u.words}` : null; };
 /** The text alternative: what the scene shows, in a few sentences. */
 function describe(L) {
 	const rows = fleet.rows, run = rows.filter((r) => r.running).length, halted = rows.filter((r) => r.power === "Halted").length, other = rows.length - run - halted;
@@ -1876,7 +1886,8 @@ function describe(L) {
 		// (Atlas phase 3 Task 2: what the blocks show, every state named: the metric and its domain, lowest and highest, no sample,
 		// halted, the issues' glyphs and words, the ages)
 		blockSummary(rows.filter((r) => S.looks.has(sceneId(r))).map((r) => ({ name: r.name, row: r, state: S.looks.get(sceneId(r)) })), S.metric),
-		kinds.length ? `Active now: ${kinds.join(", ")}.` : "No plan, backup, patch run or collection is running.",
+		kinds.length ? `Active now: ${kinds.join(", ")}.` : collectionUnknown() ? "No plan, backup or patch run is running." : "No plan, backup, patch run or collection is running.",
+		collectionUnknown() ? `${collectionUnknown()}.` : "",
 		S.data.watch?.status?.guard ? `The guard checks every 30 s (last ${ago(S.data.watch.status.guard.last)}: ${S.data.watch.status.guard.summary ?? (S.data.watch.status.guard.ok ? "ok" : "attention")}).` : "",
 	].filter(Boolean).join(" ");
 }
@@ -2276,13 +2287,13 @@ function fillFoldList(host) {
 	const sig = keys.map((k) => S.labels.get(k)?.textContent ?? k).join("\u0001");
 	const refilled = l.dataset.sig !== `${host}|${sig}`;
 	if (refilled) {
-		const fi = [...l.querySelectorAll("button")].indexOf(document.activeElement);
+		const HELD = "button, .s3-unread", fi = [...l.querySelectorAll(HELD)].indexOf(document.activeElement); // (R14-5 fix round 1: the statement too can hold the focus)
 		// (R13-1: the repeated urgent count first, above the head; it counts among the buttons on both sides of the refill)
 		l.replaceChildren(...(S.pins?.fold ? [S.pins.fold] : []), h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
 			...keys.map((k) => { const b = S.labels.get(k); return h("button", { type: "button", class: "s3-fold-item", "data-key": k, onclick: () => { closeFold(false); openCard(k); } },
 				h("span", { class: "n", text: b?.querySelector(".n")?.textContent ?? k }), " ", h("span", { class: "m", text: b?.querySelector(".m")?.textContent ?? "" })); }));
 		l.dataset.sig = `${host}|${sig}`;
-		if (fi >= 0) l.querySelectorAll("button")[fi]?.focus({ preventScroll: true });
+		if (fi >= 0) l.querySelectorAll(HELD)[fi]?.focus({ preventScroll: true });
 	}
 	// beside the group's button, clamped inside the stage
 	const stage = $("#s3-stage"), m = /translate\((-?\d+)px, (-?\d+)px\)/.exec(gb.style.transform ?? "");
@@ -2347,17 +2358,19 @@ function fillCard(card) {
 	if (r) kids = vmCard(r, head, acts, go);
 	else if (k.startsWith("vm:")) { kids = [head("vm", "no longer present"), h("p", { class: "s3-p", text: "This VM is not in the list any more (destroyed or renamed)." })]; S.gfx?.setSelected(null); }
 	else if (k.startsWith("net:")) kids = laneCard(k, head);
-	else if (k.startsWith("flow:")) { const f = S.flows.get(k); kids = f ? [head("flow", flowTitle(f)), h("p", { class: "s3-p", text: `${FLOWS[f.kind].what}.` }), dl(flowRows(f))] : [head("flow", "no longer running")]; }
+	else if (k.startsWith("flow:")) { const f = S.flows.get(k); kids = f ? [head("flow", flowTitle(f)), h("p", { class: "s3-p", text: `${FLOWS[f.kind].what}.` }), dl(flowRows(f))]
+		: k === "flow:inventory" && collectionUnknown() ? [head("flow", "inventory collection: unknown"), h("p", { class: "s3-p", text: `${collectionUnknown()}.` })] // (no answer: not "it has ended")
+		: [head("flow", "no longer running")]; }
 	else kids = compCard(k, head, acts, go);
 	// Refill in place: nothing at all when the content is unchanged (most refreshes); otherwise keep the scroll position
 	// and the focused control (by its index), so a refresh never jumps the card or steals the owner's place.
 	const fresh = kids.filter(Boolean), sig = `${k}|${fresh.map((n) => n.textContent).join("\u0001")}`;
 	if (c.dataset.sig === sig && c.childElementCount) return;
 	c.dataset.sig = sig;
-	const fi = [...c.querySelectorAll("button, h3")].indexOf(document.activeElement), top = c.scrollTop;
+	const HELD = "button, h3, .s3-unread", fi = [...c.querySelectorAll(HELD)].indexOf(document.activeElement), top = c.scrollTop; // (R14-5 fix round 1: the statement too can hold the focus)
 	c.replaceChildren(...(S.pins?.card ? [S.pins.card] : []), ...fresh); // (R13-1: the repeated urgent count first, above the head; R14-1: pinned)
 	c.scrollTop = top;
-	if (fi >= 0) [...c.querySelectorAll("button, h3")][fi]?.focus({ preventScroll: true });
+	if (fi >= 0) [...c.querySelectorAll(HELD)][fi]?.focus({ preventScroll: true });
 }
 function flowRows(f) {
 	const rows = [["state", f.active ? "running now" : "idle: nothing measured, so nothing moves"]];
@@ -2565,7 +2578,10 @@ function fillList(reorder = false) {
 	const n = all.length, m = shown.length;
 	const cnt = q.trim() ? `${m} of ${plural(n, "guest")}` : plural(n, "guest");
 	if ($("#s3-list-count").textContent !== cnt) $("#s3-list-count").textContent = cnt;
-	$("#s3-list-empty").hidden = m > 0;
+	// (R14-5 fix round 1) unread, a search for a fault finds nothing because none is known: that is not "no guest matches"
+	const un = inventoryUnread(), none = un ? `no guest matches by name, power or reading; the inventory ${un.words === "not read" ? "was" : "is"} ${un.words}, so faults could not be searched` : "no guest matches the filter";
+	const em = $("#s3-list-empty"); if (em.textContent !== none) em.textContent = none;
+	em.hidden = m > 0;
 	syncUrgentReps(); // (re-review N1: the urgent count in the head)
 }
 /** A list row chosen (click, Enter or Space): select that guest by its uuid (the workspace selection: the map's ring, the Inspector in

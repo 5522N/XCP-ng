@@ -99,14 +99,26 @@ const COLS = [
 ];
 
 // ---- filtering, sorting, grouping --------------------------------------------------------------------------------
-function matches(r) {
-	if (fv.issue && !r.issues.includes(fv.issue)) return false;
+const NO_SKIP = { issue: false, policy: false };
+/**
+ * (R14-5 fix round 1) Which parts of the filter on now need the inventory while it is not read (model.js inventoryUnread): every issue, and
+ * the policies only the broker's own list names. A sandbox and a guest tagged no-auto-patch are known from their tags, so those two still work.
+ * @returns {{ issue: boolean, policy: boolean } | null}  null when every part can be judged
+ */
+export function filterBlind() {
+	if (!inventoryUnread()) return null;
+	const issue = fv.issue !== null, policy = fv.policy === "auto" || fv.policy === "manual";
+	return issue || policy ? { issue, policy } : null;
+}
+/** Does a guest pass the filter? `skip`: the parts to leave out (the map, when they cannot be judged; the table never leaves one out). */
+function matches(r, skip = NO_SKIP) {
+	if (fv.issue && !skip.issue && !r.issues.includes(fv.issue)) return false;
 	if (fv.power === "running" && !r.running) return false;
 	if (fv.power === "halted" && r.running) return false;
 	if (fv.os !== "all" && r.kind !== fv.os) return false;
 	if (fv.role === "sandbox" && !r.sandbox) return false;
 	if (fv.role === "infra" && r.sandbox) return false;
-	if (fv.policy !== "all" && (r.policy !== fv.policy || policyGuess(r))) return false;
+	if (fv.policy !== "all" && !skip.policy && (r.policy !== fv.policy || policyGuess(r))) return false;
 	const terms = fv.q.toLowerCase().split(/\s+/).filter(Boolean);
 	if (terms.length) {
 		const hay = [r.name, r.ip, r.os, r.osShort, r.owner, policyGuess(r) ? null : r.policy /* (never match a guess) */, r.power, ...r.tags, ...r.networks.map((n) => n.network)].filter(Boolean).join(" ").toLowerCase();
@@ -131,7 +143,7 @@ function compareRows(a, b) {
 }
 /** The visible rows in display order, as [{group, rows}]; group "" when not grouping. */
 function arrange() {
-	const rows = fleet.rows.filter(matches).sort(compareRows);
+	const rows = fleet.rows.filter((r) => matches(r)).sort(compareRows);
 	if (fv.group === "none") return [{ group: "", rows }];
 	const groups = new Map();
 	for (const r of rows) { const g = groupOf(r); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(r); }
@@ -144,11 +156,14 @@ export function visibleOrder() { return ui.order; }
  * applied (the search empty and every chip "all"). Read only (Atlas phase 3 Task 5: the map's filter-dim, scene3d-focus.js focusSet):
  * built from the same `matches` rule as the table, over every row, so a guest in a COLLAPSED group still counts as passing the filter
  * (ui.order skips collapsed groups). Sorting and grouping are not filters.
+ * (R14-5 fix round 1) A part of the filter that cannot be judged (filterBlind) is left out: dimming a guest by it would say "does not
+ * match", which nobody knows. The other parts apply as ever; null when no other part is on.
  * @returns {Set<string> | null}
  */
 export function currentFilterUuids() {
-	const on = fv.q.trim() !== "" || fv.issue !== null || fv.power !== "all" || fv.os !== "all" || fv.role !== "all" || fv.policy !== "all";
-	return on ? new Set(fleet.rows.filter(matches).map(guestId)) : null;
+	const skip = filterBlind() ?? NO_SKIP;
+	const on = fv.q.trim() !== "" || (fv.issue !== null && !skip.issue) || fv.power !== "all" || fv.os !== "all" || fv.role !== "all" || (fv.policy !== "all" && !skip.policy);
+	return on ? new Set(fleet.rows.filter((r) => matches(r, skip)).map(guestId)) : null;
 }
 
 // ---- cells -------------------------------------------------------------------------------------------------------
@@ -397,7 +412,7 @@ export function paint() {
 	if (!groups.some((g) => g.rows.length)) {
 		const any = fleet.rows.length;
 		// (a filter that asks the inventory finds nothing when there is none: that is "cannot tell", not "no guest matches")
-		const blind = none && (fv.issue || fv.policy !== "all") ? `The inventory ${fleet.error ? "was" : "is"} ${none.words}, so this filter cannot tell which VMs match. `
+		const blind = filterBlind() ? `The inventory ${fleet.error ? "was" : "is"} ${none.words}, so this filter cannot tell which VMs match. `
 			: none && fv.q.trim() ? `No VM matches. The inventory ${fleet.error ? "was" : "is"} ${none.words}, so patch policies could not be searched. ` : null;
 		want.push(h("tr", { class: "empty" }, h("td", { colspan: String(nCols) }, any ? h("span", {}, blind ?? "No VM matches the search and filters. ", h("button", { type: "button", class: "btn ghost", text: "reset filters", onclick: resetView })) : h("span", { class: "hint", text: "No VMs: Xen Orchestra returned an empty list." }))));
 	}

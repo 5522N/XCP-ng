@@ -17,7 +17,7 @@
 // ended. Every server string is set as text.
 
 import { $, $$, h, api, ApiError, fmtDate, hooks, BROKER_APPROVE, PLAN_ID_RE, READ_TIMEOUT_MS } from "./core.js";
-import { fleet } from "./model.js";
+import { fleet, inventoryUnread } from "./model.js";
 import { every, pageHidden } from "./poll.js";
 import { windowsShapeOk, UNREADABLE } from "./authority.js";
 
@@ -220,10 +220,13 @@ const timeOf = (iso) => { const t = Date.parse(iso ?? ""); return Number.isFinit
 export const endOf = (p) => timeOf(p?.final_at ?? p?.decision?.at);
 /** The verification state of an executed plan against the fleet's last inventory collection: "verification pending" until the
  *  inventory was collected after the plan ended, then "inventory read after it (HH:MM)"; "verification time unknown" when either
- *  time is missing. (runtime.js's evidence panel shows the same words.) */
+ *  time is missing, with the reason when that is an inventory that was not read (R14-5 fix round 1). (runtime.js's evidence panel shows the same words.) */
 export function verification(p) {
 	const end = endOf(p), inv = timeOf(fleet.inventory?.generated_at);
-	if (end === null || inv === null) return { word: "verification time unknown", cls: "" };
+	if (end === null || inv === null) {
+		const un = end !== null ? inventoryUnread() : null; // (a plan with no end time of its own stays unknown whatever the inventory says)
+		return { word: `verification time unknown${un ? `: inventory ${un.words}` : ""}`, cls: "" };
+	}
 	return inv > end ? { word: `inventory read after it (${hhmm(inv)})`, cls: "" } : { word: "verification pending", cls: "pending" };
 }
 const ENDED = new Set(["done", "failed", "interrupted"]);

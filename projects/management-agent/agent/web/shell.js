@@ -42,6 +42,7 @@ import { setDockMode, toggleFocusMode, setFocusMode } from "./dock.js";
 import { renderFleet, fleetKey, fleetShown } from "./fleet.js";
 import { inspectorKey } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
+import { inventoryUnread, unreadStatement } from "./model.js";
 import { renderScene3d, urgentFocus, showUrgentGuest, uncover } from "./scene3d.js";
 import { renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { renderDigest, digestOpened } from "./digest.js";
@@ -208,13 +209,16 @@ export async function refreshView(opts = {}) {
  *  starting a second), else undefined. */
 export function setSceneBand(b) {
 	if (!BANDS.includes(b) || b === band) return undefined;
-	const was = band;
+	const was = band, noted = Boolean(document.activeElement?.matches("#s3-unread, #env-strip-unread"));
 	band = b; savePref("vmh-env-band", b);
 	applySections();
 	const sh = $("#env-show"); if (b === "collapsed") sh?.setAttribute("aria-expanded", "false");
 	if (view !== "environment") return undefined;
 	if (was === "full") renderFleet().catch(() => {});
-	if (was === "collapsed") return renderScene3d().then(paintUrgent, paintUrgent);
+	// (R14-5 fix round 1) the keyboard on "inventory not read" follows the statement to its other copy (a hidden element drops the focus)
+	const follow = () => { const a = document.activeElement; if (noted && (!a || a === document.body || !a.getClientRects().length)) $(band === "collapsed" ? "#env-strip-unread" : "#s3-unread")?.focus({ preventScroll: true }); };
+	if (was === "collapsed") return renderScene3d().then(paintUrgent, paintUrgent).then(follow);
+	if (b === "collapsed") follow(); // (applySections has painted the strip)
 	return undefined;
 }
 /** V: collapse the band, or show it again (from "full" it collapses too). */
@@ -302,6 +306,30 @@ function placeUrgent() {
 	target.append(wrap);
 	if (had) urgentEls.btn.focus({ preventScroll: true });
 }
+/**
+ * (R14-5 fix round 1) With the scene collapsed the map's own statement that the inventory was not read is hidden with it, and the urgent chip
+ * goes for want of a known fault: the strip says it instead. Called round the chip's own update, as scene3d.js syncUnread does for the map,
+ * so the keyboard is never on something that has just gone: `before` shows the statement and takes the focus from the chip; after it, the
+ * statement hides on a good read (or when the scene is shown) and gives the focus back.
+ * @param {boolean} before  the first call
+ * @param {boolean} held    what the first call returned: the statement holds the focus and is about to go
+ */
+function stripUnread(before, held = false) {
+	const el = $("#env-strip-unread"), u = band === "collapsed" ? inventoryUnread() : null; if (!el) return false;
+	if (before) {
+		if (!u) return document.activeElement === el;
+		const words = unreadStatement(u), w = el.querySelector(".w");
+		if (w.textContent !== words) w.textContent = words;
+		if (el.title !== u.why) el.title = u.why;
+		el.hidden = false;
+		if (urgentEls.wrap.contains(document.activeElement)) el.focus({ preventScroll: true });
+		return false;
+	}
+	if (u) return false;
+	if (held) [urgentEls.btn, $("#s3-unread"), $("#env-show"), $("#s3-stage")].find((e) => e && !e.hidden && e.getClientRects().length)?.focus({ preventScroll: true });
+	el.hidden = true;
+	return false;
+}
 /** Paint the chip from scene3d.js urgentFocus (computed from the fleet model, so it is right with the band collapsed): hidden on other
  *  views and when no focus mode is on or nothing urgent lies outside it; otherwise "N urgent outside focus" and the list. */
 function paintUrgent() {
@@ -311,7 +339,9 @@ function paintUrgent() {
 	let u = { active: false, items: [] };
 	if (view === "environment") { try { u = urgentFocus(); } catch { /* (no fleet model yet) */ } }
 	const n = u.items.length, on = u.active && n > 0;
+	const held = stripUnread(true);
 	btn.hidden = !on;
+	stripUnread(false, held);
 	if (!on) { if (!menu.hidden) urgentSet?.(false, menu.contains(document.activeElement)); return; }
 	// The count in its own span (tabular figures), then the words; textContent and the accessible name read "N urgent outside focus".
 	const sig = JSON.stringify(u.items.map((x) => [x.id, x.name, x.issue]));

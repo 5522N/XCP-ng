@@ -84,6 +84,8 @@ function unreadOf(error, inventory) {
 	if (!inventory || (!inventory.generated_at && !inventory.vms?.length)) return { words: "not collected yet", why: "Not collected yet: the broker's inventory runs every 6 h" };
 	return null;
 }
+/** The statement every view makes of it, `u` being inventoryUnread's answer (the map and its panels, the collapsed strip, the network view). */
+export const unreadStatement = (u) => `inventory ${u.words} · guest faults unknown`;
 /** Is a row's policy only a guess? With no inventory at all buildRow works it out from the tags; a tag that names it is a fact, "auto" for
  *  want of one is not (the owner's list may say manual). */
 export const policyGuess = (r) => Boolean(r.unread) && !r.sandbox && !r.tags.includes("no-auto-patch");

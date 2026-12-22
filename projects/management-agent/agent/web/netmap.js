@@ -6,7 +6,7 @@
 // is not drawn here: the rail's host summary and the host tab already show it.
 
 import { $, h, plural, hooks } from "./core.js";
-import { fleet, loadFleet } from "./model.js";
+import { fleet, loadFleet, inventoryUnread, unreadStatement } from "./model.js";
 
 function kindOf(n) {
 	if (n.pifs?.some((p) => p.management)) return "management · lan";
@@ -18,10 +18,12 @@ function kindOf(n) {
 export async function renderNetwork() {
 	if (!fleet.loadedAt || Date.now() - fleet.loadedAt > 30_000) await loadFleet();
 	const nets = (fleet.networks ?? []).filter((n) => n.bridge !== "xenapi");
+	// (R14-5 fix round 1) "needs attention" comes from the inventory alone: unread, no chip is marked, and the view and each title say why
+	const un = inventoryUnread(), attn = (r) => !un && r.issues.includes("attention");
 	const chip = (r, n) => {
 		const others = r.networks.filter((x) => x.network_uuid !== n.uuid).map((x) => x.network);
-		return h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}${r.issues.includes("attention") ? " attn" : ""}`, onclick: () => hooks.openInspector({ uuid: typeof r.uuid === "string" ? r.uuid : null, name: r.name }), // (Task 16: by uuid, never by name)
-			title: `${r.name} · ${r.power}${r.ip ? ` · ${r.ip}` : ""}${others.length ? ` · also on ${others.join(", ")}` : ""}${r.issues.includes("attention") ? " · needs attention" : ""}` },
+		return h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}${attn(r) ? " attn" : ""}`, onclick: () => hooks.openInspector({ uuid: typeof r.uuid === "string" ? r.uuid : null, name: r.name }), // (Task 16: by uuid, never by name)
+			title: `${r.name} · ${r.power}${r.ip ? ` · ${r.ip}` : ""}${others.length ? ` · also on ${others.join(", ")}` : ""}${un ? ` · faults ${un.words}` : attn(r) ? " · needs attention" : ""}` },
 		h("span", { class: `pstate ${String(r.power).toLowerCase()}`, "aria-hidden": "true" }), r.name, others.length ? h("span", { class: "mh", "aria-label": `also on ${others.length} other networks`, text: "⇄" }) : null);
 	};
 	const rows = nets.map((n) => {
@@ -39,6 +41,7 @@ export async function renderNetwork() {
 	// (filter(Boolean): replaceChildren would print a null as the text "null")
 	body.replaceChildren(...[
 		h("div", { class: "section-label", text: `networks · ${nets.length}` }),
+		un ? h("div", { class: "row tight" }, h("span", { class: "s3-unread", id: "net-unread", title: un.why }, h("span", { class: "g", "aria-hidden": "true", text: "△" }), h("span", { class: "w", text: unreadStatement(un) }))) : null,
 		h("table", { class: "table net-table" }, h("thead", {}, h("tr", {}, h("th", { text: "network" }), h("th", { text: "bridge · interface" }), h("th", { class: "n", text: "vms" }), h("th", { text: "vms (click to inspect) · ⇄ on several networks" }))), h("tbody", {}, rows)),
 		nets.some((n) => /^agents-/.test(n.name)) ? null : h("div", { class: "hint", text: "No sandbox network exists at the moment. An owner's private network (agents-<owner>, behind the sandbox gateway with its egress allow-list) is created with that owner's first sandbox." }),
 		h("div", { class: "updated", text: `${plural(fleet.rows.length, "vm")} on ${plural(nets.length, "network")} · from xen orchestra via the broker · ${new Date(fleet.loadedAt).toLocaleTimeString("en-GB")}` })].filter(Boolean));
