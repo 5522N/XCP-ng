@@ -270,6 +270,12 @@
       "why": "R13-6 (Codex 013 section 3, 'More stays open after choosing legend'; 010-04 residual): a choice in the toolbar's overflow menu closes the menu, and the focus goes to the opened panel or back to More" },
     { "project": "3d", "spec": "3d/r13-06-more.spec.mjs", "count": 1,
       "name": "R13-6 (Codex 013): 720 x 450 @2 (200 %): by keyboard, Enter on legend in the More menu closes the menu and puts the focus on the opened legend's ×; Enter on labels (a toggle) closes the menu and gives the focus back to More",
-      "why": "R13-6 (Codex 013 section 3, 'More stays open after choosing legend'; 010-04 residual): a choice in the toolbar's overflow menu closes the menu, and the focus goes to the opened panel or back to More" }
+      "why": "R13-6 (Codex 013 section 3, 'More stays open after choosing legend'; 010-04 residual): a choice in the toolbar's overflow menu closes the menu, and the focus goes to the opened panel or back to More" },
+    { "project": "3d", "spec": "3d/r13-03-nic-fresh.spec.mjs", "count": 1,
+      "name": "R13-3 (Codex 013-03): with the Inspector open on a guest whose NICs change, its networks line names the same NIC per network as the map's lane note at the first reading after the scene's fleet read lands (not a minute later), and its title keeps the focus",
+      "why": "R13-3 (Codex 013-03; 010-02 residual): the Inspector repaints its fleet-drawn parts when any fleet read lands, with no read of its own" },
+    { "project": "3d", "spec": "3d/r13-03-nic-fresh.spec.mjs", "count": 1,
+      "name": "R13-3 (Codex 013-03): the Inspector's repaint after a fleet read asks for nothing: one fleet read (vms, inventory, networks: the scene's) and none of the Inspector's per-guest reads (vm, vm-activity, outages)",
+      "why": "R13-3 (Codex 013-03; 010-02 residual): the Inspector repaints its fleet-drawn parts when any fleet read lands, with no read of its own" }
   ]
 }
