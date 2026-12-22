@@ -13,7 +13,7 @@
 //   first     never collected: its own words on the map (also), and the first collection is "inventory read", not "read again"
 //   gap       a fault that starts while the inventory is unread is announced once, at the next good read (also)
 import { test, mockChecks } from "../../lib/s3.mjs";
-import { J, uuidOf, inv, R14_VIEWS, SURFACES, load, openSurface, click } from "./r14-helpers.mjs";
+import { J, uuidOf, inv, R14_VIEWS, SURFACES, load, openSurface, click, isOpen } from "./r14-helpers.mjs";
 import { fresh } from "./fw-helpers.mjs";
 
 const V0 = R14_VIEWS[0], V2 = [R14_VIEWS[0], R14_VIEWS[3]];
@@ -37,15 +37,20 @@ const land = async (s3, js, wake = `new Event("vmh:refresh")`) => { await s3.ev(
 const WAKE = `new Event("visibilitychange")`;
 const at = (ev) => ev(`(() => { const a = document.activeElement; return a?.getClientRects().length ? a.id || a.tagName : "none"; })()`);
 
+// The labels' longer words can dissolve a fold group: its list then closes and the focus goes to the guest it held (R14-2, ruled). So the fold
+// list is tried at three sizes: the focus must never be on nothing, and at one size at least the list must stay open and hand over in full.
 for (const s of Object.keys(SURFACES)) test(`R14-5 fr1: focus, ${s}`, mockChecks(N.focus(s)), async ({ s3, check }) => {
-	test.setTimeout(90_000);
-	const { ev } = s3, count = `${REP[s]}-urgent`, note = `${REP[s]}-unread`;
-	await load(s3, V0); const o = await openSurface(s3, s);
-	await ev(`(document.getElementById(${J(count)})?.focus(), true)`);
-	const a = await at(ev); await land(s3, FAIL); const b = await at(ev);
-	await land(s3, `${inv("dns-01")}.status = "unreachable"`); const b2 = await at(ev); // (a second failure: what the mock holds meanwhile must not show)
-	await land(s3, GOOD); const c = await at(ev);
-	check(N.focus(s), o.open && a === count && b === note && b2 === note && c === count, J({ a, b, b2, c, o }));
+	test.setTimeout(150_000);
+	const { ev } = s3, count = `${REP[s]}-urgent`, note = `${REP[s]}-unread`, out = [];
+	for (const view of s === "fold" ? R14_VIEWS.slice(0, 3) : [V0]) {
+		await load(s3, view); await land(s3, `${GOOD}; ${inv("dns-01")}.status = "ok"`); const o = await openSurface(s3, s), read = async () => [await at(ev), await isOpen(ev, s)];
+		await ev(`(document.getElementById(${J(count)})?.focus(), true)`);
+		const a = await read(); await land(s3, FAIL); const b = await read();
+		await land(s3, `${inv("dns-01")}.status = "unreachable"`); const b2 = await read(); // (a second failure: what the mock holds meanwhile must not show)
+		await land(s3, GOOD); const c = await read(), steps = [a, b, b2, c];
+		out.push({ view: view.name, full: J(steps.map((x) => x[0])) === J([count, note, note, count]) && steps.every((x) => x[1]), kept: a[0] === count && steps.every(([f, open]) => f !== "none" && f !== "BODY" && (open || s === "fold")), steps, open: o.open });
+	}
+	check(N.focus(s), out.some((x) => x.full) && out.every((x) => x.kept), J(out));
 });
 
 /** The map's dim, its focus line and whether the line's words are whole. */
@@ -103,8 +108,9 @@ test("R14-5 fr1: the strip", mockChecks(N.strip), async ({ s3, check }) => {
 	await ev(`(document.querySelector("#env-urgent").focus(), true)`);
 	const a = await ev(STRIP); await land(s3, FAIL, WAKE); const b = await ev(STRIP); await land(s3, "", WAKE); const b2 = await ev(STRIP); await land(s3, GOOD, WAKE); const c = await ev(STRIP);
 	await land(s3, FAIL, WAKE); await s3.key("v"); await wait(1500); const d = await at(ev);
+	await s3.key("v"); await wait(900); const e = await ev(STRIP);
 	const said = (x) => x.n === 1 && x.text === "△inventory not read · guest faults unknown" && /did not load/.test(x.title) && x.whole && x.chip && x.at === "note";
-	check(N.strip, a.n === 0 && !a.chip && a.at === "env-urgent" && said(b) && said(b2) && c.n === 0 && !c.chip && c.at === "env-urgent" && d === "s3-unread", J({ a, b, b2, c, d }));
+	check(N.strip, a.n === 0 && !a.chip && a.at === "env-urgent" && said(b) && said(b2) && c.n === 0 && !c.chip && c.at === "env-urgent" && d === "s3-unread" && said(e), J({ a, b, b2, c, d, e }));
 });
 test("R14-5 fr1: the strip from the load", mockChecks(N.stripNone), async ({ s3, check }) => {
 	test.setTimeout(60_000);
