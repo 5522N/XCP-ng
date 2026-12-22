@@ -1788,6 +1788,7 @@ function draw(initial) {
 	paintAges(); // the labels' ages and the caption's "flow data stale"
 	if (S.card) fillCard(S.card); // the open card shows the new figures
 	fillList(); // (Atlas phase 3 Task 4: the open list shows the new readings)
+	reseat(); // (R14-2: the card may have grown, or the focused label's words changed)
 }
 /** Changes since the last draw: announced to screen readers and listed briefly in the corner. */
 function announce(states) {
@@ -1843,7 +1844,7 @@ function labelButton(key) {
 		b.addEventListener("click", () => openCard(key));
 		// (R14-2) with a panel open over the map the label is seated clear of it AT ONCE, not at the next frame (onFrame only places the DOM); never
 		// from inside a placement or a label rebuild, which places everything itself
-		b.addEventListener("focus", () => { S.focusKey = key; S.gfx?.setHover(key); if (S.gfx && S.drawn && !S.placing && openPanels().length) onFrame(S.gfx); S.gfx?.kick(); });
+		b.addEventListener("focus", () => { S.focusKey = key; S.gfx?.setHover(key); reseat(); S.gfx?.kick(); });
 		b.addEventListener("blur", () => { if (S.focusKey === key) { S.focusKey = null; S.gfx?.setHover(null); } });
 		b.addEventListener("pointerenter", () => S.gfx?.setHover(key));
 		// (Atlas phase 3 Task 4) leaving a label hands the hover back: to the focused label if any, else to nothing (the canvas re-picks
@@ -1938,7 +1939,19 @@ function buildLabels(L, states) {
 }
 /** Each frame: place the labels (level of detail by zoom), the tooltip and the open card. */
 let statsAt = 0;
-function onFrame(g) { S.placing = true; try { placeAll(g); } finally { S.placing = false; } }
+function onFrame(g) {
+	S.placing = true; S.again = false;
+	try { placeAll(g); if (S.again && S.focusKey) placeAll(g); } finally { S.placing = false; } // (once more at most: the fold list moved after the seat was taken)
+}
+/**
+ * (R14-2) Seat the focused label again NOW, because a panel opened, moved or was refilled, or the label itself was rebuilt: until the next
+ * frame it would lie under the panel. Only places the DOM (as every frame does); nothing with no label focused or no panel open. Inside a
+ * placement it asks for one more pass instead.
+ */
+function reseat() {
+	if (S.placing) { S.again = true; return; }
+	if (S.focusKey && S.gfx && S.drawn && openPanels().length) onFrame(S.gfx);
+}
 function placeAll(g) {
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
 	// Frame statistics on the stage, once a second (read by the dev test web-dev/scene3d-test.mjs; harmless otherwise).
@@ -2215,7 +2228,8 @@ function fillFoldList(host) {
 	if (!l || !gb) return;
 	const keys = (gb.dataset.keys ?? "").split(" ").filter(Boolean);
 	const sig = keys.map((k) => S.labels.get(k)?.textContent ?? k).join("\u0001");
-	if (l.dataset.sig !== `${host}|${sig}`) {
+	const refilled = l.dataset.sig !== `${host}|${sig}`;
+	if (refilled) {
 		const fi = [...l.querySelectorAll("button")].indexOf(document.activeElement);
 		// (R13-1: the repeated urgent count first, above the head; it counts among the buttons on both sides of the refill)
 		l.replaceChildren(...(S.pins?.fold ? [S.pins.fold] : []), h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
@@ -2230,7 +2244,8 @@ function fillFoldList(host) {
 	const top = (S.under ?? 0) + 8;
 	const x = Math.max(8, Math.min(stage.clientWidth - l.offsetWidth - 8, (m ? Number(m[1]) : 8) + gb.offsetWidth + 6)), y = Math.max(top, Math.min(stage.clientHeight - l.offsetHeight - 8, m ? Number(m[2]) : 8));
 	const to = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
-	if (l.style.transform !== to) { l.style.transform = to; S.gfx?.kick(); } // (R14-2: a frame follows, so a focused label under its new place moves out)
+	const moved = l.style.transform !== to; if (moved) l.style.transform = to;
+	if (moved || refilled) { reseat(); S.gfx?.kick(); } // (R14-2: a focused label under its new place moves out at once)
 	syncCovered(); // (R13-1: the fold list placed, what it covers leaves the Tab order)
 }
 function closeFold(refocus) {
