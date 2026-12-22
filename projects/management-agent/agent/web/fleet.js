@@ -307,7 +307,9 @@ function buildSkeleton(body) {
 }
 function resetView() {
 	Object.assign(fv, DEFAULT_VIEW, { group: fv.group, sort: fv.sort, dir: fv.dir }); saveView();
-	const body = $("#tab-fleet"); ui.built = false; buildSkeleton(body); ui.rowEls.clear(); paint(); $("#fleet-q").focus();
+	const body = $("#tab-fleet"), note = $("#fleet-note"); ui.built = false; buildSkeleton(body); ui.rowEls.clear();
+	if (note && !fleet.loadedAt) $("#fleet-note").replaceWith(note); // (nothing read yet: a failed first read's error stays; paint sets it otherwise)
+	paint(); $("#fleet-q").focus();
 }
 
 /** POST /api/inventory/refresh for one VM (name) or all (null); the outcome goes into `out` (409: one is running,
@@ -347,8 +349,10 @@ function paintStrip() {
 	info.firstChild.textContent = `${fleet.rows.filter((r) => r.running).length}/${fleet.rows.length}`;
 	info.lastChild.textContent = s ? `${s.patched_this_month}/${s.vms} patched this month${s.patch_failed ? ` · ${s.patch_failed} failed` : ""}` : "";
 }
+/** Paint the table from the model. Nothing at all before the first VM list has landed (fix round 1, finding 1): an unread list is not an
+ *  empty one, so whoever asks (a view or band change, a filter, reset) leaves the skeleton, or the error above it, as it is. */
 export function paint() {
-	if (!ui.built) return;
+	if (!ui.built || !fleet.loadedAt) return;
 	ui.stale = false;
 	paintStrip();
 	nameCount = new Map(); for (const r of fleet.rows) nameCount.set(r.name, (nameCount.get(r.name) ?? 0) + 1);
@@ -575,5 +579,5 @@ function repaint() {
  * which re-applies its focus and reads nothing.
  */
 if (typeof document !== "undefined") document.addEventListener("vmh:fleet", () => { ui.stale = true; fleetShown(); }); // (not in Node: the units import this module)
-/** The table may have come on show (shell.js applySections): paint it now if a read landed while it was hidden. */
-export function fleetShown() { if (ui.built && ui.stale && !$("#tab-fleet").hidden) repaint(); }
+/** The table may have come on show (shell.js applySections): paint it now if a read landed while it was hidden (never before the first). */
+export function fleetShown() { if (ui.built && ui.stale && fleet.loadedAt && !$("#tab-fleet").hidden) repaint(); }
