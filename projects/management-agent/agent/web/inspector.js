@@ -361,8 +361,13 @@ async function paintTab(keepScroll) {
 	try {
 		const kids = await RENDER_TAB[insp.tab](r);
 		if (seq !== insp.seq) return; // a newer paint (another tab or VM) won
+		// (R13-3) a repaint in place keeps the keyboard's place inside the body: the same focusable by its position (the body's children
+		// are rebuilt, so the old element is gone); the body itself, or anything outside it, keeps the focus untouched
+		const FOC = "button, a[href], input, select, textarea, summary, [tabindex]";
+		const had = keepScroll && document.activeElement !== body && body.contains(document.activeElement) ? [...body.querySelectorAll(FOC)].indexOf(document.activeElement) : -1;
 		body.replaceChildren(...kids.filter(Boolean));
 		body.scrollTop = keepScroll ? top : 0;
+		if (had >= 0) ([...body.querySelectorAll(FOC)][had] ?? body).focus({ preventScroll: true });
 	} catch (e) {
 		if (seq !== insp.seq) return;
 		// 404: the VM was deleted (or renamed) while the drawer was open. The agent answers 404 for an unknown VM and
@@ -480,7 +485,15 @@ function follow(vm, source) {
 	paintEmpty(); setOpen(null); setDockLabel("");
 }
 /** Start following the workspace selection (app.js calls this once at start). */
-export function initInspector() { selection.on(follow); if (!insp.name) paintEmpty(); }
+export function initInspector() {
+	selection.on(follow); if (!insp.name) paintEmpty();
+	// (R13-3, Codex 013-03) Every fleet read that lands ("vmh:fleet": the scene's own re-read, the fleet job's, a table refresh) repaints
+	// the parts drawn from the fleet model (the header and the model-based tabs: the overview's networks line among them), in place,
+	// with the focus and the scroll kept. Before, only app.js refreshFleet (the 60 s job) did, so the map's NIC note and this pane could
+	// disagree for up to a minute. It asks for nothing: refreshInspector draws from the model; the per-guest reads (stats, snapshots,
+	// activity, outages) keep their own schedules.
+	if (typeof document !== "undefined") document.addEventListener("vmh:fleet", () => { if (insp.name) refreshInspector(); });
+}
 function step(delta) {
 	const cur = followRename();
 	// Task 16: the table's order holds identities (uuids), so a guest sharing its name with another steps from ITS row.
