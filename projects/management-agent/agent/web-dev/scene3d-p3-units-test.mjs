@@ -137,6 +137,21 @@ if (LOOK) {
 			/CPU/.test(t) && /web-01 0 %/.test(t) && /web-04 100 %/.test(t) && /no sample: [^.;]*dns-01/.test(t) && /no sample: [^.;]*web-03/.test(t) && /halted: legacy-01/.test(t) && /cache-01 ▼ service down/.test(t) && /web-03 ▼ service down/.test(t), t);
 	} else check("blockSummary exists", false);
 
+	{ // (final fix wave item 3, final review I3: a failed read shows as "not read", never "no sample") the vm-stats read failing and the
+		// guest with no sample in force: missing (the hatch stays) AND notRead, and every word says "not read"; a guest with a fresh sample
+		// keeps its figure while reads fail; with reads working, no sample is "no sample"
+		const { tipParts: tp, listEntry: le } = LOOK;
+		const nr = blockState(plain, null, NOW, "cpu", { notRead: true }), nrOld = blockState(plain, sample({ cpu: 30 }, 900_000), NOW, "cpu", { limitMs: 180_000, notRead: true });
+		const fr = blockState(plain, sample({ cpu: 30 }), NOW, "cpu", { notRead: true }), ok0 = blockState(plain, null, NOW, "cpu", { notRead: false });
+		const w = (st, smp = null) => [labelLines(plain, st, "cpu")[1], fn(tp) ? tp(plain, st, smp, NOW, "cpu").metric : null, fn(le) ? le(plain, st, smp, NOW, "cpu").reading : null];
+		const sum = blockSummary([{ name: "web-01", row: plain, state: nr }, { name: "dns-01", row: row("dns-01"), state: ok0 }], "cpu");
+		check("final fix wave item 3: with the vm-stats read failing, a guest with no sample in force is missing (hatched) and notRead: its label, tooltip and list say 'cpu not read' (with the last sample's age when there is one), never 'no sample'; a fresh sample keeps its figure; reads working, no sample is 'no sample'; the summary names the two apart",
+			nr.missing === true && nr.notRead === true && J(w(nr)) === J(["cpu not read", "cpu not read", "cpu not read"])
+			&& nrOld.notRead === true && /^cpu not read · last sample 15 min old/.test(w(nrOld, sample({ cpu: 30 }, 900_000))[1] ?? "")
+			&& fr.missing === false && fr.notRead === false && /cpu 15/.test(w(fr)[0]) && ok0.notRead === false && w(ok0)[0] === "cpu no sample"
+			&& /not read: web-01/.test(sum) && /no sample: dns-01/.test(sum) && !/no sample: [^.;]*web-01/.test(sum), J({ nr: w(nr), old: w(nrOld, sample({ cpu: 30 }, 900_000)), fr: w(fr), ok0: w(ok0), sum }));
+	}
+
 	// ---- placeLabels: the label column's collisions fold into counted groups ---------------------------------------------------------
 	if (fn(placeLabels)) {
 		// three VM labels in a row 20 px apart (each 80 px wide): the first wins, the other two fold into its group

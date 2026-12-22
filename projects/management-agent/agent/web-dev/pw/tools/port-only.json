@@ -126,6 +126,12 @@
       "why": "fix wave item 2 (Task 3 review M2): a failed disk did not make the host urgent, and labels off took the host's plate off the map" },
     { "project": "3d", "spec": "3d/fw-02-labels-off.spec.mjs", "count": 1,
       "name": "FW 2 (T3 M2): with labels off and the hardware read failing, the host's plate still says 'disks not read' on the map",
-      "why": "fix wave item 2 (Task 3 review M2): 'disks not read' left the map under labels off" }
+      "why": "fix wave item 2 (Task 3 review M2): 'disks not read' left the map under labels off" },
+    { "project": "3d", "spec": "3d/fw-03-not-read.spec.mjs", "count": 1,
+      "name": "FW 3 (I3): with the vm-stats read failing, every running guest without a sample in force says 'not read' (its label, its list row and the scene summary), never 'no sample', and its block stays hatched",
+      "why": "Atlas phase 3 final fix wave item 3 (final review I3; global constraint: a failed read shows as 'not read', never as empty): a failing vm-stats route turned every block into 'no sample'" },
+    { "project": "3d", "spec": "3d/fw-03-not-read.spec.mjs", "count": 1,
+      "name": "FW 3 (I3): when the vm-stats read works again, the words follow each guest's own last read: read again, its figure; last read failed, 'not read'; not asked since the failure began, 'no sample'",
+      "why": "fix wave item 3: the recovery half, judged per guest against the mock's own request log (the words follow the read, never stick, and a guest no read of which failed is never 'not read')" }
   ]
 }
