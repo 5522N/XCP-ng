@@ -758,8 +758,8 @@ const COVER_SEL = "button, [tabindex], input, select, textarea, a[href], summary
 /**
  * (R13-1, Codex 013-01; FW-8 M1) While an open panel covers a control of the map (a label, a fold group, the urgent chip, the focus row's
  * ×, a Layers row), that control leaves the Tab order (tabindex -1), so the keyboard never lands behind the panel; it comes back as soon
- * as it is uncovered. Covered = its centre inside an open panel's rectangle, the panel being at least as large as the control (so the
- * stage, which holds the card and the fold list and is larger than any panel, never counts: fix round 1, I2). The toolbar,
+ * as it is uncovered. Covered = its centre inside an open panel's rectangle (the stage itself, and anything holding a panel, never
+ * counts: fix round 1, I2; a size rule was tried first and dropped: the chip is wider than a narrow fold list over it). The toolbar,
  * drawn over the panels, never counts; nor does the focus row while the chip's list is open (that lifts it above them). The element's own
  * tabindex is kept in data-s3-covered and put back exactly. Not `inert`: a control only partly covered stays usable by the pointer on its
  * visible part, and stays in the accessibility tree. Runs on every drawn frame while a panel is open (labels and the card move with the
@@ -779,11 +779,11 @@ function syncCovered() {
 	for (const el of tab.querySelectorAll(COVER_SEL)) {
 		const was = el.dataset.s3Covered !== undefined;
 		let cov = false;
-		if (rects.length && (was || el.tabIndex >= 0) && !el.closest(".s3-bar, #env-urgent-list") && !panels.some((p) => p.contains(el) || el.contains(p)) && !(lifted && el.closest("#s3-focusrow"))) {
+		// (R13 fix round 1, review I2) the stage itself (the map's own keyboard target, larger than any panel) and anything that holds a
+		// panel are never covered by it: a panel over the stage's centre hides only the controls under it, not the map
+		if (rects.length && (was || el.tabIndex >= 0) && el.id !== "s3-stage" && !el.closest(".s3-bar, #env-urgent-list") && !panels.some((p) => p.contains(el) || el.contains(p)) && !(lifted && el.closest("#s3-focusrow"))) {
 			const r = el.getBoundingClientRect();
-			// (R13 fix round 1, review I2) covered = its centre inside a panel that is at least as large as it: a control larger than the
-			// panel over its centre (the stage itself, the map's own keyboard target) is not hidden by it and stays in the Tab order
-			if (r.width || r.height) { const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; cov = rects.some((q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom && r.width <= q.width && r.height <= q.height); }
+			if (r.width || r.height) { const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; cov = rects.some((q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom); }
 		}
 		if (cov && !was) { el.dataset.s3Covered = el.getAttribute("tabindex") ?? ""; el.tabIndex = -1; }
 		else if (!cov && was) uncover(el);
