@@ -36,7 +36,7 @@ test("FW 4: floor overlays above the tray beds", mockChecks(REST, PULLED), async
 	const sw = await until(wait, async () => { const f = (await look(ev))?.floorOrder; return f?.overlays.some((o) => o.kind === "sweep") ? f : null; }, 40_000, 150);
 	const pick = (f, k) => (f?.overlays ?? []).filter((o) => o.kind === k);
 	const rest = { pool: pick(r1, "pool"), ring: pick(r1, "ring"), pulse: pick(r1, "pulse"), sweep: pick(sw, "sweep") };
-	check(REST, ["pool", "ring", "pulse", "sweep"].every((k) => rest[k].length >= 1) && [...rest.pool, ...rest.ring, ...rest.pulse].every((o) => o.under !== null && above(o)) && rest.sweep.every(above),
+	check(REST, ["pool", "ring", "pulse", "sweep"].every((k) => rest[k].length >= 1) && [...rest.pool, ...rest.ring, ...rest.pulse].every((o) => o.under !== null && above(o)) && rest.sweep.every((o) => o.wy > Math.max(...[...rest.pool, ...rest.pulse].map((q) => q.under)) + 0.001) /* (the sweep is centred on the host, off every tray: it must clear the beds' top that the other overlays report) */,
 		J(Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, v.map((o) => [o.wy, o.under])]))));
 	// pulled: lane "lan" up, the lock held (the control flow to the XO guest), log-01 selected, mon-01 faulted
 	const lan = `net:${MOCK_NETWORKS.find((n) => n.name === "lan").uuid}`;
