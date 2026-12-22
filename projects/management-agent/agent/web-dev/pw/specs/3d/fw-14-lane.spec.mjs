@@ -52,3 +52,24 @@ for (const kind of ["migrate", "remove"]) {
 			J({ net, members: members.map((v) => v.name), pulled: Boolean(pulled), removed, end }));
 	});
 }
+
+// (item 14 follow-up) U on a lane drawn EMPTY (a listed network no guest is on any more) pulls nothing and says so: never a pull that
+// applyFocus would undo at once, with words that it had moved
+const EMPTY = "FW 14 (010-06): U on a lane whose network no guest is on any more pulls nothing and says so: no lane focus, nothing dimmed, no tray raised, the live words 'has no guest on the map: nothing to pull forward'";
+test("FW 14: U on an empty lane", mockChecks(EMPTY), async ({ s3, check }) => {
+	test.setTimeout(60_000);
+	const { ev, wait } = s3;
+	await s3.go("#theme=dark&tab=environment&band=full", 0, { quality: "low" });
+	await wait(1200);
+	const u = NETS.dmz;
+	for (const v of membersOf(u)) {
+		const keep = (v.networks ?? []).filter((n) => n.network_uuid !== u);
+		await ev(`window.__mock.setNics(${J(v.uuid)}, ${J(keep.length ? keep : [{ device: 0, network: "lan", network_uuid: NETS.lan }])})`);
+	}
+	await ev(`(document.dispatchEvent(new Event("vmh:refresh")), true)`);
+	await until(wait, async () => (await ev(`(window.__mock.sceneStats()?.blocks ?? []).filter((b) => b.name === "mail-01" || b.name === "vpn-01").length`)) > 0 || null, 4000);
+	await wait(2500);
+	await keyOnLabel(s3, `net:${u}`, "u"); await wait(900);
+	const x = JSON.parse(await ev(STATE)), live = await ev(`document.getElementById("s3-live")?.textContent ?? ""`);
+	check(EMPTY, recovered(x) && /has no guest on the map: nothing to pull forward/.test(live), J({ live, end: x }));
+});

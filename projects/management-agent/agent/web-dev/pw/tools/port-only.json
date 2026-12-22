@@ -210,6 +210,9 @@
       "why": "Atlas phase 3 final fix wave item 14 (Codex 010-06, final review M5, Task 10 M4): the pull ends with its tray (remove)" },
     { "project": "3d", "spec": "3d/fw-16-theme.spec.mjs", "count": 1,
       "name": "FW 16 (M8): a theme switch at High (atlas, then light, then dark by the header's button): no error, no palette token missed, the environment light, ACES tone mapping and the bloom still in force, the particles' blend following the theme, a new frame drawn",
-      "why": "Atlas phase 3 final fix wave item 16 (final review M8): a theme switch at High was untested" }
+      "why": "Atlas phase 3 final fix wave item 16 (final review M8): a theme switch at High was untested" },
+    { "project": "3d", "spec": "3d/fw-14-lane.spec.mjs", "count": 1,
+      "name": "FW 14 (010-06): U on a lane whose network no guest is on any more pulls nothing and says so: no lane focus, nothing dimmed, no tray raised, the live words 'has no guest on the map: nothing to pull forward'",
+      "why": "Atlas phase 3 final fix wave item 14 follow-up: U on an empty lane pulls nothing and says so" }
   ]
 }
