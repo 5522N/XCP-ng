@@ -665,6 +665,12 @@ const pullNow = () => (S.lane && S.layout ? pulledLane(S.layout, S.lane) : null)
  * selection, the camera and the fleet filter are left alone.
  */
 function setLane(key) {
+	// (final fix wave item 14) a lane drawn EMPTY (a listed network no guest is on) is not pulled at all: applyFocus would put it back at
+	// once, and the words would say it had been moved
+	if (typeof key === "string" && key && S.layout?.lanes.find((l) => l.key === key)?.attached === 0) {
+		const live = $("#s3-live"); if (live) live.textContent = `The network ${laneNameOf(key)} has no guest on the map: nothing to pull forward.`;
+		return;
+	}
 	S.lane = typeof key === "string" && key ? key : null;
 	S.gfx?.setPull(pullNow());
 	applyFocus();
