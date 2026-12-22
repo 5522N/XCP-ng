@@ -94,7 +94,7 @@ import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowTrail, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
-import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection } from "./scene3d-look.js";
+import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
 import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
@@ -267,9 +267,7 @@ function readPalette() {
 }
 
 // ---- mount -------------------------------------------------------------------------------------------------------------
-// (final fix wave item 13, Codex 010 §4) a measured rate is the guest's vm-stats figure over ALL its interfaces: on a pulled multi-NIC lane it
-// must never read as that NIC's or that network's traffic, so wherever one is shown it says "guest total across all NICs" (RATE_SCOPE)
-const RATE_SCOPE = "guest total across all NICs";
+// (final fix wave item 13, Codex 010 §4) RATE_SCOPE ("guest total across all NICs", scene3d-look.js) goes with every measured rate shown
 /** (Atlas phase 3 Task 10) A rate band's range in words, from scene3d-layout.js RATE_BANDS: "up to 1 MiB/s", "1 to 10 MiB/s", "over 10 MiB/s". */
 function bandRange(i) {
 	const b = RATE_BANDS[i], lo = i > 0 ? RATE_BANDS[i - 1].upTo : null;

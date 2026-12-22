@@ -21,6 +21,9 @@
 
 /** The metrics the toolbar's chooser offers, in its order. */
 export const METRICS = ["cpu", "mem", "netrx", "diskw"];
+/** (final fix wave item 13, Codex 010 §4) A measured network rate is the guest's vm-stats figure over ALL its interfaces: wherever one is
+ *  shown it says so (never one NIC's or one network's traffic, on a pulled multi-NIC lane above all). */
+export const RATE_SCOPE = "guest total across all NICs";
 /** Each metric's words: `name` for the chooser and the summary, `short` for line 2 of a label, `domain` for the summary and the
  *  chooser's title (the fixed domain, never auto-scaled). */
 export const METRIC_WORDS = {
@@ -219,6 +222,7 @@ export function tipParts(row, state, sample, now, metric = state?.metric ?? "cpu
 	else if (state?.missing) reading = `${w.short} ${state.notRead ? "not read" : "no sample"}${age ? ` · last sample ${age}` : ""}`; // (final fix wave item 3)
 	else {
 		reading = `${w.short} ${fmtValue(metric, state?.value)}`;
+		if (metric === "netrx") reading += ` (${RATE_SCOPE})`; // (final fix wave item 13: the tooltip and the list's reading)
 		if (metric === "mem" && typeof state?.fill === "number") reading += ` · ${Math.round(state.fill * 100)} %`;
 		if (age) reading += ` · ${age}`;
 	}
@@ -282,7 +286,7 @@ export function blockSummary(entries, metric) {
 	if (faults.length) parts.push(`issues: ${list(faults)}`);
 	const aged = entries.filter((e) => e.state.ageWords).map((e) => `${e.name} ${e.state.ageWords}`);
 	if (aged.length) parts.push(`samples over 3 min old: ${list(aged)}`);
-	return `Blocks show ${w.name} (${w.domain}): ${parts.join("; ")}.`;
+	return `Blocks show ${w.name} (${w.domain}${metric === "netrx" ? `; ${RATE_SCOPE}` : ""}): ${parts.join("; ")}.`; // (item 13)
 }
 
 /**
