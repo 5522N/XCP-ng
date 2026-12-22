@@ -758,7 +758,8 @@ const COVER_SEL = "button, [tabindex], input, select, textarea, a[href], summary
 /**
  * (R13-1, Codex 013-01; FW-8 M1) While an open panel covers a control of the map (a label, a fold group, the urgent chip, the focus row's
  * ×, a Layers row), that control leaves the Tab order (tabindex -1), so the keyboard never lands behind the panel; it comes back as soon
- * as it is uncovered. Covered = its centre inside an open panel's rectangle: the panels are drawn over every such control. The toolbar,
+ * as it is uncovered. Covered = its centre inside an open panel's rectangle, the panel being at least as large as the control (so the
+ * stage, which holds the card and the fold list and is larger than any panel, never counts: fix round 1, I2). The toolbar,
  * drawn over the panels, never counts; nor does the focus row while the chip's list is open (that lifts it above them). The element's own
  * tabindex is kept in data-s3-covered and put back exactly. Not `inert`: a control only partly covered stays usable by the pointer on its
  * visible part, and stays in the accessibility tree. Runs on every drawn frame while a panel is open (labels and the card move with the
@@ -769,22 +770,33 @@ function syncCovered() {
 	const tab = $("#tab-3d"); if (!tab) return;
 	const panels = openPanels();
 	if (!panels.length && !S.coverMarks) return;
+	// (R13 fix round 1, review I1) a marked control that has left the map (the urgent chip moves into the collapsed band's strip) is
+	// restored wherever it now is: the walk below sees only the map, so without this the chip kept tabindex -1 for good
+	for (const el of document.querySelectorAll("[data-s3-covered]")) if (!tab.contains(el)) uncover(el);
 	const rects = panels.map((p) => p.getBoundingClientRect());
 	const lifted = document.body.dataset.urgentOpen === "1";
 	let marks = 0;
-	const restore = (el) => { const v = el.dataset.s3Covered; delete el.dataset.s3Covered; if (v === "") el.removeAttribute("tabindex"); else el.setAttribute("tabindex", v); };
 	for (const el of tab.querySelectorAll(COVER_SEL)) {
 		const was = el.dataset.s3Covered !== undefined;
 		let cov = false;
-		if (rects.length && (was || el.tabIndex >= 0) && !el.closest(".s3-bar, #env-urgent-list") && !panels.some((p) => p.contains(el)) && !(lifted && el.closest("#s3-focusrow"))) {
+		if (rects.length && (was || el.tabIndex >= 0) && !el.closest(".s3-bar, #env-urgent-list") && !panels.some((p) => p.contains(el) || el.contains(p)) && !(lifted && el.closest("#s3-focusrow"))) {
 			const r = el.getBoundingClientRect();
-			if (r.width || r.height) { const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; cov = rects.some((q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom); }
+			// (R13 fix round 1, review I2) covered = its centre inside a panel that is at least as large as it: a control larger than the
+			// panel over its centre (the stage itself, the map's own keyboard target) is not hidden by it and stays in the Tab order
+			if (r.width || r.height) { const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2; cov = rects.some((q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom && r.width <= q.width && r.height <= q.height); }
 		}
 		if (cov && !was) { el.dataset.s3Covered = el.getAttribute("tabindex") ?? ""; el.tabIndex = -1; }
-		else if (!cov && was) restore(el);
+		else if (!cov && was) uncover(el);
 		if (cov) marks++;
 	}
 	S.coverMarks = marks;
+}
+/** (R13 fix round 1, review I1) Put a covered control back into the Tab order: its own tabindex (or none) exactly as it was. Also called by
+ *  shell.js before it moves the urgent chip out of the map, so the chip never arrives in the strip still marked. */
+export function uncover(el) {
+	if (!el || el.dataset.s3Covered === undefined) return;
+	const v = el.dataset.s3Covered; delete el.dataset.s3Covered;
+	if (v === "") el.removeAttribute("tabindex"); else el.setAttribute("tabindex", v);
 }
 /** Show connections on a guest (its identity), or turn it off (null). The selection, the camera and the fleet filter are left alone. */
 function setConnections(id) {

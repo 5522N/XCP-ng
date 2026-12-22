@@ -42,7 +42,7 @@ import { setDockMode, toggleFocusMode, setFocusMode } from "./dock.js";
 import { renderFleet, fleetKey } from "./fleet.js";
 import { inspectorKey } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
-import { renderScene3d, urgentFocus, showUrgentGuest } from "./scene3d.js";
+import { renderScene3d, urgentFocus, showUrgentGuest, uncover } from "./scene3d.js";
 import { renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { renderDigest, digestOpened } from "./digest.js";
 import { renderAudit } from "./audit.js";
@@ -295,6 +295,9 @@ function placeUrgent() {
 	const target = band !== "collapsed" && $("#s3-urgent-slot") ? $("#s3-urgent-slot") : $("#env-strip");
 	if (!target || wrap.parentElement === target) return;
 	const had = wrap.contains(document.activeElement);
+	// (R13 fix round 1, review I1) a chip the map's covered-control sync took out of the Tab order gets it back before it moves: in the
+	// collapsed strip no panel covers it, and the map's sync no longer sees it there
+	for (const el of [wrap, ...wrap.querySelectorAll("[data-s3-covered]")]) uncover(el);
 	target.append(wrap);
 	if (had) urgentEls.btn.focus({ preventScroll: true });
 }
