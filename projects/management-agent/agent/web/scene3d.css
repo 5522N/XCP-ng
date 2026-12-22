@@ -430,3 +430,7 @@ html[data-motion="off"] .s3-lbl { transition: none; }
 /* A pending "Compare with…" pick: the fleet table's rows and the map show they can be picked (the words are in the Layers box). */
 body[data-compare-pick] #fleet-body tr.vrow { cursor: crosshair; }
 body[data-compare-pick] .s3-stage { cursor: crosshair; }
+/* (R13-2, Codex 013-02) The overlays that scroll themselves keep the wheel at their ends too (scene3d-gfx.js scrollsItself: the stage's
+   wheel never zooms over them), and the scroll does not chain on to the page: a wheel past a list's end leaves the page where it is. */
+.s3-lbox, .s3-lpick-list, .s3-legend, .s3-fold-list, .s3-card, .s3-list-scroll { overscroll-behavior: contain; }
+/* (never on .s3-ltable-wrap: it scrolls only sideways, and "contain" on it stopped the vertical wheel from reaching the Layers box) */

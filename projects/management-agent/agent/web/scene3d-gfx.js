@@ -968,8 +968,23 @@ export function createScene(THREE, mount, hooks) {
 	// reported through onHover. The shared hoverKey is also set by a label's focus or pointerenter (scene3d.js), so comparing the pick with
 	// hoverKey (as before) let a label's hover swallow the block's: the pick matched, onHover never ran and the block showed no tooltip.
 	canvas.addEventListener("pointerleave", () => { hoverAt = null; if (ptrKey !== null || hoverKey) { ptrKey = null; setHover(null); hooks.onHover(null); } });
-	// Wheel on the whole stage (labels sit above the canvas), except over the card, which scrolls itself.
-	mount.addEventListener("wheel", (e) => { if (e.target.closest?.(".s3-card")) return; e.preventDefault(); zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * 0.0022)); }, { passive: false });
+	// Wheel on the whole stage (labels sit above the canvas), except over an overlay that scrolls itself.
+	// (R13-2, Codex 013-02) Before, only the card was exempt, so a wheel over the Layers box, its paired table, the compare picker's
+	// results or a fold list moved the camera and left the rows it was meant to reveal hidden. Now any element between the wheel's
+	// target and the stage that can scroll vertically (overflow-y auto or scroll, with more content than room) keeps the wheel, at its
+	// scroll's ends too: a wheel that zoomed whenever a list reached its end would move the camera under the owner's hand. Those overlays
+	// carry overscroll-behavior: contain (scene3d.css), so the wheel at an end does not scroll the page either. Over open scene space (the
+	// canvas, a label, a tray's name) the wheel zooms as before.
+	mount.addEventListener("wheel", (e) => { if (scrollsItself(e.target)) return; e.preventDefault(); zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * 0.0022)); }, { passive: false });
+	/** Is there an element from `t` up to (not including) the stage that scrolls vertically on its own? Read only at a wheel event. */
+	function scrollsItself(t) {
+		for (let el = t instanceof Element ? t : t?.parentElement; el && el !== mount; el = el.parentElement) {
+			if (el.scrollHeight <= el.clientHeight + 1) continue;
+			const oy = getComputedStyle(el).overflowY;
+			if (oy === "auto" || oy === "scroll") return true;
+		}
+		return false;
+	}
 	let hoverAt = null, ptrKey = null;
 
 	// ---- highlight -------------------------------------------------------------------------------------------------------
