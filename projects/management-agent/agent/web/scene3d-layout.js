@@ -36,7 +36,7 @@
 //
 // Units are scene units (about a metre); y is up. Every position is the centre of the object's footprint on the floor.
 
-import { guestId } from "./model.js";
+import { guestId, nicId } from "./model.js";
 import { TOWER } from "./scene3d-host.js";
 
 /** The scene key of a VM: model.js's guestId, the ONE identity rule (Atlas Task 17, Task 16 review minor 5): its uuid (two VMs
@@ -173,9 +173,11 @@ export function pulledLane(layout, key) {
 	return { key, lift: LANE_PULL.lift, ms: LANE_PULL.ms, guests: (layout.vms ?? []).filter((p) => p.lane === key && !p.gate).map((p) => p.key) };
 }
 /**
- * The NIC note of a multi-NIC guest: "NIC 1 · private / NIC 2 · sandbox", one part per NIC in device order, numbered device + 1 (XO's
- * device numbers start at 0), each with its network's name from data (the NIC's own name, else the networks list's by uuid, else
- * "unnamed network": never a guessed one). "" for a guest with fewer than two NICs. Rendered as text only (textContent).
+ * The NIC note of a multi-NIC guest: "nic 0 · private / nic 1 · sandbox", one part per NIC in device order, each named by the device
+ * number Xen Orchestra REPORTS (model.js nicId, the Inspector's own word: final fix wave item 7, Codex 010-02; it was device + 1), a NIC
+ * with no number "nic ?" after the numbered ones (never its position, which could repeat another NIC's number), each with its network's
+ * name from data (the NIC's own name, else the networks list's by uuid, else "unnamed network": never a guessed one). "" for a guest
+ * with fewer than two NICs. Rendered as text only (textContent).
  * @param row       a fleet row (model.js buildRow): networks [{ device, network, network_uuid }]
  * @param networks  /api/view/networks entries ({ uuid, name })
  */
@@ -184,9 +186,9 @@ export function nicNote(row, networks = []) {
 	if (nics.length < 2) return "";
 	const names = new Map((networks ?? []).filter((n) => n?.uuid).map((n) => [n.uuid, n.name]));
 	const dev = (n) => ((typeof n.device === "number" || (typeof n.device === "string" && n.device.trim() !== "")) && Number.isInteger(Number(n.device)) && Number(n.device) >= 0 ? Number(n.device) : null);
-	return nics.slice().sort((a, b) => (dev(a) ?? 1e9) - (dev(b) ?? 1e9)).map((n, i) => {
+	return nics.map((n, i) => [n, i]).sort(([a, i], [b, j]) => (dev(a) ?? 1e9) - (dev(b) ?? 1e9) || i - j).map(([n]) => {
 		const name = (typeof n.network === "string" && n.network) || names.get(n.network_uuid) || "unnamed network";
-		return `NIC ${dev(n) !== null ? dev(n) + 1 : i + 1} · ${name}`;
+		return `${nicId(n.device)} · ${name}`;
 	}).join(" / ");
 }
 

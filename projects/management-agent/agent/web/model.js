@@ -25,6 +25,16 @@ export const fleet = { rows: [], byName: new Map(), byUuid: new Map(), byId: new
 /** A guest's identity in the console (Atlas Task 16, Codex 003-02): its uuid. A row the model has no uuid for (Xen Orchestra gives
  *  every VM one; this is a guard, not a known case) is "name:<name>", as the scene's sceneId: two such rows sharing a name would
  *  share an identity, which is the accepted limit of that guard. Pure. */
+/**
+ * (Atlas phase 3 final fix wave item 7, Codex 010-02) A network interface's ONE identifier in the console: the device number Xen
+ * Orchestra reports for the VIF, as "nic 0", "nic 3" (never device + 1, never a position), or "nic ?" when the number is missing or not
+ * a whole number >= 0. The Inspector and the map's pulled-lane note both use it, so "nic 1" means the same interface in both.
+ * @param {unknown} device  the VIF's device as answered (a number, or a numeric string)
+ */
+export function nicId(device) {
+	const ok = (typeof device === "number" || (typeof device === "string" && device.trim() !== "")) && Number.isInteger(Number(device)) && Number(device) >= 0;
+	return ok ? `nic ${Number(device)}` : "nic ?";
+}
 export const guestId = (r) => (typeof r?.uuid === "string" && r.uuid ? r.uuid : `name:${r?.name}`);
 
 /**

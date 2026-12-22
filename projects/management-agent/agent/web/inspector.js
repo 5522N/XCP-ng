@@ -22,7 +22,7 @@ import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural
 // Task 16 carry (ST-5, ruling FR-C1): the sections' GET reads carry the opt-in read time limit; the "inspector-stats" job awaits
 // the performance read every 10 s, so a hung read ends and the job is free for its next tick. (The STOP / RELEASE POSTs have none.)
 const R = { timeoutMs: READ_TIMEOUT_MS };
-import { fleet, guestId, resolveName } from "./model.js";
+import { fleet, guestId, resolveName, nicId } from "./model.js";
 import { every } from "./poll.js";
 import { setDockLabel, clearNotice } from "./dock.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone, tookRowFocus } from "./fleet.js";
@@ -98,7 +98,7 @@ function tabOverview(r) {
 	return [
 		lines.length ? h("div", { class: `callout ${r.issues.includes("attention") ? "error" : "note"}` }, h("span", { class: "label", text: r.issues.includes("attention") ? "needs attention" : "note" }), h("ul", { class: "issues" }, lines.map((t) => h("li", { text: t })))) : null,
 		meta([
-			["power", r.power], ["address", r.ip], ["networks", r.networks.map((n) => `${n.network} (nic ${n.device})`).join(", ")],
+			["power", r.power], ["address", r.ip], ["networks", r.networks.map((n) => `${n.network} (${nicId(n.device)})`).join(", ")], // (final fix wave item 7: the one NIC word; "nic ?" when missing)
 			["os", e?.os?.pretty ?? r.os], ["kernel", v.kernel ?? e?.os?.kernel_running], e?.os?.build ? ["build", e.os.build] : null,
 			["guest agent", v.guest_agent === undefined ? null : v.guest_agent ? "reporting" : "not reporting"],
 			["vcpus · memory", `${r.vcpus ?? "?"} · ${gib(r.memGib)}`], ["up", r.running ? `${fmtDur(r.upS)}${v.up_since ? ` (since ${fmtDate(v.up_since)})` : ""}` : "not running"],
