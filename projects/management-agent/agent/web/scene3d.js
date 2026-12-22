@@ -380,6 +380,7 @@ function mount() {
 	new ResizeObserver(() => { syncOverflow(); syncFresh(); syncCover(); bandChanged(); }).observe(bar);
 	new ResizeObserver(() => bandChanged()).observe(stage);
 	document.addEventListener("click", (ev) => { if (moreOpen() && !ev.target?.closest?.("#s3-more-wrap")) setMore(false); }, true);
+	bar.querySelector("#s3-more-menu").addEventListener("click", moreChosen); // (R13-6: a choice closes the menu)
 	bar.querySelector("#s3-more-menu").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); setMore(false); $("#s3-more")?.focus({ preventScroll: true }); } });
 	new ResizeObserver(() => syncCover()).observe(focusRow);
 	stage.addEventListener("keydown", stageKey);
@@ -571,6 +572,30 @@ const moreOpen = () => !($("#s3-more-menu")?.hidden ?? true);
 function setMore(on) {
 	const m = $("#s3-more-menu"), b = $("#s3-more"); if (!m || !b) return;
 	m.hidden = !on; b.setAttribute("aria-expanded", String(Boolean(on)));
+}
+/**
+ * (R13-6, Codex 013 section 3) A choice in the overflow menu closes it. Listens for clicks on the menu in the bubble phase, so it runs
+ * AFTER the chosen control's own handler (which may already have called syncOverflow with the menu still open; that rule keeps a focus
+ * that still shows). Enter and Space on a control arrive here as a click too. Then the keyboard's place: on the panel the choice opened
+ * (the legend's ×, the list's filter, the Layers box's first control), else where the control's own handler put it (a list closing hands
+ * the place to the map), else back on "more" (a toggle: metric, quality, labels, motion, full height, a preset). Before, the menu stayed
+ * open over what the choice had just opened, the legend's × included.
+ * @param {MouseEvent} ev  the click (its target inside #s3-more-menu)
+ */
+function moreChosen(ev) {
+	const b = ev.target?.closest?.("button");
+	if (!b || !moreOpen()) return;
+	const menu = $("#s3-more-menu");
+	setMore(false);
+	const shown = (sel) => { const e = $(sel); return e && !e.hidden && e.getClientRects().length ? e : null; };
+	const opened = b.id === "s3-legend-btn" && legendShown() ? shown("#s3-legend .s3-legend-x")
+		: b.id === "s3-list-btn" && !($("#s3-list")?.hidden ?? true) ? shown("#s3-list-q")
+		: b.id === "s3-layers-btn" && S.layers.open ? $("#s3-layers .s3-lbox")?.querySelector("button, [tabindex='0']") ?? null : null;
+	const a = document.activeElement;
+	if (opened) opened.focus({ preventScroll: true });
+	// (the control's own handler moved the focus out of the menu to something on show: leave it there)
+	else if (a && a !== document.body && !menu?.contains(a) && a.getClientRects().length) return;
+	else $("#s3-more")?.focus({ preventScroll: true });
 }
 /**
  * Fit the toolbar's controls to its one row: every control back on the bar in its order, then, while the last one on the bar passes the
