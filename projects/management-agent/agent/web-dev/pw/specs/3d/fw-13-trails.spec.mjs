@@ -17,6 +17,7 @@ const N = {
 	route: "FW 13 (I2): each measured flow's trail spans at most a quarter of its own route",
 	cap: "FW 13 (T10 M1): near the drawn-point cap every live head is drawn (up to the cap): trails never crowd heads out",
 	words: "FW 13 (Codex 010 §4): every place that shows a measured rate says 'guest total across all NICs' (the legend, a measured flow's title, the Layers network plate, the net rx metric's title)",
+	// (the check's NAME is kept for parity; since the follow-up it also covers the text alternative's summary and the list's readings under net rx)
 };
 const LOOK = `JSON.stringify(window.__mock?.sceneQuality?.look?.() ?? null)`;
 const STATS = `JSON.stringify(window.__mock.sceneStats?.() ?? null)`;
@@ -64,6 +65,13 @@ test("FW 13: measured rates say 'guest total across all NICs'", mockChecks(N.wor
 	let metricTitle = "";
 	for (let i = 0; i < 4; i++) { const t = await ev(`document.getElementById("s3-metric")?.textContent ?? ""`); if (/net rx/i.test(t)) { metricTitle = await ev(`document.getElementById("s3-metric").title`); break; } await ev(`(document.getElementById("s3-metric").click(), true)`); await wait(200); }
 	const W = /guest total across all NICs/;
-	check(N.words, netTitles.length > 0 && netTitles.every((t) => W.test(t)) && W.test(legend) && W.test(plate) && W.test(metricTitle),
-		J({ netTitles: netTitles.slice(0, 3), legend: W.test(legend), plate: plate.slice(0, 200), metricTitle }));
+	// (item 13 follow-up) and under the net rx metric: the text alternative's "Blocks show net rx (…)" and a measured guest's reading in
+	// the map's list (the tooltip's words: scene3d-look.js tipParts)
+	await wait(1500);
+	const summary = await ev(`document.getElementById("s3-summary")?.textContent ?? ""`);
+	await ev(`(document.getElementById("s3-stage").focus({ preventScroll: true }), true)`); await s3.key("t"); await wait(500);
+	const readings = JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll("#s3-list-body tr")].map((t) => t.textContent).filter((x) => /rx \\d/.test(x)).slice(0, 3))`));
+	check(N.words, netTitles.length > 0 && netTitles.every((t) => W.test(t)) && W.test(legend) && W.test(plate) && W.test(metricTitle)
+		&& /Blocks show net rx \([^)]*guest total across all NICs/.test(summary) && readings.length > 0 && readings.every((x) => W.test(x)),
+		J({ netTitles: netTitles.slice(0, 3), legend: W.test(legend), plate: plate.slice(0, 200), metricTitle, summary: (summary.match(/Blocks show[^:]*/) ?? [""])[0], readings }));
 });
