@@ -368,7 +368,8 @@ export function placeLabels(items, obstacles = [], bounds = null) {
  * list showed could dissolve. Now the labels lie as they would without the focus, and the focused one alone is seated here:
  *   1. where it already is, when that place is inside the bounds and clear of the open panels (it does not move at all);
  *   2. else its own place or one of its slots (`alts`), else a place beside whatever is in the way (each panel's, hard obstacle's and
- *      bound's edges), the nearest one: clear of the other labels too if any is, else over them (the focused label is drawn on top);
+ *      bound's edges), the nearest one: clear of the other labels too if one is at most FAR px farther than the nearest place of all, else
+ *      over them (the focused label is drawn on top, and it must stay near its guest);
  *   3. else (no room anywhere beside the panels) its own place.
  * @param it         the label's item as for placeLabels ({ key, x0, y0, x1, y1, alts? })
  * @param at         its rectangle as placed without the focus, or null (it was folded away, or not wanted at this zoom)
@@ -379,7 +380,7 @@ export function placeLabels(items, obstacles = [], bounds = null) {
  * @returns {{ dx: number, dy: number, clear: boolean }} the offset from the item's own place; clear false only in case 3
  */
 export function seatFocused(it, at, labels, obstacles, panels, bounds) {
-	const GAP = 4, w = it.x1 - it.x0, hh = it.y1 - it.y0;
+	const GAP = 4, FAR = 160, w = it.x1 - it.x0, hh = it.y1 - it.y0;
 	const hit = (r, q, g = 0) => r.x0 < q.x1 + g && r.x1 > q.x0 - g && r.y0 < q.y1 + g && r.y1 > q.y0 - g;
 	const inside = (r) => r.x0 >= bounds.x0 && r.x1 <= bounds.x1 && r.y0 >= bounds.y0 && r.y1 <= bounds.y1;
 	const seat = (x, y) => ({ x0: x, y0: y, x1: x + w, y1: y + hh, dx: x - it.x0, dy: y - it.y0 });
@@ -396,6 +397,7 @@ export function seatFocused(it, at, labels, obstacles, panels, bounds) {
 	const xs = [clampX, bounds.x0, bounds.x1 - w], ys = [clampY, bounds.y0, bounds.y1 - hh];
 	for (const q of [...panels, ...hard]) { xs.push(q.x0 - GAP - w, q.x1 + GAP); ys.push(q.y0 - GAP - hh, q.y1 + GAP); }
 	const beside = xs.flatMap((x) => ys.map((y) => seat(x, y))).filter(free).sort((p, q) => Math.hypot(p.dx, p.dy) - Math.hypot(q.dx, q.dy));
-	const best = beside.find(alone) ?? near[0] ?? beside[0];
+	const dist = (r) => Math.hypot(r.dx, r.dy), over = near[0] ?? beside[0], lone = beside.find(alone);
+	const best = lone && dist(lone) <= dist(over) + FAR ? lone : over;
 	return best ? { dx: best.dx, dy: best.dy, clear: true } : { dx: at ? at.x0 - it.x0 : 0, dy: at ? at.y0 - it.y0 : 0, clear: false };
 }
