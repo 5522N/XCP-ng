@@ -177,6 +177,12 @@
       "why": "Atlas phase 3 final fix wave item 10 (final review M3): the sampling round readable at 1440 full width" },
     { "project": "3d", "spec": "3d/fw-10-round.spec.mjs", "count": 1,
       "name": "FW 10 (M3): 1440 x 900 dock open: the caption's sampling round ('one guest every N s, M s a round') is visible on screen, in the caption or the hanging freshness line, fresh and when the VM list cannot be re-read; the caption's title carries the round",
-      "why": "Atlas phase 3 final fix wave item 10 (final review M3): the sampling round readable in the 960 px band" }
+      "why": "Atlas phase 3 final fix wave item 10 (final review M3): the sampling round readable in the 960 px band" },
+    { "project": "3d", "spec": "3d/fw-11-pick.spec.mjs", "count": 1,
+      "name": "FW 11 (010-05): 1440 x 900 full width, full height, two guests named db-01: 'Compare with…' shows a guest picker in the Layers box (searchable, keyed by uuid, the shared name told apart); a pick by pointer and by keyboard compares with the chosen uuid, a lane click while armed opens no card, Esc cancels, 'stop comparing' ends it; the selection, Inspector, draft and camera unchanged throughout",
+      "why": "Atlas phase 3 final fix wave item 11 (Codex 010-05): a real compare pick at full height, no hook for any action" },
+    { "project": "3d", "spec": "3d/fw-11-pick.spec.mjs", "count": 1,
+      "name": "FW 11 (010-05): 720 x 450 @2 (200 %), full height, two guests named db-01: 'Compare with…' shows a guest picker in the Layers box (searchable, keyed by uuid, the shared name told apart); a pick by pointer and by keyboard compares with the chosen uuid, a lane click while armed opens no card, Esc cancels, 'stop comparing' ends it; the selection, Inspector, draft and camera unchanged throughout",
+      "why": "Atlas phase 3 final fix wave item 11 (Codex 010-05): a real compare pick at 200 %, no hook for any action" }
   ]
 }

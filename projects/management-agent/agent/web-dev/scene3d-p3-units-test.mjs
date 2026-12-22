@@ -722,6 +722,20 @@ if (LY && LD) {
 			&& nE.state === "ok" && nE.value === "rx no samples in this window" && nE.second === `tx 120 kB/s (${hhmm(TO - 50_000)}, under 1 min old · 60 of 60 min)` && nE.text.includes("tx 120 kB/s"),
 			J({ nG: [nG.state, nG.value, nG.second, nG.coverage], dG: [dG.value, dG.second], nE: [nE.state, nE.value, nE.second] }));
 	}
+	{ // (final fix wave item 11, Codex 010-05) the compare picker's options: every guest with a uuid but the primary (by uuid, case aside),
+		// sorted by name; a name two guests share is told apart by the uuid's first 8 characters; the comparison now is marked; a query
+		// matches the name (case aside) or the uuid's start; a guest with no uuid is never offered (it cannot be compared)
+		const po = LY.pickOptions;
+		const U = (n) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+		const rows = [{ uuid: U(1), name: "web-01", running: true }, { uuid: U(2), name: "db-01", running: true }, { uuid: U(3), name: "db-01", running: false },
+			{ uuid: null, name: "legacy", running: true }, { uuid: U(4), name: "cache-01", running: true }];
+		const all = typeof po === "function" ? po(rows, U(1).toUpperCase(), "", U(4)) : null;
+		const q1 = typeof po === "function" ? po(rows, U(1), "DB", null) : null, q2 = typeof po === "function" ? po(rows, U(1), "00000003", null) : null;
+		check("final fix wave item 11 (010-05): pickOptions offers every guest with a uuid but the primary (case aside), by name; a shared name is told apart by the uuid's start; the comparison now is marked; a query matches the name or the uuid's start",
+			Array.isArray(all) && J(all.map((o) => [o.uuid, o.label, o.sub])) === J([[U(4), "cache-01", "running · comparing now"], [U(2), "db-01 · uuid 00000002", "running"], [U(3), "db-01 · uuid 00000003", "off"]])
+			&& J(q1?.map((o) => o.uuid)) === J([U(2), U(3)]) && J(q2?.map((o) => o.uuid)) === J([U(3)]),
+			J({ all, q1, q2 }));
+	}
 	{ // measured 0
 		const z = guest({ cpu: ser(pts(0)), net_rx_bps: ser(pts(0)), net_tx_bps: ser(pts(0)) });
 		const c = readingFor(cpu, read({ [UA]: z }), UA, rowRun, null, NOW7), n = readingFor(net, read({ [UA]: z }), UA, rowRun, null, NOW7);
