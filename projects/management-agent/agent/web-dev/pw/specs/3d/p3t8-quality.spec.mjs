@@ -48,7 +48,9 @@ test("P3 T8: High and Balanced build and render without errors", mockChecks(
 		await wait(1800); // (measures: the orbit's frames, and the 1.5 s the loop keeps drawing after the last key)
 		const r1 = await redraws(), drawnOrbit = (await look(ev))?.drawn;
 		await ev(`(document.querySelector("#s3-metric").click(), true)`);
-		const r2 = await until(wait, async () => { const r = await redraws(); return r > r1 ? r : null; }, 4000);
+		// (final fix wave item 15, final review M6: the poll's ceiling was 4 s and flaked under load; a redraw of the model under 12 workers
+		// can take longer. A real poll, every 100 ms, with a generous 12 s ceiling: a passing run still ends at the first redraw)
+		const r2 = await until(wait, async () => { const r = await redraws(); return r > r1 ? r : null; }, 12_000);
 		await ev(`(document.querySelector("#s3-metric").click(), document.querySelector("#s3-metric").click(), document.querySelector("#s3-metric").click(), true)`); // (back to CPU)
 		check("P3 T8: at High the shadow map is redrawn when the model is redrawn, never for a camera move alone",
 			Number.isInteger(r0) && r0 >= 1 && r1 === r0 && r2 > r1, JSON.stringify({ r0, r1, r2, drawnOrbit }));
