@@ -702,6 +702,26 @@ if (LY && LD) {
 		check("T7: 'plate: HH:MM · map: HH:MM' only when the map's own reading is from another minute (never one substituted for the other)",
 			same.times === null && diff.times === `plate: ${hhmm(TO - 50_000)} · map: ${hhmm(TO + 70_000)}`, J([same.times, diff.times]));
 	}
+	{ // (final fix wave item 6, Codex 010-03) paired readings keep their own provenance: RX newest a minute ago over 60 of 60 min, TX newest
+		// 19 minutes ago over 29 of 60 min; the same for disk write and read. Then the main direction removed entirely (absent from the
+		// answer) and empty: the other direction's valid value is kept, with its own time, age and coverage
+		const disk = PLATES[3], early = (v) => pts(v, (m) => m < 12 || m > 40); // (29 slots, the newest at minute 40 of 60)
+		const g = guest({ net_tx_bps: ser(early(120_000)), disk_read_bps: ser(early(600_000)) });
+		const n = readingFor(net, read({ [UA]: g }), UA, rowRun, null, NOW7), d = readingFor(disk, read({ [UA]: g }), UA, rowRun, null, NOW7);
+		const txAt = FROM + 40 * MIN + 10_000, own = (w) => `${w} (${hhmm(txAt)}, 19 min old · 29 of 60 min)`;
+		const gone = { ...guest({ net_tx_bps: ser(early(120_000)), disk_read_bps: ser(early(600_000)) }) }; delete gone.net_rx_bps; delete gone.disk_write_bps;
+		const nG = readingFor(net, read({ [UA]: gone }), UA, rowRun, null, NOW7), dG = readingFor(disk, read({ [UA]: gone }), UA, rowRun, null, NOW7);
+		const emp = guest({ net_rx_bps: { state: "empty", step: "raw", slots: null, coverage: null, newest: null } }), nE = readingFor(net, read({ [UA]: emp }), UA, rowRun, null, NOW7);
+		const same = readingFor(net, read({ [UA]: guest() }), UA, rowRun, null, NOW7);
+		check("final fix wave item 6 (010-03): a paired reading whose second direction is from another time or coverage shows it with its OWN time, age and coverage (tx and disk read), the main keeping its own; the same time and coverage keep the old words byte for byte",
+			n.value === "rx 240 kB/s" && n.coverage === "60 of 60 min" && n.second === own("tx 120 kB/s") && n.text.includes(own("tx 120 kB/s")) && n.text.includes(n.age)
+			&& d.value === "write 1.1 MB/s" && d.second === own("read 600 kB/s") && same.second === "tx 120 kB/s" && same.text === `rx 240 kB/s · tx 120 kB/s · 60 of 60 min · ${same.age}`,
+			J({ n: [n.value, n.second, n.coverage], d: [d.value, d.second], same: same.text }));
+		check("final fix wave item 6 (010-03): with the main direction absent from the answer (rx, disk write) or empty, the valid other direction is kept with its own time, age and coverage, and the main says what it is",
+			nG.state === "ok" && nG.value === "rx not read" && nG.second === own("tx 120 kB/s") && nG.coverage === null && nG.age === null && dG.value === "write not read" && dG.second === own("read 600 kB/s")
+			&& nE.state === "ok" && nE.value === "rx no samples in this window" && nE.second === `tx 120 kB/s (${hhmm(TO - 50_000)}, under 1 min old · 60 of 60 min)` && nE.text.includes("tx 120 kB/s"),
+			J({ nG: [nG.state, nG.value, nG.second, nG.coverage], dG: [dG.value, dG.second], nE: [nE.state, nE.value, nE.second] }));
+	}
 	{ // measured 0
 		const z = guest({ cpu: ser(pts(0)), net_rx_bps: ser(pts(0)), net_tx_bps: ser(pts(0)) });
 		const c = readingFor(cpu, read({ [UA]: z }), UA, rowRun, null, NOW7), n = readingFor(net, read({ [UA]: z }), UA, rowRun, null, NOW7);

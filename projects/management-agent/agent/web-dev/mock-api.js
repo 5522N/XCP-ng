@@ -133,7 +133,10 @@ export const availLog = [];
  *  array positions misplaces them), "gap10" (staggered, minus the ten samples 30 to 20 minutes before `to`, with the null marker),
  *  "zero" (staggered times, every value a measured 0), "uncollected" (points: [], the broker's answer for a series with no rows in the window, whether never collected or
  *  only not in this hour; the console reads it as "empty", ruling T6-N) or "error"
- *  (the whole read answers the broker's { error: "metrics store unavailable" }). */
+ *  (the whole read answers the broker's { error: "metrics store unavailable" }).
+ *  (Atlas phase 3 final fix wave item 6, Codex 010-03) "txold": staggered, but the SECOND directions (net_tx_bps, disk_read_bps) only from
+ *  47 to 19 minutes before `to` (about 29 one-minute slots, the newest about 19 min old); "rxgone": staggered, but the MAIN directions
+ *  (net_rx_bps, disk_write_bps) left out of the answer entirely, the second ones as in "txold". */
 export const layersVariant = { v: "staggered", by: {} };
 /** The hold (ms) of each coming Layers read, taken in order at the START of each request (before the mock's jitter), so a test can
  *  deliver an older pair's reply after a newer one's: layersDelay.queue = [2500, 0] holds the next read 2.5 s and the one after not. */
@@ -149,10 +152,13 @@ const layerNamesOf = (url) => (url.searchParams.get("series") ?? "").split(",").
 function layerSeries(name, k, from, to) {
 	const uuid = layerUuid(name), metric = name.slice(name.lastIndexOf(".") + 1), v = layersVariant.by[uuid] ?? layersVariant.v, MIN = 60_000;
 	if (v === "uncollected") return { name, step: "raw", points: [] };
+	if (v === "rxgone" && (metric === "net_rx_bps" || metric === "disk_write_bps")) return null; // (final fix wave item 6: absent from the answer)
+	const older = (v === "txold" || v === "rxgone") && (metric === "net_tx_bps" || metric === "disk_read_bps");
 	const off = k === 0 ? 10_000 : 40_000, base = { cpu: 9, mem_used_mib: 1600, net_rx_bps: 240_000, net_tx_bps: 120_000, disk_read_bps: 600_000, disk_write_bps: 1_100_000 }[metric];
 	const points = [];
 	for (let t = Math.ceil((from - off) / MIN) * MIN + off; t <= to; t += MIN) {
 		if (v === "gap10" && t >= to - 30 * MIN && t < to - 20 * MIN) { if (points.length && points.at(-1)[1] !== null) points.push([points.at(-1)[0] + MIN, null]); continue; }
+		if (older && (t < to - 47 * MIN || t > to - 19 * MIN)) continue; // (final fix wave item 6: the second direction's own, older window)
 		const m = Math.floor(t / MIN);
 		points.push([t, v === "zero" ? 0 : +(base * (1 + 0.35 * Math.sin(m / 7 + k))).toFixed(metric === "cpu" ? 2 : 0)]);
 	}
@@ -172,7 +178,7 @@ function mockMetrics(url) {
 	// (Atlas phase 3 Task 6: the Layers series of fleet guests, per layersVariant; the uuids' order is the request's)
 	const lnames = layerNamesOf(url), luuids = [...new Set(lnames.map(layerUuid))];
 	if (lnames.length && (layersVariant.v === "error" || luuids.some((u) => layersVariant.by[u] === "error"))) return json({ error: "metrics store unavailable" });
-	const lseries = lnames.map((n) => layerSeries(n, luuids.indexOf(layerUuid(n)), from, to));
+	const lseries = lnames.map((n) => layerSeries(n, luuids.indexOf(layerUuid(n)), from, to)).filter(Boolean); // (fix wave item 6: "rxgone" leaves series out)
 	const series = metricsVariant.v === "empty" ? lseries : lseries.concat(names.map((name, k) => ({ name, step: to - from > 48 * 3600_000 ? "1h" : to - from > 6 * 3600_000 ? "5m" : "raw",
 		points: Array.from({ length: n }, (_, i) => {
 			if (name === "hw.inlet" && i >= Math.floor(n * 0.45) && i < Math.floor(n * 0.55)) return [Math.round(from + (i / (n - 1)) * (to - from)), null]; // the gap

@@ -144,6 +144,12 @@
       "why": "Atlas phase 3 final fix wave item 5 (Codex 010 section 4, bloom note): in the G7 crops web-03's 'service down' label sat beside the selected, glowing web-04 block and read as web-04's; checked as geometry at High dark and light and at Low" },
     { "project": "3d", "spec": "3d/fw-05-tie.spec.mjs", "count": 1,
       "name": "FW 5 (Codex 010 §4): the two exchanged (web-03 selected beside web-04's fault): the fault guest's label is tied to its own block (a tie from the label's end, ending on the fault block's own centre, nearer it than any other guest's)",
-      "why": "fix wave item 5: Codex's retest with the two guests exchanged" }
+      "why": "fix wave item 5: Codex's retest with the two guests exchanged" },
+    { "project": "3d", "spec": "3d/fw-06-paired.spec.mjs", "count": 1,
+      "name": "FW 6 (010-03): with tx and disk read sampled 19 min before rx and disk write and over fewer minutes, the network and disk readings give tx and read their own time, age and coverage, in the plates' readings, the table and the accessible names",
+      "why": "Atlas phase 3 final fix wave item 6 (Codex 010-03): readingFor gave tx and disk read the main direction's time and coverage, so an older or thinner second value read as current and complete" },
+    { "project": "3d", "spec": "3d/fw-06-paired.spec.mjs", "count": 1,
+      "name": "FW 6 (010-03): with rx and disk write absent from the answer, the valid tx and read are kept with their own time, age and coverage, and rx and write say 'not read', in the plates' readings, the table and the accessible names",
+      "why": "fix wave item 6 (Codex 010-03): readingFor returned early when the main series was missing, dropping a valid second direction" }
   ]
 }
