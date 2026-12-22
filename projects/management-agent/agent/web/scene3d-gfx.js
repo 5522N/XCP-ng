@@ -1683,6 +1683,8 @@ export function createScene(THREE, mount, hooks) {
 			parts: { bloom: points.layers.isEnabled(BLOOM_LAYER) ? pGeo.drawRange.count : 0, plain: qGeo.drawRange.count, trail: tGeo.drawRange.count /* (final fix wave item 13: trail points, never on the bloom layer) */ },
 			// (fix round 1) the glow quad's blend as built: { blending, src, dst } in words (null with no composer)
 			blend: bloom ? blendWords(bloom.quad.material) : null,
+			// (final fix wave item 16, read only) the flow particles' blend: additive in a dark theme, normal in a light one (setPalette)
+			particleBlend: blendWords(pMat).blending,
 			masked: lastMasked }; // (fix round 2) fault-mask proxies in the last bloomed frame
 	}
 	const api = {
