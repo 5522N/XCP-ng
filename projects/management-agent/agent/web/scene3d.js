@@ -404,6 +404,8 @@ function mount() {
 	document.addEventListener("vmh:layers", () => renderLayers());
 	document.addEventListener("vmh:urgent-menu", urgentMenuChanged); // (R13-1: shell.js's urgent list opened or closed)
 	for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, () => { layersFleetChanged(); });
+	// (fw2 I1) a read by anyone that failed, or worked after one that failed: the caption's words change with it, not at the scene's next tick
+	for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, () => { if (S.gfx && S.drawn && visible() && S.saidStale !== Boolean(fleet.vmsError)) refresh(false, "none").catch(() => {}); });
 	S.mounted = true;
 	// (fix round 1, I1) the focus row and the urgent chip do not wait for a draw: three.js may still be loading, or WebGL may have failed,
 	// while the fleet filter already hides an urgent guest; the chip must be on show from the mount on
@@ -1053,11 +1055,14 @@ async function gather(mode = "due") {
 	const get = (k, fn, field = k) => { if (mode !== "none" && (own || due(k))) { fetchedAt[k] = Date.now(); jobs.push(fn().then((v) => { if (v !== null && v !== undefined) S.data[field] = v; }, () => {})); } };
 	// The fleet (VMs, inventory, networks) is the scheduler's fleet job's (app.js); the scene reads it only when it has none or it is
 	// older than RATE.fleet (backing off while it fails), and on vmh:refresh. loadFleet shares a load already in flight.
+	// (fw2 I1) Whether the list could be read is the model's to say (fleet.vmsError), whoever read it: once anyone's read worked the back-off is
+	// over. The scene kept a failure of its own until its own next read, which the fleet job's reads then put off for good.
+	if (!fleet.vmsError) S.fleetFails = 0;
 	const fleetWait = S.fleetFails ? Math.min(FLEET_BACKOFF_MAX, RATE.fleet * 2 ** S.fleetFails) : RATE.fleet;
 	const fleetDue = !fleet.loadedAt || Date.now() - Math.max(fleet.loadedAt, S.fleetTriedAt ?? 0) >= fleetWait;
 	if (mode === "all" || (mode !== "none" && fleetDue)) {
 		S.fleetTriedAt = Date.now();
-		jobs.push(loadFleet().then(() => { S.fleetFails = 0; S.fleetError = null; }, (e) => { S.fleetFails = Math.min(8, (S.fleetFails ?? 0) + 1); S.fleetError = String(e?.message ?? e); }));
+		jobs.push(loadFleet().then(() => { S.fleetFails = 0; }, () => { S.fleetFails = Math.min(8, (S.fleetFails ?? 0) + 1); }));
 	}
 	get("backups", () => view("backups", "", { timeoutMs: READ_TIMEOUT_MS })); get("patch", () => view("patch-status", "", { timeoutMs: READ_TIMEOUT_MS })); // (C1/ST-5)
 	// (Atlas phase 3 Task 3) the hardware view for the tower host: at most once a minute on the tick (and at once when the scene opens,
@@ -1702,7 +1707,7 @@ function paintAges() {
 		const base = cap.textContent.replace(/ · flow data stale$/, "");
 		const want = flowDataStale() ? `${base} · flow data stale` : base;
 		if (cap.textContent !== want) cap.textContent = want;
-		cap.classList.toggle("stale", Boolean(S.fleetError) || flowDataStale());
+		cap.classList.toggle("stale", Boolean(fleet.vmsError) || flowDataStale());
 	}
 	syncFresh();
 }
@@ -1726,7 +1731,7 @@ function syncFresh() {
 	const words = legendShown() || meets(S.freshFullW ?? 0) ? core : full;
 	put(words);
 	if (!el.hidden && words === full) S.freshFullW = el.offsetWidth;
-	el.classList.toggle("stale", Boolean(S.fleetError) || flowDataStale());
+	el.classList.toggle("stale", Boolean(fleet.vmsError) || flowDataStale());
 	const cut = Boolean(words) && cap.scrollWidth > cap.clientWidth + 1;
 	if (el.hidden === cut) { el.hidden = !cut; S.gfx?.kick(); if (cut && !S.freshFullW) { syncFresh(); return; } } // (just shown: now it can be measured)
 	const w = el.hidden ? 0 : el.offsetWidth, under = w && meets(w) ? `${Math.ceil(rr.bottom - host.getBoundingClientRect().top)}px` : "";
@@ -1847,8 +1852,9 @@ function draw(initial) {
 	// The caption says how fresh the picture is; when the VM list could not be re-read, it says so with the time of the
 	// data on show (warning colour, and the reason in its tooltip).
 	const cap = $("#s3-caption"), hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
-	const stale = Boolean(S.fleetError); // the latest attempt to re-read the VM list failed: say how old the picture is
+	const stale = Boolean(fleet.vmsError); // the latest attempt to re-read the VM list failed: say how old the picture is
 	const when = stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB");
+	S.saidStale = stale;
 	S.freshCore = stale ? when : `as of ${when}`; // (Task 8 fix round 1: the hanging freshness line's words, syncFresh)
 	// (final fix wave item 10, final review M3) the sampling round, the one figure that says why most blocks read "no sample": the caption
 	// ends with it, the hanging freshness line repeats it on a line of its own whenever the caption is cut short (even at 1440 px full
@@ -1857,7 +1863,7 @@ function draw(initial) {
 	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${when}`
 		+ ` · ${S.freshRound}`; // (A2: the sampling round, ruling T-fresh)
 	cap.classList.toggle("stale", Boolean(stale));
-	cap.title = stale ? `${cap.textContent}. The VM list could not be re-read: ${S.fleetError}` : cap.textContent;
+	cap.title = stale ? `${cap.textContent}. The VM list could not be re-read: ${fleet.vmsError}` : cap.textContent;
 	paintAges(); // the labels' ages and the caption's "flow data stale"
 	if (S.card) fillCard(S.card); // the open card shows the new figures
 	fillList(); // (Atlas phase 3 Task 4: the open list shows the new readings)
@@ -2774,7 +2780,7 @@ async function refresh(initial = false, mode = initial ? "first" : "due") {
 	// redraws the scene: a content-only signature would not change.)
 	const lv = lockView(), pv = plansView();
 	const d = S.data, shared = [d.host, d.srs, d.health, [lv.state, lv.rawHolder, lv.patchRun, lv.state === "unknown" ? lv.last?.at ?? null : null], d.watch?.status?.guard, [pv.state, pv.count, pv.state === "unknown" ? pv.last?.at ?? null : null]];
-	const sig = JSON.stringify([fleet.loadedAt, S.fleetError, S.fleetFails, fetchedAt, shared, [...S.stats.values()].map((x) => x.at)]);
+	const sig = JSON.stringify([fleet.loadedAt, fleet.vmsError, fetchedAt, shared, [...S.stats.values()].map((x) => x.at)]);
 	if (!initial && sig === S.dataSig) return;
 	S.dataSig = sig;
 	draw(initial);

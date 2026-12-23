@@ -76,12 +76,13 @@ const tagVal = (tags, prefix) => tags.find((t) => t.startsWith(prefix))?.slice(p
  * collected yet"). The ONE rule for the whole console (R14 fix round 1, R14-5): the table, the map and the Inspector say these words
  * instead of a zero or "no issue", which would read as "all is well". Null before the first VM list has landed: nothing is drawn yet.
  * (A one-guest refresh before the first full collection leaves guests without a generated_at: those figures are real.)
+ * Before its first collection the broker lists every guest as skipped, with nothing behind it (fw2 M3): that is "not collected yet" too.
  * @returns {{ words: string, why: string } | null}
  */
 export const inventoryUnread = () => (fleet.loadedAt ? unreadOf(fleet.error, fleet.inventory) : null);
-function unreadOf(error, inventory) {
+export function unreadOf(error, inventory) {
 	if (error) return { words: "not read", why: `The inventory did not load (${error})` };
-	if (!inventory || (!inventory.generated_at && !inventory.vms?.length)) return { words: "not collected yet", why: "Not collected yet: the broker's inventory runs every 6 h" };
+	if (!inventory || (!inventory.generated_at && (inventory.vms ?? []).every((e) => e.status === "skipped" && !e.last_ok))) return { words: "not collected yet", why: "Not collected yet: the broker's inventory runs every 6 h" };
 	return null;
 }
 /** The statement every view makes of it, `u` being inventoryUnread's answer (the map and its panels, the collapsed strip, the network view). */
@@ -149,6 +150,25 @@ export function shortOs(pretty, kind) {
 	return m ? `${m[1].toLowerCase()}${m[2] ? ` ${m[2]}` : ""}` : s.slice(0, 14);
 }
 
+/**
+ * Which inventory entry is a guest's: a function from an XO VM to its entry, or undefined.
+ * Task 16: an entry WITH a uuid joins only its own guest: a guest destroyed and rebuilt under the same name must not inherit the old guest's
+ * entry by name. Only an entry without a uuid joins by name, and then only a name one guest carries.
+ * (fw2 M1) After a rename the broker, which keeps its store by name, answers with two entries of one uuid for a time: the one under XO's
+ * current name is the guest's now, and with none under it the one collected last.
+ */
+export function joinInventory(vms, inventory) {
+	const byUuid = new Map(), byName = new Map(), names = new Map(), nameOf = new Map(vms.map((v) => [v.uuid, v.name]));
+	for (const v of vms) names.set(v.name, (names.get(v.name) ?? 0) + 1);
+	const rank = (e) => [e.vm === nameOf.get(e.uuid) ? 1 : 0, Date.parse(e.collected_at ?? "") || 0];
+	for (const e of inventory?.vms ?? []) {
+		if (!e.uuid) { byName.set(e.vm, e); continue; }
+		const old = byUuid.get(e.uuid), [n, t] = rank(e), [n0, t0] = old ? rank(old) : [-1, 0];
+		if (n > n0 || (n === n0 && t > t0)) byUuid.set(e.uuid, e);
+	}
+	return (v) => byUuid.get(v.uuid) ?? (names.get(v.name) === 1 ? byName.get(v.name) : undefined);
+}
+
 /** Load (or reload) the fleet. A failing inventory route leaves rows without inventory; a failing VM list throws.
  *  Atlas Task 4: callers that ask while a load is in flight share it (the table, the scene and the inspector often ask in the same
  *  moment): one set of reads, one answer. */
@@ -157,7 +177,7 @@ export function loadFleet() {
 	// Task 24: a failed read is recorded (vmsError) and announced ("vmh:fleet-failed", never "vmh:fleet", which every listener takes
 	// as a new answer), then still rejects for its callers, as before.
 	inflight ??= readFleet().catch((e) => {
-		fleet.vmsError = String(e?.message ?? e ?? "failed").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200);
+		fleet.vmsError = String(e?.message ?? e ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200) || "failed"; // (never empty: it is read as a flag)
 		if (typeof document !== "undefined") document.dispatchEvent(new Event("vmh:fleet-failed"));
 		throw e;
 	}).finally(() => { inflight = null; });
@@ -166,16 +186,12 @@ export function loadFleet() {
 async function readFleet() {
 	const R = { timeoutMs: READ_TIMEOUT_MS }; // (C1/ST-5: the fleet job's reads end if the agent hangs)
 	const [vms, inventory, networks] = await Promise.all([view("vms", "", R), view("inventory", "", R).catch((e) => ({ error: e.message })), view("networks", "", R).catch(() => fleet.networks)]);
-	const invByUuid = new Map(), invByName = new Map();
-	// Task 16: an inventory entry WITH a uuid joins only its own guest: a guest destroyed and rebuilt under the same name must not
-	// inherit the old guest's entry by name. Only an entry without a uuid joins by name, and then only a name one guest carries.
-	for (const e of inventory?.vms ?? []) { if (e.uuid) invByUuid.set(e.uuid, e); else invByName.set(e.vm, e); }
-	const xoNames = new Map(); for (const v of vms) xoNames.set(v.name, (xoNames.get(v.name) ?? 0) + 1);
 	fleet.inventory = inventory?.error ? null : inventory;
 	fleet.error = inventory?.error ?? null;
 	fleet.networks = networks;
 	const unread = unreadOf(fleet.error, fleet.inventory)?.words ?? null;
-	const rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? (xoNames.get(v.name) === 1 ? invByName.get(v.name) : undefined), unread));
+	const entryOf = joinInventory(vms, fleet.inventory);
+	const rows = vms.map((v) => buildRow(v, unread ? undefined : entryOf(v), unread)); // (never collected: the broker's empty entries say nothing of a guest)
 	fleet.rows = rows;
 	// (R16) the last read whose inventory was good, for "last known urgent" (scene3d-focus.js lastKnownUrgent), with the faults still known after
 	// it (knownFaults, through hooks: that module comes after this one): this page's memory only

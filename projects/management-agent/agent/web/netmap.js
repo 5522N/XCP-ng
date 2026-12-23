@@ -7,6 +7,7 @@
 
 import { $, h, plural, hooks } from "./core.js";
 import { fleet, loadFleet, inventoryUnread, unreadStatement } from "./model.js";
+import { lackWords } from "./scene3d-look.js";
 
 function kindOf(n) {
 	if (n.pifs?.some((p) => p.management)) return "management · lan";
@@ -23,7 +24,7 @@ export async function renderNetwork() {
 	const chip = (r, n) => {
 		const others = r.networks.filter((x) => x.network_uuid !== n.uuid).map((x) => x.network);
 		return h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}${attn(r) ? " attn" : ""}`, onclick: () => hooks.openInspector({ uuid: typeof r.uuid === "string" ? r.uuid : null, name: r.name }), // (Task 16: by uuid, never by name)
-			title: `${r.name} · ${r.power}${r.ip ? ` · ${r.ip}` : ""}${others.length ? ` · also on ${others.join(", ")}` : ""}${un ? ` · faults ${un.words}` : attn(r) ? " · needs attention" : ""}` },
+			title: `${r.name} · ${r.power}${r.ip ? ` · ${r.ip}` : ""}${others.length ? ` · also on ${others.join(", ")}` : ""}${un ? ` · faults ${un.words}` : `${attn(r) ? " · needs attention" : ""}${lackWords(r) ? ` · ${lackWords(r)}` : ""}`}` }, // (fw2 M5: a guest, or a part of it, that was not read says so)
 		h("span", { class: `pstate ${String(r.power).toLowerCase()}`, "aria-hidden": "true" }), r.name, others.length ? h("span", { class: "mh", "aria-label": `also on ${others.length} other networks`, text: "⇄" }) : null);
 	};
 	const rows = nets.map((n) => {

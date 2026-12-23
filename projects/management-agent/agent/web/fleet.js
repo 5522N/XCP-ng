@@ -24,6 +24,7 @@
 
 import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks, selection, READ_TIMEOUT_MS } from "./core.js";
 import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE, guestId, inventoryUnread, policyGuess } from "./model.js";
+import { unreadParts } from "./scene3d-look.js";
 
 // ---- availability (7 days) ---------------------------------------------------------------------------------------------
 /** uuid → the broker's entry { figures: { upPct, downMs, notWatchedMs, haltedSince }, open, last, badge } for the 7-day window. */
@@ -186,6 +187,8 @@ function patchCell(r) {
 	if (r.security > 0) out.push(mk(`sec ${r.security}`, "bad", `${plural(r.security, "security update")} pending`));
 	if (r.rebootNeeded) out.push(mk("↻", "warn", "Reboot pending to finish an update"));
 	if (r.kernelBehind) out.push(mk("K", "warn", `Kernel behind: running ${r.eff?.os?.kernel_running ?? "?"}, installed ${r.eff?.os?.kernel_installed ?? "?"}`));
+	const un = unreadParts(r).filter((p) => p !== "failed units" && p !== "watched units").join(", "); // (fw2 M4; the units column says the other two)
+	if (un) out.push(mk(`${un} not read`, "dim", `The last inventory did not read: ${un}`));
 	const m = r.monthly?.result && MONTHLY[r.monthly.result];
 	if (m) out.push(mk(m[0], m[1], `Monthly patch run ${r.monthly.month ?? ""}: ${r.monthly.result}${r.monthly.detail ? ` (${r.monthly.detail})` : ""}`));
 	// A skipped VM (not running) shows its last good figures marked "skipped", never "stale": nothing could be collected.
@@ -200,6 +203,7 @@ function unitsCell(r) {
 		if (un.length < r.watched.length) out.push(h("span", { class: `num${r.watchedDown.length ? " bad-text" : ""}`, title: r.watchedDown.length ? `Down: ${r.watchedDown.map((u) => `${u.unit} (${u.active}/${u.sub})`).join(", ")}` : un.length ? "The watched units that were read are active" : "All watched units active", text: `${ok}/${r.watched.length}` }));
 		if (un.length) out.push(mk("not read", "dim", notRead));
 	} else out.push(mk("—", "dim", !r.inv ? inventoryUnread()?.why ?? "Not collected yet" : !r.eff ? `No figures: ${r.inv.skipped_why ?? r.inv.status}` : "No watched units: the owner lists them in remediation.json (services / watch_units)"));
+	if (unreadParts(r).includes("failed units")) out.push(mk("failed units not read", "dim", "The last inventory was cut short before the failed units")); // (fw2 M4)
 	if (r.failedUnits.length) out.push(mk(`f ${r.failedUnits.length}`, "bad", `Failed units: ${r.failedUnits.join(", ")}`));
 	return out;
 }
@@ -245,7 +249,7 @@ let nameCount = new Map();
 const shared = (r) => (nameCount.get(r.name) ?? 0) > 1 && typeof r.uuid === "string" && r.uuid;
 function rowData(r) {
 	const others = r.networks.length > 1 ? r.networks.map((n) => n.network) : null;
-	return { r, sig: JSON.stringify([Boolean(shared(r)), r.inv ? null : inventoryUnread()?.why ?? null, r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null,
+	return { r, sig: JSON.stringify([Boolean(shared(r)), r.inv ? null : inventoryUnread()?.why ?? null, r.inv?.status, r.inv?.skipped_why, r.inv?.detail /* (fw2 M2) */, r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null,
 		// M3: the minutes by class too, so an owner re-class (same upPct, other class) repaints the cell's colour.
 		avail.get(r.uuid)?.figures?.downMs?.planned ?? null, avail.get(r.uuid)?.figures?.downMs?.unplanned ?? null, avail.get(r.uuid)?.figures?.downMs?.unexplained ?? null, avail.get(r.uuid)?.badge ?? null, availError]), others };
 }
@@ -364,7 +368,7 @@ function paintStrip() {
 		b.title = none ? `${none.why}: how many ${d.hint} is not known. Click to ${on ? "clear the filter" : "filter by it all the same"}.` : `${d.hint}${tot !== null && tot !== undefined ? ` (${SUMMARY_NOTE}: ${tot} VMs)` : ""}. Click to ${on ? "clear the filter" : "show only these"}.`;
 		b.firstChild.textContent = none ? "—" : String(n);
 	}
-	const s = fleet.inventory?.summary, info = strip.querySelector(".ctr-info");
+	const s = none ? null : fleet.inventory?.summary, info = strip.querySelector(".ctr-info");
 	info.firstChild.textContent = `${fleet.rows.filter((r) => r.running).length}/${fleet.rows.length}`;
 	info.lastChild.textContent = s ? `${s.patched_this_month}/${s.vms} patched this month${s.patch_failed ? ` · ${s.patch_failed} failed` : ""}` : none ? `patched this month: ${none.words}` : "";
 }
@@ -469,13 +473,20 @@ export function paint() {
 	$("#fleet-reset").hidden = !(fv.q || fv.issue || fv.power !== "all" || fv.os !== "all" || fv.role !== "all" || fv.policy !== "all");
 	const inv = fleet.inventory;
 	$("#fleet-updated").textContent = `${filtered ? `${shown} of ` : ""}${plural(fleet.rows.length, "vm")} · inventory ${inv?.generated_at ? `${fmtDate(inv.generated_at).slice(5)} (${ago(inv.generated_at)})` : none?.words ?? "not collected yet"}${inv?.running ? " · collecting now" : inv?.next_run ? ` · next ${fmtDate(inv.next_run).slice(11)}` : ""} · xo ${new Date(fleet.loadedAt).toLocaleTimeString("en-GB")}`;
-	const note = $("#fleet-note");
-	note.hidden = !none;
-	if (!note.hidden) note.className = "callout note inv-note"; // (a failed VM-list load turns it into an error callout: undo that)
-	if (!note.hidden) note.replaceChildren(h("span", { class: "label", text: "inventory" }), h("div", { text: fleet.error ? `The inventory did not load (${fleet.error}). Power, address and tags still come from Xen Orchestra; the counters and the patch and unit columns show — until it does.` : "No inventory yet: the counters and the patch and unit columns show — until the broker's first collection (every 6 h)." }));
+	paintNote();
 	// (Atlas phase 3 Task 5) tell the map and the band's urgent chip that the table's filter or rows may have changed: a notice only
 	// (no data in it); they read currentFilterUuids() themselves. Nothing in the table depends on it.
 	document.dispatchEvent(new Event("vmh:fleet-view"));
+}
+/** The callout above the table: the VM list could not be read (model.js vmsError: it stays while that holds, whatever is repainted: fw2 M6),
+ *  else why there are no inventory figures, else nothing. Before the first VM list has landed it is shell.js refreshView's. */
+function paintNote() {
+	const note = $("#fleet-note"), none = inventoryUnread();
+	note.hidden = !none && !fleet.vmsError;
+	if (note.hidden) return;
+	note.className = `callout ${fleet.vmsError ? "error" : "note"} inv-note`;
+	if (fleet.vmsError) note.replaceChildren(h("span", { class: "label", text: "error" }), h("div", { text: `Could not load the VM list: ${fleet.vmsError}` }));
+	else note.replaceChildren(h("span", { class: "label", text: "inventory" }), h("div", { text: fleet.error ? `The inventory did not load (${fleet.error}). Power, address and tags still come from Xen Orchestra; the counters and the patch and unit columns show — until it does.` : "No inventory yet: the counters and the patch and unit columns show — until the broker's first collection (every 6 h)." }));
 }
 
 // ---- selection and cursor ----------------------------------------------------------------------------------------
@@ -609,5 +620,7 @@ function repaint() {
  * which re-applies its focus and reads nothing.
  */
 if (typeof document !== "undefined") document.addEventListener("vmh:fleet", () => { ui.stale = true; fleetShown(); }); // (not in Node: the units import this module)
+// (fw2 M6) a read by anyone that failed: the callout above the table says it at once (shell.js writes it only for the table's own draw)
+if (typeof document !== "undefined") document.addEventListener("vmh:fleet-failed", () => { if (ui.built && fleet.loadedAt) paintNote(); });
 /** The table may have come on show (shell.js applySections): paint it now if a read landed while it was hidden (never before the first). */
 export function fleetShown() { if (ui.built && ui.stale && fleet.loadedAt && !$("#tab-fleet").hidden) repaint(); }

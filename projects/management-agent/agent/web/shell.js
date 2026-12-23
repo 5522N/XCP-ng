@@ -273,9 +273,10 @@ function fitUrgent() {
 /** Focus a row and bring it whole into view by scrolling the list alone (the browser's own scrolling may move the band or the page too). */
 function focusRow(b) {
 	if (!b) return;
-	const { menu } = urgentEls, head = parseFloat(getComputedStyle(menu).paddingTop) || 0;
+	const { menu } = urgentEls, pad = parseFloat(getComputedStyle(menu).paddingTop) || 0;
+	const top = menu.dataset.kind === "last" ? menu.querySelector(".env-urgent-head")?.offsetHeight ?? 0 : 0; // (fw2 N2: the history's heading stays in view, over the rows)
 	b.focus({ preventScroll: true });
-	const r = b.getBoundingClientRect(), m = menu.getBoundingClientRect(), up = m.top + menu.clientTop + head, foot = m.top + menu.clientTop + menu.clientHeight - head;
+	const r = b.getBoundingClientRect(), m = menu.getBoundingClientRect(), up = m.top + menu.clientTop + (top || pad), foot = m.top + menu.clientTop + menu.clientHeight - pad;
 	if (b === menu.querySelector("button[data-id]")) menu.scrollTop = 0; // (the first row: the heading with it)
 	else if (r.top < up) menu.scrollTop -= up - r.top; else if (r.bottom > foot) menu.scrollTop += r.bottom - foot;
 }

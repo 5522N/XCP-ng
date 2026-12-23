@@ -23,6 +23,7 @@ import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural
 // the performance read every 10 s, so a hung read ends and the job is free for its next tick. (The STOP / RELEASE POSTs have none.)
 const R = { timeoutMs: READ_TIMEOUT_MS };
 import { fleet, guestId, resolveName, nicId, inventoryUnread, policyGuess } from "./model.js";
+import { unreadParts } from "./scene3d-look.js";
 import { every } from "./poll.js";
 import { setDockLabel, clearNotice } from "./dock.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone, tookRowFocus } from "./fleet.js";
@@ -85,6 +86,8 @@ function issueLines(r) {
 	if (r.kernelBehind) out.push(`Running kernel ${r.eff.os.kernel_running ?? "?"}, but ${r.eff.os.kernel_installed ?? "?"} is installed.`);
 	for (const u of r.watchedDown) out.push(`Watched unit ${u.unit} is ${u.active} (${u.sub}).`);
 	if (r.watchedUnread.length) out.push(`Watched units not read: ${r.watchedUnread.map((u) => u.unit).join(", ")}.`);
+	const un = unreadParts(r).filter((p) => p !== "watched units").join(", "); // (fw2 M4; the watched units are named above)
+	if (un) out.push(`${un[0].toUpperCase()}${un.slice(1)} not read.`);
 	if (r.failedUnits.length) out.push(`Failed units: ${r.failedUnits.join(", ")}.`);
 	if (r.monthly?.result === "failed") out.push(`This month's patch run failed${r.monthly.detail ? `: ${r.monthly.detail}` : "."}`);
 	if (r.issues.includes("stale")) out.push(`The inventory is stale: collected ${ago(r.eff?.collected_at)}.`);
@@ -161,8 +164,8 @@ function tabProcesses(r) {
 			{ label: "since", get: (u) => (u.since ? fmtDate(u.since).slice(5) : "—"), mono: true },
 			{ label: "", get: (u) => h("span", { class: `mk chip${u.restartable ? "" : " dim"}`, title: u.restartable ? "Listed under services: the autopilot may restart it" : "Listed under watch_units: watched only, never restarted", text: u.restartable ? "may restart" : "watch only" }) },
 		], w) : h("div", { class: "callout note" }, h("span", { class: "label", text: "none watched" }), h("div", { text: "No units are watched on this VM. The owner lists them in remediation.json: services[<vm>] (watched, and the autopilot may restart them) or watch_units[<vm>] (watched only)." })),
-		section(`failed units · ${e.units?.failed?.length ?? 0}`),
-		e.units?.failed?.length ? h("ul", { class: "plain-list bad-text" }, e.units.failed.map((u) => h("li", { class: "mono", text: u }))) : hint("none"),
+		section(`failed units · ${unreadParts(r).includes("failed units") ? "?" : e.units?.failed?.length ?? 0}`),
+		e.units?.failed?.length ? h("ul", { class: "plain-list bad-text" }, e.units.failed.map((u) => h("li", { class: "mono", text: u }))) : hint(unreadParts(r).includes("failed units") ? "not read" : "none"),
 		e.windows?.stopped_auto_services?.length ? section(`stopped automatic services · ${e.windows.stopped_auto_services.length}`) : null,
 		e.windows?.stopped_auto_services?.length ? h("ul", { class: "plain-list" }, e.windows.stopped_auto_services.map((u) => h("li", { class: "mono", text: u }))) : null,
 		section("top by cpu"), e.processes?.top_cpu?.length ? table(procCols, e.processes.top_cpu) : hint("none reported"),

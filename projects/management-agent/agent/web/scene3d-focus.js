@@ -160,8 +160,9 @@ export function knownFaults(rows, prev) {
 	}
 	return out;
 }
-/** Did this read not answer for the guest's faults: no answer about it at all (a sandbox apart: by design), or a watched unit's state not read? */
-const notAnswered = (r) => { const u = unchecked(r); return u ? !u.design : (r.inv?.units?.watched ?? []).some((w) => w.active === "unknown"); };
+/** Did this read not answer for the guest's faults: no answer about it at all (a sandbox apart: by design), an entry of its own that is stale
+ *  (fw2 N1: issueStep takes no evidence from one either), or a watched unit's state not read? */
+const notAnswered = (r) => { const u = unchecked(r); return u ? !u.design : Boolean(r.inv?.stale) || (r.inv?.units?.watched ?? []).some((w) => w.active === "unknown"); };
 /**
  * (R16, the owner's decision after Codex 015) While the inventory is not read: the guests known to be urgent (unreachable, service down) at the
  * last good read this page saw, as history. Never a current state: the words name each fault without its marker, with the time the EVIDENCE was
