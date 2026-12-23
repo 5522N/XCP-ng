@@ -1,10 +1,10 @@
 #!/bin/zsh
-# new-vm.sh: build a new Rocky Linux 9 or 10, or Arch Linux, VM on vmh000 from the distribution's official
+# new-vm.sh: build a new Rocky Linux 9 or 10, or Arch Linux, VM on vmh000 (or an Ubuntu 24.04 SANDBOX) from the distribution's official
 # cloud image, configured by cloud-init, and prove it came up. Run on the Mac.
 #
 # Usage:
 #   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> <dhcp|ip/prefix> [gateway]
-#   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner>     (a SANDBOX)
+#   new-vm.sh <rocky9|rocky10|arch|ubuntu2404> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner>     (a SANDBOX)
 #     A sandbox (projects/management-agent/PHASE7.md) gets its only NIC on its OWNER's private network agents-<owner>
 #     (created first by agents-net.sh if missing; DHCP from agent-gw, egress only to the allow-list, no LAN and no
 #     other owner's network), ONLY the sandbox SSH key (~/.ssh/vmh000_sandbox_ed25519.pub) for user ops, package
@@ -26,6 +26,7 @@
 #     NEWVM_TEMPLATE_BUILD=1 (sbx-template.sh only) builds the profile from the image and stops before "clean".
 #   e.g.  new-vm.sh rocky9 lab-rhel-02 2 4 40 <SITE_LAN_PREFIX>.20/24   (gateway defaults to SITE_LAN_GW; Rocky 9 if it must be in Azure Arc/Sentinel)
 #         new-vm.sh arch test-arch 1 2 20 dhcp
+#   ubuntu2404 is for sandboxes only: monthly patching, the VM setup and the owner's account (group wheel) know no Ubuntu.
 #
 # What the new VM gets:
 #   - user `ops` with the agent's SSH key (~/.ssh/vmh000_xcpng_ed25519.pub) and passwordless sudo;
@@ -36,14 +37,14 @@
 #     VMCONSOLE_<NAME> (upper case, '-' → '_'); only its SHA-512 crypt hash goes into the seed;
 #   - hostname <name>, fqdn <name>.<SITE_DOMAIN>, time zone Europe/London, root grown to <diskGiB>;
 #   - the XCP-ng guest agent 7.30 from the host's own guest-tools ISO (rpm on Rocky; the generic
-#     tarball plus its systemd unit on Arch, as Arch has no package for it), so XAPI/XO see the IP,
+#     tarball plus its systemd unit on Arch and Ubuntu, for which the ISO has no package), so XAPI/XO see the IP,
 #     the OS and can shut the VM down cleanly;
 #   - XO tags `agent-built` and `os:<distro>`; the description records the image and its SHA-256.
 #   - an SSH host key (ed25519) made HERE on the Mac and put in by cloud-init (F17, 2026-12-02): its public half is
 #     the VM tag hostkey-ed25519:<blob> and is pinned in ~/.ssh/known_hosts_vmh000 before the first connection, so
 #     no step ever trusts whatever key answers first; the agent pins sandboxes from the same tag (broker host_key);
 #   - a full package upgrade at first boot (F31, 2026-12-02: `dnf -y upgrade --refresh` on Rocky, `pacman -Syu` on
-#     Arch), checked in step 8 (its success marker), then a reboot onto the new kernel. What this does and does not
+#     Arch, `apt-get full-upgrade` on Ubuntu), checked in step 8 (its success marker), then a reboot onto the new kernel. What this does and does not
 #     guarantee: the VM runs the newest packages its REPOSITORIES offer at build time, sandboxes and their "clean"
 #     baseline included. It does NOT help when the repository metadata itself is frozen at an old state: dnf then
 #     finds nothing to upgrade and the build still passes. LAN VMs use Rocky's mirror list (other origins than the
@@ -55,7 +56,9 @@
 #     2026-12-02): the address is chosen here (sbx_pick_ip), the lock set by host/new-vm-dom0.sh as the VIF is made
 #     (before the VM first runs), the DHCP reservation written on agent-gw (agent-gw-setup.sh) before the VM starts,
 #     and the lock read back before every start; any failure stops the build with the VM halted (fail closed).
-# Firmware: UEFI. Secure Boot follows the template ("auto") for Rocky, whose shim is signed; it is
+#   - an Ubuntu sandbox keeps Ubuntu's stock kernel and default security (AppArmor on, unprivileged user namespaces restricted): nothing here
+#     changes them, and step 8c refuses the build when guest/ubuntu-defaults-check.sh finds a difference.
+# Firmware: UEFI. Secure Boot follows the template ("auto") for Rocky and Ubuntu, whose shim is signed; it is
 # OFF for Arch, whose cloud image boots an unsigned GRUB.
 #
 # Steps: verify the image (scripts/vm-image.sh) → copy it to dom0 /root/images (skipped if the hash
@@ -107,8 +110,12 @@ case $distro in
   rocky9)  tmpl="Rocky Linux 9";  sb=auto ;;   # Azure Arc supports Rocky 9, not 10 (2026-11-29)
   rocky10) tmpl="Rocky Linux 10"; sb=auto ;;
   arch)    tmpl="Generic Linux UEFI"; sb=false ;;
-  *) die "distro must be rocky9, rocky10 or arch" ;;
+  ubuntu2404) tmpl="Ubuntu Noble Numbat 24.04"; sb=auto
+    (( sandbox )) || die "ubuntu2404 is for sandboxes only (long-lived VMs: rocky9, rocky10 or arch)" ;;
+  *) die "distro must be rocky9, rocky10 or arch (or ubuntu2404 for a sandbox)" ;;
 esac
+# A sandbox whose package archives agent-gw does not allow could never finish its first boot: refused here, before anything is made.
+if (( sandbox )); then ready=$($PROF ready $distro 2>&1) && [[ $ready == DISTRO_READY ]] || die "${ready:-sbxprofiles.ts ready gave no answer}"; fi
 if [[ $ipnet != dhcp && $ipnet != sandbox ]]; then
   lanre=${SITE_LAN_PREFIX//./\\.}   # the LAN prefix with its dots escaped for the regex
   [[ $ipnet =~ "^$lanre\\.[0-9]{1,3}/[0-9]{1,2}\$" ]] || die "static address must be $SITE_LAN_PREFIX.x/prefix"
@@ -358,9 +365,32 @@ repos=
 # hands dnf third-party mirror URLs that agent-gw blocks, and whether dnf then still downloads from dl.rockylinux.org
 # with the metalink used only to check repomd.xml could not be tested without building a sandbox (no host changes in
 # this round). Open: try `metalink=` alongside `baseurl=` in a test sandbox and keep it if dnf honours both.
+admins=wheel   # the group of people who may use sudo; Ubuntu calls it sudo
 if (( sandbox )); then
   pub=$(<$SK.pub)
   if [[ $distro == rocky* ]]; then repos="sed -i -e 's/^mirrorlist=/#mirrorlist=/' -e 's|^#baseurl=http://dl.rockylinux.org|baseurl=https://dl.rockylinux.org|' /etc/yum.repos.d/rocky*.repo"
+  elif [[ $distro == ubuntu* ]]; then
+    admins=sudo
+    # Ubuntu's archives are named to cloud-init (apt:, before anything is installed): the two origins themselves, over HTTPS; the image has
+    # plain HTTP. No apt run by itself: apt's timers and unattended-upgrades would hold apt's lock while a profile installs, or upgrade
+    # a sandbox under a running test. (The first boot below upgrades everything; Rocky and Arch sandboxes have no automatic upgrades either.)
+    owf="$owf
+  - path: /etc/apt/apt.conf.d/99vmh000-sandbox
+    permissions: '0644'
+    content: |
+      // vmh000 (new-vm.sh): no automatic apt runs in a sandbox; a command waits up to 10 min for another one's lock.
+      APT::Periodic::Enable \"0\";
+      DPkg::Lock::Timeout \"600\";
+apt:
+  primary:
+    - arches: [default]
+      uri: https://archive.ubuntu.com/ubuntu
+  security:
+    - arches: [default]
+      uri: https://security.ubuntu.com/ubuntu"
+    # The login news and the Ubuntu Pro (ESM) news and cache call hosts that agent-gw does not allow: switched off. No security default is
+    # among them (no sandbox is attached to Ubuntu Pro).
+    repos="sed -i 's/^ENABLED=.*/ENABLED=0/' /etc/default/motd-news; systemctl disable --now motd-news.timer ua-timer.timer; systemctl mask apt-news.service esm-cache.service"
   else repos="echo 'Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch' > /etc/pacman.d/mirrorlist"; fi
 fi
 cat > $seed/root/user-data <<EOF
@@ -374,7 +404,7 @@ disable_root: true
 users:
   - name: ops
     gecos: Agent operations account
-    groups: [wheel]
+    groups: [$admins]
     shell: /bin/bash
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     lock_passwd: true
@@ -409,6 +439,8 @@ EOF
 # success and step 8 refuses the build without it. (On Arch the keyring is updated first: an image's keyring can be
 # older than the packagers' current keys. Set, not tested on Arch.)
 if [[ $distro == rocky* ]]; then upg="dnf -y upgrade --refresh && touch /var/lib/vmh000-firstboot-upgrade.ok"
+# (apt-get update says 0 even when a list could not be read; Error-Mode=any makes that a failure. confold: keep the files cloud-init wrote.)
+elif [[ $distro == ubuntu* ]]; then upg="export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1; apt-get -o APT::Update::Error-Mode=any update && apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade && touch /var/lib/vmh000-firstboot-upgrade.ok"
 else upg="pacman -Sy --noconfirm archlinux-keyring && pacman -Su --noconfirm && touch /var/lib/vmh000-firstboot-upgrade.ok"; fi
 print -r -- "  - [sh, -c, \"$upg\"]" >> $seed/root/user-data
 siso=seed-$name.iso
@@ -591,6 +623,13 @@ if [[ -n $profile ]]; then
   print -r -- "$cout" | grep -E ' FAIL |^PROFILE_CHECKS' | sed 's/^/  check: /'
   [[ ${cout##*$'\n'} =~ '^PROFILE_CHECKS ([0-9]+) 0$' ]] || die "profile $profile checks failed (see above)"
   log "profile $profile: all $match[1] checks pass"
+fi
+# 8c. Ubuntu: its stock kernel and default security, as Ubuntu ships them, now and at the next boot. Every value is printed; a sandbox or
+# template that differs is refused before the baseline is taken.
+if [[ $distro == ubuntu* ]]; then
+  dout=$($SSHG 'sudo bash -s' < $here/../guest/ubuntu-defaults-check.sh 2>&1); drc=$?
+  print -r -- "$dout" | tr -d '\000-\010\013-\037\177' | cut -c1-300 | head -40 | sed 's/^/  defaults: /'
+  (( drc == 0 )) && [[ ${dout##*$'\n'} == UBUNTU_DEFAULTS_OK ]] || die "this guest differs from Ubuntu's own defaults (DIFFERS lines above; VM $vm left running)"
 fi
 
 # 9. Remove the seed: eject, delete on dom0, rescan.

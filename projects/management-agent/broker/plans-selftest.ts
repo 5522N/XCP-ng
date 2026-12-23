@@ -15,6 +15,7 @@ import { createDelegations } from "./delegations.ts";
 import { deriveSealKey, sealPlan } from "./policyseal.ts";
 import { ROTATION_KEY_PREFIX } from "./restores.ts";
 import { loadAuditKey } from "./audit.ts";
+import { distroBlocked } from "./sbxprofiles.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
 export class VerbError extends Error {
@@ -609,6 +610,15 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("p11: without profile or ttl_h: as before (no profile, no expiry)", (plain.resolved as any).profile === null && (plain.resolved as any).expires === null);
 			check("p11: an unknown profile is refused", (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11c", vcpus: 1, memory_gib: 1, disk_gib: 10, profile: "nope" }, as_owner: "alpha", key: "p11-3" }))) === "400");
 			check("p11: a profile with shell characters is refused", (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11d", vcpus: 1, memory_gib: 1, disk_gib: 10, profile: "dev;id" }, as_owner: "alpha", key: "p11-4" }))) === "400");
+			// Ubuntu 24.04: sandboxes only, and only once agent-gw's allow-list has its archives (the tracked list decides which half runs).
+			const why = async (f: () => Promise<any>) => { try { await f(); return "accepted"; } catch (e) { return `${(e as any).status} ${(e as Error).message}`; } };
+			const ub = await why(() => pp.create({ verb: "sandbox_create", args: { distro: "ubuntu2404", name: "sbx-p11u", vcpus: 1, memory_gib: 1, disk_gib: 10, profile: "dev" }, as_owner: "alpha", key: "p11-u1" }));
+			const blocked = distroBlocked("ubuntu2404");
+			check(`p11: an Ubuntu 24.04 sandbox is ${blocked ? "refused, naming the hosts agent-gw does not allow" : "accepted"}`, blocked ? ub === `409 ${blocked}` : ub === "accepted", ub);
+			const ubm = await why(() => pp.create({ verb: "vm_build", args: { distro: "ubuntu2404", name: "lab-ubu", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "p11-u2" }));
+			check("p11: vm_build refuses Ubuntu and says it is for sandboxes", /^400 .*ubuntu2404 is for sandboxes only/.test(ubm), ubm);
+			const deb = await why(() => pp.create({ verb: "sandbox_create", args: { distro: "ubuntu", name: "sbx-p11v", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "p11-u3" }));
+			check("p11: an unknown distro is refused with the names that exist", /^400 distro must be rocky9, rocky10, arch or ubuntu2404$/.test(deb), deb);
 			check("p11: ttl_h outside 1-720 or fractional is refused", (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11e", vcpus: 1, memory_gib: 1, disk_gib: 10, ttl_h: 0 }, as_owner: "alpha", key: "p11-5" }))) === "400"
 				&& (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11f", vcpus: 1, memory_gib: 1, disk_gib: 10, ttl_h: 721 }, as_owner: "alpha", key: "p11-6" }))) === "400"
 				&& (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11g", vcpus: 1, memory_gib: 1, disk_gib: 10, ttl_h: 1.5 }, as_owner: "alpha", key: "p11-7" }))) === "400");

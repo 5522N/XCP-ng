@@ -41,12 +41,12 @@ sbx reset sbx-work --wait                # back to clean (everything inside is l
 | Profile | What it has |
 |---|---|
 | `base` | The distro as published: python3, jq, curl, sudo (Arch also gets inetutils, for `hostname`) |
-| `dev` (default) | git, gcc/g++, make, Python 3.12 with pip and uv, Node.js 22 with npm, ripgrep, rsync, tmux, strace |
+| `dev` (default) | git, gcc/g++, make, Python 3 with pip and uv (3.12 on Rocky 10 and Ubuntu), Node.js 22 with npm, ripgrep, rsync, tmux, strace |
 | `harness` | dev plus the Claude Code and Pi CLIs (installed only: they cannot reach their model APIs from a sandbox). No template yet unless the owner built one: a new one takes about 9 minutes (packages installed at first boot), so prefer `dev` and reuse a harness sandbox with `reset` |
 
 A first sandbox for a new owner also creates that owner's network (about 15 s more).
 
-## Distro: Rocky (default) or Arch
+## Distro: Rocky (default), Arch or Ubuntu
 
 Add `--distro arch` to `sbx new` for Arch Linux: `sbx new sbx-arch --distro arch --profile dev --wait`. Same profiles,
 same network, access and guard; Arch has a `dev` template (about 2½ minutes to a ready sandbox), and `base` installs
@@ -59,7 +59,19 @@ from the image (about 4 minutes). Pick Arch when you need the newest kernel, com
   build AUR packages unless the user asks.
 - Secure Boot is off on Arch sandboxes (its image boots an unsigned loader); Rocky's is on.
 
-More packages: `sbx exec <name> -- 'sudo dnf -y install <pkg>'` (Arch: `sudo pacman -S --noconfirm <pkg>`) (user `ops` has passwordless sudo). Only allow-listed
+Add `--distro ubuntu2404` for Ubuntu 24.04 LTS: pick it when the result must match an Ubuntu or Debian-family machine, or when
+the test is about Ubuntu's own defaults.
+
+- It keeps Ubuntu's stock kernel and default security: AppArmor is on, and an unconfined program may not use unprivileged user
+  namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). Rootless containers and browser sandboxes may fail for that reason;
+  the build checks both settings, so a failure there is Ubuntu's behaviour and not a fault of the sandbox.
+- Node.js 22 is in `/usr/local` (Ubuntu's own package is 18). Automatic upgrades are off, so nothing holds apt's lock under a test.
+- Packages: `sbx exec <name> -- 'sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y install <pkg>'`. Ubuntu's archives
+  and Docker's package site answer; PPAs, Snap and Docker Hub do not.
+- Without an Ubuntu template (`sbx ls --json` names the templates) the first one installs from the image, which takes longer. A refusal "agent-gw's allow-list
+  lacks …" means that the owner has not opened Ubuntu's archives yet.
+
+More packages: `sbx exec <name> -- 'sudo dnf -y install <pkg>'` (Arch: `sudo pacman -S --noconfirm <pkg>`; Ubuntu: above) (user `ops` has passwordless sudo). Only allow-listed
 hosts answer: `curl` to anything else fails by design; ask the owner if a host is genuinely needed.
 
 ## Sizes and limits

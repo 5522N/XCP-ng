@@ -4,7 +4,7 @@
 #
 #   zsh projects/management-agent/agent/tests/gate-phase11-sandboxes.sh <name> [profile] [--fresh]
 #
-# Acts as owner $SBX_OWNER (default "harness"); a sandbox it builds is $SBX_DISTRO (default rocky10, or arch) through the Mac's `sbx` command only, as a harness (Claude Code, Pi) would.
+# Acts as owner $SBX_OWNER (default "harness"); a sandbox it builds is $SBX_DISTRO (default rocky10; or arch, ubuntu2404) through the Mac's `sbx` command only, as a harness (Claude Code, Pi) would.
 #   - <name> is reused when it already exists (a reset puts it back to its baseline); --fresh refuses an existing one so
 #     the spawn is timed (A1). Destroying is never done here: it needs the owner's Touch ID (queued in PHASE11.md).
 #   - The guard holds <name> for the whole run and 10 minutes past its end (the run only reaches allow-listed hosts and
@@ -21,10 +21,10 @@ source $root/projects/xcpng-migration/scripts/site.sh || exit 1
 name=${1:?usage: gate-phase11-sandboxes.sh <name> [profile] [--fresh]}
 profile=${2:-dev}; fresh=0; [[ ${3:-} == --fresh || ${2:-} == --fresh ]] && fresh=1; [[ $profile == --fresh ]] && profile=dev
 export SBX_OWNER=${SBX_OWNER:-harness}
-# The distro of a sandbox this run builds (SBX_DISTRO: rocky10 or arch; since 2026-12-06, for the first Arch run). A reused
+# The distro of a sandbox this run builds (SBX_DISTRO: rocky10, arch or ubuntu2404; since 2026-12-06, for the first Arch run). A reused
 # sandbox keeps its own distro.
 distro=${SBX_DISTRO:-rocky10}
-[[ $distro == (rocky10|arch) ]] || { print -r -- "GATE11 FAIL SBX_DISTRO must be rocky10 or arch"; exit 1; }
+[[ $distro == (rocky10|arch|ubuntu2404) ]] || { print -r -- "GATE11 FAIL SBX_DISTRO must be rocky10, arch or ubuntu2404"; exit 1; }
 SPAWN_BUDGET_S=${SPAWN_BUDGET_S:-210}   # PHASE11.md A1 (re-based from 180 s: Rocky UEFI firmware floor, D11-6)
 SBX=(node $root/projects/management-agent/sbx/sbx.ts)
 GCTL=(zsh $root/projects/xcpng-migration/scripts/guard-ctl.sh)

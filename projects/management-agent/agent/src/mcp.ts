@@ -78,6 +78,8 @@ const SERVER = { name: "vmh000-agent", version: "0.6.0" };
 /** Largest POST /mcp body read, in characters (the limit is unchanged; only what happens past it changed, E064). */
 const MAX_BODY = 256_000;
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/** The distros a sandbox comes as (the broker's SANDBOX_DISTROS in plans.ts decides; this is what a harness is offered). */
+const SANDBOX_DISTROS = ["rocky9", "rocky10", "arch", "ubuntu2404"];
 const CONV = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,40}$", description: "conversation name (lower-case letters, digits, dashes); default \"claude-code\"" };
 
 const TOOLS = [
@@ -131,7 +133,7 @@ const TOOLS = [
 		inputSchema: { type: "object", properties: { conversation: CONV } } },
 	{ name: "sandbox_create", description: "Create a sandbox for your owner from a profile (base: the image; dev: git, C/C++, Python + uv, Node.js 22 + npm, ripgrep, rsync, tmux; harness: dev + the Claude Code and Pi CLIs). Inside the quota it runs at once (no Touch ID) and takes about two minutes from a template; returns the plan id (watch it with sandbox_list, or use `sbx new <name> --wait` in your shell, which also prepares ssh access).",
 		inputSchema: { type: "object", properties: { name: { type: "string", pattern: "^[a-z][a-z0-9-]{1,30}[a-z0-9]$", description: "3-32 lower-case letters, digits or dashes; start with sbx-" },
-			profile: { type: "string", enum: ["base", "dev", "harness"] }, distro: { type: "string", enum: ["rocky9", "rocky10", "arch"] },
+			profile: { type: "string", enum: ["base", "dev", "harness"] }, distro: { type: "string", enum: SANDBOX_DISTROS, description: "default rocky10" },
 			vcpus: { type: "integer", minimum: 1, maximum: 8 }, memory_gib: { type: "integer", minimum: 1, maximum: 32 }, disk_gib: { type: "integer", minimum: 12, maximum: 200 },
 			ttl_h: { type: "integer", minimum: 1, maximum: 720, description: "lifetime in hours (reported once passed)" }, conversation: CONV }, required: ["name"] } },
 	{ name: "sandbox_reset", description: "Reset one of your sandboxes to its clean baseline (everything changed inside since it was built is lost). Runs at once for your own sandbox.",
@@ -155,7 +157,7 @@ export function sandboxView(out: any, owner: string) {
 			disk_read_bps: num(s.metrics?.disk_read_bps), disk_write_bps: num(s.metrics?.disk_write_bps),
 			egress_1h: s.egress_1h ? { allow: num(s.egress_1h.allow), drop: num(s.egress_1h.drop), lan_drop: num(s.egress_1h.lan_drop) } : null,
 			last_access: typeof s.last_access === "string" && !Number.isNaN(Date.parse(s.last_access)) ? new Date(s.last_access).toISOString() : null })),
-		templates: (Array.isArray(out?.templates) ? out.templates : []).map((t: any) => ({ profile: pick(t?.profile, /^[a-z][a-z0-9-]{1,30}$/), distro: pick(t?.distro, /^(rocky9|rocky10|arch)$/), built: pick(t?.built, STAMP), age_days: num(t?.age_days) })),
+		templates: (Array.isArray(out?.templates) ? out.templates : []).map((t: any) => ({ profile: pick(t?.profile, /^[a-z][a-z0-9-]{1,30}$/), distro: pick(t?.distro, /^(rocky9|rocky10|arch|ubuntu2404)$/), built: pick(t?.built, STAMP), age_days: num(t?.age_days) })),
 		findings: (Array.isArray(out?.findings) ? out.findings : []).filter((f: any) => names.has(f?.subject) || f?.kind === "template-stale")
 			.map((f: any) => ({ kind: pick(f.kind, /^[a-z-]{1,20}$/), subject: pick(f.subject, /^[a-z0-9/-]{1,40}$/), level: f.level === "warn" ? "warn" : "info" })),
 	};
@@ -365,7 +367,7 @@ export function createMcp(d: Deps) {
 				else {
 					const profile = a?.profile === undefined ? "dev" : String(a.profile), distro = a?.distro === undefined ? "rocky10" : String(a.distro);
 					if (!["base", "dev", "harness"].includes(profile)) throw new RpcError(-32602, "profile: base, dev or harness");
-					if (!["rocky9", "rocky10", "arch"].includes(distro)) throw new RpcError(-32602, "distro: rocky9, rocky10 or arch");
+					if (!SANDBOX_DISTROS.includes(distro)) throw new RpcError(-32602, "distro: rocky9, rocky10, arch or ubuntu2404");
 					args = { name: sname, profile, distro, vcpus: int(a?.vcpus, 2, 1, 8), memory_gib: int(a?.memory_gib, 4, 1, 32), disk_gib: int(a?.disk_gib, 20, 12, 200),
 						...(a?.ttl_h !== undefined ? { ttl_h: int(a.ttl_h, 24, 1, 720) } : {}) };
 				}

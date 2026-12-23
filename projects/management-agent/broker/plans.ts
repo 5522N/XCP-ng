@@ -27,7 +27,7 @@ import { ORIGIN_BROKER, verifyStoredAssertion, type Credential, type RetiredCred
 import { CONSOLE_ORIGIN, credentialTimeProblem, POLICY_RULES, policyRuleOf } from "./audit.ts";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
-import { loadProfiles } from "./sbxprofiles.ts";
+import { distroBlocked, loadProfiles } from "./sbxprofiles.ts";
 import { ISO_KEY_RE, loadIsoCatalogue } from "./isocatalogue.ts";
 import { WINDOW_MAX_VMS, WINDOW_MIN, type Delegations } from "./delegations.ts";
 import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity.ts";
@@ -328,6 +328,8 @@ export function vmBackupRefusal(b: { jobs?: unknown; recent_runs?: unknown } | n
 }
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
+/** Sandboxes also come as Ubuntu 24.04. A long-lived VM does not: monthly patching and the VM setup know no Ubuntu. */
+const SANDBOX_DISTROS = new Set([...DISTROS, "ubuntu2404"]);
 export const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
 // The same rule as scripts/new-vm.sh and scripts/sandbox-op.sh (3-32 characters, a letter first, a letter or digit
 // last): a wider rule here let a plan the owner approved with Touch ID fail in the script afterwards (E018).
@@ -1135,7 +1137,7 @@ export function createPlans(d: Deps) {
 			}
 			case "vm_build": {
 				const distro = String(a?.distro ?? "");
-				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
+				if (!DISTROS.has(distro)) throw bad(`distro must be rocky9, rocky10 or arch${SANDBOX_DISTROS.has(distro) ? ` (${distro} is for sandboxes only: sandbox_create)` : ""}`);
 				const name = String(a?.name ?? "");
 				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
@@ -1241,7 +1243,9 @@ export function createPlans(d: Deps) {
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");
-				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
+				if (!SANDBOX_DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10, arch or ubuntu2404");
+				const blocked = distroBlocked(distro);
+				if (blocked) throw new d.VerbError(409, blocked);
 				const name = String(a?.name ?? "");
 				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
 				const me = actingOwner();

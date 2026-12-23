@@ -113,6 +113,7 @@ export function statusLine(s: Record<string, any>): string {
 }
 
 /** The new-vm.sh distro name for a sandbox's reported OS (the profile checks are the same across Rocky releases). */
-export function checkDistro(os: unknown): "rocky10" | "arch" {
-	return /arch/i.test(String(os ?? "")) ? "arch" : "rocky10";
+export function checkDistro(os: unknown): "rocky10" | "arch" | "ubuntu2404" {
+	const s = String(os ?? "");
+	return /ubuntu/i.test(s) ? "ubuntu2404" : /arch/i.test(s) ? "arch" : "rocky10";
 }

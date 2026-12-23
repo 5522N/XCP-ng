@@ -39,7 +39,7 @@ DOM0
 build)
   profile=${2:?usage: sbx-template.sh build <profile> <distro> [diskGiB]} distro=${3:?distro} disk=${4:-12}
   owner=${SBX_TEMPLATE_OWNER:-harness}
-  [[ $profile =~ '^[a-z][a-z0-9-]{1,30}$' && $distro =~ '^(rocky9|rocky10|arch)$' && $disk =~ '^[0-9]+$' ]] && (( disk >= 10 && disk <= 64 )) || die "bad arguments"
+  [[ $profile =~ '^[a-z][a-z0-9-]{1,30}$' && $distro =~ '^(rocky9|rocky10|arch|ubuntu2404)$' && $disk =~ '^[0-9]+$' ]] && (( disk >= 10 && disk <= 64 )) || die "bad arguments"
   # The name may be given (SBX_TEMPLATE_NAME) so the caller can name it to the ops lock (--vm) and the guard beforehand.
   name=${SBX_TEMPLATE_NAME:-tpl-${profile[1,8]}-$distro-$(date +%y%m%d%H%M)}
   [[ $name =~ '^tpl-[a-z0-9-]{1,27}[a-z0-9]$' ]] || die "template name must be tpl-<lower-case letters, digits, dashes>"
@@ -58,7 +58,8 @@ set -u
 cloud-init clean --logs --seed --machine-id -c all
 rm -f /etc/ssh/ssh_host_* /var/lib/vmh000-firstboot-upgrade.ok /home/ops/.ssh/authorized_keys
 rm -f /etc/ssh/sshd_config.d/40-vmh000-sbx-ca.conf /etc/ssh/vmh000_sbx_ca.pub; rm -rf /etc/ssh/vmh000_principals
-if command -v dnf >/dev/null; then dnf -q clean all; else pacman -Scc --noconfirm >/dev/null 2>&1 || true; fi
+rm -f /etc/netplan/50-cloud-init.yaml   # Ubuntu: it names this VM's MAC (cloud-init clean -c removes it too); each clone writes its own
+if command -v dnf >/dev/null; then dnf -q clean all; elif command -v apt-get >/dev/null; then apt-get clean; rm -rf /var/lib/apt/lists/*; else pacman -Scc --noconfirm >/dev/null 2>&1 || true; fi
 rm -rf /root/.bash_history /home/ops/.bash_history /root/.npm /home/ops/.npm /root/.cache /home/ops/.cache /var/tmp/* /tmp/* 2>/dev/null
 journalctl --rotate >/dev/null 2>&1; journalctl --vacuum-time=1s >/dev/null 2>&1
 truncate -s 0 /etc/machine-id 2>/dev/null || true

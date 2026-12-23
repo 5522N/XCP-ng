@@ -246,6 +246,8 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
 - **Sandboxes** are VMs tagged `sandbox`, `owner:<name>` and `no-auto-patch`, with a snapshot `clean`.
   - Build: `zsh $P/scripts/new-vm.sh <distro> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner> [profile]`
     (env `NEWVM_EXPIRES` sets a lifetime tag). With a profile it clones the newest template of that profile and distro.
+    Distros: rocky9, rocky10, arch, and ubuntu2404 (sandboxes only; `guest/ubuntu-defaults-check.sh` must find the stock kernel, AppArmor
+    on and unprivileged user namespaces restricted, or the build is refused).
   - Reset or destroy: `zsh $P/scripts/sandbox-op.sh reset|destroy <name> <owner>` (it re-checks the owner tag and
     network on dom0). Run both under `with-ops-lock.sh`.
   - In the agent, the owner is the conversation's name: a named conversation sees and touches only its own owner's

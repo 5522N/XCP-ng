@@ -122,6 +122,9 @@ that defines them.
 | `guest/vmh-agent-gate.ps1` | `zsh projects/xcpng-migration/scripts/vmh-agent-gate-ps-test.sh` (needs `pwsh`) |
 | `sbx/` (the harness command) | `node projects/management-agent/sbx/sbx-test.ts` |
 | `sandbox-profiles.json`, `broker/sbx*.ts` | the broker self-test (it validates the profiles file against agent-gw's allow-list) |
+| `scripts/new-vm.sh` (the seed), `scripts/sbx-template.sh` | `zsh projects/xcpng-migration/scripts/new-vm-seed-test.sh` (runs the script's own seed section per distro with made-up values: no host, no Keychain), `zsh -n` both |
+| `scripts/vm-image.sh` | `zsh projects/xcpng-migration/scripts/vm-image-test.sh` |
+| `guest/ubuntu-defaults-check.sh` (an Ubuntu sandbox keeps Ubuntu's stock kernel, AppArmor and the user-namespace restriction; no script may change them) | `zsh projects/xcpng-migration/scripts/ubuntu-defaults-check-test.sh` |
 | `iso-catalogue.json`, `broker/isocatalogue.ts`, `scripts/iso-*.sh` | the broker self-test (it validates the catalogue); `zsh scripts/iso-image.sh <key>` verifies an entry's ISO without touching the host |
 | `broker/hardware*.ts`, `hw-rules.ts`, `ilo.ts`, `push.ts`, `host/hw-read.sh` (hardware monitor) | the broker self-test; `scripts/hardware-ctl.sh` and `scripts/ilo-monitor-account.sh`: `zsh -n` plus a stub run (`HARDWARE_STATE_DIR`, `BROKER_URL`, `BROKER_TOKEN` overrides for hardware-ctl.sh; `ILO_REDFISH_CMD` stub command for ilo-monitor-account.sh; never against the live broker or iLO) |
 | `firmware-catalogue.json`, `firmware-keys/`, `broker/firmware*.ts` | the broker self-test (validates the catalogue, the check and the `host_firmware` gate) |

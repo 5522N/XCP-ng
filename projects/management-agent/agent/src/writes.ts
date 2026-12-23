@@ -259,7 +259,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		// The owner is ALWAYS this conversation's name (set in code, not by the model): per-owner isolation, PHASE7.md.
 		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
 			obj({
-				distro: oneOf(["rocky9", "rocky10", "arch"]),
+				distro: oneOf(["rocky9", "rocky10", "arch", "ubuntu2404"], { description: "Rocky Linux 9 or 10, Arch Linux, or Ubuntu 24.04 (sandboxes only)" }),
 				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash; start sandboxes with sbx-" }),
 				vcpus: int({ minimum: 1, maximum: 8 }), memory_gib: int({ minimum: 1, maximum: 32 }), disk_gib: int({ minimum: 10, maximum: 200 }),
 				owner: opt(str({ description: "ONLY in the main conversation (ops, the administrator): the owner to build it for (default ops). Any other conversation always builds for itself; naming another owner there is refused." })),

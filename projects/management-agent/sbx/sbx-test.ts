@@ -48,7 +48,7 @@ check("status: figures flattened to the top level with the lifetime fields",
 	["profile", "template_age_days", "created", "expires", "cpu_pct", "memory_used_mib", "net_rx_bps", "net_tx_bps", "disk_read_bps", "disk_write_bps", "egress_1h", "last_access"].every((k) => k in st) && st.cpu_pct === 4.5, JSON.stringify(st));
 const line = statusLine(st);
 check("status: one table line names state, profile and figures", line.includes("sbx-a") && line.includes("Running") && line.includes("dev") && /4\.5 ?%/.test(line), line);
-check("distro for the profile checks", checkDistro("rocky") === "rocky10" && checkDistro("Rocky Linux 10.3") === "rocky10" && checkDistro("arch") === "arch" && checkDistro(null) === "rocky10");
+check("distro for the profile checks", checkDistro("rocky") === "rocky10" && checkDistro("Rocky Linux 10.3") === "rocky10" && checkDistro("arch") === "arch" && checkDistro("ubuntu") === "ubuntu2404" && checkDistro("Ubuntu 24.04.4 LTS") === "ubuntu2404" && checkDistro(null) === "rocky10");
 
 if (fails) { console.log(`sbx-test: ${fails} FAILED`); process.exit(1); }
 console.log("sbx-test: all passed");

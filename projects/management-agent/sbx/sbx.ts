@@ -2,7 +2,7 @@
 // sbx: sandboxes for harnesses (Claude Code, Pi, a person at a terminal) on this Mac (phase 11, PHASE11.md).
 //
 //   sbx [--owner <o>] ls [--json] [--all]            sandboxes of the owner (all owners with --all), figures, expiry
-//   sbx new <name> [--profile dev] [--distro rocky10] [--cpus 2] [--mem 4] [--disk 20] [--ttl-h 24] [--wait]
+//   sbx new <name> [--profile dev] [--distro rocky10|rocky9|arch|ubuntu2404] [--cpus 2] [--mem 4] [--disk 20] [--ttl-h 24] [--wait]
 //   sbx ssh <name> [-- command…]                     a terminal (or one command) in the sandbox, as user ops
 //   sbx exec <name> -- command…                      one command, no terminal; its exit status is sbx's
 //   sbx push <name> <local-path> [remote-dir]        copy a file or folder in (default remote dir: work/)
