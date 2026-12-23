@@ -373,6 +373,9 @@ particles, and never on a fault.
 
 Built only if Tasks 1-9 closed within their fix-loop caps.
 
+Note, 2026-12-22: the trails were dropped (the owner's decision, after Codex 013). The steps below are
+the plan as it was built; the heads, the three bands, the legend and the pulled lane stay (`r13-04-no-trails.spec.mjs`).
+
 **Files:**
 - Modify: `web/scene3d-gfx.js` (short trails; speed from three rate bands, with a legend), `web/scene3d-layout.js` (pulled-lane offset),
   `web/scene3d.js` (a "pull forward" action on a tray, with Esc to restore), `web/scene3d-focus.js` (the `lane` focus).

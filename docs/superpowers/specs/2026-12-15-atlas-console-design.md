@@ -205,7 +205,8 @@ look and add interaction.
 - **Time scrub:** when Signals pins a time, blocks show the pinned reading with a visible "14:02 replay" banner on the scene; current
   power, issues and new urgent markers stay current.
 - **Measured flows:** existing flow definitions kept; particles get trails and speed scaled to the measured rate band (three bands, with
-  a legend), only for measured activity.
+  a legend), only for measured activity. (Note, 2026-12-22: the trails were dropped (the owner's decision, after Codex 013). The heads, the three
+  bands and the legend stay.)
 - **Keyboard and text equivalent:** the DOM overlay buttons stay; a "list" toggle shows the searchable text equivalent; WebGL failure
   falls back to the table with a callout.
 
@@ -283,7 +284,7 @@ visible beside the inspector by default?
 Q2 Environment as the default view with the map above the table: how tall should the map be by default, and is the table below it
 enough, or does Fleet need to stay the default?
 Q3 The "wow" budget in 3D: which two or three effects give the most delight per cost without becoming decoration (bloom on accents,
-contact shadows, block glass with metric fill, Layers, flow trails, camera presets)?
+contact shadows, block glass with metric fill, Layers, flow trails, camera presets)? (Flow trails were dropped on 2026-12-22.)
 Q4 Chart blocks in chat: is the "model chooses the series, console draws broker data" contract clear enough to the owner, and how should
 the chart look so it cannot be mistaken for model-made content?
 Q5 Signals default window: 1 h of 1-minute buckets vs 6 h of 5-minute buckets as the opening view.
@@ -457,7 +458,8 @@ rack-unit body; the ML150 Gen9 is a tower.
   add-on list shrinks to RoomEnvironment.
 
 **P3-7 Measured flows (stretch).** Flow particles get short trails, and their speed follows the measured rate band (three bands, with a
-legend). Only measured activity moves.
+legend). Only measured activity moves. Note, 2026-12-22: the trails were dropped (the owner's decision, after Codex 013).
+The heads, the three bands and the legend stay.
 
 **Pull a lane forward (stretch).** Pulling a lane forward raises one tray, with a multi-NIC note ("NIC 1 · private / NIC 2 ·
 sandbox"). It is built only if P3-1 to P3-6 land within the fix-loop caps.
