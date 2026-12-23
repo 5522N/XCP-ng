@@ -604,3 +604,9 @@ html[data-motion="off"] :is(.transcript > .enter, .chat-float.new-pill, .act-too
 .env-urgent-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .env-urgent-sep { color: var(--muted); white-space: pre; }
 .env-urgent-issue { color: var(--error); flex: none; }
+/* (R16) the same list as history (last known urgent, not current): amber and muted, never the fault colour; a long row wraps */
+.env-urgent-list[data-kind="last"] { width: max-content; border-left-color: var(--warning); } /* (its rows set the width, up to the list's 380 px: with the chip hidden there is nothing beside it to size it) */
+.env-urgent-list[data-kind="last"] .env-urgent-item { flex-wrap: wrap; }
+.env-urgent-list[data-kind="last"] .env-urgent-issue { color: var(--ink-2); }
+.env-urgent-list[data-kind="last"] .env-urgent-seen { color: var(--muted); }
+.env-strip-last { min-width: 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); }

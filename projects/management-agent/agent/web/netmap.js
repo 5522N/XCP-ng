@@ -41,7 +41,8 @@ export async function renderNetwork() {
 	// (filter(Boolean): replaceChildren would print a null as the text "null")
 	body.replaceChildren(...[
 		h("div", { class: "section-label", text: `networks · ${nets.length}` }),
-		un ? h("div", { class: "row tight" }, h("span", { class: "s3-unread", id: "net-unread", title: un.why }, h("span", { class: "g", "aria-hidden": "true", text: "△" }), h("span", { class: "w", text: unreadStatement(un) }))) : null,
+		// (R16: the last known urgent guests as text; hooks, because the mock-up bundles this module before scene3d.js)
+		un ? h("div", { class: "row tight" }, h("span", { class: "s3-unread", id: "net-unread", title: un.why }, h("span", { class: "g", "aria-hidden": "true", text: "△" }), h("span", { class: "w", text: unreadStatement(un) })), h("span", { class: "hint", id: "net-last", text: (hooks.lastKnown?.()?.words ?? "").replace("urgent, not current", "urgent · not current") })) : null,
 		h("table", { class: "table net-table" }, h("thead", {}, h("tr", {}, h("th", { text: "network" }), h("th", { text: "bridge · interface" }), h("th", { class: "n", text: "vms" }), h("th", { text: "vms (click to inspect) · ⇄ on several networks" }))), h("tbody", {}, rows)),
 		nets.some((n) => /^agents-/.test(n.name)) ? null : h("div", { class: "hint", text: "No sandbox network exists at the moment. An owner's private network (agents-<owner>, behind the sandbox gateway with its egress allow-list) is created with that owner's first sandbox." }),
 		h("div", { class: "updated", text: `${plural(fleet.rows.length, "vm")} on ${plural(nets.length, "network")} · from xen orchestra via the broker · ${new Date(fleet.loadedAt).toLocaleTimeString("en-GB")}` })].filter(Boolean));

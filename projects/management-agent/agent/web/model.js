@@ -172,7 +172,10 @@ async function readFleet() {
 	fleet.error = inventory?.error ?? null;
 	fleet.networks = networks;
 	const unread = unreadOf(fleet.error, fleet.inventory)?.words ?? null;
-	fleet.rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? (xoNames.get(v.name) === 1 ? invByName.get(v.name) : undefined), unread));
+	const rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? (xoNames.get(v.name) === 1 ? invByName.get(v.name) : undefined), unread));
+	fleet.rows = rows;
+	// (R16) the last read whose inventory was good, for "last known urgent" (scene3d-focus.js lastKnownUrgent): this page's memory only
+	if (!unread) fleet.lastGood = { rows, generated_at: inventory?.generated_at ?? null };
 	fleet.byName = new Map(fleet.rows.map((r) => [r.name, r]));
 	fleet.byUuid = new Map(fleet.rows.filter((r) => r.uuid).map((r) => [r.uuid, r]));
 	fleet.byId = new Map(fleet.rows.map((r) => [guestId(r), r]));

@@ -97,7 +97,7 @@ import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, issueStep, unchecked, unreadParts, lackWords, blockState, labelParts, blockSummary, placeLabels, seatFocused, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
-import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
+import { focusSet, urgentOutside, lastKnownUrgent, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
 import { currentFilterUuids, filterBlind } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 // (Atlas phase 3 Task 7: the plates' words and traces, the panel and the text table)
@@ -710,7 +710,7 @@ function applyFocus() {
 	}
 	syncNicNotes(f);
 	const held = syncUnread(true);
-	const sig = JSON.stringify([f.active, f.outside.map((u) => [u.id, u.issue, u.name])]);
+	const sig = JSON.stringify([f.active, f.outside.map((u) => [u.id, u.issue, u.name]), lastKnown()?.items ?? null]);
 	if (sig !== S.focusSig) { S.focusSig = sig; document.dispatchEvent(new Event("vmh:focus")); }
 	syncUrgentReps(f);
 	syncUnread(false, held);
@@ -742,8 +742,35 @@ function syncUrgentReps(f = S.focus) {
 		if (el.getAttribute("aria-label") !== label) el.setAttribute("aria-label", label);
 	}
 }
-/** (R14-5) One copy of the statement that the inventory was not read (syncUnread fills and shows it): words, not a control. */
-const unreadNote = (id) => h("span", { class: "s3-unread", id, tabindex: "-1", hidden: true }, h("span", { class: "g", "aria-hidden": "true", text: "△" }), h("span", { class: "w" }));
+/** (R14-5) One copy of the statement that the inventory was not read (syncUnread fills and shows it): words, and since R16 a control while it has last known guests to list. */
+const unreadNote = (id) => unreadOpens(h("span", { class: "s3-unread", id, tabindex: "-1", hidden: true }, h("span", { class: "g", "aria-hidden": "true", text: "△" }), h("span", { class: "w" })));
+/** (R16) The last known urgent guests while the inventory is not read, else null. For the statement here, shell.js's list and strip, netmap.js. */
+export const lastKnown = () => (inventoryUnread() ? lastKnownUrgent(fleet.lastGood ?? null, fleet.rows, Date.now()) : null);
+hooks.lastKnown = lastKnown;
+/**
+ * (R16) Paint one copy of the statement (its words, and why in the title) and make it the button that opens the urgent list while there are last
+ * known urgent guests to list; with none it is words only. The SAME element either way, so the focus on it is never lost to a swap.
+ * @param {HTMLElement} el  a .s3-unread (scene3d.js unreadNote; shell.js's strip)
+ */
+export function paintUnread(el, u, lk) {
+	const words = unreadStatement(u), w = el.querySelector(".w"), title = `${u.why}. ${lk.words[0].toUpperCase()}${lk.words.slice(1)}.`, on = lk.items.length > 0;
+	if (w.textContent !== words) w.textContent = words;
+	if (el.title !== title) el.title = title;
+	if (on === (el.getAttribute("role") === "button")) return;
+	const tab = on ? "0" : "-1";
+	if (el.dataset.s3Covered !== undefined) el.dataset.s3Covered = tab; else el.setAttribute("tabindex", tab); // (syncCovered gives it back)
+	const at = { role: "button", "aria-expanded": "false", "aria-controls": "env-urgent-list", "aria-label": `${words}. List the last known urgent guests, not current` };
+	for (const [k, v] of Object.entries(at)) if (on) el.setAttribute(k, v); else el.removeAttribute(k);
+}
+/** (R16) The statement as a button: a click, Enter or Space opens the urgent list from it, or closes it again (as urgentRep's click). */
+export function unreadOpens(el) {
+	let wasOpen = false;
+	const act = () => { const open = el.getAttribute("aria-expanded") === "true" || wasOpen; wasOpen = false; if (open) hooks.closeUrgentList?.(true); else hooks.openUrgentList?.(el); };
+	el.addEventListener("pointerdown", () => { wasOpen = el.getAttribute("aria-expanded") === "true"; });
+	el.addEventListener("click", () => { if (el.getAttribute("role") === "button") act(); });
+	el.addEventListener("keydown", (ev) => { if ((ev.key !== "Enter" && ev.key !== " ") || el.getAttribute("role") !== "button") return; ev.preventDefault(); ev.stopPropagation(); act(); });
+	return el;
+}
 /** The statement beside each place the urgent count can stand: the chip and the row's note, then the panels' repeats and theirs. */
 const UNREAD_PAIRS = [["#env-urgent-wrap", "#s3-unread"], ["#s3-list-urgent", "#s3-list-unread"], ["#s3-card-urgent", "#s3-card-unread", "card"], ["#s3-fold-urgent", "#s3-fold-unread", "fold"]];
 /** A statement's element: a closed card's or fold list's pinned head is not in the document, but is kept (S.pins). */
@@ -758,15 +785,14 @@ const unreadEl = (note, pin) => (pin ? S.pins?.[pin] : document)?.querySelector(
  * @param {string|null} held  what the first call returned: the count to give the focus back to
  */
 function syncUnread(before, held = null) {
-	const u = inventoryUnread(), a = document.activeElement;
+	if (before) hooks.settleUrgentList?.(); // (R16: an open list of the other kind closes first, its focus back on what opened it)
+	const u = inventoryUnread(), lk = before && u ? lastKnown() : null, a = document.activeElement;
 	if (before && u) for (const [count, note, pin] of UNREAD_PAIRS) {
 		const el = unreadEl(note, pin); if (!el) continue;
-		const words = unreadStatement(u), w = el.querySelector(".w");
-		if (w.textContent !== words) w.textContent = words;
-		if (el.title !== u.why) el.title = u.why;
+		paintUnread(el, u, lk);
 		el.hidden = false;
 		if (pin) S.pins[pin].hidden = false;
-		if (a?.closest?.(count)) el.focus({ preventScroll: true });
+		if (a?.closest?.(count) && !a.closest("#env-urgent-list:not([hidden])") /* (R16: a row of the open list keeps it) */) el.focus({ preventScroll: true });
 	}
 	if (before) return u ? null : UNREAD_PAIRS.find(([, note]) => a?.matches?.(note))?.[0] ?? null;
 	if (u) return null;
@@ -1887,7 +1913,7 @@ function describe(L) {
 		`Networks: ${lanes || "none"}.`,
 		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `the sandbox gateway is ${L.gatewayNames.join(", ")}` : "no guest has the sandbox gateway's address"}.` : "",
 		`Xen Orchestra: ${L.xo.derived ? L.xo.name : "not identified among the VMs"}.`,
-		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : inventoryUnread() ? `Guest faults unknown: the inventory is ${inventoryUnread().words}.` : lacking.length || partly.length ? "" : "No VM needs attention.",
+		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : inventoryUnread() ? `Guest faults unknown: the inventory is ${inventoryUnread().words}; ${lastKnown().words}.` : lacking.length || partly.length ? "" : "No VM needs attention.",
 		// (015-01) no entry, a skipped one or a part not read is not "no fault": those guests are named with the reason, and only then the rest
 		...(inventoryUnread() ? [] : [lacking.length ? `Faults unknown for ${some(lacking, (r) => `${r.name} (${shortLack(r)})`)}.` : "", partly.length ? `Not fully read: ${some(partly, (r) => `${r.name} (${unreadParts(r).join(", ")})`)}.` : "",
 			!attn.length && (lacking.length || partly.length) ? "No other VM needs attention." : "", left.length ? `Not inventoried by design (sandboxes): ${some(left, (r) => r.name)}.` : ""]),
