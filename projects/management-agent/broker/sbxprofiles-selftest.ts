@@ -3,7 +3,7 @@
 // check(). Offline: reads the real profiles file and agent-gw-setup.sh's allow-list, writes nothing.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { allowListFrom, checkScript, distroFamily, hostAllowed, installScript, loadProfiles, parseChecks, PROFILES_FILE, resolveProfile, validateProfiles } from "./sbxprofiles.ts";
+import { allowListFrom, checkScript, distroBlocked, distroFamily, hostAllowed, installScript, loadProfiles, parseChecks, PROFILES_FILE, resolveProfile, validateProfiles } from "./sbxprofiles.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 
@@ -16,7 +16,7 @@ export function sbxProfilesSelftest(check: Check, scriptsDir: string): void {
 		h.packages.includes("jq") && h.packages.includes("git") && h.downloads.some((d) => d.name === "rg") && h.npm.some((n) => n.name === "@anthropic-ai/claude-code")
 		&& h.checks[0] === "python3 --version" && h.checks.at(-1) === "pi --version" && new Set(h.checks).size === h.checks.length,
 		`${h.packages.length} packages, ${h.checks.length} checks`);
-	check("sbx profiles: distro families", distroFamily("rocky9") === "rocky" && distroFamily("rocky10") === "rocky" && distroFamily("arch") === "arch" && distroFamily("debian") === null);
+	check("sbx profiles: distro families", distroFamily("rocky9") === "rocky" && distroFamily("rocky10") === "rocky" && distroFamily("arch") === "arch" && distroFamily("ubuntu2404") === "ubuntu" && distroFamily("ubuntu") === null && distroFamily("debian") === null);
 	let threw = "";
 	try { resolveProfile(pf, "nope", "rocky10"); } catch (e) { threw = String((e as Error).message); }
 	check("sbx profiles: an unknown profile is refused by name", /unknown profile/.test(threw), threw);
@@ -35,6 +35,24 @@ export function sbxProfilesSelftest(check: Check, scriptsDir: string): void {
 	check("sbx profiles: Rocky 9's pip 21 gets no option it does not know; the others keep theirs", !/break-system-packages|root-user-action/.test(s9) && /--prefix \/usr\/local /.test(line("dev", "rocky9", /^pip3/))
 		&& ["rocky10", "arch"].every((d) => line("dev", d, /^pip3/).startsWith("pip3 install --quiet --no-deps --no-index --break-system-packages --root-user-action=ignore --prefix /usr/local ")));
 	check("sbx profiles: the dev checks ask for Node 22 or newer", resolveProfile(pf, "dev", "rocky9").checks.some((c) => /^node -e .*< 22/.test(c)));
+
+	// 1c. Ubuntu 24.04. Its archive has Node 18 only, and both harness commands need 22: Node is a pinned download there, and only there.
+	for (const p of ["base", "dev", "harness"]) {
+		const r = resolveProfile(pf, p, "ubuntu2404"), s = installScript(r), inst = line(p, "ubuntu2404", /apt-get .*install/), node = p !== "base";
+		check(`sbx profiles: ${p} on Ubuntu: apt with noble's names, never its Node 18`, r.family === "ubuntu" && inst.includes("'jq'") && inst.includes("'build-essential'") === node && !/'(nodejs|npm)'/.test(inst) && !/\b(dnf|pacman)\b/.test(s), inst);
+		check(`sbx profiles: ${p} on Ubuntu: the package lists are read first, and a list that cannot be read fails`, s.indexOf("APT::Update::Error-Mode=any update") > 0 && s.indexOf("Error-Mode=any update") < s.indexOf(inst));
+		check(`sbx profiles: ${p} on Ubuntu waits for apt's lock and asks nothing`, inst.includes("DPkg::Lock::Timeout=600") && s.indexOf("DEBIAN_FRONTEND=noninteractive") < s.indexOf(inst));
+		check(`sbx profiles: ${p}: Node is a download on Ubuntu alone`, r.downloads.some((d) => d.name === "node") === node && ["rocky9", "rocky10", "arch"].every((d) => !resolveProfile(pf, p, d).downloads.some((x) => x.name === "node")));
+	}
+	const su = installScript(resolveProfile(pf, "harness", "ubuntu2404")), tree = su.split("\n").find((l) => l.startsWith("tar ") && l.includes("-C /usr/local")) ?? "";
+	check("sbx profiles: Node's folders go under /usr/local as root's, after the hash check and before npm runs", / --no-same-owner /.test(tree) && / 'bin' 'include' 'lib' 'share'$/.test(tree) && !/setup/.test(tree)
+		&& su.lastIndexOf("sha256sum -c", su.indexOf(tree)) > su.indexOf("node-22") && su.indexOf(tree) < su.indexOf("npm install -g"), tree);
+	check("sbx profiles: Ubuntu's pip gets no --prefix (it would install to /usr/local/local/bin)", /^pip3 .*--break-system-packages/.test(line("dev", "ubuntu2404", /^pip3/)) && !/--prefix/.test(line("dev", "ubuntu2404", /^pip3/)));
+
+	// 1d. A distro whose archives agent-gw does not allow is refused, naming the hosts.
+	const narrow = ["dl.rockylinux.org", "geo.mirror.pkgbuild.com", "github.com"];
+	check("sbx profiles: Ubuntu is refused while agent-gw's allow-list lacks its archives, and only then", /archive\.ubuntu\.com, security\.ubuntu\.com/.test(distroBlocked("ubuntu2404", narrow) ?? "") && /^(?!.*archive).*security\.ubuntu\.com/.test(distroBlocked("ubuntu2404", [...narrow, "archive.ubuntu.com"]) ?? "")
+		&& distroBlocked("ubuntu2404", [...narrow, "archive.ubuntu.com", "security.ubuntu.com"]) === null && ["rocky9", "rocky10", "arch"].every((d) => distroBlocked(d, narrow) === null) && /not supported/.test(distroBlocked("debian", narrow) ?? ""));
 
 	// 2. The download hosts are on agent-gw's allow-list (a name allows its subdomains there).
 	const allow = allowListFrom(readFileSync(join(scriptsDir, "agent-gw-setup.sh"), "utf8"));
@@ -63,6 +81,9 @@ export function sbxProfilesSelftest(check: Check, scriptsDir: string): void {
 	bad("npm name with a space", (j) => { j.profiles.harness.npm[0].name = "claude code"; }, /npm/);
 	bad("npm version range", (j) => { j.profiles.harness.npm[0].version = "^2.1.0"; }, /version/);
 	bad("check with a new line", (j) => { j.profiles.dev.checks.push("true\nreboot"); }, /check/);
+	bad("a download for an unknown family", (j) => { j.profiles.dev.downloads.find((d: any) => d.kind === "tar-tree").families = ["suse"]; }, /families/);
+	bad("a tree member leaving its folder", (j) => { j.profiles.dev.downloads.find((d: any) => d.kind === "tar-tree").members = ["../etc"]; }, /members/);
+	bad("a tree download without members", (j) => { delete j.profiles.dev.downloads.find((d: any) => d.kind === "tar-tree").members; }, /members/);
 	bad("tar member leaving its folder", (j) => { j.profiles.dev.downloads[1].member = "../../etc/passwd"; }, /member/);
 	bad("profile name with capitals", (j) => { j.profiles.Dev = j.profiles.dev; }, /profile name/);
 	bad("download host not on agent-gw", (j) => { j.download_hosts.push("example.com"); j.profiles.dev.downloads[0].url = "https://example.com/uv.whl"; }, /allow-list/);

@@ -8,6 +8,9 @@
     "SHA-256 and checked before use; npm packages are pinned by version (npm checks each tarball against the registry's",
     "integrity value). \"packages\" is by distro family; \"distros\" says what one distro has different (drop, add, dnf module",
     "streams), where two releases of a family name a package differently. No credentials, addresses or site names belong in this file (it is tracked).",
+    "node (Ubuntu only: its archive has Node 18, both harness commands need 22) is GitHub's repackaging of the official Node.js",
+    "release: compared file by file with nodejs.org's own archive on 2026-12-23 (identical but for one setup.sh, not installed).",
+    "Do the same comparison before raising its version.",
     "Changing a profile: edit, run the broker self-test, then rebuild its templates (sbx-template.sh build <profile> <distro>);",
     "existing sandboxes keep what they were built with."
   ],
@@ -16,7 +19,7 @@
   "profiles": {
     "base": {
       "description": "The distro's cloud image as it is: python3, jq, curl, sudo. Smallest and fastest.",
-      "packages": { "rocky": ["jq", "tar"], "arch": ["jq", "tar", "inetutils"] },
+      "packages": { "rocky": ["jq", "tar"], "arch": ["jq", "tar", "inetutils"], "ubuntu": ["jq", "tar"] },
       "checks": ["python3 --version", "jq --version", "curl --version", "sudo -n true"]
     },
     "dev": {
@@ -24,7 +27,8 @@
       "description": "A general build box: git, C/C++ toolchain, make, Python with pip and uv, Node.js 22 with npm, ripgrep, rsync, tmux.",
       "packages": {
         "rocky": ["git", "gcc", "gcc-c++", "make", "python3-pip", "nodejs", "nodejs-npm", "rsync", "tmux", "unzip", "strace", "which", "procps-ng", "findutils", "diffutils", "patch"],
-        "arch": ["git", "base-devel", "python-pip", "nodejs", "npm", "rsync", "tmux", "unzip", "strace", "which"]
+        "arch": ["git", "base-devel", "python-pip", "nodejs", "npm", "rsync", "tmux", "unzip", "strace", "which"],
+        "ubuntu": ["git", "build-essential", "python3-pip", "python3-venv", "rsync", "tmux", "unzip", "strace", "debianutils", "procps", "findutils", "diffutils", "patch"]
       },
       "distros": {
         "rocky9": { "drop": ["nodejs-npm"], "add": ["npm"], "modules": ["nodejs:22"] }
@@ -36,7 +40,11 @@
         { "name": "rg", "kind": "tar-bin", "version": "16.0.0",
           "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
           "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
-          "member": "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg" }
+          "member": "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg" },
+        { "name": "node", "kind": "tar-tree", "version": "22.24.0", "families": ["ubuntu"],
+          "url": "https://github.com/actions/node-versions/releases/download/22.24.0-48338058216/node-22.24.0-linux-x64.tar.gz",
+          "sha256": "b66ad78c49f585ad681043b560a050821249d567aa3a0af8b38d6b4987677506",
+          "members": ["bin", "include", "lib", "share"] }
       ],
       "checks": ["git --version", "gcc --version", "g++ --version", "make --version", "node -e \"if (parseInt(process.versions.node) < 22) process.exit(1)\"", "npm --version", "pip3 --version", "uv --version", "rg --version", "rsync --version", "tmux -V"]
     },

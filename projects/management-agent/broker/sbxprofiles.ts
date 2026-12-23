@@ -11,7 +11,7 @@
 // it should have), never a security decision (AGENTS.md rule 4: nothing that matters is parsed from a guest stream).
 //
 // Command line (used by the zsh scripts, so the rules live in one place):
-//   node sbxprofiles.ts validate | list | install <profile> <distro> | check <profile> <distro>
+//   node sbxprofiles.ts validate | list | ready <distro> | install <profile> <distro> | check <profile> <distro>
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,15 +21,19 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const PROFILES_FILE = join(HERE, "../../xcpng-migration/sandbox-profiles.json");
 export const AGW_SETUP = join(HERE, "../../xcpng-migration/scripts/agent-gw-setup.sh");
 
-export type Download = { name: string; kind: "wheel" | "tar-bin"; version: string; url: string; sha256: string; member?: string };
+export type Family = "rocky" | "arch" | "ubuntu";
+const FAMILIES: readonly string[] = ["rocky", "arch", "ubuntu"];
+/** kind: wheel (pip), tar-bin (one program, `member`, to /usr/local/bin), tar-tree (whole top folders, `members`, to /usr/local).
+ *  families: only for these; none means for all. */
+export type Download = { name: string; kind: "wheel" | "tar-bin" | "tar-tree"; version: string; url: string; sha256: string; member?: string; members?: string[]; families?: Family[] };
 export type NpmPkg = { name: string; version: string };
 /** What ONE distro has different from its family's list: packages to leave out (they must be in the list), packages to add, and dnf module
  *  streams to enable first (Rocky 9 offers newer Node.js only that way). */
 export type DistroOverride = { drop?: string[]; add?: string[]; modules?: string[] };
-export type Profile = { description?: string; inherits?: string; packages?: { rocky?: string[]; arch?: string[] }; distros?: Record<string, DistroOverride>; downloads?: Download[]; npm?: NpmPkg[]; checks?: string[] };
+export type Profile = { description?: string; inherits?: string; packages?: { [F in Family]?: string[] }; distros?: Record<string, DistroOverride>; downloads?: Download[]; npm?: NpmPkg[]; checks?: string[] };
 export type ProfilesFile = { version: number; download_hosts: string[]; profiles: Record<string, Profile> };
 /** A profile flattened for one distro family: its ancestors' items first, duplicates dropped (first one wins). */
-export type Resolved = { profile: string; distro: string; family: "rocky" | "arch"; packages: string[]; modules: string[]; downloads: Download[]; npm: NpmPkg[]; checks: string[] };
+export type Resolved = { profile: string; distro: string; family: Family; packages: string[]; modules: string[]; downloads: Download[]; npm: NpmPkg[]; checks: string[] };
 
 // The shapes every value must have. They contain no quote, space, `$`, backtick or control character, so a value can
 // never end its quoting in the generated scripts (each is single-quoted there as well).
@@ -45,9 +49,20 @@ const NPM_RE = /^(@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
+const DISTRO_NAMES = "rocky9, rocky10, arch, ubuntu2404";
 /** The distro family of a new-vm.sh distro name; null for one sandboxes do not support. */
-export function distroFamily(distro: string): "rocky" | "arch" | null {
-	return distro === "rocky9" || distro === "rocky10" ? "rocky" : distro === "arch" ? "arch" : null;
+export function distroFamily(distro: string): Family | null {
+	return distro === "rocky9" || distro === "rocky10" ? "rocky" : distro === "arch" ? "arch" : distro === "ubuntu2404" ? "ubuntu" : null;
+}
+/** The hosts a sandbox of a family gets its packages from (new-vm.sh points its repositories there). */
+const FAMILY_HOSTS: Record<Family, string[]> = { rocky: ["dl.rockylinux.org"], arch: ["geo.mirror.pkgbuild.com"], ubuntu: ["archive.ubuntu.com", "security.ubuntu.com"] };
+/** Why no sandbox of this distro can be built now, or null: without its archives on agent-gw's allow-list its first boot would fail only
+ *  after minutes, with the VM already made. */
+export function distroBlocked(distro: string, allow: string[] = defaultAllow()): string | null {
+	const family = distroFamily(distro);
+	if (!family) return `distro ${distro} is not supported for sandboxes (${DISTRO_NAMES})`;
+	const missing = FAMILY_HOSTS[family].filter((h) => !hostAllowed(h, allow));
+	return missing.length ? `${distro} sandboxes are not available: agent-gw's allow-list lacks ${missing.join(", ")} (agent-gw-setup.sh ALLOW; the owner decides)` : null;
 }
 
 /** agent-gw's allow-list, read from the ALLOW=( … ) array in agent-gw-setup.sh (it may span lines). */
@@ -81,7 +96,7 @@ export function validateProfiles(j: any, allow: string[] = defaultAllow()): stri
 		if (p.description !== undefined && (typeof p.description !== "string" || p.description.length > 300)) errs.push(`${at}: description must be text up to 300 characters`);
 		if (p.inherits !== undefined && !(typeof p.inherits === "string" && p.inherits in ps)) errs.push(`${at}: inherits an unknown profile ${JSON.stringify(p.inherits)}`);
 		for (const fam of Object.keys(p.packages ?? {})) {
-			if (fam !== "rocky" && fam !== "arch") { errs.push(`${at}: packages for unknown distro family ${fam}`); continue; }
+			if (!FAMILIES.includes(fam)) { errs.push(`${at}: packages for unknown distro family ${fam}`); continue; }
 			const list = p.packages[fam];
 			if (!Array.isArray(list)) { errs.push(`${at}: packages.${fam} must be a list`); continue; }
 			for (const x of list) if (typeof x !== "string" || !PKG_RE.test(x)) errs.push(`${at}: package ${JSON.stringify(x)} is not a plain package name`);
@@ -99,7 +114,9 @@ export function validateProfiles(j: any, allow: string[] = defaultAllow()): stri
 		for (const d of p.downloads ?? []) {
 			const dn = `${at}: download ${JSON.stringify(d?.name)}`;
 			if (!d || typeof d.name !== "string" || !DL_NAME_RE.test(d.name)) errs.push(`${dn}: name must be lower-case letters, digits, dashes`);
-			if (d?.kind !== "wheel" && d?.kind !== "tar-bin") errs.push(`${dn}: kind must be wheel or tar-bin`);
+			if (!["wheel", "tar-bin", "tar-tree"].includes(d?.kind)) errs.push(`${dn}: kind must be wheel, tar-bin or tar-tree`);
+			if (d?.families !== undefined && !(Array.isArray(d.families) && d.families.length && d.families.every((x: unknown) => FAMILIES.includes(x as string)))) errs.push(`${dn}: families must name distro families`);
+			if (d?.kind === "tar-tree" && !(Array.isArray(d.members) && d.members.length && d.members.every((x: unknown) => typeof x === "string" && /^[a-z][a-z0-9_-]{0,30}$/.test(x)))) errs.push(`${dn}: members must be plain top folders of the archive`);
 			if (typeof d?.version !== "string" || !VERSION_RE.test(d.version)) errs.push(`${dn}: version is not a plain version`);
 			if (typeof d?.url !== "string" || !d.url.startsWith("https://")) errs.push(`${dn}: url must be https`);
 			else {
@@ -140,7 +157,7 @@ export function loadProfiles(file = PROFILES_FILE): ProfilesFile {
 /** One profile flattened for a distro: the chain from the root ancestor down to the profile, first item wins. */
 export function resolveProfile(pf: ProfilesFile, profile: string, distro: string): Resolved {
 	const family = distroFamily(distro);
-	if (!family) throw new Error(`distro ${distro} is not supported for sandboxes (rocky9, rocky10, arch)`);
+	if (!family) throw new Error(`distro ${distro} is not supported for sandboxes (${DISTRO_NAMES})`);
 	if (!(profile in pf.profiles)) throw new Error(`unknown profile ${profile} (known: ${Object.keys(pf.profiles).join(", ")})`);
 	const chain: Profile[] = [];
 	for (let cur: string | undefined = profile; cur; cur = pf.profiles[cur].inherits) chain.unshift(pf.profiles[cur]);
@@ -149,7 +166,7 @@ export function resolveProfile(pf: ProfilesFile, profile: string, distro: string
 		profile, distro, family,
 		packages: uniq(chain.flatMap((p) => { const o = p.distros?.[distro]; return [...(p.packages?.[family] ?? []).filter((x) => !o?.drop?.includes(x)), ...(o?.add ?? [])]; }), (x) => x),
 		modules: uniq(chain.flatMap((p) => p.distros?.[distro]?.modules ?? []), (x) => x),
-		downloads: uniq(chain.flatMap((p) => p.downloads ?? []), (d) => d.name),
+		downloads: uniq(chain.flatMap((p) => p.downloads ?? []).filter((d) => !d.families || d.families.includes(family)), (d) => d.name),
 		npm: uniq(chain.flatMap((p) => p.npm ?? []), (n) => n.name),
 		checks: uniq(chain.flatMap((p) => p.checks ?? []), (c) => c),
 	};
@@ -157,17 +174,27 @@ export function resolveProfile(pf: ProfilesFile, profile: string, distro: string
 
 /** pip's options for a system-wide install under /usr/local, by distro. Rocky 9 has pip 21.3, which refuses the two newer options. */
 const PIP_NEW = "--break-system-packages --root-user-action=ignore --prefix /usr/local";
-const PIP_OPTIONS: Record<string, string> = { rocky9: "--prefix /usr/local" };
+const PIP_OPTIONS: Record<string, string> = { rocky9: "--prefix /usr/local",
+	// Ubuntu's Python adds "local" to any prefix itself: its default is /usr/local, and --prefix /usr/local would mean /usr/local/local.
+	ubuntu2404: "--break-system-packages --root-user-action=ignore" };
+/** apt for scripts: it asks nothing, restarts nothing (a reboot or a clone follows), waits for another apt, and a package list that cannot
+ *  be read is an error (by default apt-get goes on with the old list and says 0). */
+const APT_ENV = "export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1", APT = "apt-get -y -o DPkg::Lock::Timeout=600";
+const INSTALL: Record<Family, (pkgs: string) => string[]> = {
+	rocky: (p) => [`dnf -y install ${p}`],
+	arch: (p) => [`pacman -S --noconfirm --needed ${p}`],
+	ubuntu: (p) => [APT_ENV, `${APT} -o APT::Update::Error-Mode=any update`, `${APT} install --no-install-recommends ${p}`],
+};
 /** Single-quoted for bash. Validation already keeps quotes out of every value; this is the second layer. */
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** The install script (run as root inside the sandbox). Every step fails the script (set -e); the last line printed
  *  is PROFILE_INSTALL_OK <profile> only when everything before it succeeded. */
-export function installScript(r: Resolved, family: "rocky" | "arch" = r.family): string {
+export function installScript(r: Resolved, family: Family = r.family): string {
 	const L = ["#!/bin/bash", "set -euo pipefail", `# sandbox profile ${r.profile} (${family}), written by sbxprofiles.ts; runs as root inside the sandbox.`,
 		"export LANG=C.UTF-8", "umask 022"];
 	for (const m of r.modules) L.push(`dnf -y module enable ${sq(m)}`);
-	if (r.packages.length) L.push(family === "rocky" ? `dnf -y install ${r.packages.map(sq).join(" ")}` : `pacman -S --noconfirm --needed ${r.packages.map(sq).join(" ")}`);
+	if (r.packages.length) L.push(...INSTALL[family](r.packages.map(sq).join(" ")));
 	if (r.downloads.length) {
 		L.push('tmp=$(mktemp -d)', 'trap \'rm -rf "$tmp"\' EXIT');
 		for (const d of r.downloads) {
@@ -176,6 +203,8 @@ export function installScript(r: Resolved, family: "rocky" | "arch" = r.family):
 				`curl -fsSL --proto '=https' --retry 3 -o "$tmp"/${sq(file)} ${sq(d.url)}`,
 				`(cd "$tmp" && echo ${sq(`${d.sha256}  ${file}`)} | sha256sum -c --quiet -)`);
 			if (d.kind === "wheel") L.push(`pip3 install --quiet --no-deps --no-index ${PIP_OPTIONS[r.distro] ?? PIP_NEW} "$tmp"/${sq(file)}`);
+			// (this archive's owner numbers mean nothing here: everything becomes root's)
+			else if (d.kind === "tar-tree") L.push(`tar --no-same-owner -xzf "$tmp"/${sq(file)} -C /usr/local ${d.members!.map(sq).join(" ")}`);
 			else L.push(`tar -xzf "$tmp"/${sq(file)} -C "$tmp" ${sq(d.member!)}`, `install -m 0755 "$tmp"/${sq(d.member!)} /usr/local/bin/${sq(d.name)}`);
 		}
 	}
@@ -211,10 +240,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 	const [cmd, profile, distro] = process.argv.slice(2);
 	try {
 		if (cmd === "validate") { const e = validateProfiles(JSON.parse(readFileSync(PROFILES_FILE, "utf8"))); console.log(e.length ? e.join("\n") : "PROFILES_OK"); process.exit(e.length ? 1 : 0); }
+		if (cmd === "ready" && profile) { const why = distroBlocked(profile); console.log(why ?? "DISTRO_READY"); process.exit(why ? 1 : 0); }
 		const pf = loadProfiles();
 		if (cmd === "list") console.log(JSON.stringify(Object.fromEntries(Object.entries(pf.profiles).map(([n, p]) => [n, { inherits: p.inherits ?? null, description: p.description ?? "" }]))));
 		else if (cmd === "install" && profile && distro) process.stdout.write(installScript(resolveProfile(pf, profile, distro)));
 		else if (cmd === "check" && profile && distro) process.stdout.write(checkScript(resolveProfile(pf, profile, distro)));
-		else { console.error("usage: node sbxprofiles.ts validate | list | install <profile> <distro> | check <profile> <distro>"); process.exit(2); }
+		else { console.error("usage: node sbxprofiles.ts validate | list | ready <distro> | install <profile> <distro> | check <profile> <distro>"); process.exit(2); }
 	} catch (e) { console.error(`SBXPROFILES_FAILED ${(e as Error).message}`); process.exit(1); }
 }
