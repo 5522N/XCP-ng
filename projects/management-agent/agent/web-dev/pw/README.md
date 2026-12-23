@@ -44,8 +44,8 @@ At the phase 3 head (catch-up 1 included, run from the export described below) b
 340 s at 15, and the folder build 149 s and 145 s, with only the four `test.fail` checks failing. No check failed at any count, and the timing-sensitive checks kept the same margins at 8, 12 and 15 workers: the 60-VM frame
 work 4.0-5.1 ms against 16 ms; the idle budget 25 a minute against 30; richtext's worst reading under its 50 ms limits 37.2-38.3
 ms, and under its 150 ms limits 96.3-103.4 ms (the 150 ms reading rises a little with workers, 97 to 103 ms; the 50 ms one does
-not). A run cannot go below its longest test ("budget: Environment, band shown", 3.4
-minutes of real 60 s windows). About 0.9 GB of memory per worker.
+not). A run cannot go below its longest test (then "budget: Environment, band shown", 3.4
+minutes of real 60 s windows; since the phase 3 finish the shared page, about 3.7). About 0.9 GB of memory per worker.
 
 **12 workers is the default** (set in integration 1). Accuracy was the same at 8,
 12 and 15, and 12 is 25 % faster than 8. 15 saved only another 60 s, at 25 % more memory and more load on a machine other
@@ -75,7 +75,8 @@ node tools/parity.mjs --range ui-test.mjs:3928-4096 --pw 'ui/p3-fr-c'   # one sl
   multiset, with the names the specs declare (`playwright test --list`). It reports MISSING, SHORT, OVER, EXTRA, OUTSIDE and PORT-ONLY
   differences, and the exit code is their count.
 - The record is fixed. The modes that wrote it from old logs, or compared the old sources (`--write-baseline`, `--log`, `--static`),
-  went with the runners. A check of the record that is deliberately changed or retired is edited there by hand, in the commit that says why.
+  went with the runners. A check of the record that is deliberately changed or retired is edited there by hand, in the commit that says why,
+  together with its project's number in `counts`: the tool fails when the two differ (RECORD), so the record cannot shrink unnoticed.
 - `tools/baseline-base-142db0a.json` is the stage 1 record (1,082 entries), kept for `PORTING.md`'s line numbers.
 - The framework's per-test check `mock-up: no exceptions or console errors` is declared by every mock-up test. It counts once
   towards the total and is never OUTSIDE a slice.

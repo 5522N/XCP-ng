@@ -4,13 +4,15 @@
 //
 //   node tools/parity.mjs                                    the whole port (the gate): must end "parity: OK"
 //   node tools/parity.mjs --range <old suite>:<from>-<to> --pw 'ui/p3-'   one slice of the record (by the old line) against some specs
+//   --baseline <file>   another record (the self-test's)
 //   --list-json <file>  read a saved `playwright test --list --reporter=json` instead of running it
 //
 // THE RECORD. tools/baseline.json holds every check line a full run of the old suites printed, with its file and line: ui-test.mjs and
 // scene3d-test.mjs (deleted at the end of Atlas phase 3; git history has them, unchanged since the record's commit) and the two page
 // tests, which are still here. It is a multiset: a loop's variants count one by one ("memory (dark): …" and "memory (light): …" are two
 // names). The record is fixed: the modes that wrote it from old logs, or read the old sources, went with the runners. A check that is
-// deliberately changed or retired is edited there by hand, in the commit that says why.
+// deliberately changed or retired is edited there by hand, in the commit that says why, with its project's number in `counts`: a check
+// taken out of the specs AND the record would otherwise leave no trace.
 //
 // PLAYWRIGHT SIDE. Each test's checks are its annotations of type "check" (lib/fixtures.mjs checks(...)), read from
 // `playwright test --list --reporter=json`. At run time the fixture also enforces that exactly the declared names ran.
@@ -21,7 +23,7 @@
 // PORT-ONLY (tools/port-only.json): checks with no old counterpart, which is every check written since phase 3 Task 8. Never EXTRA or
 // OUTSIDE; in a whole-port run each must be declared exactly `count` times.
 //
-// REPORT: MISSING (never declared), SHORT (declared fewer times than printed), OVER (more; only when the slice's specs are selected
+// REPORT: RECORD (the record's entries are not as many as its `counts` say), MISSING (never declared), SHORT (declared fewer times than printed), OVER (more; only when the slice's specs are selected
 // with --pw, or no --range), EXTRA (a name neither the record nor port-only.json holds), OUTSIDE (with --range and --pw: a name of
 // another range declared in this slice's specs). Exit code: the number of differences (0 = parity for the selected slice).
 // tools/parity-selftest.mjs proves the gate fails on a dropped loop variant, a renamed check, a missing page test and a check ported
@@ -32,18 +34,17 @@ import { join, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PW = join(dirname(fileURLToPath(import.meta.url)), "..");
-const BASELINE = join(PW, "tools", "baseline.json");
 /** The old suites the record names, per Playwright project (for the report's heading). */
 const SUITES = { ui: ["ui-test.mjs", "richtext-page-test.mjs", "chartblock-page-test.mjs"], "3d": ["scene3d-test.mjs"] };
 const PER_TEST = new Set(["mock-up: no exceptions or console errors"]);
 const SELF = /^pw self-test:/;
 
 const args = process.argv.slice(2);
-const known = ["--range", "--pw", "--list-json"];
+const known = ["--range", "--pw", "--list-json", "--baseline"];
 for (let i = 0; i < args.length; i += 2) if (!known.includes(args[i]) || args[i + 1] === undefined) { console.error(`parity: unknown or incomplete option ${args[i]} (${known.join(", ")}, each with a value)`); process.exit(2); }
 const opt = (k) => { const out = []; for (let i = 0; i < args.length; i += 2) if (args[i] === k) out.push(args[i + 1]); return out; };
 const RANGES = opt("--range").map((r) => { const m = /^(.+):(\d+)-(\d+)$/.exec(r); if (!m) throw new Error(`--range file:from-to (got ${r})`); return { file: m[1], from: +m[2], to: +m[3] }; });
-const PWF = opt("--pw").map((s) => new RegExp(s)), LIST = opt("--list-json")[0];
+const PWF = opt("--pw").map((s) => new RegExp(s)), LIST = opt("--list-json")[0], BASELINE = opt("--baseline")[0] ?? join(PW, "tools", "baseline.json");
 
 // ---- Playwright side ----------------------------------------------------------------------------------------------------
 function pwChecks() {
@@ -81,6 +82,7 @@ for (const project of Object.keys(SUITES)) {
 	for (const c of pw.filter((x) => x.project === project && !SELF.test(x.name))) { bump(have, c.name); if (!haveAt.has(c.name)) haveAt.set(c.name, []); haveAt.get(c.name).push(c.where); }
 	const strict = !RANGES.length || PWF.length > 0; // with a range but no --pw filter, other packages' specs are in `have`
 	const out = []; let wantN = 0, ported = 0;
+	if (ents.length !== B.counts?.[project]) out.push(`   RECORD  tools/baseline.json holds ${ents.length} ${project} entries, its counts say ${B.counts?.[project]}: a check was taken out of (or put into) the record`);
 	for (const [n, need] of wantR) {
 		const got = have.get(n) ?? 0, perTest = PER_TEST.has(n);
 		wantN += need; ported += Math.min(got, need);
@@ -113,6 +115,6 @@ for (const project of Object.keys(SUITES)) {
 	for (const l of out) { const k = l.trim().split(" ")[0].toLowerCase(); tot.kinds[k] = (tot.kinds[k] ?? 0) + 1; }
 }
 const fmt = (x) => x.toLocaleString("en-GB");
-console.log(`parity: ${RANGES.length ? "slice" : "whole port"} ${fmt(tot.ported)} of ${fmt(tot.want)} ported, ${["missing", "short", "over", "extra", "outside", "port-only"].map((k) => `${tot.kinds[k] ?? 0} ${k}`).join(", ")}; ${tot.portOnly} port-only check(s) declared (tools/port-only.json)`);
+console.log(`parity: ${RANGES.length ? "slice" : "whole port"} ${fmt(tot.ported)} of ${fmt(tot.want)} ported, ${["record", "missing", "short", "over", "extra", "outside", "port-only"].map((k) => `${tot.kinds[k] ?? 0} ${k}`).join(", ")}; ${tot.portOnly} port-only check(s) declared (tools/port-only.json)`);
 console.log(bad ? `parity: ${bad} differences` : "parity: OK for the selected slice");
 process.exit(Math.min(bad, 255));
