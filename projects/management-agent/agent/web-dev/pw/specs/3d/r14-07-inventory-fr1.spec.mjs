@@ -37,8 +37,8 @@ const land = async (s3, js, wake = `new Event("vmh:refresh")`) => { await s3.ev(
 const WAKE = `new Event("visibilitychange")`;
 const at = (ev) => ev(`(() => { const a = document.activeElement; return a?.getClientRects().length ? a.id || a.tagName : "none"; })()`);
 
-// The labels' longer words can dissolve a fold group: its list then closes and the focus goes to the guest it held (R14-2, ruled). So the fold
-// list is tried at three sizes: the focus must never be on nothing, and at one size at least the list must stay open and hand over in full.
+// The fold list is tried at three sizes. Through both failures it must stay open on the statement at each (since 015-02 no label grows). At the
+// recovery dns-01 is a REAL new fault here, whose label is never folded: its group may dissolve, and the focus then goes to a guest (R14-2).
 for (const s of Object.keys(SURFACES)) test(`R14-5 fr1: focus, ${s}`, mockChecks(N.focus(s)), async ({ s3, check }) => {
 	test.setTimeout(150_000);
 	const { ev } = s3, count = `${REP[s]}-urgent`, note = `${REP[s]}-unread`, out = [];
@@ -50,7 +50,7 @@ for (const s of Object.keys(SURFACES)) test(`R14-5 fr1: focus, ${s}`, mockChecks
 		await land(s3, GOOD); const c = await read(), steps = [a, b, b2, c];
 		out.push({ view: view.name, full: J(steps.map((x) => x[0])) === J([count, note, note, count]) && steps.every((x) => x[1]), kept: a[0] === count && steps.every(([f, open]) => f !== "none" && f !== "BODY" && (open || s === "fold")), steps, open: o.open });
 	}
-	check(N.focus(s), out.some((x) => x.full) && out.every((x) => x.kept), J(out));
+	check(N.focus(s), out.some((x) => x.full) && out.every((x) => x.kept && x.steps[1][0] === note && x.steps[2][0] === note), J(out));
 });
 
 /** The map's dim, its focus line and whether the line's words are whole. */
@@ -160,7 +160,7 @@ test("R14-5 fr1: the verification time", mockChecks(N.verify), async ({ s3, chec
 const FEED = `[...document.querySelectorAll("#s3-changes .s3-chg")].map((e) => e.textContent.replace(/^\\d\\d:\\d\\d /, ""))`;
 test("R14-5 fr1: never collected", mockChecks(N.first), async ({ s3, check }) => {
 	test.setTimeout(90_000);
-	const { ev } = s3, MAP = `(() => { const L = [...document.querySelectorAll("#s3-labels .s3-lbl.vm")]; return { note: document.querySelector("#s3-unread").hidden ? null : document.querySelector("#s3-unread").textContent, unknown: L.filter((e) => /faults unknown/.test(e.textContent)).length, all: L.length, feed: ${FEED}, live: document.querySelector("#s3-live").textContent }; })()`;
+	const { ev } = s3, MAP = `(() => { const L = [...document.querySelectorAll("#s3-labels .s3-lbl.vm")]; return { note: document.querySelector("#s3-unread").hidden ? null : document.querySelector("#s3-unread").textContent, unknown: L.filter((e) => /faults unknown/.test(e.getAttribute("aria-label")) && !/unknown/.test(e.textContent)).length /* (015-02: in the accessible name, not drawn) */, all: L.length, feed: ${FEED}, live: document.querySelector("#s3-live").textContent }; })()`;
 	await load(s3, V0);
 	await land(s3, `window.__mock.bodyGet("/api/view/inventory", { generated_at: null, next_run: null, running: false, summary: null, vms: [] })`); const a = await ev(MAP);
 	await land(s3, `window.__mock.bodyGet("/api/view/inventory")`); const b = await ev(MAP);

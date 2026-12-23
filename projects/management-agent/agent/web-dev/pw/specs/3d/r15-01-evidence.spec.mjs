@@ -15,7 +15,7 @@ const N = {
 	clear: (c) => `015-01: an unreachable guest, then ${CASES[c]}: no clearance is announced, the same fault back is not new, and a healthy read announces one clearance`,
 	words: (c) => `015-01: an unreachable guest, then ${CASES[c]}: its label's name, tooltip row, card and the spoken summary say its faults are unknown and why, never that it has none`,
 	labels: "015-02: during a failed inventory read no map label shows the words faults unknown; its accessible name, the list row, the card and an open fold list do",
-	fold: (v) => `015-02: ${v.name}: an open fold list through a failed inventory read, a second one and the recovery: the same groups, the list open, the same focus and selection`,
+	fold: (v) => `015-02: ${v.name}: an open fold list through a failed inventory read, a second one and the recovery: every group keeps its guests, the list stays open with the same guests, focus and selection, and the recovery is exactly as before`,
 };
 const FAIL = `window.__mock.failGet("/api/view/inventory", 502)`, GOOD = `window.__mock.failGet("/api/view/inventory", 0)`, ID = uuidOf("dns-01");
 /** One read by the scene. → what was announced (the live line is emptied first, so silence reads as "") */
@@ -64,9 +64,12 @@ test("015-02: the labels' words", mockChecks(N.labels), async ({ s3, check }) =>
 for (const view of R14_VIEWS.slice(0, 3)) test(`015-02: the fold list (${view.name})`, mockChecks(N.fold(view)), async ({ s3, check }) => {
 	test.setTimeout(120_000);
 	const { ev } = s3;
-	await load(s3, view); await land(s3, ""); const o = await openSurface(s3, "fold");
+	await load(s3, view); await ev(`window.__mock.delayGet("/api/view/vm-stats", 600000)`); await s3.wait(600); // (no new reading meanwhile: a label that says "cpu 12 %" for "no sample" is shorter, and folds differently for its own reason)
+	await land(s3, ""); const o = await openSurface(s3, "fold");
 	await ev(`(document.querySelector("#s3-fold-list .s3-fold-item:last-child")?.focus(), true)`);
 	const read = () => ev(`(() => { const a = document.activeElement; return { groups: [...document.querySelectorAll("#s3-folds .s3-fold")].map((g) => g.dataset.keys.split(" ").map((k) => document.querySelector('#s3-labels [data-key="' + k + '"] .n')?.textContent).sort().join("+")).sort(), open: !document.querySelector("#s3-fold-list").hidden, list: [...document.querySelectorAll("#s3-fold-list .s3-fold-item")].map((e) => e.dataset.key), at: a?.dataset?.key ?? a?.id ?? a?.tagName, inList: Boolean(a?.closest("#s3-fold-list")), sel: window.__mock.selection()?.uuid ?? null }; })()`);
 	const a = await read(); await land(s3, FAIL); const b = await read(); await land(s3, FAIL); const b2 = await read(); await land(s3, GOOD); const c = await read();
-	check(N.fold(view), o.open && a.open && a.inList && [b, b2, c].every((x) => J(x) === J(a)), J({ same: [b, b2, c].map((x) => Object.keys(a).filter((k) => J(x[k]) !== J(a[k]))), a, b, c }));
+	// (the statement is wider than the urgent chip it replaces, and no label may lie under it: one guest beside it may fold alone meanwhile)
+	const rest = (x) => J({ ...x, groups: 0 }), kept = (x) => a.groups.every((g) => x.groups.includes(g)) && x.groups.filter((g) => !a.groups.includes(g)).every((g) => !g.includes("+")) && x.groups.length <= a.groups.length + 1;
+	check(N.fold(view), o.open && a.open && a.inList && a.sel && [b, b2, c].every((x) => rest(x) === rest(a)) && [b, b2].every(kept) && J(c) === J(a), J({ sel: a.sel, same: [b, b2, c].map((x) => Object.keys(a).filter((k) => J(x[k]) !== J(a[k]))), extra: b.groups.filter((g) => !a.groups.includes(g)), a, b, c }));
 });

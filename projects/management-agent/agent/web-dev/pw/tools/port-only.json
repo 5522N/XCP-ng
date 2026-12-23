@@ -656,13 +656,13 @@
       "name": "015-02: during a failed inventory read no map label shows the words faults unknown; its accessible name, the list row, the card and an open fold list do",
       "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" },
     { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
-      "name": "015-02: 1440 x 900 full width: an open fold list through a failed inventory read, a second one and the recovery: the same groups, the list open, the same focus and selection",
+      "name": "015-02: 1440 x 900 full width: an open fold list through a failed inventory read, a second one and the recovery: every group keeps its guests, the list stays open with the same guests, focus and selection, and the recovery is exactly as before",
       "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" },
     { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
-      "name": "015-02: 1440 x 900 dock open: an open fold list through a failed inventory read, a second one and the recovery: the same groups, the list open, the same focus and selection",
+      "name": "015-02: 1440 x 900 dock open: an open fold list through a failed inventory read, a second one and the recovery: every group keeps its guests, the list stays open with the same guests, focus and selection, and the recovery is exactly as before",
       "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" },
     { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
-      "name": "015-02: 1120 x 768: an open fold list through a failed inventory read, a second one and the recovery: the same groups, the list open, the same focus and selection",
+      "name": "015-02: 1120 x 768: an open fold list through a failed inventory read, a second one and the recovery: every group keeps its guests, the list stays open with the same guests, focus and selection, and the recovery is exactly as before",
       "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" }
   ]
 }

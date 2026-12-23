@@ -43,7 +43,7 @@ for (const view of V2) {
 			await land(s3, `${FAIL}; ${inv("dns-01")}.status = "ok"`); await land(s3, GOOD); const d = await ev(MAP);
 			const bad = (x) => x.feed.filter((f) => /cleared/.test(f)).length, says = (x, re) => x.feed.filter((f) => re.test(f)).length;
 			check(N.map(view), a.note === null && a.coral >= 2 && /urgent/.test(a.chip ?? "") && /Needing/.test(a.sum)
-				&& [b, b2].every((x) => /inventory not read · guest faults unknown/.test(x.note ?? "") && x.coral === 0 && x.faults === 0 && x.unknown === x.all && x.spoken === x.all && x.chip === null && /Guest faults unknown/.test(x.sum ?? "") && x.halted === a.halted && x.halted > 0 && x.disk === a.disk && a.disk && bad(x) === bad(a) && !/cleared/.test(x.live))
+				&& [b, b2].every((x) => /inventory not read · guest faults unknown/.test(x.note ?? "") && x.coral === 0 && x.faults === 0 && x.unknown === 0 /* (015-02: said in its accessible name, not drawn) */ && x.spoken === x.all && x.chip === null && /Guest faults unknown/.test(x.sum ?? "") && x.halted === a.halted && x.halted > 0 && x.disk === a.disk && a.disk && bad(x) === bad(a) && !/cleared/.test(x.live))
 				&& says(b2, /inventory not read/) === 1
 				&& c.note === null && c.coral === a.coral && c.faults === a.faults && c.unknown === 0 && c.chip === a.chip && c.sum === a.sum && bad(c) === bad(a) && says(c, /inventory read again/) === 1 && says(c, /unreachable|service down|security|reboot|failed|stale/) <= says(a, /unreachable|service down|security|reboot|failed|stale/) && !/unreachable|service down|security/.test(c.live)
 				&& says(d, /dns-01 issue cleared/) === 1 && bad(d) === bad(a) + 1 && [n1, n2, n3].every((n) => n === 1) && [b, b2, c, d].every((x) => x.still === a.still), J({ n: [n1, n2, n3], a, b, c, d: d.feed }));
