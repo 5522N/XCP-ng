@@ -30,7 +30,7 @@ const SEEN = `(() => { const at = (h) => new Date(Date.now() - h * 3600e3), l = 
 const vms = (f) => `window.__mock.bodyGet("/api/view/vms", ${J(MOCK_VMS.flatMap(f))})`;
 /** The list as shown: its heading, its rows, whether each is whole and on top, and where the focus is. */
 const LIST = `(() => { const l = document.querySelector("#env-urgent-list"), on = !l.hidden && l.getClientRects().length > 0, a = document.activeElement, top = (e) => { const r = e.getBoundingClientRect(), h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && (h === e || e.contains(h)); };
-	return { open: on, head: on ? l.querySelector(".env-urgent-head").textContent : null, rows: on ? [...l.querySelectorAll("button[data-id]")].map((b) => b.textContent) : [], ids: on ? [...l.querySelectorAll("button[data-id]")].map((b) => b.dataset.id) : [], whole: on && [...l.querySelectorAll("button[data-id]")].every((b) => top(b) && b.scrollWidth <= b.clientWidth + 1), at: a?.getClientRects().length ? a.id || (a.dataset.id ? "row:" + a.dataset.id : a.dataset.key ?? a.tagName) : "none" }; })()`;
+	return { open: on, head: on ? l.querySelector(".env-urgent-head").textContent : null, rows: on ? [...l.querySelectorAll("button[data-id]")].map((b) => b.textContent) : [], ids: on ? [...l.querySelectorAll("button[data-id]")].map((b) => b.dataset.id) : [], whole: on && [...l.querySelectorAll("button[data-id]")].every((b) => top(b) && b.scrollWidth <= b.clientWidth + 1), bad: on ? [...l.querySelectorAll("button[data-id]")].map((b) => { const r = b.getBoundingClientRect(), h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2); return [[r.left, r.top, r.right, r.bottom].map(Math.round), b.scrollWidth - b.clientWidth, h?.id || h?.className || h?.tagName].join(); }) : [], at: a?.getClientRects().length ? a.id || (a.dataset.id ? "row:" + a.dataset.id : a.dataset.key ?? a.tagName) : "none" }; })()`;
 const same = (x, want) => x.open && x.head === "last known urgent · not current" && J(x.rows) === J(want) && x.whole;
 const role = (ev, id) => ev(`(() => { const e = document.getElementById(${J(id)}); return { role: e.getAttribute("role"), exp: e.getAttribute("aria-expanded"), tab: e.tabIndex, name: e.getAttribute("aria-label"), title: e.title, text: e.textContent }; })()`);
 
@@ -46,7 +46,7 @@ for (const view of R14_VIEWS) {
 			await s3.key("Escape"); await wait(200); const esc = await ev(LIST);
 			await s3.key("Enter"); await wait(250); const b = await ev(LIST); await land(s3, ""); const b2 = await ev(LIST);
 			await land(s3, GOOD); const c = await ev(LIST);
-			check(N.list(view), o.open && st.role === "button" && st.exp === "false" && st.tab === 0 && /last known urgent/.test(st.name ?? "") && hit && [a, b, b2].every((x) => same(x, want) && /^row:/.test(x.at)) && !esc.open && esc.at === "s3-card-unread" && !c.open && c.at === "s3-card-urgent" && (await isOpen(ev, "lane")), J({ want, st, hit, a, esc: esc.at, b: b.at, b2: [b2.open, b2.at], c: [c.open, c.at] }));
+			check(N.list(view), o.open && st.role === "button" && st.exp === "false" && st.tab === 0 && /last known urgent/.test(st.name ?? "") && hit && [a, b, b2].every((x) => same(x, want) && /^row:/.test(x.at)) && !esc.open && esc.at === "s3-card-unread" && !c.open && c.at === "s3-card-urgent" && (await isOpen(ev, "lane")), J({ a, esc: [esc.open, esc.at], b: [b.whole, b.at], b2: [b2.open, b2.whole, b2.at], c: [c.open, c.at], hit, want, st }));
 		});
 	});
 }
@@ -83,7 +83,7 @@ test("R16: nothing urgent", mockChecks(N.none), async ({ s3, check }) => {
 	const re = await ev(`(() => { const d = new Date(Date.now() - 2 * 3600e3); return d.toLocaleTimeString("en-GB").slice(0, 5); })()`);
 	await land(s3, FAIL); const st = await role(ev, "s3-unread"), sum = await ev(`document.querySelector("#s3-summary").textContent`); await click(s3, "#s3-unread"); const l = await ev(LIST);
 	await ev(`(document.querySelector("#s3-stage").focus(), true)`); await s3.key("v"); await wait(900); const strip = await ev(`document.querySelector("#env-strip").innerText`), sr = await role(ev, "env-strip-unread");
-	const ok = (x) => new RegExp(`none urgent at the last read, (\\\\d+ \\\\w+ )?${re}`, "i").test(x);
+	const ok = (x) => new RegExp(`none urgent at the last read, (\\d+ \\w+ )?${re}`, "i").test(x);
 	check(N.none, st.role === null && st.tab === -1 && ok(st.title) && ok(sum) && ok(strip) && sr.role === null && !l.open, J({ re, st, strip, sum: /[^.]*last read[^.]*/i.exec(sum)?.[0], l: l.open }));
 });
 test("R16: loaded during the failure", mockChecks(N.loaded), async ({ s3, check }) => {
@@ -101,7 +101,7 @@ test("R16: the strip", mockChecks(N.strip), async ({ s3, check }) => {
 	await fresh(s3, V0, "#theme=dark&tab=environment&band=collapsed", { frame: false }); await wait(1000); const want = await ev(SEEN); await land(s3, "", WAKE); await land(s3, FAIL, WAKE);
 	const st = await role(ev, "env-strip-unread"), hit = await click(s3, "#env-strip-unread"), a = await ev(LIST), exp = await role(ev, "env-strip-unread"); await s3.key("Escape"); await wait(200); const esc = await ev(LIST); await s3.key(" "); await wait(250); const b = await ev(LIST);
 	await land(s3, GOOD, WAKE); const c = await ev(LIST), inStrip = await ev(`Boolean(document.activeElement?.closest("#env-strip"))`);
-	check(N.strip, st.role === "button" && !/\d/.test(st.text) && hit && exp.exp === "true" && same(a, want) && !esc.open && esc.at === "env-strip-unread" && same(b, want) && /^row:/.test(b.at) && !c.open && inStrip, J({ st, hit, exp: exp.exp, a, esc: esc.at, b: b.at, c: [c.open, c.at] }));
+	check(N.strip, st.role === "button" && !/\d/.test(st.text) && hit && exp.exp === "true" && same(a, want) && !esc.open && esc.at === "env-strip-unread" && same(b, want) && /^row:/.test(b.at) && !c.open && inStrip, J({ a, hit, exp: exp.exp, esc: esc.at, b: b.at, c: [c.open, c.at], st }));
 });
 test("R16: all of them gone", mockChecks(N.last), async ({ s3, check }) => {
 	test.setTimeout(60_000);
