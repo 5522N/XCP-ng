@@ -14,7 +14,7 @@ no() { echo "FAIL $1: ${2:-}"; fails=$((fails + 1)); return 0; }
 # A root as Ubuntu 24.04's cloud image has it (read from the real image, 2026-12-23).
 fresh() {
   \rm -rf $tmp/r $tmp/b; mkdir -p $tmp/b
-  mkdir -p $tmp/r/{sys/module/apparmor/parameters,sys/kernel/security/apparmor,proc/sys/kernel,usr/lib/sysctl.d,etc/sysctl.d,etc/apparmor.d/disable,boot/grub}
+  mkdir -p $tmp/r/{sys/module/apparmor/parameters,sys/kernel/security/apparmor,proc/sys/kernel,usr/lib/sysctl.d,var/lib/dpkg/info,etc/sysctl.d,etc/apparmor.d/disable,boot/grub}
   echo Y > $tmp/r/sys/module/apparmor/parameters/enabled
   echo enforce > $tmp/r/sys/module/apparmor/parameters/mode
   echo "/usr/bin/man (enforce)" > $tmp/r/sys/kernel/security/apparmor/profiles
@@ -24,6 +24,8 @@ fresh() {
   echo "kernel.printk = 4 4 1 7" > $tmp/r/etc/sysctl.d/10-console-messages.conf
   echo "	linux	/vmlinuz-6.8.0-160-generic root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0" > $tmp/r/boot/grub/grub.cfg
   ln -s vmlinuz-6.8.0-160-generic $tmp/r/boot/vmlinuz
+  for p in apparmor linux-image-6.8.0-{155,160}-generic; do echo "0123 usr/x" > $tmp/r/var/lib/dpkg/info/$p.md5sums; done
+  echo "net.ipv4.conf.*.rp_filter = 2" > $tmp/r/usr/lib/sysctl.d/50-default.conf   # a pattern that cannot reach the key
   print -l '#!/bin/sh' 'echo 6.8.0-155-generic' > $tmp/b/uname
   print -l '#!/bin/sh' 'case $1 in is-enabled) echo enabled;; is-active) echo active;; esac' > $tmp/b/systemctl
   print -l '#!/bin/sh' 'printf "ii  linux-image-6.8.0-155-generic\nii  linux-image-6.8.0-160-generic\nii  linux-image-virtual\nun  linux-image-unsigned-6.8.0-160-generic\n"' > $tmp/b/dpkg-query
@@ -54,10 +56,26 @@ fresh; echo "root=x apparmor=0" > $r/proc/cmdline; refused "AppArmor off on the 
 fresh; echo "	linux /vmlinuz-6.8.0-160-generic root=x lsm=yama" >> $r/boot/grub/grub.cfg; refused "another security module list at the next boot" "grub.cfg"
 fresh; print -l '#!/bin/sh' 'echo 7.1.0-custom' > $tmp/b/uname; refused "a kernel that is not Ubuntu's stock one" "7.1.0-custom"
 fresh; ln -sfh vmlinuz-7.1.0-custom $r/boot/vmlinuz; refused "another kernel at the next boot" "7.1.0-custom"
-fresh; print -l '#!/bin/sh' 'printf "ii  linux-image-6.8.0-155-generic\nii  linux-image-6.17.0-9-oem\n"' > $tmp/b/dpkg-query; refused "another kernel package" "6.17.0-9-oem"
-fresh; print -l '#!/bin/sh' 'echo "??5?????? c /etc/apparmor.d/abstractions/base"; exit 1' > $tmp/b/dpkg; refused "a changed file of the apparmor package" "abstractions/base"
-fresh; print -l '#!/bin/sh' 'echo "missing     /usr/share/doc/apparmor/README"; exit 1' > $tmp/b/dpkg; run
+fresh; print -l '#!/bin/sh' 'printf "ii  linux-image-6.8.0-155-generic\nii  linux-image-6.8.0-160-generic\nii  linux-image-6.17.0-9-oem\n"' > $tmp/b/dpkg-query; refused "another kernel package" "6.17.0-9-oem"
+fresh; print -l '#!/bin/sh' 'echo "??5?????? c /etc/apparmor.d/abstractions/base"' > $tmp/b/dpkg; refused "a changed file of the apparmor package" "abstractions/base"
+fresh; print -l '#!/bin/sh' 'echo "missing     /usr/share/doc/apparmor/README"' > $tmp/b/dpkg; run
 (( rc == 0 )) && ok "a missing manual or doc file is no difference" || no "a missing manual or doc file is no difference" $out
+
+# A read that fails is a refusal, always (review of 2026-12-23, I2: each of the first six used to pass).
+fresh; print -l '#!/bin/sh' 'exit 2' > $tmp/b/dpkg-query; refused "the list of kernels cannot be read" "kernel packages cannot be read"
+fresh; print -l '#!/bin/sh' 'exit 2' > $tmp/b/dpkg; refused "dpkg cannot verify" "dpkg --verify failed"
+fresh; \rm -f $r/proc/cmdline; refused "no kernel command line to read" "command line cannot be read"
+fresh; echo "set default=0" > $r/boot/grub/grub.cfg; refused "grub.cfg without a kernel line" "grub.cfg names no kernel"
+fresh; echo "	linux /vmlinuz-6.8.0-160-generic root=x sysctl.kernel.apparmor_restrict_unprivileged_userns=0" >> $r/boot/grub/grub.cfg; refused "the restriction switched off on the next boot's command line" "grub.cfg*security"
+for pat in '*.apparmor_restrict_unprivileged_userns' 'k*/apparmor_restrict_*' '*'; do fresh; echo "$pat = 0" > $r/etc/sysctl.d/60-any.conf; refused "a pattern that does not start with kernel ($pat)" "60-any.conf"; done
+fresh; echo "root=x sysctl.kernel/apparmor_restrict_unprivileged_userns=0" > $r/proc/cmdline; refused "the same on the running kernel's command line" "command line"
+fresh; print -l '#!/bin/sh' 'printf "ii  linux-image-virtual\n"' > $tmp/b/dpkg-query; refused "a running kernel that no package owns" "no installed package*155"
+fresh; print -l '#!/bin/sh' 'echo "missing     /usr/share/doc/apparmor/README"; exit 1' > $tmp/b/dpkg; refused "dpkg fails after a harmless line" "dpkg --verify failed"
+fresh; \rm -f $r/var/lib/dpkg/info/apparmor.md5sums; refused "no recorded checksums to verify against" "checksums*apparmor"
+fresh; \rm -f $r/boot/grub/grub.cfg; refused "no grub.cfg" "grub.cfg cannot be read"
+fresh; : > $r/etc/sysctl.d/10-apparmor.conf; refused "an empty file that hides Ubuntu's own" "hides"
+fresh; chmod 000 $r/etc/sysctl.d/10-console-messages.conf; refused "a sysctl file that cannot be read" "10-console-messages.conf cannot be read"
+fresh; chmod 000 $r/etc/apparmor.d/disable; refused "a profile folder that cannot be read" "disable cannot be read"; chmod 755 $r/etc/apparmor.d/disable
 
 # No script of ours may write either setting: only the check (and this test) may name them.
 hits=$(cd $here/../../.. && git grep -lE 'apparmor_restrict_unprivileged_userns|apparmor=0|aa-(disable|complain|teardown)' -- projects/xcpng-migration projects/management-agent ':!*ubuntu-defaults-check*')
