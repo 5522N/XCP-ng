@@ -32,6 +32,29 @@ const sample = (o = {}, ageMs = 30_000) => ({ at: NOW - ageMs, cpu: null, tx: nu
 if (LOOK) {
 	check("METRICS: exactly cpu, mem, netrx, diskw in the chooser's order", J(METRICS) === J(["cpu", "mem", "netrx", "diskw"]), J(METRICS));
 
+	// ---- 015-01: what a guest's new entry says about its last known issue (issueStep) ------------------------------------------------
+	const iss = LOOK.issueStep;
+	if (!fn(iss)) check("015-01: issueStep is there", false, "missing");
+	else {
+		const unread = () => buildRow(vm("web-01"), undefined, "not read"), missing = () => buildRow(vm("web-01"), undefined);
+		const un = { status: "unreachable", patch: null, units: { watched: [], failed: [] } }, skip = (o = {}) => row("web-01", {}, { status: "skipped", skipped_why: "not running", collected_at: null, stale: true, patch: { pending: null, security: null, reboot_needed: null }, units: { watched: [], failed: [] }, ...o });
+		const good = (o = {}) => row("web-01", {}, { os: { kernel_current: true }, patch: { pending: 0, security: 0, reboot_needed: false, monthly: { result: "ok" } }, units: { failed: [], watched: [{ unit: "nginx.service", active: "active" }] }, ...o });
+		/** Each step's words, from a first row that is only the baseline. */
+		const run = (...rows) => { let k; return rows.map((r) => { const x = iss(k, r); k = x.known; return x.say; }); };
+		const is = (name, got, want) => check(`015-01: ${name}`, J(got) === J(want), J(got));
+		is("unreachable, missing, unreachable, healthy: one clearance", run(good(), row("web-01", {}, un), missing(), row("web-01", {}, un), good(), good()), [null, "unreachable", null, null, "cleared", null]);
+		is("unreachable, unread twice, skipped with and without last_ok, healthy: one clearance", run(good(), row("web-01", {}, un), unread(), unread(), skip(), skip({ last_ok: good().inv }), good()), [null, "unreachable", null, null, null, null, "cleared"]);
+		is("a healthy but stale entry clears nothing but is itself said", run(row("web-01", {}, un), good({ stale: true }), good()), [null, "stale", "cleared"]);
+		is("a service down: a read without its unit clears nothing, one with it active does", run(good({ units: { failed: [], watched: [{ unit: "nginx.service", active: "failed" }] } }), good({ units: { failed: [], watched: [] } }), good()), [null, null, "cleared"]);
+		is("security updates: a count that is unknown clears nothing", run(good({ patch: { security: 2, reboot_needed: false } }), good({ status: "incomplete", patch: { security: null, reboot_needed: false } }), good()), [null, null, "cleared"]);
+		is("a reboot or a kernel behind: each needs its own answer", run(good({ os: { kernel_current: false } }), good({ os: { kernel_current: null } }), good()), [null, null, "cleared"]);
+		is("a failed unit: only a whole read clears it", run(good({ units: { failed: ["x.service"], watched: [] } }), good({ status: "incomplete" }), good()), [null, null, "cleared"]);
+		is("a failed patch run: a new month with no result clears nothing", run(good({ patch: { security: 0, reboot_needed: false, monthly: { result: "failed" } } }), good({ patch: { security: 0, reboot_needed: false, monthly: { result: null } } }), good()), [null, null, "cleared"]);
+		is("one fault to another: the new one is said, and the old one needs its own evidence", run(good({ units: { failed: [], watched: [{ unit: "nginx.service", active: "failed" }] } }), good({ patch: { security: 1, reboot_needed: false }, units: { failed: [], watched: [] } }), good({ units: { failed: [], watched: [] } }), good()), [null, "security", null, "cleared"]);
+		is("old figures of a skipped guest are no new fault", run(row("web-01", {}, un), skip({ last_ok: good({ patch: { security: 3, reboot_needed: false } }).inv }), good()), [null, null, "cleared"]);
+		is("a guest first seen skipped: its first fault is said; first seen unread: it is not", [run(skip(), row("web-01", {}, un))[1], run(unread(), row("web-01", {}, un))[1]], ["unreachable", null]);
+	}
+
 	// ---- blockState (R9-D) ----------------------------------------------------------------------------------------------------------
 	const plain = row("web-01");
 	const zero = blockState(plain, sample({ cpu: 0 }), NOW);
