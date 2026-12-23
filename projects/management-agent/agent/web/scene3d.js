@@ -2043,7 +2043,7 @@ function placeAll(g) {
 		if (want) {
 			if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; b._alts = null; }
 			// (015-02) while the inventory is not read a guest's label keeps the ROOM and the RANK its last known fault gave it (nothing is drawn or
-			// said of that fault), so a failed read moves no label, folds no other guest and closes no open list; at recovery it is as it was
+			// said of that fault), so the labels' own state folds no guest and closes no open list (a guest beside the wider statement may still give way)
 			const blind = b.classList.contains("unread"); // (the label's own state: a frame between the read and the labels' rebuild changes nothing)
 			if (isVm && !blind) b._known = { w: b._w, fault: b.classList.contains("lvl-fault"), attention: b.classList.contains("lvl-attention") };
 			const was = isVm && blind ? b._known : null; if (was) b._w = Math.max(b._w, was.w);
