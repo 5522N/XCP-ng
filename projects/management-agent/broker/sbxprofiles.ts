@@ -23,15 +23,19 @@ export const AGW_SETUP = join(HERE, "../../xcpng-migration/scripts/agent-gw-setu
 
 export type Download = { name: string; kind: "wheel" | "tar-bin"; version: string; url: string; sha256: string; member?: string };
 export type NpmPkg = { name: string; version: string };
-export type Profile = { description?: string; inherits?: string; packages?: { rocky?: string[]; arch?: string[] }; downloads?: Download[]; npm?: NpmPkg[]; checks?: string[] };
+/** What ONE distro has different from its family's list: packages to leave out (they must be in the list), packages to add, and dnf module
+ *  streams to enable first (Rocky 9 offers newer Node.js only that way). */
+export type DistroOverride = { drop?: string[]; add?: string[]; modules?: string[] };
+export type Profile = { description?: string; inherits?: string; packages?: { rocky?: string[]; arch?: string[] }; distros?: Record<string, DistroOverride>; downloads?: Download[]; npm?: NpmPkg[]; checks?: string[] };
 export type ProfilesFile = { version: number; download_hosts: string[]; profiles: Record<string, Profile> };
 /** A profile flattened for one distro family: its ancestors' items first, duplicates dropped (first one wins). */
-export type Resolved = { profile: string; family: "rocky" | "arch"; packages: string[]; downloads: Download[]; npm: NpmPkg[]; checks: string[] };
+export type Resolved = { profile: string; distro: string; family: "rocky" | "arch"; packages: string[]; modules: string[]; downloads: Download[]; npm: NpmPkg[]; checks: string[] };
 
 // The shapes every value must have. They contain no quote, space, `$`, backtick or control character, so a value can
 // never end its quoting in the generated scripts (each is single-quoted there as well).
 const PROFILE_RE = /^[a-z][a-z0-9-]{1,30}$/;
 const PKG_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$/;
+const MODULE_RE = /^[a-z0-9][a-z0-9_-]{0,40}:[A-Za-z0-9][A-Za-z0-9._-]{0,20}$/;
 const DL_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/;
 const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$/;
 const URL_RE = /^https:\/\/([a-z0-9.-]+)\/[A-Za-z0-9._~%/+-]+$/;
@@ -81,6 +85,16 @@ export function validateProfiles(j: any, allow: string[] = defaultAllow()): stri
 			const list = p.packages[fam];
 			if (!Array.isArray(list)) { errs.push(`${at}: packages.${fam} must be a list`); continue; }
 			for (const x of list) if (typeof x !== "string" || !PKG_RE.test(x)) errs.push(`${at}: package ${JSON.stringify(x)} is not a plain package name`);
+		}
+		for (const [distro, o] of Object.entries<any>(p.distros ?? {})) {
+			const fam = distroFamily(distro), dat = `${at}: distros.${distro}`;
+			if (!fam) { errs.push(`${at}: override for unknown distro ${distro}`); continue; }
+			for (const k of ["drop", "add", "modules"]) if (o?.[k] !== undefined && !Array.isArray(o[k])) errs.push(`${dat}.${k} must be a list`);
+			const l = (k: string): unknown[] => (Array.isArray(o?.[k]) ? o[k] : []);
+			for (const x of [...l("drop"), ...l("add")]) if (typeof x !== "string" || !PKG_RE.test(x)) errs.push(`${dat}: package ${JSON.stringify(x)} is not a plain package name`);
+			// A name that is not in this profile's own list is a mistake in one of the two: the install would still ask for the wrong package.
+			for (const x of l("drop")) if (!(p.packages?.[fam] ?? []).includes(x)) errs.push(`${dat} drops ${x}, which packages.${fam} does not have`);
+			for (const x of l("modules")) if (fam !== "rocky" || typeof x !== "string" || !MODULE_RE.test(x)) errs.push(`${dat}: module ${JSON.stringify(x)} must be name:stream, on a dnf distro`);
 		}
 		for (const d of p.downloads ?? []) {
 			const dn = `${at}: download ${JSON.stringify(d?.name)}`;
@@ -132,14 +146,18 @@ export function resolveProfile(pf: ProfilesFile, profile: string, distro: string
 	for (let cur: string | undefined = profile; cur; cur = pf.profiles[cur].inherits) chain.unshift(pf.profiles[cur]);
 	const uniq = <T,>(xs: T[], key: (x: T) => string) => { const s = new Set<string>(); return xs.filter((x) => (s.has(key(x)) ? false : (s.add(key(x)), true))); };
 	return {
-		profile, family,
-		packages: uniq(chain.flatMap((p) => p.packages?.[family] ?? []), (x) => x),
+		profile, distro, family,
+		packages: uniq(chain.flatMap((p) => { const o = p.distros?.[distro]; return [...(p.packages?.[family] ?? []).filter((x) => !o?.drop?.includes(x)), ...(o?.add ?? [])]; }), (x) => x),
+		modules: uniq(chain.flatMap((p) => p.distros?.[distro]?.modules ?? []), (x) => x),
 		downloads: uniq(chain.flatMap((p) => p.downloads ?? []), (d) => d.name),
 		npm: uniq(chain.flatMap((p) => p.npm ?? []), (n) => n.name),
 		checks: uniq(chain.flatMap((p) => p.checks ?? []), (c) => c),
 	};
 }
 
+/** pip's options for a system-wide install under /usr/local, by distro. Rocky 9 has pip 21.3, which refuses the two newer options. */
+const PIP_NEW = "--break-system-packages --root-user-action=ignore --prefix /usr/local";
+const PIP_OPTIONS: Record<string, string> = { rocky9: "--prefix /usr/local" };
 /** Single-quoted for bash. Validation already keeps quotes out of every value; this is the second layer. */
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -148,6 +166,7 @@ const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 export function installScript(r: Resolved, family: "rocky" | "arch" = r.family): string {
 	const L = ["#!/bin/bash", "set -euo pipefail", `# sandbox profile ${r.profile} (${family}), written by sbxprofiles.ts; runs as root inside the sandbox.`,
 		"export LANG=C.UTF-8", "umask 022"];
+	for (const m of r.modules) L.push(`dnf -y module enable ${sq(m)}`);
 	if (r.packages.length) L.push(family === "rocky" ? `dnf -y install ${r.packages.map(sq).join(" ")}` : `pacman -S --noconfirm --needed ${r.packages.map(sq).join(" ")}`);
 	if (r.downloads.length) {
 		L.push('tmp=$(mktemp -d)', 'trap \'rm -rf "$tmp"\' EXIT');
@@ -156,7 +175,7 @@ export function installScript(r: Resolved, family: "rocky" | "arch" = r.family):
 			L.push(`# ${d.name} ${d.version}: fetched, then its SHA-256 checked before it is used`,
 				`curl -fsSL --proto '=https' --retry 3 -o "$tmp"/${sq(file)} ${sq(d.url)}`,
 				`(cd "$tmp" && echo ${sq(`${d.sha256}  ${file}`)} | sha256sum -c --quiet -)`);
-			if (d.kind === "wheel") L.push(`pip3 install --quiet --no-deps --no-index --break-system-packages --root-user-action=ignore --prefix /usr/local "$tmp"/${sq(file)}`);
+			if (d.kind === "wheel") L.push(`pip3 install --quiet --no-deps --no-index ${PIP_OPTIONS[r.distro] ?? PIP_NEW} "$tmp"/${sq(file)}`);
 			else L.push(`tar -xzf "$tmp"/${sq(file)} -C "$tmp" ${sq(d.member!)}`, `install -m 0755 "$tmp"/${sq(d.member!)} /usr/local/bin/${sq(d.name)}`);
 		}
 	}

@@ -21,6 +21,21 @@ export function sbxProfilesSelftest(check: Check, scriptsDir: string): void {
 	try { resolveProfile(pf, "nope", "rocky10"); } catch (e) { threw = String((e as Error).message); }
 	check("sbx profiles: an unknown profile is refused by name", /unknown profile/.test(threw), threw);
 
+	// 1b. Every distro with every profile: only its own package names (read from the archives' public metadata, 2026-12-23), one Node
+	// major version, and pip options its pip knows. Rocky 9 has no nodejs-npm (its npm is "npm", Node 22 is a module stream).
+	const line = (p: string, d: string, re: RegExp) => installScript(resolveProfile(pf, p, d)).split("\n").find((l) => re.test(l)) ?? "";
+	for (const p of ["base", "dev", "harness"]) {
+		const dnf9 = line(p, "rocky9", /^dnf -y install/), dnf10 = line(p, "rocky10", /^dnf -y install/), mod = line(p, "rocky9", /module enable/), node = p !== "base";
+		check(`sbx profiles: ${p} on Rocky 9: npm, not nodejs-npm, and Node 22 from its stream before the install`, dnf9 !== "" && !dnf9.includes("nodejs-npm") && dnf9.includes("'npm'") === node && (mod === "dnf -y module enable 'nodejs:22'") === node, `${mod} / ${dnf9}`);
+		check(`sbx profiles: ${p} on Rocky 10: as before, no stream`, dnf10.includes("'nodejs-npm'") === node && !dnf10.includes("'npm'") && line(p, "rocky10", /module/) === "", dnf10);
+		check(`sbx profiles: ${p}: Rocky 9 and 10 differ in nothing else`, JSON.stringify(resolveProfile(pf, p, "rocky9").packages.filter((x) => x !== "npm")) === JSON.stringify(resolveProfile(pf, p, "rocky10").packages.filter((x) => x !== "nodejs-npm")));
+	}
+	const s9 = installScript(resolveProfile(pf, "dev", "rocky9")), at = (x: string) => s9.indexOf(x);
+	check("sbx profiles: Rocky 9: the stream is enabled before the packages are installed", at("dnf -y module enable") > 0 && at("dnf -y module enable") < at("dnf -y install"));
+	check("sbx profiles: Rocky 9's pip 21 gets no option it does not know; the others keep theirs", !/break-system-packages|root-user-action/.test(s9) && /--prefix \/usr\/local /.test(line("dev", "rocky9", /^pip3/))
+		&& ["rocky10", "arch"].every((d) => line("dev", d, /^pip3/).startsWith("pip3 install --quiet --no-deps --no-index --break-system-packages --root-user-action=ignore --prefix /usr/local ")));
+	check("sbx profiles: the dev checks ask for Node 22 or newer", resolveProfile(pf, "dev", "rocky9").checks.some((c) => /^node -e .*< 22/.test(c)));
+
 	// 2. The download hosts are on agent-gw's allow-list (a name allows its subdomains there).
 	const allow = allowListFrom(readFileSync(join(scriptsDir, "agent-gw-setup.sh"), "utf8"));
 	check("sbx profiles: agent-gw's allow-list read from agent-gw-setup.sh", allow.includes("github.com") && allow.includes("registry.npmjs.org"), allow.join(" "));
@@ -37,6 +52,11 @@ export function sbxProfilesSelftest(check: Check, scriptsDir: string): void {
 	bad("unknown parent", (j) => { j.profiles.dev.inherits = "ghost"; }, /inherits/);
 	bad("inheritance cycle", (j) => { j.profiles.base.inherits = "harness"; }, /cycle/);
 	bad("shell characters in a package", (j) => { j.profiles.dev.packages.rocky.push("git;reboot"); }, /package/);
+	bad("a distro override that drops a package the profile does not have", (j) => { ((j.profiles.dev.distros ??= {}).rocky9 ??= { drop: [], add: [], modules: [] }).drop.push("nosuch"); }, /drops nosuch/);
+	bad("an override for an unknown distro", (j) => { (j.profiles.dev.distros ??= {}).rocky8 = { add: ["npm"] }; }, /unknown distro rocky8/);
+	bad("shell characters in an added package", (j) => { ((j.profiles.dev.distros ??= {}).rocky9 ??= { drop: [], add: [], modules: [] }).add.push("npm;reboot"); }, /package/);
+	bad("shell characters in a module stream", (j) => { ((j.profiles.dev.distros ??= {}).rocky9 ??= { drop: [], add: [], modules: [] }).modules.push("nodejs:22;id"); }, /module/);
+	bad("a module stream outside dnf", (j) => { (j.profiles.dev.distros ??= {}).arch = { modules: ["nodejs:22"] }; }, /module/);
 	bad("download from a host not listed", (j) => { j.profiles.dev.downloads[0].url = "https://example.com/uv.whl"; }, /host/);
 	bad("plain http download", (j) => { j.profiles.dev.downloads[0].url = "http://github.com/x.tar.gz"; }, /https/);
 	bad("short SHA-256", (j) => { j.profiles.dev.downloads[0].sha256 = "abc"; }, /sha256/);
