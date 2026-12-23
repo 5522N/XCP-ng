@@ -54,12 +54,13 @@ agents share; the richtext 150 ms readings were highest there. On the phase
 
 ## One shared page
 
-Every spec starts each test on a fresh page, except `specs/3d/shared-page.spec.mjs`. It drives one page through a long session with no
+Every spec starts each test on a fresh page, except `specs/3d/a0-shared-page.spec.mjs`. It drives one page through a long session with no
 reload: a lane, connections, Layers with a comparison, the list, a filter set in Fleet, the dock, site data taken away, failed fleet and
 inventory reads, and ten returns to the scene from the other views. It is there to catch what one feature leaves behind for the next.
 After each step the whole page is compared with the step before, except for the fields that step names. A new feature that adds a
 lasting state (a mode, a panel, a stored choice) belongs in its `SNAP` and gets a step. It runs twice, with site data working and with
-site data blocked from the start, and takes about 3.7 minutes.
+site data blocked from the start, and takes about 3.7 minutes. Its two tests are the longest in the suite, and tests are
+queued by file name: `a0-` puts them at the head of the 3d project, so that the others run beside them instead of leaving them for last.
 
 ## The parity gate
 

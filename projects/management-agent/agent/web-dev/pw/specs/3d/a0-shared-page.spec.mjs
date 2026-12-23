@@ -1,10 +1,13 @@
-// shared-page.spec.mjs: Atlas phase 3 finish. ONE page, one long session, no reload: does what one feature leaves behind break the next?
+// a0-shared-page.spec.mjs: Atlas phase 3 finish. ONE page, one long session, no reload: does what one feature leaves behind break the next?
 // The old CDP runners (ui-test.mjs, scene3d-test.mjs; in git history) ran hundreds of checks on one page and so met this now and then;
 // every other spec here starts on a fresh page and cannot. PORT-ONLY checks (tools/port-only.json).
 //
 // It is in the 3d project because the sequence needs the scene drawn by a real GPU context, and because that project also runs on the
 // --folder build. The other views are visited in it too (each departure from the scene goes to another one), so the ui project, which
 // draws in software, has no copy.
+//
+// The name starts with a0 so that it is queued FIRST in its project: its two tests take about 3.7 minutes each, and queued late they
+// ran on alone at the end (about 210 s more for the whole run).
 //
 // HOW A LEAK IS CAUGHT
 //   SNAP   everything the owner could notice as "still on": the view, band, dock, focus modes and their dim, Layers and its pair, every
