@@ -332,7 +332,7 @@ html[data-motion="off"] .s3-plate { transition: none; }
 .s3-list-table td.pw.paused::before, .s3-list-table td.pw.suspended::before { background: var(--warning); }
 .s3-list-table td.is { text-transform: uppercase; letter-spacing: 0.04em; font-size: 9.5px; }
 .s3-list-table td.is.none { color: var(--muted); }
-.s3-list-table td.is.lvl-fault { color: var(--error-text); } .s3-list-table td.is.lvl-attention { color: var(--warning-text); } .s3-list-table td.is.lvl-muted { color: var(--muted); }
+.s3-list-table td.is.lvl-fault { color: var(--error-text); } .s3-list-table td.is.lvl-attention { color: var(--warning-text); } .s3-list-table td.is.lvl-muted { color: var(--muted); white-space: normal; } /* (015-01: why nothing is known is a phrase; it wraps, never past the list's edge) */
 .s3-list-empty { margin: 0; }
 .s3-list-empty[hidden] { display: none; }
 

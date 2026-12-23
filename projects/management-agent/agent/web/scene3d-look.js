@@ -65,63 +65,79 @@ export function issueOf(r) {
 	return null;
 }
 
+/** (015-01) A broker's skip reason, cut to its short form: the detail after a colon or in brackets goes. */
+const shortWhy = (why) => String(why ?? "skipped").split(/:| \(/)[0];
 /**
- * (015-01) Why nothing current is known of a guest's faults, in short words, or null when its own inventory entry is a real answer (a read
- * that worked, or one that failed on this guest, which is itself a fault): the whole inventory was not read, it holds no entry for the
- * guest, or the broker skipped the guest (halted, being patched, a sandbox, not collected yet). No issue then does not mean no fault.
+ * (015-01) Why nothing current is known of a guest's faults, or null when its own inventory entry is a real answer (a read that worked, or one
+ * that failed on this guest, which is itself a fault): the whole inventory was not read, it holds no entry for the guest, or the broker
+ * skipped the guest (halted, being patched, not collected yet; a sandbox by design). No issue then does not mean no fault.
+ * @returns {{ short: string, words: string, design: boolean } | null}  short: for a figure's place ("skipped"); words: the whole statement
  */
-export function uncheckedWords(r) {
-	if (r?.unread) return `inventory ${r.unread}`;
-	if (!r?.inv) return "not collected";
-	return r.inv.status === "skipped" ? `skipped: ${String(r.inv.skipped_why ?? "no reason given").split(":")[0]}` : null;
+export function unchecked(r) {
+	if (r?.unread) return { short: r.unread, words: "faults unknown", design: false };
+	if (r?.sandbox && (!r.inv || r.inv.status === "skipped")) return { short: "not inventoried", words: "not inventoried (sandbox)", design: true };
+	if (!r?.inv) return { short: "not collected", words: "faults unknown (not collected)", design: false };
+	return r.inv.status === "skipped" ? { short: "skipped", words: `faults unknown (${shortWhy(r.inv.skipped_why)})`, design: false } : null;
 }
-/** Which inventory parts the issue a row shows (issueOf) came from; "watched:<unit>" names the unit. */
+/** (015-01) A read that worked can still lack a part (the broker's null; a read cut short): the parts not read, by name. A part the guest's
+ *  system never gives is not one of them: pacman and Windows Update carry no security count, Windows no kernel answer. */
+export function unreadParts(r) {
+	const e = r?.inv, m = e?.patch?.manager;
+	if (!e || unchecked(r) || (e.status !== "ok" && e.status !== "incomplete")) return [];
+	return [e.patch?.security === null && m !== "pacman" && m !== "windows-update" ? "security" : "", e.patch?.reboot_needed === null ? "reboot" : "",
+		e.os?.kernel_current === null && e.kind !== "windows" ? "kernel" : "", e.status === "incomplete" && !e.units?.failed?.length ? "failed units" : ""].filter(Boolean);
+}
+/** What is not known of a guest's faults, in words ("faults unknown (not running)", "security, reboot not read"), or null: all is known. */
+export function lackWords(r) {
+	const parts = unreadParts(r);
+	return unchecked(r)?.words ?? (parts.length ? `${parts.join(", ")} not read` : null);
+}
+/** Every fault part a row holds, not only the shown issue's; the parts that can change apart carry their unit or month. A stale mark counts
+ *  only for the guest's own entry (the last good copy under a failed read is always old). */
 function issueParts(r) {
-	const i = r.issues ?? [];
-	switch (issueOf(r)) {
-		case "watched": return r.watchedDown.map((u) => `watched:${u.unit}`);
-		case "reboot": return ["reboot", "kernel"].filter((k) => i.includes(k));
-		case "failed": return [r.monthly?.result === "failed" ? "monthly" : "", r.failedUnits?.length ? "units" : ""].filter(Boolean);
-		case null: return [];
-		default: return [issueOf(r)];
-	}
+	const i = r.issues ?? [], e = r.inv;
+	return [...["unreachable", "security", "reboot", "kernel"].filter((k) => i.includes(k)), ...(r.watchedDown ?? []).map((u) => `watched:${u.unit}`),
+		...(r.monthly?.result === "failed" ? [`monthly:${r.monthly.month ?? ""}`] : []), ...(r.failedUnits ?? []).map((u) => `unit:${u}`),
+		...(i.includes("stale") && (e?.status === "ok" || e?.status === "incomplete") ? ["stale"] : [])];
 }
-const partIssue = (p) => (p.startsWith("watched:") ? "watched" : p === "kernel" ? "reboot" : p === "monthly" || p === "units" ? "failed" : p);
+const partIssue = (p) => { const k = p.split(":")[0]; return k === "kernel" ? "reboot" : k === "monthly" || k === "unit" ? "failed" : k; };
 /** Does the guest's own NEW entry show that this part is well? Only a current read that worked, holding that part: a null, a missing unit or
  *  the last good figures (last_ok) show nothing. */
 function partWell(p, r) {
-	const e = r.inv;
+	const e = r.inv, at = p.indexOf(":"), what = p.slice(at + 1);
 	if (!e || e.stale || (e.status !== "ok" && e.status !== "incomplete")) return false;
-	if (p.startsWith("watched:")) return e.units?.watched?.some((u) => u.unit === p.slice(8) && u.active === "active") ?? false;
-	switch (p) {
+	switch (at < 0 ? p : p.slice(0, at)) {
+		case "watched": return e.units?.watched?.some((u) => u.unit === what && u.active === "active") ?? false;
 		case "security": return e.patch?.security === 0;
 		case "reboot": return e.patch?.reboot_needed === false && e.windows?.reboot_pending !== true;
 		case "kernel": return e.os?.kernel_current === true;
-		case "monthly": return ["ok", "retried_ok"].includes(e.patch?.monthly?.result);
-		case "units": return e.status === "ok" && e.units?.failed?.length === 0; // (a read cut short lists none either way)
+		case "monthly": { const m = e.patch?.monthly; return ["ok", "retried_ok"].includes(m?.result) && String(m.month ?? "") >= what; } // (that month's run, or a later one)
+		case "unit": return e.status === "ok" && Array.isArray(e.units?.failed) && !e.units.failed.includes(what); // (a read cut short may not have got to it)
 		default: return true; // unreachable, stale: the read itself is the evidence
 	}
 }
+/** Has the owner taken this unit off the watch list? The list is the broker's own, so a read that lacks the unit says so. */
+const unwatched = (p, r) => p.startsWith("watched:") && (r.inv.status === "ok" || r.inv.status === "incomplete") && Array.isArray(r.inv.units?.watched) && !r.inv.units.watched.some((u) => `watched:${u.unit}` === p);
 /**
- * (015-01) One guest's step in the change feed: its last KNOWN issue and its new row give what is known now and what to announce.
- *   - no answer about this guest (uncheckedWords): what was known is kept, silently
- *   - an issue: announced when it differs from the one last shown, unless it is a graver one that was known and never shown to be over
- *   - no issue: "cleared" only when every part the known issue came from is shown to be well (partWell); else it is kept, silently
- * A new issue does not clear the old one: its parts stay known until their own evidence comes.
- * @param known  { issue, parts } from the last step; undefined: nothing known yet (the first row is a baseline and announces nothing)
- * @returns {{ known: object|undefined, say: string|null }}  say: an issue key, "cleared" or null
+ * (015-01) One guest's step in the change feed, decided by fault PARTS: what is known after its new row, and what to announce.
+ *   - no answer about this guest (unchecked): everything known is kept, silently
+ *   - a part that was not known is a new fault: its issue is announced. Never silent; a repeated line is the lesser error
+ *   - a known part leaves only on its own evidence (partWell), or with its unit's place on the watch list (unwatched: silently)
+ *   - "cleared" when evidence took the last known part
+ *   - the issue last shown is over but a lesser known one is still there: that one is named, which says that the graver is over
+ * @param known  { shown, parts } from the last step; undefined: nothing known yet (the first row is a baseline and announces nothing)
+ * @returns {{ known: object|undefined, say: string[] }}  say: issue keys, gravest first, or ["cleared"], or none
  */
 export function issueStep(known, r) {
-	const issue = issueOf(r), now = issueParts(r);
-	if (!known) return { known: r.unread ? undefined : { issue, parts: now }, say: null };
-	if (uncheckedWords(r)) return { known, say: null };
-	const left = known.parts.filter((p) => !now.includes(p) && !partWell(p, r));
-	if (issue) {
-		const rank = (k) => MARKS.findIndex(([m]) => m === k);
-		const back = known.parts.some((p) => partIssue(p) === issue) && known.issue && rank(issue) < rank(known.issue);
-		return { known: { issue, parts: [...now, ...left] }, say: issue === known.issue || back ? null : issue };
-	}
-	return left.length ? { known: { ...known, parts: left }, say: null } : { known: { issue: null, parts: [] }, say: known.issue ? "cleared" : null };
+	const now = issueParts(r), shown = issueOf(r);
+	if (!known) return { known: r.unread ? undefined : { shown, parts: now }, say: [] };
+	if (unchecked(r)) return { known, say: [] };
+	const gone = known.parts.filter((p) => !now.includes(p)), well = gone.filter((p) => partWell(p, r)), left = gone.filter((p) => !well.includes(p) && !unwatched(p, r));
+	const parts = [...now, ...left], fresh = new Set(now.filter((p) => !known.parts.includes(p)).map(partIssue));
+	if (shown !== "stale") fresh.delete("stale"); // (old figures are said only when nothing worse is: that is no fault of the guest)
+	if (known.shown && shown && well.some((p) => partIssue(p) === known.shown) && !parts.some((p) => partIssue(p) === known.shown)) fresh.add(shown);
+	const say = MARKS.map(([k]) => k).filter((k) => fresh.has(k));
+	return { known: { shown, parts }, say: say.length ? say : well.length && !parts.length ? ["cleared"] : [] };
 }
 
 /** A finite, non-negative number, else null ("no sample"). */
@@ -190,10 +206,10 @@ export function blockState(row, sample, now, metric = "cpu", opts = {}) {
 	const m = METRICS.includes(metric) ? metric : "cpu";
 	const halted = row?.power === "Halted";
 	const issue = issueOf(row);
-	// (R14-5, 015-01) nothing current is known of its faults: said in words wherever the guest is read or announced; muted (one guest is not in
+	// (R14-5, 015-01) its faults are not, or not all, known: said in words wherever the guest is read or announced; muted (one guest is not in
 	// trouble for it: the stage's own statement carries the attention), and never at the fault level, so it is not counted as urgent
-	const lack = issue ? null : uncheckedWords(row);
-	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : row && lack ? { key: "unread", glyph: "?", word: row.unread ? "faults unknown" : `faults unknown (${lack})`, level: "muted" } : null;
+	const lack = issue || !row ? null : lackWords(row);
+	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : lack ? { key: "unread", glyph: "?", word: lack, level: "muted" } : null;
 	const age = ageWords(sample, now);
 	const base = { fill: null, missing: false, notRead: false, halted, fault, ageWords: age, value: null, unit: metricValue(m, row, null).unit, unscaled: false, metric: m };
 	if (halted) return base;
