@@ -13,6 +13,7 @@
 //   first     never collected: its own words on the map (also), and the first collection is "inventory read", not "read again"
 //   gap       a fault that starts while the inventory is unread is announced once, at the next good read (also)
 import { test, mockChecks } from "../../lib/s3.mjs";
+import { MOCK_NEVER } from "../../../fixtures.js";
 import { J, uuidOf, inv, R14_VIEWS, SURFACES, load, openSurface, click, isOpen } from "./r14-helpers.mjs";
 import { fresh } from "./fw-helpers.mjs";
 
@@ -162,7 +163,7 @@ test("R14-5 fr1: never collected", mockChecks(N.first), async ({ s3, check }) =>
 	test.setTimeout(90_000);
 	const { ev } = s3, MAP = `(() => { const L = [...document.querySelectorAll("#s3-labels .s3-lbl.vm")]; return { note: document.querySelector("#s3-unread").hidden ? null : document.querySelector("#s3-unread").textContent, unknown: L.filter((e) => /faults unknown/.test(e.getAttribute("aria-label")) && !/unknown/.test(e.textContent)).length /* (015-02: in the accessible name, not drawn) */, all: L.length, feed: ${FEED}, live: document.querySelector("#s3-live").textContent }; })()`;
 	await load(s3, V0);
-	await land(s3, `window.__mock.bodyGet("/api/view/inventory", { generated_at: null, next_run: null, running: false, summary: null, vms: [] })`); const a = await ev(MAP);
+	await land(s3, `window.__mock.bodyGet("/api/view/inventory", ${JSON.stringify(MOCK_NEVER)})`); const a = await ev(MAP);
 	await land(s3, `window.__mock.bodyGet("/api/view/inventory")`); const b = await ev(MAP);
 	await land(s3, FAIL); await land(s3, GOOD); const c = await ev(MAP);
 	check(N.first, a.note === "△inventory not collected yet · guest faults unknown" && a.unknown === a.all && a.all > 0 && b.note === null && b.feed.includes("inventory read") && !b.feed.some((f) => /read again/.test(f)) && c.feed.filter((f) => f === "inventory read again").length === 1, J({ a, b, c }));

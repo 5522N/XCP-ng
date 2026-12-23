@@ -9,7 +9,8 @@
 //
 // Only modules that touch no DOM, timer or storage at import may be imported here.
 
-import { buildRow } from "../web/model.js";
+import * as MODEL from "../web/model.js";
+const { buildRow } = MODEL;
 
 let failures = 0;
 const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
@@ -119,12 +120,25 @@ if (LOOK) {
 			is("(fr1) a fault a later read showed to be over is not listed; one seen again has the later time", [L(X, after([gx(dead())], [gx({ collected_at: at })])), L(X, after([gx({ ...dn, collected_at: old })], [gx({ ...dn, collected_at: at })]))[0]], [[[], "none urgent at the last read, 09:00"], ["u-x x service down seen 08:05"]]);
 			is("(fr1) none urgent is said only when every guest was answered for: skipped, no entry and a unit not read are counted, a sandbox is not", L(all, { ...last, rows: [g("ok-01", "u-o"), g("a", "u-a", none()), buildRow(vm("b", { uuid: "u-b" }), undefined), g("c", "u-c", { units: { failed: [], watched: [unk(N1)] } }), buildRow(vm("s", { uuid: "u-s", tags: ["sandbox"] }), undefined)] }), [[], "none known urgent at the last read, 09:00; 3 guests not read then"]);
 			is("(fr1) the year is said when it is not this one; a time to come and a number are no time", [iso(2025, 11, 31, 22, 0), iso(2026, 11, 23, 11, 0), 0].map((t) => L(X, { ...last, rows: [gx({ ...dn, collected_at: t })] })[0][0]), ["u-x x service down seen 31 Dec 2025 22:00", "u-x x service down time unknown", "u-x x service down time unknown"]);
+			is("(fw2 N1) a guest whose own entry is stale is not answered for: none urgent is not said without it", L(all, { ...last, rows: [g("ok-01", "u-o"), g("a", "u-a", { stale: true })] }), [[], "none known urgent at the last read, 09:00; 1 guest not read then"]);
 			is("the old figures of a guest that could not be read carry their own time", L([cur("x", "u-x")], { ...last, rows: [g("x", "u-x", { ...bare({ status: "skipped", skipped_why: WHY.halted }), last_ok: { ...ent(dn), collected_at: old } })] })[0], ["u-x x service down seen 22 Dec 23:17"]);
 			is("nothing urgent at the last read: no list, and only that read is spoken of", L(all, { ...last, rows: [g("ok-01", "u-o")] }), [[], "none urgent at the last read, 09:00"]);
 			is("no earlier read; every such guest gone from the list", [L(all, null), L([cur("ok-01", "u-o")])], [[[], "no earlier read is known"], [[], "the last known urgent guests are no longer in the list"]]);
 		}
 	}
 
+	// ---- fw2 M1, M3: which inventory entry is a guest's, and an inventory that was never collected (model.js joinInventory) -------------------
+	{
+		const join = MODEL.joinInventory, X = [{ name: "new", uuid: "u-1", power_state: "Running" }, { name: "other", uuid: "u-2", power_state: "Running" }], e = (n, u, o = {}) => ({ vm: n, uuid: u, status: "ok", collected_at: "2026-12-23T08:00:00Z", ...o });
+		const got = (vms) => (fn(join) ? X.map((v) => { const x = join(X, { generated_at: "x", vms })(v); return x ? `${x.vm} ${x.status}` : null; }) : "missing");
+		const ghost = e("old", "u-1", { status: "skipped", skipped_why: "not in XO's list", collected_at: "2026-12-23T09:00:00Z" });
+		check("model (fw2 M1): two inventory records with one uuid after a rename: the one under XO's current name, whatever the order and the times; with none under it, the newest; the uuid decides, never the name",
+			J([got([e("new", "u-1"), ghost]), got([ghost, e("new", "u-1")]), got([e("old", "u-1", { collected_at: "2026-12-23T07:00:00Z" }), e("older", "u-1", { status: "failed", collected_at: "2026-12-23T08:30:00Z" })]), got([e("older", "u-1", { status: "failed", collected_at: "2026-12-23T08:30:00Z" }), e("old", "u-1", { collected_at: null })]), got([e("new", "u-9"), e("other", "u-2")])])
+				=== J([["new ok", null], ["new ok", null], ["older failed", null], ["older failed", null], [null, "other ok"]]), J([got([e("new", "u-1"), ghost]), got([ghost, e("new", "u-1")])]));
+		const un = (i) => { const w = MODEL.unreadOf?.(null, i); return w === undefined ? "missing" : w?.words ?? null; }, sk = (o = {}) => e("a", "u-1", { status: "skipped", skipped_why: "not collected yet", collected_at: null, ...o });
+		check("model (fw2 M3): never collected is the broker's answer with no collection time and every guest skipped with nothing behind it; one real entry, or a full run, is not that",
+			J([un({ generated_at: null, vms: [sk(), sk()] }), un({ generated_at: null, vms: [] }), un({ generated_at: null, vms: [sk(), e("b", "u-2")] }), un({ generated_at: null, vms: [sk({ last_ok: e("a", "u-1") })] }), un({ generated_at: "2026-12-23T08:00:00Z", vms: [sk()] })]) === J(["not collected yet", "not collected yet", null, null, null]), J([un({ generated_at: null, vms: [sk()] })]));
+	}
 	// (finish) A unit whose state was not read ("unknown") is not down: no fault on the row, and it is kept by name, so it does not vanish.
 	{ const r = G({ units: { watched: [N1, unk(R1)] } }), m = G({ units: { watched: [off(N1), unk(R1)] } }), n = (x) => [x.issues.includes("watched"), x.issues.includes("attention"), x.watchedDown.map((u) => u.unit), x.watchedUnread?.map((u) => u.unit) ?? null];
 		check("model: a watched unit whose state was not read is not down, and is kept as not read", J(n(r)) === J([false, false, [], ["redis.service"]]) && J(n(m)) === J([true, true, ["nginx.service"], ["redis.service"]]), J([n(r), n(m)])); }

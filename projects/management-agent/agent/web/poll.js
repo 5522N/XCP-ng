@@ -82,6 +82,7 @@ export function runNow(name) {
 	fire(j, false);
 	return true;
 }
+hooks.runJob = runNow; // (the mock-up's window.__mock.runJob: a check that recovers by the fleet job, as production does, never by an event only checks send)
 
 /**
  * Record that the job `name` has just read on its own, outside the scheduler (Atlas phase 3 Task 6 fix round 1, M4: Layers' direct

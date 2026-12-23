@@ -176,6 +176,14 @@ export const MOCK_INVENTORY = {
 	vms: MOCK_INV_VMS,
 };
 
+/** The broker's answer before its first collection (broker/inventory.ts emptyEntry, views, summaryOf): every guest is listed as skipped, "not
+ *  collected yet", with no figures, and the summary counts zeros. The console must not read those zeros as "all is well". */
+export const MOCK_NEVER = {
+	generated_at: null, next_run: new Date(NOW + 240_000).toISOString(), running: false, schedule: "every 6 h, and after each monthly patch run",
+	summary: { vms: SPEC.length, collected: 0, unreachable: 0, skipped: SPEC.length, patched_this_month: 0, patch_failed: 0, pending_updates: 0, security_updates: 0, reboot_pending: 0, kernel_behind: 0, failed_units: 0, watched_down: 0 },
+	vms: MOCK_INV_VMS.map((e) => ({ vm: e.vm, uuid: e.uuid, kind: e.kind, status: "skipped", skipped_why: "not collected yet", collected_at: null, stale: true, policy: e.policy, ...emptyData(), patch: { ...emptyData().patch, manager: e.kind === "windows" ? "windows-update" : "dnf" }, arc: "unknown" })),
+};
+
 export function mockStats(name) {
 	const v = MOCK_VMS.find((x) => x.name === name), r = rng(`${name}-${Math.floor(Date.now() / 10_000)}`);
 	if (!v) return null;

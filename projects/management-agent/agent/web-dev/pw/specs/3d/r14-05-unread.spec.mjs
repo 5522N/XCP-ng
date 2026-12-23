@@ -11,6 +11,7 @@
 //   steps      "]" and "[" in the Fleet view at 720 x 450 @2 keep the open row in the window and on top. In Environment they do so once the
 //              map's top has been scrolled out of the window, and never move the page while it is in
 import { test, mockChecks } from "../../lib/s3.mjs";
+import { MOCK_NEVER } from "../../../fixtures.js";
 import { J, until, VIEWS, fresh } from "./fw-helpers.mjs";
 
 const N = {
@@ -76,7 +77,7 @@ test("R14 fr1: the inventory not read", mockChecks(N.inv, N.filter, N.never), as
 	await ev(pick("Group by", "none")); await land(ev, GOOD);
 	const tells = (x) => x.rows === 0 && /inventory/.test(x.empty ?? "") && !/No VM matches/.test(x.empty ?? "");
 	check(N.filter, f0.rows > 0 && tells(f1) && tells(f2) && f3.grp.some((g) => /policy not read/.test(g)) && !f3.grp.some((g) => /^.auto\b/.test(g)), J({ f0: f0.rows, f1: [f1.rows, f1.empty], f2: [f2.rows, f2.empty], f3: f3.grp }));
-	await land(ev, `window.__mock.bodyGet("/api/view/inventory", { generated_at: null, next_run: null, running: false, summary: null, vms: [] })`); const v = await ev(INV);
+	await land(ev, `window.__mock.bodyGet("/api/view/inventory", ${JSON.stringify(MOCK_NEVER)})`); const v = await ev(INV);
 	check(N.never, v.n.every((x) => x === "—") && v.name.every((x) => /not collected/.test(x)) && /not collected yet/.test(v.foot) && v.run === a.run, J({ n: v.n, name: v.name.slice(0, 2), foot: v.foot }));
 });
 
