@@ -1521,9 +1521,9 @@ async function pollStats() {
 function statsCandidates(onScreen = () => true) {
 	return fleet.rows.filter((r) => r.running && resolveName(r.name).count === 1 && onScreen(r));
 }
-// Test view (Task 16): the candidates and the cache keys, read by web-dev/ui-test.mjs through the mock-up's window.__mock.sceneStats.
+// Test view (Task 16): the candidates and the cache keys, read by the browser checks through the mock-up's window.__mock.sceneStats.
 // Read only: it changes nothing and asks nothing.
-// Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for scene3d-test.mjs.
+// Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for the same checks.
 hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
 	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f),
 		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f), band: f.band ?? null })), // (rows: Task 19; mib … title: Task 21; band: phase 3 Task 10)
@@ -2022,7 +2022,7 @@ function reseat() {
 }
 function placeAll(g) {
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
-	// Frame statistics on the stage, once a second (read by the dev test web-dev/scene3d-test.mjs; harmless otherwise).
+	// Frame statistics on the stage, once a second (read by the browser checks; harmless otherwise).
 	if (performance.now() - statsAt > 1000) { statsAt = performance.now(); stage.dataset.stats = JSON.stringify(g.stats()); }
 	syncPresetButtons(); // (Atlas phase 3 Task 4: a hand move clears the pressed preset)
 	const spacing = g.ppu() * 1.75; // pixels between neighbouring VMs at the target distance

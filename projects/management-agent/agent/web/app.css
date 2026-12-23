@@ -1,7 +1,7 @@
 /* app.css: layout for the vmh000 agent console, on top of the Intersect tokens and component classes
    (intersect/tokens.css and intersect/bundle.css, vendored from the owner's Intersect Design System on 2026.12.12;
    fonts from intersect/fonts.css). Follows ui_kits/app: top bar, side rail, work area and a right-hand panel.
-   House rules kept here (web-dev/ui-test.mjs checks them on computed styles, both themes): hairlines not boxes and no
+   House rules kept here (the browser checks audit them on computed styles, both themes): hairlines not boxes and no
    shadows; Instrument Sans at weight 400 for headings (never bold, nothing above 500); JetBrains Mono for every label,
    tag, button, nav item and table header; tabular lining figures; one lime-filled button per view (send); tags, chips,
    PASS/FAIL words, counters and stats carry their status colour on a mark (a dot, a border, a 2px rule) AND, since the
@@ -18,7 +18,7 @@
    canvas, surface and selected row). Light: each token mixed toward ink in oklab (hue kept, lightness lowered) just far
    enough to hold 4.5:1 on the darkest light surface a word can sit on, a hovered selected row (--surface-strong under the
    --chip hover, about #d1d1d1): success 75 % (4.7:1 there), warning 70 % (4.8:1), error 75 % (5.0:1), info 75 % (5.0:1);
-   on the canvas they are 5.9 to 6.6:1 (WCAG 2 relative-luminance ratios of the mixed sRGB colour; ui-test.mjs's contrast
+   on the canvas they are 5.9 to 6.6:1 (WCAG 2 relative-luminance ratios of the mixed sRGB colour; the browser checks' contrast
    audit checks the rendered words in both themes). Declared on the theme selectors themselves (not only :root), so each var() resolves against that theme's
    token; the dark block comes later and wins where both match. The vendored tokens.css is not edited. */
 :root, [data-theme="light"] {

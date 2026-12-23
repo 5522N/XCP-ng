@@ -3,7 +3,7 @@
 // Which build: the single-file mock-up (PW_MOCK, opened from file://) by default; with PW_3D_BUILD=folder the --folder build
 // (PW_MOCK_DIR/index.html with vendor/ beside it), served over http from a per-worker static server on an ephemeral loopback
 // port, because Chrome refuses the module import of ./vendor/r…/three.module.min.js from a file:// page (scene3d-test.mjs's
-// final review E4). The AGENTS.md gate runs scene3d-test on BOTH builds: run the 3d project twice (see PORTING.md).
+// final review E4). The AGENTS.md gate runs 3D on BOTH builds: run the 3d project twice (README.md).
 //
 //   s3.base                the page URL without query or hash
 //   s3.go(hash, settleMs, { frame, quality })  a real load (Task 8: at ?quality=low unless `quality` says otherwise) (a fresh ?load= so a hash-only change is not a same-document navigation), then, by

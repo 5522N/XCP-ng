@@ -9,11 +9,11 @@
 
    Literals: only the spec's Atlas colours (canvas, surface, inset, mint, amber, coral, blue), the Atlas reference's ink,
    muted and hairline, and the cyan the lead ruled for live dots (open decision 3). Everything else is a color-mix() of
-   these (ui-test.mjs checks that this file holds no other literal). Colour roles are never shared: mint = selection and
+   these (the browser checks prove that this file holds no other literal). Colour roles are never shared: mint = selection and
    focus, amber = attention, coral = fault, blue = the data ramp (the Layers comparison has its own magenta: scene3d.css, ruling T7-G), cyan = live dots only. Success and info have
    NO colour of their own in Atlas (both are --ink-2): their glyph and word carry the state (the lead's ruling).
 
-   Contrast: every text role holds WCAG AA (4.5:1) on canvas, surface, inset and the selected row; ui-test.mjs audits the
+   Contrast: every text role holds WCAG AA (4.5:1) on canvas, surface, inset and the selected row; the browser checks audit the
    rendered pages in all three themes. --faint (muted mixed toward canvas) is decorative only, never text.
 
    Motion: the tokens below (160 / 320 / 620 / 750 ms, one easing) and the global motion switch. html[data-motion="off"]
@@ -39,7 +39,7 @@
      the 3D flow kinds, because the blue ramp above made them indistinguishable. Chosen so that every pair differs by
      CIEDE2000 ΔE ≥ 20 (worst pair 23.0, violet and pink), each differs from every role colour (mint, amber, coral, blue,
      live cyan; and ink) by ΔE ≥ 15 (worst 19.4, orange to amber), and each holds ≥ 3:1 as a line on the canvas and the
-     surface (worst 5.08:1, olive on surface). ui-test.mjs recomputes all three rules from the resolved properties. */
+     surface (worst 5.08:1, olive on surface). The browser checks recompute all three rules from the resolved properties. */
   --atlas-cat-1: #F08A3C; /* orange */
   --atlas-cat-2: #A57CFF; /* violet */
   --atlas-cat-3: #8FD14F; /* green */

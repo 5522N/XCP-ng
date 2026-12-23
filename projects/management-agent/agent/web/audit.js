@@ -17,7 +17,7 @@
 import { $, h, view, fmtDate, BROKER_APPROVE, READ_TIMEOUT_MS } from "./core.js";
 
 /** The words for how a record was approved: a COPY of src/audit-view.ts howText (this module is plain browser JS and cannot
- *  import src/). Change both together; ui-test.mjs checks that this tab's words equal howText over the mock-up's records. */
+ *  import src/). Change both together; the browser checks prove that this tab's words equal howText over the mock-up's records. */
 function howOf(r) {
 	const base = r.via === "passkey" ? `passkey${r.passkey ? ` ${r.passkey}` : ""}`
 		: r.via === "policy" ? `policy${r.rule_id ? ` ${r.rule_id}` : ""}${r.rule ? ` (${r.rule})` : ""}`
@@ -27,8 +27,8 @@ function howOf(r) {
 		: r.via === "none" ? "none" : "unknown";
 	return r.refused ? `refused at run time after ${base}` : base;
 }
-/** Final review I3: what a memory record wrote: a COPY of src/audit-view.ts memoryWhat (change both together; ui-test.mjs
- *  compares them over the mock-up's records). */
+/** Final review I3: what a memory record wrote: a COPY of src/audit-view.ts memoryWhat (change both together; the browser checks
+ *  compare them over the mock-up's records). */
 function memoryWhatOf(r) {
 	const m = r.memory;
 	if (!m || typeof m !== "object") return "memory write";
@@ -41,7 +41,7 @@ const whatOf = (r) => (r.plan ? `${r.plan} · ${r.verb ?? "?"}` : r.outcome === 
 
 /** The verify block: OK with its counts (refused, unproven and gap called out above zero), or the failing seq and why. */
 /** Approval follow-up F1: the fixed words (copies of src/audit-view.ts PROOF_FAILED_WORDS, KEY_MISSING_WORDS, INTACT_WORDS and
- *  LEGACY_APPROVAL_WORDS, and of its approvalFailureWords: change both together; ui-test.mjs compares them). */
+ *  LEGACY_APPROVAL_WORDS, and of its approvalFailureWords: change both together; the browser checks compare them). */
 const PROOF_FAILED_WORDS = "NOT proven: looks like a rewrite by someone holding the broker's audit key";
 const KEY_MISSING_WORDS = "cannot be checked: signed by a passkey that is no longer registered or retired";
 const INTACT_WORDS = "hash links, broker signatures and anchors are intact";
