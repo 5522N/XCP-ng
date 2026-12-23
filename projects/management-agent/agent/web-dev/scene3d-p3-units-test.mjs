@@ -94,6 +94,27 @@ if (LOOK) {
 		is("a skipped guest's old figures are no news; they are said when a read finds them", run(G(), skip({ last_ok: ent({ patch: { security: 3 }, stale: true }) }), G({ patch: { security: 3 } })), [null, null, "security"]);
 		is("a guest first seen skipped: its first fault is said; first seen unread: it is the baseline", [run(skip(), down())[1], run(unread(), down())[1]], ["unreachable", null]);
 	}
+	// ---- R16: the last known urgent guests, while the inventory is unread (scene3d-focus.js lastKnownUrgent) ---------------------------------
+	{
+		const { lastKnownUrgent: LK } = await import("../web/scene3d-focus.js");
+		if (!fn(LK)) check("R16: lastKnownUrgent is there", false, "missing");
+		else {
+			const now = new Date(2026, 11, 23, 9, 30).getTime(), iso = (...d) => new Date(...d).toISOString();
+			const g = (n, u, o = {}, v = {}) => buildRow(vm(n, { uuid: u, ...v }), { ...ent(), uuid: u, vm: n, ...o }), cur = (n, u, v = {}) => buildRow(vm(n, { uuid: u, ...v }), undefined, "not read");
+			const at = iso(2026, 11, 23, 8, 5), old = iso(2026, 11, 22, 23, 17), dn = { units: { failed: [], watched: [off(N1)] } };
+			const last = { generated_at: iso(2026, 11, 23, 9, 0), rows: [g("log-01", "u-l", { status: "unreachable", collected_at: at }), g("web-03", "u-w", { ...dn, collected_at: old }), g("cache-01", "u-c", { ...dn, collected_at: null }), g("db-01", "u-d", { patch: { security: 3 } }), g("ok-01", "u-o")] };
+			const L = (rows, l = last) => { const x = LK(l, rows, now); return [x.items.map((i) => `${i.uuid} ${i.name} ${i.fault} ${i.seen}${i.now ? ` ${i.now}` : ""}`), x.words]; };
+			const all = [cur("log-01", "u-l"), cur("web-03", "u-w"), cur("cache-01", "u-c"), cur("db-01", "u-d"), cur("ok-01", "u-o")];
+			const is = (n, got, want) => check(`R16: ${n}`, J(got) === J(want), J(got));
+			is("the fault-level guests of the last good read, with the time the evidence was collected (the date when not today; time unknown with none)", L(all)[0], ["u-c cache-01 service down time unknown", "u-l log-01 unreachable seen 08:05", "u-w web-03 service down seen 22 Dec 23:17"]);
+			is("a renamed guest keeps its record, a rebuilt one (same name, new uuid) and a removed one do not, a halted one says so", L([cur("log-02", "u-l"), cur("web-03", "u-new"), cur("cache-01", "u-c", { power_state: "Halted" })])[0], ["u-c cache-01 service down time unknown now halted", "u-l log-02 unreachable seen 08:05"]);
+			is("both faults of one guest are named", L([cur("x", "u-x")], { ...last, rows: [g("x", "u-x", { ...dn, status: "ok", collected_at: at })].map((r) => ({ ...r, issues: ["unreachable", "watched"] })) })[0], ["u-x x unreachable, service down seen 08:05"]);
+			is("the old figures of a guest that could not be read carry their own time", L([cur("x", "u-x")], { ...last, rows: [g("x", "u-x", { ...bare({ status: "skipped", skipped_why: WHY.halted }), last_ok: { ...ent(dn), collected_at: old } })] })[0], ["u-x x service down seen 22 Dec 23:17"]);
+			is("nothing urgent at the last read: no list, and only that read is spoken of", L(all, { ...last, rows: [g("ok-01", "u-o")] }), [[], "none urgent at the last read, 09:00"]);
+			is("no earlier read; every such guest gone from the list", [L(all, null), L([cur("ok-01", "u-o")])], [[[], "no earlier read is known"], [[], "the guests urgent at the last read are no longer in the list"]]);
+		}
+	}
+
 	// ---- 015-01: the words for a guest whose faults are not (all) known -----------------------------------------------------------------
 	const said = (r) => { const st = blockState(r, null, NOW); return [LOOK.tipParts(r, st, null, NOW).issue, st.fault?.level ?? null, labelLines(r, st)[1].includes("?")]; };
 	const WORDS = [
