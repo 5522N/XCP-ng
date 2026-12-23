@@ -188,6 +188,32 @@ const INSTALL: Record<Family, (pkgs: string) => string[]> = {
 /** Single-quoted for bash. Validation already keeps quotes out of every value; this is the second layer. */
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/** Unpacks a tar-tree download: `python3 -I - <archive> <destination> <top folder>…`, as root. Every entry of the archive is judged before
+ *  anything is written. Refused: an absolute path or a ".." anywhere in the archive; in the wanted folders, a link that leads out of them,
+ *  a file that would be written through a link, and anything but files, folders and symbolic links. Python's own "data" filter then checks again
+ *  and drops owners (all becomes root's), set-id bits and write access for others; folders follow the umask (022). Nothing is run. */
+export const TREE_PY = `import posixpath, sys, tarfile
+src, dest, keep = sys.argv[1], sys.argv[2], sys.argv[3:]
+def refuse(why, m): sys.exit(f"archive refused: {why}: {ascii(m.name)[:200]}")
+with tarfile.open(src, "r:gz") as t:
+    take = []
+    for m in t.getmembers():
+        if m.name.startswith("/") or ".." in m.name.split("/"): refuse("unsafe path", m)
+        m.name = posixpath.normpath(m.name)
+        if m.name.split("/")[0] not in keep: continue
+        if not (m.isreg() or m.isdir() or m.issym()): refuse("neither a file, a folder nor a symbolic link", m)
+        if m.issym() and (m.linkname.startswith("/") or posixpath.normpath(posixpath.join(posixpath.dirname(m.name), m.linkname)).split("/")[0] not in keep):
+            refuse("link leads out of the unpacked folders", m)
+        take.append(m)
+    links = {m.name for m in take if m.issym()}
+    for m in take:
+        parts = m.name.split("/")
+        if any("/".join(parts[:i]) in links for i in range(1, len(parts))): refuse("path runs through a link", m)
+    lacks = [k for k in keep if not any(m.name.startswith(k + "/") for m in take)]
+    if lacks: sys.exit(f"archive refused: it lacks {' '.join(lacks)}")
+    t.extractall(dest, members=take, filter="data")
+`;
+
 /** The install script (run as root inside the sandbox). Every step fails the script (set -e); the last line printed
  *  is PROFILE_INSTALL_OK <profile> only when everything before it succeeded. */
 export function installScript(r: Resolved, family: Family = r.family): string {
@@ -203,8 +229,7 @@ export function installScript(r: Resolved, family: Family = r.family): string {
 				`curl -fsSL --proto '=https' --retry 3 -o "$tmp"/${sq(file)} ${sq(d.url)}`,
 				`(cd "$tmp" && echo ${sq(`${d.sha256}  ${file}`)} | sha256sum -c --quiet -)`);
 			if (d.kind === "wheel") L.push(`pip3 install --quiet --no-deps --no-index ${PIP_OPTIONS[r.distro] ?? PIP_NEW} "$tmp"/${sq(file)}`);
-			// (this archive's owner numbers mean nothing here: everything becomes root's)
-			else if (d.kind === "tar-tree") L.push(`tar --no-same-owner -xzf "$tmp"/${sq(file)} -C /usr/local ${d.members!.map(sq).join(" ")}`);
+			else if (d.kind === "tar-tree") L.push(`python3 -I - "$tmp"/${sq(file)} /usr/local ${d.members!.map(sq).join(" ")} <<'VMH_PY'`, `${TREE_PY}VMH_PY`);
 			else L.push(`tar -xzf "$tmp"/${sq(file)} -C "$tmp" ${sq(d.member!)}`, `install -m 0755 "$tmp"/${sq(d.member!)} /usr/local/bin/${sq(d.name)}`);
 		}
 	}
@@ -217,7 +242,9 @@ export function installScript(r: Resolved, family: Family = r.family): string {
 
 /** The check script (run as user ops): one line per check, then "PROFILE_CHECKS <total> <failed>". */
 export function checkScript(r: Resolved): string {
-	const L = ["#!/bin/bash", `# sandbox profile ${r.profile}: checks, written by sbxprofiles.ts`, "export PATH=/usr/local/bin:$PATH", "f=0"];
+	const L = ["#!/bin/bash", `# sandbox profile ${r.profile}: checks, written by sbxprofiles.ts`,
+		// Ubuntu's checks run with the PATH a plain ssh command gets (\`sbx exec\`), so a tool that is not on it fails here.
+		...(r.family === "ubuntu" ? [] : ["export PATH=/usr/local/bin:$PATH"]), "f=0"];
 	r.checks.forEach((c, i) => L.push(`if bash -c ${sq(c)} >/dev/null 2>&1; then echo ${sq(`CHECK ${i} ok ${c}`)}; else echo ${sq(`CHECK ${i} FAIL ${c}`)}; f=$((f+1)); fi`));
 	L.push(`echo "PROFILE_CHECKS ${r.checks.length} $f"`);
 	return `${L.join("\n")}\n`;

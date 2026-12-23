@@ -9,8 +9,9 @@
     "integrity value). \"packages\" is by distro family; \"distros\" says what one distro has different (drop, add, dnf module",
     "streams), where two releases of a family name a package differently. No credentials, addresses or site names belong in this file (it is tracked).",
     "node (Ubuntu only: its archive has Node 18, both harness commands need 22) is GitHub's repackaging of the official Node.js",
-    "release: compared file by file with nodejs.org's own archive on 2026-12-23 (identical but for one setup.sh, not installed).",
-    "Do the same comparison before raising its version.",
+    "release: compared on 2026-12-23 with nodejs.org's node-v22.24.0-linux-x64.tar.gz (SHA-256",
+    "041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463, as its SHASUMS256.txt says): both unpacked, `diff -r` finds",
+    "no difference but one extra setup.sh, which is never unpacked or run. Do the same comparison before raising its version.",
     "Changing a profile: edit, run the broker self-test, then rebuild its templates (sbx-template.sh build <profile> <distro>);",
     "existing sandboxes keep what they were built with."
   ],
@@ -46,7 +47,7 @@
           "sha256": "b66ad78c49f585ad681043b560a050821249d567aa3a0af8b38d6b4987677506",
           "members": ["bin", "include", "lib", "share"] }
       ],
-      "checks": ["git --version", "gcc --version", "g++ --version", "make --version", "node -e \"if (parseInt(process.versions.node) < 22) process.exit(1)\"", "npm --version", "pip3 --version", "uv --version", "rg --version", "rsync --version", "tmux -V"]
+      "checks": ["git --version", "gcc --version", "g++ --version", "make --version", "node -e \"if (parseInt(process.versions.node) < 22) process.exit(1)\"", "node --version", "npm --version", "npx --version", "pip3 --version", "uv --version", "rg --version", "rsync --version", "tmux -V"]
     },
     "harness": {
       "inherits": "dev",

@@ -1,9 +1,11 @@
 // sbxprofiles-selftest.ts: sandbox profiles (phase 11, sbxprofiles.ts): validation of the tracked profiles file, the
 // inheritance, and the install and check scripts made from it. Called from broker.ts --selftest; prints through its
-// check(). Offline: reads the real profiles file and agent-gw-setup.sh's allow-list, writes nothing.
-import { readFileSync } from "node:fs";
+// check(). Offline: reads the real profiles file and agent-gw-setup.sh's allow-list, writes only to a scratch folder it removes.
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { allowListFrom, checkScript, distroBlocked, distroFamily, hostAllowed, installScript, loadProfiles, parseChecks, PROFILES_FILE, resolveProfile, validateProfiles } from "./sbxprofiles.ts";
+import { allowListFrom, checkScript, distroBlocked, distroFamily, hostAllowed, installScript, TREE_PY, loadProfiles, parseChecks, PROFILES_FILE, resolveProfile, validateProfiles } from "./sbxprofiles.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 
@@ -44,10 +46,48 @@ export function sbxProfilesSelftest(check: Check, scriptsDir: string): void {
 		check(`sbx profiles: ${p} on Ubuntu waits for apt's lock and asks nothing`, inst.includes("DPkg::Lock::Timeout=600") && s.indexOf("DEBIAN_FRONTEND=noninteractive") < s.indexOf(inst));
 		check(`sbx profiles: ${p}: Node is a download on Ubuntu alone`, r.downloads.some((d) => d.name === "node") === node && ["rocky9", "rocky10", "arch"].every((d) => !resolveProfile(pf, p, d).downloads.some((x) => x.name === "node")));
 	}
-	const su = installScript(resolveProfile(pf, "harness", "ubuntu2404")), tree = su.split("\n").find((l) => l.startsWith("tar ") && l.includes("-C /usr/local")) ?? "";
-	check("sbx profiles: Node's folders go under /usr/local as root's, after the hash check and before npm runs", / --no-same-owner /.test(tree) && / 'bin' 'include' 'lib' 'share'$/.test(tree) && !/setup/.test(tree)
+	const su = installScript(resolveProfile(pf, "harness", "ubuntu2404")), tree = su.split("\n").find((l) => l.startsWith("python3 ") && l.includes(" /usr/local ")) ?? "";
+	check("sbx profiles: Node's folders go under /usr/local as root's, after the hash check and before npm runs", / 'bin' 'include' 'lib' 'share' <<'VMH_PY'$/.test(tree) && !/setup/.test(tree) && su.indexOf("umask 022") < su.indexOf(tree)
 		&& su.lastIndexOf("sha256sum -c", su.indexOf(tree)) > su.indexOf("node-22") && su.indexOf(tree) < su.indexOf("npm install -g"), tree);
 	check("sbx profiles: Ubuntu's pip gets no --prefix (it would install to /usr/local/local/bin)", /^pip3 .*--break-system-packages/.test(line("dev", "ubuntu2404", /^pip3/)) && !/--prefix/.test(line("dev", "ubuntu2404", /^pip3/)));
+
+	// The unpacking itself, on made-up archives ("./" before each name, as GitHub's has). A refusal must name its reason and leave nothing.
+	const td = mkdtempSync(join(tmpdir(), "sbx-tree-"));
+	try {
+		const MAKE = `import io, sys, tarfile, json
+with tarfile.open(sys.argv[1], "w:gz") as t:
+    for name, kind, arg in json.loads(sys.argv[2]):
+        m = tarfile.TarInfo(name); m.uid = 1001; m.uname = "runner"
+        if kind == "f": d = arg.encode(); m.size = len(d); m.mode = 0o6777; t.addfile(m, io.BytesIO(d))
+        else: m.type = {"d": tarfile.DIRTYPE, "l": tarfile.SYMTYPE, "h": tarfile.LNKTYPE, "c": tarfile.CHRTYPE}[kind]; m.mode = 0o700; m.linkname = arg; t.addfile(m)
+`;
+		const good: [string, string, string][] = [["./", "d", ""], ["./setup.sh", "f", "evil"], ["./README.md", "f", "x"], ["./bin/", "d", ""], ["./bin/node", "f", "node"], ["./lib/", "d", ""], ["./lib/cli.js", "f", "cli"], ["./bin/npm", "l", "../lib/cli.js"]];
+		let n = 0;
+		const unpack = (entries: [string, string, string][], keep = ["bin", "lib"]) => {
+			const tgz = join(td, `a${++n}.tgz`), dest = join(td, `d${n}`);
+			mkdirSync(join(dest, "bin"), { recursive: true });
+			spawnSync("python3", ["-I", "-c", MAKE, tgz, JSON.stringify(entries)]);
+			const p = spawnSync("bash", ["-c", 'umask 022; python3 -I - "$@" ', "x", tgz, dest, ...keep], { input: TREE_PY, encoding: "utf8" });
+			return { code: p.status, err: p.stderr, dest, files: (readdirSync(dest, { recursive: true }) as string[]).sort().join(" ") };
+		};
+		const g = unpack(good);
+		check("sbx tree: only the named folders are unpacked, links inside them work", g.code === 0 && g.files === "bin bin/node bin/npm lib lib/cli.js" && readFileSync(join(g.dest, "bin/npm"), "utf8") === "cli", `${g.code} ${g.files} ${g.err}`);
+		check("sbx tree: everyone can read and run it, only its owner can write, no set-id bits", (statSync(join(g.dest, "bin/node")).mode & 0o7777) === 0o755 && (statSync(join(g.dest, "lib")).mode & 0o7777) === 0o755, (statSync(join(g.dest, "bin/node")).mode & 0o7777).toString(8));
+		const refuse = (name: string, extra: [string, string, string], re: RegExp) => { const r = unpack([...good, extra]); check(`sbx tree: ${name} is refused and nothing is unpacked`, r.code !== 0 && re.test(r.err) && r.files === "bin", `${r.code} ${r.files} ${r.err.slice(-300)}`); };
+		refuse("an absolute path", ["/bin/x", "f", "x"], /unsafe path/);
+		refuse("a path with ..", ["./lib/../../x", "f", "x"], /unsafe path/);
+		refuse("an unsafe path outside the named folders", ["../x", "f", "x"], /unsafe path/);
+		refuse("a link to an absolute path", ["./bin/sh", "l", "/etc/passwd"], /link leads out/);
+		refuse("a link out of the folder", ["./bin/sh", "l", "../../etc/passwd"], /link leads out/);
+		refuse("a link into a folder that is not unpacked", ["./bin/s", "l", "../setup.sh"], /link leads out/);
+		refuse("a file written through a link", ["./bin/npm/x", "f", "x"], /through a link/);
+		refuse("a hard link", ["./bin/h", "h", "bin/node"], /neither a file/);
+		refuse("a device", ["./bin/dev", "c", ""], /neither a file/);
+		const miss = unpack(good, ["bin", "lib", "share"]);
+		check("sbx tree: an archive without a named folder is refused", miss.code !== 0 && /lacks share/.test(miss.err) && miss.files === "bin", miss.err.slice(-200));
+	} finally { rmSync(td, { recursive: true, force: true }); }
+	const cs = checkScript(resolveProfile(pf, "dev", "ubuntu2404"));
+	check("sbx profiles: on Ubuntu the checks run with the PATH a plain ssh command gets, node, npm and npx among them", !/export PATH/.test(cs) && ["node", "npm", "npx"].every((c) => cs.includes(`bash -c '${c} --version'`)) && /export PATH/.test(checkScript(resolveProfile(pf, "dev", "rocky10"))));
 
 	// 1d. A distro whose archives agent-gw does not allow is refused, naming the hosts.
 	const narrow = ["dl.rockylinux.org", "geo.mirror.pkgbuild.com", "github.com"];
