@@ -595,6 +595,9 @@ html[data-motion="off"] :is(.transcript > .enter, .chat-float.new-pill, .act-too
 .env-urgent-w { margin-left: 0.45em; } /* (the text's own leading space collapses at the start of a flex item; the accessible name keeps it) */
 .env-urgent-list { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; min-width: 240px; max-width: 380px; display: grid; gap: 1px; padding: var(--sp-2);
 	border: var(--rule); border-left: 2px solid var(--error); border-radius: var(--r-sm); background: var(--canvas); }
+/* (its rows set its width, up to 380 px, and a longer row wraps: sized by the chip, a guest with two faults lost its whole name) */
+.env-urgent-list { width: max-content; }
+.env-urgent-list .env-urgent-item { flex-wrap: wrap; }
 /* (R16 fix round 1) shell.js fitUrgent caps its height at the room the band or the window leaves; the rest scrolls here, with a bar that is always
    drawn, so that rows out of sight are not missed */
 .env-urgent-list { overflow-y: auto; overscroll-behavior: contain; }
@@ -610,9 +613,8 @@ html[data-motion="off"] :is(.transcript > .enter, .chat-float.new-pill, .act-too
 .env-urgent-sep { color: var(--muted); white-space: pre; }
 .env-urgent-issue { color: var(--error); flex: none; }
 /* (R16) the same list as history (last known urgent, not current): amber and muted, never the fault colour; a long row wraps */
-.env-urgent-list[data-kind="last"] { width: max-content; margin-top: 12px; border-left-color: var(--warning); } /* (its rows set the width, up to the list's 380 px: with the chip hidden there is nothing beside it to size it, nor any height: the margin clears the statement) */
+.env-urgent-list[data-kind="last"] { margin-top: 12px; border-left-color: var(--warning); } /* (with the chip hidden there is nothing beside it to give it height: the margin clears the statement) */
 .env-strip .env-urgent-list[data-kind="last"] { left: auto; right: 0; } /* (the statement stands before the hidden chip: the list hangs under it, not off to its right, where a narrow window has no room) */
-.env-urgent-list[data-kind="last"] .env-urgent-item { flex-wrap: wrap; }
 .env-urgent-list[data-kind="last"] .env-urgent-issue { color: var(--ink-2); }
 .env-urgent-list[data-kind="last"] .env-urgent-seen { color: var(--muted); }
 .env-strip-last { min-width: 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); }
