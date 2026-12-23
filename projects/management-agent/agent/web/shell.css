@@ -605,7 +605,8 @@ html[data-motion="off"] :is(.transcript > .enter, .chat-float.new-pill, .act-too
 .env-urgent-sep { color: var(--muted); white-space: pre; }
 .env-urgent-issue { color: var(--error); flex: none; }
 /* (R16) the same list as history (last known urgent, not current): amber and muted, never the fault colour; a long row wraps */
-.env-urgent-list[data-kind="last"] { width: max-content; border-left-color: var(--warning); } /* (its rows set the width, up to the list's 380 px: with the chip hidden there is nothing beside it to size it) */
+.env-urgent-list[data-kind="last"] { width: max-content; margin-top: 12px; border-left-color: var(--warning); } /* (its rows set the width, up to the list's 380 px: with the chip hidden there is nothing beside it to size it, nor any height: the margin clears the statement) */
+.env-strip .env-urgent-list[data-kind="last"] { left: auto; right: 0; } /* (the statement stands before the hidden chip: the list hangs under it, not off to its right, where a narrow window has no room) */
 .env-urgent-list[data-kind="last"] .env-urgent-item { flex-wrap: wrap; }
 .env-urgent-list[data-kind="last"] .env-urgent-issue { color: var(--ink-2); }
 .env-urgent-list[data-kind="last"] .env-urgent-seen { color: var(--muted); }
