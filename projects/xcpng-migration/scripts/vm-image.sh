@@ -86,6 +86,16 @@ floor_write() {
   (( $1 >= fe )) || return 0
   print -r -- "$1 $2" > $FLOOR.tmp && \mv -f $FLOOR.tmp $FLOOR
 }
+# signed_by <gpg status> <pinned fingerprint>: prints the signature's creation "<YYYY-MM-DD> <epoch>" when the pinned key made a valid one. gpg says
+# VALIDSIG, and ends with 0, for a revoked or expired key or signature too, so those are refused by their own words (review of 2026-12-23,
+# M1): the key is fetched each time, so an upstream revocation reaches us and must count. On 2026-12-23 none of the pinned keys is revoked or
+# expired (Rocky's and Ubuntu's never expire; the arch-boxes signing subkey expires 2027-05-28, unless they renew it).
+signed_by() {
+  local why
+  why=$(print -r -- "$1" | awk '$1=="[GNUPG:]" && $2 ~ /^(REVKEYSIG|KEYREVOKED|EXPKEYSIG|EXPSIG)$/ {print $2; exit}')
+  [[ -z $why ]] || { echo "SIGNATURE REFUSED: the signing key or signature is revoked or expired ($why)" >&2; return 1; }
+  print -r -- "$1" | awk -v p=$2 '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; ok=1; exit} END {exit !ok}'
+}
 case $distro in
   rocky9|rocky10)
            rv=${distro#rocky}
@@ -104,14 +114,13 @@ case $distro in
            # files are only replaced below) is verified the same way, and its signature time becomes the floor.
            # The cached file must pass the same one-line format rule as a download (one_line_hash), or it seeds nothing.
            if [[ ! -e $FLOOR && -s cached.CHECKSUM && -s cached.CHECKSUM.asc ]] && one_line_hash cached.CHECKSUM $f >/dev/null; then
-             read -r pd pe <<< "$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify cached.CHECKSUM.asc cached.CHECKSUM 2>/dev/null |
-               awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+             read -r pd pe <<< "$(signed_by "$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify cached.CHECKSUM.asc cached.CHECKSUM 2>/dev/null)" $rfpr 2>/dev/null)"
              if [[ ${pd:-} =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && ${pe:-} =~ '^[0-9]+$' ]]; then
                floor_write $pe $pd && echo "floor seeded from the CHECKSUM accepted on an earlier run (signed $pd)"
              fi
            fi
            st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify $f.CHECKSUM.asc $f.CHECKSUM 2>/dev/null); rm -rf $g
-           print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $rfpr\$" && echo "gpg OK: CHECKSUM signed by Rocky $rv release key $rfpr" ||
+           sig=$(signed_by "$st" $rfpr) && echo "gpg OK: CHECKSUM signed by Rocky $rv release key $rfpr" ||
              { echo "GPG VERIFY FAILED for $f.CHECKSUM"; exit 1; }
            # F31: exactly one line that is not blank or a "#" comment, and it is the checksum of $f itself (compared as
            # exact fields, not as a pattern). Anything else in the signed file is refused.
@@ -119,7 +128,7 @@ case $distro in
              { echo "CHECKSUM REFUSED: the signed $f.CHECKSUM must hold exactly one line 'SHA256 ($f) = <hash>' (and nothing else but comments)"; exit 1; }
            # The version note from the signature's creation date (VALIDSIG field 4, YYYY-MM-DD, in the line that named
            # the pinned key): signed, so the server cannot change it.
-           read -r sdate sepoch <<< "$(print -r -- "$st" | awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+           read -r sdate sepoch <<< "$sig"
            [[ ${sdate:-} =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && ${sepoch:-} =~ '^[0-9]+$' ]] || { echo "GPG: could not read the signature's creation time ('${sdate:-}', '${sepoch:-}')"; exit 1; }
            floor_check $sepoch $sdate || exit 1
            ver=Rocky-$rv-GenericCloud-Base-signed-$sdate
@@ -138,13 +147,13 @@ case $distro in
            curl -fsSL --max-time 30 -o $g/k.asc "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x$ufpr" &&
              GNUPGHOME=$g gpg --batch --quiet --import $g/k.asc 2>/dev/null
            st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify SHA256SUMS.gpg SHA256SUMS 2>/dev/null); \rm -rf $g
-           print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $ufpr\$" && echo "gpg OK: SHA256SUMS signed by Ubuntu's cloud image key $ufpr" ||
+           sig=$(signed_by "$st" $ufpr) && echo "gpg OK: SHA256SUMS signed by Ubuntu's cloud image key $ufpr" ||
              { echo "GPG VERIFY FAILED for SHA256SUMS"; exit 1; }
            # Every line naming the image counts ("*" before a name: a binary file); there must be one, of the exact form.
            want=$(awk -v n=$f '{x = $2; sub(/^\*/, "", x)} x == n {c++; if (NF == 2 && $1 ~ /^[0-9a-f]+$/ && length($1) == 64) h = $1} END {if (c == 1 && h != "") print h}' SHA256SUMS)
            [[ $want =~ '^[0-9a-f]{64}$' ]] ||
              { echo "SHA256SUMS REFUSED: the signed list must hold exactly one line '<hash> *$f'"; exit 1; }
-           read -r sdate sepoch <<< "$(print -r -- "$st" | awk -v p=$ufpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+           read -r sdate sepoch <<< "$sig"
            [[ ${sdate:-} =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && ${sepoch:-} =~ '^[0-9]+$' ]] || { echo "GPG: could not read the signature's creation time ('${sdate:-}', '${sepoch:-}')"; exit 1; }
            floor_check $sepoch $sdate || exit 1
            ver=Ubuntu-24.04-server-cloudimg-signed-$sdate
@@ -180,7 +189,7 @@ if [[ $distro == arch ]]; then
   # VALIDSIG's last field is the primary key fingerprint of whichever (sub)key made the signature.
   st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify $f.sig $f 2>/dev/null)
   rm -rf $g
-  if print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $ARCH_BOXES_FPR\$"; then
+  if sig=$(signed_by "$st" $ARCH_BOXES_FPR); then
     echo "gpg OK: valid arch-boxes signature (primary $ARCH_BOXES_FPR)"
   else echo "GPG VERIFY FAILED:"; print -r -- "$st" | head -5; exit 1; fi
   # Freshness (rollback guard). Every arch-boxes release carries a valid signature from the same key, so the
@@ -188,8 +197,7 @@ if [[ $distro == arch ]]; then
   # HASHED subpacket, i.e. it is covered by the signature and only the key holder could have set it. Take it
   # from the very VALIDSIG line that named the pinned key: field 4 is the creation date (YYYY-MM-DD, UTC) and
   # field 5 the creation time in seconds since the epoch. Anything unexpected there fails closed.
-  read -r sdate sepoch <<< "$(print -r -- "$st" |
-    awk -v p=$ARCH_BOXES_FPR '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+  read -r sdate sepoch <<< "$sig"
   [[ $sdate =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && $sepoch =~ '^[0-9]+$' ]] ||
     { echo "GPG: could not read the signature's creation time (date '$sdate', time '$sepoch')"; exit 1; }
   floor_check $sepoch $sdate || exit 1

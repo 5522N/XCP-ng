@@ -31,8 +31,11 @@ args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   if [[ ${args[$i]} == --verify ]]; then
     read -r _ e d < "${args[$((i + 1))]}" || exit 2
-    echo "[GNUPG:] GOODSIG 0 Rocky"; echo "[GNUPG:] VALIDSIG $FPR $d $e 0 4 0 1 10 00 $FPR"; exit 0
+    # (KEYSTATE: what the real gpg says beside VALIDSIG, still with exit 0, when the key is revoked or has expired.)
+    echo "[GNUPG:] ${KEYSTATE:-GOODSIG} 0 Rocky"; echo "[GNUPG:] VALIDSIG $FPR $d $e 0 4 0 1 10 00 $FPR"
+    [[ ${KEYSTATE:-} == REVKEYSIG ]] && echo "[GNUPG:] KEYREVOKED"; exit 0
   fi
+  [[ ${args[$i]} == --list-keys ]] && echo "fpr:::::::::$FPR:"
 done
 exit 0
 G
@@ -121,6 +124,19 @@ o=$(urun "${H/#?/$([[ $H == 0* ]] && echo 1 || echo 0)} *$UF")
 check "ubuntu: a hash that does not match the image fails" "$([[ ${o##*$'\n'} != IMAGE* && $o == *MISMATCH* ]]; echo $?)" "${o##*$'\n'}"
 o=$(urun "$UGOOD" 1704153600 2024-01-02)
 check "ubuntu: an older signed release is refused by the floor" "$([[ $o == *'SIGNATURE OLDER THAN THE FLOOR'* && ${o##*$'\n'} != IMAGE* && $(cat $UD/signed-floor) == '1797206400 2026-12-14' ]]; echo $?)" "${o##*$'\n'}"
+# A signing key that its owner has revoked, or that has expired, is refused for every distro, and moves no floor (review of 2026-12-23, M1).
+AF=Arch-Linux-x86_64-cloudimg.qcow2 AFPR=1B9A16984A4E8CB448712D2AE0B78BF4326C6F8F
+\cp -f $T/srv/$F $T/srv/$AF; print -r -- "$H  $AF" > $T/srv/$AF.SHA256; print -r -- "sig $(date +%s) $(date -u +%F)" > $T/srv/$AF.sig; print -n key > $T/srv/README.md
+arun() { HOME=$T/home PATH=$T/bin:$PATH CURL_SRV=$T/srv FPR=$AFPR zsh $here/vm-image.sh arch 2>&1; }
+o=$(arun); check "arch: a good signature is accepted" "$([[ ${o##*$'\n'} == IMAGE* ]]; echo $?)" "$o"
+for KEYSTATE in REVKEYSIG EXPKEYSIG EXPSIG; do
+  export KEYSTATE; \rm -rf $T/home/VMs
+  o=$(run "$GOOD"); check "rocky10: $KEYSTATE is refused" "$([[ $o == *'SIGNATURE REFUSED'*$KEYSTATE* && ${o##*$'\n'} != IMAGE* && ! -e $D/signed-floor ]]; echo $?)" "$o"
+  o=$(urun "$UGOOD"); check "ubuntu: $KEYSTATE is refused" "$([[ $o == *'SIGNATURE REFUSED'*$KEYSTATE* && ${o##*$'\n'} != IMAGE* && ! -e $UD/signed-floor ]]; echo $?)" "$o"
+  o=$(arun); check "arch: $KEYSTATE is refused" "$([[ $o == *'SIGNATURE REFUSED'*$KEYSTATE* && ${o##*$'\n'} != IMAGE* && ! -e $T/home/VMs/images/arch/signed-floor ]]; echo $?)" "$o"
+done
+unset KEYSTATE
+o=$(urun "$UGOOD")
 print -r -- "garbage" > $UD/signed-floor
 o=$(urun "$UGOOD")
 check "ubuntu: an unreadable floor fails closed" "$([[ $o == *'FLOOR UNREADABLE'* && ${o##*$'\n'} != IMAGE* ]]; echo $?)" "${o##*$'\n'}"
