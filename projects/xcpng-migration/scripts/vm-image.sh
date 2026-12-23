@@ -1,6 +1,6 @@
 #!/bin/zsh
 # vm-image.sh: fetch and verify the official cloud image for a new VM, on the Mac.
-# Usage: vm-image.sh <rocky9|rocky10|arch>
+# Usage: vm-image.sh <rocky9|rocky10|arch|ubuntu2404>
 # Prints, as its LAST line: "IMAGE <path> <sha256> <version-note>"; earlier lines are the evidence.
 #
 # Sources (official, HTTPS):
@@ -14,7 +14,13 @@
 #            name in it is printed for information and never recorded (it could name a newer release than the one
 #            served). The release key signs every minor release, so a mirror could serve an OLDER signed image
 #            (rollback). Guard, without a clock: the MONOTONIC FLOOR below.
-#   Monotonic floor (F31, 2026-12-02; Rocky and Arch): ~/VMs/images/<distro>/signed-floor keeps the creation time of
+#   ubuntu2404: https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img, Ubuntu's own current
+#            RELEASED image of 24.04 (not the daily one), checked against SHA256SUMS next to it, whose detached signature
+#            (SHA256SUMS.gpg) must be made by Ubuntu's cloud image key (fingerprint PINNED below). Unlike Rocky's CHECKSUM the
+#            signed file lists the whole folder, so the rule is: exactly one line names this image. The name carries the
+#            release (24.04), so another release's signed list has no such line. Same floor as Rocky: the key signs every
+#            image of every release. The version note is the signature's date.
+#   Monotonic floor (F31, 2026-12-02; Rocky, Arch and Ubuntu): ~/VMs/images/<distro>/signed-floor keeps the creation time of
 #            the newest signature this Mac has ever accepted for that distro; a signature older than it is REFUSED.
 #            What it guarantees: once this Mac has accepted a release, no older signed release can be served to it.
 #            What it does NOT: (1) on FIRST use (no floor yet) the first signed image is accepted as it comes (said so
@@ -38,7 +44,7 @@
 #            refused, and the version note is that signed date, not the mirror's unsigned directory listing.
 # Images are cached in ~/VMs/images/<distro>/ and reused while the checksum still matches upstream.
 set -u
-distro=${1:?usage: vm-image.sh <rocky9|rocky10|arch>}
+distro=${1:?usage: vm-image.sh <rocky9|rocky10|arch|ubuntu2404>}
 dir=~/VMs/images/$distro; mkdir -p $dir; cd $dir || exit 1
 # The monotonic floor (F31, see above): "<epoch> <YYYY-MM-DD>" of the newest signature accepted here.
 FLOOR=$dir/signed-floor
@@ -121,6 +127,28 @@ case $distro in
            # For information only (unsigned): the newest dated image the server's listing names.
            lst=$(curl -fsSL --max-time 30 $base/ | grep -o "Rocky-$rv-GenericCloud-Base-$rv\.[0-9]*-[0-9.]*\.x86_64\.qcow2" | sort -uV | tail -1)
            echo "server listing (unsigned, not recorded) names ${lst:-nothing}" ;;
+  ubuntu2404)
+           base=https://cloud-images.ubuntu.com/releases/noble/release; f=ubuntu-24.04-server-cloudimg-amd64.img
+           curl -fsSL -o SHA256SUMS $base/SHA256SUMS && curl -fsSL -o SHA256SUMS.gpg $base/SHA256SUMS.gpg || exit 1
+           # "UEC Image Automatic Signing Key". PINNED 2026-12-23 from two origins that agree: keyserver.ubuntu.com, and the
+           # package ubuntu-keyring (usr/share/keyrings/ubuntu-cloudimage-keyring.gpg) of the noble archive, whose hash was followed up to
+           # the InRelease signed by the archive's own key. The key itself is fetched each time and must carry this fingerprint.
+           ufpr=D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+           g=$(mktemp -d); chmod 700 $g
+           curl -fsSL --max-time 30 -o $g/k.asc "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x$ufpr" &&
+             GNUPGHOME=$g gpg --batch --quiet --import $g/k.asc 2>/dev/null
+           st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify SHA256SUMS.gpg SHA256SUMS 2>/dev/null); \rm -rf $g
+           print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $ufpr\$" && echo "gpg OK: SHA256SUMS signed by Ubuntu's cloud image key $ufpr" ||
+             { echo "GPG VERIFY FAILED for SHA256SUMS"; exit 1; }
+           # Every line naming the image counts ("*" before a name: a binary file); there must be one, of the exact form.
+           want=$(awk -v n=$f '{x = $2; sub(/^\*/, "", x)} x == n {c++; if (NF == 2 && $1 ~ /^[0-9a-f]+$/ && length($1) == 64) h = $1} END {if (c == 1 && h != "") print h}' SHA256SUMS)
+           [[ $want =~ '^[0-9a-f]{64}$' ]] ||
+             { echo "SHA256SUMS REFUSED: the signed list must hold exactly one line '<hash> *$f'"; exit 1; }
+           read -r sdate sepoch <<< "$(print -r -- "$st" | awk -v p=$ufpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+           [[ ${sdate:-} =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && ${sepoch:-} =~ '^[0-9]+$' ]] || { echo "GPG: could not read the signature's creation time ('${sdate:-}', '${sepoch:-}')"; exit 1; }
+           floor_check $sepoch $sdate || exit 1
+           ver=Ubuntu-24.04-server-cloudimg-signed-$sdate
+           echo "SHA256SUMS signed $sdate" ;;
   arch)    base=https://geo.mirror.pkgbuild.com/images/latest; f=Arch-Linux-x86_64-cloudimg.qcow2
            curl -fsSL -o $f.SHA256 $base/$f.SHA256 && curl -fsSL -o $f.sig $base/$f.sig || exit 1
            want=$(awk '{print $1}' $f.SHA256)

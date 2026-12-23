@@ -1,5 +1,5 @@
 #!/bin/zsh
-# vm-image-test.sh: tests vm-image.sh's Rocky checksum rules (security finding F31, 2026-12-02) with NO network: `curl`
+# vm-image-test.sh: tests vm-image.sh's Rocky and Ubuntu checksum rules (security finding F31, 2026-12-02) with NO network: `curl`
 # and `gpg` are stand-ins on PATH that serve fixture files and a fixture signature status, and HOME points at a scratch
 # folder (vm-image.sh caches images under ~/VMs/images). The image is a few bytes of test data.
 # Run: zsh projects/xcpng-migration/scripts/vm-image-test.sh   (PASS/FAIL per check; exit 1 on a failure)
@@ -19,7 +19,7 @@ cat > $T/bin/curl <<'C'
 #!/bin/bash
 out= url=
 while (( $# )); do case $1 in -o) out=$2; shift 2 ;; --max-time) shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
-src=$CURL_SRV/${url##*/}; [[ $url == */ ]] && src=$CURL_SRV/listing
+src=$CURL_SRV/${url##*/}; src=${src%%\?*}; [[ $url == */ ]] && src=$CURL_SRV/listing
 [[ -f $src ]] || exit 22
 if [[ -n $out ]]; then cp "$src" "$out"; else cat "$src"; fi
 C
@@ -93,6 +93,37 @@ for bad in "SHA256 ($F) = $H"$'\n'"SHA256 (Rocky-10-Other.qcow2) = $H" "SHA256 (
   o=$(run "$GOOD" 1794700000 2026-11-14)
   check "seed: a cached CHECKSUM of the wrong shape does not seed (or lift) the floor" "$([[ $o != *'floor seeded'* && $o == *'FIRST USE'* && ${o##*$'\n'} == IMAGE* && $(cat $D/signed-floor) == '1794700000 2026-11-14' ]]; echo $?)" "$o"
 done
+\rm -rf $T/home/VMs
+
+# Ubuntu 24.04: Ubuntu's SHA256SUMS lists every file of the release folder, so exactly ONE line must name the image; the signature must be
+# by the pinned key, and the same floor applies.
+UF=ubuntu-24.04-server-cloudimg-amd64.img UFPR=D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81 UD=$T/home/VMs/images/ubuntu2404
+\cp -f $T/srv/$F $T/srv/$UF; print -n key > $T/srv/lookup
+urun() {   # urun <SHA256SUMS content> [<sig epoch> <sig date> [<signer>]]
+  print -r -- "$1" > $T/srv/SHA256SUMS; print -r -- "sig ${2:-1797206400} ${3:-2026-12-14}" > $T/srv/SHA256SUMS.gpg
+  HOME=$T/home PATH=$T/bin:$PATH CURL_SRV=$T/srv FPR=${4:-$UFPR} zsh $here/vm-image.sh ubuntu2404 2>&1
+}
+UGOOD="${H/#?/0} *ubuntu-24.04-server-cloudimg-arm64.img
+$H *$UF
+${H/#?/1} *$UF.manifest"
+o=$(urun "$UGOOD")
+check "ubuntu: a signed SHA256SUMS with one line for the image is accepted; the note is the signed date" "$([[ ${o##*$'\n'} == "IMAGE $UD/$UF $H Ubuntu-24.04-server-cloudimg-signed-2026-12-14" && $o == *"gpg OK"*$UFPR* ]]; echo $?)" "$o"
+o=$(urun "$UGOOD" 1797206400 2026-12-14 843938DF228D22F7B3742BC0D94AA3F0EFE21092)
+check "ubuntu: a good signature by another Ubuntu key is refused" "$([[ $o == *'GPG VERIFY FAILED'* && ${o##*$'\n'} != IMAGE* ]]; echo $?)" "${o##*$'\n'}"
+o=$(urun "$UGOOD
+$H *$UF")
+check "ubuntu: a second line for the image is refused" "$([[ $o == *'SHA256SUMS REFUSED'* && ${o##*$'\n'} != IMAGE* ]]; echo $?)" "${o##*$'\n'}"
+o=$(urun "$H *noble-server-cloudimg-amd64.img")
+check "ubuntu: a list without the image (another folder's, another release's) is refused" "$([[ $o == *'SHA256SUMS REFUSED'* ]]; echo $?)" "${o##*$'\n'}"
+o=$(urun "${H}0 *$UF")
+check "ubuntu: a hash of the wrong length is refused" "$([[ $o == *'SHA256SUMS REFUSED'* ]]; echo $?)" "${o##*$'\n'}"
+o=$(urun "${H/#?/$([[ $H == 0* ]] && echo 1 || echo 0)} *$UF")
+check "ubuntu: a hash that does not match the image fails" "$([[ ${o##*$'\n'} != IMAGE* && $o == *MISMATCH* ]]; echo $?)" "${o##*$'\n'}"
+o=$(urun "$UGOOD" 1704153600 2024-01-02)
+check "ubuntu: an older signed release is refused by the floor" "$([[ $o == *'SIGNATURE OLDER THAN THE FLOOR'* && ${o##*$'\n'} != IMAGE* && $(cat $UD/signed-floor) == '1797206400 2026-12-14' ]]; echo $?)" "${o##*$'\n'}"
+print -r -- "garbage" > $UD/signed-floor
+o=$(urun "$UGOOD")
+check "ubuntu: an unreadable floor fails closed" "$([[ $o == *'FLOOR UNREADABLE'* && ${o##*$'\n'} != IMAGE* ]]; echo $?)" "${o##*$'\n'}"
 \rm -rf $T/home/VMs
 
 if (( fails )); then echo "vm-image-test: $fails FAILED"; exit 1; fi
