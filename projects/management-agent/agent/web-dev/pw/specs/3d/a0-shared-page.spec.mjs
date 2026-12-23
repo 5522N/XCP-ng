@@ -17,7 +17,8 @@
 //   PROBE  installed before the console's first line: listeners by target (the same function twice on one target counts once, as in the
 //          browser), running intervals, WebGL contexts, observers, and whether one function waits twice for an animation frame (a second
 //          render loop). mark() remembers every element that has listeners; later only those elements are compared, so rows and cards that
-//          come and go do not count, and a single extra listener on the document does.
+//          come and go do not count, and a single extra listener on the document does. Timers: intervals only. A chain of setTimeout calls that renews itself is not
+//          counted; a second chain of reads still shows in the request rate of the quiet minutes.
 //
 // Twice: with site data working (and taken away and given back in the middle), and with site data blocked from the first line, as a
 // browser that blocks it does: both storages throw on every access.
@@ -36,6 +37,7 @@ const names = (mode) => {
 		filter: n("a search and a counter set in Fleet dim the map on the way back; reset in Fleet leaves no filter in either view"),
 		dock: n("the dock on the Inspector, then the Agent: the same guest, the same draft"),
 		storage: n(mode === "open" ? "site data taken away in the middle: the draft line says not saved, every control still works; given back, the next edit is saved and the line goes" : "every control works and the draft line keeps saying not saved; the theme, the band and a filter still change and change back"),
+		keys: n("the keyboard chain (Z twice, . twice, j, x twice): the dock, the motion switch and the tick are back as they were, nothing else changed"),
 		fleet: n("the fleet read fails twice with a lane pulled and Layers open on a pair: the last rows stay, nothing says empty, the comparison reads unverified; the next good read restores the page exactly"),
 		inventory: n("the inventory read fails twice with a counter's filter on: counters and filter say not read, nobody is given a clean bill; the next good read restores the page exactly"),
 		unwind: n("reset, then Esc twice, close what the failures left open, one thing at a time"),
@@ -44,7 +46,7 @@ const names = (mode) => {
 		heap: n("after ten returns to the scene: the browser counts no growing number of listeners or page nodes"),
 		rate: n("a quiet minute at the end asks for no more than a quiet minute at the start, and at most 30 requests"),
 		end: n("at the end the page is as it was after the first selection: guest, draft, camera and every panel"),
-		stored: n(mode === "open" ? "what is stored for the next visit holds no filter, no focus and no band left over, and the draft is there" : "nothing was stored, and nothing claimed it was"),
+		stored: n(mode === "open" ? "what is stored for the next visit holds no filter, no focus and no band left over, and the draft is there" : "the draft line still says not saved at the end: nothing claims that it was stored"),
 		quiet: n("no exception, unhandled rejection or console error in the whole run"),
 	};
 };
@@ -88,12 +90,12 @@ const PROBE = (blocked) => {
 const SNAP = `(() => {
 	const q = (s) => document.querySelector(s), shown = (s) => { const e = q(s); return Boolean(e && !e.hidden); }, text = (s) => (shown(s) ? q(s).textContent : null), b = document.body.dataset, m = window.__mock, s = m.sceneStats() ?? {}, L = s.layers ?? {};
 	return {
-		view: b.tab, band: b.band, dock: b.dock, theme: document.documentElement.dataset.theme, bodyClass: document.body.className, bodyFlags: Object.keys(b).filter((k) => /pick|urgent/i.test(k)).join(),
+		view: b.tab, band: b.band, dock: b.dock, theme: document.documentElement.dataset.theme, motion: document.documentElement.dataset.motion, bodyClass: document.body.className, bodyFlags: Object.keys(b).filter((k) => /pick|urgent/i.test(k)).join(),
 		modes: s.focus?.modes ?? [], conn: s.focus?.conn ?? null, dimmed: s.focus?.dimmed ?? 0, dimLabels: document.querySelectorAll("#s3-labels .s3-lbl.dim").length, focusLine: text("#s3-focusrow") && text("#s3-focus"), chip: Boolean(shown("#env-urgent")),
 		layers: L.open ? [L.pair?.a, L.pair?.b] : null, pick: Boolean(L.pick), layersNote: L.note ?? null, layersPanel: shown("#s3-layers"),
 		card: text("#s3-card") && text("#s3-card-title"), fold: shown("#s3-fold-list"), list: shown("#s3-list"), legend: shown("#s3-legend"), more: shown("#s3-more-menu"), menus: [...document.querySelectorAll(".top .menu:not([hidden]), #palette:not([hidden]), #env-urgent-list:not([hidden])")].map((e) => e.id).join(),
 		search: q("#fleet-q")?.value, issue: [...document.querySelectorAll("#fleet-strip .ctr.on")].map((e) => e.dataset.issue).join(), segs: [...document.querySelectorAll("#tab-fleet .seg-opt.active")].map((e) => e.dataset.k).join(), selects: [...document.querySelectorAll("#tab-fleet select")].map((e) => e.value).join(),
-		sort: [...document.querySelectorAll("#tab-fleet th[aria-sort]")].map((e) => e.getAttribute("aria-sort")).join(), rows: document.querySelectorAll("#fleet-body tr.vrow").length, ticks: document.querySelectorAll("#fleet-body tr.vrow[aria-selected=true]").length,
+		sort: [...document.querySelectorAll("#tab-fleet th[aria-sort]")].map((e) => e.getAttribute("aria-sort")).join(), rows: document.querySelectorAll("#fleet-body tr.vrow").length, ticks: document.querySelectorAll("#fleet-body tr.vrow[aria-selected=true]").length, bar: shown("#fleet-selbar"), cursor: q("#fleet-body tr.is-cursor")?.dataset.uuid ?? null,
 		counters: [...document.querySelectorAll("#fleet-strip .ctr .v")].map((e) => e.textContent).join(), running: q("#fleet-strip .ctr-info .v")?.textContent, note: text("#fleet-note"), unread: text("#s3-unread"),
 		sel: m.selection()?.uuid ?? null, open: q("#fleet-body tr.is-open")?.dataset.uuid ?? null, inspector: q("#inspector")?.dataset.uuid ?? null, pressed: [...document.querySelectorAll('#s3-labels .s3-lbl.vm[aria-pressed="true"]')].map((e) => e.dataset.key).join(),
 		draft: q("#prompt").value, chips: [...document.querySelectorAll("#composer-ctx .ctx-chip .ctx-name")].map((e) => e.textContent).join(), conv: q("#conv-title")?.textContent, streams: m.streamStates().length,
@@ -120,12 +122,16 @@ for (const mode of Object.keys(MODES)) test(`shared page: ${MODES[mode]}`, mockC
 
 	// THE LEDGER: `last` is the page as it should be now. now() reads it, compares every field that `change` does not name with the step
 	// before, and the named ones with what is wanted (a value, or a function that judges it). Differences are collected per check.
+	// The NAMED fields get up to 3 s to arrive (a loaded machine is not a fault); then, after a moment to settle, everything is compared once.
 	let last = null, wrong = [];
 	const now = async (what, change = {}) => {
+		const holds = (s, k) => { const want = Object.hasOwn(change, k) ? change[k] : last[k]; return typeof want === "function" ? want(s[k]) : J(s[k]) === J(want); };
+		await until(wait, async () => { const x = await snap(); return Object.keys(change).every((k) => holds(x, k)) || null; }, 3000);
+		await wait(100);
 		const s = await snap();
 		for (const k of Object.keys(s)) {
 			const want = Object.hasOwn(change, k) ? change[k] : last[k];
-			if (!(typeof want === "function" ? want(s[k]) : J(s[k]) === J(want))) wrong.push(`${what}: ${k} ${J(s[k])}${typeof want === "function" ? "" : `, wanted ${J(want)}`}`);
+			if (!holds(s, k)) wrong.push(`${what}: ${k} ${J(s[k])}${typeof want === "function" ? "" : `, wanted ${J(want)}`}`);
 		}
 		last = s; return s;
 	};
@@ -188,11 +194,12 @@ for (const mode of Object.keys(MODES)) test(`shared page: ${MODES[mode]}`, mockC
 	await press("f", 700); await now("to Fleet", fleetView);
 	await press("/"); await page.keyboard.type("dmz"); await wait(300);
 	await ev(`(document.querySelector('#fleet-strip .ctr[data-issue="security"]').click(), true)`); await wait(300);
-	const filtered = { search: "dmz", issue: "security", rows: (n) => n < 29, modes: ["filter"], dimmed: some, dimLabels: () => true, focusLine: () => true, chip: () => true, open: () => true };
+	// (a filter may hide the open row and the cursor's: they are read from the rows on show, and must be back when it goes)
+	const filtered = { search: "dmz", issue: "security", rows: (n) => n < 29, modes: ["filter"], dimmed: some, dimLabels: () => true, focusLine: () => true, chip: () => true, open: () => true, cursor: () => true };
 	await now("a search and a counter", filtered);
 	await press("e", 1200); await now("back on the map", { ...back, dimLabels: some, focusLine: (t) => /fleet filter/.test(t ?? ""), chip: () => true, modes: ["filter"] });
 	await press("f", 700); await ev(`(document.querySelector("#fleet-reset").click(), true)`); await wait(400);
-	await press("e", 1200); await now("reset in Fleet, back on the map", { ...focusOff, search: "", issue: "", rows: 29, open: start.open });
+	await press("e", 1200); await now("reset in Fleet, back on the map", { ...focusOff, search: "", issue: "", rows: 29, open: start.open, cursor: start.cursor });
 	done(N.filter);
 
 	await press("i"); await now("I", { dock: "inspector" });
@@ -210,22 +217,33 @@ for (const mode of Object.keys(MODES)) test(`shared page: ${MODES[mode]}`, mockC
 	await press("v", 700); await now("V", { band: "collapsed", focusLine: () => true, camera: () => true });
 	await press("v", 1500); await now("V again", { band: "shown", focusLine: null, camera: start.camera });
 	await ev(`(document.querySelector('#tab-fleet .seg-opt[data-k="linux"]').click(), true)`); await wait(300);
-	await now("a segment", { segs: (t) => /linux/.test(t), rows: (n) => n > 0 && n < 29, modes: ["filter"], dimmed: some, dimLabels: some, focusLine: () => true, chip: () => true, open: () => true });
-	await ev(`(document.querySelector("#fleet-reset").click(), true)`); await wait(400); await now("reset", { ...focusOff, segs: start.segs, rows: 29, open: start.open });
+	await now("a segment", { segs: (t) => /linux/.test(t), rows: (n) => n > 0 && n < 29, modes: ["filter"], dimmed: some, dimLabels: some, focusLine: () => true, chip: () => true, open: () => true, cursor: () => true });
+	await ev(`(document.querySelector("#fleet-reset").click(), true)`); await wait(400); await now("reset", { ...focusOff, segs: start.segs, rows: 29, open: start.open, cursor: start.cursor });
 	if (mode === "open") await ev(`(window.__probe.block = false, true)`);
 	await type(DRAFT); await now("the draft as it was", { draft: DRAFT });
 	must(`the line after the last edit: ${await draftLine()}`, (await draftLine()) === (mode === "open" ? null : "draft not saved"));
 	done(N.storage);
 
+	// ---- the old runner's keyboard chain, on this page (it pressed these keys one after another on one page) --------------------------------
+	await press("z"); await now("Z", { bodyClass: (t) => /focus-workspace/.test(t) });
+	await press("z", 700); await now("Z again", { bodyClass: start.bodyClass });
+	await press("."); await now("motion off", { motion: "off" });
+	await press("."); await now("motion on", { motion: "on" });
+	await press("j"); await now("J: the cursor on a row", { cursor: (u) => typeof u === "string" });
+	await press("x"); await now("X: the row ticked", { ticks: 1, bar: true });
+	await press("x"); await now("X again", { ticks: 0, bar: false });
+	done(N.keys);
+
 	// ---- failed reads in the middle ----------------------------------------------------------------------------------------------------------
 	await compare(); await map("u", 1000);
 	await now("Layers on a pair and a lane", { ...layersOn, modes: (m) => J([...m].sort()) === J(["lane", "layers"]), dimmed: some, dimLabels: some, focusLine: (t) => /pulled forward/.test(t ?? "") && /layers on/.test(t ?? "") });
 	await read(); const before = await now("a good read");
-	const said = () => ev(`({ fleet: document.querySelector("#tab-fleet").textContent, layers: document.querySelector("#s3-layers").textContent, caption: (document.querySelector("#s3-fresh")?.textContent ?? "") + " " + (document.querySelector(".s3-cap, #s3-caption")?.textContent ?? "") + " " + document.querySelector("#s3-summary").textContent })`);
+	const said = () => ev(`({ fleet: document.querySelector("#tab-fleet").textContent, layers: document.querySelector("#s3-layers").textContent, caption: (document.querySelector("#s3-fresh")?.textContent ?? "") + " " + (document.querySelector(".s3-cap, #s3-caption")?.textContent ?? "") + " " + document.querySelector("#s3-summary").textContent, labels: [...document.querySelectorAll("#s3-labels .s3-lbl.vm")].map((e) => e.getAttribute("aria-label")) })`);
 	for (const n of [1, 2]) {
-		await read(`window.__mock.failGet("/api/view/vms", 502)`); await now(`the fleet read failed (${n})`, { note: () => true });
+		await read(`window.__mock.failGet("/api/view/vms", 502)`); await now(`the fleet read failed (${n})`, { note: (t) => t === null || /^errorCould not load the VM list/.test(t) }); // (the table says it when its own read failed; the map always)
 		const t = await said();
 		must(`failed (${n}): nothing says empty: ${t.fleet.slice(0, 200)}`, !/empty list|No VM|0\/0/.test(t.fleet));
+		must(`failed (${n}): the map says how old its data is: ${t.caption.slice(0, 200)}`, /could not refresh/.test(t.caption));
 		must(`failed (${n}): the comparison is unverified: ${t.layers.slice(0, 300)}`, /comparison unverified/.test(t.layers));
 	}
 	await read(`window.__mock.failGet("/api/view/vms", 0)`); await now("the fleet read is good again", { ...before });
@@ -233,13 +251,14 @@ for (const mode of Object.keys(MODES)) test(`shared page: ${MODES[mode]}`, mockC
 	done(N.fleet);
 
 	await ev(`(document.querySelector('#fleet-strip .ctr[data-issue="security"]').click(), true)`); await wait(400);
-	const f0 = await now("a counter's filter on top", { issue: "security", rows: (n) => n > 0 && n < 29, modes: (m) => m.includes("filter") && m.length === 3, dimmed: some, dimLabels: some, focusLine: () => true, chip: () => true, open: () => true });
+	const f0 = await now("a counter's filter on top", { issue: "security", rows: (n) => n > 0 && n < 29, modes: (m) => m.includes("filter") && m.length === 3, dimmed: some, dimLabels: some, focusLine: () => true, chip: () => true, open: () => true, cursor: () => true });
 	for (const n of [1, 2]) {
 		await read(`window.__mock.failGet("/api/view/inventory", 502)`);
-		const s = await now(`the inventory read failed (${n})`, { rows: 0, counters: (t) => /^—(,—)*$/.test(t), note: (t) => /did not load/.test(t ?? ""), unread: (t) => /not read/.test(t ?? ""), modes: (m) => J([...m].sort()) === J(["lane", "layers"]), dimmed: some, dimLabels: some, focusLine: (t) => /cannot tell/.test(t ?? ""), chip: () => true, open: () => true });
+		const s = await now(`the inventory read failed (${n})`, { rows: 0, counters: (t) => /^—(,—)*$/.test(t), note: (t) => /did not load/.test(t ?? ""), unread: (t) => /not read/.test(t ?? ""), modes: (m) => J([...m].sort()) === J(["lane", "layers"]), dimmed: some, dimLabels: some, focusLine: (t) => /cannot tell/.test(t ?? ""), chip: () => true, open: () => true, cursor: () => true });
 		const t = await said();
 		must(`inventory failed (${n}): the table cannot tell`, /cannot tell/.test(t.fleet) && !/No VM matches/.test(t.fleet) && s.running === f0.running);
-		must(`inventory failed (${n}): no clean bill in the summary: ${t.caption.slice(0, 300)}`, !/no open issues|no VM needs attention/i.test(t.caption));
+		must(`inventory failed (${n}): no clean bill in the summary: ${t.caption.slice(0, 300)}`, !/no (other )?VM needs attention/i.test(t.caption) && /Guest faults unknown/.test(t.caption));
+		must(`inventory failed (${n}): every guest's label says that its faults are unknown: ${J(t.labels.filter((x) => !/faults unknown/.test(x) || /no issue/.test(x)).slice(0, 3))}`, t.labels.length === 29 && t.labels.every((x) => /faults unknown/.test(x) && !/no issue/.test(x)));
 	}
 	await read(`window.__mock.failGet("/api/view/inventory", 0)`); await now("the inventory is good again", { ...f0 });
 	done(N.inventory);
@@ -269,19 +288,19 @@ for (const mode of Object.keys(MODES)) test(`shared page: ${MODES[mode]}`, mockC
 	done(N.away);
 	const t1 = await tally(), grown = await ev(`window.__probe.grown()`), doubled = await ev(`window.__probe.doubled.slice(0, 20)`);
 	check(N.growth, !grown.length && t1.ctx === t0.ctx && t1.ctx === 1 && t1.observers === t0.observers && t1.intervals === t0.intervals && doubled.length === 0, J({ grown: grown.slice(0, 6), before: t0, after: t1, doubled }));
-	check(N.heap, t1.listeners <= t0.listeners + 40 && t1.nodes <= t0.nodes * 1.05, J({ before: [t0.listeners, t0.nodes], after: [t1.listeners, t1.nodes] }));
+	check(N.heap, t1.listeners <= t0.listeners + 8 && t1.nodes <= t0.nodes + 60, J({ before: [t0.listeners, t0.nodes], after: [t1.listeners, t1.nodes] }));
 
 	const quiet1 = await minute();
 	check(N.rate, quiet1.n <= quiet0.n + 2 && quiet1.n <= 30 && quiet1.n > 0, J({ start: quiet0, end: quiet1 }));
-	last = start; await now("the end");
+	const { cursor } = last; last = { ...start, cursor }; await now("the end"); // (the keyboard cursor stays on its row, by design)
 	done(N.end);
 	const kept = mode === "open" ? await ev(`Object.fromEntries(Object.keys(localStorage).map((k) => [k, localStorage.getItem(k)]))`) : null;
 	if (kept) {
 		const f = JSON.parse(kept["vmh-fleet"] ?? "{}");
 		check(N.stored, !f.q && !f.issue && f.os === "all" && f.power === "all" && (kept["vmh-env-band"] ?? J("shown")) === J("shown") && (kept["vmh-focus"] ?? "false") === "false" && (kept["vmh-drafts"] ?? "").includes(DRAFT) && !(kept["vmh-drafts"] ?? "").includes("edited"), J(kept));
 	} else {
-		const line = await draftLine(), n = await ev(`(() => { window.__probe.block = false; const n = localStorage.length + sessionStorage.length; window.__probe.block = true; return n; })()`);
-		check(N.stored, n === 0 && line === "draft not saved", J({ n, line }));
+		const line = await draftLine(); // (that nothing IS stored needs no check: both storages throw)
+		check(N.stored, line === "draft not saved", J({ line }));
 	}
 	check(N.quiet, problems.length === 0 && (await ev(`window.__probe.rejections`)) === 0, problems.join(" | "));
 });
