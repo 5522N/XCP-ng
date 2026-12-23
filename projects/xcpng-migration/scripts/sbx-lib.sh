@@ -102,6 +102,10 @@ sbx_spoof_verdict() {
 	print -r -- "dropped in the switch: drop count $before -> $after, 0 lines at agent-gw"
 }
 
+# sbx_template_name <profile> <distro> <yymmddHHMM>: a sandbox template's default name. new-vm.sh allows 32 characters: the profile is cut
+# to 8 and Ubuntu's key shortened, so every profile and distro fits (new-vm-seed-test.sh tries them all).
+sbx_template_name() { print -r -- "tpl-${1[1,8]}-${2/ubuntu/ubu}-$3"; }
+
 # sbx_remote_cmd <arg>...: the ONE remote command line `bash -s -- <args>` for `ssh host "$(sbx_remote_cmd …)" < script`,
 # each argument quoted for the remote shell (review of 2026-12-02). ssh does not pass an argument list: it joins its
 # arguments with spaces into one line that the remote shell parses again, so an unquoted ';' (as in a lease list

@@ -41,8 +41,8 @@ build)
   owner=${SBX_TEMPLATE_OWNER:-harness}
   [[ $profile =~ '^[a-z][a-z0-9-]{1,30}$' && $distro =~ '^(rocky9|rocky10|arch|ubuntu2404)$' && $disk =~ '^[0-9]+$' ]] && (( disk >= 10 && disk <= 64 )) || die "bad arguments"
   # The name may be given (SBX_TEMPLATE_NAME) so the caller can name it to the ops lock (--vm) and the guard beforehand.
-  name=${SBX_TEMPLATE_NAME:-tpl-${profile[1,8]}-$distro-$(date +%y%m%d%H%M)}
-  [[ $name =~ '^tpl-[a-z0-9-]{1,27}[a-z0-9]$' ]] || die "template name must be tpl-<lower-case letters, digits, dashes>"
+  name=${SBX_TEMPLATE_NAME:-$(sbx_template_name $profile $distro $(date +%y%m%d%H%M))}
+  [[ $name =~ '^tpl-[a-z0-9-]{1,27}[a-z0-9]$' ]] || die "template name must be tpl-<lower-case letters, digits, dashes>, at most 32 characters"
   log "building $name (profile $profile, $distro, $disk GiB) as owner $owner"
   out=$(NEWVM_TEMPLATE_BUILD=1 zsh $here/new-vm.sh $distro $name 2 4 $disk sandbox $owner $profile 2>&1); rc=$?
   print -r -- "$out" | sed 's/^/  /'

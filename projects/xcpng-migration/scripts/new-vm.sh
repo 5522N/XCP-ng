@@ -115,7 +115,7 @@ case $distro in
   *) die "distro must be rocky9, rocky10 or arch (or ubuntu2404 for a sandbox)" ;;
 esac
 # A sandbox whose package archives agent-gw does not allow could never finish its first boot: refused here, before anything is made.
-if (( sandbox )); then ready=$($PROF ready $distro 2>&1) && [[ $ready == DISTRO_READY ]] || die "${ready:-sbxprofiles.ts ready gave no answer}"; fi
+if (( sandbox )); then ready=$($PROF ready $distro) && [[ ${ready##*$'\n'} == DISTRO_READY ]] || die "${${ready##*$'\n'}:-sbxprofiles.ts ready gave no answer}"; fi   # (its last line; warnings go to stderr)
 if [[ $ipnet != dhcp && $ipnet != sandbox ]]; then
   lanre=${SITE_LAN_PREFIX//./\\.}   # the LAN prefix with its dots escaped for the regex
   [[ $ipnet =~ "^$lanre\\.[0-9]{1,3}/[0-9]{1,2}\$" ]] || die "static address must be $SITE_LAN_PREFIX.x/prefix"
@@ -372,13 +372,14 @@ if (( sandbox )); then
   elif [[ $distro == ubuntu* ]]; then
     admins=sudo
     # Ubuntu's archives are named to cloud-init (apt:, before anything is installed): the two origins themselves, over HTTPS; the image has
-    # plain HTTP. Nothing else about apt changes in the finished sandbox (lead's ruling, 2026-12-23: tests rely on a stock Ubuntu). Only WHILE
-    # IT IS BUILT do apt's timers do nothing, or they would hold apt's lock during the first upgrade and the profile's install: step 8c removes this file.
+    # plain HTTP. And no apt run by itself, as in Rocky and Arch sandboxes (owner's decision, 2026-12-23): apt's timers would hold its locks during the first
+    # upgrade and the profile's install, and change a sandbox under a running test. Nothing else about apt differs from Ubuntu's; the vmh-sandbox skill
+    # names both changes and how to switch the automatic runs on (delete this file).
     owf="$owf
-  - path: /etc/apt/apt.conf.d/99vmh000-build
+  - path: /etc/apt/apt.conf.d/99vmh000-sandbox
     permissions: '0644'
     content: |
-      // vmh000 (new-vm.sh): no automatic apt run while this sandbox is built; removed before its baseline is taken.
+      // vmh000 (new-vm.sh): no automatic apt runs in a sandbox. Delete this file for Ubuntu's automatic updates.
       APT::Periodic::Enable \"0\";
 apt:
   primary:
@@ -624,9 +625,10 @@ if [[ -n $profile ]]; then
   log "profile $profile: all $match[1] checks pass"
 fi
 # 8c. Ubuntu: its stock kernel and default security, as Ubuntu ships them, now and at the next boot. Every value is printed; a sandbox or
-# template that differs is refused before the baseline is taken. The build's apt file goes first: the finished sandbox has apt's defaults.
+# template that differs is refused before the baseline is taken.
+# (First that automatic apt runs really are off, asked in the very words of Ubuntu's own apt.systemd.daily.)
 if [[ $distro == ubuntu* ]]; then
-  $SSHG 'sudo rm -f /etc/apt/apt.conf.d/99vmh000-build && test ! -e /etc/apt/apt.conf.d/99vmh000-build' || die "the build's apt setting is still in the guest"
+  [[ "$($SSHG 'apt-config shell AutoAptEnable APT::Periodic::Enable')" == "AutoAptEnable='0'" ]] || die "automatic apt runs are not off in the guest"
   dout=$($SSHG 'sudo bash -s' < $here/../guest/ubuntu-defaults-check.sh 2>&1); drc=$?
   print -r -- "$dout" | tr -d '\000-\010\013-\037\177' | cut -c1-300 | head -40 | sed 's/^/  defaults: /'
   (( drc == 0 )) && [[ ${dout##*$'\n'} == UBUNTU_DEFAULTS_OK ]] || die "this guest differs from Ubuntu's own defaults (DIFFERS lines above; VM $vm left running)"

@@ -65,9 +65,11 @@ the test is about Ubuntu's own defaults.
 - It keeps Ubuntu's stock kernel and default security: AppArmor is on, and an unconfined program may not use unprivileged user
   namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). Rootless containers and browser sandboxes may fail for that reason;
   the build checks both settings, so a failure there is Ubuntu's behaviour and not a fault of the sandbox.
-- Node.js 22 is in `/usr/local` (Ubuntu's own package is 18). apt is stock but for one thing:
-  its sources file names Ubuntu's two archives over HTTPS (Ubuntu's has HTTP). So its automatic updates run as on any Ubuntu and
-  can hold apt's lock: add `-o DPkg::Lock::Timeout=600` in scripts.
+- Node.js 22 is in `/usr/local` (Ubuntu's own package is 18).
+- apt differs from a stock Ubuntu in two things only. **Automatic updates are off** (as in Rocky and Arch sandboxes), so nothing holds apt's
+  lock or changes packages under a test; a sandbox kept for weeks needs `sudo apt-get update && sudo apt-get -y full-upgrade` by hand. And
+  its sources file names Ubuntu's two archives over HTTPS (Ubuntu's has HTTP). To switch the automatic updates on:
+  `sudo rm /etc/apt/apt.conf.d/99vmh000-sandbox`. A script's `apt-get update` can then fail at once while they run: try it again.
 - Outside apt, the login news and Ubuntu Pro's news, cache and timer are switched off: the gateway blocks their hosts.
 - Sandboxes only: there is no monthly patching or inventory for Ubuntu.
 - Packages: `sbx exec <name> -- 'sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y install <pkg>'`. Ubuntu's archives
