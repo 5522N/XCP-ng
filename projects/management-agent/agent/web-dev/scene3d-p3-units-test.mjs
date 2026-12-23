@@ -32,27 +32,81 @@ const sample = (o = {}, ageMs = 30_000) => ({ at: NOW - ageMs, cpu: null, tx: nu
 if (LOOK) {
 	check("METRICS: exactly cpu, mem, netrx, diskw in the chooser's order", J(METRICS) === J(["cpu", "mem", "netrx", "diskw"]), J(METRICS));
 
-	// ---- 015-01: what a guest's new entry says about its last known issue (issueStep) ------------------------------------------------
-	const iss = LOOK.issueStep;
+	// ---- 015-01: what a guest's new entry says about its known faults (issueStep), as a table ------------------------------------------
+	{
+	// The skip reasons are the broker's own strings (broker/inventory.ts skipWhy, PATCHING_WHY).
+	const iss = LOOK.issueStep, WHY = { sandbox: "sandbox (untrusted; it trusts only the sandbox key)", halted: "not running (halted)", patching: "patching in progress (an rb_patch or patch_vm plan is running)" };
+	const N1 = { unit: "nginx.service", active: "active" }, R1 = { unit: "redis.service", active: "active" }, off = (u) => ({ ...u, active: "failed" }), unk = (u) => ({ ...u, active: "unknown" });
+	const month = (m, result) => ({ month: m, result });
+	/** An entry as the broker writes it: healthy, with `patch`, `os` and `units` fields laid over. */
+	const ent = ({ patch = {}, os = {}, units = {}, ...o } = {}) => okInv("web-01", { ...o, os: { kernel_current: true, ...os }, patch: { manager: "dnf", pending: 0, security: 0, reboot_needed: false, monthly: month("2026-12", "ok"), ...patch }, units: { failed: [], watched: [N1], ...units } });
+	const bare = (o = {}) => ent({ collected_at: null, stale: true, patch: { manager: "dnf", pending: null, security: null, reboot_needed: null, monthly: month("2026-12", "ok") }, os: { kernel_current: null }, units: { watched: [unk(N1)] }, ...o });
+	const G = (o) => buildRow(vm("web-01"), ent(o)), B = (o) => buildRow(vm("web-01"), bare(o));
+	const down = (o) => B({ status: "unreachable", stale: false, ...o }), skip = (o) => B({ status: "skipped", skipped_why: WHY.patching, ...o }), missing = () => buildRow(vm("web-01"), undefined), unread = () => buildRow(vm("web-01"), undefined, "not read");
 	if (!fn(iss)) check("015-01: issueStep is there", false, "missing");
 	else {
-		const unread = () => buildRow(vm("web-01"), undefined, "not read"), missing = () => buildRow(vm("web-01"), undefined);
-		const un = { status: "unreachable", patch: null, units: { watched: [], failed: [] } }, skip = (o = {}) => row("web-01", {}, { status: "skipped", skipped_why: "not running", collected_at: null, stale: true, patch: { pending: null, security: null, reboot_needed: null }, units: { watched: [], failed: [] }, ...o });
-		const good = (o = {}) => row("web-01", {}, { os: { kernel_current: true }, patch: { pending: 0, security: 0, reboot_needed: false, monthly: { result: "ok" } }, units: { failed: [], watched: [{ unit: "nginx.service", active: "active" }] }, ...o });
-		/** Each step's words, from a first row that is only the baseline. */
-		const run = (...rows) => { let k; return rows.map((r) => { const x = iss(k, r); k = x.known; return x.say; }); };
+		/** Each step's words ("a+b", or null for silence), from a first row that is only the baseline. */
+		const run = (...rows) => { let k; return rows.map((r) => { const x = iss(k, r); k = x.known; return [x.say ?? []].flat().join("+") || null; }); };
 		const is = (name, got, want) => check(`015-01: ${name}`, J(got) === J(want), J(got));
-		is("unreachable, missing, unreachable, healthy: one clearance", run(good(), row("web-01", {}, un), missing(), row("web-01", {}, un), good(), good()), [null, "unreachable", null, null, "cleared", null]);
-		is("unreachable, unread twice, skipped with and without last_ok, healthy: one clearance", run(good(), row("web-01", {}, un), unread(), unread(), skip(), skip({ last_ok: good().inv }), good()), [null, "unreachable", null, null, null, null, "cleared"]);
-		is("a healthy but stale entry clears nothing but is itself said", run(row("web-01", {}, un), good({ stale: true }), good()), [null, "stale", "cleared"]);
-		is("a service down: a read without its unit clears nothing, one with it active does", run(good({ units: { failed: [], watched: [{ unit: "nginx.service", active: "failed" }] } }), good({ units: { failed: [], watched: [] } }), good()), [null, null, "cleared"]);
-		is("security updates: a count that is unknown clears nothing", run(good({ patch: { security: 2, reboot_needed: false } }), good({ status: "incomplete", patch: { security: null, reboot_needed: false } }), good()), [null, null, "cleared"]);
-		is("a reboot or a kernel behind: each needs its own answer", run(good({ os: { kernel_current: false } }), good({ os: { kernel_current: null } }), good()), [null, null, "cleared"]);
-		is("a failed unit: only a whole read clears it", run(good({ units: { failed: ["x.service"], watched: [] } }), good({ status: "incomplete" }), good()), [null, null, "cleared"]);
-		is("a failed patch run: a new month with no result clears nothing", run(good({ patch: { security: 0, reboot_needed: false, monthly: { result: "failed" } } }), good({ patch: { security: 0, reboot_needed: false, monthly: { result: null } } }), good()), [null, null, "cleared"]);
-		is("one fault to another: the new one is said, and the old one needs its own evidence", run(good({ units: { failed: [], watched: [{ unit: "nginx.service", active: "failed" }] } }), good({ patch: { security: 1, reboot_needed: false }, units: { failed: [], watched: [] } }), good({ units: { failed: [], watched: [] } }), good()), [null, "security", null, "cleared"]);
-		is("old figures of a skipped guest are no new fault", run(row("web-01", {}, un), skip({ last_ok: good({ patch: { security: 3, reboot_needed: false } }).inv }), good()), [null, null, "cleared"]);
-		is("a guest first seen skipped: its first fault is said; first seen unread: it is not", [run(skip(), row("web-01", {}, un))[1], run(unread(), row("web-01", {}, un))[1]], ["unreachable", null]);
+		// Every fault kind (its healthy entry with that one fault), and the same entry with that part not read.
+		const KIND = {
+			unreachable: [{ status: "unreachable" }, null], "failed read": [{ status: "failed" }, null],
+			watched: [{ units: { watched: [off(N1)] } }, { units: { watched: [unk(N1)] } }], security: [{ patch: { security: 3 } }, { patch: { security: null } }],
+			reboot: [{ patch: { reboot_needed: true } }, { patch: { reboot_needed: null } }], kernel: [{ os: { kernel_current: false } }, { os: { kernel_current: null } }],
+			"failed patch": [{ patch: { monthly: month("2026-12", "failed") } }, { patch: { monthly: month("2027-01", null) } }], "failed unit": [{ units: { failed: ["x.service"], watched: [N1] } }, null], stale: [{ stale: true }, null],
+		};
+		const bad = [];
+		for (const [k, [fault, blank]] of Object.entries(KIND)) {
+			const first = /^(unreachable|failed read)$/.test(k) ? down(fault) : G(fault), outage = /^(unreachable|failed read)$/.test(k);
+			const lastOk = outage ? ent() : ent({ ...fault, stale: true });
+			const NEXT = {
+				"ok": [G(), "cleared"], "ok, old": [G({ stale: true }), k === "stale" ? null : "stale"], "ok, part not read": blank && [G(blank), null],
+				"incomplete, part read": [G({ status: "incomplete" }), k === "failed unit" ? null : "cleared"], "incomplete, part not read": blank && [G({ status: "incomplete", ...blank }), null],
+				"unreachable": [down(), outage ? null : "unreachable"], "unreachable, last_ok": [down({ last_ok: lastOk }), outage ? null : "unreachable"], "failed": [down({ status: "failed" }), outage ? null : "unreachable"],
+				"skipped": [skip(), null], "skipped, last_ok": [skip({ last_ok: lastOk }), null], "no entry": [missing(), null], "unread": [unread(), null], "the same fault": [first, null],
+			};
+			for (const [n, c] of Object.entries(NEXT)) {
+				if (!c) continue;
+				const got = run(first, c[0], G(), G()), want = [null, c[1], c[1] === "cleared" ? null : "cleared", null];
+				if (J(got) !== J(want)) bad.push([k, n, got]);
+			}
+		}
+		check("015-01: every fault kind by every entry: only that part read well clears it, and it is cleared once", !bad.length, J(bad));
+		// Two faults at once: "cleared" needs both.
+		const pairs = Object.entries(KIND).filter(([k]) => ["watched", "security", "reboot", "kernel", "failed patch"].includes(k)), bad2 = [];
+		const mix = (...os) => os.reduce((a, o) => ({ ...a, ...o, patch: { ...a.patch, ...o.patch }, os: { ...a.os, ...o.os }, units: { ...a.units, ...o.units } }), {});
+		for (const [a, [fa]] of pairs) for (const [b, [fb, nb]] of pairs) if (a !== b) { const got = run(G(mix(fa, fb)), G(nb), G()); if (got[1] === "cleared" || got[2] !== "cleared") bad2.push([a, b, got]); }
+		check("015-01: two faults, one read well and the other not read: not cleared until the second is", !bad2.length, J(bad2));
+		is("a service down and 3 security updates, then the service up with security not read", run(G({ patch: { security: 3 }, units: { watched: [off(N1)] } }), G({ patch: { security: null } }), G()), [null, null, "cleared"]);
+		is("unreachable with last_ok security 3, then an incomplete read with no count", run(G(), down({ last_ok: ent({ patch: { security: 3 }, stale: true }) }), G({ status: "incomplete", patch: { security: null } })), [null, "unreachable+security", null]);
+		// The review's three silent new faults, and more of the kind.
+		is("nginx down, nginx unwatched (forgotten silently), redis down later: said", run(G({ units: { watched: [off(N1), R1] } }), G({ units: { watched: [R1] } }), G({ units: { watched: [off(R1)] } })), [null, null, "watched"]);
+		is("nginx down, unwatched, watched again and down: a new fault", run(G({ units: { watched: [off(N1)] } }), G({ units: { watched: [] } }), G({ units: { watched: [off(N1)] } })), [null, null, "watched"]);
+		is("nginx down, unwatched, healthy: no clearance", run(G({ units: { watched: [off(N1)] } }), G({ units: { watched: [] } }), G({ units: { watched: [] } })), [null, null, null]);
+		is("December's patch failed, January empty, January's fails: said", run(G({ patch: { monthly: month("2026-12", "failed") } }), G({ patch: { monthly: month("2027-01", null) } }), G({ patch: { monthly: month("2027-01", "failed") } }), G({ patch: { monthly: month("2027-01", "ok") } })), [null, null, "failed", "cleared"]);
+		is("December's patch failed, January empty, a unit fails: said", run(G({ patch: { monthly: month("2026-12", "failed") } }), G({ patch: { monthly: month("2027-01", null) } }), G({ patch: { monthly: month("2027-01", null) }, units: { failed: ["x.service"] } })), [null, null, "failed"]);
+		is("a failed patch, then not targeted: kept until a good run", run(G({ patch: { monthly: month("2026-12", "failed") } }), G({ patch: { monthly: month("2027-01", "not_targeted") } }), G({ patch: { monthly: month("2027-02", "ok") } })), [null, null, "cleared"]);
+		is("security, unreachable, a good read with no count, unreachable again: the second outage is said", run(G({ patch: { security: 2 } }), down(), G({ patch: { security: null } }), down()), [null, "unreachable", null, "unreachable"]);
+		is("a second service down, a second failed unit, a graver and a lesser new fault: each is said", [
+			run(G({ units: { watched: [off(N1), R1] } }), G({ units: { watched: [off(N1), off(R1)] } }))[1], run(G({ units: { failed: ["x.service"] } }), G({ units: { failed: ["x.service", "y.service"] } }))[1],
+			run(G({ patch: { security: 1 } }), G({ patch: { security: 1 }, units: { watched: [off(N1)] } }))[1], run(G({ units: { watched: [off(N1)] } }), G({ patch: { security: 1 }, units: { watched: [off(N1)] } }))[1]], ["watched", "failed", "watched", "security"]);
+		is("an outage over with its known security updates still there: they are named, as before", run(G({ patch: { security: 2 } }), down(), G({ patch: { security: 2 } }), G({ patch: { security: 2 } })), [null, "unreachable", "security", null]);
+		is("a skipped guest's old figures are no news; they are said when a read finds them", run(G(), skip({ last_ok: ent({ patch: { security: 3 }, stale: true }) }), G({ patch: { security: 3 } })), [null, null, "security"]);
+		is("a guest first seen skipped: its first fault is said; first seen unread: it is the baseline", [run(skip(), down())[1], run(unread(), down())[1]], ["unreachable", null]);
+	}
+	// ---- 015-01: the words for a guest whose faults are not (all) known -----------------------------------------------------------------
+	const said = (r) => { const st = blockState(r, null, NOW); return [LOOK.tipParts(r, st, null, NOW).issue, st.fault?.level ?? null, labelLines(r, st)[1].includes("?")]; };
+	const WORDS = [
+		["healthy", G(), "no issue"], ["healthy Windows (no security count, no kernel answer, by design)", G({ kind: "windows", patch: { manager: "windows-update", security: null }, os: { kernel_current: null }, windows: { reboot_pending: false } }), "no issue"],
+		["healthy Arch (no security data, by design)", G({ patch: { manager: "pacman", security: null } }), "no issue"],
+		["no security count", G({ patch: { security: null } }), "? security not read"], ["no reboot answer", G({ patch: { reboot_needed: null } }), "? reboot not read"],
+		["a read cut short", G({ status: "incomplete", patch: { security: null, reboot_needed: null } }), "? security, reboot, failed units not read"],
+		["a fault and a part not read", G({ patch: { security: 2, reboot_needed: null } }), "◆ security"],
+		["a sandbox", buildRow(vm("web-01", { tags: ["sandbox"] }), bare({ status: "skipped", skipped_why: WHY.sandbox })), "? not inventoried (sandbox)"],
+		["halted", skip({ skipped_why: WHY.halted }), "? faults unknown (not running)"], ["being patched", skip(), "? faults unknown (patching in progress)"], ["no entry", missing(), "? faults unknown (not collected)"], ["unread", unread(), "? faults unknown"],
+	];
+	const badW = WORDS.map(([n, r, w]) => [n, said(r), w]).filter(([, [got, , drawn], w]) => got !== w || (w.startsWith("?") && drawn));
+	check("015-01: the words: which part was not read, or why nothing is; a healthy guest's words as they were; none of it drawn on the label", !badW.length, J(badW));
 	}
 
 	// ---- blockState (R9-D) ----------------------------------------------------------------------------------------------------------

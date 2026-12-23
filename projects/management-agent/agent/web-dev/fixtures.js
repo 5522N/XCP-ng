@@ -104,7 +104,7 @@ function invEntry(spec, vmUuid) {
 	const sandbox = tags.includes("sandbox");
 	const policy = s.policy ?? (sandbox ? "sandbox" : tags.includes("no-auto-patch") ? "no-auto-patch" : "auto");
 	const base = { vm: name, uuid: vmUuid, kind: fam === "windows" ? "windows" : "linux", policy };
-	if (sandbox) return { ...base, status: "skipped", skipped_why: "sandbox: trusts only the sandbox key", collected_at: null, stale: false, ...emptyData() };
+	if (sandbox) return { ...base, status: "skipped", skipped_why: "sandbox (untrusted; it trusts only the sandbox key)", collected_at: null, stale: false, ...emptyData() };
 	const collectedH = s.stale ?? 1.2 + r() * 0.5;
 	const pending = s.pending === undefined ? Math.floor(r() * 5) : s.pending;
 	const security = s.security === undefined ? (pending && r() > 0.8 ? 1 : 0) : s.security;
@@ -133,7 +133,7 @@ function invEntry(spec, vmUuid) {
 	};
 	if (power !== "Running") {
 		const last = { ...data, collected_at: iso(24 * 6), stale: true };
-		return { ...base, status: "skipped", skipped_why: "not running", collected_at: null, stale: name === "legacy-app-01", ...emptyData(), ...(name === "legacy-app-01" ? { last_ok: last } : {}) };
+		return { ...base, status: "skipped", skipped_why: "not running (halted)", collected_at: null, stale: name === "legacy-app-01", ...emptyData(), ...(name === "legacy-app-01" ? { last_ok: last } : {}) };
 	}
 	if (s.unreachable) return { ...base, status: "unreachable", detail: s.unreachable, collected_at: iso(0.9), stale: true, ...emptyData(), last_ok: { ...data, collected_at: iso(6.9), stale: false } };
 	return data;

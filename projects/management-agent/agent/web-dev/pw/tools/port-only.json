@@ -666,6 +666,12 @@
       "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" },
     { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
       "name": "015-01: an unreachable guest rebuilt under the same name with a new uuid: the old one is removed, nothing is cleared, and the new one's healthy read announces nothing",
-      "why": "Codex 015: a clearance needs the guest's own evidence (015-01); identity is the uuid, never the name" }
+      "why": "Codex 015: a clearance needs the guest's own evidence (015-01); identity is the uuid, never the name" },
+    { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
+      "name": "015-01: an incomplete read without the security count and the reboot answer: the list, the card and the label's name say which parts were not read, never no issue or reboot no",
+      "why": "Codex 015, fix round 1: what was not read is said, and what is left out by design is not called a fault" },
+    { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
+      "name": "015-01: a sandbox reads not inventoried (sandbox) in the list, the card and its label's name; the summary names it apart and gives no other guest a clean bill before the unknown ones are named",
+      "why": "Codex 015, fix round 1: what was not read is said, and what is left out by design is not called a fault" }
   ]
 }
