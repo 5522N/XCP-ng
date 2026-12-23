@@ -495,7 +495,8 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	// Phase 11 (PHASE11.md): sandbox_create offers a profile (sandbox-profiles.json) and a lifetime in hours.
 	const d = JSON.stringify(tool("ops", "sandbox_create")?.parameters ?? {});
 	check("p11: sandbox_create takes profile (base, dev, harness) and ttl_h (1-720)", /"profile"/.test(d) && /"base"/.test(d) && /"dev"/.test(d) && /"harness"/.test(d) && /"ttl_h"/.test(d) && /720/.test(d), d.slice(0, 300));
-	check("Ubuntu 24.04: offered for sandboxes, not for vm_build", /"ubuntu2404"/.test(d) && !/ubuntu/i.test(JSON.stringify(tool("ops", "vm_build") ?? {})), d.slice(0, 300));
+	check("Ubuntu 24.04: offered for sandboxes, not for vm_build", /"ubuntu2404"/.test(d) && !/ubuntu/i.test(JSON.stringify(tool("ops", "vm_build")?.parameters ?? {})), d.slice(0, 300));
+	check("Ubuntu 24.04: vm_build's text gives the reason", (tool("ops", "vm_build")?.description ?? "").includes("ubuntu2404 is for sandboxes only: there is no monthly patching or inventory for Ubuntu"), tool("ops", "vm_build")?.description);
 }
 
 // ---- F16 (security scan 2026-12-02, owner's decision): vm_list and vm_get show each conversation the shared VMs and its

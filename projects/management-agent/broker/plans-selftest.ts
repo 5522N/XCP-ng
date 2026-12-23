@@ -616,7 +616,7 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const blocked = distroBlocked("ubuntu2404");
 			check(`p11: an Ubuntu 24.04 sandbox is ${blocked ? "refused, naming the hosts agent-gw does not allow" : "accepted"}`, blocked ? ub === `409 ${blocked}` : ub === "accepted", ub);
 			const ubm = await why(() => pp.create({ verb: "vm_build", args: { distro: "ubuntu2404", name: "lab-ubu", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "p11-u2" }));
-			check("p11: vm_build refuses Ubuntu and says it is for sandboxes", /^400 .*ubuntu2404 is for sandboxes only/.test(ubm), ubm);
+			check("p11: vm_build refuses Ubuntu with the reason", ubm === "400 ubuntu2404 is for sandboxes only: there is no monthly patching or inventory for Ubuntu", ubm);
 			const deb = await why(() => pp.create({ verb: "sandbox_create", args: { distro: "ubuntu", name: "sbx-p11v", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "p11-u3" }));
 			check("p11: an unknown distro is refused with the names that exist", /^400 distro must be rocky9, rocky10, arch or ubuntu2404$/.test(deb), deb);
 			check("p11: ttl_h outside 1-720 or fractional is refused", (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11e", vcpus: 1, memory_gib: 1, disk_gib: 10, ttl_h: 0 }, as_owner: "alpha", key: "p11-5" }))) === "400"

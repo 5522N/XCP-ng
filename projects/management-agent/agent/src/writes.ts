@@ -224,7 +224,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		change("snapshot_delete", "Delete ONE snapshot of a VM, named by its uuid exactly as vm_detail lists it. Only when the owner asked to delete that snapshot. The broker refuses an XO backup job's base snapshot (named [XO Backup ...]), a snapshot that belongs to another VM, and snapshots of the xo VM. It cannot be undone.",
 			obj({ vm: vmName, snapshot_uuid: str({ description: "the snapshot's uuid exactly as vm_detail lists it (8-4-4-4-12 hexadecimal)" }) })),
 		change("patch_vm", "Patch one running VM now with the routine patch script (snapshot first, reboot if needed, checks; the snapshot is kept on failure). Takes 5-60 minutes.", obj({ name: vmName })),
-		change("vm_build", "Build a new VM from the distribution's cloud image (Rocky Linux 9 or 10, or Arch Linux), tagged agent-built, with user ops and the agent's SSH key. Takes 5-20 minutes.",
+		change("vm_build", "Build a new VM from the distribution's cloud image (Rocky Linux 9 or 10, or Arch Linux), tagged agent-built, with user ops and the agent's SSH key. Takes 5-20 minutes. ubuntu2404 is for sandboxes only: there is no monthly patching or inventory for Ubuntu.",
 			obj({
 				distro: oneOf(["rocky9", "rocky10", "arch"]),
 				// H11 (E018): the broker's rule (plans.ts NAME_RE, the same as new-vm.sh and sandbox-op.sh).
@@ -259,7 +259,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		// The owner is ALWAYS this conversation's name (set in code, not by the model): per-owner isolation, PHASE7.md.
 		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
 			obj({
-				distro: oneOf(["rocky9", "rocky10", "arch", "ubuntu2404"], { description: "Rocky Linux 9 or 10, Arch Linux, or Ubuntu 24.04 (sandboxes only)" }),
+				distro: oneOf(["rocky9", "rocky10", "arch", "ubuntu2404"], { description: "Rocky Linux 9 or 10, Arch Linux, or Ubuntu 24.04" }),
 				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash; start sandboxes with sbx-" }),
 				vcpus: int({ minimum: 1, maximum: 8 }), memory_gib: int({ minimum: 1, maximum: 32 }), disk_gib: int({ minimum: 10, maximum: 200 }),
 				owner: opt(str({ description: "ONLY in the main conversation (ops, the administrator): the owner to build it for (default ops). Any other conversation always builds for itself; naming another owner there is refused." })),

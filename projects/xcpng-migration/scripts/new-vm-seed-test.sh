@@ -57,11 +57,20 @@ has "ubuntu: ops is in sudo (there is no wheel)" "$u" "groups: \[sudo\]"; hasnt 
 has "ubuntu: the guest tools from the host's own archive" "$(<$tmp/cmd.ubuntu2404.0)" "xe-gu.tgz*xe-linux-distribution.service"
 /usr/bin/ruby -ryaml -e 'a = YAML.load(File.read(ARGV[0]))["apt"]; exit(a == {"primary"=>[{"arches"=>["default"],"uri"=>"https://archive.ubuntu.com/ubuntu"}],"security"=>[{"arches"=>["default"],"uri"=>"https://security.ubuntu.com/ubuntu"}]} ? 0 : 1)' $tmp/out/ubuntu2404/user-data &&
   ok "ubuntu: its two archives over HTTPS, no mirror" || no "ubuntu: its two archives over HTTPS, no mirror" ""
-/usr/bin/ruby -ryaml -e 'w = YAML.load(File.read(ARGV[0]))["write_files"]; f = w.find { |x| x["path"] == "/etc/apt/apt.conf.d/99vmh000-sandbox" }; exit(w.length == 2 && f && f["content"].include?("APT::Periodic::Enable \"0\";") && f["content"].include?("DPkg::Lock::Timeout \"600\";") ? 0 : 1)' $tmp/out/ubuntu2404/user-data &&
-  ok "ubuntu: no automatic apt run, and apt waits for its lock" || no "ubuntu: no automatic apt run, and apt waits for its lock" ""
+/usr/bin/ruby -ryaml -e 'w = YAML.load(File.read(ARGV[0]))["write_files"]; f = w.find { |x| x["path"] == "/etc/apt/apt.conf.d/99vmh000-build" }; exit(w.length == 2 && f && f["content"].lines.map(&:chomp).reject { |l| l.start_with?("//") } == ["APT::Periodic::Enable \"0\";"] ? 0 : 1)' $tmp/out/ubuntu2404/user-data &&
+  ok "ubuntu: no automatic apt run while it is built, and no other apt setting" || no "ubuntu: no automatic apt run while it is built, and no other apt setting" ""
+has "ubuntu: the upgrade waits for apt's lock by its own option" "$c2" "DPkg::Lock::Timeout=600*full-upgrade"
+# The finished sandbox has apt's defaults again: the file goes before the baseline, and the build stops if it did not.
+nv=$(<$here/new-vm.sh)
+has "ubuntu: the build file is removed, and proved gone, before the baseline" "$nv" "rm -f /etc/apt/apt.conf.d/99vmh000-build && test ! -e /etc/apt/apt.conf.d/99vmh000-build*|| die*# 9. Remove the seed*xe vm-snapshot"
 has "ubuntu: the news and ESM callers are off (their hosts are not allowed)" "$c1" "ENABLED=0*/etc/default/motd-news*motd-news.timer*apt-news.service*esm-cache.service"
 hasnt "ubuntu: AppArmor and the kernel's settings are not touched" "$u" "([aA]pp[aA]rmor|sysctl|grub)"
 has "ubuntu: a package list that cannot be read fails the upgrade" "$c2" "Error-Mode=any update && *full-upgrade && touch"
 has "ubuntu: the upgrade asks nothing" "$c2" "DEBIAN_FRONTEND=noninteractive*NEEDRESTART_SUSPEND=1*force-confold"
+# The door for long-lived VMs: refused with the reason before anything is asked of the host or the Keychain (stubs fail the test if called).
+\mkdir -p $tmp/bin
+for c in ssh scp security ping hdiutil; do print -l '#!/bin/sh' "echo $c >> $tmp/called; exit 1" > $tmp/bin/$c; chmod 755 $tmp/bin/$c; done
+out=$(PATH=$tmp/bin:$PATH zsh $here/new-vm.sh ubuntu2404 lab-test 1 1 10 dhcp 2>&1); rc=$?
+[[ $rc != 0 && ${out##*$'\n'} == "NEWVM_FAILED lab-test: ubuntu2404 is for sandboxes only: there is no monthly patching or inventory for Ubuntu" && ! -e $tmp/called ]] && ok "ubuntu: refused for a long-lived VM, with the reason" || no "ubuntu: refused for a long-lived VM, with the reason" "rc $rc: $out"
 if [[ -n $keep ]]; then \mkdir -p $keep && \cp -Rf $tmp/out/. $keep/; fi
 echo; (( fails == 0 )) && echo "all passed" || { echo "$fails FAILED"; exit 1; }

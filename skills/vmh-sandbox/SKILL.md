@@ -65,7 +65,11 @@ the test is about Ubuntu's own defaults.
 - It keeps Ubuntu's stock kernel and default security: AppArmor is on, and an unconfined program may not use unprivileged user
   namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). Rootless containers and browser sandboxes may fail for that reason;
   the build checks both settings, so a failure there is Ubuntu's behaviour and not a fault of the sandbox.
-- Node.js 22 is in `/usr/local` (Ubuntu's own package is 18). Automatic upgrades are off, so nothing holds apt's lock under a test.
+- Node.js 22 is in `/usr/local` (Ubuntu's own package is 18). apt is stock but for one thing:
+  its sources file names Ubuntu's two archives over HTTPS (Ubuntu's has HTTP). So its automatic updates run as on any Ubuntu and
+  can hold apt's lock: add `-o DPkg::Lock::Timeout=600` in scripts.
+- Outside apt, the login news and Ubuntu Pro's news, cache and timer are switched off: the gateway blocks their hosts.
+- Sandboxes only: there is no monthly patching or inventory for Ubuntu.
 - Packages: `sbx exec <name> -- 'sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y install <pkg>'`. Ubuntu's archives
   and Docker's package site answer; PPAs, Snap and Docker Hub do not.
 - Without an Ubuntu template (`sbx ls --json` names the templates) the first one installs from the image, which takes longer. A refusal "agent-gw's allow-list

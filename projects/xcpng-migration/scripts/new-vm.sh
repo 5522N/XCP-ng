@@ -111,7 +111,7 @@ case $distro in
   rocky10) tmpl="Rocky Linux 10"; sb=auto ;;
   arch)    tmpl="Generic Linux UEFI"; sb=false ;;
   ubuntu2404) tmpl="Ubuntu Noble Numbat 24.04"; sb=auto
-    (( sandbox )) || die "ubuntu2404 is for sandboxes only (long-lived VMs: rocky9, rocky10 or arch)" ;;
+    (( sandbox )) || die "ubuntu2404 is for sandboxes only: there is no monthly patching or inventory for Ubuntu" ;;
   *) die "distro must be rocky9, rocky10 or arch (or ubuntu2404 for a sandbox)" ;;
 esac
 # A sandbox whose package archives agent-gw does not allow could never finish its first boot: refused here, before anything is made.
@@ -372,15 +372,14 @@ if (( sandbox )); then
   elif [[ $distro == ubuntu* ]]; then
     admins=sudo
     # Ubuntu's archives are named to cloud-init (apt:, before anything is installed): the two origins themselves, over HTTPS; the image has
-    # plain HTTP. No apt run by itself: apt's timers and unattended-upgrades would hold apt's lock while a profile installs, or upgrade
-    # a sandbox under a running test. (The first boot below upgrades everything; Rocky and Arch sandboxes have no automatic upgrades either.)
+    # plain HTTP. Nothing else about apt changes in the finished sandbox (lead's ruling, 2026-12-23: tests rely on a stock Ubuntu). Only WHILE
+    # IT IS BUILT do apt's timers do nothing, or they would hold apt's lock during the first upgrade and the profile's install: step 8c removes this file.
     owf="$owf
-  - path: /etc/apt/apt.conf.d/99vmh000-sandbox
+  - path: /etc/apt/apt.conf.d/99vmh000-build
     permissions: '0644'
     content: |
-      // vmh000 (new-vm.sh): no automatic apt runs in a sandbox; a command waits up to 10 min for another one's lock.
+      // vmh000 (new-vm.sh): no automatic apt run while this sandbox is built; removed before its baseline is taken.
       APT::Periodic::Enable \"0\";
-      DPkg::Lock::Timeout \"600\";
 apt:
   primary:
     - arches: [default]
@@ -440,7 +439,7 @@ EOF
 # older than the packagers' current keys. Set, not tested on Arch.)
 if [[ $distro == rocky* ]]; then upg="dnf -y upgrade --refresh && touch /var/lib/vmh000-firstboot-upgrade.ok"
 # (apt-get update says 0 even when a list could not be read; Error-Mode=any makes that a failure. confold: keep the files cloud-init wrote.)
-elif [[ $distro == ubuntu* ]]; then upg="export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1; apt-get -o APT::Update::Error-Mode=any update && apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade && touch /var/lib/vmh000-firstboot-upgrade.ok"
+elif [[ $distro == ubuntu* ]]; then upg="export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1; apt-get -o APT::Update::Error-Mode=any update && apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade && touch /var/lib/vmh000-firstboot-upgrade.ok"
 else upg="pacman -Sy --noconfirm archlinux-keyring && pacman -Su --noconfirm && touch /var/lib/vmh000-firstboot-upgrade.ok"; fi
 print -r -- "  - [sh, -c, \"$upg\"]" >> $seed/root/user-data
 siso=seed-$name.iso
@@ -625,8 +624,9 @@ if [[ -n $profile ]]; then
   log "profile $profile: all $match[1] checks pass"
 fi
 # 8c. Ubuntu: its stock kernel and default security, as Ubuntu ships them, now and at the next boot. Every value is printed; a sandbox or
-# template that differs is refused before the baseline is taken.
+# template that differs is refused before the baseline is taken. The build's apt file goes first: the finished sandbox has apt's defaults.
 if [[ $distro == ubuntu* ]]; then
+  $SSHG 'sudo rm -f /etc/apt/apt.conf.d/99vmh000-build && test ! -e /etc/apt/apt.conf.d/99vmh000-build' || die "the build's apt setting is still in the guest"
   dout=$($SSHG 'sudo bash -s' < $here/../guest/ubuntu-defaults-check.sh 2>&1); drc=$?
   print -r -- "$dout" | tr -d '\000-\010\013-\037\177' | cut -c1-300 | head -40 | sed 's/^/  defaults: /'
   (( drc == 0 )) && [[ ${dout##*$'\n'} == UBUNTU_DEFAULTS_OK ]] || die "this guest differs from Ubuntu's own defaults (DIFFERS lines above; VM $vm left running)"

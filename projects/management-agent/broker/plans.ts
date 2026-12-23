@@ -1137,7 +1137,7 @@ export function createPlans(d: Deps) {
 			}
 			case "vm_build": {
 				const distro = String(a?.distro ?? "");
-				if (!DISTROS.has(distro)) throw bad(`distro must be rocky9, rocky10 or arch${SANDBOX_DISTROS.has(distro) ? ` (${distro} is for sandboxes only: sandbox_create)` : ""}`);
+				if (!DISTROS.has(distro)) throw bad(SANDBOX_DISTROS.has(distro) ? `${distro} is for sandboxes only: there is no monthly patching or inventory for Ubuntu` : "distro must be rocky9, rocky10 or arch");
 				const name = String(a?.name ?? "");
 				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
