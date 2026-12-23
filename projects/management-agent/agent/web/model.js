@@ -10,7 +10,7 @@
 // The inventory can be missing entirely (broker not upgraded yet, first collection not run): every reader copes with
 // row.inv === null and shows "not collected" rather than failing.
 
-import { view, ageS, READ_TIMEOUT_MS } from "./core.js";
+import { view, ageS, hooks, READ_TIMEOUT_MS } from "./core.js";
 
 // byUuid (Atlas Task 2 fix round 1): the workspace selection is keyed by uuid, so a guest renamed in Xen Orchestra is still
 // found (and followed) by its uuid. byId (Atlas Task 16): every row by its identity, guestId() below (the fleet's row keys, ticks,
@@ -174,8 +174,9 @@ async function readFleet() {
 	const unread = unreadOf(fleet.error, fleet.inventory)?.words ?? null;
 	const rows = vms.map((v) => buildRow(v, invByUuid.get(v.uuid) ?? (xoNames.get(v.name) === 1 ? invByName.get(v.name) : undefined), unread));
 	fleet.rows = rows;
-	// (R16) the last read whose inventory was good, for "last known urgent" (scene3d-focus.js lastKnownUrgent): this page's memory only
-	if (!unread) fleet.lastGood = { rows, generated_at: inventory?.generated_at ?? null };
+	// (R16) the last read whose inventory was good, for "last known urgent" (scene3d-focus.js lastKnownUrgent), with the faults still known after
+	// it (knownFaults, through hooks: that module comes after this one): this page's memory only
+	if (!unread) fleet.lastGood = { rows, generated_at: inventory?.generated_at ?? null, faults: hooks.knownFaults?.(rows, fleet.lastGood?.faults) };
 	fleet.byName = new Map(fleet.rows.map((r) => [r.name, r]));
 	fleet.byUuid = new Map(fleet.rows.filter((r) => r.uuid).map((r) => [r.uuid, r]));
 	fleet.byId = new Map(fleet.rows.map((r) => [guestId(r), r]));

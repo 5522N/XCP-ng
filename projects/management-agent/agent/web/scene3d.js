@@ -97,7 +97,7 @@ import { createScene } from "./scene3d-gfx.js";
 import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, issueStep, unchecked, unreadParts, lackWords, blockState, labelParts, blockSummary, placeLabels, seatFocused, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
-import { focusSet, urgentOutside, lastKnownUrgent, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
+import { focusSet, urgentOutside, lastKnownUrgent, knownFaults, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
 import { currentFilterUuids, filterBlind } from "./fleet.js";
 import { readLayers, layersRequest, acceptAnswer, pairEnded, isUuid, LAYERS_REFRESH_MS } from "./scene3d-layers-data.js";
 // (Atlas phase 3 Task 7: the plates' words and traces, the panel and the text table)
@@ -747,6 +747,7 @@ const unreadNote = (id) => unreadOpens(h("span", { class: "s3-unread", id, tabin
 /** (R16) The last known urgent guests while the inventory is not read, else null. For the statement here, shell.js's list and strip, netmap.js. */
 export const lastKnown = () => (inventoryUnread() ? lastKnownUrgent(fleet.lastGood ?? null, fleet.rows, Date.now()) : null);
 hooks.lastKnown = lastKnown;
+hooks.knownFaults = knownFaults; // (set as this module loads, before app.js asks for the first read)
 /**
  * (R16) Paint one copy of the statement (its words, and why in the title) and make it the button that opens the urgent list while there are last
  * known urgent guests to list; with none it is words only. The SAME element either way, so the focus on it is never lost to a swap.

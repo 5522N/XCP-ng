@@ -139,6 +139,7 @@ const effBandH = () => Math.round(Math.max(BAND_MIN, Math.min(maxBandH(), bandPx
 function applyBandH() {
 	if (bandPx === null) document.body.style.removeProperty("--env-band-px");
 	else document.body.style.setProperty("--env-band-px", `${effBandH()}px`);
+	fitUrgent(); // (R16 fix round 1: the open urgent list has the band's room)
 	const hd = $("#env-handle");
 	if (hd) { hd.setAttribute("aria-valuenow", String(effBandH())); hd.setAttribute("aria-valuemin", String(BAND_MIN)); hd.setAttribute("aria-valuemax", String(maxBandH())); }
 }
@@ -210,13 +211,18 @@ export async function refreshView(opts = {}) {
 export function setSceneBand(b) {
 	if (!BANDS.includes(b) || b === band) return undefined;
 	const was = band, noted = Boolean(document.activeElement?.matches("#s3-unread, #env-strip-unread"));
+	// (R16 fix round 1) an open urgent list does not move with the band: its opener stays behind and the focus would fall to the page. It closes
+	const listed = Boolean(urgentEls && !urgentEls.menu.hidden && (was === "collapsed" || b === "collapsed"));
+	if (listed) urgentSet(false, false);
 	band = b; savePref("vmh-env-band", b);
 	applySections();
 	const sh = $("#env-show"); if (b === "collapsed") sh?.setAttribute("aria-expanded", "false");
 	if (view !== "environment") return undefined;
 	if (was === "full") renderFleet().catch(() => {});
 	// (R14-5 fix round 1) the keyboard on "inventory not read" follows the statement to its other copy (a hidden element drops the focus)
-	const follow = () => { const a = document.activeElement; if (noted && (!a || a === document.body || !a.getClientRects().length)) $(band === "collapsed" ? "#env-strip-unread" : "#s3-unread")?.focus({ preventScroll: true }); };
+	// (after an open list: to that statement, else to the chip, whichever stands in the new place)
+	const follow = () => { const a = document.activeElement; if (!(noted || listed) || (a && a !== document.body && a.getClientRects().length)) return;
+		[$(band === "collapsed" ? "#env-strip-unread" : "#s3-unread"), listed ? urgentEls.btn : null].find((e) => e && !e.hidden && e.getClientRects().length)?.focus({ preventScroll: true }); };
 	if (was === "collapsed") return renderScene3d().then(paintUrgent, paintUrgent).then(follow);
 	if (b === "collapsed") follow(); // (applySections has painted the strip)
 	return undefined;
@@ -229,12 +235,12 @@ const toggleBand = () => setSceneBand(band === "collapsed" ? "shown" : "collapse
  *  button (and never reaches the page's keys, where it would clear the selection), a pointer down outside closes. Returns the
  *  setter. (R13-1) `onOpen` runs as the menu opens (before its first entry takes the focus) and `onClose` as it closes (before the
  *  button takes the focus back); both optional. */
-function disclosure(btn, menu, onOpen = null, onClose = null) {
+function disclosure(btn, menu, onOpen = null, onClose = null, fit = clampPopover) {
 	const set = (on, refocus = false) => {
 		if (menu.hidden === !on) { if (!on && refocus) btn.focus(); return; }
 		menu.hidden = !on; btn.setAttribute("aria-expanded", on ? "true" : "false");
 		// (ruling P5-A: kept wholly inside the window, as core.js's disclosures; its resize listener re-clamps an open menu)
-		if (on) { onOpen?.(); clampPopover(menu); menu.querySelector("button:not([disabled]), a")?.focus({ preventScroll: true }); }
+		if (on) { onOpen?.(); fit(menu); menu.querySelector("button:not([disabled]), a")?.focus({ preventScroll: true }); }
 		else { onClose?.(); unclampPopover(menu); if (refocus) btn.focus({ preventScroll: true }); } // (final review 2, T5: no stale clamp)
 	};
 	btn.addEventListener("click", () => set(menu.hidden));
@@ -250,10 +256,33 @@ let urgentEls = null; // { wrap, btn, menu }: the one chip, kept here (it is mov
 // (R13-1, Codex 013-01) the control that opened the list when it was not the chip: a count an open panel of the map repeats (scene3d.js
 // urgentRep), which may lie over the chip. Esc gives the focus back to it, not to a chip a panel covers.
 let urgentOpener = null;
+/** (R16 fix round 1) The list's spoken name, by what it holds (listKind). */
+const LIST_NAME = { now: "Urgent guests outside the focus", last: "Last known urgent guests, not current" };
+/**
+ * (R16 fix round 1) Keep the open list inside the room it has: the window (core.js clampPopover), and on the map the band, which cuts off what
+ * passes its foot. What does not fit scrolls inside the list (shell.css), so neither the band nor the page has to. Asked again whenever the
+ * room or the rows change; the place it was scrolled to is kept.
+ */
+function fitUrgent() {
+	const menu = urgentEls?.menu; if (!menu || menu.hidden) return;
+	const top = menu.scrollTop; clampPopover(menu);
+	const box = menu.closest("#tab-3d")?.getBoundingClientRect(), r = menu.getBoundingClientRect();
+	if (box && getComputedStyle(menu).position !== "fixed" && r.bottom > box.bottom - 4) menu.style.setProperty("max-height", `${Math.max(0, Math.floor(box.bottom - 4 - r.top))}px`);
+	menu.scrollTop = top;
+}
+/** Focus a row and bring it whole into view by scrolling the list alone (the browser's own scrolling may move the band or the page too). */
+function focusRow(b) {
+	if (!b) return;
+	const { menu } = urgentEls, head = parseFloat(getComputedStyle(menu).paddingTop) || 0;
+	b.focus({ preventScroll: true });
+	const r = b.getBoundingClientRect(), m = menu.getBoundingClientRect(), up = m.top + menu.clientTop + head, foot = m.top + menu.clientTop + menu.clientHeight - head;
+	if (b === menu.querySelector("button[data-id]")) menu.scrollTop = 0; // (the first row: the heading with it)
+	else if (r.top < up) menu.scrollTop -= up - r.top; else if (r.bottom > foot) menu.scrollTop += r.bottom - foot;
+}
 /** Make the chip and its list once (a disclosure: click toggles, Esc closes and stays there, a pointer down outside closes). */
 function initUrgent() {
 	const btn = h("button", { type: "button", class: "btn env-urgent", id: "env-urgent", hidden: true, "aria-expanded": "false", "aria-controls": "env-urgent-list" });
-	const menu = h("div", { class: "env-urgent-list", id: "env-urgent-list", hidden: true, role: "group", "aria-label": "Urgent guests outside the focus" });
+	const menu = h("div", { class: "env-urgent-list", id: "env-urgent-list", hidden: true, role: "group", "aria-label": LIST_NAME.now });
 	urgentEls = { wrap: h("span", { class: "env-urgent-wrap", id: "env-urgent-wrap" }, btn, menu), btn, menu };
 	// (R13-1) While the list is open the focus row that holds the chip is lifted above the map's panels (body[data-urgent-open],
 	// scene3d.css), so the list opens over a card, a fold list or the map's list, never under it; "vmh:urgent-menu" tells the map
@@ -270,14 +299,15 @@ function initUrgent() {
 		// once that refocus has run (a choice of an entry moves the focus to the guest's label: left alone)
 		// (R16: with the chip hidden, as while the inventory is not read, the refocus cannot land on it: the focus is still in the closed list)
 		if (by) queueMicrotask(() => { const a = document.activeElement; if ((a === btn || (btn.hidden && (!a || a === document.body || menu.contains(a)))) && by.isConnected && !by.hidden) by.focus({ preventScroll: true }); });
-	});
+	}, fitUrgent);
+	window.addEventListener("resize", () => requestAnimationFrame(fitUrgent));
 	// (R13-1) The map's repeated counts open the same list: the focus goes to its first entry (as a menu opened from the keyboard should);
 	// closeUrgentList(refocus) closes it, the focus back on that repeat.
 	hooks.openUrgentList = (opener) => {
 		if (btn.hidden && !menu.querySelector("button[data-id]")) return false; // (R16: the statement opens it with the chip hidden)
 		urgentOpener = opener ?? null;
 		if (menu.hidden) urgentSet(true); else said(true);
-		menu.querySelector("button[data-id]")?.focus({ preventScroll: true });
+		focusRow(menu.querySelector("button[data-id]"));
 		return true;
 	};
 	hooks.settleUrgentList = settleUrgent;
@@ -293,7 +323,7 @@ function initUrgent() {
 		const items = [...menu.querySelectorAll("button[data-id]")], i = items.indexOf(document.activeElement);
 		const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[ev.key];
 		if (to === undefined || !items.length) return;
-		ev.preventDefault(); ev.stopPropagation(); items[(to + items.length) % items.length]?.focus();
+		ev.preventDefault(); ev.stopPropagation(); focusRow(items[(to + items.length) % items.length]);
 	});
 	document.addEventListener("vmh:focus", paintUrgent); // the scene applied a new focus or a new urgent list
 	document.addEventListener("vmh:fleet-view", paintUrgent); // the table repainted (filter or rows), the band collapsed included
@@ -348,7 +378,8 @@ function settleUrgent() {
 }
 /** Paint the chip from scene3d.js urgentFocus (computed from the fleet model, so it is right with the band collapsed): hidden on other
  *  views and when no focus mode is on or nothing urgent lies outside it; otherwise "N urgent outside focus" and the list. */
-function paintUrgent() {
+function paintUrgent() { paintUrgentNow(); fitUrgent(); }
+function paintUrgentNow() {
 	if (!urgentEls) return;
 	const { btn, menu } = urgentEls;
 	placeUrgent();
@@ -361,7 +392,7 @@ function paintUrgent() {
 	btn.hidden = !on;
 	stripUnread(false, held);
 	if (past) { paintLast(menu, lastKnown().items); return; }
-	if (menu.dataset.kind === "last") { delete menu.dataset.kind; delete btn.dataset.sig; menu.replaceChildren(); } // (the history goes with the read that ends it)
+	if (menu.dataset.kind === "last") { delete menu.dataset.kind; delete btn.dataset.sig; menu.setAttribute("aria-label", LIST_NAME.now); menu.replaceChildren(); } // (the history goes with the read that ends it)
 	if (!on) { if (!menu.hidden) urgentSet?.(false, menu.contains(document.activeElement)); return; }
 	// The count in its own span (tabular figures), then the words; textContent and the accessible name read "N urgent outside focus".
 	const sig = JSON.stringify(u.items.map((x) => [x.id, x.name, x.issue]));
@@ -375,20 +406,20 @@ function paintUrgent() {
 		menu.replaceChildren(h("div", { class: "label muted env-urgent-head", text: "urgent outside focus" }),
 			...u.items.map((x) => h("button", { type: "button", class: "env-urgent-item", "data-id": x.id, title: `Show ${x.name} on the map`, "aria-label": `Show ${x.name} on the map: ${x.issue}` },
 				h("span", { class: "env-urgent-name", text: x.name }), h("span", { class: "env-urgent-sep", text: " · " }), h("span", { class: "env-urgent-issue", text: x.issue }))));
-		if (fi >= 0) [...menu.querySelectorAll("button[data-id]")][Math.min(fi, n - 1)]?.focus({ preventScroll: true });
+		if (fi >= 0) focusRow([...menu.querySelectorAll("button[data-id]")][Math.min(fi, n - 1)]);
 	}
 }
 
-/** (R16) The list as history: each last known urgent guest, its fault in words, when it was seen and what XO says of it now. Text only. */
+/** (R16) The list as history: each last known urgent guest, its faults in words, when each was seen and what XO says of it now. Text only. */
 function paintLast(menu, items) {
 	const sig = JSON.stringify(items); if (menu.dataset.kind === "last" && menu.dataset.sig === sig) return;
 	const held = menu.contains(document.activeElement) ? document.activeElement.dataset.id ?? "" : null, at = [...menu.querySelectorAll("button[data-id]")].indexOf(document.activeElement);
-	menu.dataset.kind = "last"; menu.dataset.sig = sig;
+	menu.dataset.kind = "last"; menu.dataset.sig = sig; menu.setAttribute("aria-label", LIST_NAME.last);
 	const sep = () => h("span", { class: "env-urgent-sep", text: " · " });
 	menu.replaceChildren(h("div", { class: "label muted env-urgent-head", text: "last known urgent · not current" }),
-		...items.map((x) => h("button", { type: "button", class: "env-urgent-item", "data-id": x.id, title: `Show ${x.name} on the map`, "aria-label": `Show ${x.name} on the map. Last known, not current: ${[x.fault, x.seen, x.now].filter(Boolean).join(", ")}` },
-			h("span", { class: "env-urgent-name", text: x.name }), sep(), h("span", { class: "env-urgent-issue", text: x.fault }), sep(), h("span", { class: "env-urgent-seen", text: x.seen }), ...(x.now ? [sep(), h("span", { class: "env-urgent-seen", text: x.now })] : []))));
-	if (held !== null) { const rows = [...menu.querySelectorAll("button[data-id]")]; (rows.find((b) => b.dataset.id === held) ?? rows[Math.min(Math.max(at, 0), rows.length - 1)])?.focus({ preventScroll: true }); }
+		...items.map((x) => h("button", { type: "button", class: "env-urgent-item", "data-id": x.id, title: `Show ${x.name} on the map`, "aria-label": `Show ${x.name} on the map. Last known, not current: ${[...x.faults.map((f) => `${f.word}, ${f.seen}`), x.now].filter(Boolean).join(", ")}` },
+			h("span", { class: "env-urgent-name", text: x.name }), ...x.faults.flatMap((f) => [sep(), h("span", { class: "env-urgent-issue", text: f.word }), sep(), h("span", { class: "env-urgent-seen", text: f.seen })]), ...(x.now ? [sep(), h("span", { class: "env-urgent-seen", text: x.now })] : []))));
+	if (held !== null) { const rows = [...menu.querySelectorAll("button[data-id]")]; focusRow(rows.find((b) => b.dataset.id === held) ?? rows[Math.min(Math.max(at, 0), rows.length - 1)]); }
 }
 
 // ---- theme and density -------------------------------------------------------------------------------------------------------

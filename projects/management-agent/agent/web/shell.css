@@ -595,6 +595,11 @@ html[data-motion="off"] :is(.transcript > .enter, .chat-float.new-pill, .act-too
 .env-urgent-w { margin-left: 0.45em; } /* (the text's own leading space collapses at the start of a flex item; the accessible name keeps it) */
 .env-urgent-list { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; min-width: 240px; max-width: 380px; display: grid; gap: 1px; padding: var(--sp-2);
 	border: var(--rule); border-left: 2px solid var(--error); border-radius: var(--r-sm); background: var(--canvas); }
+/* (R16 fix round 1) shell.js fitUrgent caps its height at the room the band or the window leaves; the rest scrolls here, with a bar that is always
+   drawn, so that rows out of sight are not missed */
+.env-urgent-list { overflow-y: auto; overscroll-behavior: contain; }
+.env-urgent-list::-webkit-scrollbar { width: 8px; }
+.env-urgent-list::-webkit-scrollbar-thumb { border: 2px solid var(--canvas); border-radius: var(--r-full, 999px); background: var(--muted); }
 .env-urgent-list[hidden] { display: none; }
 .env-urgent-head { padding: 0 6px 4px; }
 .env-urgent-item { display: flex; align-items: baseline; width: 100%; min-width: 0; padding: 5px 6px; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--ink);

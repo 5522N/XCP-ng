@@ -25,7 +25,7 @@
 // substitution anywhere: a connections target that no row carries any more is no focus at all (ruling T4-M4).
 
 import { guestId } from "./model.js";
-import { MARKS, blockState } from "./scene3d-look.js";
+import { MARKS, blockState, issueStep, unchecked } from "./scene3d-look.js";
 
 /** Is a guest's composed block state (scene3d-look.js blockState) urgent? The fault level only (ruling T2-U). */
 export const isUrgent = (state) => state?.fault?.level === "fault";
@@ -118,36 +118,83 @@ export function urgentOutside(rows, states, inFocus) {
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-/** A time as HH:MM (local), with the day when it is not today's ("22 Dec 23:17"); "time unknown" for none or one that does not parse. */
+/** How far ahead of this clock a time may lie and still be believed (two clocks a little apart). */
+const AHEAD_MS = 5 * 60_000;
+/** An ISO time as ms, or null: none, not a text, not a date, or a time still to come (nobody can have seen anything then). */
+const seenAt = (iso, now) => { const t = typeof iso === "string" && /^\d{4}-\d\d-\d\dT/.test(iso) ? Date.parse(iso) : NaN; return Number.isFinite(t) && !(t > now + AHEAD_MS) ? t : null; };
+/** A time as HH:MM (local), with the day when it is not today's ("22 Dec 23:17") and the year when it is not this one; else "time unknown". */
 function clockWords(iso, now) {
-	const t = Date.parse(iso ?? ""); if (!Number.isFinite(t)) return "time unknown";
-	const d = new Date(t), two = (n) => String(n).padStart(2, "0"), hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
-	return d.toDateString() === new Date(now).toDateString() ? hm : `${d.getDate()} ${MONTHS[d.getMonth()]} ${hm}`;
+	const t = seenAt(iso, now); if (t === null) return "time unknown";
+	const d = new Date(t), n = new Date(now), two = (x) => String(x).padStart(2, "0"), hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
+	return d.toDateString() === n.toDateString() ? hm : `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear() === n.getFullYear() ? "" : `${d.getFullYear()} `}${hm}`;
+}
+const partKey = (p) => p.split(":")[0]; // "watched:nginx.service" → "watched"
+/** The fault parts (scene3d-look.js issueStep's names) a row itself shows, each with the time its evidence was collected: a failed read's own time;
+ *  a watched unit's from the figures it stands in (the entry, or the last good one under it). A unit whose state was not read shows nothing. */
+function shownFaults(r) {
+	const out = new Map();
+	if (r.issues.includes("unreachable")) out.set("unreachable", r.inv?.collected_at ?? null);
+	if (r.issues.includes("watched")) for (const u of r.eff?.units?.watched ?? []) if (u.active !== "active" && u.active !== "unknown") out.set(`watched:${u.unit}`, r.eff.collected_at ?? null);
+	return out;
 }
 /**
- * (R16, the owner's decision after Codex 015) While the inventory is not read: the guests that were urgent (the chip's own rule, isUrgent) at the
- * last good read this page saw, as history. Never a current state: the words name the fault without its marker, with the time the EVIDENCE was
- * collected (the inventory entry's own time, or that of the last good figures the fault came from), not when the browser received it.
+ * (R16 fix round 1, the lead's ruling) What is known of each guest's faults after one more good read, so that the list and the change feed cannot
+ * contradict each other: issueStep, the feed's own rule, says which parts are still known (a guest skipped, without an entry, or a unit whose
+ * state was not read keeps them), and each keeps the time of the read that showed it. Kept by model.js (fleet.lastGood), so it needs no map open.
+ * @param rows  the rows of a read whose inventory was good
+ * @param prev  the answer for the read before, or undefined
+ * @returns {Map<string, { known: object, at: Map<string, string|null> }>}  by uuid (a row without one can be matched with nothing: left out);
+ *          `at`: the fault-level parts, each with its time
+ */
+export function knownFaults(rows, prev) {
+	const out = new Map();
+	for (const r of rows) {
+		if (!r.uuid) continue;
+		const p = prev?.get(r.uuid), known = issueStep(p?.known, r).known, shown = shownFaults(r), at = new Map(), t = (x) => Date.parse(x ?? "") || 0;
+		for (const part of new Set([...shown.keys(), ...(known?.parts ?? [])])) {
+			const old = p?.at.get(part);
+			if (shown.has(part)) at.set(part, r.eff !== r.inv && part !== "unreachable" && t(old) > t(shown.get(part)) ? old : shown.get(part)); // (older figures under a failed read do not make a later sighting older)
+			else if (old !== undefined) at.set(part, old);
+		}
+		out.set(r.uuid, { known, at });
+	}
+	return out;
+}
+/** Did this read not answer for the guest's faults: no answer about it at all (a sandbox apart: by design), or a watched unit's state not read? */
+const notAnswered = (r) => { const u = unchecked(r); return u ? !u.design : (r.inv?.units?.watched ?? []).some((w) => w.active === "unknown"); };
+/**
+ * (R16, the owner's decision after Codex 015) While the inventory is not read: the guests known to be urgent (unreachable, service down) at the
+ * last good read this page saw, as history. Never a current state: the words name each fault without its marker, with the time the EVIDENCE was
+ * collected, not when the browser received it.
  * By uuid only: a renamed guest is listed under its name now, one rebuilt under the same name is another guest, one gone from XO's list is
  * left out (as is a row with no uuid, which nothing can match with certainty).
- * @param last  model.js fleet.lastGood: { rows, generated_at }, or null (no good read since the page loaded)
+ * @param last  model.js fleet.lastGood: { rows, generated_at, faults (knownFaults') }, or null (no good read since the page loaded)
  * @param rows  the fleet rows now (XO's answer: name and power are current)
- * @returns {{ items: { uuid, id, name, fault, seen, now }[], words: string }}  sorted by name; `now`: "now halted" and the like, or "";
- *          words: the whole of it as one phrase, for a title, the network view and the spoken summary
+ * @returns {{ items: { uuid, id, name, faults: { word, seen }[], now }[], words: string }}  sorted by name; faults gravest first, seen: "seen 08:05" or
+ *          "time unknown"; `now`: "now halted" and the like, or ""; words: the whole of it as one phrase, for a title, the network view and
+ *          the spoken summary
  */
 export function lastKnownUrgent(last, rows, now) {
 	if (!last) return { items: [], words: "no earlier read is known" };
-	const was = last.rows.filter((r) => isUrgent(blockState(r, null, now)));
-	if (!was.length) { const at = clockWords(last.generated_at, now); return { items: [], words: `none urgent at the last read, ${at}` }; }
-	const cur = new Map((rows ?? []).filter((r) => r.uuid).map((r) => [r.uuid, r])), items = [];
-	for (const r of was) {
-		const c = r.uuid ? cur.get(r.uuid) : null; if (!c || items.some((x) => x.uuid === r.uuid)) continue;
-		const marks = FAULT_MARKS.filter((m) => r.issues.includes(m.key)), out = marks.some((m) => m.key === "unreachable");
-		const at = clockWords((out ? r.inv : r.eff ?? r.inv)?.collected_at, now); // (a failed read's own time; else the figures')
-		items.push({ uuid: r.uuid, id: guestId(c), name: String(c.name ?? ""), fault: marks.map((m) => m.word).join(", "), seen: at === "time unknown" ? at : `seen ${at}`, now: c.power && c.power !== "Running" ? `now ${String(c.power).toLowerCase()}` : "" });
+	const cur = new Map((rows ?? []).filter((r) => r.uuid).map((r) => [r.uuid, r])), items = []; let held = 0;
+	for (const [uuid, { at }] of last.faults ?? knownFaults(last.rows)) {
+		// one line per kind of fault: several units down are one "service down", seen when the latest of them was
+		const faults = FAULT_MARKS.flatMap((m) => {
+			const times = [...at].filter(([p]) => partKey(p) === m.key).map(([, iso]) => iso); if (!times.length) return [];
+			const w = clockWords(times.sort((a, b) => (seenAt(b, now) ?? 0) - (seenAt(a, now) ?? 0))[0], now);
+			return [{ word: m.word, seen: w === "time unknown" ? w : `seen ${w}` }];
+		});
+		if (!faults.length) continue;
+		held++;
+		const c = cur.get(uuid);
+		if (c) items.push({ uuid, id: guestId(c), name: String(c.name ?? ""), faults, now: c.power && c.power !== "Running" ? `now ${String(c.power).toLowerCase()}` : "" });
+	}
+	if (!held) {
+		const n = last.rows.filter(notAnswered).length, at = clockWords(last.generated_at, now);
+		return { items, words: n ? `none known urgent at the last read, ${at}; ${n} guest${n === 1 ? "" : "s"} not read then` : `none urgent at the last read, ${at}` };
 	}
 	items.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-	return { items, words: items.length ? `last known urgent, not current: ${items.map((i) => `${i.name} ${[i.fault, i.seen, i.now].filter(Boolean).join(", ")}`).join("; ")}` : "the guests urgent at the last read are no longer in the list" };
+	return { items, words: items.length ? `last known urgent, not current: ${items.map((i) => `${i.name} ${i.faults.map((f) => `${f.word}, ${f.seen}`).join(" and ")}${i.now ? `, ${i.now}` : ""}`).join("; ")}` : "the last known urgent guests are no longer in the list" };
 }
 
 /** The dim actually drawn: focusSet().dimmed less every urgent guest (urgentOutside's ids). R9-C: no mode dims an urgent marker. */

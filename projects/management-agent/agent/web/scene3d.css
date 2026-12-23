@@ -381,7 +381,7 @@ html[data-motion="off"] .s3-lbl { transition: none; }
 	background: color-mix(in srgb, var(--warning) 12%, var(--canvas)); color: var(--ink); font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0; white-space: nowrap; }
 .s3-unread[hidden] { display: none; }
 .s3-unread .g { margin-right: 5px; color: var(--warning-text); }
-/* (R16) with last known urgent guests to list it is a button: a caret only, so it takes 12 px more of the row and of a narrow panel's head */
+/* (R16) with last known urgent guests to list it is a button: a caret only, so it takes 11.3 px more (measured) of the row and of a narrow panel's head */
 .s3-unread[role="button"] { cursor: pointer; }
 .s3-unread[role="button"]::after { content: "▾"; margin-left: 5px; color: var(--warning-text); }
 .s3-unread[role="button"]:hover, .s3-unread[aria-expanded="true"] { border-color: var(--warning); }
