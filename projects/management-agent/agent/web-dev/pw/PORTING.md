@@ -1,5 +1,9 @@
 # Porting the console's browser checks to Playwright Test
 
+> **History.** The port is finished: `ui-test.mjs` and `scene3d-test.mjs` were deleted at the end of Atlas phase 3, so nothing below that
+> says to run them, or to regenerate the baseline from them (`--write-baseline`, `--log`, `--static`), can be done any more. The rules and
+> "The framework" still hold for new specs; `README.md` says how to run and add checks today.
+
 The CDP runners `ui-test.mjs` (7,105 lines) and `scene3d-test.mjs` (1,176 lines), and the two small page tests
 `richtext-page-test.mjs` and `chartblock-page-test.mjs`, move to Playwright Test in this folder, in four work packages that
 can run in parallel. Stage 1 (this commit series) built the framework, the parity tool and the shared helpers, and ported

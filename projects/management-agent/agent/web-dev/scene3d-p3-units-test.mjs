@@ -125,12 +125,19 @@ if (LOOK) {
 		}
 	}
 
+	// (finish) A unit whose state was not read ("unknown") is not down: no fault on the row, and it is kept by name, so it does not vanish.
+	{ const r = G({ units: { watched: [N1, unk(R1)] } }), m = G({ units: { watched: [off(N1), unk(R1)] } }), n = (x) => [x.issues.includes("watched"), x.issues.includes("attention"), x.watchedDown.map((u) => u.unit), x.watchedUnread?.map((u) => u.unit) ?? null];
+		check("model: a watched unit whose state was not read is not down, and is kept as not read", J(n(r)) === J([false, false, [], ["redis.service"]]) && J(n(m)) === J([true, true, ["nginx.service"], ["redis.service"]]), J([n(r), n(m)])); }
+	if (fn(iss)) { const say = (...rows) => { let k; return rows.map((r) => { const x = iss(k, r); k = x.known; return x.say.join("+") || null; }); }, W = (u) => G({ units: { watched: [u] } });
+		const got = [say(W(N1), W(unk(N1)), W(N1)), say(W(N1), W(unk(N1)), W(off(N1))), say(W(off(N1)), W(unk(N1)), W(off(N1)), W(N1))];
+		check("issueStep: a watched unit not read is no evidence: no new fault, no clearance, and the fault back is not new", J(got) === J([[null, null, null], [null, null, "watched"], [null, null, null, "cleared"]]), J(got)); }
 	// ---- 015-01: the words for a guest whose faults are not (all) known -----------------------------------------------------------------
 	const said = (r) => { const st = blockState(r, null, NOW); return [LOOK.tipParts(r, st, null, NOW).issue, st.fault?.level ?? null, labelLines(r, st)[1].includes("?")]; };
 	const WORDS = [
 		["healthy", G(), "no issue"], ["healthy Windows (no security count, no kernel answer, by design)", G({ kind: "windows", patch: { manager: "windows-update", security: null }, os: { kernel_current: null }, windows: { reboot_pending: false } }), "no issue"],
 		["healthy Arch (no security data, by design)", G({ patch: { manager: "pacman", security: null } }), "no issue"],
 		["no security count", G({ patch: { security: null } }), "? security not read"], ["no reboot answer", G({ patch: { reboot_needed: null } }), "? reboot not read"],
+		["a watched unit not read", G({ units: { watched: [unk(N1)] } }), "? watched units not read"], ["one unit down, another not read", G({ units: { watched: [off(N1), unk(R1)] } }), "▼ service down"],
 		["a read cut short", G({ status: "incomplete", patch: { security: null, reboot_needed: null } }), "? security, reboot, failed units not read"],
 		["a fault and a part not read", G({ patch: { security: 2, reboot_needed: null } }), "◆ security"],
 		["a sandbox", buildRow(vm("web-01", { tags: ["sandbox"] }), bare({ status: "skipped", skipped_why: WHY.sandbox })), "? not inventoried (sandbox)"],

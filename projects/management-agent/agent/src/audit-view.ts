@@ -217,7 +217,7 @@ export function auditFacts(raw: unknown): AuditFacts {
 }
 
 /** How a record was approved, in words (every surface uses these). web/audit.js howOf is a COPY of this function (the
- *  console's modules are served as plain browser JS and cannot import src/): change both together; ui-test.mjs checks that
+ *  console's modules are served as plain browser JS and cannot import src/): change both together; the browser checks prove that
  *  the Audit tab's words equal howText over the mock-up's records. */
 export function howText(r: AuditRow): string {
 	const base = r.via === "passkey" ? `passkey${r.passkey ? ` ${r.passkey}` : ""}`
@@ -230,7 +230,7 @@ export function howText(r: AuditRow): string {
 }
 /** Final review I3: what a memory record wrote, in words: "memory write m3 (1 entry) by Claude Code", "memory write m5-m6
  *  (2 entries) by the owner"; "memory write" alone when the broker gave no facts. web/audit.js memoryWhatOf is a COPY: change
- *  both together (ui-test.mjs compares them over the mock-up's records). */
+ *  both together (the browser checks compare them over the mock-up's records). */
 export function memoryWhat(r: AuditRow): string {
 	const m = r.memory;
 	if (!m) return "memory write";

@@ -52,6 +52,17 @@ export const mockChecks = (...names) => checks(...names, PROBLEMS_CHECK);
 const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f]/g, " ").slice(0, 400);
 const same = (a, b) => Object.is(a, b) || (typeof a === "object" && a !== null && JSON.stringify(a) === JSON.stringify(b));
 
+/**
+ * Did Chrome itself refuse this test a WebGL context? Then the test says nothing about the console, and its failure is named as the
+ * machine's, never passed and never retried. Only Chrome's own words count: three.js prints "A WebGL context could not be created. Reason:
+ * …" from the browser's webglcontextcreationerror event, which the specs that force a WebGL failure (getContext answering null) never raise.
+ * @returns {string | null} the reason Chrome gave, or null
+ */
+export function webglRefused(problems) {
+	for (const p of problems) { const m = /A WebGL context could not be created\. Reason:\s*(.*)/.exec(p); if (m) return m[1].trim() || "no reason given"; }
+	return null;
+}
+
 /** Wire one page into the collector: exceptions, console errors and browser log errors, dialogs and requests. */
 function watchPage(page, label, sink) {
 	const tag = label ? `${label} ` : "";
@@ -93,6 +104,9 @@ export const test = base.extend({
 		} else if (sink.problems.length && !sink.expectedProblems) {
 			expect.soft(sink.problems, "the page reported problems (exceptions, console errors or CSP reports)").toEqual([]);
 		}
+		// (a line of its own, "FAIL [test] … · ENVIRONMENT: …", beside the checks that failed because of it; also when problems were expected)
+		const refused = webglRefused(sink.problems);
+		if (refused) expect.soft(null, `ENVIRONMENT: Chrome refused a WebGL context (${refused}): this run says nothing about the console here; run the test again alone`).toBe("a WebGL context");
 		// Multiset reconciliation: what ran against what was declared.
 		const left = new Map(); for (const n of declared) left.set(n, (left.get(n) ?? 0) + 1);
 		const undeclared = [];

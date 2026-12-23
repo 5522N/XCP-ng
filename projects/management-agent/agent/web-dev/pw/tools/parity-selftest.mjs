@@ -12,6 +12,7 @@
 //                                                                      → exit 0 (never OUTSIDE)
 //   8. the whole port with the per-test check declared by many tests  → exit 0, and it counts ONCE: ported = the baseline's total
 //   9. the whole port without its port-only checks (tools/port-only.json; 6 and 8 declare them) → non-zero (PORT-ONLY)
+//  10. one check gone from the specs AND from the record (its counts as they were) → non-zero (RECORD)
 //   node tools/parity-selftest.mjs     (exit code = the number of cases that went the wrong way)
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -38,7 +39,7 @@ function run(label, list, args, wantOk) {
 	catch (e) { code = e.status; out = e.stdout ?? ""; }
 	const ok = wantOk ? code === 0 : code !== 0;
 	if (!ok) wrong++;
-	const kinds = [...new Set(out.split("\n").map((l) => l.trim().split(" ")[0]).filter((w) => /^(MISSING|SHORT|OVER|EXTRA|OUTSIDE|PORT-ONLY)$/.test(w)))].join(",");
+	const kinds = [...new Set(out.split("\n").map((l) => l.trim().split(" ")[0]).filter((w) => /^(RECORD|MISSING|SHORT|OVER|EXTRA|OUTSIDE|PORT-ONLY)$/.test(w)))].join(",");
 	console.log(`${ok ? "PASS" : "FAIL"} ${label} · exit ${code}${kinds ? ` (${kinds})` : ""}`);
 }
 const names = (pred) => B.entries.filter(pred).map((e) => e.name);
@@ -80,6 +81,13 @@ run("parity self-test: the per-test check in a slice's specs is not OUTSIDE", li
 }
 
 if (PO.length) run("parity self-test: a port-only check not declared fails", listOf({ ui: allUi, "3d": all3d }), [], false);
+
+{
+	// (dropped from both sides, so nothing is MISSING: only the record's own count can tell)
+	const i = B.entries.findIndex((e) => e.project === "3d" && all3d.filter((x) => x === e.name).length === 1), gone = B.entries[i].name, f = join(dir, "shrunk.json");
+	writeFileSync(f, JSON.stringify({ ...B, entries: B.entries.filter((_, k) => k !== i) }));
+	run("parity self-test: a check gone from the specs and the record alike fails", listOf({ ui: [...allUi, ...poOf("ui")], "3d": [...all3d.filter((x) => x !== gone), ...poOf("3d")] }), ["--baseline", f], false);
+}
 
 rmSync(dir, { recursive: true, force: true });
 console.log(wrong ? `parity self-test: ${wrong} case(s) went the wrong way` : "parity self-test: all cases as expected");

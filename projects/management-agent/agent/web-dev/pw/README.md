@@ -1,10 +1,10 @@
 # The console's browser checks on Playwright Test
 
-This folder holds the console's browser checks (the port of `ui-test.mjs`, `scene3d-test.mjs`, `richtext-page-test.mjs` and
-`chartblock-page-test.mjs`) as Playwright Test specs, run in parallel. Every check keeps the exact name the old runners printed,
-and a parity gate proves that nothing was dropped, renamed or invented. `PORTING.md` holds the porting rules, the framework and
-the measurements; `RESULTS.md` holds the trial that chose Playwright. Dev only: nothing here touches the host, the agent or the
-broker.
+This folder holds the console's browser checks as Playwright Test specs, run in parallel. They began as the port of four CDP runners
+(`ui-test.mjs`, `scene3d-test.mjs`, `richtext-page-test.mjs` and `chartblock-page-test.mjs`). The first two were deleted at the end of
+Atlas phase 3 (git history has them); every one of their checks is here under the exact name they printed, and a parity gate keeps it so.
+`PORTING.md` is the record of the port and `RESULTS.md` of the trial that chose Playwright. Dev only: nothing here touches the host, the
+agent or the broker.
 
 ## Running
 
@@ -44,69 +44,53 @@ At the phase 3 head (catch-up 1 included, run from the export described below) b
 340 s at 15, and the folder build 149 s and 145 s, with only the four `test.fail` checks failing. No check failed at any count, and the timing-sensitive checks kept the same margins at 8, 12 and 15 workers: the 60-VM frame
 work 4.0-5.1 ms against 16 ms; the idle budget 25 a minute against 30; richtext's worst reading under its 50 ms limits 37.2-38.3
 ms, and under its 150 ms limits 96.3-103.4 ms (the 150 ms reading rises a little with workers, 97 to 103 ms; the 50 ms one does
-not). A run cannot go below its longest test ("budget: Environment, band shown", 3.4
-minutes of real 60 s windows). About 0.9 GB of memory per worker.
+not). A run cannot go below its longest test (then "budget: Environment, band shown", 3.4
+minutes of real 60 s windows; since the phase 3 finish the shared page, about 3.7). About 0.9 GB of memory per worker.
 
 **12 workers is the default** (set in integration 1). Accuracy was the same at 8,
 12 and 15, and 12 is 25 % faster than 8. 15 saved only another 60 s, at 25 % more memory and more load on a machine other
 agents share; the richtext 150 ms readings were highest there. On the phase
 3 head the Layers budget check reads 29 requests in a minute against its limit of 30; see "Known failures and tight checks".
 
+## One shared page
+
+Every spec starts each test on a fresh page, except `specs/3d/a0-shared-page.spec.mjs`. It drives one page through a long session with no
+reload: a lane, connections, Layers with a comparison, the list, a filter set in Fleet, the dock, site data taken away, failed fleet and
+inventory reads, and ten returns to the scene from the other views. It is there to catch what one feature leaves behind for the next.
+After each step the whole page is compared with the step before, except for the fields that step names. A new feature that adds a
+lasting state (a mode, a panel, a stored choice) belongs in its `SNAP` and gets a step. It runs twice, with site data working and with
+site data blocked from the start, and takes about 3.7 minutes. Its two tests are the longest in the suite, and tests are
+queued by file name: `a0-` puts them at the head of the 3d project, so that the others run beside them instead of leaving them for last.
+
 ## The parity gate
 
 ```sh
-node tools/parity.mjs                                    # the whole port against tools/baseline.json: must end "parity: OK"
-node tools/parity.mjs --range ui-test.mjs:3832-6202 --pw 'ui/p3-'   # one slice: P3, in the HEAD's line numbers (3d14cd2); spec paths relative to specs/
-node tools/parity-selftest.mjs                           # the gate's own proof (no browser)
+node tools/parity.mjs            # must end "parity: OK": whole port N of N ported, 0 missing, 0 extra
+node tools/parity-selftest.mjs   # the gate's own proof (no browser)
+node tools/parity.mjs --range ui-test.mjs:3928-4096 --pw 'ui/p3-fr-c'   # one slice of the record, by its old lines; spec paths relative to specs/
 ```
 
-- `tools/baseline.json` lists every check line a full old run printed: the exact name and its old file and line, 1,096 entries at
-  the phase 3 head 3d14cd2 (ui-test 873, richtext page 35, chartblock page 22, scene3d 166). The tool compares those names, as a
-  multiset, with the names the specs declare (`playwright test --list`). It reports MISSING, SHORT, OVER, EXTRA, OUTSIDE and
-  PORT-ONLY differences, and the exit code is their count. Its summary line reads `parity: whole port N of N ported, 0 missing,
-  …`.
-- `tools/baseline-base-142db0a.json` is the stage 1 baseline (1,082 entries), kept for the record.
+- `tools/baseline.json` is the record: every check line a full run of the old suites printed at ea0c773, the exact name with its old
+  file and line, 1,166 entries (946 ui, 220 3d). The old suites did not change after that commit. The tool compares those names, as a
+  multiset, with the names the specs declare (`playwright test --list`). It reports MISSING, SHORT, OVER, EXTRA, OUTSIDE and PORT-ONLY
+  differences, and the exit code is their count.
+- The record is fixed. The modes that wrote it from old logs, or compared the old sources (`--write-baseline`, `--log`, `--static`),
+  went with the runners. A check of the record that is deliberately changed or retired is edited there by hand, in the commit that says why,
+  together with its project's number in `counts`: the tool fails when the two differ (RECORD), so the record cannot shrink unnoticed.
+- `tools/baseline-base-142db0a.json` is the stage 1 record (1,082 entries), kept for `PORTING.md`'s line numbers.
 - The framework's per-test check `mock-up: no exceptions or console errors` is declared by every mock-up test. It counts once
   towards the total and is never OUTSIDE a slice.
-- **Port-only checks** are checks the port adds beside a kept original, such as a strengthened one. They are listed in
-  `tools/port-only.json` (name, spec, count, why). They are never EXTRA, and in a whole-port check each must be declared exactly
-  `count` times.
-- `--range` selects by the OLD line as the baseline records it. The current baseline is at 3d14cd2, so ranges use that commit's
-  line numbers; PORTING.md's package tables use the base 142db0a's. Between the two, ui-test lines after 1995 move down by 76
-  (P3 is 3756-6126 at base, 3832-6202 at the head) and scene3d-test lines after 908 move too. With a base range against the
-  current baseline the tool reports MISSING and OUTSIDE that are not real.
+- **Port-only checks** are all the others. They are listed in `tools/port-only.json` (name, spec, count, why), are never EXTRA, and in
+  a whole-port run each must be declared exactly `count` times.
 
-### When a builder adds or changes old checks
+### Adding or changing a check
 
-The old suites stay the gate until the port is merged, so a check added to `ui-test.mjs` or `scene3d-test.mjs` must be added here
-too, under its exact name.
+1. Write it in a spec under `specs/ui/` or `specs/3d/`. Each test reaches its precondition itself.
+2. Give it a declared name, a sentence that says what is asserted, with `checks(...)` or `mockChecks(...)`. An undeclared check fails its
+   test, and a declared check that never runs prints `FAIL <name> · not reached`.
+3. Add its line to `tools/port-only.json`. `node tools/parity.mjs` must end `parity: OK`.
 
-1. Port the new or changed checks into a new spec file for that catch-up: `specs/ui/c<N>-<topic>.spec.mjs` or
-   `specs/3d/c<N>-<topic>.spec.mjs`. Each test reaches its check's precondition itself. A check that sits inside a chain another
-   spec already ports gets its own test, which repeats the chain's steps without their checks, so no name is declared twice.
-2. Get full old-run logs at that head, one suite at a time. A builder's end-of-task logs are fine if they ran at the same commit:
-   build the mock-up from that commit and `cmp` it with the one the logs ran on.
-3. Export the head's console code without a worktree, and regenerate the baseline from the head's old suites:
-
-   ```sh
-   git archive <hash> projects/management-agent/agent/web projects/management-agent/agent/web-dev projects/management-agent/agent/src | tar -x -C <scratch>
-   node tools/parity.mjs --write-baseline --old <scratch>/projects/management-agent/agent/web-dev --head <hash> \
-     --log ui=<ui-test log> --log ui:richtext-page-test.mjs=<log> --log ui:chartblock-page-test.mjs=<log> --log 3d=<scene3d log>
-   ```
-
-   The tool refuses a log line that matches no check site, and names any site no log printed.
-4. `node tools/parity.mjs` must print `N of N ported, 0 missing, 0 extra` and `parity: OK`.
-5. Run the specs against the head's console. Put a REAL copy of this folder inside the export's `web-dev/` (rsync without
-   `node_modules`, then symlink `node_modules` back to this one) and run Playwright there. Every spec reaches `agent/web`,
-   `serve-dev.mjs` and `src/ui.ts` through paths relative to its own file. A symlinked folder would resolve to this checkout and
-   test the wrong code; `PW_MOCK` alone would leave the served and page tests on this checkout's code.
-
-**Every new check gets a declared, original-style name.** That is the exact string an old runner prints after `PASS `, or, for a
-port-only check, a sentence in the same style that says what is asserted. Declare it with `checks(...)` or `mockChecks(...)`. A
-port-only check also gets a line in `tools/port-only.json`. An undeclared check fails its test, and a declared check that never
-runs prints `FAIL <name> · not reached`.
-
-## Catch-up 1 (phase 3 head 3d14cd2)
+## Catch-up 1 (phase 3 head 3d14cd2; history)
 
 - `specs/ui/c1-layers.spec.mjs` (removed by catch-up 2, replaced by `c2-layers.spec.mjs`): "budget: Layers open on Environment", 9 checks (Task 6).
 - `specs/3d/c1-p3t5-fix1.spec.mjs`: Task 5 fix round 1, 5 checks (M3; M5/M2/M1; M4; I1 for webgl-failed and for loading).
@@ -114,7 +98,7 @@ runs prints `FAIL <name> · not reached`.
   check). On this branch's own `agent/web` (the port's base dfd9347) all 14 fail, because the Layers controller and the fix round are missing. That is expected until this branch meets
   `feat/atlas-p3`. They are deliberately neither skipped nor marked `test.fail`.
 
-## Catch-up 2 (integration 1, integ/p3-1)
+## Catch-up 2 (integration 1, integ/p3-1; history)
 
 The phase 3 head with Task 6's fix rounds, Task 7 and its fix rounds, and master's D5 focus fix (old checks added or changed after
 3d14cd2):
@@ -140,6 +124,8 @@ The phase 3 head with Task 6's fix rounds, Task 7 and its fix rounds, and master
 - **D5-F, 1 port-only check** (`specs/ui/p3-d5f.spec.mjs`): no longer a known failure. It was `test.fail` while the console dropped
   the focus to the body after an accepted Retry (ruling D5-F); the D5 focus fix (master 2027a76, 8ccaa29) is in since integration 1,
   and ui-test.mjs's own held-stream section (`c2-d5-held.spec.mjs`) now checks the same hand-off.
+- **`FAIL [test] … · ENVIRONMENT: Chrome refused a WebGL context (…)`**: the machine's failure, not the console's (seen once, in the full
+  gate at ac42e47; cause unknown). The test still fails and nothing is retried: run that spec again alone, and report both runs.
 - **Tight: the Layers budget** (`c2-layers`): at the phase 3 head the second minute read 29 requests against a limit of 30 in all
   three runs (alone at 8 workers, and in full runs at 12 and 15), so the margin is the console's own and not the load's (the
   builder's ruling T6-B: the base console already reaches 30 in some windows). If it fails, rerun it alone before blaming load,

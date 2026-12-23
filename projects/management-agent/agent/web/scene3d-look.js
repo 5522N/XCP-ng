@@ -85,7 +85,7 @@ export function unreadParts(r) {
 	const e = r?.inv, m = e?.patch?.manager;
 	if (!e || unchecked(r) || (e.status !== "ok" && e.status !== "incomplete")) return [];
 	return [e.patch?.security === null && m !== "pacman" && m !== "windows-update" ? "security" : "", e.patch?.reboot_needed === null ? "reboot" : "",
-		e.os?.kernel_current === null && e.kind !== "windows" ? "kernel" : "", e.status === "incomplete" && !e.units?.failed?.length ? "failed units" : ""].filter(Boolean);
+		e.os?.kernel_current === null && e.kind !== "windows" ? "kernel" : "", r.watchedUnread?.length ? "watched units" : "", e.status === "incomplete" && !e.units?.failed?.length ? "failed units" : ""].filter(Boolean);
 }
 /** What is not known of a guest's faults, in words ("faults unknown (not running)", "security, reboot not read"), or null: all is known. */
 export function lackWords(r) {

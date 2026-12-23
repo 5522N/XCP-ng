@@ -6,7 +6,7 @@
 // Rules this file keeps:
 //   * The console sends a KEY only (feed:<12 hex>, unusual:<series>:<up|down>:<start ms>, rise:<at ms>:<trend key>); the agent
 //     rebuilds the item. A feed key is computed here exactly as the agent's src/explain.ts feedKey does (first 12 hex of
-//     SHA-256 over at, duty, level and text joined by newlines); ui-test.mjs proves the two agree.
+//     SHA-256 over at, duty, level and text joined by newlines); the browser checks prove the two agree.
 //   * Every word of an answer is the model's and may echo guest text: it reaches the page through textContent only (the h()
 //     "text" attribute, text nodes), never markdown, never innerHTML.
 //   * After a request the key the agent returns in its Status is the one polled, rated and asked about: a hardware watch

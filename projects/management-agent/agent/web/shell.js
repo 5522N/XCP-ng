@@ -443,7 +443,8 @@ const inspRun = (ev) => inspectorKey(ev);
 /**
  * Every key the document handler acts on, one row each: `key` is ev.key (letters lower-case), `what` says what it does,
  * `run(ev)` returns true when the key was used (the handler then calls preventDefault). Rows with `early` run before the guard
- * for fields and buttons. ui-test.mjs keeps its own literal of these keys and fails when a key here is missing from it.
+ * for fields and buttons. The browser checks keep their own literal of these keys (T3_KEYS in
+ * web-dev/pw/lib/ui-helpers.mjs); p2-parity.spec.mjs fails when a key here is missing from it.
  */
 export const KEYMAP = [
 	...VIEWS.map((v) => ({ key: v.key, what: `show ${v.label}${v.more ? " (in More)" : ""}`, run: () => { showView(v.id); return true; } })),

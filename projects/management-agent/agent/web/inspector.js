@@ -84,6 +84,7 @@ function issueLines(r) {
 	if (r.rebootNeeded) out.push("A reboot is pending to finish an update.");
 	if (r.kernelBehind) out.push(`Running kernel ${r.eff.os.kernel_running ?? "?"}, but ${r.eff.os.kernel_installed ?? "?"} is installed.`);
 	for (const u of r.watchedDown) out.push(`Watched unit ${u.unit} is ${u.active} (${u.sub}).`);
+	if (r.watchedUnread.length) out.push(`Watched units not read: ${r.watchedUnread.map((u) => u.unit).join(", ")}.`);
 	if (r.failedUnits.length) out.push(`Failed units: ${r.failedUnits.join(", ")}.`);
 	if (r.monthly?.result === "failed") out.push(`This month's patch run failed${r.monthly.detail ? `: ${r.monthly.detail}` : "."}`);
 	if (r.issues.includes("stale")) out.push(`The inventory is stale: collected ${ago(r.eff?.collected_at)}.`);
@@ -155,7 +156,7 @@ function tabProcesses(r) {
 		section(`watched units · ${w.length}`),
 		w.length ? table([
 			{ label: "unit", get: (u) => u.unit, mono: true },
-			{ label: "state", get: (u) => statusDot(u.active === "active", `${u.active} · ${u.sub}`) },
+			{ label: "state", get: (u) => (u.active === "unknown" ? statusDot(null, "not read") : statusDot(u.active === "active", `${u.active} · ${u.sub}`)) },
 			{ label: "enabled", get: (u) => u.enabled, mono: true },
 			{ label: "since", get: (u) => (u.since ? fmtDate(u.since).slice(5) : "—"), mono: true },
 			{ label: "", get: (u) => h("span", { class: `mk chip${u.restartable ? "" : " dim"}`, title: u.restartable ? "Listed under services: the autopilot may restart it" : "Listed under watch_units: watched only, never restarted", text: u.restartable ? "may restart" : "watch only" }) },

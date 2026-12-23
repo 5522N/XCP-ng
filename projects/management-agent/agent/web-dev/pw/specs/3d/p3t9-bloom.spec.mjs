@@ -191,7 +191,11 @@ test("P3 T9: the glow reaches the screen round the selected ring and nowhere els
 	const shotHi = (await page.screenshot({ clip: stage })).toString("base64");
 	const blend = (await bloom(ev))?.blend ?? null; // (fix round 1: the quad's blend as built)
 	await ev(`(document.querySelector("#s3-quality")?.click(), true)`);
-	const bal = await until(wait, async () => { const q = await look(ev); return q?.level === "balanced" && q.gfx?.drawnSince >= 2 ? q : null; }, 8000);
+	// The scene draws on demand and a level change asks for ONE frame, so with nothing moving a second one never came and this wait ran out
+	// (seen once in a full gate). Each round asks for the frames it waits for; what it waits for is unchanged.
+	const lvl = async () => { const q = await look(ev); return { level: q?.level ?? null, drawn: q?.gfx?.drawnSince ?? null }; };
+	const bal = await until(wait, async () => { await drive(ev, 1); const q = await lvl(); return q.level === "balanced" && q.drawn >= 2 ? q : null; }, 8000);
+	const after = bal ?? (await lvl()); // (printed: "low" here means that High had stepped down by itself before the button was pressed)
 	await wait(500);
 	const shotBal = (await page.screenshot({ clip: stage })).toString("base64");
 	const cmp = box ? await page.evaluate(async ([a, b, bx, fh]) => {
@@ -218,7 +222,7 @@ test("P3 T9: the glow reaches the screen round the selected ring and nowhere els
 	}, [shotHi, shotBal, box, faultHulls]) : null;
 	check("P3 T9: at High the bloom brightens the canvas round the selected guest's ring and leaves the rest of the stage as Balanced draws it (not wiped, not washed out)",
 		hi?.level === "high" && !!sel && bal?.level === "balanced" && cmp?.same === true && cmp.brighter >= 40 && cmp.meanAbs < 3 && cmp.far < 0.01 * cmp.w * cmp.h,
-		J({ theme, sel, box, cmp }));
+		J({ theme, balanced: bal ? "drawn" : "NOT REACHED", after, sel, box, cmp }));
 	// Fix round 1 (task-9-review Important 1): UnrealBloomPass writes alpha = max(rgb), so a quad blended SRC_ALPHA, ONE (three's plain
 	// AdditiveBlending) scaled every pixel's glow by its own peak and left the halo's tail about ten times too weak. The glow must be ADDED:
 	// the blend as built is one, one, and the measured halo is that of a true add (at the review's commit: summed 17,763 and 17,977, tail
@@ -243,7 +247,8 @@ test("P3 T9 fix 2: no glow on a fault guest's block", mockChecks(FIX2, FIX2), as
 	const { ev, wait, page } = s3;
 	const blocks = async () => JSON.parse(await ev(`JSON.stringify(window.__mock.sceneStats?.()?.blocks ?? [])`));
 	const stageRect = async () => JSON.parse(await ev(`JSON.stringify((() => { const r = document.querySelector("#s3-stage").getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top) + 40, width: Math.round(r.width), height: Math.round(r.height) - 40, ox: r.left, oy: r.top }; })())`));
-	const setLevel = async (q) => { for (let i = 0; i < 3; i++) { const l = await look(ev); if (l?.level === q && (q === "low" || l.env === "ready") && l.gfx?.drawnSince >= 2) return l; await ev(`(document.querySelector("#s3-quality")?.click(), true)`); await until(wait, async () => { const x = await look(ev); return x?.drawnSince !== undefined && x.gfx?.drawnSince >= 2 && (x.level === "low" || x.env === "ready") ? x : null; }, 8000); } return look(ev); };
+	// (each round asks for a frame, as above; the old condition read a field that does not exist, so every level change waited its full 8 s)
+	const setLevel = async (q) => { for (let i = 0; i < 3; i++) { const l = await look(ev); if (l?.level === q && (q === "low" || l.env === "ready") && l.gfx?.drawnSince >= 2) return l; await ev(`(document.querySelector("#s3-quality")?.click(), true)`); await until(wait, async () => { await drive(ev, 1); const x = await look(ev); return x?.gfx?.drawnSince >= 2 && (x.level === "low" || x.env === "ready") ? x : null; }, 8000); } return look(ev); };
 	/** One case: select `name`, then compare High and Balanced over the fault blocks' masks. */
 	const measure = async (name) => {
 		await setLevel("high");

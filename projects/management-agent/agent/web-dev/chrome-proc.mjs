@@ -2,7 +2,7 @@
 // such as serve-dev.mjs) so that nothing outlives the suite, however it ends.
 //
 //   import { launchChrome, spawnTracked, cleanupNow } from "./chrome-proc.mjs";
-//   const { port, udd, chrome } = await launchChrome({ tag: "ui-test", args: ["--headless=new", "--window-size=1440,900"] });
+//   const { port, udd, chrome } = await launchChrome({ tag: "richtext-page", args: ["--headless=new", "--window-size=1440,900"] });
 //
 // Why: a suite that died (an uncaught error, Ctrl-C, a TERM from a watchdog) used to leave its Chrome running with parent pid 1,
 // and an orphaned headless Chrome stops the owner's own Chrome from opening new pages (CLAUDE.md, 2026-12-16 and 2026-12-17).

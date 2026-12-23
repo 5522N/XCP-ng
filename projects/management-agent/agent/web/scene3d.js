@@ -1548,9 +1548,9 @@ async function pollStats() {
 function statsCandidates(onScreen = () => true) {
 	return fleet.rows.filter((r) => r.running && resolveName(r.name).count === 1 && onScreen(r));
 }
-// Test view (Task 16): the candidates and the cache keys, read by web-dev/ui-test.mjs through the mock-up's window.__mock.sceneStats.
+// Test view (Task 16): the candidates and the cache keys, read by the browser checks through the mock-up's window.__mock.sceneStats.
 // Read only: it changes nothing and asks nothing.
-// Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for scene3d-test.mjs.
+// Task 17: also the flows of the last draw (key, kind, guest name, direction, moving or not), for the same checks.
 hooks.sceneStats = () => ({ candidates: statsCandidates().map((r) => ({ id: sceneId(r), name: r.name })), cached: [...S.stats.keys()], rows: [...(S.rowBySid?.keys() ?? [])],
 	flows: [...(S.flows?.values() ?? [])].map((f) => ({ key: f.key, kind: f.kind, vm: f.vm ?? null, dir: f.dir ?? null, active: Boolean(f.active), route: f.route, rows: flowRows(f),
 		mib: f.mib ?? null, rate: f.rate, aged: Boolean(f.aged), age: f.age ?? "", title: flowTitle(f), band: f.band ?? null })), // (rows: Task 19; mib … title: Task 21; band: phase 3 Task 10)
@@ -2049,7 +2049,7 @@ function reseat() {
 }
 function placeAll(g) {
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
-	// Frame statistics on the stage, once a second (read by the dev test web-dev/scene3d-test.mjs; harmless otherwise).
+	// Frame statistics on the stage, once a second (read by the browser checks; harmless otherwise).
 	if (performance.now() - statsAt > 1000) { statsAt = performance.now(); stage.dataset.stats = JSON.stringify(g.stats()); }
 	syncPresetButtons(); // (Atlas phase 3 Task 4: a hand move clears the pressed preset)
 	const spacing = g.ppu() * 1.75; // pixels between neighbouring VMs at the target distance
@@ -2440,7 +2440,7 @@ function vmCard(r, head, acts, go) {
 	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === sceneId(r) ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
 	const iss = vmIssues(r);
 	// (015-01) `lack`: no current answer about this guest, so a figure it has not got is not "no" or "none"
-	const none = r.unread ?? null, lack = lackWords(r), gone = unchecked(r)?.short ?? null, watched = !r.watched.length && gone ? gone : r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
+	const none = r.unread ?? null, lack = lackWords(r), gone = unchecked(r)?.short ?? null, watched = !r.watched.length && gone ? gone : r.watched.length ? [`${r.watched.length - r.watchedDown.length - r.watchedUnread.length}/${r.watched.length} active`, r.watchedDown.length ? `down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : "", r.watchedUnread.length ? `not read: ${r.watchedUnread.map((u) => u.unit).join(", ")}` : ""].filter(Boolean).join(" · ") : "none listed";
 	const memPct = e?.memory?.total_mib ? Math.round(100 * (1 - e.memory.available_mib / e.memory.total_mib)) : null;
 	// Task 17 (Task 16 review minor 1): a guest whose name another guest shares is never asked for vm-stats (asked by name; the
 	// broker answers 409); its card says why instead of "no stats yet", in the inspector's words.

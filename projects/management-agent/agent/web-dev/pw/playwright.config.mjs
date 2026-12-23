@@ -1,5 +1,5 @@
-// playwright.config.mjs: DEV ONLY. Playwright Test for the console's browser checks (the port of ui-test.mjs and
-// scene3d-test.mjs; see PORTING.md). Nothing here touches the host, the agent or the broker: the specs drive the single-file
+// playwright.config.mjs: DEV ONLY. Playwright Test for the console's browser checks (README.md; they began as the
+// port of the old CDP runners ui-test.mjs and scene3d-test.mjs, whose flags and sizes are kept). Nothing here touches the host, the agent or the broker: the specs drive the single-file
 // mock-up (file://), its --folder build and web-dev/serve-dev.mjs on ephemeral loopback ports.
 //
 //   cd projects/management-agent/agent/web-dev/pw

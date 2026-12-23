@@ -60,7 +60,7 @@ export const ISSUES = {
 	security: { label: "security", hint: "VMs with security updates waiting" },
 	reboot: { label: "reboot", hint: "VMs that need a reboot to finish an update" },
 	kernel: { label: "kernel", hint: "VMs running an older kernel than the one installed" },
-	watched: { label: "units down", hint: "VMs where a watched unit (remediation.json) is not active" },
+	watched: { label: "units down", hint: "VMs where a watched unit (remediation.json) is not active (a unit whose state was not read is not counted)" },
 	unreachable: { label: "unreachable", hint: "VMs the last inventory could not reach or read" },
 	stale: { label: "stale", hint: "VMs whose inventory is older than 7 h, or only an older good collection is left (skipped VMs are not counted)" },
 };
@@ -105,7 +105,10 @@ export function buildRow(v, inv, unread = null) {
 	const running = v.power_state === "Running";
 	const p = eff?.patch ?? null;
 	const watched = eff?.units?.watched ?? [];
-	const watchedDown = watched.filter((u) => u.active !== "active");
+	// The broker's "unknown" (its unit listing was not read whole) is not a state: the unit is neither down nor well. It stays on the row
+	// as not read, and every view says so (the broker's own watched_down leaves it out as well).
+	const watchedUnread = watched.filter((u) => u.active === "unknown");
+	const watchedDown = watched.filter((u) => u.active !== "active" && u.active !== "unknown");
 	const failedUnits = eff?.units?.failed ?? [];
 	const rebootNeeded = p?.reboot_needed === true || eff?.windows?.reboot_pending === true;
 	const issues = [];
@@ -132,7 +135,7 @@ export function buildRow(v, inv, unread = null) {
 		networks: v.networks ?? [], owner: tagVal(tags, "owner:"), tags,
 		os: osName, osShort: shortOs(osName, kind), vcpus: v.vcpus ?? null, memGib: v.memory_gib ?? null, upS,
 		pending: p?.pending ?? null, security: p?.security ?? null, rebootNeeded, kernelBehind: eff?.os?.kernel_current === false,
-		monthly: p?.monthly ?? null, watched, watchedDown, failedUnits, issues,
+		monthly: p?.monthly ?? null, watched, watchedDown, watchedUnread, failedUnits, issues,
 	};
 }
 
