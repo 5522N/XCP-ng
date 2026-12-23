@@ -103,15 +103,25 @@ if (LOOK) {
 			const g = (n, u, o = {}, v = {}) => buildRow(vm(n, { uuid: u, ...v }), { ...ent(), uuid: u, vm: n, ...o }), cur = (n, u, v = {}) => buildRow(vm(n, { uuid: u, ...v }), undefined, "not read");
 			const at = iso(2026, 11, 23, 8, 5), old = iso(2026, 11, 22, 23, 17), dn = { units: { failed: [], watched: [off(N1)] } };
 			const last = { generated_at: iso(2026, 11, 23, 9, 0), rows: [g("log-01", "u-l", { status: "unreachable", collected_at: at }), g("web-03", "u-w", { ...dn, collected_at: old }), g("cache-01", "u-c", { ...dn, collected_at: null }), g("db-01", "u-d", { patch: { security: 3 } }), g("ok-01", "u-o")] };
-			const L = (rows, l = last) => { const x = LK(l, rows, now); return [x.items.map((i) => `${i.uuid} ${i.name} ${i.fault} ${i.seen}${i.now ? ` ${i.now}` : ""}`), x.words]; };
+			const L = (rows, l = last) => { const x = LK(l, rows, now); return [x.items.map((i) => `${i.uuid} ${i.name} ${(i.faults ?? []).map((f) => `${f.word} ${f.seen}`).join(", ")}${i.now ? ` ${i.now}` : ""}`), x.words]; };
 			const all = [cur("log-01", "u-l"), cur("web-03", "u-w"), cur("cache-01", "u-c"), cur("db-01", "u-d"), cur("ok-01", "u-o")];
 			const is = (n, got, want) => check(`R16: ${n}`, J(got) === J(want), J(got));
 			is("the fault-level guests of the last good read, with the time the evidence was collected (the date when not today; time unknown with none)", L(all)[0], ["u-c cache-01 service down time unknown", "u-l log-01 unreachable seen 08:05", "u-w web-03 service down seen 22 Dec 23:17"]);
 			is("a renamed guest keeps its record, a rebuilt one (same name, new uuid) and a removed one do not, a halted one says so", L([cur("log-02", "u-l"), cur("web-03", "u-new"), cur("cache-01", "u-c", { power_state: "Halted" })])[0], ["u-c cache-01 service down time unknown now halted", "u-l log-02 unreachable seen 08:05"]);
-			is("both faults of one guest are named", L([cur("x", "u-x")], { ...last, rows: [g("x", "u-x", { ...dn, status: "ok", collected_at: at })].map((r) => ({ ...r, issues: ["unreachable", "watched"] })) })[0], ["u-x x unreachable, service down seen 08:05"]);
+			const { knownFaults: KF } = await import("../web/scene3d-focus.js");
+			/** The state after several good reads, each a list of rows, as model.js keeps it. */
+			const after = (...reads) => { let faults; for (const x of reads) faults = KF?.(x, faults); return { ...last, rows: reads.at(-1), faults }; };
+			const X = [cur("x", "u-x")], gx = (o) => g("x", "u-x", o), dead = (o = {}) => bare({ status: "unreachable", stale: false, collected_at: at, ...o }), none = (o = {}) => bare({ status: "skipped", skipped_why: WHY.patching, ...o });
+			is("(fr1) an unreachable guest over an older service fault: each fault with its own time", L(X, { ...last, rows: [gx(dead({ last_ok: { ...ent(dn), collected_at: old } }))] }), [["u-x x unreachable seen 08:05, service down seen 22 Dec 23:17"], "last known urgent, not current: x unreachable, seen 08:05 and service down, seen 22 Dec 23:17"]);
+			is("(fr1) a fault the feed still holds is listed with the time of the read that showed it: skipped since; no entry since; the unit's state not read since", [
+				L(X, after([gx(dead())], [gx(none())]))[0], L(X, after([gx({ ...dn, collected_at: old })], [buildRow(vm("x", { uuid: "u-x" }), undefined)]))[0], L(X, after([gx({ ...dn, collected_at: old })], [gx({ units: { failed: [], watched: [unk(N1)] }, collected_at: at })]))[0]],
+				[["u-x x unreachable seen 08:05"], ["u-x x service down seen 22 Dec 23:17"], ["u-x x service down seen 22 Dec 23:17"]]);
+			is("(fr1) a fault a later read showed to be over is not listed; one seen again has the later time", [L(X, after([gx(dead())], [gx({ collected_at: at })])), L(X, after([gx({ ...dn, collected_at: old })], [gx({ ...dn, collected_at: at })]))[0]], [[[], "none urgent at the last read, 09:00"], ["u-x x service down seen 08:05"]]);
+			is("(fr1) none urgent is said only when every guest was answered for: skipped, no entry and a unit not read are counted, a sandbox is not", L(all, { ...last, rows: [g("ok-01", "u-o"), g("a", "u-a", none()), buildRow(vm("b", { uuid: "u-b" }), undefined), g("c", "u-c", { units: { failed: [], watched: [unk(N1)] } }), buildRow(vm("s", { uuid: "u-s", tags: ["sandbox"] }), undefined)] }), [[], "none known urgent at the last read, 09:00; 3 guests not read then"]);
+			is("(fr1) the year is said when it is not this one; a time to come and a number are no time", [iso(2025, 11, 31, 22, 0), iso(2026, 11, 23, 11, 0), 0].map((t) => L(X, { ...last, rows: [gx({ ...dn, collected_at: t })] })[0][0]), ["u-x x service down seen 31 Dec 2025 22:00", "u-x x service down time unknown", "u-x x service down time unknown"]);
 			is("the old figures of a guest that could not be read carry their own time", L([cur("x", "u-x")], { ...last, rows: [g("x", "u-x", { ...bare({ status: "skipped", skipped_why: WHY.halted }), last_ok: { ...ent(dn), collected_at: old } })] })[0], ["u-x x service down seen 22 Dec 23:17"]);
 			is("nothing urgent at the last read: no list, and only that read is spoken of", L(all, { ...last, rows: [g("ok-01", "u-o")] }), [[], "none urgent at the last read, 09:00"]);
-			is("no earlier read; every such guest gone from the list", [L(all, null), L([cur("ok-01", "u-o")])], [[[], "no earlier read is known"], [[], "the guests urgent at the last read are no longer in the list"]]);
+			is("no earlier read; every such guest gone from the list", [L(all, null), L([cur("ok-01", "u-o")])], [[[], "no earlier read is known"], [[], "the last known urgent guests are no longer in the list"]]);
 		}
 	}
 

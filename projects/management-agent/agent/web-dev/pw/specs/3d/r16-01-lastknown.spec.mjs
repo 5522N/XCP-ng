@@ -84,7 +84,9 @@ test("R16: nothing urgent", mockChecks(N.none), async ({ s3, check }) => {
 	const re = await ev(`(() => { const d = new Date(Date.now() - 2 * 3600e3); return d.toLocaleTimeString("en-GB").slice(0, 5); })()`);
 	await land(s3, FAIL); const st = await role(ev, "s3-unread"), sum = await ev(`document.querySelector("#s3-summary").textContent`); await click(s3, "#s3-unread"); const l = await ev(LIST);
 	await ev(`(document.querySelector("#s3-stage").focus(), true)`); await s3.key("v"); await wait(900); const strip = await ev(`document.querySelector("#env-strip").innerText`), sr = await role(ev, "env-strip-unread");
-	const ok = (x) => new RegExp(`none urgent at the last read, (\\d+ \\w+ )?${re}`, "i").test(x);
+	// (fix round 1, the lead's ruling) the read skipped the halted guests, so it does not speak for them
+	const left = await ev(`window.__mock.inventory.vms.filter((e) => e.status === "skipped" && !/^sandbox/.test(e.skipped_why)).length`);
+	const ok = (x) => new RegExp(`none known urgent at the last read, (\\d+ \\w+ )?${re}; ${left} guests not read then`, "i").test(x);
 	check(N.none, st.role === null && st.tab === -1 && ok(st.title) && ok(sum) && ok(strip) && sr.role === null && !l.open, J({ re, st, strip, sum: /[^.]*last read[^.]*/i.exec(sum)?.[0], l: l.open }));
 });
 test("R16: loaded during the failure", mockChecks(N.loaded), async ({ s3, check }) => {
