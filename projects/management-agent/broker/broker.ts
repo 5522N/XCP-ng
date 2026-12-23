@@ -1594,10 +1594,10 @@ export function failedUnitsFrom(r: { code: number; out: string; err: string; inc
 	return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
 }
 /** The agent's own snapshots (done snapshot_create plans, by the uuid XO returned) that STILL EXIST in XO (`existing`:
- *  the uuids of XO's vm-snapshots). E007: nothing marks a plan's snapshot as deleted, so after the autopilot (or the
+ *  XO's vm-snapshots, uuid -> name_label). E007: nothing marks a plan's snapshot as deleted, so after the autopilot (or the
  *  owner) had deleted one, the same record was offered again every day; runbook.sh failed with "no such snapshot" and
  *  the circuit breaker opened. Filtering against what exists ends that, whoever deleted it. */
-export function agentSnapshotsFrom(plans: any[], existing: Set<string>): { uuid: string; name: string; vm: string; created: number }[] {
+export function agentSnapshotsFrom(plans: any[], existing: Map<string, string>): { uuid: string; name: string; vm: string; created: number }[] {
 	// E095: XO answers the snapshot action with {"id": "<uuid>"}, or in some versions with an href string
 	// (".../vm-snapshots/<uuid>"); read both as patch-linux.sh does (.id of an object, else the string's last path
 	// segment), and keep only a well-formed uuid. The `existing` filter still has the last word.
@@ -1610,9 +1610,18 @@ export function agentSnapshotsFrom(plans: any[], existing: Set<string>): { uuid:
 		.map((p: any) => ({ uuid: idOf(p.result), name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
 	// Phase 10: the snapshot a delegated window takes of each VM when it opens (the undo for the whole window) is the
 	// agent's own too, so the same 14-day rule removes it (without this it was kept for ever).
+	// Its name is `window <plan id> <UTC date it opened>` (plans.ts vm_delegate), and runbook.sh deletes only on an exact name
+	// match. The bare `window <plan id>` given here before 2026-12-22 never matched, so every such deletion failed and opened
+	// the circuit breaker (2026-12-18/19). The plan does not record the date and can be a day older than the snapshot, so
+	// XO's own name is used, but ONLY when it is the name the broker gives: a snapshot somebody renamed keeps the expected
+	// name here, and runbook.sh refuses it.
+	const windowName = (planId: string, actual: string | undefined) => {
+		const base = `window ${planId}`;
+		return actual !== undefined && actual.startsWith(`${base} `) && /^\d{4}-\d{2}-\d{2}$/.test(actual.slice(base.length + 1)) ? actual : base;
+	};
 	const windows = plans.filter((p: any) => p && p.verb === "vm_delegate" && p.status === "done" && Array.isArray(p.result?.snapshots))
 		.flatMap((p: any) => p.result.snapshots.filter((s: any) => idOf(s?.id) && existing.has(idOf(s.id)))
-			.map((s: any) => ({ uuid: idOf(s.id), name: `window ${p.id}`, vm: String(s.vm), created: Date.parse(p.created) })));
+			.map((s: any) => ({ uuid: idOf(s.id), name: windowName(String(p.id), existing.get(idOf(s.id))), vm: String(s.vm), created: Date.parse(p.created) })));
 	return [...own, ...windows];
 }
 function autopilotDeps() {
@@ -1667,7 +1676,7 @@ function autopilotDeps() {
 			// this time: never the unfiltered list.
 			const snaps = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
 			if (!Array.isArray(snaps)) throw new Error("XO vm-snapshots did not return a list");
-			return agentSnapshotsFrom(all, new Set((snaps as any[]).map((s) => String(s?.uuid))));
+			return agentSnapshotsFrom(all, new Map((snaps as any[]).map((s) => [String(s?.uuid), String(s?.name_label ?? "")])));
 		},
 		// F37: read fresh (the VM list is cached for 10 s), so a tag the owner set or a rename just now counts.
 		patchVmOf: async (vm: string) => { cache.delete("vms"); const v = await vmByName(vm); return { os: v.tags.includes("os:windows") ? "windows" as const : "linux" as const, uuid: v.uuid, tags: v.tags }; },
@@ -5549,13 +5558,22 @@ async function selftest(): Promise<number> {
 			const sp = (id: unknown) => ({ verb: "snapshot_create", status: "done", result: id, resolved: { snapshot: "s", vm: "lab-a" }, created: "2026-11-01T00:00:00Z" });
 			// Phase 10: a delegated window's snapshots count as the agent's own (and only those that still exist).
 			const winPlan = { verb: "vm_delegate", status: "done", id: "p-win1", created: "2026-11-01T00:00:00Z", result: { snapshots: [{ vm: "lab-a", id: "11111111-1111-1111-1111-111111111111" }, { vm: "lab-b", id: "22222222-2222-2222-2222-222222222222" }] } };
-			const ws = agentSnapshotsFrom([winPlan], new Set(["11111111-1111-1111-1111-111111111111"]));
-			check("phase 10: a window's snapshot is the agent's own for the 14-day clean-up (only one that still exists)", ws.length === 1 && ws[0].vm === "lab-a" && ws[0].name === "window p-win1", JSON.stringify(ws));
-			const left = agentSnapshotsFrom([sp({ id: u1 }), sp({ id: u2 }), undefined], new Set([u2]));
+			// XO's own name carries the date the window OPENED (plans.ts vm_delegate), which can be a day after the plan was made.
+			const dated = "window p-win1 2026-11-02";
+			const ws = agentSnapshotsFrom([winPlan], new Map([[u1, dated]]));
+			check("phase 10: a window's snapshot is the agent's own for the 14-day clean-up (only one that still exists)", ws.length === 1 && ws[0].vm === "lab-a" && ws[0].name === dated, JSON.stringify(ws));
+			// runbook.sh deletes only on an exact name match. A window's snapshot is offered under XO's name when that is the
+			// name the broker gives (dated, or undated); any other name is NOT adopted, so a renamed one is refused there.
+			const nameOf = (n: string) => agentSnapshotsFrom([winPlan], new Map([[u1, n]]))[0]?.name;
+			check("a window's snapshot is offered under its real dated name, and a renamed one keeps the expected name (runbook.sh then refuses it)",
+				nameOf(dated) === dated && nameOf("window p-win1") === "window p-win1"
+				&& ["keep this", "window p-win2 2026-11-02", "window p-win1 2026-11-02 keep", "window p-win1 2026-11-02\n", ""].every((n) => nameOf(n) === "window p-win1"),
+				JSON.stringify([dated, "keep this"].map(nameOf)));
+			const left = agentSnapshotsFrom([sp({ id: u1 }), sp({ id: u2 }), undefined], new Map([[u2, "s"]]));
 			check("E007: only agent snapshots that still exist in XO are offered for deletion", left.length === 1 && left[0].uuid === u2, left.map((s) => s.uuid.slice(0, 1)).join(","));
 			// E095: some XO versions answer the snapshot action with an href string instead of {"id": …} (patch-linux.sh
 			// handles both): such a snapshot is the agent's too.
-			const shapes = agentSnapshotsFrom([sp(`/rest/v0/vm-snapshots/${u1}`), sp({ id: u2 }), sp("ok"), sp(`/rest/v0/vm-snapshots/${u1}x`)], new Set([u1, u2]));
+			const shapes = agentSnapshotsFrom([sp(`/rest/v0/vm-snapshots/${u1}`), sp({ id: u2 }), sp("ok"), sp(`/rest/v0/vm-snapshots/${u1}x`)], new Map([[u1, "s"], [u2, "s"]]));
 			check("E095: a snapshot answered as an href string is recognised like one answered as {id}", shapes.length === 2 && shapes[0].uuid === u1 && shapes[1].uuid === u2, `${shapes.length} recognised`);
 			check("E006: an SSH failure, a killed read or a failed script is an error, not an empty list",
 				throws({ code: 255, out: "", err: "Permission denied" }) && throws({ code: 1, out: "", err: "", incomplete: "time limit" }) && throws({ code: 1, out: "x.service\n", err: "" })
