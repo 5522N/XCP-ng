@@ -8,8 +8,8 @@ const V0 = R14_VIEWS[0], Z = R14_VIEWS.slice(3);
 const FAIL = `window.__mock.failGet("/api/view/inventory", 502)`, GOOD = `window.__mock.failGet("/api/view/inventory", 0)`;
 const land = async (s3, js, wake = `new Event("vmh:refresh")`) => { await s3.ev(`new Promise((done) => { ${js}; document.addEventListener("vmh:fleet", () => setTimeout(() => done(true), 500), { once: true }); document.dispatchEvent(${wake}); })`); await s3.wait(150); };
 const WAKE = `new Event("visibilitychange")`;
-/** More faults: with log-01, cache-01 and web-03 eight in all, six of them outside the "backend" lane (what the chip then lists). */
-const MANY = `(() => { for (const e of [${["dns-01", "mon-01", "media-01", "orch-01", "build-arch-02"].map((n) => inv(n)).join(", ")}]) { e.status = "unreachable"; e.detail = "ssh: connect timed out after 8 s"; } return true; })()`;
+/** More faults (log-01 with two, the longest row): with log-01, cache-01 and web-03 eight in all, six of them outside the "backend" lane (what the chip then lists). */
+const MANY = `(() => { for (const e of [${["dns-01", "mon-01", "media-01", "orch-01", "build-arch-02"].map((n) => inv(n)).join(", ")}]) { e.status = "unreachable"; e.detail = "ssh: connect timed out after 8 s"; } ${inv("log-01")}.last_ok.units = { failed: [], watched: [{ unit: "rsyslog.service", active: "failed" }] }; return true; })()`;
 const N = {
 	reach: (v, o) => `R16 fr1: ${v.name}, ${o}: with six or more urgent guests every row of the list can be brought whole into view by the wheel and by the arrow keys, inside the list; the band and the page do not scroll, and the last row can be clicked`,
 	v: (v) => `R16 fr1: ${v.name}: V with the last known list open closes it and puts the focus on the statement of the new place, from the scene to the strip and back`,
@@ -35,13 +35,13 @@ for (const view of Z) {
 				const { ev, wait } = s3, bad = [];
 				await load(s3, view); await ev(MANY); await land(s3, ""); if (lane) await openSurface(s3, "lane"); if (unread) await land(s3, FAIL);
 				if (strip) { await ev(`(document.querySelector("#s3-stage").focus({ preventScroll: true }), true)`); await s3.key("v"); await wait(700); }
-				const page0 = await ev(`scrollY`), hit = await click(s3, opener), ids = await ev(`[...document.querySelectorAll("#env-urgent-list button[data-id]")].map((b) => b.dataset.id)`);
+				const page0 = await ev(`scrollY`), hit = await click(s3, opener), ids = await ev(`[...document.querySelectorAll("#env-urgent-list button[data-id]")].map((b) => b.dataset.id)`), cut = await ev(`[...document.querySelectorAll("#env-urgent-list .env-urgent-name")].filter((e) => e.scrollWidth > e.clientWidth + 1 || !e.clientWidth).map((e) => e.textContent)`);
 				const still = (x) => x.open && x.band === 0 && x.page === page0;
 				for (const id of ids) { let x = await ev(AT(id)); await s3.page.mouse.move(x.x, x.y); for (let i = 0; i < 12 && !x.whole; i++) { await s3.page.mouse.wheel(0, x.dy > 40 ? 20 : -20); await wait(120); x = await ev(AT(id)); } if (!x.whole || !still(x)) bad.push(["wheel", ids.indexOf(id), x]); }
 				await s3.key("Home"); await wait(100);
 				for (const id of ids) { const x = await ev(AT(id)); if (!x.whole || !still(x) || x.at !== id) bad.push(["keys", ids.indexOf(id), x]); await s3.key("ArrowDown"); await wait(80); }
 				await s3.key("End"); await wait(100); const last = ids.at(-1), c = await click(s3, `#env-urgent-list button[data-id="${last}"]`); await wait(1500); const z = await ev(AT(last));
-				check(N.reach(view, o), hit && ids.length >= 6 && !bad.length && c && !z.open && z.at === `vm:${last}`, J({ hit, n: ids.length, c, z: [z.open, z.at], bad: bad.slice(0, 3), bads: bad.length }));
+				check(N.reach(view, o), hit && ids.length >= 6 && !cut.length && !bad.length && c && !z.open && z.at === `vm:${last}`, J({ hit, n: ids.length, cut, c, z: [z.open, z.at], bad: bad.slice(0, 3), bads: bad.length }));
 			});
 		}
 	});

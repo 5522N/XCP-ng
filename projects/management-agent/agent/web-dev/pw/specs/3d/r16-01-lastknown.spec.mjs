@@ -76,7 +76,7 @@ test("R16: what XO says meanwhile", mockChecks(N.xo), async ({ s3, check }) => {
 	await land(s3, vms((v) => (v.name === "log-01" ? [] : [v]))); const b = await ev(LIST);
 	check(N.xo, same(a, [`cache-01 · service down · ${time[0]} · now halted`, `log-09 · unreachable · ${time[1]}`]) && J(a.ids) === J([uuidOf("cache-01"), uuidOf("log-01")]) && same(b, [want[0], want[2]]) && /^row:/.test(b.at), J({ a, b }));
 });
-const HEAL = `for (const e of window.__mock.inventory.vms) { if (e.status === "unreachable") e.status = "ok"; for (const u of e.units?.watched ?? []) u.active = "active"; }`;
+const HEAL = `for (const e of window.__mock.inventory.vms) { if (e.status === "unreachable") Object.assign(e, { status: "ok", stale: false, collected_at: new Date().toISOString() }); /* (a fresh read: an old entry clears no fault, as in the feed) */ for (const u of e.units?.watched ?? []) u.active = "active"; }`;
 test("R16: nothing urgent", mockChecks(N.none), async ({ s3, check }) => {
 	test.setTimeout(60_000);
 	const { ev, wait } = s3;
