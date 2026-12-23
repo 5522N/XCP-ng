@@ -60,9 +60,13 @@ if [[ -r ~/.ssh/vmh000_sbx_ca.pub ]]; then
   [[ $CA_PUB =~ '^ssh-ed25519 [A-Za-z0-9+/]+=* ?[A-Za-z0-9_. ()-]*$' ]] || { echo "the sandbox CA key is not one ssh-ed25519 line"; exit 1; }
   CA_PUB=${CA_PUB%% *}' '${${CA_PUB#* }%% *}   # type and key only: the comment never reaches authorized_keys
 fi
-# The egress allow-list (owner's decision S3, 2026-11-30). A name also allows its subdomains (dnsmasq rule).
+# The egress allow-list (owner's decision S3, 2026-11-30). A name also allows its subdomains (dnsmasq rule), and
+# for an hour every other site on the same addresses (the firewall's allow4 set holds addresses, not names), on ports 80 and 443.
+# archive and security.ubuntu.com, download.docker.com: Ubuntu 24.04 sandboxes and Docker's packages (owner's decision, 2026-12-23), for every
+# owner's sandboxes. Docker Hub is not among them.
 ALLOW=(dl.rockylinux.org mirrors.rockylinux.org geo.mirror.pkgbuild.com archlinux.org
-       github.com githubusercontent.com pypi.org files.pythonhosted.org registry.npmjs.org huggingface.co hf.co)
+       github.com githubusercontent.com pypi.org files.pythonhosted.org registry.npmjs.org huggingface.co hf.co
+       archive.ubuntu.com security.ubuntu.com download.docker.com)
 log() { echo "$(date +%T) agent-gw: $*"; }
 die() { echo "AGW_FAILED: $*"; exit 1; }
 
