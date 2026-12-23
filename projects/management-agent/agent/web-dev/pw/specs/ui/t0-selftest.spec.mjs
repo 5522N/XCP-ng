@@ -3,7 +3,7 @@
 // collector sees what the old runners saw: a CSP report (a planted inline style attribute, as ui-test.mjs's "the CSP check is
 // live"), an uncaught exception, a console.error and a dialog, and (3) a page in a second tab of the same context is
 // collected too.
-import { test, checks } from "../../lib/fixtures.mjs";
+import { test, checks, webglRefused } from "../../lib/fixtures.mjs";
 import { expect } from "@playwright/test";
 import { uiHelpers } from "../../lib/ui-helpers.mjs";
 
@@ -49,4 +49,12 @@ test("the shared helpers drive the composer and a second tab", checks("pw self-t
 	const shown = await con.ev(`!document.querySelector("#palette").hidden`);
 	await con.insertText("watch"); await con.wait(200); await con.key("Enter");
 	await checkPoll("pw self-test: keyMod Meta+K opens the palette and viewNow reads the view", async () => shown && (await h.viewNow()) === "watch", true);
+});
+
+const REFUSED = "pw self-test: a WebGL context refused by Chrome is told apart by its own words, and a forced failure or another error is not";
+test("a WebGL context that Chrome refused is an environment failure", checks(REFUSED), async ({ check }) => {
+	const T = "console.error: THREE.WebGLRenderer: ", got = [
+		webglRefused([`${T}A WebGL context could not be created. Reason:  Web page caused context loss and was blocked`, `${T}THREE.WebGLRenderer: Error creating WebGL context.`]),
+		webglRefused([`${T}A WebGL context could not be created. Reason: `]), webglRefused([`${T}THREE.WebGLRenderer: Error creating WebGL context.`, "exception: boom"]), webglRefused([])];
+	check(REFUSED, JSON.stringify(got) === JSON.stringify(["Web page caused context loss and was blocked", "no reason given", null, null]), JSON.stringify(got));
 });
