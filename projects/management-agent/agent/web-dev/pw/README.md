@@ -124,8 +124,8 @@ The phase 3 head with Task 6's fix rounds, Task 7 and its fix rounds, and master
 - **D5-F, 1 port-only check** (`specs/ui/p3-d5f.spec.mjs`): no longer a known failure. It was `test.fail` while the console dropped
   the focus to the body after an accepted Retry (ruling D5-F); the D5 focus fix (master 2027a76, 8ccaa29) is in since integration 1,
   and ui-test.mjs's own held-stream section (`c2-d5-held.spec.mjs`) now checks the same hand-off.
-- **`FAIL [test] … · ENVIRONMENT: Chrome refused a WebGL context (…)`**: the machine's failure, not the console's (seen once, in the full
-  gate at ac42e47; cause unknown). The test still fails and nothing is retried: run that spec again alone, and report both runs.
+- **`FAIL [test] … · ENVIRONMENT: Chrome refused a WebGL context (…)`**: probably the machine; if it comes back, suspect the scene (seen once,
+  in the full gate at ac42e47; cause unknown). The test still fails and nothing is retried: run that spec again alone, and report both runs.
 - **Tight: the Layers budget** (`c2-layers`): at the phase 3 head the second minute read 29 requests against a limit of 30 in all
   three runs (alone at 8 workers, and in full runs at 12 and 15), so the margin is the console's own and not the load's (the
   builder's ruling T6-B: the base console already reaches 30 in some windows). If it fails, rerun it alone before blaming load,

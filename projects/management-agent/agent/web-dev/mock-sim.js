@@ -88,8 +88,9 @@ if (hash.get("states") === "1") {
 // ---- test hooks for web-dev/scene3d-test.mjs (added to the shim's window.__mock once it exists) ------------------------
 const refreshNow = () => document.dispatchEvent(new Event("vmh:refresh"));
 const hooks3d = {
-	/** Make /api/view/<verb> answer 502 (on = true) or recover (on = false), then ask the 3D tab to re-read now. */
-	failView(verb, on) { if (on) simFailing.add(verb); else simFailing.delete(verb); refreshNow(); return true; },
+	/** Make /api/view/<verb> answer 502 (on = true) or recover (on = false), then ask the 3D tab to re-read now (wake = false: not: the check
+	 *  runs the console's own job instead, as production would). */
+	failView(verb, on, wake = true) { if (on) simFailing.add(verb); else simFailing.delete(verb); if (wake) refreshNow(); return true; },
 	/** Remove a VM, and put the very same VM back after ms (while its block is still sinking). */
 	flicker(name, ms = 400) {
 		const v = byName(name), e = invOf(name);

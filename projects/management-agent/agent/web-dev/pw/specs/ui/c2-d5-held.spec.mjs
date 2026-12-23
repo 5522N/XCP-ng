@@ -5,7 +5,8 @@
 //
 // Ported verbatim (generated from the old section, then checked by hand). Every wait is the old runner's and is KEPT: the checks
 // sample document.activeElement every 10 ms from the press on, so the time between the press and the read is what is measured (the
-// held POST's 1.2 s, the 401's arrival, the 600 ms after an accept); d5until is the runner's own poll. The old key() waited 120 ms
+// held POST's 1.2 s, the 401's arrival, the 600 ms after an accept); d5until is the runner's own poll. One exception since the final fix
+// wave of phase 3: d5hold waits for the unknown send itself. The old key() waited 120 ms
 // after each key (key120); the old raw CDP mouse press and release are sent through a CDP session (no mouse move first), and the old
 // Input.insertText is con.insertText (the same CDP call under Playwright).
 import { test, mockChecks } from "../../lib/fixtures.mjs";
@@ -34,8 +35,12 @@ test("final review D5 (A11Y-5), held stream: Retry and Check pressed from the ke
 		await h.t11page();
 		await ev(`window.__mock.dropStream("ops", "transient", 15000)`); await wait(200);
 		await ev(`window.__mock.sendMode(${JSON.stringify(mode)})`);
-		await h.t11type(text); await h.t11submit(); await wait(700);
-		return h.t11();
+		await h.t11type(text); await h.t11submit();
+		// (fw2) the state each case needs, waited for: a fixed 700 ms was too short once in a full run. If it never comes, the case's own check
+		// fails and prints what was seen last, with the states on the way.
+		const seen = []; let s = null;
+		for (const t0 = Date.now(); ; await wait(50)) { s = await h.t11(); if (seen.at(-1) !== s.send) seen.push(s.send); if ((s.send === "unknown" && s.retry && s.check) || Date.now() - t0 > 8000) break; }
+		return { ...s, seen };
 	};
 	// The sampler: started before the press, read after it ({ body: samples on <body>, n: samples, seen: the distinct places in order }).
 	const d5sample = () => ev(`(() => { const s = window.__d5s = { body: 0, n: 0, seen: [], stop: null }; const at = () => { const a = document.activeElement; return !a || a === document.body ? "body" : a.id ? "#" + a.id : a.tagName; };

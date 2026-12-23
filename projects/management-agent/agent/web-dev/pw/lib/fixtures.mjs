@@ -53,8 +53,8 @@ const oneLine = (s) => String(s ?? "").replace(/[\u0000-\u001f]/g, " ").slice(0,
 const same = (a, b) => Object.is(a, b) || (typeof a === "object" && a !== null && JSON.stringify(a) === JSON.stringify(b));
 
 /**
- * Did Chrome itself refuse this test a WebGL context? Then the test says nothing about the console, and its failure is named as the
- * machine's, never passed and never retried. Only Chrome's own words count: three.js prints "A WebGL context could not be created. Reason:
+ * Did Chrome itself refuse this test a WebGL context? Then the failure is named as that, never passed and never retried: probably
+ * the machine's, but Chrome also refuses after a page made it drop a context, so a scene that comes back with it is suspect. Only Chrome's own words count: three.js prints "A WebGL context could not be created. Reason:
  * …" from the browser's webglcontextcreationerror event, which the specs that force a WebGL failure (getContext answering null) never raise.
  * @returns {string | null} the reason Chrome gave, or null
  */
@@ -106,7 +106,7 @@ export const test = base.extend({
 		}
 		// (a line of its own, "FAIL [test] … · ENVIRONMENT: …", beside the checks that failed because of it; also when problems were expected)
 		const refused = webglRefused(sink.problems);
-		if (refused) expect.soft(null, `ENVIRONMENT: Chrome refused a WebGL context (${refused}): this run says nothing about the console here; run the test again alone`).toBe("a WebGL context");
+		if (refused) expect.soft(null, `ENVIRONMENT: Chrome refused a WebGL context (${refused}): probably the machine; run the test again alone, and if it comes back suspect the scene`).toBe("a WebGL context");
 		// Multiset reconciliation: what ran against what was declared.
 		const left = new Map(); for (const n of declared) left.set(n, (left.get(n) ?? 0) + 1);
 		const undeclared = [];

@@ -178,7 +178,8 @@ test("duplicate names, a failing source, a removed VM with its card open, and a 
 	await wait(Math.max(0, 2500 - (Date.now() - failAt)));
 	const capF = await capFail();
 	check("a failing VM list: the scene stays, the caption says how old the data is", /data from \d\d:\d\d \(could not refresh\)/.test(capF) && (await ev(`document.querySelectorAll(".s3-lbl.vm").length`)) === 30 && (await ev(`document.querySelector("#s3-msg").hidden`)) === true, capF);
-	await ev(`window.__mock.failView("vms", false)`);
+	// (fw2 I1: the recovery is the console's own fleet job, as in production, not the "vmh:refresh" only the mock-up sends)
+	await ev(`(window.__mock.failView("vms", false, false), window.__mock.runJob("fleet"))`);
 	await checkPoll("…and recovers when the VM list answers again", async () => !/could not refresh/.test(await capFail()), true, { detail: capFail });
 	await ev(`${L("web-03")}[0].click(), true`);
 	await checkPoll("card open on web-03", s3.cardTitle, "web-03");

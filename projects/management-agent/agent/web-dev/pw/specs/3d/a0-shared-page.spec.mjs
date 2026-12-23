@@ -117,6 +117,8 @@ for (const mode of Object.keys(MODES)) test(`shared page: ${MODES[mode]}`, mockC
 	const map = async (k, ms = 700) => { await ev(`(document.querySelector("#s3-stage").focus({ preventScroll: true }), true)`); await s3.key(k); await wait(ms); }; // a key on the map
 	/** One fleet read asked for by the scene, waited for whether it lands or fails. */
 	const read = async (js = "") => { await ev(`new Promise((done) => { ${js}; const end = () => setTimeout(() => done(true), 400); for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, end, { once: true }); document.dispatchEvent(new Event("vmh:refresh")); setTimeout(() => done(false), 8000); })`); await wait(300); };
+	/** The same through the console's own fleet job, as production reads (fw2 I1): no "vmh:refresh". */
+	const job = async (js = "") => { await ev(`new Promise((done) => { ${js}; const end = () => setTimeout(() => done(true), 400); for (const e of ["vmh:fleet", "vmh:fleet-failed"]) document.addEventListener(e, end, { once: true }); window.__mock.runJob("fleet"); setTimeout(() => done(false), 8000); })`); await wait(300); };
 	const draftLine = () => ev(`(() => { const d = document.querySelector("#draft-line"); return d && !d.hidden ? d.textContent : null; })()`);
 	const type = async (t) => { await ev(`(() => { const p = document.querySelector("#prompt"); p.value = ${J(t)}; p.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`); await wait(900); };
 
@@ -240,13 +242,13 @@ for (const mode of Object.keys(MODES)) test(`shared page: ${MODES[mode]}`, mockC
 	await read(); const before = await now("a good read");
 	const said = () => ev(`({ fleet: document.querySelector("#tab-fleet").textContent, layers: document.querySelector("#s3-layers").textContent, caption: (document.querySelector("#s3-fresh")?.textContent ?? "") + " " + (document.querySelector(".s3-cap, #s3-caption")?.textContent ?? "") + " " + document.querySelector("#s3-summary").textContent, labels: [...document.querySelectorAll("#s3-labels .s3-lbl.vm")].map((e) => e.getAttribute("aria-label")) })`);
 	for (const n of [1, 2]) {
-		await read(`window.__mock.failGet("/api/view/vms", 502)`); await now(`the fleet read failed (${n})`, { note: (t) => t === null || /^errorCould not load the VM list/.test(t) }); // (the table says it when its own read failed; the map always)
+		await read(`window.__mock.failGet("/api/view/vms", 502)`); await now(`the fleet read failed (${n})`, { note: (t) => /^errorCould not load the VM list/.test(t ?? "") }); // (fw2 M6: the table says it whoever read)
 		const t = await said();
 		must(`failed (${n}): nothing says empty: ${t.fleet.slice(0, 200)}`, !/empty list|No VM|0\/0/.test(t.fleet));
 		must(`failed (${n}): the map says how old its data is: ${t.caption.slice(0, 200)}`, /could not refresh/.test(t.caption));
 		must(`failed (${n}): the comparison is unverified: ${t.layers.slice(0, 300)}`, /comparison unverified/.test(t.layers));
 	}
-	await read(`window.__mock.failGet("/api/view/vms", 0)`); await now("the fleet read is good again", { ...before });
+	await job(`window.__mock.failGet("/api/view/vms", 0)`); await now("the fleet read is good again", { ...before });
 	must("no word of the failure stays", !/unverified/.test((await said()).layers));
 	done(N.fleet);
 
