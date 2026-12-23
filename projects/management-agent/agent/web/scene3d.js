@@ -2413,7 +2413,7 @@ function vmCard(r, head, acts, go) {
 	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === sceneId(r) ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
 	const iss = vmIssues(r);
 	// (015-01) `lack`: no current answer about this guest, so a figure it has not got is not "no" or "none"
-	const none = r.unread ?? null, lack = lackWords(r), gone = unchecked(r)?.short ?? null, watched = !r.watched.length && gone ? gone : r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
+	const none = r.unread ?? null, lack = lackWords(r), gone = unchecked(r)?.short ?? null, watched = !r.watched.length && gone ? gone : r.watched.length ? [`${r.watched.length - r.watchedDown.length - r.watchedUnread.length}/${r.watched.length} active`, r.watchedDown.length ? `down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : "", r.watchedUnread.length ? `not read: ${r.watchedUnread.map((u) => u.unit).join(", ")}` : ""].filter(Boolean).join(" · ") : "none listed";
 	const memPct = e?.memory?.total_mib ? Math.round(100 * (1 - e.memory.available_mib / e.memory.total_mib)) : null;
 	// Task 17 (Task 16 review minor 1): a guest whose name another guest shares is never asked for vm-stats (asked by name; the
 	// broker answers 409); its card says why instead of "no stats yet", in the inspector's words.

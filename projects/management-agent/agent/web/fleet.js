@@ -196,8 +196,9 @@ function patchCell(r) {
 function unitsCell(r) {
 	const out = [];
 	if (r.watched.length) {
-		const ok = r.watched.length - r.watchedDown.length;
-		out.push(h("span", { class: `num${r.watchedDown.length ? " bad-text" : ""}`, title: r.watchedDown.length ? `Down: ${r.watchedDown.map((u) => `${u.unit} (${u.active}/${u.sub})`).join(", ")}` : "All watched units active", text: `${ok}/${r.watched.length}` }));
+		const un = r.watchedUnread, ok = r.watched.length - r.watchedDown.length - un.length, notRead = un.length ? `State not read: ${un.map((u) => u.unit).join(", ")}` : "";
+		if (un.length < r.watched.length) out.push(h("span", { class: `num${r.watchedDown.length ? " bad-text" : ""}`, title: r.watchedDown.length ? `Down: ${r.watchedDown.map((u) => `${u.unit} (${u.active}/${u.sub})`).join(", ")}` : un.length ? "The watched units that were read are active" : "All watched units active", text: `${ok}/${r.watched.length}` }));
+		if (un.length) out.push(mk("not read", "dim", notRead));
 	} else out.push(mk("—", "dim", !r.inv ? inventoryUnread()?.why ?? "Not collected yet" : !r.eff ? `No figures: ${r.inv.skipped_why ?? r.inv.status}` : "No watched units: the owner lists them in remediation.json (services / watch_units)"));
 	if (r.failedUnits.length) out.push(mk(`f ${r.failedUnits.length}`, "bad", `Failed units: ${r.failedUnits.join(", ")}`));
 	return out;
