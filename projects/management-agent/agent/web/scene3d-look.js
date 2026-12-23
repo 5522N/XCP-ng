@@ -65,6 +65,65 @@ export function issueOf(r) {
 	return null;
 }
 
+/**
+ * (015-01) Why nothing current is known of a guest's faults, in short words, or null when its own inventory entry is a real answer (a read
+ * that worked, or one that failed on this guest, which is itself a fault): the whole inventory was not read, it holds no entry for the
+ * guest, or the broker skipped the guest (halted, being patched, a sandbox, not collected yet). No issue then does not mean no fault.
+ */
+export function uncheckedWords(r) {
+	if (r?.unread) return `inventory ${r.unread}`;
+	if (!r?.inv) return "not collected";
+	return r.inv.status === "skipped" ? `skipped: ${String(r.inv.skipped_why ?? "no reason given").split(":")[0]}` : null;
+}
+/** Which inventory parts the issue a row shows (issueOf) came from; "watched:<unit>" names the unit. */
+function issueParts(r) {
+	const i = r.issues ?? [];
+	switch (issueOf(r)) {
+		case "watched": return r.watchedDown.map((u) => `watched:${u.unit}`);
+		case "reboot": return ["reboot", "kernel"].filter((k) => i.includes(k));
+		case "failed": return [r.monthly?.result === "failed" ? "monthly" : "", r.failedUnits?.length ? "units" : ""].filter(Boolean);
+		case null: return [];
+		default: return [issueOf(r)];
+	}
+}
+const partIssue = (p) => (p.startsWith("watched:") ? "watched" : p === "kernel" ? "reboot" : p === "monthly" || p === "units" ? "failed" : p);
+/** Does the guest's own NEW entry show that this part is well? Only a current read that worked, holding that part: a null, a missing unit or
+ *  the last good figures (last_ok) show nothing. */
+function partWell(p, r) {
+	const e = r.inv;
+	if (!e || e.stale || (e.status !== "ok" && e.status !== "incomplete")) return false;
+	if (p.startsWith("watched:")) return e.units?.watched?.some((u) => u.unit === p.slice(8) && u.active === "active") ?? false;
+	switch (p) {
+		case "security": return e.patch?.security === 0;
+		case "reboot": return e.patch?.reboot_needed === false && e.windows?.reboot_pending !== true;
+		case "kernel": return e.os?.kernel_current === true;
+		case "monthly": return ["ok", "retried_ok"].includes(e.patch?.monthly?.result);
+		case "units": return e.status === "ok" && e.units?.failed?.length === 0; // (a read cut short lists none either way)
+		default: return true; // unreachable, stale: the read itself is the evidence
+	}
+}
+/**
+ * (015-01) One guest's step in the change feed: its last KNOWN issue and its new row give what is known now and what to announce.
+ *   - no answer about this guest (uncheckedWords): what was known is kept, silently
+ *   - an issue: announced when it differs from the one last shown, unless it is a graver one that was known and never shown to be over
+ *   - no issue: "cleared" only when every part the known issue came from is shown to be well (partWell); else it is kept, silently
+ * A new issue does not clear the old one: its parts stay known until their own evidence comes.
+ * @param known  { issue, parts } from the last step; undefined: nothing known yet (the first row is a baseline and announces nothing)
+ * @returns {{ known: object|undefined, say: string|null }}  say: an issue key, "cleared" or null
+ */
+export function issueStep(known, r) {
+	const issue = issueOf(r), now = issueParts(r);
+	if (!known) return { known: r.unread ? undefined : { issue, parts: now }, say: null };
+	if (uncheckedWords(r)) return { known, say: null };
+	const left = known.parts.filter((p) => !now.includes(p) && !partWell(p, r));
+	if (issue) {
+		const rank = (k) => MARKS.findIndex(([m]) => m === k);
+		const back = known.parts.some((p) => partIssue(p) === issue) && known.issue && rank(issue) < rank(known.issue);
+		return { known: { issue, parts: [...now, ...left] }, say: issue === known.issue || back ? null : issue };
+	}
+	return left.length ? { known: { ...known, parts: left }, say: null } : { known: { issue: null, parts: [] }, say: known.issue ? "cleared" : null };
+}
+
 /** A finite, non-negative number, else null ("no sample"). */
 const fig = (x) => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : null);
 const clamp01 = (x) => Math.max(0, Math.min(1, x));
@@ -131,9 +190,10 @@ export function blockState(row, sample, now, metric = "cpu", opts = {}) {
 	const m = METRICS.includes(metric) ? metric : "cpu";
 	const halted = row?.power === "Halted";
 	const issue = issueOf(row);
-	// (R14-5) no inventory was read: its faults are unknown, said on every guest in words; muted (one guest is not in trouble for it: the
-	// stage's own statement carries the attention), and never at the fault level, so it is not counted as urgent
-	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : row?.unread ? { key: "unread", glyph: "?", word: "faults unknown", level: "muted" } : null;
+	// (R14-5, 015-01) nothing current is known of its faults: said in words wherever the guest is read or announced; muted (one guest is not in
+	// trouble for it: the stage's own statement carries the attention), and never at the fault level, so it is not counted as urgent
+	const lack = issue ? null : uncheckedWords(row);
+	const fault = issue ? { key: issue, glyph: MARK[issue].glyph, word: MARK[issue].word, level: MARK[issue].level } : row && lack ? { key: "unread", glyph: "?", word: row.unread ? "faults unknown" : `faults unknown (${lack})`, level: "muted" } : null;
 	const age = ageWords(sample, now);
 	const base = { fill: null, missing: false, notRead: false, halted, fault, ageWords: age, value: null, unit: metricValue(m, row, null).unit, unscaled: false, metric: m };
 	if (halted) return base;
@@ -152,7 +212,9 @@ export function fmtValue(metric, value) {
 
 /**
  * Line 2 of a guest's label as its parts, in order: the metric reading (or "halted"), the age, the fault. Each part is
- * { kind: "metric" | "halted" | "age" | "fault", text } (scene3d.js renders each part in its own span, text only).
+ * { kind: "metric" | "halted" | "age" | "fault", text } (scene3d.js renders each part in its own span, text only). `quiet`: said in the
+ * label's accessible name and in an open fold list, not drawn on the map (015-02: the same words on every label during a failed read made
+ * them longer, which folded other guests away and closed an open list).
  */
 export function labelParts(row, state, metric = state?.metric ?? "cpu") {
 	const w = METRIC_WORDS[metric] ?? METRIC_WORDS.cpu, out = [];
@@ -165,12 +227,12 @@ export function labelParts(row, state, metric = state?.metric ?? "cpu") {
 		out.push({ kind: "metric", text: t });
 	}
 	if (state?.ageWords) out.push({ kind: "age", text: state.ageWords });
-	if (state?.fault) out.push({ kind: "fault", text: `${state.fault.glyph} ${state.fault.word}` });
+	if (state?.fault) out.push({ kind: "fault", text: `${state.fault.glyph} ${state.fault.word}`, ...(state.fault.key === "unread" ? { quiet: true } : {}) });
 	return out;
 }
 /** A guest's two label lines: [its name, the metric reading or "halted", the age and the fault, joined by " · "]. */
 export function labelLines(row, state, metric = state?.metric ?? "cpu") {
-	return [String(row?.name ?? ""), labelParts(row, state, metric).map((p) => p.text).join(" · ")];
+	return [String(row?.name ?? ""), labelParts(row, state, metric).filter((p) => !p.quiet).map((p) => p.text).join(" · ")];
 }
 
 // ---- Atlas phase 3 Task 4 (design §14 P3-3): presets, the motion easing, the tooltip's and the list's words --------------------------

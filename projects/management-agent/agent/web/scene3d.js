@@ -94,7 +94,7 @@ import { refreshReviews } from "./reviews.js";
 import { panelCache } from "./panels.js";
 import { layoutScene, sceneId, pruneStats, statsReads, noteStatsRead, statsNotRead, pruneStatsReads, netFlows, jobFlows, statsSample, netMotion, STATS_AGED_MS, RATE_BANDS, flowBand, pulledLane, nicNote } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
-import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, blockState, labelParts, blockSummary, placeLabels, seatFocused, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
+import { METRICS, METRIC_WORDS, MARKS as LOOK_MARKS, issueOf, issueStep, uncheckedWords, blockState, labelParts, blockSummary, placeLabels, seatFocused, PRESETS, nextPreset, tipParts, listEntry, listFilter, listSelected, rowSelection, RATE_SCOPE } from "./scene3d-look.js";
 import { hostModel, plateParts, plateSentence, towerSig, hostUrgency } from "./scene3d-host.js";
 // (Atlas phase 3 Task 5: the focus modes and the urgent disclosure; the fleet table's filter, read only)
 import { focusSet, urgentOutside, dimDrawn, urgentWords, pointInView } from "./scene3d-focus.js";
@@ -1733,8 +1733,8 @@ function vmState(r, laneKind) {
 	const look = blockState(r, st, Date.now(), S.metric, statsOpts(sceneId(r)));
 	S.looks.set(sceneId(r), look);
 	const laneRole = `lane-${laneKind ?? "none"}`;
-	const s = { power: r.power, unread: Boolean(r.unread), sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, memFrac, vcpus: r.vcpus, laneRole,
-		look: { fill: look.fill, missing: look.missing, halted: look.halted, faultLevel: look.fault?.level ?? null } };
+	const s = { power: r.power, unread: Boolean(uncheckedWords(r)) /* (its issue is not known now, so losing or regaining one is no change: 015-01) */, sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, memFrac, vcpus: r.vcpus, laneRole,
+		look: { fill: look.fill, missing: look.missing, halted: look.halted, faultLevel: issue ? look.fault?.level ?? null : null } };
 	s.sig = JSON.stringify([s.power, s.unread, s.sandbox, s.xo, issue, laneRole, look.fill === null ? null : Math.round(look.fill * 200), look.missing, look.halted, s.look.faultLevel, memFrac === null ? null : Math.round(memFrac * 50)]);
 	return s;
 }
@@ -1839,13 +1839,14 @@ function draw(initial) {
 /** Changes since the last draw: announced to screen readers and listed briefly in the corner. */
 function announce(states) {
 	// States are keyed by scene id (uuid); messages name the VM (a removed VM's name comes from the previous round).
-	// (R14-5) An inventory that was not read says nothing about a guest's issue: the last KNOWN one is kept (undefined: never known), so the
-	// failure announces no recovery, the next good read announces no old fault as new, and what really changed meanwhile is said then. The
-	// failure and the recovery of the read itself are one line each.
+	// (R14-5, 015-01) What is announced of a guest's issue is issueStep's to say, from the guest's own new entry: without one (the inventory not
+	// read, no entry, a skipped guest) the last KNOWN issue is kept, so nothing is called cleared and no old fault is called new; what really
+	// changed is said at the next evidence. The failure and the recovery of the read itself are one line each.
 	const prev = S.prev, u = inventoryUnread(), wasUnread = S.prevUnread ?? null; S.prevUnread = u?.words ?? null;
 	// (R14-5 fix round 1) "read again" only after a good read this map has seen: not for the first collection ever, nor after a load in a gap
 	const seen = Boolean(S.invSeen); if (!u) S.invSeen = true; else if (u.words === "not collected yet") S.invSeen = false;
-	S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, issue: s.unread ? prev?.get(k)?.issue : s.issue, name: S.rowBySid.get(k)?.name ?? k }]));
+	const step = new Map([...states.keys()].map((k) => { const r = S.rowBySid.get(k); return [k, r ? issueStep(prev?.get(k)?.known, r) : { known: prev?.get(k)?.known, say: null }]; }));
+	S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, known: step.get(k).known, name: S.rowBySid.get(k)?.name ?? k }]));
 	if (!prev) return;
 	const msgs = [], nm = (k) => S.rowBySid.get(k)?.name ?? prev.get(k)?.name ?? k;
 	for (const [k, s] of states) {
@@ -1853,7 +1854,8 @@ function announce(states) {
 		if (!p) msgs.push([nm(k), "appeared", "info"]);
 		else {
 			if (p.power !== s.power) msgs.push([nm(k), s.power.toLowerCase(), s.power === "Running" ? "ok" : "warn"]);
-			if (!s.unread && p.issue !== undefined && p.issue !== s.issue) msgs.push([nm(k), s.issue ? WORD[s.issue] : "issue cleared", s.issue ? "bad" : "ok"]);
+			const { say } = step.get(k);
+			if (say) msgs.push([nm(k), say === "cleared" ? "issue cleared" : WORD[say], say === "cleared" ? "ok" : "bad"]);
 		}
 	}
 	for (const k of prev.keys()) if (!states.has(k)) msgs.push([nm(k), "removed", "muted"]);
@@ -1870,7 +1872,7 @@ const collectionUnknown = () => { const u = fleet.inventory ? null : inventoryUn
 /** The text alternative: what the scene shows, in a few sentences. */
 function describe(L) {
 	const rows = fleet.rows, run = rows.filter((r) => r.running).length, halted = rows.filter((r) => r.power === "Halted").length, other = rows.length - run - halted;
-	const attn = rows.filter((r) => primaryIssue(r) && primaryIssue(r) !== "stale");
+	const attn = rows.filter((r) => primaryIssue(r) && primaryIssue(r) !== "stale"), lacking = rows.filter((r) => !primaryIssue(r) && uncheckedWords(r));
 	const lanes = L.lanes.map((l) => `${l.name} (${l.kind}, ${plural(l.attached, "VM")})`).join(", ");
 	const fl = [...S.flows.values()].filter((f) => f.active && f.kind !== "net");
 	const kinds = [...new Set(fl.map((f) => FLOWS[f.kind].title))];
@@ -1882,7 +1884,9 @@ function describe(L) {
 		`Networks: ${lanes || "none"}.`,
 		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `the sandbox gateway is ${L.gatewayNames.join(", ")}` : "no guest has the sandbox gateway's address"}.` : "",
 		`Xen Orchestra: ${L.xo.derived ? L.xo.name : "not identified among the VMs"}.`,
-		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : inventoryUnread() ? `Guest faults unknown: the inventory is ${inventoryUnread().words}.` : "No VM needs attention.",
+		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : inventoryUnread() ? `Guest faults unknown: the inventory is ${inventoryUnread().words}.` : lacking.length ? "No other VM needs attention." : "No VM needs attention.",
+		// (015-01) no entry, or a skipped one, is not "no fault": those guests are named with the reason
+		lacking.length && !inventoryUnread() ? `Faults unknown for ${lacking.slice(0, 12).map((r) => `${r.name} (${uncheckedWords(r)})`).join(", ")}${lacking.length > 12 ? ` and ${lacking.length - 12} more` : ""}.` : "",
 		// (Atlas phase 3 Task 2: what the blocks show, every state named: the metric and its domain, lowest and highest, no sample,
 		// halted, the issues' glyphs and words, the ages)
 		blockSummary(rows.filter((r) => S.looks.has(sceneId(r))).map((r) => ({ name: r.name, row: r, state: S.looks.get(sceneId(r)) })), S.metric),
@@ -1931,8 +1935,9 @@ function vmLabelFor(key, name, parts, cls, aria) {
 	if (b.dataset.text !== sig) {
 		const age = parts.find((p) => p.kind === "age")?.text ?? "";
 		const kids = [];
+		const quiet = parts.filter((p) => p.quiet).map((p) => p.text).join(" · "); if (quiet) b.dataset.quiet = quiet; else delete b.dataset.quiet; // (015-02)
 		parts.forEach((p, i) => {
-			if (p.kind === "age") return;
+			if (p.kind === "age" || p.quiet) return;
 			if (i > 0 && kids.length) kids.push(h("span", { class: "sep", text: " · " }));
 			kids.push(h("span", { class: `p ${p.kind}`, text: p.text }));
 			// the age goes right after the reading: its separator and text are kept live by paintAges
@@ -1982,7 +1987,7 @@ function buildLabels(L, states) {
 			const role = p.gateway ? "sandbox gateway, " : L.xo.vm === p.key ? "Xen Orchestra, " : r.sandbox ? "sandbox, " : "";
 			// (Atlas phase 3 Task 2: two lines, the name and line 2, the block's reading or state, its age and its fault, all as words)
 			const look = S.looks.get(p.key), parts = labelParts(r, look, S.metric), lvl = look?.fault?.level;
-			want.push(vmLabelFor(`vm:${p.key}`, p.name, parts, `vm ${s.issue ? `has-issue ${s.issue} lvl-${lvl}` : lvl ? `lvl-${lvl}` : ""} ${r.running ? "" : "off"} ${look?.missing ? "missing" : ""} ${look?.halted ? "halted" : ""}`,
+			want.push(vmLabelFor(`vm:${p.key}`, p.name, parts, `vm ${s.issue ? `has-issue ${s.issue} lvl-${lvl}` : lvl ? `lvl-${lvl}` : ""} ${r.running ? "" : "off"} ${look?.missing ? "missing" : ""} ${look?.halted ? "halted" : ""} ${r.unread ? "unread" : ""}`,
 				`VM ${p.name}: ${role}${r.power.toLowerCase()}${vmIssues(r).length ? `, ${vmIssues(r).join(", ")}` : ""}; ${parts.filter((x) => x.kind !== "age").map((x) => x.text).join(" · ")}`));
 		}
 	}
@@ -2037,10 +2042,16 @@ function placeAll(g) {
 		if (p) b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
 		if (want) {
 			if (!b._w || b.dataset.mt !== b.dataset.text) { b._w = b.offsetWidth; b._h = b.offsetHeight; b.dataset.mt = b.dataset.text; b._alts = null; }
+			// (015-02) while the inventory is not read a guest's label keeps the ROOM and the RANK its last known fault gave it (nothing is drawn or
+			// said of that fault), so a failed read moves no label, folds no other guest and closes no open list; at recovery it is as it was
+			const blind = b.classList.contains("unread"); // (the label's own state: a frame between the read and the labels' rebuild changes nothing)
+			if (isVm && !blind) b._known = { w: b._w, fault: b.classList.contains("lvl-fault"), attention: b.classList.contains("lvl-attention") };
+			const was = isVm && blind ? b._known : null; if (was) b._w = Math.max(b._w, was.w);
+			const isFault = was?.fault || b.classList.contains("lvl-fault"), isAttn = was?.attention || b.classList.contains("lvl-attention");
 			const r = isLane ? { x0: p.x - b._w - 6, x1: p.x - 6, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : isVm ? { x0: p.x, x1: p.x + b._w, y0: p.y - b._h / 2, y1: p.y + b._h / 2 } : { x0: p.x - b._w / 2, x1: p.x + b._w / 2, y0: p.y - b._h, y1: p.y };
 			// Priority when labels collide: the hovered/focused/open one, components, lanes, guests with a fault, with attention, others.
 			// (Atlas phase 3 Task 5: a dimmed guest's label gives way to every other; an urgent one is never dimmed)
-			const prio = special ? 0 : b.classList.contains("comp") ? 1 : isLane ? 2 : b.classList.contains("lvl-fault") ? 3 : b.classList.contains("dim") ? 4.5 : b.classList.contains("lvl-attention") ? 3.5 : 4;
+			const prio = special ? 0 : b.classList.contains("comp") ? 1 : isLane ? 2 : isFault ? 3 : b.classList.contains("dim") ? 4.5 : isAttn ? 3.5 : 4;
 			// A guest's label may also take another slot in its column, always to the RIGHT of its block: above or below its middle (up to
 			// five label heights) and further right (up to 270 px), nearest first; a moved label gets a hairline leader to its block
 			// (Task 2 fix round 1: at the home zoom a label is several blocks wide, so the column needs room to stagger).
@@ -2048,7 +2059,7 @@ function placeAll(g) {
 			// (final fix wave item 8, final review M9) a lane's label may step a label height or two up or down when its place is taken (the
 			// host's plate now goes before the lanes): in a short band the plate and the lanes' names otherwise lay over each other
 			if (isLane && !b._alts) { const hh = b._h * 1.05; b._alts = [-1, 1, -2, 2].map((k) => ({ dx: 0, dy: k * hh })); }
-			const item = { key: k, ...r, prio, special, pin: (isVm || k === "c:host") && b.classList.contains("lvl-fault") /* (R9-C: an urgent guest's label is never folded; fix round 1; the host's with a failed disk: final fix wave item 2) */, fold: isVm && S.labelMode !== "off", alts: isVm || isLane ? b._alts : undefined };
+			const item = { key: k, ...r, prio, special, pin: (isVm || k === "c:host") && isFault /* (R9-C: an urgent guest's label is never folded; fix round 1; the host's with a failed disk: final fix wave item 2) */, fold: isVm && S.labelMode !== "off", alts: isVm || isLane ? b._alts : undefined };
 			if (rest) items.push(item);
 			// (its size as it now stands: a pulled lane's NIC note adds a line that the measured size above does not know of; grown from its anchor)
 			if (hasFocus) { const dw = b.offsetWidth - b._w, dh = b.offsetHeight - b._h; focused = { item, grown: (q) => (isLane ? { ...q, x0: q.x0 - dw, y0: q.y0 - dh / 2, y1: q.y1 + dh / 2 } : isVm ? { ...q, x1: q.x1 + dw, y0: q.y0 - dh / 2, y1: q.y1 + dh / 2 } : { ...q, x0: q.x0 - dw / 2, x1: q.x1 + dw / 2, y0: q.y0 - dh }) }; }
@@ -2224,10 +2235,12 @@ function placePlateItem(g, items, bounds) {
 }
 
 // ---- fold groups (Atlas phase 3 Task 2, R9-D label space) -------------------------------------------------------------------------
+/** A guest's line 2 in words, with what its label does not draw (labelParts `quiet`): for a fold group's name and its open list. */
+const lineOf = (b) => [b?.querySelector(".m")?.textContent, b?.dataset.quiet].filter(Boolean).join(" · ");
 /** A fold group's accessible name: how many guests are folded here, and each one's name with its line 2 (every state word and age). */
 function foldAria(keys) {
 	const ks = String(keys ?? "").split(" ").filter(Boolean);
-	const each = ks.map((k) => { const b = S.labels.get(k); return b ? `${b.querySelector(".n")?.textContent ?? ""}: ${b.querySelector(".m")?.textContent ?? ""}` : null; }).filter(Boolean);
+	const each = ks.map((k) => { const b = S.labels.get(k); return b ? `${b.querySelector(".n")?.textContent ?? ""}: ${lineOf(b)}` : null; }).filter(Boolean);
 	return `${plural(ks.length, "more guest")} here (labels folded): ${each.join("; ")}`;
 }
 /**
@@ -2284,14 +2297,14 @@ function fillFoldList(host) {
 	const l = $("#s3-fold-list"), gb = S.folds.get(host);
 	if (!l || !gb) return;
 	const keys = (gb.dataset.keys ?? "").split(" ").filter(Boolean);
-	const sig = keys.map((k) => S.labels.get(k)?.textContent ?? k).join("\u0001");
+	const sig = keys.map((k) => { const b = S.labels.get(k); return b ? `${b.textContent} ${b.dataset.quiet ?? ""}` : k; }).join("\u0001");
 	const refilled = l.dataset.sig !== `${host}|${sig}`;
 	if (refilled) {
 		const HELD = "button, .s3-unread", fi = [...l.querySelectorAll(HELD)].indexOf(document.activeElement); // (R14-5 fix round 1: the statement too can hold the focus)
 		// (R13-1: the repeated urgent count first, above the head; it counts among the buttons on both sides of the refill)
 		l.replaceChildren(...(S.pins?.fold ? [S.pins.fold] : []), h("div", { class: "label muted", text: `${plural(keys.length, "guest")} folded here` }),
 			...keys.map((k) => { const b = S.labels.get(k); return h("button", { type: "button", class: "s3-fold-item", "data-key": k, onclick: () => { closeFold(false); openCard(k); } },
-				h("span", { class: "n", text: b?.querySelector(".n")?.textContent ?? k }), " ", h("span", { class: "m", text: b?.querySelector(".m")?.textContent ?? "" })); }));
+				h("span", { class: "n", text: b?.querySelector(".n")?.textContent ?? k }), " ", h("span", { class: "m", text: lineOf(b) })); }));
 		l.dataset.sig = `${host}|${sig}`;
 		if (fi >= 0) l.querySelectorAll(HELD)[fi]?.focus({ preventScroll: true });
 	}
@@ -2391,7 +2404,8 @@ function vmCard(r, head, acts, go) {
 	const p = S.layout?.vms.find((v) => v.key === sceneId(r)), st = S.stats.get(sceneId(r)), e = r.eff;
 	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === sceneId(r) ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
 	const iss = vmIssues(r);
-	const none = r.unread ?? null, watched = !r.watched.length && none ? none : r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
+	// (015-01) `lack`: no current answer about this guest, so a figure it has not got is not "no" or "none"
+	const none = r.unread ?? null, lack = uncheckedWords(r), gone = none ?? (lack ? lack.split(":")[0] : null), watched = !r.watched.length && gone ? gone : r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
 	const memPct = e?.memory?.total_mib ? Math.round(100 * (1 - e.memory.available_mib / e.memory.total_mib)) : null;
 	// Task 17 (Task 16 review minor 1): a guest whose name another guest shares is never asked for vm-stats (asked by name; the
 	// broker answers 409); its card says why instead of "no stats yet", in the inspector's words.
@@ -2402,10 +2416,10 @@ function vmCard(r, head, acts, go) {
 	const traffic = !r.sandbox ? null : st?.none ? ["traffic", `${noSampleWords(st)}: nothing is drawn moving`] : st ? ["traffic", `send ${fmt(st.tx)} · receive ${fmt(st.rx)} MiB/s (vm-stats: ${RATE_SCOPE}, not only through the gateway)`] : ["traffic", `${noStats}: nothing is drawn moving`];
 	return [
 		head(role, r.name, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, text: r.power.toLowerCase() })),
-		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: none ? `inventory ${none}: faults unknown` : r.inv ? "no open issues" : "no inventory yet" }),
+		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: none ? `inventory ${none}: faults unknown` : lack ? `faults unknown (${r.inv?.skipped_why ? `skipped: ${r.inv.skipped_why}` : lack})` : "no open issues" }),
 		dl([["os", r.os], ["address", r.ip], ["networks", r.networks.map((n) => n.network).join(", ")], ["policy", policyGuess(r) ? none : r.policy],
-			["updates", r.pending === null ? none : `${r.pending} pending${r.security ? ` · ${r.security} security` : ""}`, r.security ? "bad" : null],
-			["reboot", r.rebootNeeded ? "needed" : r.inv ? "no" : none, r.rebootNeeded ? "warn" : null], ["kernel", r.kernelBehind ? "behind the installed one" : e?.os?.kernel_running ?? null],
+			["updates", r.pending === null ? gone : `${r.pending} pending${r.security ? ` · ${r.security} security` : ""}`, r.security ? "bad" : null],
+			["reboot", r.rebootNeeded ? "needed" : gone ?? "no", r.rebootNeeded ? "warn" : null], ["kernel", r.kernelBehind ? "behind the installed one" : e?.os?.kernel_running ?? null],
 			["watched units", watched, r.watchedDown.length ? "bad" : null], ["uptime", r.running ? fmtDur(r.upS) : "—"],
 			// (Task 22: the memory row is the inventory's figure: it says so, with the collection's age, never as if current)
 			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)} · memory from the inventory, ${ago(e?.collected_at ?? r.inv?.collected_at)}`],
