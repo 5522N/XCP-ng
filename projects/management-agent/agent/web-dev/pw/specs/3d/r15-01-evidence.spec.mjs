@@ -59,7 +59,7 @@ for (const c of Object.keys(CASES)) test(`015-01: ${c}`, mockChecks(N.clear(c), 
 test("015-01: a partial read", mockChecks(N.partial), async ({ s3, check }) => {
 	test.setTimeout(60_000);
 	await load(s3, R14_VIEWS[0]); await land(s3, put("partial"));
-	const w = await words(s3), re = /security, reboot, failed units not read/, box = await s3.ev(`(() => { document.querySelector("#s3-list-btn").click(); const c = document.querySelector('#s3-list-body tr[data-uuid="${ID}"]').cells[3], r = c.getBoundingClientRect(), l = document.querySelector("#s3-list").getBoundingClientRect(); return { cut: c.scrollWidth > c.clientWidth + 1, inside: r.right <= l.right + 1 }; })()`);
+	const w = await words(s3), re = /security, reboot, failed units not read/, box = await s3.ev(`(() => { document.querySelector("#s3-list-btn").click(); document.getAnimations().forEach((a) => a.finish()); const c = document.querySelector('#s3-list-body tr[data-uuid="${ID}"]').cells[3], r = c.getBoundingClientRect(), l = document.querySelector("#s3-list").getBoundingClientRect(); return { cut: c.scrollWidth > c.clientWidth + 1, inside: r.right <= l.right + 1 }; })()`);
 	check(N.partial, [w.aria, w.row, w.card].every((t) => re.test(t) && !LIE.test(t)) && /rebootnot read/.test(w.card) && !box.cut && box.inside, J({ aria: w.aria, row: w.row, card: w.card.slice(0, 260), box }));
 });
 test("015-01: a sandbox", mockChecks(N.sandbox), async ({ s3, check }) => {
