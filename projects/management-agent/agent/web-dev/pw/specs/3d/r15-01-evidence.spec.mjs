@@ -14,6 +14,7 @@ const CASES = { omitted: "a good inventory without the guest", skipped: "a skipp
 const N = {
 	clear: (c) => `015-01: an unreachable guest, then ${CASES[c]}: no clearance is announced, the same fault back is not new, and a healthy read announces one clearance`,
 	words: (c) => `015-01: an unreachable guest, then ${CASES[c]}: its label's name, tooltip row, card and the spoken summary say its faults are unknown and why, never that it has none`,
+	rebuilt: "015-01: an unreachable guest rebuilt under the same name with a new uuid: the old one is removed, nothing is cleared, and the new one's healthy read announces nothing",
 	labels: "015-02: during a failed inventory read no map label shows the words faults unknown; its accessible name, the list row, the card and an open fold list do",
 	fold: (v) => `015-02: ${v.name}: an open fold list through a failed inventory read, a second one and the recovery: every group keeps its guests, the list stays open with the same guests, focus and selection, and the recovery is exactly as before`,
 };
@@ -51,6 +52,16 @@ for (const c of Object.keys(CASES)) test(`015-01: ${c}`, mockChecks(N.clear(c), 
 	const why = { omitted: /not collected/, skipped: /patching in progress/, lastok: /patching in progress/, halted: /not running/ }[c];
 	const sum = /[^.]*unknown for [^.]*\./.exec(w.sum)?.[0] ?? "";
 	check(N.words(c), [w.aria, w.row, w.card].every((t) => /faults unknown/.test(t) && why.test(t) && !LIE.test(t)) && /dns-01/.test(sum) && !LIE.test(w.sum), J({ aria: w.aria, row: w.row, card: w.card.slice(0, 300), sum }));
+});
+
+test("015-01: rebuilt", mockChecks(N.rebuilt), async ({ s3, check }) => {
+	test.setTimeout(60_000);
+	await load(s3, R14_VIEWS[0]);
+	const NEW = "0000beef-0000-4000-8000-00000000beef", rebuilt = J(MOCK_VMS.map((v) => (v.uuid === ID ? { ...v, uuid: NEW } : v)));
+	await land(s3, put("ok")); const a = await land(s3, put("down"));
+	const b = await land(s3, `window.__mock.bodyGet("/api/view/vms", ${rebuilt})`); // (the inventory still holds the old guest's entry, under the same name)
+	const c = await land(s3, `${put("ok")}; window.__mock.inventory.vms.find((e) => e.uuid === ${J(ID)}).uuid = ${J(NEW)}`);
+	check(N.rebuilt, /dns-01 unreachable/.test(a) && /dns-01 appeared/.test(b) && /dns-01 removed/.test(b) && !/cleared|unreachable/.test(b) && c === "", J({ a, b, c }));
 });
 
 test("015-02: the labels' words", mockChecks(N.labels), async ({ s3, check }) => {

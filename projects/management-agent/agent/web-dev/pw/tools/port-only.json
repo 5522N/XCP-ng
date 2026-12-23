@@ -663,6 +663,9 @@
       "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" },
     { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
       "name": "015-02: 1120 x 768: an open fold list through a failed inventory read, a second one and the recovery: every group keeps its guests, the list stays open with the same guests, focus and selection, and the recovery is exactly as before",
-      "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" }
+      "why": "Codex 015: a clearance needs the guest's own evidence (015-01); the labels do not grow during a failed inventory read (015-02)" },
+    { "project": "3d", "spec": "3d/r15-01-evidence.spec.mjs", "count": 1,
+      "name": "015-01: an unreachable guest rebuilt under the same name with a new uuid: the old one is removed, nothing is cleared, and the new one's healthy read announces nothing",
+      "why": "Codex 015: a clearance needs the guest's own evidence (015-01); identity is the uuid, never the name" }
   ]
 }
