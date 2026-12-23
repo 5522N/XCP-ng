@@ -121,6 +121,8 @@ with tarfile.open(sys.argv[1], "w:gz") as t:
 	bad("npm name with a space", (j) => { j.profiles.harness.npm[0].name = "claude code"; }, /npm/);
 	bad("npm version range", (j) => { j.profiles.harness.npm[0].version = "^2.1.0"; }, /version/);
 	bad("check with a new line", (j) => { j.profiles.dev.checks.push("true\nreboot"); }, /check/);
+	bad("a mistyped key in a distro override", (j) => { (j.profiles.dev.distros ??= {}).rocky10 = { dorp: ["git"] }; }, /rocky10.*dorp/);
+	bad("a distro override that is not an object", (j) => { (j.profiles.dev.distros ??= {}).rocky10 = ["git"]; }, /rocky10.*object/);
 	bad("a download for an unknown family", (j) => { j.profiles.dev.downloads.find((d: any) => d.kind === "tar-tree").families = ["suse"]; }, /families/);
 	bad("a tree member leaving its folder", (j) => { j.profiles.dev.downloads.find((d: any) => d.kind === "tar-tree").members = ["../etc"]; }, /members/);
 	bad("a tree download without members", (j) => { delete j.profiles.dev.downloads.find((d: any) => d.kind === "tar-tree").members; }, /members/);

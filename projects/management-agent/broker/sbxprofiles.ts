@@ -104,6 +104,8 @@ export function validateProfiles(j: any, allow: string[] = defaultAllow()): stri
 		for (const [distro, o] of Object.entries<any>(p.distros ?? {})) {
 			const fam = distroFamily(distro), dat = `${at}: distros.${distro}`;
 			if (!fam) { errs.push(`${at}: override for unknown distro ${distro}`); continue; }
+			if (!o || typeof o !== "object" || Array.isArray(o)) { errs.push(`${dat} must be an object`); continue; }
+			for (const k of Object.keys(o)) if (!["drop", "add", "modules"].includes(k)) errs.push(`${dat}: unknown key ${JSON.stringify(k)} (drop, add, modules)`);
 			for (const k of ["drop", "add", "modules"]) if (o?.[k] !== undefined && !Array.isArray(o[k])) errs.push(`${dat}.${k} must be a list`);
 			const l = (k: string): unknown[] => (Array.isArray(o?.[k]) ? o[k] : []);
 			for (const x of [...l("drop"), ...l("add")]) if (typeof x !== "string" || !PKG_RE.test(x)) errs.push(`${dat}: package ${JSON.stringify(x)} is not a plain package name`);
@@ -177,7 +179,7 @@ const PIP_NEW = "--break-system-packages --root-user-action=ignore --prefix /usr
 const PIP_OPTIONS: Record<string, string> = { rocky9: "--prefix /usr/local",
 	// Ubuntu's Python adds "local" to any prefix itself: its default is /usr/local, and --prefix /usr/local would mean /usr/local/local.
 	ubuntu2404: "--break-system-packages --root-user-action=ignore" };
-/** apt for scripts: it asks nothing, restarts nothing (a reboot or a clone follows), waits for another apt, and a package list that cannot
+/** apt for scripts: it asks nothing, restarts nothing (a reboot or a clone follows), waits for dpkg's locks (not for the lists' lock, which `update` tries once: nothing else runs apt in a build), and a package list that cannot
  *  be read is an error (by default apt-get goes on with the old list and says 0). */
 const APT_ENV = "export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1", APT = "apt-get -y -o DPkg::Lock::Timeout=600";
 const INSTALL: Record<Family, (pkgs: string) => string[]> = {
